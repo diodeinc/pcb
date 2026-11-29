@@ -10,19 +10,23 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ### Added
 
-- `pcb ipc board-array create --auto` draws rail artwork in the frame of a mouse-bite array, on both sides: the Diode mark, a Data Matrix and title block (`--part`, `--order`, `--run`, the `pcb` version and a hash of the board file), the sheet and side, row and column labels beside every board, and fabrication coupons. `--no-rail-art` leaves the frame bare.
+- `pcb fmt` accepts multiple file and directory paths.
+- `pcb ipc board-array create --auto` draws frame rail artwork (Diode mark, Data Matrix, title block, labels, and coupons); pass `--no-rail-art` to omit it.
 
 ### Changed
 
-- A BOM part without a manufacturer or MPN (`bom.unspecified`, `bom.underspecified`) is a warning in `pcb build`, `pcb bom`, `pcb layout` and the LSP, so the design still builds and its viewers render. It still blocks `pcb publish` and release checks, which report it as an error.
+- `pcb ipc` copper balancing emits a dark-only hexagonal line web instead of perforated solid planes with negative voids.
+- Missing BOM part info (`bom.unspecified`, `bom.underspecified`) warns in `pcb build`, `pcb bom`, `pcb layout`, and the LSP, while remaining an error in `pcb publish` and release checks.
+- `pcb publish --check` runs in place instead of copying the workspace into `/tmp`, and `pcb publish` evaluates Zener once instead of twice.
+- Updated `starlark-rust` to latest upstream for faster evaluation and lower peak memory.
 
 ### Fixed
 
-- `pcb apply schematic` keeps a module's sheet symbol in step with its interface: pins for removed ports are deleted along with the child hierarchical labels and parent labels left connected to nothing, and new ports get a wired sheet pin unless global labels or power symbols already connect them. Pins and labels you renamed are kept.
-- `pcb apply schematic` puts a new part on the page that holds most of its module's existing parts, instead of the root page, and no longer fails when a module's parts span several pages.
-- `pcb apply schematic` no longer stacks a global label on nets its sheet pins already connect, which raised `same_local_global_label` and `multiple_net_names` ERC warnings. A net gets a global label only where local and hierarchical labels cannot reach it.
-- `pcb apply schematic` reports `unchanged` when every file it would write is byte-identical.
-- `pcb layout` keeps each pad's UUID on its own copper when a footprint update replaces same-number pads that share a center, such as a custom land and a round test point, instead of swapping them by list order.
+- `pcb apply schematic` keeps sheet pins in sync with module interfaces, places new parts on their module's primary page, stops stacking redundant global labels on sheet-pin nets, and reports `unchanged` on byte-identical outputs.
+- `pcb layout` preserves pad UUIDs on footprint updates when same-number pads share a center.
+- Starlark LSP go-to-definition and completion edits use UTF-16 columns, fixing positions on lines with non-ASCII characters (e.g., `10kΩ`).
+- `builtin.add_component_modifier()` accepts callbacks typed as `Component`.
+- Nix builds bundle embedded `pcbc` assets.
 
 ## [0.4.105] - 2026-11-23
 
