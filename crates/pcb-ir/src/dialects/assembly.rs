@@ -36,15 +36,7 @@ impl Document {
         &self,
         component: &ComponentDefinition,
     ) -> Option<BomReferenceId> {
-        self.primary_bom
-            .and_then(|primary| {
-                component
-                    .bom_references
-                    .iter()
-                    .copied()
-                    .find(|reference| reference.bom == primary)
-            })
-            .or_else(|| component.bom_references.first().copied())
+        BomReferenceId::preferred(&component.bom_references, self.primary_bom)
     }
 }
 
@@ -93,6 +85,18 @@ pub struct ComponentOccurrenceId {
 pub enum LayoutOccurrenceId {
     Root,
     Instance(u32),
+}
+
+impl BomReferenceId {
+    /// Of one component's references, the one that speaks for it: its entry
+    /// in the primary BOM, else its first.
+    pub fn preferred(references: &[Self], primary_bom: Option<u32>) -> Option<Self> {
+        references
+            .iter()
+            .find(|reference| Some(reference.bom) == primary_bom)
+            .or(references.first())
+            .copied()
+    }
 }
 
 impl LayoutOccurrenceId {

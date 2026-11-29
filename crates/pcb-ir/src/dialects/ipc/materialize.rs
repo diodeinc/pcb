@@ -2,23 +2,10 @@
 
 use std::collections::HashMap;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 use super::{Document, FeaturePlacementGroup, FeatureSet};
 use crate::geom::{Affine2, BBox, Span};
-
-pub(super) fn source_layer_set_span(source: &Document, layer_index: usize) -> Result<u32> {
-    let layer = &source.layers[layer_index];
-    let mut span = 0;
-    for set in layer.sets.slice(&source.feature_sets) {
-        let set_end = set
-            .source_set_index
-            .checked_add(1)
-            .context("Source feature set index overflow")?;
-        span = span.max(set_end);
-    }
-    Ok(span)
-}
 
 pub(super) fn append_span<T: Clone>(target: &mut Vec<T>, source: &[T], span: Span) -> Span {
     let start = target.len() as u32;
@@ -27,13 +14,13 @@ pub(super) fn append_span<T: Clone>(target: &mut Vec<T>, source: &[T], span: Spa
 }
 
 /// Append one source layer under `transform` to the target's only layer and
-/// return the bounds of what it added.
+/// return the bounds of what it added. A Set keeps its number in the source
+/// Step: the occurrence a feature carries tells the copies apart.
 pub(super) fn append_transformed_layer(
     target: &mut Document,
     source: &Document,
     layer_index: usize,
     transform: Affine2,
-    source_set_offset: u32,
     source_instance: Option<u32>,
 ) -> Result<BBox> {
     let layer = &source.layers[layer_index];
@@ -50,10 +37,6 @@ pub(super) fn append_transformed_layer(
         let target_set = target.feature_sets.len() as u32;
         target.feature_sets.push(FeatureSet {
             layer: 0,
-            source_set_index: source_set
-                .source_set_index
-                .checked_add(source_set_offset)
-                .context("Panel source feature set index overflow")?,
             spec_refs,
             features: Span::new(target.features.len() as u32, 0),
             bbox: BBox::empty(),
@@ -110,11 +93,6 @@ pub(super) fn append_transformed_layer(
             feature.paths = paths;
             feature.placement_group = target_placement_group;
             feature.source_instance = source_instance;
-            feature.source.set_index = feature
-                .source
-                .set_index
-                .checked_add(source_set_offset)
-                .context("Panel source feature set index overflow")?;
             feature.pin_refs =
                 append_span(&mut target.pin_refs, &source.pin_refs, feature.pin_refs);
             target.push_feature(target_set, feature);

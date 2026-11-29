@@ -9,8 +9,10 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{Context, Result, bail};
-use ipc2581::Ipc2581;
+use anyhow::{Result, bail};
+use pcb_ir::dialects::assembly::LayoutOccurrenceId;
+use pcb_ir::dialects::ipc::{ArtworkScope, Design};
+use pcb_ir::geom::Point;
 
 use crate::pattern::Role;
 
@@ -43,75 +45,67 @@ fn parse_role(name: &str) -> Option<Role> {
 
 /// Extract every board instance's ICT contacts. `sheet_height` is the
 /// panel height used for the Y flip (from [`crate::panel::extract`]).
-pub fn extract_contacts(ipc: &Ipc2581, sheet_height: f64) -> Result<Vec<PanelContact>> {
-    let ecad = ipc.ecad().context("panel has no ECAD section")?;
-    let steps = &ecad.cad_data.steps;
-    let array = pcb_ir::import::ipc2581::primary_step(ipc, steps).context("panel has no step")?;
-
-    // The generator's fixed shape: array step → grid repeat of the board
-    // cell → the cell places the board step at a constant offset.
-    let find = |name: ipc2581::Symbol| steps.iter().find(|step| step.name == name);
-    let mut grid = None;
-    for repeat in &array.step_repeats {
-        let Some(cell) = find(repeat.step_ref) else {
+///
+/// A board instance is one placement of a Step that carries components,
+/// however deep the array nests it and however it turns it; instances count
+/// in the order the layout places them.
+pub fn extract_contacts(design: &Design, sheet_height: f64) -> Result<Vec<PanelContact>> {
+    let roles = bom_roles(design);
+    let mut placed = Vec::new();
+    let mut unknown = 0usize;
+    for occurrence in design.component_occurrences(ArtworkScope::ArrayFlattened)? {
+        if occurrence.id.layout == LayoutOccurrenceId::Root {
+            continue;
+        }
+        let component = &design.components[occurrence.id.component.0 as usize];
+        let Some(refdes) = component.source.ref_des.map(|name| design.resolve(name)) else {
             continue;
         };
-        for inner in &cell.step_repeats {
-            let Some(board_step) = find(inner.step_ref) else {
-                continue;
-            };
-            if !board_step.components.is_empty() {
-                grid = Some((repeat, inner, board_step));
-            }
-        }
+        let Some((ict, path)) = roles.get(refdes) else {
+            // Still a board instance, with nothing to test on this part.
+            placed.push((occurrence.id, None));
+            continue;
+        };
+        let Some(role) = parse_role(ict) else {
+            unknown += 1;
+            placed.push((occurrence.id, None));
+            continue;
+        };
+        let at = occurrence.root_from_component.transform_point(Point::ZERO);
+        placed.push((
+            occurrence.id,
+            Some((refdes, path, role, [at.x, sheet_height - at.y])),
+        ));
     }
-    let Some((grid, offset, board_step)) = grid else {
+    if placed.is_empty() {
         bail!("panel has no repeated board step with components");
-    };
-    if offset.angle.abs() > 1e-6 || grid.angle.abs() > 1e-6 {
-        bail!("rotated board cells are not supported");
-    }
-
-    let roles = bom_roles(ipc);
-    let mut contacts = Vec::new();
-    let mut unknown = 0usize;
-    for j in 0..grid.ny.max(1) {
-        for i in 0..grid.nx.max(1) {
-            let board = j * grid.nx.max(1) + i;
-            for component in &board_step.components {
-                let Some(ref_des) = component.ref_des else {
-                    continue;
-                };
-                let refdes = ipc.resolve(ref_des).to_string();
-                let Some((ict, path)) = roles.get(&refdes) else {
-                    continue;
-                };
-                let Some(role) = parse_role(ict) else {
-                    unknown += 1;
-                    continue;
-                };
-                let x = component.location.x + offset.x + grid.x + i as f64 * grid.dx;
-                let y = component.location.y + offset.y + grid.y + j as f64 * grid.dy;
-                contacts.push(PanelContact {
-                    board,
-                    refdes: refdes.clone(),
-                    path: path.clone(),
-                    role,
-                    xy: [x, sheet_height - y],
-                });
-            }
-        }
     }
     if unknown > 0 {
         eprintln!("warning: skipped {unknown} contacts with unrecognized ict roles");
     }
-    Ok(contacts)
+
+    placed.sort_by_key(|(id, _)| (id.layout, id.component));
+    let mut boards = placed.iter().map(|(id, _)| id.layout).collect::<Vec<_>>();
+    boards.dedup();
+    Ok(placed
+        .into_iter()
+        .filter_map(|(id, contact)| {
+            let (refdes, path, role, xy) = contact?;
+            Some(PanelContact {
+                board: boards.binary_search(&id.layout).ok()? as u32,
+                refdes: refdes.to_owned(),
+                path: path.clone(),
+                role,
+                xy,
+            })
+        })
+        .collect())
 }
 
 /// Designator → (`Ict` role name, zen path) from the BOM.
-fn bom_roles(ipc: &Ipc2581) -> BTreeMap<String, (String, String)> {
+fn bom_roles(design: &Design) -> BTreeMap<String, (String, String)> {
     let mut roles = BTreeMap::new();
-    let Some(bom) = ipc.bom() else {
+    let Some(bom) = design.bom() else {
         return roles;
     };
     for item in &bom.items {
@@ -124,22 +118,22 @@ fn bom_roles(ipc: &Ipc2581) -> BTreeMap<String, (String, String)> {
             let (Some(name), Some(value)) = (textual.name, textual.value) else {
                 continue;
             };
-            let name = ipc.resolve(name);
+            let name = design.resolve(name);
             if name.eq_ignore_ascii_case("ict") {
-                ict = Some(ipc.resolve(value).to_string());
+                ict = Some(design.resolve(value).to_string());
             } else if name.eq_ignore_ascii_case("path") {
-                path = ipc.resolve(value).to_string();
+                path = design.resolve(value).to_string();
             }
         }
         let Some(ict) = ict else { continue };
         for ref_des in item.reference_designators() {
             if !ref_des
                 .package_ref
-                .is_some_and(|package| is_ict_package(ipc.resolve(package)))
+                .is_some_and(|package| is_ict_package(design.resolve(package)))
             {
                 continue;
             }
-            let refdes = ipc.resolve(ref_des.name).to_string();
+            let refdes = design.resolve(ref_des.name).to_string();
             if !refdes.is_empty() {
                 roles.insert(refdes, (ict.clone(), path.clone()));
             }

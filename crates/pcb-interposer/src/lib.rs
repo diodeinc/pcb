@@ -29,6 +29,8 @@ pub mod stitch;
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use pcb_ir::geom::Resolution;
+use pcb_ir::import::ipc2581::import_design;
 
 pub use emit::Layers;
 
@@ -74,9 +76,10 @@ fn build(panel_xml: &Path) -> Result<(panel::Panel, Vec<pattern::Land>, Option<p
     let content = std::fs::read_to_string(panel_xml)
         .with_context(|| format!("read panel {}", panel_xml.display()))?;
     let ipc = ipc2581::Ipc2581::parse(&content).context("parse IPC-2581 panel")?;
-    let panel = panel::extract(&ipc)?;
+    let design = import_design(&ipc, Resolution::default()).context("import IPC-2581 panel")?;
+    let panel = panel::extract(&design)?;
     let lands = pattern::oriented_s13(panel.width, panel.height);
-    let contacts = contacts::extract_contacts(&ipc, panel.height)?;
+    let contacts = contacts::extract_contacts(&design, panel.height)?;
     let plan = if contacts.is_empty() {
         None
     } else {

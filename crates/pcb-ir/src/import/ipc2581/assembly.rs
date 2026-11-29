@@ -15,13 +15,6 @@ impl Design {
             ir::Scope::Board => ArtworkScope::Board,
             ir::Scope::BoardArray => ArtworkScope::ArrayFlattened,
         };
-        let primary_bom = self
-            .content
-            .bom_refs
-            .iter()
-            .find_map(|reference| self.boms.iter().position(|bom| bom.name == *reference))
-            .map(|index| index as u32)
-            .or_else(|| (!self.boms.is_empty()).then_some(0));
         let occurrences = self
             .component_occurrences(artwork_scope)?
             .into_iter()
@@ -79,7 +72,7 @@ impl Design {
                         .collect(),
                 })
                 .collect(),
-            primary_bom,
+            primary_bom: self.primary_bom(),
             boms: self.boms.iter().map(|bom| map_bom(self, bom)).collect(),
             avl: self.avl.as_ref().map(|avl| map_avl(self, avl)),
             packages: self

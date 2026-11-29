@@ -32,6 +32,9 @@ pub struct ManufacturingExportOptions {
 #[derive(Debug, Clone)]
 pub struct ManufacturingPackage {
     pub files: Vec<ManufacturingFile>,
+    /// What the source holds that the files do not carry: what the import
+    /// warned of as a whole, then each layer's own under its file.
+    pub warnings: Vec<String>,
 }
 
 impl ManufacturingPackage {
@@ -53,7 +56,7 @@ pub fn build_manufacturing_package(
     options: &ManufacturingExportOptions,
     resolution: Resolution,
 ) -> Result<ManufacturingPackage> {
-    let mut files = gerber::build_gerber_x2_files(
+    let gerbers = gerber::build_gerber_x2_files(
         imported,
         options.view,
         &gerber::GerberExportOptions {
@@ -61,20 +64,36 @@ pub fn build_manufacturing_package(
             include_auxiliary_layers: options.include_auxiliary_layers,
         },
         resolution,
-    )?
-    .into_iter()
-    .map(|file| ManufacturingFile {
-        filename: file.filename,
-        contents: file.contents,
-    })
-    .collect::<Vec<_>>();
+    )?;
+    // Every layer repeats what the import warned of as a whole.
+    let mut warnings = Vec::new();
+    for diagnostic in imported.global_diagnostics() {
+        if !warnings.contains(&diagnostic.message) {
+            warnings.push(diagnostic.message.clone());
+        }
+    }
+    let shared = warnings.len();
+    for file in &gerbers {
+        for warning in &file.warnings {
+            if !warnings[..shared].contains(warning) {
+                warnings.push(format!("{}: {warning}", file.filename));
+            }
+        }
+    }
+    let mut files = gerbers
+        .into_iter()
+        .map(|file| ManufacturingFile {
+            filename: file.filename,
+            contents: file.contents,
+        })
+        .collect::<Vec<_>>();
     files.extend(super::drill::build_xnc_drill_files_from_design(
         imported,
         options.view,
     )?);
     files.push(build_gerber_job(imported, options.view, &files)?);
 
-    Ok(ManufacturingPackage { files })
+    Ok(ManufacturingPackage { files, warnings })
 }
 
 /// Ucamco Gerber Job revision 2020.08, sections 2.4–2.7:
@@ -350,6 +369,9 @@ pub fn export_manufacturing_package(
     let ipc = ipc::Ipc2581::parse(&content)?;
     let package =
         build_manufacturing_package(&import_design(&ipc, resolution)?, options, resolution)?;
+    for warning in &package.warnings {
+        eprintln!("warning: {warning}");
+    }
     write_manufacturing_package(&package, output)?;
     Ok(package)
 }
@@ -896,6 +918,7 @@ mod tests {
                         contents: "drawing".into(),
                     },
                 ],
+                warnings: Vec::new(),
             };
             write_manufacturing_package(&package, &output).unwrap();
             fs::write(output.join("notes.txt"), "keep me").unwrap();
@@ -947,6 +970,7 @@ mod tests {
                     contents: "M48\nMETRIC\nT01C2.0\n%\nT01\nX3.0Y4.0\nM30\n".to_owned(),
                 },
             ],
+            warnings: Vec::new(),
         };
         let zipped = package.to_zip().unwrap();
         assert_eq!(zipped, package.to_zip().unwrap());

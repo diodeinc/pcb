@@ -88,10 +88,11 @@ fn normalize(file: &Path, output: Option<&Path>, accuracy: GeometryAccuracy) -> 
         .with_context(|| format!("failed to parse Gerber file {}", file.display()))?;
     let normalized = gerberx2::from_artwork::normalize_layer(&gerber, accuracy)
         .with_context(|| format!("failed to normalize Gerber file {}", file.display()))?;
+    warn_of_dropped(file, &normalized.warnings);
     match output {
-        Some(path) => std::fs::write(path, normalized)
+        Some(path) => std::fs::write(path, normalized.gerber)
             .with_context(|| format!("failed to write {}", path.display()))?,
-        None => print!("{normalized}"),
+        None => print!("{}", normalized.gerber),
     }
     Ok(())
 }
@@ -105,6 +106,9 @@ fn compare(
 ) -> Result<()> {
     let reference_geometry = load_geometry(reference, resolution.accuracy)?;
     let candidate_geometry = load_geometry(candidate, resolution.accuracy)?;
+    // A layer compared without what it failed to draw can match by omission.
+    warn_of_dropped(reference, &reference_geometry.diagnostics);
+    warn_of_dropped(candidate, &candidate_geometry.diagnostics);
     let report = pcb_ir::dialects::artwork::compare::compare_documents(
         &reference_geometry,
         &candidate_geometry,
@@ -271,6 +275,12 @@ fn read_fabrication_files(source: &Path) -> Result<Vec<FabricationFile>> {
         files.push(FabricationFile { name, contents });
     }
     Ok(files)
+}
+
+fn warn_of_dropped(file: &Path, diagnostics: &[pcb_ir::geom::Diagnostic]) {
+    for diagnostic in diagnostics {
+        eprintln!("warning: {}: {}", file.display(), diagnostic.message);
+    }
 }
 
 fn load_geometry(

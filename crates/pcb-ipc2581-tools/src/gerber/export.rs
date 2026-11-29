@@ -54,6 +54,8 @@ pub(crate) fn standard_primitives(imported: &Design) -> StandardPrimitives<'_> {
 pub struct GerberX2File {
     pub filename: String,
     pub contents: String,
+    /// What the source layer holds that this image does not carry.
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -135,9 +137,16 @@ pub fn build_gerber_x2_files(
         if plan.role == GerberLayerRole::Profile && layer.objects.is_empty() {
             return Ok(None);
         }
+        let mut warnings = Vec::new();
+        for diagnostic in &artwork.diagnostics {
+            if !warnings.contains(&diagnostic.message) {
+                warnings.push(diagnostic.message.clone());
+            }
+        }
         Ok(Some(GerberX2File {
             filename: plan.filename.clone(),
             contents: write_layer(&layer)?,
+            warnings,
         }))
     };
     #[cfg(not(target_family = "wasm"))]
@@ -748,6 +757,7 @@ fn profile_file(
     Ok(Some(GerberX2File {
         filename: filename.to_string(),
         contents: write_layer(&lower_artwork_layer(artwork, accuracy)?)?,
+        warnings: Vec::new(),
     }))
 }
 
@@ -1722,6 +1732,30 @@ mod tests {
                 gerberx2::GerberX2::parse(contents).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn a_package_warns_of_what_its_gerbers_leave_out() {
+        // One pad images; the other names a primitive the file lacks.
+        let features = format!(
+            r#"<Set net="N1">{}<Pad padstackDefRef="padstack"><Location x="8" y="3"/>
+               <StandardPrimitiveRef id="gone"/></Pad></Set>"#,
+            pads([(2.0, 3.0, "")])
+        );
+        let package =
+            manufacturing_package(&top_copper_board(CIRCLE_1, &features), ArtworkScope::Board);
+        let [warning] = package.warnings.as_slice() else {
+            panic!("{:?}", package.warnings);
+        };
+        assert!(warning.starts_with("F_Cu.gtl: "), "{warning}");
+        assert!(warning.contains("'gone'"), "{warning}");
+
+        let clean = top_copper_board(CIRCLE_1, &format!("<Set>{}</Set>", pads([(2.0, 3.0, "")])));
+        assert!(
+            manufacturing_package(&clean, ArtworkScope::Board)
+                .warnings
+                .is_empty()
+        );
     }
 
     #[test]

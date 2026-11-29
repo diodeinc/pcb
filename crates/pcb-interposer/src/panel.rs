@@ -12,10 +12,12 @@
 //! here is already flipped into the KiCad sheet frame.
 
 use anyhow::{Context, Result, bail};
-use ipc2581::Ipc2581;
-use ipc2581::types::{FiducialKind, LayerFunction, PlatingStatus, PolyStep, SetFeature, Side};
-
-use pcb_ir::import::ipc2581::primary_step;
+use ipc2581::types::{LayerFunction, Side};
+use pcb_ir::dialects::ipc::{
+    ArtworkScope, Design, FeatureKind, FiducialKind, LayerId, PlatingKind, SimpleShape, is_copper,
+    root_step,
+};
+use pcb_ir::geom::{Point, Segment};
 
 use crate::pattern::mate_dims;
 
@@ -52,33 +54,33 @@ pub enum Outline {
     },
 }
 
-/// Extract the panel features from a parsed IPC-2581 file.
-pub fn extract(ipc: &Ipc2581) -> Result<Panel> {
-    let ecad = ipc.ecad().context("panel has no ECAD section")?;
-    let step = primary_step(ipc, &ecad.cad_data.steps).context("panel has no step")?;
+/// Extract the panel features from an imported IPC-2581 file.
+pub fn extract(design: &Design) -> Result<Panel> {
+    let doc = &design.geometry;
+    let (_, step) = root_step(doc).context("panel has no step")?;
     let profile = step
-        .profile
-        .as_ref()
+        .profiles
+        .slice(&doc.profiles)
+        .first()
+        .and_then(|profile| {
+            doc.arena
+                .path_contours(doc.arena.path(profile.outer_path))
+                .into_iter()
+                .next()
+        })
         .context("panel step has no board profile")?;
 
-    // Sheet dimensions from the profile bounding box; the generator anchors
-    // the array at the origin.
-    let begin = profile.polygon.begin();
-    let mut points: Vec<[f64; 2]> = vec![[begin.x, begin.y]];
-    for poly_step in profile.polygon.steps() {
-        match poly_step {
-            PolyStep::Segment(segment) => points.push([segment.point.x, segment.point.y]),
-            PolyStep::Curve(curve) => points.push([curve.point.x, curve.point.y]),
-        }
+    // Sheet dimensions from the profile's bounds; the generator anchors the
+    // array at the origin.
+    let bounds = profile.bbox;
+    if bounds.min.x.abs() > 0.1 || bounds.min.y.abs() > 0.1 {
+        bail!(
+            "panel profile does not start at the origin (found {}, {})",
+            bounds.min.x,
+            bounds.min.y
+        );
     }
-    let (x0, y0, x1, y1) = points.iter().fold(
-        (f64::MAX, f64::MAX, f64::MIN, f64::MIN),
-        |(x0, y0, x1, y1), p| (x0.min(p[0]), y0.min(p[1]), x1.max(p[0]), y1.max(p[1])),
-    );
-    if x0.abs() > 0.1 || y0.abs() > 0.1 {
-        bail!("panel profile does not start at the origin (found {x0}, {y0})");
-    }
-    let (width, height) = (x1, y1);
+    let (width, height) = (bounds.max.x, bounds.max.y);
     // Only standard A-series panels: the fixture plate and its
     // registration are a fixed contract per sheet size.
     let standard = [
@@ -97,97 +99,66 @@ pub fn extract(ipc: &Ipc2581) -> Result<Panel> {
         );
     }
     // Y-up IPC frame → Y-down KiCad frame.
-    let flip = |p: [f64; 2]| [p[0], height - p[1]];
+    let flip = |p: Point| [p.x, height - p.y];
 
     let mut outline = Vec::new();
-    let mut cursor = [begin.x, begin.y];
-    for poly_step in profile.polygon.steps() {
-        match poly_step {
-            PolyStep::Segment(segment) => {
-                let end = [segment.point.x, segment.point.y];
-                outline.push(Outline::Line {
-                    start: flip(cursor),
-                    end: flip(end),
-                });
-                cursor = end;
-            }
-            PolyStep::Curve(curve) => {
-                let end = [curve.point.x, curve.point.y];
-                let center = [curve.center.x, curve.center.y];
-                // Mid point of the sweep in the source frame; a pure Y flip
-                // then carries all three points into the KiCad frame (the
-                // three-point arc needs no direction flag).
-                let a0 = (cursor[1] - center[1]).atan2(cursor[0] - center[0]);
-                let a1 = (end[1] - center[1]).atan2(end[0] - center[0]);
-                let radius =
-                    ((cursor[0] - center[0]).powi(2) + (cursor[1] - center[1]).powi(2)).sqrt();
-                let sweep = if curve.clockwise {
-                    // Decreasing angle in the Y-up frame.
-                    let mut sweep = a1 - a0;
-                    if sweep > -EPS {
-                        sweep -= std::f64::consts::TAU;
-                    }
-                    sweep
+    for segment in profile.segments() {
+        outline.push(match segment {
+            Segment::Line { start, end } => Outline::Line {
+                start: flip(start),
+                end: flip(end),
+            },
+            // Mid point of the sweep in the source frame; a pure Y flip then
+            // carries all three points into the KiCad frame (the three-point
+            // arc needs no direction flag).
+            Segment::Arc(arc) => {
+                let half = arc.sweep_radians() / 2.0;
+                let start = arc.start.angle_from(arc.center);
+                let mid = arc.point_at(if arc.clockwise {
+                    start - half
                 } else {
-                    let mut sweep = a1 - a0;
-                    if sweep < EPS {
-                        sweep += std::f64::consts::TAU;
-                    }
-                    sweep
-                };
-                let am = a0 + sweep / 2.0;
-                let mid = [center[0] + radius * am.cos(), center[1] + radius * am.sin()];
-                outline.push(Outline::Arc {
-                    start: flip(cursor),
-                    mid: flip(mid),
-                    end: flip(end),
+                    start + half
                 });
-                cursor = end;
+                Outline::Arc {
+                    start: flip(arc.start),
+                    mid: flip(mid),
+                    end: flip(arc.end),
+                }
             }
-        }
+            Segment::Ellipse(_) => bail!("panel profile has an elliptical edge"),
+        });
     }
 
-    // Tooling holes and global fiducials from the array step's features.
-    let drill_layers: Vec<_> = ecad
-        .cad_data
-        .layers
-        .iter()
-        .filter(|layer| layer.layer_function == LayerFunction::Drill)
-        .map(|layer| layer.name)
-        .collect();
-    let copper_side = |name: ipc2581::Symbol| -> Option<Side> {
-        ecad.cad_data
-            .layers
-            .iter()
-            .find(|layer| layer.name == name && layer.layer_function == LayerFunction::Conductor)
-            .and_then(|layer| layer.side)
-    };
-
+    // Tooling holes and global fiducials are the array's own features: those
+    // of every Step that frames the boards, wherever the array turns it.
     let mut holes: Vec<([f64; 2], f64)> = Vec::new();
     let mut fids_top = Vec::new();
     let mut fids_bottom = Vec::new();
-    for layer_feature in &step.layer_features {
-        let on_drill = drill_layers.contains(&layer_feature.layer_ref);
-        let side = copper_side(layer_feature.layer_ref);
-        for set in &layer_feature.sets {
-            for feature in set.features.slice(&layer_feature.features) {
-                match feature {
-                    SetFeature::Hole(hole)
-                        if on_drill && hole.plating_status == PlatingStatus::NonPlated =>
-                    {
-                        holes.push((flip([hole.x, hole.y]), hole.diameter));
-                    }
-                    SetFeature::Fiducial(fiducial) if fiducial.kind == FiducialKind::Global => {
-                        let at = flip([fiducial.location.x, fiducial.location.y]);
-                        match side {
-                            Some(Side::Top) => fids_top.push(at),
-                            Some(Side::Bottom) => fids_bottom.push(at),
-                            _ => {}
-                        }
-                    }
-                    _ => {}
-                }
-            }
+    for (index, layer) in design.layer_definitions.iter().enumerate() {
+        let drill = layer.layer_function == LayerFunction::Drill;
+        let fiducials = match layer.side {
+            Some(Side::Top) if is_copper(layer.layer_function) => Some(&mut fids_top),
+            Some(Side::Bottom) if is_copper(layer.layer_function) => Some(&mut fids_bottom),
+            _ => None,
+        };
+        if !drill && fiducials.is_none() {
+            continue;
+        }
+        let layer = design.materialize_layer(LayerId(index as u32), ArtworkScope::ArraySupport)?;
+        let features = layer.features.iter();
+        if let Some(fiducials) = fiducials {
+            fiducials.extend(
+                features
+                    .filter(|feature| feature.fiducial_kind == FiducialKind::Global)
+                    .map(|feature| flip(feature.center)),
+            );
+        } else {
+            holes.extend(features.filter_map(|feature| {
+                let diameter = feature.shape.and_then(SimpleShape::hole_size)?;
+                (feature.kind == FeatureKind::Hole
+                    && feature.intent.plating == PlatingKind::NonPlated)
+                    .then(|| (flip(feature.center), diameter))
+            }));
         }
     }
     if holes.is_empty() {

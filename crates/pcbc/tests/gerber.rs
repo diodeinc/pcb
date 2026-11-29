@@ -31,6 +31,7 @@ fn accuracy_reaches_gerber_normalize_compare_and_render() {
             normalize.stdout,
             gerberx2::from_artwork::normalize_layer(&parsed, resolution.accuracy)
                 .unwrap()
+                .gerber
                 .as_bytes()
         );
 

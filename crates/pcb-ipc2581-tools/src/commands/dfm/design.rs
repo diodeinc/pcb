@@ -46,7 +46,7 @@ use rayon::prelude::*;
 use super::pdk::PartialDepth;
 use crate::layers;
 use pcb_ir::dialects::assembly::{
-    BomReferenceId, ComponentDefinitionId, ComponentOccurrenceId, LayoutOccurrenceId, Population,
+    ComponentDefinitionId, ComponentOccurrenceId, LayoutOccurrenceId, Population,
 };
 use pcb_ir::dialects::ipc::{self, FeatureOccurrenceId, LayerId, feature_occurrence_id};
 use pcb_ir::dialects::physical::{Association, LandId, PhysicalHole};
@@ -311,14 +311,9 @@ impl<'a> Design<'a> {
             })
         };
         let supported_spans = [PartialDepth::Blind, PartialDepth::Buried].map(supports);
-        let primary_bom = if wanted.intersects(Pools::COMPONENTS) {
-            primary_bom(imported)
-        } else {
-            None
-        };
         let needs_terminations = wanted.intersects(Pools::COMPONENT_TERMINATIONS)
             && imported.components.iter().any(|component| {
-                component_is_included(imported, &component.bom_references, primary_bom)
+                component_is_included(imported, component)
                     && component.population == pcb_ir::dialects::assembly::Population::Populate
                     && matches!(
                         component.source.mount_type,
@@ -352,14 +347,7 @@ impl<'a> Design<'a> {
                     web_context_mm,
                     supported_spans,
                 };
-                Self::extract(
-                    source,
-                    step,
-                    placements,
-                    wanted,
-                    primary_bom,
-                    terminations.as_ref(),
-                )
+                Self::extract(source, step, placements, wanted, terminations.as_ref())
             })
             .collect::<Vec<_>>();
         // Only copper within a rule's limit of a line is ever measured to it.
@@ -478,7 +466,6 @@ impl<'a> Design<'a> {
         step: u32,
         placements: Vec<LayoutOccurrenceId>,
         wanted: Pools,
-        assembly_bom: Option<usize>,
         terminations: Option<&Result<HashSet<ComponentOccurrenceId>, String>>,
     ) -> Self {
         let Source {
@@ -597,7 +584,6 @@ impl<'a> Design<'a> {
                     imported,
                     step,
                     &placements,
-                    assembly_bom,
                     terminations.and_then(|result| result.as_ref().ok()),
                 ))
             },
@@ -791,7 +777,6 @@ fn collect_assembly_components(
     imported: &ipc::Design,
     step: u32,
     placements: &[LayoutOccurrenceId],
-    primary_bom: Option<usize>,
     terminations: Option<&HashSet<ComponentOccurrenceId>>,
 ) -> Vec<AssemblyComponent> {
     imported
@@ -800,7 +785,7 @@ fn collect_assembly_components(
         .enumerate()
         .filter(|(_, component)| component.step == step)
         .map(|(index, component)| {
-            let included = component_is_included(imported, &component.bom_references, primary_bom);
+            let included = component_is_included(imported, component);
             let component_id = ComponentDefinitionId(index as u32);
             let terminated_placements = terminations
                 .into_iter()
@@ -846,27 +831,10 @@ fn collect_assembly_components(
         .collect()
 }
 
-fn primary_bom(imported: &ipc::Design) -> Option<usize> {
-    imported
-        .content
-        .bom_refs
-        .iter()
-        .find_map(|reference| imported.boms.iter().position(|bom| bom.name == *reference))
-}
-
-fn component_is_included(
-    imported: &ipc::Design,
-    references: &[BomReferenceId],
-    primary_bom: Option<usize>,
-) -> bool {
-    !primary_bom
-        .and_then(|primary| {
-            references
-                .iter()
-                .find(|reference| reference.bom as usize == primary)
-        })
-        .or_else(|| references.first())
-        .and_then(|reference| imported.bom_item(*reference))
+fn component_is_included(imported: &ipc::Design, component: &ipc::ComponentDefinition) -> bool {
+    !imported
+        .preferred_bom_reference(component)
+        .and_then(|reference| imported.bom_item(reference))
         .is_some_and(|item| item.category == Some(ipc2581::types::BomCategory::Document))
 }
 

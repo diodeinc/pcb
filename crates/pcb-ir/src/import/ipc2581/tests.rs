@@ -1272,9 +1272,10 @@ fn extracts_panel_and_repeated_layer_instances() {
             .collect::<Vec<_>>(),
         [
             (Point::new(40.0, 5.0), 0),
-            (Point::new(12.0, 23.0), 1),
-            (Point::new(27.0, 23.0), 2)
-        ]
+            (Point::new(12.0, 23.0), 0),
+            (Point::new(27.0, 23.0), 0)
+        ],
+        "each copy keeps the Set number it has in its own Step"
     );
     assert_eq!(layer.bbox.min, Point::new(11.5, 4.5));
     assert_eq!(layer.bbox.max, Point::new(40.5, 23.5));
@@ -2038,7 +2039,7 @@ fn repeated_panel_traces_keep_distinct_source_sets_after_processing() {
     assert_eq!(traces.len(), 2);
     assert!(traces.iter().all(|feature| feature.paths.count > 0));
     assert_eq!(traces[0].source.set_index, 0);
-    assert_eq!(traces[1].source.set_index, 1);
+    assert_eq!(traces[1].source.set_index, 0);
     assert_eq!(traces[0].source_instance, Some(0));
     assert_eq!(traces[1].source_instance, Some(1));
     let first = feature_occurrence_id(traces[0]).unwrap();

@@ -151,7 +151,7 @@ pub fn lower_layer_to_artwork_objects_with<LayerMeta, ObjectMeta: Default>(
             objects: block.objects.into_iter().map(attach).collect(),
             bbox: block.bbox,
         }));
-    out.diagnostics.extend(doc.diagnostics.clone());
+    out.diagnostics.extend_from_slice(&doc.diagnostics);
     objects.into_iter().map(attach).collect()
 }
 

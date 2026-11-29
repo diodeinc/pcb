@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use ipc2581::types::ecad::{Datum, Layer, StepRepeat, StepType};
 use ipc2581::{Interner, Symbol};
 
-use super::materialize::{append_transformed_layer, source_layer_set_span};
+use super::materialize::append_transformed_layer;
 use super::{
     ArtworkScope, Document, Feature, FlippedRotationDefect, LayoutStepKind, StepProfile,
     StepProfileCutout, layer_role, side_for_layer,
@@ -173,17 +173,41 @@ impl StepOccurrence {
     }
 }
 
+/// The BOM a design is built to: the first its Content names, else the first
+/// it carries.
+pub(crate) fn primary_bom(
+    content: &ipc2581::types::Content,
+    boms: &[ipc2581::types::Bom],
+) -> Option<u32> {
+    content
+        .bom_refs
+        .iter()
+        .find_map(|reference| boms.iter().position(|bom| bom.name == *reference))
+        .or((!boms.is_empty()).then_some(0))
+        .map(|index| index as u32)
+}
+
 impl Design {
     pub fn resolve(&self, symbol: Symbol) -> &str {
         self.strings.resolve(symbol)
     }
 
+    /// The BOM the design is built to.
     pub fn bom(&self) -> Option<&ipc2581::types::Bom> {
-        self.content
-            .bom_refs
-            .iter()
-            .find_map(|reference| self.boms.iter().find(|bom| bom.name == *reference))
-            .or_else(|| self.boms.first())
+        self.boms.get(self.primary_bom()? as usize)
+    }
+
+    pub fn primary_bom(&self) -> Option<u32> {
+        primary_bom(&self.content, &self.boms)
+    }
+
+    /// The BOM reference that speaks for a component: its entry in the
+    /// primary BOM, else its first.
+    pub fn preferred_bom_reference(
+        &self,
+        component: &ComponentDefinition,
+    ) -> Option<BomReferenceId> {
+        BomReferenceId::preferred(&component.bom_references, self.primary_bom())
     }
 
     pub fn resolve_enterprise(&self, enterprise_ref: Symbol) -> Option<&str> {
@@ -201,6 +225,12 @@ impl Design {
 
     pub fn layer_definition(&self, layer: LayerId) -> Option<&Layer> {
         self.layer_definitions.get(layer.0 as usize)
+    }
+
+    /// What the import warned of outside any one layer. Every layer this
+    /// design materializes repeats these before its own.
+    pub fn global_diagnostics(&self) -> &[crate::geom::Diagnostic] {
+        self.global_diagnostics.slice(&self.geometry.diagnostics)
     }
 
     /// Global diagnostics and diagnostics from any Step on this layer.
@@ -520,26 +550,20 @@ impl Design {
         target.spec_items = self.geometry.spec_items.clone();
 
         let mut bbox = BBox::empty();
-        let mut source_set_offset = 0;
         for occurrence in occurrences {
+            if !held(occurrence.layout) {
+                continue;
+            }
             let Some(step_layer) = self.step_layer(occurrence.step, layer) else {
                 continue;
             };
-            let source_layer = step_layer.document_layer as usize;
-            if held(occurrence.layout) {
-                bbox = bbox.union(append_transformed_layer(
-                    &mut target,
-                    &self.geometry,
-                    source_layer,
-                    occurrence.root_from_step,
-                    source_set_offset,
-                    occurrence.layout.source_instance(),
-                )?);
-            }
-            // Sets are numbered across every occurrence, held or not.
-            source_set_offset = source_set_offset
-                .checked_add(source_layer_set_span(&self.geometry, source_layer)?)
-                .context("layout contains too many source feature sets")?;
+            bbox = bbox.union(append_transformed_layer(
+                &mut target,
+                &self.geometry,
+                step_layer.document_layer as usize,
+                occurrence.root_from_step,
+                occurrence.layout.source_instance(),
+            )?);
         }
         let spec_refs = target.push_spec_refs(&definition.spec_refs);
         target.layers.push(super::Layer {

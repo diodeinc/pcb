@@ -56,10 +56,24 @@ pub type ArtworkDocument = pcb_ir::dialects::artwork::Document<LayerAttributes, 
 /// carry its X2 attributes across, and lower it back to idiomatic Gerber.
 /// Standard source flashes survive as flashes, non-standard flashes become
 /// regions, and step-repeats remain step-repeats; block instances are expanded.
-pub fn normalize_layer(gerber: &crate::GerberX2, accuracy: GeometryAccuracy) -> Result<String> {
+pub fn normalize_layer(
+    gerber: &crate::GerberX2,
+    accuracy: GeometryAccuracy,
+) -> Result<NormalizedLayer> {
     let annotated =
         annotate_for_export(gerber, crate::geometry::extract_document(gerber, accuracy)?);
-    crate::write_layer(&lower_artwork_layer(&annotated, accuracy)?)
+    Ok(NormalizedLayer {
+        gerber: crate::write_layer(&lower_artwork_layer(&annotated, accuracy)?)?,
+        warnings: annotated.diagnostics,
+    })
+}
+
+/// A layer written back as Gerber, with what its source drew that the
+/// rewrite does not.
+#[derive(Debug, Clone)]
+pub struct NormalizedLayer {
+    pub gerber: String,
+    pub warnings: Vec<pcb_ir::geom::Diagnostic>,
 }
 
 /// Convert an extracted layer's interned Gerber metadata into the resolved
@@ -1270,7 +1284,8 @@ mod tests {
             &crate::GerberX2::parse(source).unwrap(),
             GeometryAccuracy::default(),
         )
-        .unwrap();
+        .unwrap()
+        .gerber;
         assert!(
             normalized.contains("%TO.N,\\u00B5C\\u005CRST*%"),
             "{normalized}"

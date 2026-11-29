@@ -78,6 +78,8 @@ pub fn import_design(ipc: &Ipc2581, resolution: Resolution) -> Result<Design> {
     }
 
     let flipped_rotation_defect = FlippedRotationDefect::of(ipc);
+    let bom_references = bom_references_by_designator(ipc.boms());
+    let primary_bom = crate::dialects::ipc::design::primary_bom(ipc.content(), ipc.boms());
     let mut components = Vec::new();
     for (step, &step_id) in ecad.cad_data.steps.iter().zip(&step_ids) {
         for (source_index, component) in step.components.iter().enumerate() {
@@ -104,11 +106,23 @@ pub fn import_design(ipc: &Ipc2581, resolution: Resolution) -> Result<Design> {
                     .or(candidates.first())
                     .copied()
             });
+            // A BOM that lists Steps speaks only for those.
             let bom_references = component
                 .ref_des
-                .map(|reference| component_bom_references(ipc, step.name, reference))
-                .unwrap_or_default();
-            let population = population_state(ipc.boms(), &bom_references);
+                .and_then(|reference| bom_references.get(&reference))
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|reference| {
+                    ipc.boms()[reference.bom as usize]
+                        .header
+                        .as_ref()
+                        .is_none_or(|header| {
+                            header.step_refs.is_empty() || header.step_refs.contains(&step.name)
+                        })
+                })
+                .collect::<Vec<_>>();
+            let population = population_state(ipc.boms(), &bom_references, primary_bom);
             components.push(ComponentDefinition {
                 step: step_id,
                 source_index: source_index as u32,
@@ -165,42 +179,41 @@ pub fn import_design(ipc: &Ipc2581, resolution: Resolution) -> Result<Design> {
     })
 }
 
-pub(super) fn component_bom_references(
-    ipc: &Ipc2581,
-    source_step: Symbol,
-    component: Symbol,
-) -> Vec<BomReferenceId> {
-    let mut matches = Vec::new();
-    for (bom_index, bom) in ipc.boms().iter().enumerate() {
-        if bom.header.as_ref().is_some_and(|header| {
-            !header.step_refs.is_empty() && !header.step_refs.contains(&source_step)
-        }) {
-            continue;
-        }
+/// Every BOM reference designator by name, in BOM order.
+fn bom_references_by_designator(
+    boms: &[ipc2581::types::Bom],
+) -> HashMap<Symbol, Vec<BomReferenceId>> {
+    let mut references = HashMap::<Symbol, Vec<BomReferenceId>>::new();
+    for (bom_index, bom) in boms.iter().enumerate() {
         for (item_index, item) in bom.items.iter().enumerate() {
             for (designator_index, designator) in item.designators.iter().enumerate() {
-                let ipc2581::types::BomDesignator::Reference(reference) = designator else {
-                    continue;
-                };
-                if reference.name == component {
-                    matches.push(BomReferenceId {
-                        bom: bom_index as u32,
-                        item: item_index as u32,
-                        designator: designator_index as u32,
-                    });
+                if let ipc2581::types::BomDesignator::Reference(reference) = designator {
+                    references
+                        .entry(reference.name)
+                        .or_default()
+                        .push(BomReferenceId {
+                            bom: bom_index as u32,
+                            item: item_index as u32,
+                            designator: designator_index as u32,
+                        });
                 }
             }
         }
     }
-    matches
+    references
 }
 
-pub(super) fn population_state(
+/// A component's population in the BOM that speaks for it. Other BOMs
+/// populate other variants; only that BOM disagreeing with itself conflicts.
+fn population_state(
     boms: &[ipc2581::types::Bom],
     references: &[BomReferenceId],
+    primary_bom: Option<u32>,
 ) -> Population {
+    let preferred = BomReferenceId::preferred(references, primary_bom);
     references
         .iter()
+        .filter(|id| Some(id.bom) == preferred.map(|preferred| preferred.bom))
         .filter_map(|id| bom_reference(boms, *id)?.populate)
         .map(|populate| {
             if populate {
