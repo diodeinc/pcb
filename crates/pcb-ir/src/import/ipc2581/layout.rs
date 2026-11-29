@@ -41,6 +41,8 @@ pub fn extract_layout(ipc: &Ipc2581) -> Result<GeometryDocument> {
             };
             let steps = &ecad.cad_data.steps;
             append_layout_repeats(&mut doc, ipc, steps, parent, &mut vec![step.name])?;
+        } else {
+            warn_unexpanded_repeats(&mut doc, ipc, step);
         }
     }
     if ipc.resolve(step.name) == FAB_PANEL_STEP_NAME
@@ -51,6 +53,16 @@ pub fn extract_layout(ipc: &Ipc2581) -> Result<GeometryDocument> {
     populate_ipc_specs(&mut doc, ipc, &ecad.cad_header.specs);
     crate::dialects::ipc::process::normalize_bounds(&mut doc);
     Ok(doc)
+}
+
+/// Only a panel places other Steps; any other Step's repeats place nothing.
+fn warn_unexpanded_repeats(doc: &mut GeometryDocument, ipc: &Ipc2581, step: &Step) {
+    if !step.step_repeats.is_empty() {
+        doc.warn(format!(
+            "Ignoring the StepRepeats of Step '{}': it is not a panel",
+            ipc.resolve(step.name)
+        ));
+    }
 }
 
 /// Placement of one StepRepeat instance in its parent step, given the
@@ -165,6 +177,8 @@ pub(super) fn append_layout_repeats(
                 });
                 if layout_step_kind(source_step) == LayoutStepKind::Panel {
                     pending_panel_instances.push((source_step, transform, layout_instance));
+                } else if (ix, iy) == (0, 0) {
+                    warn_unexpanded_repeats(doc, ipc, source_step);
                 }
             }
         }

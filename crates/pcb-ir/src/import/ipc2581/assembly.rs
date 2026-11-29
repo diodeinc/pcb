@@ -129,7 +129,7 @@ fn map_component(
         weight: source.weight,
         height: source.height,
         standoff: source.standoff,
-        source_transform: source.xform.map(map_transform),
+        face_up: source.xform.is_some_and(|xform| xform.face_up),
         local_from_component: component.local_from_component,
         nonstandard_attributes: source
             .nonstandard_attributes

@@ -363,8 +363,9 @@ pub(super) fn lower_user_shape(
         UserShapeType::Outline(outline) => {
             void = lower_outline_polygon(context, doc, outline, transform);
         }
-        // Text without explicit glyph geometry cannot be imaged here.
-        UserShapeType::Text(_) => {}
+        UserShapeType::Text(_) => {
+            doc.warn("Skipping user primitive text without glyph geometry");
+        }
         UserShapeType::UserPrimitive(primitive) => {
             lower_user_primitive(context, doc, primitive, transform)?;
         }

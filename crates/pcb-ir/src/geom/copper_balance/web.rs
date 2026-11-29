@@ -549,6 +549,10 @@ impl<'a> WebBuilder<'a> {
                     .push(edge.width_um);
             }
         }
+        // Sums and ring order must not follow the map's iteration order,
+        // which differs between targets.
+        let mut site_widths = site_widths.into_iter().collect::<Vec<_>>();
+        site_widths.sort_unstable_by_key(|(site, _)| (site.column, site.row));
         let mut deep_cells = FxHashMap::default();
         let mut deep_area_mm2 = 0.0;
         for (site, widths) in &site_widths {
@@ -674,14 +678,19 @@ impl<'a> WebBuilder<'a> {
             return Ok(rim_union.area());
         }
         let hex = hex_offsets(self.lattice.pitch_mm / SQRT_3);
-        let border_polys: Vec<Vec<[f64; 2]>> = deep_cells
+        let mut border = deep_cells
             .keys()
-            .filter(|&&site| {
+            .copied()
+            .filter(|&site| {
                 hex_neighbors(site)
                     .iter()
                     .any(|n| !deep_cells.contains_key(n))
             })
-            .map(|&site| {
+            .collect::<Vec<_>>();
+        border.sort_unstable_by_key(|site| (site.column, site.row));
+        let border_polys: Vec<Vec<[f64; 2]>> = border
+            .into_iter()
+            .map(|site| {
                 let c = self.lattice.center(site);
                 hex.iter().map(|&o| [c.x + o.x, c.y + o.y]).collect()
             })

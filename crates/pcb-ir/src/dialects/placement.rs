@@ -147,9 +147,7 @@ pub fn lower_single_board(source: &assembly::Document) -> Result<Document> {
             at: placement.at,
             rotation_degrees: placement.rotation_degrees,
             mirror: placement.mirror,
-            face_up: component
-                .source_transform
-                .is_some_and(|transform| transform.face_up),
+            face_up: component.face_up,
             scale: placement.scale,
             population: occurrence.population,
         });

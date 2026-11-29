@@ -23,17 +23,6 @@ pub fn isolated_via_lands(
     design: &ImportedDesign,
     resolution: Resolution,
 ) -> Result<BTreeSet<FeatureDefinitionId>> {
-    ensure!(
-        design
-            .layer_definitions
-            .iter()
-            .enumerate()
-            .all(|(i, layer)| {
-                !(is_copper(layer.layer_function) || layer.layer_function.is_fabrication())
-                    || !design.has_layer_diagnostics(LayerId(i as u32))
-            }),
-        "Cannot prove via isolation: import has geometry diagnostics"
-    );
     let layout = &design.geometry.layout;
     let root =
         layout.steps[layout.root_step.context("Missing layout root")? as usize].source_step_ref;
@@ -55,6 +44,17 @@ pub fn isolated_via_lands(
                 placed.contains(&step.name) && (step.step_repeats.is_empty() || step.is_panel())
             }),
         "Cannot prove via isolation: layout has additional roots, unplaced Steps, or unexpanded repeats"
+    );
+    ensure!(
+        design
+            .layer_definitions
+            .iter()
+            .enumerate()
+            .all(|(i, layer)| {
+                !(is_copper(layer.layer_function) || layer.layer_function.is_fabrication())
+                    || !design.has_layer_diagnostics(LayerId(i as u32))
+            }),
+        "Cannot prove via isolation: import has geometry diagnostics"
     );
     let order = physical_stackup_layers(&design.stackups, &design.layer_definitions)?
         .context("Via cleanup requires an explicit physical stackup")?;

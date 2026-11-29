@@ -122,7 +122,8 @@ pub struct ComponentDefinition {
     pub weight: Option<f64>,
     pub height: Option<f64>,
     pub standoff: Option<f64>,
-    pub source_transform: Option<Transform>,
+    /// Whether the source places the component face up.
+    pub face_up: bool,
     pub local_from_component: Affine2,
     pub nonstandard_attributes: Vec<Attribute>,
     pub slot_cavity_ref: Option<String>,

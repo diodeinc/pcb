@@ -172,6 +172,7 @@ pub(super) fn append_step_layer(
     });
 
     let mut layer_bbox = BBox::empty();
+    let (mut warned_hole, mut warned_slot) = (false, false);
     let layer_polarity = map_polarity(layer.polarity.unwrap_or(Polarity::Positive));
     if layer_polarity == GeometryPolarity::Clear {
         push_negative_layer_plane(doc, layer_index, step, layer, &mut layer_bbox);
@@ -209,6 +210,25 @@ pub(super) fn append_step_layer(
 
             let set_features = set.features.slice(&layer_feature.features);
             for (feature_index, set_feature) in set_features.iter().enumerate() {
+                // The pass below images holes on DRILL layers and slots on
+                // fabrication layers; anywhere else they have no image.
+                let unplaced = match set_feature {
+                    SetFeature::Hole(_) if layer.layer_function != LayerFunction::Drill => {
+                        Some(("hole", &mut warned_hole))
+                    }
+                    SetFeature::Slot(_) if !layer.layer_function.is_fabrication() => {
+                        Some(("slot", &mut warned_slot))
+                    }
+                    _ => None,
+                };
+                if let Some((kind, warned)) = unplaced
+                    && !std::mem::replace(warned, true)
+                {
+                    doc.warn(format!(
+                        "Skipping every {kind} on layer '{layer_name}': a {:?} layer does not make one",
+                        layer.layer_function
+                    ));
+                }
                 let source = SourceRef {
                     set_index: set_index as u32,
                     feature_index: feature_index as u32,
@@ -884,7 +904,7 @@ pub(super) fn extract_fiducial(
     take_pushed_paths(doc, &mut feature, path_start);
     feature.shape = match primitive {
         StandardPrimitive::Circle(circle) => Some(SimpleShape::Circle {
-            diameter: circle.shape.diameter * placement.xform.scale,
+            diameter: circle.shape.diameter * placement.xform.scale.abs(),
         }),
         _ => None,
     };
@@ -1106,7 +1126,7 @@ pub(super) fn extract_hole(
 ) -> GeometryFeature {
     let placement = ipc_placement(Point::new(hole.x, hole.y), hole.xform);
     let path_start = doc.arena.paths.len() as u32;
-    let size = hole.diameter * placement.xform.scale;
+    let size = hole.diameter * placement.xform.scale.abs();
     let (outline, shape) = match hole.shape {
         IpcHoleShape::Circle => (
             shapes::ellipse(hole.diameter, hole.diameter),
@@ -1149,8 +1169,8 @@ pub(super) fn extract_slot(
         SlotShape::Primitive(primitive) => {
             if let StandardPrimitive::Oval(oval) = primitive {
                 shape = Some(SimpleShape::Oval {
-                    width: oval.shape.size.width * placement.xform.scale,
-                    height: oval.shape.size.height * placement.xform.scale,
+                    width: oval.shape.size.width * placement.xform.scale.abs(),
+                    height: oval.shape.size.height * placement.xform.scale.abs(),
                 });
             }
             let _ = lower_standard_primitive(context, doc, primitive, placement.transform)?;
