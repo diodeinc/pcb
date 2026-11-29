@@ -129,7 +129,8 @@ fn colon_paths_preserve_existing_board_and_repeat_sync() -> Result<()> {
     assert!(checked.diagnostics.is_empty(), "{checked:?}");
 
     // Rewrite the board the way older syncs stored it: paths truncated after their last colon.
-    let board = pcb_sexpr::parse(&original)?;
+    let arena = pcb_sexpr::Arena::new();
+    let board = arena.parse(&original)?;
     let mut patches = pcb_sexpr::PatchSet::default();
     let mut links = HashMap::new();
     board.walk_strings(|value, span, ctx| {

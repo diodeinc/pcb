@@ -29,7 +29,7 @@ pub mod scan;
 use std::borrow::Cow;
 use std::fmt;
 
-pub use arena::{Arena, Node, NodeKind};
+pub use arena::{Arena, Node, NodeKind, NodeWalkCtx};
 
 /// Find a direct child list `(name ...)` within a list of [`Sexpr`] nodes.
 pub fn find_child_list<'a>(items: &'a [Sexpr], name: &str) -> Option<&'a [Sexpr]> {
@@ -526,29 +526,26 @@ struct Tree;
 impl<'s> parser::Sink<'s> for Tree {
     type Node = Sexpr;
 
-    fn symbol(&mut self, start: u32, text: &'s str) -> Sexpr {
+    #[inline]
+    fn atom(&mut self, start: u32, text: &'s str) -> Sexpr {
         let span = Span::new(start as usize, start as usize + text.len());
-        Sexpr::with_span(SexprKind::Symbol(text.to_owned()), span)
-    }
-
-    fn number(
-        &mut self,
-        start: u32,
-        text: &'s str,
-        number: parser::Number,
-        canonical: bool,
-    ) -> Sexpr {
-        let kind = match number {
-            parser::Number::Int(n) => SexprKind::Int(n),
-            parser::Number::F64(f) => SexprKind::F64(f),
-        };
-        Sexpr {
-            kind,
-            span: Span::new(start as usize, start as usize + text.len()),
-            raw_atom: (!canonical).then(|| text.into()),
+        match parser::parse_number(text) {
+            None => Sexpr::with_span(SexprKind::Symbol(text.to_owned()), span),
+            Some((number, canonical)) => {
+                let kind = match number {
+                    parser::Number::Int(n) => SexprKind::Int(n),
+                    parser::Number::F64(f) => SexprKind::F64(f),
+                };
+                Sexpr {
+                    kind,
+                    span,
+                    raw_atom: (!canonical).then(|| text.into()),
+                }
+            }
         }
     }
 
+    #[inline]
     fn string(&mut self, start: u32, end: u32, text: &'s str, unescaped: Option<&str>) -> Sexpr {
         let span = Span::new(start as usize, end as usize);
         Sexpr::with_span(
@@ -557,9 +554,10 @@ impl<'s> parser::Sink<'s> for Tree {
         )
     }
 
+    #[inline]
     fn list(&mut self, start: u32, end: u32, pending: &mut Vec<Sexpr>, first: usize) -> Sexpr {
         let span = Span::new(start as usize, end as usize);
-        Sexpr::with_span(SexprKind::List(pending.drain(first..).collect()), span)
+        Sexpr::with_span(SexprKind::List(pending.split_off(first)), span)
     }
 }
 
@@ -641,6 +639,37 @@ impl PatchSet {
         self.patches.len()
     }
 
+    fn sorted_patches(&self, source_len: usize) -> Vec<&Patch> {
+        let mut sorted: Vec<&Patch> = self.patches.iter().collect();
+        sorted.sort_by_key(|p| p.span.start);
+        debug_assert!(
+            sorted
+                .windows(2)
+                .all(|w| w[0].span.end <= w[1].span.start && w[1].span.end <= source_len)
+        );
+        sorted
+    }
+
+    /// Apply all patches to `source`, returning the patched string directly.
+    pub fn apply(&self, source: &str) -> String {
+        if self.patches.is_empty() {
+            return source.to_owned();
+        }
+        let mut out = String::with_capacity(source.len());
+        let mut cursor = 0;
+        for patch in self.sorted_patches(source.len()) {
+            if patch.span.start > cursor {
+                out.push_str(&source[cursor..patch.span.start]);
+            }
+            out.push_str(&patch.new_text);
+            cursor = patch.span.end;
+        }
+        if cursor < source.len() {
+            out.push_str(&source[cursor..]);
+        }
+        out
+    }
+
     /// Write the patched source to a writer.
     ///
     /// This is the most efficient method - it streams patches in a single forward
@@ -650,34 +679,17 @@ impl PatchSet {
         if self.patches.is_empty() {
             return writer.write_all(source.as_bytes());
         }
-
-        // Sort patches by start offset (ascending), using references to avoid cloning
-        let mut sorted: Vec<&Patch> = self.patches.iter().collect();
-        sorted.sort_by_key(|p| p.span.start);
-
-        // Validate patches are non-overlapping and in bounds
-        debug_assert!(
-            sorted
-                .windows(2)
-                .all(|w| { w[0].span.end <= w[1].span.start && w[1].span.end <= source.len() })
-        );
-
         let mut cursor = 0;
-        for patch in sorted {
-            // Write text before this patch
+        for patch in self.sorted_patches(source.len()) {
             if patch.span.start > cursor {
                 writer.write_all(&source.as_bytes()[cursor..patch.span.start])?;
             }
-            // Write replacement
             writer.write_all(patch.new_text.as_bytes())?;
             cursor = patch.span.end;
         }
-
-        // Write remaining tail
         if cursor < source.len() {
             writer.write_all(&source.as_bytes()[cursor..])?;
         }
-
         Ok(())
     }
 }

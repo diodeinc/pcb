@@ -4,24 +4,41 @@
 //! per line, quoted strings, numbers trimmed to at most six decimals — so
 //! generated boards diff cleanly against pcbnew re-saves.
 
+use std::fmt::Write as _;
+
 use super::{At, Document, Graphic, LayerKind, Mount, Pad, PadKind, PadShape, ZoneConnect};
 use crate::geom::Point;
 
 /// Render the document as complete `.kicad_pcb` text.
 pub fn write(document: &Document) -> String {
-    let mut w = Writer::default();
+    let est_cap = 2048
+        + document.footprints.len() * 512
+        + document
+            .raw_footprints
+            .iter()
+            .map(String::len)
+            .sum::<usize>()
+        + document.segments.len() * 192
+        + document.arcs.len() * 224
+        + document.vias.len() * 176
+        + document
+            .zones
+            .iter()
+            .map(|z| 400 + z.polygon.len() * 28)
+            .sum::<usize>()
+        + document.graphics.len() * 192;
+    let mut w = Writer::with_capacity(est_cap);
     w.open("kicad_pcb");
-    w.line(&format!("(version {})", document.version));
-    w.line(&format!("(generator {})", quote(&document.generator)));
-    w.line(&format!(
-        "(generator_version {})",
-        quote(&document.generator_version)
-    ));
+    w.begin_line("(version ");
+    let _ = write!(w.out, "{}", document.version);
+    w.end_line(")");
+    w.quoted_line("generator", &document.generator);
+    w.quoted_line("generator_version", &document.generator_version);
     w.open("general");
-    w.line(&format!("(thickness {})", num(document.thickness_mm)));
+    w.num_line("thickness", document.thickness_mm);
     w.line("(legacy_teardrops no)");
     w.close();
-    w.line(&format!("(paper {})", quote(&document.paper)));
+    w.quoted_line("paper", &document.paper);
 
     w.open("layers");
     for layer in &document.layers {
@@ -32,13 +49,16 @@ pub fn write(document: &Document) -> String {
             LayerKind::Jumper => "jumper",
             LayerKind::User => "user",
         };
-        let mut entry = format!("({} {} {kind}", layer.ordinal, quote(&layer.canonical));
+        w.indent();
+        let _ = write!(w.out, "({} ", layer.ordinal);
+        write_quoted(&mut w.out, &layer.canonical);
+        w.out.push(' ');
+        w.out.push_str(kind);
         if let Some(user_name) = &layer.user_name {
-            entry.push(' ');
-            entry.push_str(&quote(user_name));
+            w.out.push(' ');
+            write_quoted(&mut w.out, user_name);
         }
-        entry.push(')');
-        w.line(&entry);
+        w.out.push_str(")\n");
     }
     w.close();
 
@@ -46,39 +66,39 @@ pub fn write(document: &Document) -> String {
     if let Some(stackup) = &document.setup.stackup {
         w.open("stackup");
         for layer in &stackup.layers {
-            w.open_with("layer", &quote(&layer.name));
-            w.line(&format!("(type {})", quote(&layer.kind)));
+            w.open_quoted("layer", &layer.name);
+            w.quoted_line("type", &layer.kind);
             if let Some(color) = &layer.color {
-                w.line(&format!("(color {})", quote(color)));
+                w.quoted_line("color", color);
             }
             if let Some(thickness) = layer.thickness {
-                w.line(&format!("(thickness {})", num(thickness)));
+                w.num_line("thickness", thickness);
             }
             if let Some(material) = &layer.material {
-                w.line(&format!("(material {})", quote(material)));
+                w.quoted_line("material", material);
             }
             if let Some(epsilon_r) = layer.epsilon_r {
-                w.line(&format!("(epsilon_r {})", num(epsilon_r)));
+                w.num_line("epsilon_r", epsilon_r);
             }
             if let Some(loss_tangent) = layer.loss_tangent {
-                w.line(&format!("(loss_tangent {})", num(loss_tangent)));
+                w.num_line("loss_tangent", loss_tangent);
             }
             w.close();
         }
         if let Some(finish) = &stackup.copper_finish {
-            w.line(&format!("(copper_finish {})", quote(finish)));
+            w.quoted_line("copper_finish", finish);
         }
         w.line("(dielectric_constraints no)");
         w.close();
     }
-    w.line(&format!(
-        "(pad_to_mask_clearance {})",
-        num(document.setup.pad_to_mask_clearance)
-    ));
-    w.line(&format!(
-        "(allow_soldermask_bridges_in_footprints {})",
-        yes_no(document.setup.allow_soldermask_bridges_in_footprints)
-    ));
+    w.num_line(
+        "pad_to_mask_clearance",
+        document.setup.pad_to_mask_clearance,
+    );
+    w.sym_line(
+        "allow_soldermask_bridges_in_footprints",
+        yes_no(document.setup.allow_soldermask_bridges_in_footprints),
+    );
     w.close();
 
     for footprint in &document.footprints {
@@ -92,37 +112,37 @@ pub fn write(document: &Document) -> String {
     }
     for segment in &document.segments {
         w.open("segment");
-        w.line(&format!("(start {})", xy(segment.start)));
-        w.line(&format!("(end {})", xy(segment.end)));
-        w.line(&format!("(width {})", num(segment.width)));
-        w.line(&format!("(layer {})", quote(&segment.layer)));
-        w.line(&net(document, segment.net));
-        w.line(&format!("(uuid {})", quote(&segment.uuid)));
+        w.xy_line("start", segment.start);
+        w.xy_line("end", segment.end);
+        w.num_line("width", segment.width);
+        w.quoted_line("layer", &segment.layer);
+        w.net_line(document, segment.net);
+        w.quoted_line("uuid", &segment.uuid);
         w.close();
     }
     for arc in &document.arcs {
         w.open("arc");
-        w.line(&format!("(start {})", xy(arc.start)));
-        w.line(&format!("(mid {})", xy(arc.mid)));
-        w.line(&format!("(end {})", xy(arc.end)));
-        w.line(&format!("(width {})", num(arc.width)));
-        w.line(&format!("(layer {})", quote(&arc.layer)));
-        w.line(&net(document, arc.net));
-        w.line(&format!("(uuid {})", quote(&arc.uuid)));
+        w.xy_line("start", arc.start);
+        w.xy_line("mid", arc.mid);
+        w.xy_line("end", arc.end);
+        w.num_line("width", arc.width);
+        w.quoted_line("layer", &arc.layer);
+        w.net_line(document, arc.net);
+        w.quoted_line("uuid", &arc.uuid);
         w.close();
     }
     for via in &document.vias {
         w.open("via");
-        w.line(&format!("(at {})", xy(via.at)));
-        w.line(&format!("(size {})", num(via.size)));
-        w.line(&format!("(drill {})", num(via.drill)));
-        w.line(&format!(
-            "(layers {} {})",
-            quote(&via.layers.0),
-            quote(&via.layers.1)
-        ));
-        w.line(&net(document, via.net));
-        w.line(&format!("(uuid {})", quote(&via.uuid)));
+        w.xy_line("at", via.at);
+        w.num_line("size", via.size);
+        w.num_line("drill", via.drill);
+        w.begin_line("(layers ");
+        write_quoted(&mut w.out, &via.layers.0);
+        w.out.push(' ');
+        write_quoted(&mut w.out, &via.layers.1);
+        w.end_line(")");
+        w.net_line(document, via.net);
+        w.quoted_line("uuid", &via.uuid);
         w.close();
     }
     for zone in &document.zones {
@@ -135,46 +155,49 @@ pub fn write(document: &Document) -> String {
 }
 
 fn write_footprint(w: &mut Writer, footprint: &super::Footprint) {
-    w.open_with("footprint", &quote(&footprint.lib_id));
-    w.line(&format!("(layer {})", quote(&footprint.layer)));
-    w.line(&format!("(uuid {})", quote(&footprint.uuid)));
-    w.line(&format!("(at {})", at(footprint.at)));
+    w.open_quoted("footprint", &footprint.lib_id);
+    w.quoted_line("layer", &footprint.layer);
+    w.quoted_line("uuid", &footprint.uuid);
+    w.at_line(footprint.at);
     for property in &footprint.properties {
-        w.open_with(
-            "property",
-            &format!("{} {}", quote(&property.key), quote(&property.value)),
-        );
+        w.indent();
+        w.out.push_str("(property ");
+        write_quoted(&mut w.out, &property.key);
+        w.out.push(' ');
+        write_quoted(&mut w.out, &property.value);
+        w.out.push('\n');
+        w.depth += 1;
         // Properties always carry the angle, even when zero — pcbnew's shape.
-        w.line(&format!(
-            "(at {} {} {})",
-            num(property.at.x),
-            num(property.at.y),
-            num(property.at.rot)
-        ));
-        w.line(&format!("(layer {})", quote(&property.layer)));
+        w.begin_line("(at ");
+        w.push_num(property.at.x);
+        w.out.push(' ');
+        w.push_num(property.at.y);
+        w.out.push(' ');
+        w.push_num(property.at.rot);
+        w.end_line(")");
+        w.quoted_line("layer", &property.layer);
         if property.hide {
             w.line("(hide yes)");
         }
-        w.line(&format!("(uuid {})", quote(&property.uuid)));
+        w.quoted_line("uuid", &property.uuid);
         w.line("(effects (font (size 1 1) (thickness 0.15)))");
         w.close();
     }
     let attrs = &footprint.attrs;
     if attrs.mount.is_some() || attrs.exclude_from_pos_files || attrs.exclude_from_bom {
-        let mut entry = String::from("(attr");
+        w.begin_line("(attr");
         match attrs.mount {
-            Some(Mount::Smd) => entry.push_str(" smd"),
-            Some(Mount::ThroughHole) => entry.push_str(" through_hole"),
+            Some(Mount::Smd) => w.out.push_str(" smd"),
+            Some(Mount::ThroughHole) => w.out.push_str(" through_hole"),
             None => {}
         }
         if attrs.exclude_from_pos_files {
-            entry.push_str(" exclude_from_pos_files");
+            w.out.push_str(" exclude_from_pos_files");
         }
         if attrs.exclude_from_bom {
-            entry.push_str(" exclude_from_bom");
+            w.out.push_str(" exclude_from_bom");
         }
-        entry.push(')');
-        w.line(&entry);
+        w.end_line(")");
     }
     for pad in &footprint.pads {
         write_pad(w, pad);
@@ -194,60 +217,74 @@ fn write_pad(w: &mut Writer, pad: &Pad) {
         PadShape::Oval => "oval",
         PadShape::RoundRect { .. } => "roundrect",
     };
-    w.open_with("pad", &format!("{} {kind} {shape}", quote(&pad.number)));
-    w.line(&format!("(at {})", at(pad.at)));
-    w.line(&format!("(size {} {})", num(pad.size.0), num(pad.size.1)));
+    w.indent();
+    w.out.push_str("(pad ");
+    write_quoted(&mut w.out, &pad.number);
+    w.out.push(' ');
+    w.out.push_str(kind);
+    w.out.push(' ');
+    w.out.push_str(shape);
+    w.out.push('\n');
+    w.depth += 1;
+    w.at_line(pad.at);
+    w.begin_line("(size ");
+    w.push_num(pad.size.0);
+    w.out.push(' ');
+    w.push_num(pad.size.1);
+    w.end_line(")");
     if let Some(drill) = pad.drill {
-        w.line(&format!("(drill {})", num(drill)));
+        w.num_line("drill", drill);
     }
     if let PadShape::RoundRect { ratio } = pad.shape {
-        w.line(&format!("(roundrect_rratio {})", num(ratio)));
+        w.num_line("roundrect_rratio", ratio);
     }
-    let layers = pad
-        .layers
-        .iter()
-        .map(|layer| quote(layer))
-        .collect::<Vec<_>>()
-        .join(" ");
-    w.line(&format!("(layers {layers})"));
+    w.begin_line("(layers");
+    for layer in &pad.layers {
+        w.out.push(' ');
+        write_quoted(&mut w.out, layer);
+    }
+    w.end_line(")");
     // An unconnected pad is on the default net, which pcbnew leaves out.
     if let Some((_, name)) = pad.net.as_ref().filter(|(net, _)| *net > 0) {
-        w.line(&format!("(net {})", quote(name)));
+        w.quoted_line("net", name);
     }
     if let Some(margin) = pad.solder_mask_margin {
-        w.line(&format!("(solder_mask_margin {})", num(margin)));
+        w.num_line("solder_mask_margin", margin);
     }
     if let Some(clearance) = pad.clearance {
-        w.line(&format!("(clearance {})", num(clearance)));
+        w.num_line("clearance", clearance);
     }
-    w.line(&format!("(uuid {})", quote(&pad.uuid)));
+    w.quoted_line("uuid", &pad.uuid);
     w.close();
 }
 
 fn write_zone(w: &mut Writer, zone: &super::Zone) {
     w.open("zone");
     if zone.net > 0 {
-        w.line(&format!("(net {})", quote(&zone.net_name)));
+        w.quoted_line("net", &zone.net_name);
     }
     if let [layer] = zone.layers.as_slice() {
-        w.line(&format!("(layer {})", quote(layer)));
+        w.quoted_line("layer", layer);
     } else {
-        let layers = zone
-            .layers
-            .iter()
-            .map(|layer| quote(layer))
-            .collect::<Vec<_>>()
-            .join(" ");
-        w.line(&format!("(layers {layers})"));
+        w.begin_line("(layers");
+        for layer in &zone.layers {
+            w.out.push(' ');
+            write_quoted(&mut w.out, layer);
+        }
+        w.end_line(")");
     }
-    w.line(&format!("(uuid {})", quote(&zone.uuid)));
+    w.quoted_line("uuid", &zone.uuid);
     if let Some(name) = &zone.name {
-        w.line(&format!("(name {})", quote(name)));
+        w.quoted_line("name", name);
     }
     if let Some(priority) = zone.priority {
-        w.line(&format!("(priority {priority})"));
+        w.begin_line("(priority ");
+        let _ = write!(w.out, "{priority}");
+        w.end_line(")");
     }
-    w.line(&format!("(hatch edge {})", num(zone.hatch_pitch)));
+    w.begin_line("(hatch edge ");
+    w.push_num(zone.hatch_pitch);
+    w.end_line(")");
     let mode = match zone.connect_pads {
         ZoneConnect::Thermal => None,
         ZoneConnect::Solid => Some("yes"),
@@ -258,21 +295,18 @@ fn write_zone(w: &mut Writer, zone: &super::Zone) {
         Some(mode) => w.open_with("connect_pads", mode),
         None => w.open("connect_pads"),
     }
-    w.line(&format!("(clearance {})", num(zone.connect_clearance)));
+    w.num_line("clearance", zone.connect_clearance);
     w.close();
-    w.line(&format!("(min_thickness {})", num(zone.min_thickness)));
+    w.num_line("min_thickness", zone.min_thickness);
     w.line("(filled_areas_thickness no)");
     w.open_with("fill", yes_no(zone.fill.enabled));
-    w.line(&format!("(thermal_gap {})", num(zone.fill.thermal_gap)));
-    w.line(&format!(
-        "(thermal_bridge_width {})",
-        num(zone.fill.thermal_bridge_width)
-    ));
+    w.num_line("thermal_gap", zone.fill.thermal_gap);
+    w.num_line("thermal_bridge_width", zone.fill.thermal_bridge_width);
     w.close();
     w.open("polygon");
     w.open("pts");
     for point in &zone.polygon {
-        w.line(&format!("(xy {})", xy(*point)));
+        w.xy_line("xy", *point);
     }
     w.close();
     w.close();
@@ -289,14 +323,11 @@ fn write_graphic(w: &mut Writer, graphic: &Graphic) {
             uuid,
         } => {
             w.open("gr_line");
-            w.line(&format!("(start {})", xy(*start)));
-            w.line(&format!("(end {})", xy(*end)));
-            w.line(&format!(
-                "(stroke (width {}) (type solid))",
-                num(stroke.width)
-            ));
-            w.line(&format!("(layer {})", quote(layer)));
-            w.line(&format!("(uuid {})", quote(uuid)));
+            w.xy_line("start", *start);
+            w.xy_line("end", *end);
+            w.stroke_line(stroke.width);
+            w.quoted_line("layer", layer);
+            w.quoted_line("uuid", uuid);
             w.close();
         }
         Graphic::Rect {
@@ -308,15 +339,12 @@ fn write_graphic(w: &mut Writer, graphic: &Graphic) {
             uuid,
         } => {
             w.open("gr_rect");
-            w.line(&format!("(start {})", xy(*start)));
-            w.line(&format!("(end {})", xy(*end)));
-            w.line(&format!(
-                "(stroke (width {}) (type solid))",
-                num(stroke.width)
-            ));
-            w.line(&format!("(fill {})", yes_no(*fill)));
-            w.line(&format!("(layer {})", quote(layer)));
-            w.line(&format!("(uuid {})", quote(uuid)));
+            w.xy_line("start", *start);
+            w.xy_line("end", *end);
+            w.stroke_line(stroke.width);
+            w.sym_line("fill", yes_no(*fill));
+            w.quoted_line("layer", layer);
+            w.quoted_line("uuid", uuid);
             w.close();
         }
         Graphic::Circle {
@@ -328,15 +356,12 @@ fn write_graphic(w: &mut Writer, graphic: &Graphic) {
             uuid,
         } => {
             w.open("gr_circle");
-            w.line(&format!("(center {})", xy(*center)));
-            w.line(&format!("(end {})", xy(*end)));
-            w.line(&format!(
-                "(stroke (width {}) (type solid))",
-                num(stroke.width)
-            ));
-            w.line(&format!("(fill {})", yes_no(*fill)));
-            w.line(&format!("(layer {})", quote(layer)));
-            w.line(&format!("(uuid {})", quote(uuid)));
+            w.xy_line("center", *center);
+            w.xy_line("end", *end);
+            w.stroke_line(stroke.width);
+            w.sym_line("fill", yes_no(*fill));
+            w.quoted_line("layer", layer);
+            w.quoted_line("uuid", uuid);
             w.close();
         }
         Graphic::Arc {
@@ -348,15 +373,12 @@ fn write_graphic(w: &mut Writer, graphic: &Graphic) {
             uuid,
         } => {
             w.open("gr_arc");
-            w.line(&format!("(start {})", xy(*start)));
-            w.line(&format!("(mid {})", xy(*mid)));
-            w.line(&format!("(end {})", xy(*end)));
-            w.line(&format!(
-                "(stroke (width {}) (type solid))",
-                num(stroke.width)
-            ));
-            w.line(&format!("(layer {})", quote(layer)));
-            w.line(&format!("(uuid {})", quote(uuid)));
+            w.xy_line("start", *start);
+            w.xy_line("mid", *mid);
+            w.xy_line("end", *end);
+            w.stroke_line(stroke.width);
+            w.quoted_line("layer", layer);
+            w.quoted_line("uuid", uuid);
             w.close();
         }
         Graphic::Poly {
@@ -369,16 +391,13 @@ fn write_graphic(w: &mut Writer, graphic: &Graphic) {
             w.open("gr_poly");
             w.open("pts");
             for point in pts {
-                w.line(&format!("(xy {})", xy(*point)));
+                w.xy_line("xy", *point);
             }
             w.close();
-            w.line(&format!(
-                "(stroke (width {}) (type solid))",
-                num(stroke.width)
-            ));
-            w.line(&format!("(fill {})", yes_no(*fill)));
-            w.line(&format!("(layer {})", quote(layer)));
-            w.line(&format!("(uuid {})", quote(uuid)));
+            w.stroke_line(stroke.width);
+            w.sym_line("fill", yes_no(*fill));
+            w.quoted_line("layer", layer);
+            w.quoted_line("uuid", uuid);
             w.close();
         }
         Graphic::Text {
@@ -389,47 +408,19 @@ fn write_graphic(w: &mut Writer, graphic: &Graphic) {
             thickness,
             uuid,
         } => {
-            w.open_with("gr_text", &quote(text));
-            w.line(&format!("(at {})", at(*position)));
-            w.line(&format!("(layer {})", quote(layer)));
-            w.line(&format!("(uuid {})", quote(uuid)));
-            w.line(&format!(
-                "(effects (font (size {} {}) (thickness {})))",
-                num(size.0),
-                num(size.1),
-                num(*thickness)
-            ));
+            w.open_quoted("gr_text", text);
+            w.at_line(*position);
+            w.quoted_line("layer", layer);
+            w.quoted_line("uuid", uuid);
+            w.begin_line("(effects (font (size ");
+            w.push_num(size.0);
+            w.out.push(' ');
+            w.push_num(size.1);
+            w.out.push_str(") (thickness ");
+            w.push_num(*thickness);
+            w.end_line(")))");
             w.close();
         }
-    }
-}
-
-/// A track's net by name. Net numbers are pcbnew's own bookkeeping and no
-/// longer part of the file; an unconnected track names the empty net.
-fn net(document: &Document, net: u32) -> String {
-    let name = document.nets.get(net as usize).map_or("", String::as_str);
-    format!("(net {})", quote(name))
-}
-
-/// Format a number the way KiCad does: at most six decimals, trailing
-/// zeros trimmed, and zero never negative however it was reached.
-fn num(value: f64) -> String {
-    let formatted = format!("{value:.6}");
-    match formatted.trim_end_matches('0').trim_end_matches('.') {
-        "" | "-" | "-0" => "0".into(),
-        trimmed => trimmed.into(),
-    }
-}
-
-fn xy(point: Point) -> String {
-    format!("{} {}", num(point.x), num(point.y))
-}
-
-fn at(at: At) -> String {
-    if at.rot == 0.0 {
-        format!("{} {}", num(at.x), num(at.y))
-    } else {
-        format!("{} {} {}", num(at.x), num(at.y), num(at.rot))
     }
 }
 
@@ -440,28 +431,43 @@ fn yes_no(value: bool) -> &'static str {
 /// Quote a string as a KiCad s-expression atom, escaping as pcbnew does.
 pub fn quote(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
-    out.push('"');
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            _ => out.push(ch),
-        }
-    }
-    out.push('"');
+    write_quoted(&mut out, value);
     out
 }
 
+fn write_quoted(out: &mut String, value: &str) {
+    out.push('"');
+    let mut start = 0;
+    for (i, &b) in value.as_bytes().iter().enumerate() {
+        let escaped = match b {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            _ => continue,
+        };
+        out.push_str(&value[start..i]);
+        out.push_str(escaped);
+        start = i + 1;
+    }
+    out.push_str(&value[start..]);
+    out.push('"');
+}
+
 /// Tab-indented node writer matching pcbnew's output shape.
-#[derive(Default)]
 struct Writer {
     out: String,
     depth: usize,
 }
 
 impl Writer {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            out: String::with_capacity(cap),
+            depth: 0,
+        }
+    }
+
     fn open(&mut self, name: &str) {
         self.indent();
         self.out.push('(');
@@ -481,10 +487,117 @@ impl Writer {
         self.depth += 1;
     }
 
+    fn open_quoted(&mut self, name: &str, arg: &str) {
+        self.indent();
+        self.out.push('(');
+        self.out.push_str(name);
+        self.out.push(' ');
+        write_quoted(&mut self.out, arg);
+        self.out.push('\n');
+        self.depth += 1;
+    }
+
     fn line(&mut self, content: &str) {
         self.indent();
         self.out.push_str(content);
         self.out.push('\n');
+    }
+
+    #[inline]
+    fn begin_line(&mut self, prefix: &str) {
+        self.indent();
+        self.out.push_str(prefix);
+    }
+
+    #[inline]
+    fn end_line(&mut self, suffix: &str) {
+        self.out.push_str(suffix);
+        self.out.push('\n');
+    }
+
+    fn sym_line(&mut self, tag: &str, value: &str) {
+        self.indent();
+        self.out.push('(');
+        self.out.push_str(tag);
+        self.out.push(' ');
+        self.out.push_str(value);
+        self.out.push_str(")\n");
+    }
+
+    fn quoted_line(&mut self, tag: &str, value: &str) {
+        self.indent();
+        self.out.push('(');
+        self.out.push_str(tag);
+        self.out.push(' ');
+        write_quoted(&mut self.out, value);
+        self.out.push_str(")\n");
+    }
+
+    fn num_line(&mut self, tag: &str, value: f64) {
+        self.indent();
+        self.out.push('(');
+        self.out.push_str(tag);
+        self.out.push(' ');
+        self.push_num(value);
+        self.out.push_str(")\n");
+    }
+
+    fn xy_line(&mut self, tag: &str, point: Point) {
+        self.indent();
+        self.out.push('(');
+        self.out.push_str(tag);
+        self.out.push(' ');
+        self.push_num(point.x);
+        self.out.push(' ');
+        self.push_num(point.y);
+        self.out.push_str(")\n");
+    }
+
+    fn at_line(&mut self, at: At) {
+        self.indent();
+        self.out.push_str("(at ");
+        self.push_num(at.x);
+        self.out.push(' ');
+        self.push_num(at.y);
+        if at.rot != 0.0 {
+            self.out.push(' ');
+            self.push_num(at.rot);
+        }
+        self.out.push_str(")\n");
+    }
+
+    fn stroke_line(&mut self, width: f64) {
+        self.indent();
+        self.out.push_str("(stroke (width ");
+        self.push_num(width);
+        self.out.push_str(") (type solid))\n");
+    }
+
+    /// A track's net by name. Net numbers are pcbnew's own bookkeeping and no
+    /// longer part of the file; an unconnected track names the empty net.
+    fn net_line(&mut self, document: &Document, net: u32) {
+        let name = document.nets.get(net as usize).map_or("", String::as_str);
+        self.quoted_line("net", name);
+    }
+
+    /// Format a number the way KiCad does: at most six decimals, trailing
+    /// zeros trimmed, and zero never negative however it was reached.
+    fn push_num(&mut self, value: f64) {
+        let start = self.out.len();
+        let _ = write!(self.out, "{value:.6}");
+        let bytes = self.out.as_bytes();
+        let mut end = bytes.len();
+        while end > start && bytes[end - 1] == b'0' {
+            end -= 1;
+        }
+        if end > start && bytes[end - 1] == b'.' {
+            end -= 1;
+        }
+        self.out.truncate(end);
+        if matches!(&self.out[start..], "" | "-" | "-0") {
+            self.out.truncate(start);
+            self.out.push('0');
+        }
     }
 
     /// Splice an already-serialized block, re-indented to this depth.
@@ -505,10 +618,15 @@ impl Writer {
         self.out.push_str(")\n");
     }
 
+    #[inline]
     fn indent(&mut self) {
-        for _ in 0..self.depth {
-            self.out.push('\t');
+        const TABS: &str = "\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t";
+        let mut rem = self.depth;
+        while rem > TABS.len() {
+            self.out.push_str(TABS);
+            rem -= TABS.len();
         }
+        self.out.push_str(&TABS[..rem]);
     }
 
     fn finish(self) -> String {
