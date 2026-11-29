@@ -382,6 +382,8 @@ struct Panel {
     height: f64,
     /// What a piece must not touch: tooling, slots, and the pieces before it.
     keepouts: Vec<BBox>,
+    /// Each routed slot.
+    slots: Vec<BBox>,
     /// The centres of this side's global fiducials, upper left first.
     global_fiducials: Vec<Point>,
     /// The solid frame between each edge and the nearest routed slot, by
@@ -461,13 +463,15 @@ impl Panel {
         }
         global_fiducials.sort_by(|a, b| b.y.total_cmp(&a.y).then(a.x.total_cmp(&b.x)));
 
-        let mut slots = BBox::empty();
-        for cutout in &spec.profile_cutouts {
-            let bbox = pcb_ir::import::ipc2581::polygon_contour(cutout).bbox;
-            slots = slots.union(bbox);
-            keepouts.push(view_box(bbox, 0.5));
-        }
-        let slots = view_box(slots, 0.0);
+        let slots = spec
+            .profile_cutouts
+            .iter()
+            .map(|cutout| view_box(pcb_ir::import::ipc2581::polygon_contour(cutout).bbox, 0.0))
+            .collect::<Vec<_>>();
+        keepouts.extend(slots.iter().map(|slot| slot.expand(0.5)));
+        let all_slots = slots
+            .iter()
+            .fold(BBox::empty(), |all, slot| all.union(*slot));
         // What the other side reads through the stackup.
         keepouts.extend(
             spec.generated_geometry
@@ -505,13 +509,14 @@ impl Panel {
             width,
             height,
             keepouts,
+            slots,
             global_fiducials,
             // Indexed by `Rail as usize`.
             frame: [
-                slots.min.y,
-                height - slots.max.y,
-                slots.min.x,
-                width - slots.max.x,
+                all_slots.min.y,
+                height - all_slots.max.y,
+                all_slots.min.x,
+                width - all_slots.max.x,
             ],
             columns,
             rows,
@@ -671,6 +676,11 @@ impl Panel {
     /// Draw a piece in the band at its home, else at the first spare place
     /// with room: the end of a canvas rail, then the middle of a tooling rail.
     fn place(&mut self, stamp: &Stamp, home: (Rail, Anchor)) -> bool {
+        self.place_at(band_depth(stamp), stamp, home)
+    }
+
+    /// [`Self::place`] at `depth` from the array edge.
+    fn place_at(&mut self, depth: f64, stamp: &Stamp, home: (Rail, Anchor)) -> bool {
         let [identity, data] = self.canvas;
         let [last, first] = self.tooling;
         [
@@ -681,7 +691,7 @@ impl Panel {
             (last, Anchor::Middle),
         ]
         .into_iter()
-        .any(|(rail, anchor)| self.put(rail, band_depth(stamp), stamp, anchor, PIECE_GAP_MM))
+        .any(|(rail, anchor)| self.put(rail, depth, stamp, anchor, PIECE_GAP_MM))
     }
 
     /// The pieces in the order they claim room; one that finds none is left
@@ -707,12 +717,19 @@ impl Panel {
         Ok(())
     }
 
-    /// The serial blank, placed last; a side without room for it fails.
+    /// The serial blank, placed last; a side without room for it fails. It
+    /// reaches into the inner frame, so it keeps off the frame a tab may
+    /// land on beyond every slot, not only off the slot; nothing placed after
+    /// it minds that keepout.
     fn serial_blank(&mut self, fill: Fill) -> Result<()> {
         let [_, data] = self.canvas;
         let blank = stamps::serial_blank(fill)?;
+        let landing = placement::PRESET.frame_landing_mm;
+        self.keepouts
+            .extend(self.slots.iter().map(|slot| slot.expand(landing)));
+        let placed = self.place_at(stamps::SERIAL_EDGE_MM, &blank, (data, Anchor::Start));
         ensure!(
-            self.place(&blank, (data, Anchor::Start)),
+            placed,
             "no room on the {} rails for the serial label area ({} × {} mm); pass \
              --no-rail-art to panelize without rail artwork",
             if self.top { "top" } else { "bottom" },

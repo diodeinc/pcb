@@ -12,6 +12,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 - `pcb ipc board-array create --auto` draws rail artwork in the frame of a mouse-bite array, on both sides: the Diode mark, a Data Matrix and title block (`--part`, `--order`, `--run`, the `pcb` version and a hash of the board file), the sheet and side, row and column labels beside every board, and fabrication coupons. `--no-rail-art` leaves the frame bare.
 - The serial blank on each side of an automatic mouse-bite array is tagged: a `PANEL_SERIAL_TOP` or `PANEL_SERIAL_BOTTOM` set on a `DOCUMENT` layer of that side marks the label area, with `diode.serial.*` attributes giving the symbol, module and angle. Gerber export leaves the `DOCUMENT` layers out. A side without legend ink still gets its blank, and a side with no room for it fails instead of leaving it out.
+- The panel serial blank is a 6.48 mm square for a 16×16 Data Matrix at a 0.36 mm module, 0.5 mm from the array edge, instead of an 11.4 × 4.2 mm rectangle for a 12×36 symbol.
 
 ### Changed
 

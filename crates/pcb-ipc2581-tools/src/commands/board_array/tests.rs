@@ -2559,7 +2559,8 @@ fn polygon_bounds(polygon: &Polygon) -> BBox {
 /// Rail artwork is drawn on whatever the frame has left: on every sheet, in
 /// both packing orientations, with and without order labels, none of it
 /// reaches the array edge, a routed slot, a hole or a fiducial's mask
-/// opening, and its copper and mask openings stay in the outer 5 mm.
+/// opening, and its copper and mask openings stay in the outer 5 mm, but
+/// for the serial blank, which reaches into the frame clear of the tabs.
 #[test]
 fn rail_art_keeps_to_the_frame_and_clear_of_tooling() {
     use AutoSheetSize::{A4, A5, A6, A7};
@@ -2655,6 +2656,7 @@ fn rail_art_keeps_to_the_frame_and_clear_of_tooling() {
         // Matrix: solid copper with no ink and no mask opening on it, under
         // a set tagged for that side on its own layer, whose angle runs
         // along it as the panel is emitted.
+        let mut blanks = Vec::new();
         for (copper, side) in [("TOP", 'F'), ("BOTTOM", 'B')] {
             let geometry = format!("PANEL_SERIAL_{copper}");
             let mut tagged = spec
@@ -2689,7 +2691,7 @@ fn rail_art_keeps_to_the_frame_and_clear_of_tooling() {
                 blank.width().min(blank.height()),
             );
             assert!(
-                (long - 11.4).abs() < 1e-3 && (short - 4.2).abs() < 1e-3,
+                (long - 6.48).abs() < 1e-3 && (short - 6.48).abs() < 1e-3,
                 "{case}: {copper} serial blank is {blank:?}"
             );
             let same = |bounds: BBox| {
@@ -2701,9 +2703,19 @@ fn rail_art_keeps_to_the_frame_and_clear_of_tooling() {
                 ),
                 "{case}: no copper under the {copper} serial label area"
             );
-            // Built in the packing frame; a packed array is emitted turned.
+            // Half a millimetre from one edge: the angle runs along that edge
+            // as the array is emitted, turned when packed.
+            let edges = [
+                blank.min.y - 0.5,
+                height - 0.5 - blank.max.y,
+                blank.min.x - 0.5,
+                width - 0.5 - blank.max.x,
+            ];
+            let edge = edges.iter().position(|gap| gap.abs() < 1e-6);
+            let edge =
+                edge.unwrap_or_else(|| panic!("{case}: {copper} blank {blank:?} off the edge"));
             let rotated = spec.packed_array_name.is_some();
-            let along_x = (blank.width() > blank.height()) != rotated;
+            let along_x = (edge < 2) != rotated;
             let angle = attribute("diode.serial.angle_deg");
             assert_eq!(
                 matches!(angle, "0" | "180"),
@@ -2718,12 +2730,30 @@ fn rail_art_keeps_to_the_frame_and_clear_of_tooling() {
                     "{case}: {layer} artwork on the serial blank at {blank:?}"
                 );
             }
+            assert!(
+                slots.iter().all(|slot| blank.distance_to(*slot) >= 1.0),
+                "{case}: {copper} serial blank {blank:?} on a slot or a tab's landing"
+            );
+            blanks.push(blank);
         }
+        // The two sides' labels do not meet through the board.
+        assert!(
+            !blanks[0].intersects(blanks[1]),
+            "{case}: serial blanks {blanks:?} overlap"
+        );
         for (layer, feature) in art {
             let bounds = drawn_bounds(feature).unwrap();
             let what = format!("{case}: {layer} artwork at {bounds:?}");
+            // The serial blank alone comes within half a millimetre, and
+            // reaches past the band.
+            let blank = blanks.contains(&bounds);
+            let inside = if blank {
+                sheet_inside.expand(0.3)
+            } else {
+                sheet_inside
+            };
             assert!(
-                sheet_inside.contains_point(bounds.min) && sheet_inside.contains_point(bounds.max),
+                inside.contains_point(bounds.min) && inside.contains_point(bounds.max),
                 "{what} reaches the array edge"
             );
             assert!(
@@ -2744,7 +2774,7 @@ fn rail_art_keeps_to_the_frame_and_clear_of_tooling() {
                     .all(|&(_, center)| distance(bounds, center) >= 1.0 + 0.15),
                 "{what} is on a fiducial's mask opening"
             );
-            if !layer.ends_with("Silk") {
+            if !layer.ends_with("Silk") && !blank {
                 assert!(
                     !bounds.expand(-1e-6).intersects(inside_band),
                     "{what} leaves the outer 5 mm"

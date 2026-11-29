@@ -296,12 +296,15 @@ pub(super) fn morse(fill: Fill) -> Result<Stamp> {
 }
 
 /// The Data Matrix a panel's serial number is marked with, in rows by
-/// columns of modules, and its module. Mycronic's cameras may read only
-/// square symbols; a square one is a change here.
-pub(super) const SERIAL_SYMBOL_MODULES: (u32, u32) = (12, 36);
-pub(super) const SERIAL_MODULE_MM: f64 = 0.3;
+/// columns of modules, and its module.
+pub(super) const SERIAL_SYMBOL_MODULES: (u32, u32) = (16, 16);
+pub(super) const SERIAL_MODULE_MM: f64 = 0.36;
 /// Modules of quiet zone the blank leaves around the symbol.
 pub(super) const SERIAL_QUIET_ZONE_MODULES: u32 = 1;
+/// The blank sits this close to the array edge, nearer than the rest of the
+/// artwork, and reaches past the band into the inner frame: the strictest
+/// copper-to-edge clearance of the IPC DFM baseline.
+pub(super) const SERIAL_EDGE_MM: f64 = 0.5;
 
 /// Room for a second Data Matrix, marked later with a serial number: solid
 /// copper under unbroken mask, with no balance pattern and no legend ink,
