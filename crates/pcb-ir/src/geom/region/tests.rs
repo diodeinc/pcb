@@ -366,6 +366,12 @@ fn containment_observes_boundaries_and_holes() {
     assert!(region.contains_point(Point::new(2.0, 2.0)));
     assert!(region.contains_point(Point::new(0.0, 5.0)));
     assert!(!region.contains_point(Point::new(5.0, 5.0)));
+    // The boundary has the same tolerance wherever it lies, the edges of
+    // the region's bounds included.
+    let slack = region.tolerance() * 0.4;
+    assert!(region.contains_point(Point::new(-slack, 5.0)));
+    assert!(region.contains_point(Point::new(4.0 + slack, 5.0)));
+    assert!(!region.contains_point(Point::new(-4.0 * slack, 5.0)));
 
     let boundary = region.prepare_query();
     for (subject, side) in [

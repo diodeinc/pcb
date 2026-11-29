@@ -456,11 +456,11 @@ impl ContourSet {
 
     /// Whether the regularized region contains the point, including its boundary.
     pub fn contains_point(&self, point: Point) -> bool {
-        if self.is_empty() || !self.bbox.contains_point(point) {
+        let epsilon = self.tolerance().max(tol::EPSILON_MM);
+        if self.is_empty() || !self.bbox.expand(epsilon).contains_point(point) {
             return false;
         }
 
-        let epsilon = self.tolerance().max(tol::EPSILON_MM);
         let rings_near = |reach: f64| {
             self.bounded_rings()
                 .filter(move |(_, bounds)| bounds.expand(reach).contains_point(point))

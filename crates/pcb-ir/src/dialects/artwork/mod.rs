@@ -182,6 +182,12 @@ fn geometry_ref_error<LayerMeta, ObjectMeta>(
         {
             Some(format!("references missing path {path}"))
         }
+        Geometry::Stroke { path } if doc.arena.path(path).paint.stroke().is_none() => {
+            Some(format!("strokes path {path}, which is not stroke-painted"))
+        }
+        Geometry::Region { path } if !doc.arena.path(path).is_filled() => {
+            Some(format!("fills path {path}, which is not fill-painted"))
+        }
         Geometry::Instance { block, .. } | Geometry::GridInstance { block, .. }
             if block as usize >= doc.blocks.len() =>
         {
@@ -267,6 +273,21 @@ pub enum PaintStage {
     Overlay,
     /// Deliberate final removals applied after all material has been painted.
     FinalCutout,
+}
+
+impl PaintStage {
+    /// The stage a block's child paints in under an instance staged `self`.
+    ///
+    /// A layer stages only its own objects, so an instance's stage is its
+    /// whole block's: every child of a final cutout cuts last, and a child
+    /// staged a final cutout under any other instance paints in place.
+    pub fn of_child(self, child: Self) -> Self {
+        match (self, child) {
+            (Self::FinalCutout, _) => Self::FinalCutout,
+            (outer, Self::FinalCutout) => outer,
+            (_, child) => child,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -936,6 +957,7 @@ fn expand_instances_with_grid_policy<LayerMeta: Clone, ObjectMeta: Clone>(
                 InstanceExpansion {
                     transform: Affine2::IDENTITY,
                     polarity: Polarity::Dark,
+                    stage: None,
                     preserve_grids,
                     block_contains_grid: &block_contains_grid,
                 },
@@ -976,7 +998,9 @@ fn flatten_leaf_blocks<LayerMeta, ObjectMeta: Clone>(
                             id,
                             Object {
                                 polarity: object.polarity.compose(child_object.polarity),
-                                order: child_object.order,
+                                order: PaintOrder {
+                                    stage: object.order.stage.of_child(child_object.order.stage),
+                                },
                                 geometry,
                                 bbox: BBox::empty(),
                                 meta: child_object.meta,
@@ -1154,6 +1178,8 @@ pub fn transformed_geometry<LayerMeta, ObjectMeta>(
 struct InstanceExpansion<'a> {
     transform: Affine2,
     polarity: Polarity,
+    /// The stage of the instance being expanded; `None` on the layer itself.
+    stage: Option<PaintStage>,
     preserve_grids: bool,
     block_contains_grid: &'a [bool],
 }
@@ -1168,6 +1194,11 @@ fn expand_object_into_layer<LayerMeta, ObjectMeta: Clone>(
 ) {
     let transform = expansion.transform;
     let polarity = expansion.polarity.compose(object.polarity);
+    let order = PaintOrder {
+        stage: expansion.stage.map_or(object.order.stage, |outer| {
+            outer.of_child(object.order.stage)
+        }),
+    };
     let (block, placement, repeat) = match object.geometry {
         Geometry::Instance { block, transform } => (block, transform, None),
         Geometry::GridInstance {
@@ -1183,7 +1214,7 @@ fn expand_object_into_layer<LayerMeta, ObjectMeta: Clone>(
                 layer,
                 Object {
                     polarity,
-                    order: object.order,
+                    order,
                     geometry,
                     bbox: BBox::empty(),
                     meta: object.meta.clone(),
@@ -1215,7 +1246,7 @@ fn expand_object_into_layer<LayerMeta, ObjectMeta: Clone>(
                 layer,
                 Object {
                     polarity,
-                    order: object.order,
+                    order,
                     geometry,
                     bbox: BBox::empty(),
                     meta: object.meta.clone(),
@@ -1242,6 +1273,7 @@ fn expand_object_into_layer<LayerMeta, ObjectMeta: Clone>(
                 InstanceExpansion {
                     transform: transform.concat(placement),
                     polarity,
+                    stage: Some(order.stage),
                     ..expansion
                 },
                 block as usize,
@@ -1575,6 +1607,61 @@ mod tests {
         assert!((shared.area() - expanded.area()).abs() < 1e-9);
         assert!(shared.difference(&expanded).unwrap().area() < 1e-9);
         assert!(shared.contains_point(Point::new(9.0, 8.0)));
+    }
+
+    #[test]
+    fn an_instance_stages_its_whole_block_expanded_or_not() {
+        let mut doc = Document::<(), ()>::new();
+        let aperture = doc.push_aperture(Aperture::circle(1.0));
+        let holes = doc.push_block();
+        doc.push_block_object(
+            holes,
+            Object::new(
+                Polarity::Dark,
+                Geometry::Flash {
+                    aperture,
+                    transform: Affine2::IDENTITY,
+                },
+            ),
+        );
+        let layer = doc.push_layer(Layer::new("F.Cu", LayerRole::Copper, Side::Top));
+        let mut drilled = Object::new(
+            Polarity::Dark,
+            Geometry::Instance {
+                block: holes,
+                transform: Affine2::translation(Point::new(5.0, 5.0)),
+            },
+        );
+        drilled.order.stage = PaintStage::FinalCutout;
+        doc.push_object(layer, drilled);
+        let pour = rect(&mut doc, 0.0, 0.0, 10.0, 10.0);
+        doc.push_object(
+            layer,
+            Object::new(Polarity::Dark, Geometry::Region { path: pour }),
+        );
+        normalize_bounds(&mut doc);
+        doc.validate().unwrap();
+
+        let expanded = expand_instances(&doc);
+        for doc in [&doc, &expanded] {
+            let image = compose_layer_image(doc, Resolution::default()).unwrap();
+            assert!(!image.contains_point(Point::new(5.0, 5.0)));
+            assert!(image.contains_point(Point::new(2.0, 2.0)));
+        }
+    }
+
+    #[test]
+    fn a_path_object_must_name_a_path_of_its_own_paint() {
+        let mut doc = Document::<(), ()>::new();
+        let layer = doc.push_layer(Layer::new("F.Cu", LayerRole::Copper, Side::Top));
+        let filled = rect(&mut doc, 0.0, 0.0, 1.0, 1.0);
+        doc.push_object(
+            layer,
+            Object::new(Polarity::Dark, Geometry::Stroke { path: filled }),
+        );
+        normalize_bounds(&mut doc);
+        let problems = doc.validate().unwrap_err().to_string();
+        assert!(problems.contains("not stroke-painted"), "{problems}");
     }
 
     #[test]

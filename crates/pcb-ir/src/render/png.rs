@@ -305,6 +305,9 @@ fn path_shape<LayerMeta, ObjectMeta>(
     let shape = |path: Option<tiny_skia::Path>, ink| path.map(|path| Shape { path, ink });
     let ink = match path.paint {
         Paint::None => return Ok(None),
+        // A stroke of no width images nothing; left to the rasterizer it
+        // would draw a hairline.
+        Paint::Stroke(stroke) if stroke.width <= 0.0 => return Ok(None),
         // A raster stroke has no notion of IPC line patterns, so a patterned
         // stroke images through the same expansion the region fold uses.
         Paint::Stroke(stroke) if !stroke.is_solid() => {
@@ -676,6 +679,31 @@ mod tests {
         // 120 * (1000 / 120) is a rounding error over 1000.
         let square = BBox::new(Point::ZERO, Point::new(120.0, 120.0));
         assert_eq!(size(square, 1000, 1000), (1000, 1000));
+    }
+
+    #[test]
+    fn a_stroke_of_no_width_paints_nothing() {
+        let mut doc = copper_artwork();
+        let pad = fill(&mut doc, square(3.0));
+        doc.push_object(0, artwork::Object::new(Polarity::Dark, pad));
+        let line = doc.push_path(
+            Paint::Stroke(StrokeStyle::round(0.0)),
+            [ContourBuf::new(vec![
+                PathCmd::move_to(Point::new(0.0, 7.0)),
+                PathCmd::line_to(Point::new(10.0, 7.0)),
+            ])],
+        );
+        doc.push_object(
+            0,
+            artwork::Object::new(Polarity::Dark, Geometry::Stroke { path: line }),
+        );
+        artwork::normalize_bounds(&mut doc);
+
+        assert_native_and_composed_samples(
+            &doc,
+            BBox::new(Point::ZERO, Point::new(10.0, 10.0)),
+            &[(Point::new(2.0, 2.0), true), (Point::new(5.0, 7.0), false)],
+        );
     }
 
     #[test]

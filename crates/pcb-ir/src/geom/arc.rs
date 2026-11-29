@@ -1,3 +1,4 @@
+use crate::geom::AccuracyError;
 use crate::geom::affine::Affine2;
 use crate::geom::bbox::BBox;
 use crate::geom::point::Point;
@@ -95,12 +96,18 @@ impl Arc {
     /// which matters wherever source data adjoins a curve with its own
     /// approximation of it: a pad set into a pour's polygonal cutout must not
     /// weave across that cutout.
-    pub fn chords(&self, tolerance: f64) -> (Vec<Point>, f64) {
+    ///
+    /// Fails when `tolerance` is so far below the radius that the chord
+    /// count is not sane; it grows with the square root of their ratio.
+    pub fn chords(&self, tolerance: f64) -> Result<(Vec<Point>, f64), AccuracyError> {
         let radius = self.radius();
         let mismatch = (radius - self.end.distance_to(self.center)).abs();
         let sweep = self.sweep_radians();
         if radius <= 0.0 || sweep <= 0.0 {
-            return (vec![self.end], mismatch);
+            return Ok((vec![self.end], mismatch));
+        }
+        if !(tolerance > 0.0 && (radius / tolerance).sqrt() <= 1_000_000.0) {
+            return Err(AccuracyError::SubdivisionLimit);
         }
         // A chord spanning `step` sags `radius · (1 − cos(step / 2))`.
         let widest = 2.0 * (1.0 - (tolerance / radius).min(1.0)).acos();
@@ -114,7 +121,7 @@ impl Arc {
             .map(|index| self.point_at(start_angle + signed_step * index as f64))
             .chain([self.end])
             .collect();
-        (points, sag + mismatch)
+        Ok((points, sag + mismatch))
     }
 
     pub fn reversed(&self) -> Self {
@@ -313,6 +320,25 @@ pub(crate) fn normalize_angle(angle: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chords_refuse_a_tolerance_the_radius_cannot_be_cut_to() {
+        let arc = |radius: f64| {
+            Arc::new(
+                Point::new(radius, 0.0),
+                Point::new(0.0, radius),
+                Point::ZERO,
+                false,
+            )
+        };
+        let (points, error) = arc(1.0).chords(0.001).unwrap();
+        assert!(points.len() > 1 && error <= 0.001);
+        assert_eq!(
+            arc(1e18).chords(0.001),
+            Err(AccuracyError::SubdivisionLimit)
+        );
+        assert_eq!(arc(1.0).chords(0.0), Err(AccuracyError::SubdivisionLimit));
+    }
 
     #[test]
     fn elliptical_arc_matches_its_circular_source_under_scaling() {

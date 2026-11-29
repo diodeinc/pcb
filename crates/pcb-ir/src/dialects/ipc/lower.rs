@@ -307,7 +307,10 @@ fn flash_for(
     apertures: &mut HashMap<PrimitiveRef, u32>,
 ) -> Option<(u32, Affine2, BBox)> {
     if let Some(aperture) = dictionary_aperture(out, doc, feature, target, apertures) {
-        return Some((aperture, feature.transform, feature.bbox));
+        // The paths' own bounds: a grouped feature's `bbox` spans every
+        // placement of its group, and this flash is one local definition.
+        let bbox = doc.arena.paths_bbox(feature.paths);
+        return Some((aperture, feature.transform, bbox));
     }
     let (at, diameter) = circle_flash(doc, feature)?;
     Some((

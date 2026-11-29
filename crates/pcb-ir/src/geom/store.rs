@@ -212,9 +212,22 @@ impl PathArena {
             .fold(BBox::empty(), |bbox, contour| bbox.union(contour.bbox))
     }
 
-    /// Union of contour bounds over a transformed contour span.
+    /// Union of contour bounds over a transformed contour span. A turn
+    /// that keeps the axes maps bounds to bounds; any other transform needs
+    /// the curves themselves, since the box of a turned box is too large.
     pub fn transformed_contours_bbox(&self, span: Span, transform: Affine2) -> BBox {
-        self.contours_bbox(span).transformed(transform)
+        let keeps_axes = (transform.m01 == 0.0 && transform.m10 == 0.0)
+            || (transform.m00 == 0.0 && transform.m11 == 0.0);
+        if keeps_axes {
+            return self.contours_bbox(span).transformed(transform);
+        }
+        self.contours(span)
+            .iter()
+            .map(|contour| {
+                let cmds = transformed_cmds(self.cmds(*contour).iter().copied(), transform);
+                contour_bbox(&cmds.collect::<Vec<_>>())
+            })
+            .fold(BBox::empty(), BBox::union)
     }
 
     /// Union of path bounds over a path span.
@@ -396,6 +409,27 @@ mod tests {
     use super::*;
     use crate::geom::point::Point;
     use crate::geom::style::LineCap;
+
+    #[test]
+    fn transformed_bounds_follow_the_curves_through_a_turn() {
+        let mut arena = PathArena::default();
+        let rule = FillRule::NonZero;
+        let circle = crate::geom::shapes::circle(10.0).unwrap();
+        let path = arena.push_path(Paint::Fill { rule }, [circle]);
+        let span = arena.path(path).contours;
+        let turned = Affine2::placement(
+            Point::new(3.0, 0.0),
+            45.0,
+            crate::geom::point::Mirror::NONE,
+            1.0,
+        );
+        let bbox = arena.transformed_contours_bbox(span, turned);
+        assert!((bbox.width() - 10.0).abs() < 1e-9 && (bbox.height() - 10.0).abs() < 1e-9);
+        assert!((bbox.center().x - 3.0).abs() < 1e-9);
+        let moved =
+            arena.transformed_contours_bbox(span, Affine2::translation(Point::new(3.0, 0.0)));
+        assert_eq!(moved.min, Point::new(-2.0, -5.0));
+    }
 
     #[test]
     fn append_paths_from_streams_a_run_and_scales_strokes() {
