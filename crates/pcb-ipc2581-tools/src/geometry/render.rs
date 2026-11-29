@@ -12,9 +12,9 @@ use pcb_ir::dialects::ipc::{
     ArtworkScope, ArtworkTarget, Feature, FeatureBucket, ProfileSet,
     lower_layer_to_artwork_objects_with, profile_occurrences_for,
 };
+use pcb_ir::dialects::ipc::{Design, Document, LayerId, StepDefinition};
 use pcb_ir::dialects::{LayerRole, Side};
 use pcb_ir::geom::{BBox, Paint, Polarity, Span, StrokeStyle};
-use pcb_ir::import::ipc2581::{GeometryDocument, ImportedDesign, LayerId, StepDefinition};
 
 pub type ArtworkDocument = pcb_ir::dialects::artwork::Document<LayerFunction, Option<Symbol>>;
 
@@ -35,7 +35,7 @@ pub struct LayerView {
 ///
 /// Every Step lowers once, so an array draws its board as one shared block.
 pub fn layer_artwork(
-    imported: &ImportedDesign,
+    imported: &Design,
     layer_name: &str,
     view: ArtworkScope,
     include_profiles: bool,
@@ -89,7 +89,7 @@ pub fn layer_artwork(
 /// tables under the normalization Gerber export uses. Returns the root's
 /// objects by stage, and whether any Step paints content of its own.
 pub(crate) fn layer_objects<LayerMeta>(
-    imported: &ImportedDesign,
+    imported: &Design,
     layer: LayerId,
     root: &StepDefinition,
     artwork: &mut pcb_ir::dialects::artwork::Document<LayerMeta, Option<Symbol>>,
@@ -126,7 +126,7 @@ pub(crate) fn layer_objects<LayerMeta>(
 /// to say, not for this check. Cutouts image as themselves only where
 /// composition lets them: on a non-copper layer holding nothing else, such
 /// as a drill layer.
-fn layer_has_native_content(geometry: &GeometryDocument) -> bool {
+fn layer_has_native_content(geometry: &Document) -> bool {
     let Some(layer) = geometry.layers.first() else {
         return false;
     };
@@ -156,7 +156,7 @@ fn layer_has_native_content(geometry: &GeometryDocument) -> bool {
 
 fn append_display_profiles(
     artwork: &mut ArtworkDocument,
-    geometry: &GeometryDocument,
+    geometry: &Document,
     profile_set: ProfileSet,
     layer_function: LayerFunction,
 ) -> anyhow::Result<()> {
@@ -196,7 +196,7 @@ fn append_display_profiles(
 fn append_display_profile_path(
     artwork: &mut ArtworkDocument,
     layer: u32,
-    geometry: &GeometryDocument,
+    geometry: &Document,
     path: u32,
     transform: pcb_ir::geom::Affine2,
 ) -> anyhow::Result<()> {

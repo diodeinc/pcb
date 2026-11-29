@@ -7,11 +7,11 @@ use crate::copper_balance::CopperBalanceMode;
 use crate::manufacturing::{
     ManufacturingExportOptions, ManufacturingPackage, build_manufacturing_package,
 };
-use pcb_ir::import::ipc2581::ImportedDesign;
+use pcb_ir::dialects::ipc::Design;
 
 use super::*;
 
-fn design(ipc: &Ipc2581) -> ImportedDesign {
+fn design(ipc: &Ipc2581) -> Design {
     pcb_ir::import::ipc2581::import_design(ipc, Resolution::default()).unwrap()
 }
 
@@ -36,7 +36,7 @@ fn create_fab_panel_xml(source_xml: &[String], occurrences: &[usize]) -> Result<
 }
 
 /// Where each assembly panel landed on the fabrication panel.
-fn placed_panels(layout: &pcb_ir::import::ipc2581::GeometryDocument) -> Vec<BBox> {
+fn placed_panels(layout: &pcb_ir::dialects::ipc::Document) -> Vec<BBox> {
     let steps = &layout.layout.steps;
     let instances = layout.layout.instances.iter().filter(|instance| {
         instance.parent_instance.is_none()

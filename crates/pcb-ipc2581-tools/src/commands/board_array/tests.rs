@@ -8,6 +8,7 @@ use crate::ipc2581::types::LayerFunction;
 use crate::manufacturing::{
     ManufacturingExportOptions, ManufacturingPackage, build_manufacturing_package,
 };
+use pcb_ir::dialects::ipc::Design;
 use pcb_ir::dialects::ipc::{
     ArtworkScope, BalancingRegionOptions, BoardArraySupportDocument, FeatureBucket, FeatureDomain,
     FeatureIntent, FeatureKind, FeatureOperation, FeatureRole, FeatureSpan, FiducialKind,
@@ -18,9 +19,8 @@ use pcb_ir::geom::copper_balance::{
     SpatialCopperBalanceRequest, generate_spatial_dense_copper_balance,
 };
 use pcb_ir::geom::{BBox, ContourSet, Point};
-use pcb_ir::import::ipc2581::ImportedDesign;
 
-fn design(ipc: &Ipc2581) -> ImportedDesign {
+fn design(ipc: &Ipc2581) -> Design {
     pcb_ir::import::ipc2581::import_design(ipc, Resolution::default()).unwrap()
 }
 
@@ -639,7 +639,7 @@ fn auto_orientation_preserves_packing_and_all_layer_geometry() {
             } else {
                 Affine2::IDENTITY
             };
-            let profile = |design: &ImportedDesign| {
+            let profile = |design: &Design| {
                 let doc = &design.geometry;
                 let (_, root) = pcb_ir::dialects::ipc::root_panel_step(doc).unwrap();
                 let contours = root
@@ -671,7 +671,7 @@ fn auto_orientation_preserves_packing_and_all_layer_geometry() {
             );
             for layer in &manual_design.layer_definitions {
                 let name = manual_design.resolve(layer.name);
-                let image = |design: &ImportedDesign| {
+                let image = |design: &Design| {
                     design
                         .composed_layer_image(
                             design.layer_id(name).unwrap(),

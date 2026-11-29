@@ -2,8 +2,8 @@
 
 use ipc2581::types::LayerFunction;
 use pcb_ir::dialects::ipc::ArtworkScope;
+use pcb_ir::dialects::ipc::{Design, LayerId};
 use pcb_ir::geom::{ContourSet, Point, Resolution};
-use pcb_ir::import::ipc2581::{ImportedDesign, LayerId};
 use serde::Serialize;
 
 use super::drills::{DrillHoleType, drill_hole};
@@ -39,7 +39,7 @@ pub struct JlcCastellationCheck {
 
 /// Plated holes, not vias, whose centre lies within a quarter of their
 /// diameter of the canonical board's outline.
-pub fn castellations(imported: &ImportedDesign) -> anyhow::Result<Castellations> {
+pub fn castellations(imported: &Design) -> anyhow::Result<Castellations> {
     let substrate = crate::commands::board_array::eligibility::board_substrate(
         imported,
         Resolution::default().strict(),

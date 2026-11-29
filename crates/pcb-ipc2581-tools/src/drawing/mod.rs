@@ -12,10 +12,10 @@ mod views;
 
 use anyhow::{Context, Result};
 use ipc2581::Ipc2581;
+use pcb_ir::dialects::ipc::Design;
 use pcb_ir::dialects::ipc::{ArtworkScope, ProfileSet};
 use pcb_ir::dialects::{LayerRole, Side};
 use pcb_ir::geom::{BBox, ContourBuf, Point, Resolution};
-use pcb_ir::import::ipc2581::ImportedDesign;
 use pcb_ir::render::RenderOptions;
 
 use self::blocks::{Block, Cell, Column, Figure, Material, Notes, Sample, ScoreSection, Table};
@@ -73,7 +73,7 @@ struct Clear {
 /// Draw the fabrication drawing of a design as a PDF.
 pub fn fab_drawing(
     ipc: &Ipc2581,
-    imported: &ImportedDesign,
+    imported: &Design,
     options: &FabDrawingOptions,
     resolution: Resolution,
 ) -> Result<Vec<u8>> {

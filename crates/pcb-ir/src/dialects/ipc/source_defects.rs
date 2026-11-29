@@ -1,7 +1,7 @@
 //! Known defects of the exporters that write our source files, undone once
 //! at import so every consumer sees the file the exporter meant to write.
 
-use super::*;
+use ipc2581::Ipc2581;
 
 /// A KiCad release whose exporter wrote a flipped footprint's `Xform`
 /// rotation in a non-standard form.
@@ -69,6 +69,9 @@ impl FlippedRotationDefect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dialects::ipc::Design;
+    use crate::geom::{Point, Resolution};
+    use crate::import::ipc2581::import_design;
 
     /// A board with one flipped and one unflipped part, as `revision` wrote it.
     fn board(revision: &str, flipped_rotation: f64) -> Ipc2581 {
@@ -110,7 +113,7 @@ mod tests {
             defective.flipped_rotation_defect.as_ref().unwrap().exporter,
             "KiCad 10.0.3"
         );
-        let landmark = |design: &ImportedDesign, index: usize| {
+        let landmark = |design: &Design, index: usize| {
             design.components[index]
                 .local_from_component
                 .transform_point(Point::new(2.0, 1.0))
@@ -119,7 +122,7 @@ mod tests {
             let (expected, actual) = (landmark(&standard, index), landmark(&defective, index));
             assert!((expected.x - actual.x).abs() < 1e-9 && (expected.y - actual.y).abs() < 1e-9);
         }
-        let corrected = |design: &ImportedDesign| {
+        let corrected = |design: &Design| {
             design
                 .components
                 .iter()

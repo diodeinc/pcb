@@ -4,6 +4,7 @@ pub mod ipc;
 pub mod kicad;
 pub mod mask;
 pub mod nc;
+pub mod physical;
 pub mod placement;
 
 /// Fabrication role of a physical layer image.

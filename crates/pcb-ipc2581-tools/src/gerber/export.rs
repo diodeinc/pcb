@@ -26,10 +26,10 @@ use pcb_ir::dialects::ipc::{
     FeatureRole, FiducialKind, LayoutPurpose, PlatingKind, PrimitiveRef, ProfileSet,
     lower_layer_to_artwork_objects_with, lower_layer_to_artwork_with, profile_occurrences_for,
 };
+use pcb_ir::dialects::ipc::{Design, Document, LayerId};
 use pcb_ir::dialects::{LayerRole, Side as IrSide};
 use pcb_ir::geom::path::ContourBuf;
 use pcb_ir::geom::{BBox, Paint, Polarity, Span, StrokeStyle};
-use pcb_ir::import::ipc2581::{GeometryDocument, ImportedDesign, LayerId};
 #[cfg(not(target_family = "wasm"))]
 use rayon::prelude::*;
 
@@ -39,7 +39,7 @@ pub(crate) type StandardPrimitives<'a> = HashMap<ipc2581::Symbol, &'a StandardPr
 
 /// The dictionary's standard primitives by id. The first entry of an id
 /// wins, as a scan of the dictionary finds it.
-pub(crate) fn standard_primitives(imported: &ImportedDesign) -> StandardPrimitives<'_> {
+pub(crate) fn standard_primitives(imported: &Design) -> StandardPrimitives<'_> {
     imported
         .content
         .dictionary_standard
@@ -67,7 +67,7 @@ pub struct GerberExportOptions {
 const PROFILE_STROKE_WIDTH_MM: f64 = 0.05;
 
 pub fn build_gerber_x2_files(
-    imported: &ImportedDesign,
+    imported: &Design,
     view: ArtworkScope,
     options: &GerberExportOptions,
     resolution: Resolution,
@@ -188,7 +188,7 @@ enum GerberLayerRole {
 }
 
 fn export_layer_plans<'a>(
-    imported: &ImportedDesign,
+    imported: &Design,
     layers: &'a [Layer],
     include_auxiliary_layers: bool,
 ) -> Vec<ExportLayerPlan<'a>> {
@@ -440,7 +440,7 @@ impl GerberPart {
     }
 }
 
-fn gerber_part_for_ipc_view(imported: &ImportedDesign, view: ArtworkScope) -> Result<GerberPart> {
+fn gerber_part_for_ipc_view(imported: &Design, view: ArtworkScope) -> Result<GerberPart> {
     let step = geometry::step_artwork::root_step(imported, false)?;
     Ok(if view == ArtworkScope::Board || !step.is_panel() {
         GerberPart::Single
@@ -476,9 +476,9 @@ fn layer_attributes(
 }
 
 fn artwork_from_ipc_layer(
-    imported: &ImportedDesign,
+    imported: &Design,
     standard_primitives: &StandardPrimitives,
-    doc: &GeometryDocument,
+    doc: &Document,
     spec: GerberArtworkSpec,
 ) -> GerberArtwork {
     let layer = &doc.layers[0];
@@ -512,7 +512,7 @@ fn artwork_from_ipc_layer(
 /// One layer of the Step graph under the primary Step, each Step normalized
 /// to positive artwork and lowered once in its own coordinates.
 fn hierarchical_artwork_from_ipc_layer(
-    imported: &ImportedDesign,
+    imported: &Design,
     standard_primitives: &StandardPrimitives,
     layer: LayerId,
     layer_name: &str,
@@ -559,7 +559,7 @@ fn hierarchical_artwork_from_ipc_layer(
 /// whose finished dimensions are carried separately by the plated NC files.
 /// Filter only the export copy, before normalization subtracts the cavities;
 /// the imported material geometry still needs them for viewers and DFM.
-fn retain_gerber_features(doc: &mut GeometryDocument, role: GerberLayerRole) {
+fn retain_gerber_features(doc: &mut Document, role: GerberLayerRole) {
     if role == GerberLayerRole::Copper {
         pcb_ir::dialects::ipc::process::retain_features(doc, |feature| {
             !(feature.is_drill_like()
@@ -620,7 +620,7 @@ struct GerberArtworkSpec {
 }
 
 fn synthetic_profile_gerber_file(
-    imported: &ImportedDesign,
+    imported: &Design,
     view: ArtworkScope,
     accuracy: GeometryAccuracy,
 ) -> Result<Option<GerberX2File>> {
@@ -630,7 +630,7 @@ fn synthetic_profile_gerber_file(
 }
 
 fn board_array_profile_gerber_files(
-    imported: &ImportedDesign,
+    imported: &Design,
     relief_debug_dir: Option<&Path>,
     resolution: Resolution,
 ) -> Result<Vec<GerberX2File>> {
@@ -888,7 +888,7 @@ fn payloads_bbox(payloads: &[ContourBuf]) -> BBox {
 fn append_profile_occurrences(
     artwork: &mut GerberArtwork,
     layer: u32,
-    doc: &GeometryDocument,
+    doc: &Document,
     profile_set: ProfileSet,
 ) {
     for occurrence in profile_occurrences_for(doc, profile_set) {
@@ -974,8 +974,8 @@ pub(crate) fn catalogue_aperture(
 }
 
 fn object_attributes(
-    imported: &ImportedDesign,
-    doc: &GeometryDocument,
+    imported: &Design,
+    doc: &Document,
     feature: &Feature,
     role: GerberLayerRole,
     side: IrSide,
@@ -1004,7 +1004,7 @@ fn object_attributes(
 }
 
 fn aperture_function(
-    doc: &GeometryDocument,
+    doc: &Document,
     feature: &Feature,
     role: GerberLayerRole,
     side: IrSide,
@@ -1028,7 +1028,7 @@ fn aperture_function(
 /// What a copper feature is, from the most to the least specific thing the
 /// source says about it.
 fn copper_aperture_function(
-    doc: &GeometryDocument,
+    doc: &Document,
     feature: &Feature,
     side: IrSide,
 ) -> &'static [&'static str] {
@@ -2098,7 +2098,7 @@ mod tests {
 
             // Check source import and normalization before exporting.
             let mut doc = pcb_ir::import::ipc2581::extract_layer(&ipc, "TOP", resolution).unwrap();
-            let image = |doc: &GeometryDocument| {
+            let image = |doc: &Document| {
                 pcb_ir::geom::ContourSet::from_painted_paths(
                     &doc.arena,
                     doc.features

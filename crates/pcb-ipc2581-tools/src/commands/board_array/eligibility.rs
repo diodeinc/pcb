@@ -6,8 +6,8 @@ use ipc2581::{
 };
 use pcb_ir::{
     dialects::ipc::{
-        ArtworkScope, LayoutStepKind, PlatingKind, ProfileSet, layout_steps_by_kind,
-        profile_occurrences_for, root_step,
+        ArtworkScope, Design, LayerId, LayoutStepKind, PlatingKind, ProfileSet,
+        layout_steps_by_kind, profile_occurrences_for, root_step,
     },
     geom::{
         BBox, ContourBuf, ContourSet, FillRule, PathCmd, PathOp, Resolution, Segment,
@@ -17,17 +17,14 @@ use pcb_ir::{
         },
         region::ring_signed_area,
     },
-    import::ipc2581::{ImportedDesign, LayerId, import_design},
+    import::ipc2581::import_design,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 /// The board's material: every board outline less its cutouts. Empty when
 /// the board has no Profile.
-pub(crate) fn board_substrate(
-    imported: &ImportedDesign,
-    resolution: Resolution,
-) -> Result<ContourSet> {
+pub(crate) fn board_substrate(imported: &Design, resolution: Resolution) -> Result<ContourSet> {
     let doc = &imported.geometry;
     let mut substrate = ContourSet::empty(resolution);
     for occurrence in profile_occurrences_for(doc, ProfileSet::BoardOutlines) {
@@ -202,7 +199,7 @@ impl Prepared {
 }
 
 fn courtyard_evidence(
-    imported: &ImportedDesign,
+    imported: &Design,
     resolution: Resolution,
 ) -> Result<(Vec<Evidence>, Vec<String>)> {
     let mut evidence = Vec::new();
@@ -322,7 +319,7 @@ const STAMP_HOLE_CLEARANCE_MM: f64 = 1.0;
 /// touches it still counts: the outline check treats touching as contact,
 /// and this filter must not decide otherwise.
 fn edge_plating_evidence(
-    imported: &ImportedDesign,
+    imported: &Design,
     substrate: &ContourSet,
     inward_mm: f64,
     resolution: Resolution,

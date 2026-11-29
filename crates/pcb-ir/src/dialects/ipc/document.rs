@@ -122,6 +122,14 @@ impl Document {
             .collect()
     }
 
+    /// Append references to named specs; returns their span of `spec_refs`.
+    pub fn push_spec_refs(&mut self, specs: &[Symbol]) -> crate::geom::Span {
+        let start = self.spec_refs.len() as u32;
+        self.spec_refs
+            .extend(specs.iter().map(|&spec| SpecRef { spec }));
+        crate::geom::Span::new(start, specs.len() as u32)
+    }
+
     pub fn warn(&mut self, message: impl Into<String>) {
         self.diagnostics.push(Diagnostic::warning(message));
     }

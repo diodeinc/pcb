@@ -9,18 +9,21 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use anyhow::{Context, Result, ensure};
 use ipc2581::types::StandardPrimitive;
 
-use crate::dialects::ipc::{ArtworkScope, FeatureRole, FeatureSpan, PlatingKind, PrimitiveRef};
+use super::{Association, PhysicalHoleKind};
+use crate::dialects::ipc::stackup::physical_stackup_layers;
+use crate::dialects::ipc::{
+    ArtworkScope, Design, FeatureDefinitionId, FeatureRole, FeatureSpan, LayerId, PlatingKind,
+    PrimitiveRef, is_copper,
+};
 use crate::geom::dfm::{BBoxIndex, region_clearance_within};
 use crate::geom::{Polarity, Resolution};
-use crate::import::ipc2581::{FeatureDefinitionId, ImportedDesign, LayerId, is_copper};
-use crate::import::physical::{Association, PhysicalHoleKind, physical_stackup_layers};
 
 /// Source definitions safe to remove in *every* occurrence in the complete
 /// board/array/panel. The input must have passed a source-completeness check.
 /// No geometry is mutated. Different-net and unknown-net copper also blocks
 /// removal, as do coincident lands and ambiguous hole associations.
 pub fn isolated_via_lands(
-    design: &ImportedDesign,
+    design: &Design,
     resolution: Resolution,
 ) -> Result<BTreeSet<FeatureDefinitionId>> {
     let layout = &design.geometry.layout;
@@ -190,7 +193,7 @@ pub fn isolated_via_lands(
             };
             let image = &images[i];
             let margin = image.uncertainty_mm + max_error + 1e-6;
-            let isolated = claims.get(&crate::import::physical::LandId(occurrence.id)) == Some(&1)
+            let isolated = claims.get(&super::LandId(occurrence.id)) == Some(&1)
                 // A neighboring barrel can contact this land without having
                 // its own land here. Conservatively block on all other holes,
                 // even holes whose span or plating cannot establish contact.

@@ -2,8 +2,6 @@
 
 use super::*;
 
-pub const FAB_PANEL_STEP_NAME: &str = "fab_panel";
-
 /// The Step a file is about: the first the Content references, else the
 /// first declared.
 pub fn primary_step<'a>(ipc: &Ipc2581, steps: &'a [Step]) -> Option<&'a Step> {

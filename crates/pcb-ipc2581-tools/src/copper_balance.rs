@@ -26,7 +26,7 @@ use pcb_ir::geom::{ContourSet, FillRule, PathOp, Point};
 use serde::Serialize;
 
 use crate::ipc2581::Ipc2581;
-use pcb_ir::import::ipc2581::CopperBalanceKind;
+use pcb_ir::dialects::ipc::CopperBalanceKind;
 
 /// Maximum violation area tolerated when certifying a balancing region.
 pub const CERTIFICATE_AREA_TOLERANCE_MM2: f64 = 1e-4;

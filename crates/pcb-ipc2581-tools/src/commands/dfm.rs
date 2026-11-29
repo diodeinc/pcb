@@ -8,7 +8,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use pcb_ir::import::ipc2581::ImportedDesign;
+use pcb_ir::dialects::ipc::Design;
 #[cfg(any(feature = "cli", test))]
 use pcb_ir::import::ipc2581::import_design;
 #[cfg(feature = "cli")]
@@ -77,7 +77,7 @@ pub fn builtin_pdks() -> &'static [BuiltinPdk] {
 /// flexible design the PDK has no qualified profile for: none of its rules
 /// can judge it.
 pub fn check(
-    imported: &ImportedDesign,
+    imported: &Design,
     request: CheckRequest<'_>,
     resolution: Resolution,
 ) -> Result<DfmReport> {
@@ -87,7 +87,7 @@ pub fn check(
 /// [`check`], also drawing the report's scene when `scene` is set. Only the
 /// database reads the scene, so a summary-only run skips building it.
 fn check_with_scene(
-    imported: &ImportedDesign,
+    imported: &Design,
     request: CheckRequest<'_>,
     resolution: Resolution,
     scene: bool,
@@ -214,7 +214,7 @@ fn check_with_scene(
 /// support rules report what the design lacks.
 fn select_profile(
     pdk: &pdk::Pdk,
-    imported: &ImportedDesign,
+    imported: &Design,
     scope: pcb_ir::dialects::ipc::ArtworkScope,
     resolution: Resolution,
     technology: Option<pdk::Technology>,
@@ -572,7 +572,7 @@ mod fixtures {
         )
     }
 
-    pub fn import(xml: &str) -> ImportedDesign {
+    pub fn import(xml: &str) -> Design {
         import_design(&Ipc2581::parse(xml).unwrap(), Resolution::default()).unwrap()
     }
 

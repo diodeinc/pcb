@@ -1,8 +1,13 @@
 //! Copying a definition layer into a target document under one occurrence.
 
-use super::*;
+use std::collections::HashMap;
 
-pub(super) fn source_layer_set_span(source: &GeometryDocument, layer_index: usize) -> Result<u32> {
+use anyhow::{Context, Result};
+
+use super::{Document, FeaturePlacementGroup, FeatureSet};
+use crate::geom::{Affine2, BBox, Span};
+
+pub(super) fn source_layer_set_span(source: &Document, layer_index: usize) -> Result<u32> {
     let layer = &source.layers[layer_index];
     let mut span = 0;
     for set in layer.sets.slice(&source.feature_sets) {
@@ -24,8 +29,8 @@ pub(super) fn append_span<T: Clone>(target: &mut Vec<T>, source: &[T], span: Spa
 /// Append one source layer under `transform` to the target's only layer and
 /// return the bounds of what it added.
 pub(super) fn append_transformed_layer(
-    target: &mut GeometryDocument,
-    source: &GeometryDocument,
+    target: &mut Document,
+    source: &Document,
     layer_index: usize,
     transform: Affine2,
     source_set_offset: u32,

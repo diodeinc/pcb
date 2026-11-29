@@ -1,1 +1,1 @@
-pub(crate) use pcb_ir::import::ipc2581::FAB_PANEL_STEP_NAME;
+pub(crate) use pcb_ir::dialects::ipc::FAB_PANEL_STEP_NAME;

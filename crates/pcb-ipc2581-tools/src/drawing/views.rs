@@ -5,13 +5,13 @@ use anyhow::Result;
 use ipc2581::Symbol;
 use ipc2581::types::LayerFunction;
 use pcb_ir::dialects::artwork::{self, Aperture, ApertureShape, Geometry, Object, PaintStage};
+use pcb_ir::dialects::ipc::{Design, LayerId};
 use pcb_ir::dialects::ipc::{FeatureSpan, ProfileSet, profile_occurrences_for};
 use pcb_ir::dialects::{LayerRole, Side};
 use pcb_ir::geom::{
     Affine2, BBox, ContourBuf, FillRule, LineCap, LinePattern, Paint, PathCmd, Point, Polarity,
     StrokeStyle,
 };
-use pcb_ir::import::ipc2581::{ImportedDesign, LayerId};
 use pcb_ir::render::LayerStyle;
 
 use super::data::{
@@ -184,7 +184,7 @@ impl View {
     }
 }
 
-pub fn outline(imported: &ImportedDesign, set: ProfileSet) -> (Vec<ContourBuf>, BBox) {
+pub fn outline(imported: &Design, set: ProfileSet) -> (Vec<ContourBuf>, BBox) {
     let geometry = &imported.geometry;
     let mut bounds = BBox::empty();
     let mut contours = Vec::new();

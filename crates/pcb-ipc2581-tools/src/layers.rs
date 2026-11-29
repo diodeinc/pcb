@@ -10,8 +10,8 @@ use pcb_ir::dialects::ipc::{
     resolve_two_sided_surface_layers,
 };
 
-use pcb_ir::import::ipc2581::ImportedDesign;
-pub use pcb_ir::import::ipc2581::{is_copper, layer_role, side_for_layer as ir_side};
+use pcb_ir::dialects::ipc::Design;
+pub use pcb_ir::dialects::ipc::{is_copper, layer_role, side_for_layer as ir_side};
 
 /// Canonical copper-layer identities and sides for per-layer geometry work.
 pub fn copper_layers(ecad: &Ecad) -> Vec<BoardArrayCopperLayer> {
@@ -35,7 +35,7 @@ pub fn two_sided_surface_layers(ecad: &Ecad) -> Result<TwoSidedSurfaceLayers, Su
 }
 
 /// Copper layers top to bottom: as the stackup orders them, else as declared.
-pub fn copper_order(imported: &ImportedDesign) -> Vec<Symbol> {
+pub fn copper_order(imported: &Design) -> Vec<Symbol> {
     let mut copper = imported
         .layer_definitions
         .iter()

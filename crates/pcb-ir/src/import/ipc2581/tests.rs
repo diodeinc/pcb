@@ -1473,7 +1473,7 @@ fn imported_design_carries_global_bom_and_package_associations() {
         .iter()
         .find(|component| imported.resolve(component.source.part) == "part-a")
         .unwrap();
-    assert_eq!(a.population, PopulationState::DoNotPopulate);
+    assert_eq!(a.population, Population::DoNotPopulate);
     assert_eq!(a.bom_references.len(), 1);
     let a_package = imported.package_definition(a.package.unwrap()).unwrap();
     assert_eq!(imported.resolve(a_package.source.name), "pkg-a");
@@ -1498,7 +1498,7 @@ fn imported_design_carries_global_bom_and_package_associations() {
         .iter()
         .find(|component| imported.resolve(component.source.part) == "part-b")
         .unwrap();
-    assert_eq!(b.population, PopulationState::Unspecified);
+    assert_eq!(b.population, Population::Unspecified);
     assert_eq!(b.bom_references.len(), 1);
     assert_eq!(
         bom_reference(&imported.boms, b.bom_references[0])
@@ -1512,7 +1512,7 @@ fn imported_design_carries_global_bom_and_package_associations() {
         .iter()
         .find(|component| imported.resolve(component.source.part) == "part-b-u1")
         .unwrap();
-    assert_eq!(repeated_refdes.population, PopulationState::Unspecified);
+    assert_eq!(repeated_refdes.population, Population::Unspecified);
     assert!(repeated_refdes.bom_references.is_empty());
 
     let unselected = imported
@@ -1520,7 +1520,7 @@ fn imported_design_carries_global_bom_and_package_associations() {
         .iter()
         .find(|component| imported.resolve(component.source.part) == "other")
         .unwrap();
-    assert_eq!(unselected.population, PopulationState::Populate);
+    assert_eq!(unselected.population, Population::Populate);
     assert_eq!(unselected.bom_references.len(), 1);
     assert_eq!(
         imported.resolve(
@@ -1866,7 +1866,7 @@ fn nested_panel_layout_keeps_symbolic_parent_instances() {
 
 #[test]
 fn an_occurrence_layer_is_its_part_of_the_scope_in_its_own_frame() {
-    use LayoutOccurrenceId::{Instance, Root};
+    use crate::dialects::assembly::LayoutOccurrenceId::{Instance, Root};
     let design = import_design(&nested_panel_fixture(true), Resolution::default()).unwrap();
     let layer = design.layer_id("TOP").unwrap();
     let scope = ArtworkScope::ArrayFlattened;

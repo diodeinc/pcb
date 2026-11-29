@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use ipc2581::types::{LayerFunction, Side};
 use pcb_ir::dialects::ipc::{ArtworkScope, FeatureKind, PlatingKind};
+use pcb_ir::dialects::ipc::{Design, Document, LayerId, is_copper};
 use pcb_ir::geom::Polarity;
-use pcb_ir::import::ipc2581::{GeometryDocument, ImportedDesign, LayerId, is_copper};
 use serde::{Deserialize, Serialize};
 
 /// Drill hole statistics
@@ -67,7 +67,7 @@ pub struct ViaProfile {
 /// sits in are not mistaken for it. Sizes and centres are compared on a 1 µm
 /// grid; pads and holes are never in IPC placement groups, so their centres
 /// are in layer space.
-pub fn via_profiles(imported: &ImportedDesign) -> anyhow::Result<Vec<ViaProfile>> {
+pub fn via_profiles(imported: &Design) -> anyhow::Result<Vec<ViaProfile>> {
     let um = |mm: f64| (mm * 1000.0).round() as i64;
     let mut holes = Vec::new();
     // Smallest pad per centre and padstack on each face; `None` for a face
@@ -132,10 +132,7 @@ pub fn via_profiles(imported: &ImportedDesign) -> anyhow::Result<Vec<ViaProfile>
 
 /// Drill hole statistics with per-type distribution for one artwork scope:
 /// `Board` counts one board, `ArrayLocal` only the array's own drills.
-pub fn drill_stats(
-    imported: &ImportedDesign,
-    scope: ArtworkScope,
-) -> anyhow::Result<Option<DrillStats>> {
+pub fn drill_stats(imported: &Design, scope: ArtworkScope) -> anyhow::Result<Option<DrillStats>> {
     let mut collector = DrillStatsCollector::default();
     let mut has_drill_layer = false;
     for (index, _) in imported
@@ -204,7 +201,7 @@ impl DrillStatsCollector {
 }
 
 /// Collect drill holes grouped by plating type, with per-diameter counts.
-fn collect_drill_info(doc: &GeometryDocument, collector: &mut DrillStatsCollector) {
+fn collect_drill_info(doc: &Document, collector: &mut DrillStatsCollector) {
     for layer in &doc.layers {
         for feature in layer.features.slice(&doc.features) {
             if let Some((diameter_mm, hole_type)) = drill_hole(feature) {
@@ -240,7 +237,7 @@ mod tests {
 
     /// Two boards in an array; vias `a`-`c` and a plated hole on each. Via
     /// `b` also sits in a narrower component pad, which is not its land.
-    fn via_board(bottom_copper: bool) -> ImportedDesign {
+    fn via_board(bottom_copper: bool) -> Design {
         let (bottom_layer, bottom_pads) = if bottom_copper {
             (
                 r#"<Layer name="B.Cu" layerFunction="SIGNAL" side="BOTTOM" polarity="POSITIVE"/>"#,

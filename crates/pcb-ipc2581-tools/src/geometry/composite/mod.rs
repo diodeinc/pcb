@@ -5,11 +5,11 @@ use anyhow::{Context, Result, anyhow};
 use ipc2581::Symbol;
 use pcb_ir::dialects::artwork::{Geometry, Object};
 use pcb_ir::dialects::ipc::{ArtworkScope, ProfileSet, profile_occurrences_for};
+use pcb_ir::dialects::ipc::{Design, LayerId};
 use pcb_ir::dialects::{LayerRole, Side};
 use pcb_ir::geom::{
     ContourBuf, ContourSet, LineCap, Paint, PathCmd, Polarity, Resolution, StrokeStyle,
 };
-use pcb_ir::import::ipc2581::{ImportedDesign, LayerId};
 use pcb_ir::render::composite::{
     Composite, CompositeStyle, Fabrication, Face, SurfaceMap, Thickness,
 };
@@ -31,7 +31,7 @@ const SCORE_GROOVE_WIDTH_MM: f64 = 0.4;
 /// in the inks its stackup gives it. The bottom is drawn as it looks turned
 /// over about the board's vertical axis.
 pub fn composite_artwork(
-    imported: &ImportedDesign,
+    imported: &Design,
     accessor: &IpcAccessor<'_>,
     sides: &[BoardSide],
     target: LayoutTarget,
@@ -111,7 +111,7 @@ pub(crate) fn rgb((red, green, blue): (u8, u8, u8)) -> u32 {
 
 fn face(
     composite: &mut Composite<Option<Symbol>>,
-    imported: &ImportedDesign,
+    imported: &Design,
     accessor: &IpcAccessor<'_>,
     side: BoardSide,
     board: bool,
@@ -162,7 +162,7 @@ fn face(
 }
 
 /// The top and bottom outer copper layers; a board with one has it on both.
-fn outer_copper(imported: &ImportedDesign) -> Result<[Symbol; 2]> {
+fn outer_copper(imported: &Design) -> Result<[Symbol; 2]> {
     let [top, bottom] =
         [Side::Top, Side::Bottom].map(|side| first_layer(imported, LayerRole::Copper, side));
     top.or(bottom)
@@ -172,7 +172,7 @@ fn outer_copper(imported: &ImportedDesign) -> Result<[Symbol; 2]> {
 }
 
 /// The first layer of `role` on `side`: for copper, the side's outer copper.
-fn first_layer(imported: &ImportedDesign, role: LayerRole, side: Side) -> Option<Symbol> {
+fn first_layer(imported: &Design, role: LayerRole, side: Side) -> Option<Symbol> {
     let mut layers = imported.layer_definitions.iter();
     layers
         .find(|layer| layer_role(layer.layer_function) == role && ir_side(layer.side) == side)
@@ -180,10 +180,10 @@ fn first_layer(imported: &ImportedDesign, role: LayerRole, side: Side) -> Option
 }
 
 /// One side of the board alone: the face [`composite_artwork`] draws, holes
-/// open as [`ImportedDesign::surface_openings`] leaves them, and the
+/// open as [`Design::surface_openings`] leaves them, and the
 /// thicknesses the stackup gives.
 pub fn surface_map(
-    imported: &ImportedDesign,
+    imported: &Design,
     accessor: &IpcAccessor<'_>,
     side: BoardSide,
     resolution: Resolution,
@@ -223,7 +223,7 @@ pub fn surface_map(
 
 /// The profile of the board, or of the array and every board in it: each
 /// outline and its cutouts.
-fn profile_contours(imported: &ImportedDesign, board: bool) -> Vec<ContourBuf> {
+fn profile_contours(imported: &Design, board: bool) -> Vec<ContourBuf> {
     let geometry = &imported.geometry;
     let profile_set = if board {
         ProfileSet::BoardOutlines
@@ -247,7 +247,7 @@ fn profile_contours(imported: &ImportedDesign, board: bool) -> Vec<ContourBuf> {
 /// they leave in the surface.
 fn array_fabrication(
     composite: &mut Composite<Option<Symbol>>,
-    imported: &ImportedDesign,
+    imported: &Design,
     resolution: Resolution,
 ) -> Result<Fabrication<Option<Symbol>>> {
     let lines = crate::geometry::board_array_vscore_lines(imported)?;

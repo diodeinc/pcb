@@ -1,14 +1,14 @@
 use anyhow::{Context, Result};
 use ipc2581::types::LayerFunction;
 use pcb_ir::dialects::ipc::ArtworkScope;
+use pcb_ir::dialects::ipc::{Design, LayerId};
 use pcb_ir::dialects::nc;
-use pcb_ir::import::ipc2581::{ImportedDesign, LayerId};
 
 use crate::manufacturing::ManufacturingFile;
 use crate::xnc::{XncAttribute, XncBuilder, write_xnc};
 
 pub(crate) fn build_xnc_drill_files_from_design(
-    imported: &ImportedDesign,
+    imported: &Design,
     view: ArtworkScope,
 ) -> Result<Vec<ManufacturingFile>> {
     let copper_layers = copper_layer_refs(&imported.layer_definitions);
@@ -54,7 +54,7 @@ enum XncSpanKey {
 }
 
 fn xnc_files_from_nc(
-    imported: &ImportedDesign,
+    imported: &Design,
     nc: &nc::Document,
     copper_layers: &[ipc2581::Symbol],
 ) -> Result<Vec<ManufacturingFile>> {
@@ -135,7 +135,7 @@ fn xnc_tool_attributes(object: &nc::Object, span: XncSpanKey) -> Vec<XncAttribut
     )]
 }
 
-fn xnc_object_attributes(imported: &ImportedDesign, object: &nc::Object) -> Vec<XncAttribute> {
+fn xnc_object_attributes(imported: &Design, object: &nc::Object) -> Vec<XncAttribute> {
     let mut attributes = Vec::new();
     if let Some(net) = object.net {
         attributes.push(XncAttribute::object("N", [imported.resolve(net)]));

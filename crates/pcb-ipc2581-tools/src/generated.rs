@@ -9,7 +9,7 @@ use ipc2581::types::{
     primitives::{UserPrimitive, UserShapeType},
 };
 use ipc2581::write;
-use pcb_ir::import::ipc2581::{
+use pcb_ir::dialects::ipc::{
     ARRAY_SEPARATION_ATTRIBUTE_NAME, ARRAY_SEPARATION_MOUSE_BITE_VALUE,
     COPPER_BALANCE_ATTRIBUTE_NAME, CopperBalanceKind,
 };

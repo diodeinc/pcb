@@ -1,9 +1,9 @@
 use anyhow::Result;
 use pcb_ir::dialects::assembly::Scope;
+use pcb_ir::dialects::ipc::Design;
 use pcb_ir::dialects::placement::{Document as PlacementDocument, lower_single_board};
-use pcb_ir::import::ipc2581::ImportedDesign;
 
-pub fn extract_single_board_placements(imported: &ImportedDesign) -> Result<PlacementDocument> {
+pub fn extract_single_board_placements(imported: &Design) -> Result<PlacementDocument> {
     lower_single_board(&imported.assembly_document(Scope::BoardArray)?)
 }
 

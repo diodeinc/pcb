@@ -5,9 +5,10 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{Context, Result, bail, ensure};
 use ipc2581::edit::{Doc, Node};
 use ipc2581::types::{LayerFunction, SetFeature};
+use pcb_ir::dialects::ipc::is_copper;
+use pcb_ir::dialects::physical::unused_via_lands::isolated_via_lands;
 use pcb_ir::geom::Resolution;
-use pcb_ir::import::ipc2581::{import_design, is_copper};
-use pcb_ir::import::unused_via_lands::isolated_via_lands;
+use pcb_ir::import::ipc2581::import_design;
 
 /// Remove only explicit Pad elements whose every placed occurrence is isolated.
 /// Padstack definitions, drills, endpoints, and all unrelated XML stay intact.

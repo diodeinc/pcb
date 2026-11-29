@@ -5,6 +5,7 @@ pub mod step_artwork;
 
 use anyhow::{Context, Result, bail};
 use ipc2581::{Symbol, types::LayerFunction};
+pub(crate) use pcb_ir::dialects::ipc::Document;
 use pcb_ir::dialects::ipc::{
     ArtworkScope, BoardArrayFabricationProfile, BoardArrayReliefFeatures, Feature, FeatureBucket,
     FeatureDomain, FeatureKind, PlatingKind,
@@ -13,18 +14,17 @@ use pcb_ir::dialects::ipc::{
         vscore_lines_for,
     },
 };
+use pcb_ir::dialects::ipc::{Design, LayerId};
 use pcb_ir::geom::Resolution;
 use pcb_ir::geom::dfm::BBoxIndex;
 use pcb_ir::geom::{BBox, ContourBuf, ContourSet, Point, Polarity};
-pub(crate) use pcb_ir::import::ipc2581::GeometryDocument;
-use pcb_ir::import::ipc2581::{ImportedDesign, LayerId};
 
 pub use pcb_ir::import::ipc2581::{extract_layer, extract_layer_for_view, extract_layout};
 
 /// V-score centerlines per scoring layer (`VCut` and `Score` functions) for
 /// the given artwork scope.
 pub fn vscore_lines(
-    imported: &ImportedDesign,
+    imported: &Design,
     scope: ArtworkScope,
 ) -> Result<Vec<(ipc2581::Symbol, LayerFunction, VScoreLine)>> {
     let mut lines = Vec::new();
@@ -53,7 +53,7 @@ pub fn vscore_lines(
     Ok(lines)
 }
 
-pub fn board_array_vscore_lines(imported: &ImportedDesign) -> Result<Vec<VScoreLine>> {
+pub fn board_array_vscore_lines(imported: &Design) -> Result<Vec<VScoreLine>> {
     Ok(vscore_lines(imported, ArtworkScope::ArrayFlattened)?
         .into_iter()
         .map(|(_, _, line)| line)
@@ -61,8 +61,8 @@ pub fn board_array_vscore_lines(imported: &ImportedDesign) -> Result<Vec<VScoreL
 }
 
 pub fn board_array_fabrication_profile(
-    imported: &ImportedDesign,
-    layout: &GeometryDocument,
+    imported: &Design,
+    layout: &Document,
     score_lines: &[VScoreLine],
     resolution: Resolution,
 ) -> Result<BoardArrayFabricationProfile> {
@@ -71,8 +71,8 @@ pub fn board_array_fabrication_profile(
 }
 
 pub fn board_array_fabrication_profile_with_debug(
-    imported: &ImportedDesign,
-    layout: &GeometryDocument,
+    imported: &Design,
+    layout: &Document,
     score_lines: &[VScoreLine],
     resolution: Resolution,
 ) -> Result<(
@@ -83,8 +83,8 @@ pub fn board_array_fabrication_profile_with_debug(
 }
 
 fn fabrication_profile(
-    imported: &ImportedDesign,
-    layout: &GeometryDocument,
+    imported: &Design,
+    layout: &Document,
     score_lines: &[VScoreLine],
     resolution: Resolution,
     debug: bool,
@@ -105,7 +105,7 @@ fn fabrication_profile(
 }
 
 fn board_array_relief_features(
-    imported: &ImportedDesign,
+    imported: &Design,
     score_lines: &[VScoreLine],
     resolution: Resolution,
 ) -> Result<BoardArrayReliefFeatures> {
@@ -174,7 +174,7 @@ fn board_array_relief_features(
 }
 
 fn collect_relief_feature_candidates(
-    imported: &ImportedDesign,
+    imported: &Design,
 ) -> Result<(Vec<ReliefFeatureCandidate>, Vec<ReliefFeatureCandidate>)> {
     let mut cutouts = Vec::new();
     let mut envelopes = Vec::new();
@@ -235,7 +235,7 @@ struct ReliefRegion {
 }
 
 impl ReliefFeatureCandidate {
-    fn new(doc: &GeometryDocument, feature: &Feature) -> Self {
+    fn new(doc: &Document, feature: &Feature) -> Self {
         Self {
             contours: doc.placed_feature_contours(feature),
             bbox: feature.bbox,

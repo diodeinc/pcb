@@ -9,8 +9,8 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
+use pcb_ir::dialects::ipc::Design;
 use pcb_ir::dialects::ipc::{ArtworkScope, LayoutStepKind};
-use pcb_ir::import::ipc2581::ImportedDesign;
 #[cfg(feature = "cli")]
 use pcb_ir::import::ipc2581::import_design;
 use zip::{ZipWriter, write::FileOptions};
@@ -49,7 +49,7 @@ pub struct ManufacturingFile {
 
 /// Every Gerber X2 layer, XNC drill files, and Gerber job for one artwork scope.
 pub fn build_manufacturing_package(
-    imported: &ImportedDesign,
+    imported: &Design,
     options: &ManufacturingExportOptions,
     resolution: Resolution,
 ) -> Result<ManufacturingPackage> {
@@ -82,7 +82,7 @@ pub fn build_manufacturing_package(
 /// Missing characteristics are undefined, not defaults. In particular, IPC's
 /// material specs do not supply CAD clearance/width design rules.
 fn build_gerber_job(
-    imported: &ImportedDesign,
+    imported: &Design,
     scope: ArtworkScope,
     files: &[ManufacturingFile],
 ) -> Result<ManufacturingFile> {
@@ -495,7 +495,7 @@ mod tests {
         </Step>
       </CadData></Ecad></IPC-2581>"#;
 
-    fn job_design() -> ImportedDesign {
+    fn job_design() -> Design {
         import_design(
             &ipc2581::Ipc2581::parse(JOB_BOARD).unwrap(),
             Resolution::default(),
@@ -503,7 +503,7 @@ mod tests {
         .unwrap()
     }
 
-    fn job_value(design: &ImportedDesign, files: &[ManufacturingFile]) -> Value {
+    fn job_value(design: &Design, files: &[ManufacturingFile]) -> Value {
         serde_json::from_str(
             &build_gerber_job(design, ArtworkScope::Board, files)
                 .unwrap()

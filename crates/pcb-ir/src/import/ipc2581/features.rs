@@ -87,7 +87,7 @@ pub(super) fn push_feature_set_record(
     polarity: GeometryPolarity,
     copper_balance: Option<CopperBalanceMetadata>,
 ) -> u32 {
-    let spec_refs = push_spec_refs(doc, set.spec_refs.slice(&layer_feature.spec_refs));
+    let spec_refs = doc.push_spec_refs(set.spec_refs.slice(&layer_feature.spec_refs));
     let set_id = doc.feature_sets.len() as u32;
     doc.feature_sets.push(FeatureSet {
         layer,
@@ -159,7 +159,7 @@ pub(super) fn append_step_layer(
     let mark = DocumentMark::of(doc);
     let feature_start = doc.features.len() as u32;
     let set_start = doc.feature_sets.len() as u32;
-    let spec_refs = push_spec_refs(doc, &layer.spec_refs);
+    let spec_refs = doc.push_spec_refs(&layer.spec_refs);
     let layer_index = doc.layers.len() as u32;
     doc.layers.push(GeometryLayer {
         name: layer_name.to_string(),
@@ -1103,9 +1103,6 @@ pub(super) fn extract_polygon(
 /// Declares every hole of a Set a mouse bite: an unplated drill that
 /// perforates a breakaway tab instead of serving the finished board.
 /// IPC-2581 has no element or enumeration for one.
-pub const ARRAY_SEPARATION_ATTRIBUTE_NAME: &str = "diode.array_separation";
-pub const ARRAY_SEPARATION_MOUSE_BITE_VALUE: &str = "mouse_bite";
-
 fn set_declares_mouse_bites(
     strings: &Interner,
     attributes: &[ipc2581::types::NonstandardAttribute],
@@ -1142,7 +1139,7 @@ pub(super) fn extract_hole(
     let mut feature = GeometryFeature::new(FeatureKind::Hole, GeometryPolarity::Dark);
     feature.source = source;
     feature.source_name = hole.name;
-    feature.spec_refs = push_spec_refs(doc, &hole.spec_refs);
+    feature.spec_refs = doc.push_spec_refs(&hole.spec_refs);
     take_pushed_paths(doc, &mut feature, path_start);
     feature.shape = Some(shape);
     apply_ipc_placement(&mut feature, placement);

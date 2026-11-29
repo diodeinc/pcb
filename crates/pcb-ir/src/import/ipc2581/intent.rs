@@ -2,55 +2,7 @@
 //! material, span and side.
 
 use super::*;
-
-pub fn is_copper(function: LayerFunction) -> bool {
-    matches!(
-        function,
-        LayerFunction::Conductor
-            | LayerFunction::CondFilm
-            | LayerFunction::CondFoil
-            | LayerFunction::Plane
-            | LayerFunction::Signal
-            | LayerFunction::Mixed
-    )
-}
-
-pub fn layer_role(function: LayerFunction) -> crate::dialects::LayerRole {
-    layer_class(function).0
-}
-
-/// A layer function's rendering role and the finer fabrication domain of the
-/// features on it.
-pub(super) fn layer_class(function: LayerFunction) -> (crate::dialects::LayerRole, FeatureDomain) {
-    use crate::dialects::LayerRole;
-    match function {
-        function if is_copper(function) => (LayerRole::Copper, FeatureDomain::Copper),
-        LayerFunction::Solderpaste | LayerFunction::Pastemask => {
-            (LayerRole::Paste, FeatureDomain::Paste)
-        }
-        LayerFunction::Soldermask => (LayerRole::Soldermask, FeatureDomain::Soldermask),
-        LayerFunction::Silkscreen | LayerFunction::Legend => {
-            (LayerRole::Legend, FeatureDomain::Legend)
-        }
-        LayerFunction::Drill => (LayerRole::Drill, FeatureDomain::Drill),
-        LayerFunction::Rout => (LayerRole::Profile, FeatureDomain::Rout),
-        LayerFunction::VCut => (LayerRole::Profile, FeatureDomain::VCut),
-        LayerFunction::Score => (LayerRole::Profile, FeatureDomain::Score),
-        LayerFunction::BoardOutline => (LayerRole::Profile, FeatureDomain::Profile),
-        LayerFunction::EdgeChamfer | LayerFunction::EdgePlating => {
-            (LayerRole::Profile, FeatureDomain::Other)
-        }
-        LayerFunction::Assembly
-        | LayerFunction::BoardFab
-        | LayerFunction::Courtyard
-        | LayerFunction::Document
-        | LayerFunction::Graphic
-        | LayerFunction::Fixture
-        | LayerFunction::Probe
-        | LayerFunction::Rework => (LayerRole::Mechanical, FeatureDomain::Mechanical),
-        _ => (LayerRole::Other, FeatureDomain::Other),
-    }
-}
+use crate::dialects::ipc::classify::layer_class;
 
 /// Fill in whatever intent extraction left open from the feature's kind and
 /// the layer it sits on.
@@ -137,17 +89,6 @@ pub(super) fn span_for_layer(layer: &Layer, domain: FeatureDomain) -> FeatureSpa
         | FeatureDomain::Profile => FeatureSpan::ThroughBoard,
         FeatureDomain::Unknown => FeatureSpan::Unknown,
         _ => FeatureSpan::Layer(layer.name),
-    }
-}
-
-/// An IPC layer side in the IR's vocabulary; a layer on both or neither
-/// outer side has none.
-pub fn side_for_layer(side: Option<ipc2581::types::ecad::Side>) -> crate::dialects::Side {
-    match side {
-        Some(ipc2581::types::ecad::Side::Top) => crate::dialects::Side::Top,
-        Some(ipc2581::types::ecad::Side::Bottom) => crate::dialects::Side::Bottom,
-        Some(ipc2581::types::ecad::Side::Internal) => crate::dialects::Side::Inner,
-        _ => crate::dialects::Side::None,
     }
 }
 

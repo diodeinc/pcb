@@ -1,6 +1,9 @@
 use crate::geom::{Affine2, BBox, Span};
 use ipc2581::Symbol;
 
+/// Name of the root Step of a generated fabrication panel.
+pub const FAB_PANEL_STEP_NAME: &str = "fab_panel";
+
 /// Canonical IPC layout graph.
 ///
 /// IPC-2581 stores panelization as reusable `Step` definitions plus

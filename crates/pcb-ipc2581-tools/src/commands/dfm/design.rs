@@ -44,13 +44,12 @@ use pcb_ir::geom::{Affine2, BBox, ContourSet, Point, Polarity, PreparedRegion, S
 use rayon::prelude::*;
 
 use super::pdk::PartialDepth;
-use crate::geometry::GeometryDocument;
 use crate::layers;
-use pcb_ir::import::ipc2581::{
-    BomReferenceId, ComponentDefinitionId, ComponentOccurrenceId, FeatureOccurrenceId,
-    ImportedDesign, LayerId, LayoutOccurrenceId, PopulationState, feature_occurrence_id,
+use pcb_ir::dialects::assembly::{
+    BomReferenceId, ComponentDefinitionId, ComponentOccurrenceId, LayoutOccurrenceId, Population,
 };
-use pcb_ir::import::physical::{Association, LandId, PhysicalHole};
+use pcb_ir::dialects::ipc::{self, FeatureOccurrenceId, LayerId, feature_occurrence_id};
+use pcb_ir::dialects::physical::{Association, LandId, PhysicalHole};
 
 use super::report::{
     DrillSpan, Frame, LayerRef, LayoutContext, LayoutOccurrence, Placement, SourceLocator,
@@ -62,7 +61,7 @@ use crate::assembly::{self, ComponentFacts};
 type AnnularEnclosure = (bool, Option<Distance>);
 
 pub(super) struct Design<'a> {
-    pub imported: &'a ImportedDesign,
+    pub imported: &'a ipc::Design,
     pub scope: ArtworkScope,
     /// The layout Step this design is the frame of.
     pub step: u32,
@@ -153,7 +152,7 @@ fn pool<T: Default>(
 /// Step, which the scope names like any other occurrence.
 #[derive(Clone, Copy)]
 struct Source<'a> {
-    imported: &'a ImportedDesign,
+    imported: &'a ipc::Design,
     scope: ArtworkScope,
     root: LayoutOccurrenceId,
     resolution: Resolution,
@@ -183,12 +182,12 @@ impl Source<'_> {
     }
 
     /// One layer of the Step and everything it places, in the Step's frame.
-    fn layer(&self, layer_index: usize) -> Result<GeometryDocument> {
+    fn layer(&self, layer_index: usize) -> Result<ipc::Document> {
         self.layer_of(layer_index, &|_| true)
     }
 
     /// One layer of the Step alone.
-    fn own_layer(&self, layer_index: usize) -> Result<GeometryDocument> {
+    fn own_layer(&self, layer_index: usize) -> Result<ipc::Document> {
         self.layer_of(layer_index, &|occurrence| occurrence == self.root)
     }
 
@@ -196,7 +195,7 @@ impl Source<'_> {
         &self,
         layer_index: usize,
         held: &dyn Fn(LayoutOccurrenceId) -> bool,
-    ) -> Result<GeometryDocument> {
+    ) -> Result<ipc::Document> {
         let layer = LayerId(layer_index as u32);
         self.imported
             .materialize_occurrence_layer(layer, self.scope, self.root, held)
@@ -211,7 +210,7 @@ impl Source<'_> {
         layer_index: usize,
         reach_mm: f64,
         others: &[(BBox, Option<u32>)],
-    ) -> Result<GeometryDocument> {
+    ) -> Result<ipc::Document> {
         let own = self.own_layer(layer_index)?;
         let placed = self
             .imported
@@ -272,7 +271,7 @@ pub(super) fn spans(first_branch: Option<u32>, second_branch: Option<u32>) -> bo
 impl<'a> Design<'a> {
     /// One design per Step the scope places, the layout root first.
     pub fn frames(
-        imported: &'a ImportedDesign,
+        imported: &'a ipc::Design,
         scope: ArtworkScope,
         rules: &[Rule],
         resolution: Resolution,
@@ -684,7 +683,7 @@ impl<'a> Design<'a> {
 
     /// The design of a fixture's board.
     #[cfg(test)]
-    pub fn board(imported: &'a ImportedDesign, rules: &[Rule], resolution: Resolution) -> Self {
+    pub fn board(imported: &'a ipc::Design, rules: &[Rule], resolution: Resolution) -> Self {
         Self::frames(imported, ArtworkScope::Board, rules, resolution)
             .unwrap()
             .remove(0)
@@ -789,7 +788,7 @@ impl<'a> Design<'a> {
 }
 
 fn collect_assembly_components(
-    imported: &ImportedDesign,
+    imported: &ipc::Design,
     step: u32,
     placements: &[LayoutOccurrenceId],
     primary_bom: Option<usize>,
@@ -847,7 +846,7 @@ fn collect_assembly_components(
         .collect()
 }
 
-fn primary_bom(imported: &ImportedDesign) -> Option<usize> {
+fn primary_bom(imported: &ipc::Design) -> Option<usize> {
     imported
         .content
         .bom_refs
@@ -856,7 +855,7 @@ fn primary_bom(imported: &ImportedDesign) -> Option<usize> {
 }
 
 fn component_is_included(
-    imported: &ImportedDesign,
+    imported: &ipc::Design,
     references: &[BomReferenceId],
     primary_bom: Option<usize>,
 ) -> bool {
@@ -1042,7 +1041,7 @@ impl PhysicalStackup {
 /// substrate material that is neither is stated too, and `None` when no
 /// dielectric is stated to be flexible.
 pub(super) fn flexible_technology(
-    imported: &ImportedDesign,
+    imported: &ipc::Design,
 ) -> Option<(super::pdk::Technology, Vec<String>)> {
     let (mut flexible, mut rigid) = (Vec::new(), false);
     for stackup in &imported.stackups {
@@ -1108,7 +1107,7 @@ pub(super) fn flexible_technology(
     (!flexible.is_empty()).then_some((technology, flexible))
 }
 
-fn collect_physical_stackup(imported: &ImportedDesign) -> Result<PhysicalStackup> {
+fn collect_physical_stackup(imported: &ipc::Design) -> Result<PhysicalStackup> {
     let stackup = match imported.stackups.as_slice() {
         [stackup] => stackup,
         [] => bail!("IPC-2581 file carries no physical stackup"),
@@ -1352,7 +1351,7 @@ pub(super) struct CopperLayer {
     /// Native curves already normalized while preparing this layer. A scene
     /// draws only the Step itself, so layers carrying placed content cannot
     /// share this document with it.
-    pub scene_source: Option<GeometryDocument>,
+    pub scene_source: Option<ipc::Document>,
     /// The final copper of the Step's own conductors, and of those it places
     /// that come within a rule's reach of anything outside their placement.
     pub conductors: Vec<CopperConductor>,
@@ -1866,7 +1865,7 @@ fn physical_copper_span(span: FeatureSpan, stackup: &PhysicalStackup) -> Option<
     }
 }
 
-fn source_net(document: &GeometryDocument, feature: &Feature) -> Option<Symbol> {
+fn source_net(document: &ipc::Document, feature: &Feature) -> Option<Symbol> {
     feature
         .net
         .or_else(|| document.feature_set(feature).and_then(|set| set.net))
@@ -1906,7 +1905,7 @@ fn hole_class(feature: &Feature) -> Option<HoleClass> {
 /// holes hold fasteners and stay PTHs.
 const LEADLESS_VIA_MAX_DRILL_MM: f64 = 0.5;
 
-fn reclass_leadless_holes(imported: &ImportedDesign, holes: &mut [Hole]) {
+fn reclass_leadless_holes(imported: &ipc::Design, holes: &mut [Hole]) {
     let document = &imported.geometry;
     let surface_pins = imported
         .components
@@ -1965,7 +1964,7 @@ fn reclass_leadless_holes(imported: &ImportedDesign, holes: &mut [Hole]) {
 /// The conductor a copper feature belongs to.
 fn copper_conductor(
     source: Source<'_>,
-    document: &GeometryDocument,
+    document: &ipc::Document,
     feature: &Feature,
 ) -> ConductorId {
     let step = feature.source_step_ref;
@@ -2031,7 +2030,7 @@ fn copper_conductor(
 }
 
 /// Standard IPC component membership, not a permission by itself.
-pub(super) fn component_copper(document: &GeometryDocument, feature: &Feature) -> Option<Symbol> {
+pub(super) fn component_copper(document: &ipc::Document, feature: &Feature) -> Option<Symbol> {
     if feature.kind == FeatureKind::Padstack {
         feature
             .pin_refs
@@ -2104,7 +2103,7 @@ impl Outside {
 /// `document` is normalized for artwork: its features are the painted ones.
 fn carried_conductors(
     source: Source<'_>,
-    document: &GeometryDocument,
+    document: &ipc::Document,
     drilled: &[(BBox, Option<u32>)],
 ) -> HashSet<ConductorId> {
     let mut conductors = HashMap::<ConductorId, BBox>::new();
@@ -2127,9 +2126,9 @@ fn carried_conductors(
 
 /// Lower normalized copper or soldermask with its source ownership intact.
 fn lower_attributed_artwork<Owner: Clone>(
-    document: &GeometryDocument,
+    document: &ipc::Document,
     role: LayerRole,
-    owner: &dyn Fn(&GeometryDocument, &Feature) -> Owner,
+    owner: &dyn Fn(&ipc::Document, &Feature) -> Owner,
 ) -> Result<artwork::Document<LayerFunction, Option<Owner>>> {
     pcb_ir::dialects::ipc::validate_artwork_ready(document)
         .map_err(|error| anyhow::anyhow!("layer is not artwork-ready: {error}"))?;
@@ -2155,7 +2154,7 @@ fn lower_attributed_artwork<Owner: Clone>(
 }
 
 fn conductor_order(
-    imported: &ImportedDesign,
+    imported: &ipc::Design,
     id: ConductorId,
 ) -> (
     u8,
@@ -2376,7 +2375,7 @@ fn collect_copper_layers(
 
 /// Unpopulated parts with no net on any of their copper, by Step. Their
 /// copper connects nothing, so it is artwork, declared as plainly as text.
-fn artwork_parts(imported: &ImportedDesign) -> HashSet<(Option<Symbol>, Symbol)> {
+fn artwork_parts(imported: &ipc::Design) -> HashSet<(Option<Symbol>, Symbol)> {
     let document = &imported.geometry;
     let netted = document
         .features
@@ -2392,7 +2391,7 @@ fn artwork_parts(imported: &ImportedDesign) -> HashSet<(Option<Symbol>, Symbol)>
     imported
         .components
         .iter()
-        .filter(|component| component.population == PopulationState::DoNotPopulate)
+        .filter(|component| component.population == Population::DoNotPopulate)
         .filter_map(|component| part(imported, component))
         .filter(|part| !netted.contains(part))
         .collect()
@@ -2400,8 +2399,8 @@ fn artwork_parts(imported: &ImportedDesign) -> HashSet<(Option<Symbol>, Symbol)>
 
 /// A component's Step and designator, as copper features name it.
 fn part(
-    imported: &ImportedDesign,
-    component: &pcb_ir::import::ipc2581::ComponentDefinition,
+    imported: &ipc::Design,
+    component: &ipc::ComponentDefinition,
 ) -> Option<(Option<Symbol>, Symbol)> {
     let step = imported.geometry.layout.steps[component.step as usize].source_step_ref;
     Some((Some(step), component.source.ref_des?))
@@ -2410,7 +2409,7 @@ fn part(
 /// Whether the source declares netless copper to be text: `TEXT` usage, or
 /// copper of an [`artwork_parts`] part. A bare graphic states no intent.
 fn declared_text(
-    imported: &ImportedDesign,
+    imported: &ipc::Design,
     artwork: &HashSet<(Option<Symbol>, Symbol)>,
     id: ConductorId,
 ) -> bool {
@@ -2711,7 +2710,7 @@ fn count_piece_pairs(designs: &mut [Design<'_>], placed: &[Vec<usize>]) {
 /// file attributes to no net leaves that rule uncertifiable. Other copper
 /// rules measure the composed image and are unaffected. What a placed Step
 /// leaves unattributed already blocks its own design.
-fn unattributed_copper(imported: &ImportedDesign, layers: &[CopperLayer]) -> Vec<Blocker> {
+fn unattributed_copper(imported: &ipc::Design, layers: &[CopperLayer]) -> Vec<Blocker> {
     layers
         .iter()
         .filter_map(|layer| {
@@ -2742,7 +2741,7 @@ fn unattributed_copper(imported: &ImportedDesign, layers: &[CopperLayer]) -> Vec
         .collect()
 }
 
-fn copper_weight_oz(imported: &ImportedDesign, layer: Symbol) -> Option<f64> {
+fn copper_weight_oz(imported: &ipc::Design, layer: Symbol) -> Option<f64> {
     let stackup_layer = imported
         .stackups
         .iter()
@@ -2795,7 +2794,7 @@ fn opens_mask(feature: &Feature) -> bool {
 /// keeps, and the image is whole wherever a reported piece is read. A web
 /// left out is walled by one placement alone, whose own Step's design
 /// reports it.
-fn webbed_openings(source: Source<'_>, document: &GeometryDocument) -> BBoxIndex {
+fn webbed_openings(source: Source<'_>, document: &ipc::Document) -> BBoxIndex {
     let openings = document
         .features
         .iter()
@@ -2966,7 +2965,7 @@ fn link_lands(
 /// padstack drills takes only a component pad anchored on its centre. A land
 /// is a pad of that component that holds the drill ([`holds_disk`]).
 fn intentional_npth_lands(
-    imported: &ImportedDesign,
+    imported: &ipc::Design,
     holes: &[Hole],
     copper_layers: &[CopperLayer],
 ) -> Vec<Vec<HoleLand>> {
@@ -3257,7 +3256,7 @@ mod tests {
     use super::super::fixtures::{self, import};
     use super::*;
 
-    fn root(imported: &ImportedDesign, scope: ArtworkScope) -> Source<'_> {
+    fn root(imported: &ipc::Design, scope: ArtworkScope) -> Source<'_> {
         Source {
             imported,
             scope,
@@ -3515,7 +3514,7 @@ mod tests {
         }
     }
 
-    fn slot_fixture(shape: &str) -> ImportedDesign {
+    fn slot_fixture(shape: &str) -> ipc::Design {
         import(&format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <IPC-2581 revision="C" xmlns="http://webstds.ipc.org/2581">

@@ -34,10 +34,3 @@ pub(super) fn map_spec_item_kind(kind: ipc2581::types::ecad::SpecItemKind) -> Sp
         ipc2581::types::ecad::SpecItemKind::Other => SpecItemKind::Other,
     }
 }
-
-pub(super) fn push_spec_refs(doc: &mut GeometryDocument, spec_refs: &[Symbol]) -> Span {
-    let start = doc.spec_refs.len() as u32;
-    doc.spec_refs
-        .extend(spec_refs.iter().copied().map(|spec| SpecRef { spec }));
-    Span::new(start, doc.spec_refs.len() as u32 - start)
-}
