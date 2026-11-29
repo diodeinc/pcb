@@ -82,7 +82,8 @@ pub(super) fn add_rail_art(
     let ecad = ipc.ecad().context("IPC-2581 file has no ECAD section")?;
     let surface = crate::layers::two_sided_surface_layers(ecad)?;
     // Top to bottom, as the layer ladder numbers them.
-    let stack = crate::layers::copper_order(&import_design(ipc, resolution)?)
+    let stack = import_design(ipc, resolution)?
+        .copper_stack()
         .into_iter()
         .map(|layer| ipc.resolve(layer).to_string())
         .collect::<Vec<_>>();

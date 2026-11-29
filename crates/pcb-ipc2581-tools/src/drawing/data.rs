@@ -19,7 +19,7 @@ use pcb_ir::geom::{BBox, ContourBuf, Point, Resolution};
 use crate::accessors::{
     BoardArrayGridInfo, ColorInfo, IpcAccessor, StackupDetails, StackupLayerInfo, StackupLayerType,
 };
-use crate::layers::{copper_order, ir_side, is_copper, layer_role};
+use crate::layers::{ir_side, is_copper, layer_role};
 
 pub struct Source<'a> {
     ipc: &'a Ipc2581,
@@ -190,7 +190,7 @@ pub fn span_layers(imported: &Design, copper: &[Symbol], span: FeatureSpan) -> (
 
 /// The drill table of what `scope` materializes, smallest tool first.
 pub fn drill_tools(imported: &Design, scope: ArtworkScope) -> Result<Vec<DrillTool>> {
-    let copper = copper_order(imported);
+    let copper = imported.copper_stack();
     let layer_count = copper.len().max(1);
     let mut tools = BTreeMap::new();
     for (index, layer) in imported.layer_definitions.iter().enumerate() {
@@ -303,7 +303,7 @@ impl FabLayer {
 
 /// The copper, mask and legend layers as they are built up, top to bottom.
 pub fn fab_layers(imported: &Design) -> Vec<FabLayer> {
-    let copper = copper_order(imported);
+    let copper = imported.copper_stack();
     let mut layers = imported
         .layer_definitions
         .iter()

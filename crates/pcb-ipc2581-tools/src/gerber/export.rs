@@ -201,11 +201,7 @@ fn export_layer_plans<'a>(
     layers: &'a [Layer],
     include_auxiliary_layers: bool,
 ) -> Vec<ExportLayerPlan<'a>> {
-    let copper_count = layers
-        .iter()
-        .filter(|layer| gerber_layer_role(layer.layer_function) == Some(GerberLayerRole::Copper))
-        .count();
-    let mut copper_index = 0;
+    let copper_stack = imported.copper_stack();
     let mut plans = Vec::new();
     let mut used_filenames = HashSet::new();
 
@@ -216,17 +212,14 @@ fn export_layer_plans<'a>(
         if !include_auxiliary_layers && role.is_auxiliary() {
             continue;
         }
-        if role == GerberLayerRole::Copper {
-            copper_index += 1;
-        }
+        // A copper layer's number is its place in the stack, not in the file.
+        let copper_number = copper_stack
+            .iter()
+            .position(|name| *name == layer.name)
+            .map_or(0, |place| place + 1);
         let source_layer_name = imported.resolve(layer.name);
-        let (filename, file_function) = layer_output(
-            role,
-            layer.side,
-            copper_index,
-            copper_count,
-            source_layer_name,
-        );
+        let (filename, file_function) =
+            layer_output(role, layer.side, copper_number, source_layer_name);
         plans.push(ExportLayerPlan {
             layer_id: LayerId(layer_index as u32),
             layer,
@@ -352,8 +345,7 @@ impl GerberLayerRole {
 fn layer_output(
     role: GerberLayerRole,
     side: Option<IpcSide>,
-    copper_index: usize,
-    copper_count: usize,
+    copper_number: usize,
     source_layer_name: &str,
 ) -> (String, Vec<String>) {
     let fields = |fields: &[&str]| fields.iter().map(|field| field.to_string()).collect();
@@ -369,17 +361,16 @@ fn layer_output(
     };
     match role {
         GerberLayerRole::Copper => {
-            let (filename, index, side) = match side {
-                Some(IpcSide::Top) => ("F_Cu.gtl".to_string(), 1, "Top"),
-                Some(IpcSide::Bottom) => ("B_Cu.gbl".to_string(), copper_count, "Bot"),
+            let (filename, side) = match side {
+                Some(IpcSide::Top) => ("F_Cu.gtl".to_string(), "Top"),
+                Some(IpcSide::Bottom) => ("B_Cu.gbl".to_string(), "Bot"),
                 // KiCad numbers inner layers from 1, excluding the top layer.
-                _ => (
-                    format!("In{0}_Cu.g{0}", copper_index - 1),
-                    copper_index,
-                    "Inr",
-                ),
+                _ => (format!("In{0}_Cu.g{0}", copper_number - 1), "Inr"),
             };
-            (filename, fields(&["Copper", &format!("L{index}"), side]))
+            (
+                filename,
+                fields(&["Copper", &format!("L{copper_number}"), side]),
+            )
         }
         GerberLayerRole::Paste => outer("F_Paste.gtp", "B_Paste.gbp", "Paste"),
         GerberLayerRole::Soldermask => outer("F_Mask.gts", "B_Mask.gbs", "Soldermask"),
@@ -1678,8 +1669,14 @@ mod tests {
 
     #[test]
     fn multilayer_copper_filenames_keep_physical_x2_numbering() {
-        for copper_count in [2, 4, 12] {
-            let layers = (1..=copper_count)
+        // The stack runs top, inner, bottom however the file declares it.
+        for (copper_count, outer_first) in [(2, false), (4, false), (12, false), (4, true)] {
+            let mut order = (1..=copper_count).collect::<Vec<_>>();
+            if outer_first {
+                order.rotate_right(1);
+            }
+            let layers = order
+                .into_iter()
                 .map(|index| {
                     let side = if index == 1 {
                         "TOP"

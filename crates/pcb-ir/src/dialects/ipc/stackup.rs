@@ -5,7 +5,8 @@ use std::collections::HashSet;
 use anyhow::{Result, bail, ensure};
 use ipc2581::Symbol;
 
-use super::{FeatureSpan, is_copper};
+use super::{Design, FeatureSpan, is_copper, side_for_layer};
+use crate::dialects::Side;
 
 pub(crate) fn feature_spans_layer(
     span: FeatureSpan,
@@ -154,4 +155,48 @@ pub fn physical_stackup_layers(
         );
     }
     Ok(Some(order))
+}
+
+impl Design {
+    /// The copper layers top to bottom, as exports number them: by the
+    /// stackup when it places every one, else outer sides first and last
+    /// with the inner layers between them as declared.
+    ///
+    /// This always answers, so a file with no usable stackup still numbers
+    /// its layers one way everywhere; span queries that must be exact refuse
+    /// such a stackup instead.
+    pub fn copper_stack(&self) -> Vec<Symbol> {
+        let mut copper = self
+            .layer_definitions
+            .iter()
+            .filter(|layer| is_copper(layer.layer_function))
+            .collect::<Vec<_>>();
+        copper.sort_by_key(|layer| match side_for_layer(layer.side) {
+            Side::Top => 0,
+            Side::Bottom => 2,
+            Side::Inner | Side::None => 1,
+        });
+        let mut copper = copper
+            .into_iter()
+            .map(|layer| layer.name)
+            .collect::<Vec<_>>();
+        let Some(stackup) = self.stackups.first() else {
+            return copper;
+        };
+        // A sequence orders the stack only when every layer has its own.
+        let mut stack = stackup.layers.iter().collect::<Vec<_>>();
+        let numbers = stack
+            .iter()
+            .filter_map(|layer| layer.layer_number)
+            .collect::<HashSet<_>>();
+        if numbers.len() == stack.len() {
+            stack.sort_by_key(|layer| layer.layer_number);
+        }
+        let place = |name: Symbol| stack.iter().position(|layer| layer.layer_ref == name);
+        // A stackup that leaves a copper layer out orders none of them.
+        if copper.iter().all(|name| place(*name).is_some()) {
+            copper.sort_by_key(|name| place(*name));
+        }
+        copper
+    }
 }

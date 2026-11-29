@@ -530,7 +530,7 @@ pub fn layer_view(
     // An opening images only on its own layer, so drills and routs are laid
     // over copper.
     if let Some(this) = layer.number.filter(|_| layer.role == LayerRole::Copper) {
-        let copper = crate::layers::copper_order(imported);
+        let copper = imported.copper_stack();
         for (index, drill) in imported.layer_definitions.iter().enumerate() {
             if !matches!(
                 drill.layer_function,
