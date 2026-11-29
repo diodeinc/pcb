@@ -21,7 +21,7 @@ const VALUE_MM: f64 = 1.5;
 /// The largest rectangular symbol the band holds at a module legend ink
 /// resolves.
 const DATA_MATRIX: SymbolSize = SymbolSize::Rect12x36;
-const DATA_MATRIX_MODULE_MM: f64 = 0.3;
+pub(super) const DATA_MATRIX_MODULE_MM: f64 = 0.3;
 /// A printed symbol with one module of quiet zone around it, along the rail
 /// and across it.
 const DATA_MATRIX_MM: (f64, f64) = (38.0 * DATA_MATRIX_MODULE_MM, 14.0 * DATA_MATRIX_MODULE_MM);
@@ -296,11 +296,14 @@ pub(super) fn morse(fill: Fill) -> Result<Stamp> {
 }
 
 /// Room for a second Data Matrix, marked later with a serial number: solid
-/// copper under unbroken mask, with no balance pattern and no legend ink.
+/// copper under unbroken mask, with no balance pattern and no legend ink,
+/// and the label area that says so.
 pub(super) fn serial_blank(fill: Fill) -> Result<Stamp> {
     let (w, h) = DATA_MATRIX_MM;
     let mut stamp = Stamp::new(w, h);
-    stamp.area(Layer::Copper, fill.rounded_rect((0.0, 0.0, w, h), 0.0)?);
+    let area = fill.rounded_rect((0.0, 0.0, w, h), 0.0)?;
+    stamp.area(Layer::Copper, area.clone());
+    stamp.area(Layer::Serial, area);
     Ok(stamp)
 }
 

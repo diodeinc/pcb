@@ -2639,20 +2639,62 @@ fn rail_art_keeps_to_the_frame_and_clear_of_tooling() {
         let inside_band = BBox::new(Point::new(5.0, 5.0), Point::new(width - 5.0, height - 5.0));
         let distance = |bounds: BBox, point: Point| bounds.distance_to(BBox::from_point(point));
         // Each side keeps room for a serial number the size of its Data
-        // Matrix: solid copper with no ink and no mask opening on it.
+        // Matrix: solid copper with no ink and no mask opening on it, under
+        // a set tagged for that side.
         for (copper, side) in [("TOP", 'F'), ("BOTTOM", 'B')] {
-            let blank = art
+            let geometry = format!("PANEL_SERIAL_{copper}");
+            let mut tagged = spec
+                .generated_geometry
+                .layer_features
                 .iter()
-                .filter(|(layer, _)| *layer == copper)
-                .filter_map(|(_, feature)| drawn_bounds(feature))
-                .find(|bounds| {
-                    let (long, short) = (
-                        bounds.width().max(bounds.height()),
-                        bounds.width().min(bounds.height()),
-                    );
-                    (long - 11.4).abs() < 1e-3 && (short - 4.2).abs() < 1e-3
-                })
+                .map(|(_, layer_feature)| layer_feature)
+                .filter(|layer_feature| layer_feature.geometry.as_deref() == Some(&geometry));
+            let serial = tagged
+                .next()
                 .unwrap_or_else(|| panic!("{case}: no serial blank on {copper}"));
+            assert!(
+                tagged.next().is_none(),
+                "{case}: two serial blanks on {copper}"
+            );
+            assert_eq!(serial.layer_name, geometry, "{case}");
+            let attribute = |name: &str| {
+                serial
+                    .attributes
+                    .iter()
+                    .find(|(attribute, _, _)| *attribute == name)
+                    .map(|(_, _, value)| value.as_str())
+                    .unwrap_or_else(|| panic!("{case}: {copper} serial blank has no {name}"))
+            };
+            assert_eq!(attribute("diode.serial.side"), copper, "{case}");
+            let [feature] = serial.features.as_slice() else {
+                panic!("{case}: {copper} serial blank is not one rectangle");
+            };
+            let blank = drawn_bounds(feature).unwrap();
+            let (long, short) = (
+                blank.width().max(blank.height()),
+                blank.width().min(blank.height()),
+            );
+            assert!(
+                (long - 11.4).abs() < 1e-3 && (short - 4.2).abs() < 1e-3,
+                "{case}: {copper} serial blank is {blank:?}"
+            );
+            let same = |bounds: BBox| {
+                (bounds.min - blank.min).length() < 1e-6 && (bounds.max - blank.max).length() < 1e-6
+            };
+            assert!(
+                art.iter().any(
+                    |(layer, feature)| *layer == copper && same(drawn_bounds(feature).unwrap())
+                ),
+                "{case}: no copper under the {copper} serial label area"
+            );
+            let rotated = spec.packed_array_name.is_some();
+            let along_x = (blank.width() > blank.height()) != rotated;
+            let angle = attribute("diode.serial.angle_deg");
+            assert_eq!(
+                matches!(angle, "0" | "180"),
+                along_x,
+                "{case}: {copper} serial angle {angle} across a blank {blank:?}"
+            );
             for (layer, feature) in &art {
                 // Legend and mask layers are named for their side.
                 let over = layer.starts_with(side) && *layer != copper;
@@ -2700,7 +2742,7 @@ fn rail_art_keeps_to_the_frame_and_clear_of_tooling() {
 /// Artwork through creation itself: the labelled array validates, balances
 /// around the artwork and carries legend ink on both sides; what cannot be
 /// drawn or printed is refused, and a board without legend layers is
-/// panelized without artwork.
+/// panelized without legend artwork.
 #[test]
 fn auto_mouse_bite_arrays_carry_rail_art_when_asked() {
     let resolution = Resolution::default();
@@ -2747,6 +2789,118 @@ fn auto_mouse_bite_arrays_carry_rail_art_when_asked() {
     let bare = board_fixture_with_top_line_mm();
     let bare = create(&bare, false, Separation::MouseBite, Some(&labels)).unwrap();
     assert!(!bare.xml.contains("Silk"));
+}
+
+/// Every default panel, what `board-array create --auto` makes, says where
+/// each side's serial label goes: exactly one tagged area per side, on a
+/// `DOCUMENT` layer of that side. One board or many, turned or not, with
+/// legend ink on both sides, one or none.
+#[test]
+fn every_default_panel_has_one_serial_label_area_per_side() {
+    let top_legend_only = board_fixture_with_legend_mm(40.0, 30.0).replace(
+        r#"<Layer name="B.Silk" layerFunction="SILKSCREEN" side="BOTTOM" polarity="POSITIVE"/>"#,
+        "",
+    );
+    for (case, xml, sheet, turned, one_up) in [
+        (
+            "many boards",
+            board_fixture_with_legend_mm(40.0, 30.0),
+            Some(AutoSheetSize::A7),
+            false,
+            false,
+        ),
+        (
+            "turned",
+            board_fixture_with_legend_mm(40.0, 30.0),
+            Some(AutoSheetSize::A6),
+            true,
+            false,
+        ),
+        (
+            "one board",
+            board_fixture_with_legend_mm(60.0, 90.0),
+            None,
+            false,
+            true,
+        ),
+        (
+            "top legend only",
+            top_legend_only,
+            Some(AutoSheetSize::A7),
+            false,
+            false,
+        ),
+        (
+            "no legend",
+            board_fixture_with_top_line_mm(),
+            Some(AutoSheetSize::A7),
+            true,
+            false,
+        ),
+    ] {
+        let panel = create_auto_board_array(
+            &xml,
+            sheet,
+            true,
+            Separation::MouseBite,
+            Some(&ArrayLabels::default()),
+            Resolution::default(),
+        )
+        .unwrap_or_else(|error| panic!("{case}: {error:#}"));
+        assert_eq!(
+            panel.xml.contains(r#"<Step name="array_packing""#),
+            turned,
+            "{case}"
+        );
+        assert_eq!(
+            panel
+                .xml
+                .contains(r#"name="diode.panelize.columns" type="INTEGER" value="1""#)
+                && panel
+                    .xml
+                    .contains(r#"name="diode.panelize.rows" type="INTEGER" value="1""#),
+            one_up,
+            "{case}"
+        );
+        let ipc = Ipc2581::parse(&panel.xml).unwrap();
+        let ecad = ipc.ecad().unwrap();
+        let mut areas = Vec::new();
+        for layer_feature in ecad
+            .cad_data
+            .steps
+            .iter()
+            .flat_map(|step| &step.layer_features)
+        {
+            for set in &layer_feature.sets {
+                let attributes = set
+                    .nonstandard_attributes
+                    .slice(&layer_feature.nonstandard_attributes);
+                let Some(side) = attributes
+                    .iter()
+                    .find(|attribute| ipc.resolve(attribute.name) == "diode.serial.side")
+                    .and_then(|attribute| attribute.value)
+                else {
+                    continue;
+                };
+                let layer = ecad
+                    .cad_data
+                    .layers
+                    .iter()
+                    .find(|layer| layer.name == layer_feature.layer_ref)
+                    .unwrap();
+                assert_eq!(layer.layer_function, LayerFunction::Document, "{case}");
+                assert_eq!(
+                    layer.side.map(|side| side.as_str()),
+                    Some(ipc.resolve(side)),
+                    "{case}"
+                );
+                assert_eq!(set.features.len(), 1, "{case}");
+                areas.push(ipc.resolve(side).to_string());
+            }
+        }
+        areas.sort();
+        assert_eq!(areas, ["BOTTOM", "TOP"], "{case}");
+    }
 }
 
 /// The layer ladder numbers copper as it is stacked, not as it is declared:

@@ -119,6 +119,12 @@ pub(super) fn add_rail_art(
         top: true,
         copper_layers: stack.len(),
     };
+    let mut used_layer_names = ecad
+        .cad_data
+        .layers
+        .iter()
+        .map(|layer| ipc.resolve(layer.name).to_string())
+        .collect::<HashSet<_>>();
     use pcb_ir::dialects::Side::{Bottom, Top};
     for (side, copper, mask) in [
         (Top, surface.top_copper, surface.top_soldermask),
@@ -126,19 +132,24 @@ pub(super) fn add_rail_art(
     ] {
         let top = side == Top;
         legend.top = top;
-        // A side without legend ink carries no artwork.
-        let Some(silk) = ecad.cad_data.layers.iter().find(|layer| {
+        let silk = ecad.cad_data.layers.iter().find(|layer| {
             matches!(
                 layer.layer_function,
                 LayerFunction::Silkscreen | LayerFunction::Legend
             ) && crate::layers::ir_side(layer.side) == side
-        }) else {
-            continue;
-        };
+        });
+        let serial = reserve_unique_name(&mut used_layer_names, &serial_set_name(side));
+        spec.generated_geometry.layers.push(GeneratedLayer {
+            name: serial.clone(),
+            layer_function: LayerFunction::Document,
+            side: if top { Side::Top } else { Side::Bottom },
+            span: None,
+        });
         let layers = SideLayers {
-            silk: ipc.resolve(silk.name),
+            silk: silk.map(|silk| ipc.resolve(silk.name)),
             copper: ipc.resolve(copper),
             mask: ipc.resolve(mask),
+            serial: &serial,
             stack: &stack,
         };
         let view_to_packing = view_to_packing(&spec.grid, rotated, top);
@@ -152,11 +163,16 @@ pub(super) fn add_rail_art(
             // once the array is turned.
             (tooling == RailPair::LeftRight) != rotated,
         )?;
-        panel.compose(fill, &legend)?;
+        // A side without legend ink carries no artwork but its serial blank.
+        if silk.is_some() {
+            panel.compose(fill, &legend)?;
+        }
+        panel.serial_blank(fill)?;
         emit(
             &mut spec.generated_geometry,
             &panel.marks,
             &layers,
+            side,
             view_to_packing,
         )?;
     }
@@ -205,9 +221,12 @@ fn view_to_packing(grid: &ArrayGrid, rotated: bool, top: bool) -> pcb_ir::geom::
 
 /// The layers one side's marks go on.
 struct SideLayers<'a> {
-    silk: &'a str,
+    /// None on a side without legend ink.
+    silk: Option<&'a str>,
     copper: &'a str,
     mask: &'a str,
+    /// The `DOCUMENT` layer that says where the serial label goes.
+    serial: &'a str,
     /// Every copper layer, from the top.
     stack: &'a [String],
 }
@@ -219,15 +238,28 @@ fn emit(
     geometry: &mut BoardArrayGeneratedGeometry,
     marks: &[Mark],
     layers: &SideLayers<'_>,
+    side: pcb_ir::dialects::Side,
     view_to_packing: pcb_ir::geom::Affine2,
 ) -> Result<()> {
     let mut features: Vec<(&str, Vec<SetFeature>)> = Vec::new();
     let mut overlays: Vec<(&str, Vec<SetFeature>)> = Vec::new();
+    let mut serial: Vec<(&str, Vec<SetFeature>)> = Vec::new();
+    let mut serial_angle = 0.0;
     for mark in marks {
         let transform = view_to_packing.concat(mark.transform);
         let (sets, layer) = match mark.layer {
-            Layer::Silk => (&mut overlays, layers.silk),
+            Layer::Silk => (
+                &mut overlays,
+                layers
+                    .silk
+                    .context("legend ink on a side without a legend layer")?,
+            ),
             Layer::Copper => (&mut features, layers.copper),
+            Layer::Serial => {
+                let m = mark.transform;
+                serial_angle = m.m10.atan2(m.m00).to_degrees().round().rem_euclid(360.0);
+                (&mut serial, layers.serial)
+            }
             Layer::Mask => (&mut features, layers.mask),
             Layer::Stack(index) => (&mut features, layers.stack[index].as_str()),
             Layer::Keepout | Layer::Clear => {
@@ -258,12 +290,59 @@ fn emit(
     for (layer, set) in features {
         geometry.add_layer_feature(GeneratedFeatureScope::Array, layer, set);
     }
+    for (layer, set) in serial {
+        let feature = geometry.add_layer_feature(GeneratedFeatureScope::Array, layer, set);
+        feature.geometry = Some(serial_set_name(side));
+        feature.attributes = serial_label_attributes(side, serial_angle);
+    }
     geometry.overlays.extend(
         overlays
             .into_iter()
             .map(|(layer, set)| (layer.to_string(), set)),
     );
     Ok(())
+}
+
+fn side_name(side: pcb_ir::dialects::Side) -> &'static str {
+    if side == pcb_ir::dialects::Side::Top {
+        "TOP"
+    } else {
+        "BOTTOM"
+    }
+}
+
+/// The name of a side's serial label set, and of the layer it is on.
+fn serial_set_name(side: pcb_ir::dialects::Side) -> String {
+    format!("PANEL_SERIAL_{}", side_name(side))
+}
+
+/// Where a side's serial label goes: the set's rectangle, with the label's
+/// baseline at `angle` degrees in the emitted panel seen from that side.
+fn serial_label_attributes(
+    side: pcb_ir::dialects::Side,
+    angle: f64,
+) -> Vec<(&'static str, &'static str, String)> {
+    vec![
+        ("diode.serial.schema_version", "INTEGER", "1".to_string()),
+        ("diode.serial.label", "STRING", "panel".to_string()),
+        ("diode.serial.side", "STRING", side_name(side).to_string()),
+        (
+            "diode.serial.symbol",
+            "STRING",
+            "datamatrix_12x36".to_string(),
+        ),
+        (
+            "diode.serial.module_mm",
+            "DOUBLE",
+            fmt_num(stamps::DATA_MATRIX_MODULE_MM),
+        ),
+        (
+            "diode.serial.quiet_zone_modules",
+            "INTEGER",
+            "1".to_string(),
+        ),
+        ("diode.serial.angle_deg", "DOUBLE", fmt_num(angle)),
+    ]
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -613,7 +692,21 @@ impl Panel {
         self.place(&stamps::graduation(fill)?, (identity, Start));
         self.place(&stamps::coupons(fill, legend)?, (data, End));
         self.place(&stamps::morse(fill)?, (identity, Middle));
-        self.place(&stamps::serial_blank(fill)?, (data, Start));
+        Ok(())
+    }
+
+    /// The serial blank, placed last; a side without room for it fails.
+    fn serial_blank(&mut self, fill: Fill) -> Result<()> {
+        let [_, data] = self.canvas;
+        let blank = stamps::serial_blank(fill)?;
+        ensure!(
+            self.place(&blank, (data, Anchor::Start)),
+            "no room on the {} rails for the serial label area ({} × {} mm); pass \
+             --no-rail-art to panelize without rail artwork",
+            if self.top { "top" } else { "bottom" },
+            fmt_num(blank.w),
+            fmt_num(blank.h),
+        );
         Ok(())
     }
 

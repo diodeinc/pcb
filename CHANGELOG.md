@@ -12,6 +12,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 - `pcb fmt` accepts multiple file and directory paths.
 - `pcb ipc board-array create --auto` draws frame rail artwork (Diode mark, Data Matrix, title block, labels, and coupons); pass `--no-rail-art` to omit it.
+- `pcb ipc board-array create --auto` tags each side's serial blank with a `PANEL_SERIAL_TOP`/`PANEL_SERIAL_BOTTOM` set on a `DOCUMENT` layer, places it even on a side without legend, and fails when a side has no room for it.
 
 ### Changed
 

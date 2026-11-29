@@ -77,6 +77,8 @@ impl BalanceFeatureSets {
         let balance_features = |kind, features| GeneratedLayerFeature {
             layer_name: layer_name.to_string(),
             polarity: Polarity::Positive,
+            geometry: None,
+            attributes: Vec::new(),
             copper_balance: Some(kind),
             mouse_bites: false,
             spec_refs: Vec::new(),
