@@ -188,23 +188,19 @@ fn format_target_file(formatter: &RuffFormatter, target: &FmtTarget, op: FmtOp) 
     }
 }
 
-fn explicit_fmt_target(path: &Path) -> Result<Option<FmtTarget>> {
+fn explicit_fmt_target(path: &Path) -> Option<FmtTarget> {
     if let Some(mode) = infer_kicad_mode(path) {
-        if !path.is_file() {
-            anyhow::bail!("Expected a file path, got: {}", path.display());
-        }
-
-        return Ok(Some(FmtTarget::Kicad {
+        return Some(FmtTarget::Kicad {
             path: path.to_path_buf(),
             mode,
-        }));
+        });
     }
 
-    if path.is_file() && file_extensions::is_starlark_file(path.extension()) {
-        return Ok(Some(FmtTarget::Zen(path.to_path_buf())));
+    if file_extensions::is_starlark_file(path.extension()) {
+        return Some(FmtTarget::Zen(path.to_path_buf()));
     }
 
-    Ok(None)
+    None
 }
 
 fn walked_fmt_target(path: &Path, include: FmtInclude) -> Option<FmtTarget> {
@@ -223,13 +219,7 @@ fn walked_fmt_target(path: &Path, include: FmtInclude) -> Option<FmtTarget> {
 }
 
 fn collect_fmt_targets(paths: &[PathBuf], include: FmtInclude) -> Result<Vec<FmtTarget>> {
-    let walk_paths: Vec<_> = if paths.is_empty() {
-        vec![std::env::current_dir()?]
-    } else {
-        paths.to_vec()
-    };
-
-    let Some((first, rest)) = walk_paths.split_first() else {
+    let Some((first, rest)) = paths.split_first() else {
         return Ok(vec![]);
     };
 
@@ -248,16 +238,13 @@ fn collect_fmt_targets(paths: &[PathBuf], include: FmtInclude) -> Result<Vec<Fmt
     for result in builder.build() {
         let entry = result?;
         let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-
-        if let Some(target) = walked_fmt_target(path, include) {
+        if path.is_file()
+            && let Some(target) = walked_fmt_target(path, include)
+        {
             targets.push(target);
         }
     }
 
-    targets.sort_by(|a, b| a.path().cmp(b.path()));
     Ok(targets)
 }
 
@@ -265,20 +252,24 @@ fn resolve_fmt_targets(args: &FmtArgs) -> Result<Vec<FmtTarget>> {
     let mut targets = Vec::new();
     let mut walk_paths = Vec::new();
 
-    for path in &args.paths {
-        if !path.exists() {
-            anyhow::bail!("File not found: {}", path.display());
-        }
-        if let Some(target) = explicit_fmt_target(path)? {
-            targets.push(target);
-        } else {
-            walk_paths.push(path.clone());
+    if args.paths.is_empty() {
+        walk_paths.push(std::env::current_dir()?);
+    } else {
+        for path in &args.paths {
+            if !path.exists() {
+                anyhow::bail!("File not found: {}", path.display());
+            }
+            if path.is_dir() {
+                walk_paths.push(path.clone());
+            } else if let Some(target) = explicit_fmt_target(path) {
+                targets.push(target);
+            } else {
+                anyhow::bail!("Unsupported path for formatting: {}", path.display());
+            }
         }
     }
 
-    if args.paths.is_empty() || !walk_paths.is_empty() {
-        targets.extend(collect_fmt_targets(&walk_paths, args.include)?);
-    }
+    targets.extend(collect_fmt_targets(&walk_paths, args.include)?);
 
     let mut seen = HashSet::new();
     targets.retain(|target| {
@@ -291,16 +282,11 @@ fn resolve_fmt_targets(args: &FmtArgs) -> Result<Vec<FmtTarget>> {
     targets.sort_by(|a, b| a.path().cmp(b.path()));
 
     if targets.is_empty() {
-        let root_display = if args.paths.is_empty() {
-            let cwd = std::env::current_dir()?;
-            cwd.canonicalize().unwrap_or(cwd).display().to_string()
-        } else {
-            args.paths
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
+        let root_display = walk_paths
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
         anyhow::bail!(
             "No {} found in {}",
             args.include.file_description(),
@@ -492,15 +478,29 @@ mod tests {
         assert_eq!(fs::read_to_string(&b).unwrap(), "y = 2\n");
         execute(check_args).unwrap();
 
-        // Missing path errors immediately even alongside a valid path.
+        // Missing or unsupported explicit paths error before formatting any file.
         let missing = dir.path().join("nope.zen");
         let err = resolve_fmt_targets(&FmtArgs {
-            paths: vec![a, missing],
+            paths: vec![a.clone(), missing],
             include: FmtInclude::Zen,
             check: false,
             diff: false,
         })
         .unwrap_err();
         assert!(err.to_string().contains("File not found"));
+
+        let unsupported = dir.path().join("layout.kicad_pro");
+        fs::write(&unsupported, "{}\n").unwrap();
+        let unformatted = dir.path().join("dirty.zen");
+        fs::write(&unformatted, "z=3\n").unwrap();
+        let err = execute(FmtArgs {
+            paths: vec![unformatted.clone(), unsupported],
+            include: FmtInclude::Zen,
+            check: false,
+            diff: false,
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("Unsupported path for formatting"));
+        assert_eq!(fs::read_to_string(&unformatted).unwrap(), "z=3\n");
     }
 }
