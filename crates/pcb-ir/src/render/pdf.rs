@@ -412,9 +412,8 @@ impl Stream {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dialects::{LayerRole, Side};
     use crate::geom::Paint;
-    use crate::render::svg::tests::{copper_artwork, square};
+    use crate::render::svg::tests::{copper_artwork, dashed_line, grid_of_squares, square};
     use std::io::Read as _;
 
     fn streams(pdf: &[u8]) -> Vec<String> {
@@ -449,38 +448,7 @@ mod tests {
 
     #[test]
     fn a_block_is_written_once_and_drawn_at_every_placement() {
-        let mut doc = artwork::Document::<(), ()>::new();
-        let block = doc.push_block();
-        let path = doc.push_path(
-            Paint::Fill {
-                rule: FillRule::NonZero,
-            },
-            [square(1.0)],
-        );
-        doc.push_block_object(
-            block,
-            artwork::Object::new(Polarity::Dark, Geometry::Region { path }),
-        );
-        let layer = doc.push_layer(artwork::Layer::new("F.Cu", LayerRole::Copper, Side::Top));
-        doc.push_object(
-            layer,
-            artwork::Object::new(
-                Polarity::Dark,
-                Geometry::GridInstance {
-                    block,
-                    transform: Affine2::IDENTITY,
-                    repeat: artwork::GridRepeat {
-                        x_count: 3,
-                        y_count: 2,
-                        x_step: Point::new(5.0, 0.0),
-                        y_step: Point::new(0.0, 4.0),
-                    },
-                },
-            ),
-        );
-        artwork::normalize_bounds(&mut doc);
-
-        let (pdf, streams) = plot(&doc, &RenderOptions::default());
+        let (pdf, streams) = plot(&grid_of_squares(), &RenderOptions::default());
 
         assert_eq!(streams.len(), 2, "the block and the plot");
         assert_eq!(streams[0].matches("0 0 m\n1 0 l").count(), 1);
@@ -558,24 +526,7 @@ mod tests {
 
     #[test]
     fn patterned_strokes_plot_as_filled_dashes() {
-        let mut doc = copper_artwork();
-        let path = doc.push_path(
-            Paint::Stroke(StrokeStyle {
-                pattern: crate::geom::LinePattern::Dashed,
-                ..StrokeStyle::round(0.2)
-            }),
-            vec![crate::geom::path::ContourBuf::new(vec![
-                PathCmd::move_to(Point::new(0.0, 0.0)),
-                PathCmd::line_to(Point::new(20.0, 0.0)),
-            ])],
-        );
-        doc.push_object(
-            0,
-            artwork::Object::new(Polarity::Dark, Geometry::Stroke { path }),
-        );
-        artwork::normalize_bounds(&mut doc);
-
-        let (_, streams) = plot(&doc, &RenderOptions::default());
+        let (_, streams) = plot(&dashed_line(), &RenderOptions::default());
 
         assert!(!streams[0].contains(" w "), "{}", streams[0]);
         assert!(streams[0].matches(" m\n").count() > 1, "{}", streams[0]);

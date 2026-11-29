@@ -406,9 +406,7 @@ pub fn estimate_warp(
     // normalized by the dimension it is measured along — the shorter one gives
     // the larger percentage, so that is the one reported. The corners sit at
     // zero by construction, so that departure is the levelled surface's
-    // largest magnitude on either side, not its range: a surface rising along
-    // one axis and dipping along the other seats on whichever lobe it rests
-    // and shows the other.
+    // largest magnitude on either side, not its range.
     let bow_mm = heights
         .iter()
         .fold(0.0_f64, |bow, height| bow.max(height.abs()));

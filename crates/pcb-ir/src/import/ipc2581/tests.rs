@@ -314,7 +314,6 @@ fn step_fiducials_are_placed_filled_circles_or_an_error() {
         ]
     );
 
-    // Each case is the fiducial's Xform and shape, and the error it gives.
     for (xform, shape, expected) in [
         (
             "",
@@ -1001,7 +1000,6 @@ fn splits_mixed_inline_user_primitive_into_stroke_and_fill_features() {
         ),
     ));
 
-    // Fills and strokes of one primitive export and render differently.
     let [stroke, fill] = doc.features.as_slice() else {
         panic!("{:?}", doc.features);
     };

@@ -231,22 +231,18 @@ impl ContourSet {
         self.rings.len()
     }
 
-    /// The vertices of one ring.
     pub fn ring(&self, index: usize) -> &[[f64; 2]] {
         &self.rings[index]
     }
 
-    /// The vertices of every ring, in ring order.
     pub fn rings(&self) -> impl ExactSizeIterator<Item = &[[f64; 2]]> + Clone {
         self.rings.iter().map(Vec::as_slice)
     }
 
-    /// Every boundary edge, ring after ring.
     pub fn edges(&self) -> impl Iterator<Item = (Point, Point)> + '_ {
         self.rings().flat_map(edges_of)
     }
 
-    /// The rings as owned polygons, for interfaces that take them so.
     pub fn to_rings(&self) -> Vec<Ring> {
         self.rings().map(<[_]>::to_vec).collect()
     }
@@ -259,7 +255,6 @@ impl ContourSet {
         self.ring_bounds[index]
     }
 
-    /// Every ring with its bounds.
     pub(crate) fn bounded_rings(&self) -> impl Iterator<Item = (&[[f64; 2]], BBox)> {
         self.rings().zip(self.ring_bounds.iter().copied())
     }
@@ -268,7 +263,6 @@ impl ContourSet {
         self.bbox
     }
 
-    /// Net enclosed area.
     pub fn area(&self) -> f64 {
         self.rings().map(signed_area_of).sum::<f64>().abs()
     }
@@ -283,12 +277,10 @@ impl ContourSet {
             .collect()
     }
 
-    /// Test many points against the same region in one sweep.
+    /// Test many points against the same region in one sweep, solving the
+    /// edge crossings once per height and sharing them along that line.
     ///
-    /// Testing points one at a time walks every edge per point. This sweeps
-    /// them instead: sort by height, and at each height solve the edge
-    /// crossings once and share them across every point on that line. Unlike
-    /// [`Self::contains_point`] it tests the strict interior by winding
+    /// Unlike [`Self::contains_point`] it tests the strict interior by winding
     /// number: points on or within tolerance of the boundary may land on
     /// either side. A caller that keeps a [`PreparedRegion`] asks its
     /// [`PreparedRegion::winding`] instead, which agrees point for point.
@@ -463,7 +455,6 @@ pub(crate) fn horizontal_crossing(start: Point, end: Point, y: f64) -> Option<(f
     ))
 }
 
-/// The winding number of one ring around a point.
 fn ring_winding(ring: &[[f64; 2]], point: Point) -> i32 {
     edges_of(ring)
         .filter_map(|(start, end)| horizontal_crossing(start, end, point.y))

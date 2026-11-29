@@ -128,7 +128,6 @@ pub(super) fn require_line_desc(
     resolve_line_desc(context, doc, what, reference, inline)
 }
 
-/// Paint for a line description whose geometry is placed at `scale`.
 pub(super) fn stroke_paint(line_desc: ipc2581::types::LineDesc, scale: f64) -> Paint {
     let mut stroke = StrokeStyle::new(
         line_desc.line_width * scale,
@@ -138,8 +137,7 @@ pub(super) fn stroke_paint(line_desc: ipc2581::types::LineDesc, scale: f64) -> P
     Paint::Stroke(stroke)
 }
 
-/// Lower a standard primitive into paths under `transform` and report
-/// whether it is a VOID, which clears instead of painting.
+/// Reports whether the primitive is a VOID, which clears instead of painting.
 pub(super) fn lower_standard_primitive(
     context: &ExtractContext<'_>,
     doc: &mut GeometryDocument,
@@ -645,8 +643,6 @@ pub(super) fn push_outline_path(
         contours,
     )
 }
-
-// Outlines of the shapes standard and user primitives share.
 
 pub(super) fn rect_round_outline(rect: &ipc2581::types::RectRound) -> Option<ContourBuf> {
     shapes::rounded_rect(

@@ -79,7 +79,6 @@ pub fn stroke_to_fill(
     Ok((!out.is_empty()).then_some(out))
 }
 
-/// One continuous run of segments, and whether it returns to its start.
 struct Subpath {
     segments: Vec<Segment>,
     closed: bool,
@@ -565,16 +564,10 @@ mod tests {
 
     #[test]
     fn patterned_strokes_flatten_curves_within_budget() {
-        let ellipse = crate::geom::shapes::circle(4.0)
-            .unwrap()
-            .transformed(Affine2 {
-                m00: 2.0,
-                m01: 0.0,
-                m02: 0.0,
-                m10: 0.0,
-                m11: 1.0,
-                m12: 0.0,
-            });
+        let ellipse = shapes::circle(4.0).unwrap().transformed(Affine2 {
+            m00: 2.0,
+            ..Affine2::IDENTITY
+        });
         assert!(ellipse.cmds.iter().any(|cmd| cmd.op == PathOp::EllipseTo));
         let mut style = StrokeStyle::new(0.2, LineCap::Round);
         style.pattern = LinePattern::Dashed;

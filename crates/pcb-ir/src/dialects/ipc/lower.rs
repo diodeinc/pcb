@@ -85,11 +85,9 @@ pub fn lower_layer_to_artwork(
 /// Lower one layer's features into artwork, resolving repeated geometry to
 /// shared apertures. `meta` is what each object carries for its feature.
 ///
-/// Repeated dictionary instances stay instances: every sibling placement of
-/// one dictionary entry flashes through a single aperture instead of carrying
-/// its own copy of the shape. Targets that can express instancing — Gerber
-/// apertures, SVG `<use>` — inherit that directly, and targets that cannot
-/// expand it in [`artwork::compose_to_mask`].
+/// Targets that can express instancing — Gerber apertures, SVG `<use>` —
+/// inherit the shared apertures directly, and targets that cannot expand
+/// them in [`artwork::compose_to_mask`].
 pub fn lower_layer_to_artwork_with<LayerMeta, ObjectMeta: Default>(
     doc: &Document,
     layer_index: usize,
@@ -536,7 +534,6 @@ pub fn nc_linear_slot(feature: &Feature) -> Option<(f64, Point, Point)> {
     ))
 }
 
-/// Options for [`board_array_fabrication_profile`].
 #[derive(Debug, Clone, Default)]
 pub struct FabricationProfileOptions {
     pub relief_features: BoardArrayReliefFeatures,
@@ -730,24 +727,18 @@ fn transformed_profile_cutout_contours(
 mod tests {
     use super::*;
     use crate::dialects::ipc::feature::FeaturePlacementGroup;
-    use crate::geom::path::PathCmd;
-    use crate::geom::{BBox, Point};
+    use crate::dialects::ipc::{test_layer as conductor_layer, test_rect as rectangle_contour};
+    use crate::geom::Point;
+
+    const FILL: Paint = Paint::Fill {
+        rule: FillRule::NonZero,
+    };
 
     #[test]
     fn preserves_shared_feature_group_when_lowered_or_expanded() {
         let mut doc = Document::new();
-        let first_path = doc.push_path(
-            Paint::Fill {
-                rule: FillRule::NonZero,
-            },
-            [rectangle_contour(0.0, 0.0, 2.0, 1.0)],
-        );
-        let second_path = doc.push_path(
-            Paint::Fill {
-                rule: FillRule::NonZero,
-            },
-            [rectangle_contour(3.0, 0.0, 4.0, 1.0)],
-        );
+        let first_path = doc.push_path(FILL, [rectangle_contour(0.0, 0.0, 2.0, 1.0)]);
+        let second_path = doc.push_path(FILL, [rectangle_contour(3.0, 0.0, 4.0, 1.0)]);
         for path in [first_path, second_path] {
             let mut feature = Feature::new(FeatureKind::Polygon, Polarity::Dark);
             feature.paths = Span::single(path);
@@ -788,12 +779,7 @@ mod tests {
     #[test]
     fn placement_group_instances_carry_member_polarity_and_stage() {
         let mut doc = Document::new();
-        let path = doc.push_path(
-            Paint::Fill {
-                rule: FillRule::NonZero,
-            },
-            [rectangle_contour(0.0, 0.0, 1.0, 1.0)],
-        );
+        let path = doc.push_path(FILL, [rectangle_contour(0.0, 0.0, 1.0, 1.0)]);
         let mut feature = Feature::new(FeatureKind::Polygon, Polarity::Clear);
         feature.paths = Span::single(path);
         feature.placement_group = Some(0);
@@ -847,12 +833,7 @@ mod tests {
             (Polarity::Dark, rectangle_contour(1.5, 0.0, 2.5, 1.0)),
         ];
         for (polarity, contour) in members {
-            let path = doc.push_path(
-                Paint::Fill {
-                    rule: FillRule::NonZero,
-                },
-                [contour],
-            );
+            let path = doc.push_path(FILL, [contour]);
             let mut feature = Feature::new(FeatureKind::Polygon, polarity);
             feature.paths = Span::single(path);
             feature.placement_group = Some(0);
@@ -929,27 +910,5 @@ mod tests {
 
         assert!(removal.intersection(&protected).unwrap().is_empty());
         assert!(exterior.difference(&removal).unwrap().is_empty());
-    }
-
-    fn conductor_layer(features: Span) -> crate::dialects::ipc::Layer {
-        crate::dialects::ipc::Layer {
-            name: "TOP".to_string(),
-            source_layer_ref: crate::dialects::ipc::test_symbol(0),
-            layer_function: LayerFunction::Conductor,
-            spec_refs: Span::EMPTY,
-            sets: Span::EMPTY,
-            features,
-            bbox: BBox::empty(),
-        }
-    }
-
-    fn rectangle_contour(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> ContourBuf {
-        ContourBuf::new(vec![
-            PathCmd::move_to(Point::new(min_x, min_y)),
-            PathCmd::line_to(Point::new(max_x, min_y)),
-            PathCmd::line_to(Point::new(max_x, max_y)),
-            PathCmd::line_to(Point::new(min_x, max_y)),
-            PathCmd::close(),
-        ])
     }
 }

@@ -9,10 +9,8 @@ use crate::dialects::artwork::{self, Document};
 use crate::geom::region::{self, Shape};
 use crate::geom::{AccuracyError, BBox, ContourSet, Resolution};
 
-/// Tolerances for comparing two layer images.
-///
-/// Intended for smoke tests where two export paths should describe the same
-/// image but are not expected to be bytewise identical.
+/// For smoke tests where two export paths should describe the same image but
+/// are not expected to be bytewise identical.
 #[derive(Debug, Clone, Copy)]
 pub struct CompareTolerance {
     pub bbox_mm: f64,
@@ -230,12 +228,12 @@ mod tests {
     use crate::dialects::{LayerRole, Side};
     use crate::geom::FillRule;
     use crate::geom::path::{ContourBuf, PathCmd};
-    use crate::geom::{Affine2, Mirror, Paint, Point, Polarity, Span};
+    use crate::geom::{Affine2, Paint, Point, Polarity};
 
     #[test]
     fn compares_processed_geometry_summaries_with_tolerance() {
-        let reference = triangle_doc("Top");
-        let mut candidate = triangle_doc("Top");
+        let reference = triangle_doc();
+        let mut candidate = triangle_doc();
         candidate.layers[0].bbox.max.x += 0.005;
 
         let report = compare_documents(
@@ -266,8 +264,8 @@ mod tests {
 
     #[test]
     fn detects_symmetric_difference_with_same_area_geometry() {
-        let reference = triangle_doc("Top");
-        let mut candidate = triangle_doc("Top");
+        let reference = triangle_doc();
+        let mut candidate = triangle_doc();
         for cmd in &mut candidate.arena.cmds {
             cmd.p0.x += 0.25;
             cmd.p1.x += 0.25;
@@ -342,31 +340,13 @@ mod tests {
         );
     }
 
-    fn gerber_layer(side: &str) -> Layer<Vec<String>> {
-        Layer {
-            name: "Copper".to_string(),
-            role: LayerRole::Copper,
-            side: Side::Top,
-            objects: Span::EMPTY,
-            bbox: BBox::empty(),
-            meta: vec!["Copper".to_string(), "L1".to_string(), side.to_string()],
-        }
-    }
-
-    fn triangle_doc(side: &str) -> Document<Vec<String>, ()> {
+    /// One dark region on a top copper layer.
+    fn region_doc(rule: FillRule, cmds: Vec<PathCmd>) -> Document<Vec<String>, ()> {
         let mut doc = Document::new();
-        let layer = doc.push_layer(gerber_layer(side));
-        let path = doc.push_path(
-            Paint::Fill {
-                rule: FillRule::NonZero,
-            },
-            vec![ContourBuf::new(vec![
-                PathCmd::move_to(Point::new(0.0, 0.0)),
-                PathCmd::line_to(Point::new(1.0, 0.0)),
-                PathCmd::line_to(Point::new(0.0, 1.0)),
-                PathCmd::close(),
-            ])],
-        );
+        let mut layer = Layer::new("Copper", LayerRole::Copper, Side::Top);
+        layer.meta = vec!["Copper".to_string(), "L1".to_string(), "Top".to_string()];
+        let layer = doc.push_layer(layer);
+        let path = doc.push_path(Paint::Fill { rule }, vec![ContourBuf::new(cmds)]);
         doc.push_object(
             layer,
             Object::new(Polarity::Dark, Geometry::Region { path }),
@@ -375,14 +355,22 @@ mod tests {
         doc
     }
 
+    fn triangle_doc() -> Document<Vec<String>, ()> {
+        region_doc(
+            FillRule::NonZero,
+            vec![
+                PathCmd::move_to(Point::new(0.0, 0.0)),
+                PathCmd::line_to(Point::new(1.0, 0.0)),
+                PathCmd::line_to(Point::new(0.0, 1.0)),
+                PathCmd::close(),
+            ],
+        )
+    }
+
     fn self_cut_even_odd_doc(with_flash: bool) -> Document<Vec<String>, ()> {
-        let mut doc = Document::new();
-        let layer = doc.push_layer(gerber_layer("Top"));
-        let path = doc.push_path(
-            Paint::Fill {
-                rule: FillRule::EvenOdd,
-            },
-            vec![ContourBuf::new(vec![
+        let mut doc = region_doc(
+            FillRule::EvenOdd,
+            vec![
                 PathCmd::move_to(Point::new(0.0, 0.0)),
                 PathCmd::line_to(Point::new(4.0, 0.0)),
                 PathCmd::line_to(Point::new(4.0, 4.0)),
@@ -395,48 +383,34 @@ mod tests {
                 PathCmd::line_to(Point::new(1.0, 1.0)),
                 PathCmd::line_to(Point::new(0.0, 0.0)),
                 PathCmd::close(),
-            ])],
-        );
-        doc.push_object(
-            layer,
-            Object::new(Polarity::Dark, Geometry::Region { path }),
+            ],
         );
         if with_flash {
             let aperture = doc.push_aperture(artwork::Aperture::circle(0.5));
             doc.push_object(
-                layer,
+                0,
                 Object::new(
                     Polarity::Dark,
                     Geometry::Flash {
                         aperture,
-                        transform: Affine2::placement(Point::new(2.0, 2.0), 0.0, Mirror::NONE, 1.0),
+                        transform: Affine2::translation(Point::new(2.0, 2.0)),
                     },
                 ),
             );
+            artwork::normalize_bounds(&mut doc);
         }
-        artwork::normalize_bounds(&mut doc);
         doc
     }
 
     /// A half disc on the unit segment, bulging up or down.
     fn arc_doc(clockwise: bool) -> Document<Vec<String>, ()> {
-        let mut doc = Document::new();
-        let layer = doc.push_layer(gerber_layer("Top"));
-        let path = doc.push_path(
-            Paint::Fill {
-                rule: FillRule::NonZero,
-            },
-            vec![ContourBuf::new(vec![
+        region_doc(
+            FillRule::NonZero,
+            vec![
                 PathCmd::move_to(Point::new(0.0, 0.0)),
                 PathCmd::arc_to(Point::new(1.0, 0.0), Point::new(0.5, 0.0), clockwise),
                 PathCmd::close(),
-            ])],
-        );
-        doc.push_object(
-            layer,
-            Object::new(Polarity::Dark, Geometry::Region { path }),
-        );
-        artwork::normalize_bounds(&mut doc);
-        doc
+            ],
+        )
     }
 }

@@ -1,7 +1,6 @@
 use crate::geom::Span;
 use ipc2581::Symbol;
 
-/// A named IPC-2581 `Spec` definition.
 #[derive(Debug, Clone)]
 pub struct Spec {
     pub name: Symbol,

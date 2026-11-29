@@ -223,8 +223,6 @@ pub enum FeatureBucket {
 }
 
 impl FeatureBucket {
-    /// Classify a feature from its kind and fabrication intent.
-    ///
     /// Holes and slots are always cutouts. Otherwise the intent's role
     /// decides, with pads split into through-hole/surface buckets by plating;
     /// features whose role carries no grouping of its own (conductors, array

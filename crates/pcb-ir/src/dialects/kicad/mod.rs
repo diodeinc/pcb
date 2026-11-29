@@ -16,14 +16,12 @@ pub use write::{quote, write};
 
 use crate::geom::Point;
 
-/// A complete `.kicad_pcb` document.
 #[derive(Debug, Clone)]
 pub struct Document {
     /// KiCad file format version stamp (e.g. `20260206` for KiCad 10).
     pub version: u32,
     pub generator: String,
     pub generator_version: String,
-    /// Overall board thickness for the `general` section.
     pub thickness_mm: f64,
     pub paper: String,
     pub layers: Vec<Layer>,
@@ -32,12 +30,9 @@ pub struct Document {
     /// "no net" and should stay the empty string.
     pub nets: Vec<String>,
     pub footprints: Vec<Footprint>,
-    /// Library footprints spliced in verbatim as already-serialized
-    /// `(footprint …)` blocks — the escape hatch for real parts whose
-    /// definitions (graphics, embedded 3D models) come from `.kicad_mod`
-    /// files rather than this dialect's generated primitives. Each block
-    /// must be a complete well-formed footprint expression; the writer
-    /// only re-indents it.
+    /// Already-serialized `(footprint …)` blocks from `.kicad_mod` files,
+    /// spliced in verbatim. Each must be a complete well-formed footprint
+    /// expression; the writer only re-indents it.
     pub raw_footprints: Vec<String>,
     pub segments: Vec<Segment>,
     pub arcs: Vec<TrackArc>,
@@ -112,7 +107,6 @@ impl Document {
     }
 }
 
-/// One entry of the board's layer table.
 #[derive(Debug, Clone)]
 pub struct Layer {
     pub ordinal: u32,
@@ -343,7 +337,6 @@ pub enum PadShape {
     },
 }
 
-/// A straight track segment.
 #[derive(Debug, Clone)]
 pub struct Segment {
     pub start: Point,
@@ -392,7 +385,6 @@ pub struct Zone {
     pub connect_clearance: f64,
     pub min_thickness: f64,
     pub fill: ZoneFill,
-    /// Zone outline.
     pub polygon: Vec<Point>,
 }
 
@@ -423,7 +415,6 @@ impl Default for ZoneFill {
     }
 }
 
-/// Board-level graphic items.
 #[derive(Debug, Clone)]
 pub enum Graphic {
     Line {

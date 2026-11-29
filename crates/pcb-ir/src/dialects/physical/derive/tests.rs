@@ -27,6 +27,22 @@ fn is_cut_out(image: &ContourSet, hole: &ContourSet) -> bool {
     image.intersection(&core.unwrap()).unwrap().is_empty()
 }
 
+fn termination_of<'a>(
+    imported: &Design,
+    terminations: &'a [PhysicalTermination],
+    designator: &str,
+    pin: &str,
+) -> &'a PhysicalTermination {
+    let named = |termination: &&PhysicalTermination| {
+        imported.resolve(termination.pin) == pin
+            && imported
+                .component_definition(termination.component.component)
+                .and_then(|component| component.source.ref_des)
+                .is_some_and(|reference| imported.resolve(reference) == designator)
+    };
+    terminations.iter().find(named).unwrap()
+}
+
 #[test]
 fn stacked_spans_share_no_depth_but_single_layer_spans_meet_their_layer() {
     let mut interner = ipc2581::Interner::default();
@@ -854,18 +870,7 @@ fn paste_links_by_identity_then_by_the_one_termination_it_overlaps() {
         .physical_view(ArtworkScope::Board, Resolution::default())
         .unwrap();
     let termination = |designator: &str, pin: &str| {
-        physical
-            .terminations
-            .iter()
-            .find(|termination| {
-                imported.resolve(termination.pin) == pin
-                    && imported
-                        .component_definition(termination.component.component)
-                        .and_then(|component| component.source.ref_des)
-                        .is_some_and(|reference| imported.resolve(reference) == designator)
-            })
-            .unwrap()
-            .id
+        termination_of(&imported, &physical.terminations, designator, pin).id
     };
     let association = |at: Point| {
         let island = physical
@@ -923,17 +928,7 @@ fn paste_regions_union_islands_and_link_one_pad_each() {
         .assembly_view(ArtworkScope::Board, Resolution::default())
         .unwrap();
     let pad = |designator: &str, pin: &str| {
-        view.terminations
-            .iter()
-            .find(|termination| {
-                imported.resolve(termination.pin) == pin
-                    && imported
-                        .component_definition(termination.component.component)
-                        .and_then(|component| component.source.ref_des)
-                        .is_some_and(|reference| imported.resolve(reference) == designator)
-            })
-            .unwrap()
-            .pad
+        termination_of(&imported, &view.terminations, designator, pin).pad
     };
     let region = |x: f64, y: f64| {
         let at = Point::new(x, y);

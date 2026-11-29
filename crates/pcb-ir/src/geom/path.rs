@@ -96,7 +96,6 @@ impl PathCmd {
         self.p0.is_finite() && self.p1.is_finite() && self.p2.is_finite() && self.p3.is_finite()
     }
 
-    /// The elliptical arc of an `EllipseTo` command starting at `start`.
     fn elliptical_arc(self, start: Point) -> EllipticalArc {
         EllipticalArc {
             start,
@@ -236,7 +235,6 @@ fn reversed_run(cmds: &[PathCmd]) -> Vec<PathCmd> {
 }
 
 impl ContourBuf {
-    /// Build from commands, computing the bounding box.
     pub fn new(cmds: Vec<PathCmd>) -> Self {
         Self {
             bbox: contour_bbox(&cmds),
@@ -245,7 +243,6 @@ impl ContourBuf {
         }
     }
 
-    /// Build from commands with a precomputed bounding box.
     pub fn from_parts(bbox: BBox, cmds: Vec<PathCmd>) -> Self {
         Self {
             bbox,
@@ -254,7 +251,6 @@ impl ContourBuf {
         }
     }
 
-    /// Record the approximation already present in these commands.
     pub fn with_uncertainty(mut self, uncertainty_mm: f64) -> Self {
         self.uncertainty_mm = uncertainty_mm;
         self
@@ -316,9 +312,8 @@ impl ContourBuf {
         segments(&self.cmds)
     }
 
-    /// Signed area enclosed by this contour, preserving arc and cubic
-    /// segments without flattening. Counter-clockwise contours are positive
-    /// and clockwise contours are negative.
+    /// Signed area enclosed by this contour, with arcs exact rather than
+    /// flattened. Counter-clockwise contours are positive.
     pub fn signed_area(&self) -> f64 {
         self.segments().map(segment_signed_double_area).sum::<f64>() / 2.0
     }
@@ -545,7 +540,6 @@ fn with_current_point(
     })
 }
 
-/// Exact images of a command stream under an affine transform.
 pub(crate) fn transformed_cmds(
     cmds: impl IntoIterator<Item = PathCmd>,
     transform: Affine2,

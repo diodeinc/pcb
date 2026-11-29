@@ -111,8 +111,6 @@ pub(super) fn push_feature_set_record(
     set_id
 }
 
-/// Append a lowered feature to its set, stamped with the step and source
-/// layer it came from.
 pub(super) fn push_extracted_feature(
     doc: &mut GeometryDocument,
     set_id: u32,
@@ -744,8 +742,7 @@ pub(super) fn extract_pad(
     Ok(Some(feature))
 }
 
-/// A feature whose geometry is lowered to paths. A VOID shape clears whatever
-/// polarity its set paints.
+/// A VOID shape clears whatever polarity its set paints.
 pub(super) fn lowered_feature(
     kind: FeatureKind,
     polarity: GeometryPolarity,
@@ -766,7 +763,6 @@ pub(super) fn lowered_feature(
     feature
 }
 
-/// Give `feature` the paths pushed since `path_start`, and their bounds.
 pub(super) fn take_pushed_paths(
     doc: &GeometryDocument,
     feature: &mut GeometryFeature,
@@ -814,7 +810,6 @@ pub(super) fn feature_location_transform(x: f64, y: f64) -> Affine2 {
     Affine2::placement(Point::new(x, y), 0.0, Mirror::NONE, 1.0)
 }
 
-/// A dictionary primitive placed directly as a set feature.
 pub(super) fn extract_feature_primitive(
     context: &ExtractContext<'_>,
     net: Option<Symbol>,

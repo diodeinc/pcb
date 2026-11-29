@@ -940,23 +940,36 @@ mod tests {
     use crate::geom::path::{ContourBuf, PathCmd};
     use crate::geom::{FillRule, shapes};
 
+    fn polygon(points: &[(f64, f64)]) -> ContourBuf {
+        let mut cmds = points
+            .iter()
+            .map(|&(x, y)| PathCmd::line_to(Point::new(x, y)))
+            .collect::<Vec<_>>();
+        cmds[0] = PathCmd::move_to(Point::new(points[0].0, points[0].1));
+        cmds.push(PathCmd::close());
+        ContourBuf::new(cmds)
+    }
+
+    fn polygon_region(points: &[(f64, f64)]) -> ContourSet {
+        ContourSet::from_contours(&[polygon(points)], FillRule::NonZero, res(tol::REGION_MM))
+            .unwrap()
+    }
+
+    fn rect_points(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> [(f64, f64); 4] {
+        [
+            (min_x, min_y),
+            (max_x, min_y),
+            (max_x, max_y),
+            (min_x, max_y),
+        ]
+    }
+
     fn rect_at(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> ContourBuf {
-        ContourBuf::new(vec![
-            PathCmd::move_to(Point::new(min_x, min_y)),
-            PathCmd::line_to(Point::new(max_x, min_y)),
-            PathCmd::line_to(Point::new(max_x, max_y)),
-            PathCmd::line_to(Point::new(min_x, max_y)),
-            PathCmd::close(),
-        ])
+        polygon(&rect_points(min_x, min_y, max_x, max_y))
     }
 
     fn rect_region(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> ContourSet {
-        ContourSet::from_contours(
-            &[rect_at(min_x, min_y, max_x, max_y)],
-            FillRule::NonZero,
-            res(tol::REGION_MM),
-        )
-        .unwrap()
+        polygon_region(&rect_points(min_x, min_y, max_x, max_y))
     }
 
     #[test]
@@ -1160,18 +1173,7 @@ mod tests {
 
     #[test]
     fn prepared_boundary_covers_long_diagonal_segments() {
-        let diagonal = ContourSet::from_contours(
-            &[ContourBuf::new(vec![
-                PathCmd::move_to(Point::new(0.0, 0.0)),
-                PathCmd::line_to(Point::new(80.0, 80.0)),
-                PathCmd::line_to(Point::new(80.0, 80.2)),
-                PathCmd::line_to(Point::new(0.0, 0.2)),
-                PathCmd::close(),
-            ])],
-            FillRule::NonZero,
-            res(tol::REGION_MM),
-        )
-        .unwrap();
+        let diagonal = polygon_region(&[(0.0, 0.0), (80.0, 80.0), (80.0, 80.2), (0.0, 0.2)]);
         let index = diagonal.prepare_query();
         let near_middle = index
             .nearest_within(Point::new(40.3, 40.0), 0.5)
@@ -1267,19 +1269,13 @@ mod tests {
     fn isolated_convex_corners_are_not_thin_features() {
         // The mirror of the concave case: a shallow convex bulge sheds a
         // long thin opening residue with only one boundary side.
-        let bulge = ContourSet::from_contours(
-            &[ContourBuf::new(vec![
-                PathCmd::move_to(Point::new(0.0, 0.0)),
-                PathCmd::line_to(Point::new(20.0, 0.0)),
-                PathCmd::line_to(Point::new(20.0, 2.8)),
-                PathCmd::line_to(Point::new(10.0, 4.0)),
-                PathCmd::line_to(Point::new(0.0, 2.8)),
-                PathCmd::close(),
-            ])],
-            FillRule::NonZero,
-            res(tol::REGION_MM),
-        )
-        .unwrap();
+        let bulge = polygon_region(&[
+            (0.0, 0.0),
+            (20.0, 0.0),
+            (20.0, 2.8),
+            (10.0, 4.0),
+            (0.0, 2.8),
+        ]);
         let raw_residue = bulge.difference(&bulge.disk_open(0.5).unwrap()).unwrap();
         assert!(
             !raw_residue.is_empty(),
@@ -1318,21 +1314,8 @@ mod tests {
             (140.5, -100.5),
             (139.5, -100.5),
         ];
-        let hole = ContourBuf::new(
-            std::iter::once(PathCmd::move_to(Point::new(
-                hole_points[0].0,
-                hole_points[0].1,
-            )))
-            .chain(
-                hole_points[1..]
-                    .iter()
-                    .map(|&(x, y)| PathCmd::line_to(Point::new(x, y))),
-            )
-            .chain(std::iter::once(PathCmd::close()))
-            .collect(),
-        );
         let region = ContourSet::from_contours(
-            &[rect_at(139.0, -101.0, 141.0, -98.0), hole],
+            &[rect_at(139.0, -101.0, 141.0, -98.0), polygon(&hole_points)],
             FillRule::NonZero,
             res(tol::REGION_MM),
         )
@@ -1426,19 +1409,13 @@ mod tests {
     fn isolated_concave_corners_are_not_gaps() {
         // A shallow concave kink sheds a long thin closing residue with only
         // one boundary side; that is corner geometry, not clearance.
-        let chevron = ContourSet::from_contours(
-            &[ContourBuf::new(vec![
-                PathCmd::move_to(Point::new(0.0, 0.0)),
-                PathCmd::line_to(Point::new(10.0, 1.2)),
-                PathCmd::line_to(Point::new(20.0, 0.0)),
-                PathCmd::line_to(Point::new(20.0, 4.0)),
-                PathCmd::line_to(Point::new(0.0, 4.0)),
-                PathCmd::close(),
-            ])],
-            FillRule::NonZero,
-            res(tol::REGION_MM),
-        )
-        .unwrap();
+        let chevron = polygon_region(&[
+            (0.0, 0.0),
+            (10.0, 1.2),
+            (20.0, 0.0),
+            (20.0, 4.0),
+            (0.0, 4.0),
+        ]);
         let raw_residue = chevron
             .disk_close(0.5)
             .unwrap()
@@ -1449,28 +1426,6 @@ mod tests {
             "the closing must shed residue here"
         );
         assert!(thin_gaps(&chevron, 1.0).unwrap().is_empty());
-    }
-
-    #[test]
-    fn narrow_gap_between_plates_is_reported() {
-        let region = ContourSet::from_filled_contours(
-            &[
-                rect_at(0.0, 0.0, 10.0, 10.0),
-                rect_at(10.06, 0.0, 20.0, 10.0),
-            ],
-            res(tol::REGION_MM),
-        )
-        .unwrap();
-
-        let gaps = thin_gaps(&region, 0.1).unwrap();
-
-        assert_eq!(gaps.len(), 1);
-        assert!(
-            (gaps[0].width.mm - 0.06).abs() < 0.02,
-            "width {}",
-            gaps[0].width.mm
-        );
-        assert!(thin_features(&region, 0.1).unwrap().is_empty());
     }
 
     #[test]
@@ -1670,22 +1625,16 @@ mod tests {
     fn tapered_tip_is_measured_at_its_tip() {
         // A plate with a trapezoidal spur narrowing from 0.4 mm to 0.05 mm:
         // the tip is the width, though its walls are far from parallel.
-        let region = ContourSet::from_contours(
-            &[ContourBuf::new(vec![
-                PathCmd::move_to(Point::new(0.0, 0.0)),
-                PathCmd::line_to(Point::new(10.0, 0.0)),
-                PathCmd::line_to(Point::new(10.0, 4.8)),
-                PathCmd::line_to(Point::new(12.0, 4.975)),
-                PathCmd::line_to(Point::new(12.0, 5.025)),
-                PathCmd::line_to(Point::new(10.0, 5.2)),
-                PathCmd::line_to(Point::new(10.0, 10.0)),
-                PathCmd::line_to(Point::new(0.0, 10.0)),
-                PathCmd::close(),
-            ])],
-            FillRule::NonZero,
-            res(tol::REGION_MM),
-        )
-        .unwrap();
+        let region = polygon_region(&[
+            (0.0, 0.0),
+            (10.0, 0.0),
+            (10.0, 4.8),
+            (12.0, 4.975),
+            (12.0, 5.025),
+            (10.0, 5.2),
+            (10.0, 10.0),
+            (0.0, 10.0),
+        ]);
 
         let findings = thin_features(&region, 0.1).unwrap();
 
@@ -1712,7 +1661,7 @@ mod tests {
     }
 
     #[test]
-    fn widths_are_invariant_under_quarter_turns() {
+    fn narrow_gap_between_plates_is_reported_alike_under_quarter_turns() {
         let left = rect_region(0.0, 0.0, 4.0, 2.0);
         let right = rect_region(4.06, 0.0, 8.0, 2.0);
         let region = left.union(&right).unwrap();
@@ -1732,6 +1681,12 @@ mod tests {
 
         assert_eq!(original.len(), 1);
         assert_eq!(turned.len(), 1);
+        assert!(
+            (original[0].width.mm - 0.06).abs() < 0.02,
+            "width {}",
+            original[0].width.mm
+        );
         assert!((original[0].width.mm - turned[0].width.mm).abs() < 1e-9);
+        assert!(thin_features(&region, 0.1).unwrap().is_empty());
     }
 }

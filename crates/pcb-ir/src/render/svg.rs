@@ -119,8 +119,6 @@ fn write_artwork_layer<LayerMeta, ObjectMeta>(
 ) -> Result<(), AccuracyError> {
     let layer = &doc.layers[layer_index];
     let ids = options.id_prefix.as_str();
-    // Sequential polarity: dark runs paint in order, and every clear run
-    // becomes a mask over everything painted before it.
     let mut runs: Vec<(Polarity, String)> = Vec::new();
     for (polarity, object) in artwork::paint_ordered(layer, layer.objects.slice(&doc.objects)) {
         if runs.last().is_none_or(|(run, _)| *run != polarity) {
@@ -293,7 +291,6 @@ fn line_cap_name(cap: LineCap) -> &'static str {
     }
 }
 
-/// A placement as a `transform` attribute.
 struct SvgTransform(Affine2);
 
 impl std::fmt::Display for SvgTransform {
@@ -463,14 +460,54 @@ pub(crate) mod tests {
 
     pub(crate) fn copper_artwork() -> artwork::Document<(), ()> {
         let mut doc = artwork::Document::new();
-        doc.push_layer(artwork::Layer {
-            name: "F.Cu".to_string(),
-            role: LayerRole::Copper,
-            side: Side::Top,
-            objects: crate::geom::Span::EMPTY,
-            bbox: BBox::empty(),
-            meta: (),
-        });
+        doc.push_layer(artwork::Layer::new("F.Cu", LayerRole::Copper, Side::Top));
+        doc
+    }
+
+    /// A unit square block placed on a 3 by 2 grid stepping 5 mm by 4 mm.
+    pub(crate) fn grid_of_squares() -> artwork::Document<(), ()> {
+        let mut doc = artwork::Document::new();
+        let block = doc.push_block();
+        let rule = FillRule::NonZero;
+        let path = doc.push_path(Paint::Fill { rule }, [square(1.0)]);
+        doc.push_block_object(
+            block,
+            artwork::Object::new(Polarity::Dark, Geometry::Region { path }),
+        );
+        let layer = doc.push_layer(artwork::Layer::new("F.Cu", LayerRole::Copper, Side::Top));
+        let grid = Geometry::GridInstance {
+            block,
+            transform: Affine2::IDENTITY,
+            repeat: artwork::GridRepeat {
+                x_count: 3,
+                y_count: 2,
+                x_step: Point::new(5.0, 0.0),
+                y_step: Point::new(0.0, 4.0),
+            },
+        };
+        doc.push_object(layer, artwork::Object::new(Polarity::Dark, grid));
+        artwork::normalize_bounds(&mut doc);
+        doc
+    }
+
+    /// One dashed 0.2 mm stroke, 20 mm along x.
+    pub(crate) fn dashed_line() -> artwork::Document<(), ()> {
+        let mut doc = copper_artwork();
+        let path = doc.push_path(
+            Paint::Stroke(StrokeStyle {
+                pattern: crate::geom::LinePattern::Dashed,
+                ..StrokeStyle::round(0.2)
+            }),
+            vec![ContourBuf::new(vec![
+                PathCmd::move_to(Point::new(0.0, 0.0)),
+                PathCmd::line_to(Point::new(20.0, 0.0)),
+            ])],
+        );
+        doc.push_object(
+            0,
+            artwork::Object::new(Polarity::Dark, Geometry::Stroke { path }),
+        );
+        artwork::normalize_bounds(&mut doc);
         doc
     }
 
@@ -775,37 +812,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_block_is_drawn_once_and_used_at_every_placement() {
-        let mut doc = artwork::Document::<(), ()>::new();
-        let block = doc.push_block();
-        let path = doc.push_path(
-            Paint::Fill {
-                rule: FillRule::NonZero,
-            },
-            [square(1.0)],
-        );
-        doc.push_block_object(
-            block,
-            artwork::Object::new(Polarity::Dark, Geometry::Region { path }),
-        );
-        let layer = doc.push_layer(artwork::Layer::new("F.Cu", LayerRole::Copper, Side::Top));
-        doc.push_object(
-            layer,
-            artwork::Object::new(
-                Polarity::Dark,
-                Geometry::GridInstance {
-                    block,
-                    transform: Affine2::IDENTITY,
-                    repeat: artwork::GridRepeat {
-                        x_count: 3,
-                        y_count: 2,
-                        x_step: Point::new(5.0, 0.0),
-                        y_step: Point::new(0.0, 4.0),
-                    },
-                },
-            ),
-        );
-        artwork::normalize_bounds(&mut doc);
-
+        let doc = grid_of_squares();
         let svg = artwork_svg(&doc, &RenderOptions::default().with_id_prefix("p-")).unwrap();
         assert_eq!(svg.matches("<g id='p-b0'>").count(), 1);
         assert_eq!(svg.matches("M0 0 L1 0").count(), 1);
@@ -954,24 +961,7 @@ pub(crate) mod tests {
 
     #[test]
     fn artwork_svg_images_patterned_strokes_as_dashes() {
-        let mut doc = copper_artwork();
-        let path = doc.push_path(
-            Paint::Stroke(StrokeStyle {
-                pattern: crate::geom::LinePattern::Dashed,
-                ..StrokeStyle::round(0.2)
-            }),
-            vec![ContourBuf::new(vec![
-                PathCmd::move_to(Point::new(0.0, 0.0)),
-                PathCmd::line_to(Point::new(20.0, 0.0)),
-            ])],
-        );
-        doc.push_object(
-            0,
-            artwork::Object::new(Polarity::Dark, Geometry::Stroke { path }),
-        );
-        artwork::normalize_bounds(&mut doc);
-
-        let svg = artwork_svg(&doc, &RenderOptions::default()).unwrap();
+        let svg = artwork_svg(&dashed_line(), &RenderOptions::default()).unwrap();
 
         // Expanded into separate filled dashes rather than one native stroke.
         assert!(!svg.contains("stroke-width"), "{svg}");
@@ -1024,19 +1014,13 @@ pub(crate) mod tests {
     #[test]
     fn mask_layers_draw_in_their_role_style() {
         let mut doc = mask::Document::<()>::new();
-        let contour = ContourBuf::new(vec![
-            PathCmd::move_to(Point::new(0.0, 0.0)),
-            PathCmd::line_to(Point::new(1.0, 0.0)),
-            PathCmd::line_to(Point::new(1.0, 1.0)),
-            PathCmd::close(),
-        ]);
         for (name, role) in [
             ("F.Cu", LayerRole::Copper),
             ("F.Silkscreen", LayerRole::Legend),
             ("Profile", LayerRole::Profile),
         ] {
             let layer = doc.push_layer(Layer::new(name, role, Side::Top));
-            doc.push_shape(layer, FillRule::NonZero, vec![contour.clone()]);
+            doc.push_shape(layer, FillRule::NonZero, vec![square(1.0)]);
         }
 
         let svg = svg(&doc, &RenderOptions::default());

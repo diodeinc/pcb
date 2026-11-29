@@ -180,7 +180,6 @@ impl PathArena {
         contour.cmds.slice(&self.cmds)
     }
 
-    /// Detach a contour span as owned contours.
     pub fn contour_bufs(&self, span: Span) -> Vec<ContourBuf> {
         self.contours(span)
             .iter()
@@ -192,12 +191,10 @@ impl PathArena {
             .collect()
     }
 
-    /// Detach the contours of a path.
     pub fn path_contours(&self, path: &Path) -> Vec<ContourBuf> {
         self.contour_bufs(path.contours)
     }
 
-    /// Detach a contour span, transformed exactly.
     pub fn transformed_contour_bufs(&self, span: Span, transform: Affine2) -> Vec<ContourBuf> {
         self.contour_bufs(span)
             .into_iter()
@@ -205,16 +202,14 @@ impl PathArena {
             .collect()
     }
 
-    /// Union of contour bounds over a contour span.
     pub fn contours_bbox(&self, span: Span) -> BBox {
         self.contours(span)
             .iter()
             .fold(BBox::empty(), |bbox, contour| bbox.union(contour.bbox))
     }
 
-    /// Union of contour bounds over a transformed contour span. A turn
-    /// that keeps the axes maps bounds to bounds; any other transform needs
-    /// the curves themselves, since the box of a turned box is too large.
+    /// A turn that keeps the axes maps bounds to bounds; any other transform
+    /// needs the curves themselves, since the box of a turned box is too large.
     pub fn transformed_contours_bbox(&self, span: Span, transform: Affine2) -> BBox {
         let keeps_axes = (transform.m01 == 0.0 && transform.m10 == 0.0)
             || (transform.m00 == 0.0 && transform.m11 == 0.0);
@@ -230,15 +225,13 @@ impl PathArena {
             .fold(BBox::empty(), BBox::union)
     }
 
-    /// Union of path bounds over a path span.
     pub fn paths_bbox(&self, span: Span) -> BBox {
         span.slice(&self.paths)
             .iter()
             .fold(BBox::empty(), |bbox, path| bbox.union(path.bbox))
     }
 
-    /// Copy a path (with its contours) from another arena, optionally
-    /// transformed. Returns the new path index.
+    /// Returns the new path index.
     pub fn append_path_from(&mut self, other: &PathArena, path: u32, transform: Affine2) -> u32 {
         self.append_paths_from(other, Span::single(path), transform)
             .start
@@ -296,7 +289,6 @@ impl PathArena {
         Span::new(start, self.paths.len() as u32 - start)
     }
 
-    /// Recompute contour and path bounds bottom-up from the command stream.
     pub fn recompute_bounds(&mut self) {
         for contour in &mut self.contours {
             contour.bbox = contour_bbox(contour.cmds.slice(&self.cmds));

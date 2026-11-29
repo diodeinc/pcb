@@ -133,11 +133,9 @@ pub fn panel_step_count(doc: &Document) -> usize {
     layout_steps_by_kind(doc, LayoutStepKind::Panel).count()
 }
 
-/// Derived description of a simple rectangular board array.
-///
-/// This is not independent IR state. It is a convenience view over the IPC
-/// layout graph for the common `array -> board_cell -> board` or
-/// `array -> board` shapes, reported in the root panel's frame.
+/// Derived description of a simple rectangular board array: the common
+/// `array -> board_cell -> board` or `array -> board` shapes, reported in the
+/// root panel's frame.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SimpleBoardArrayLayout {
     pub board_step: u32,

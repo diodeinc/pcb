@@ -22,9 +22,7 @@ use crate::geom::{Affine2, BBox, ContourSet, Resolution, Span};
 ///
 /// Geometry is stored once in step-local coordinates. Layout and feature
 /// occurrences are derived by joining those definitions to the layout graph;
-/// final layer images are lowerings, not independent design state. The layer
-/// features that make up nearly all of a source file are therefore kept only
-/// as that lowered geometry, never as a second copy of the parsed Steps.
+/// final layer images are lowerings, not independent design state.
 #[derive(Debug, Clone)]
 pub struct Design {
     pub(crate) strings: Interner,
@@ -625,7 +623,6 @@ impl Design {
         target.layout.root_step = Some(0);
     }
 
-    /// The final painted image of one layer, prepared at `resolution`.
     pub fn composed_layer_image(
         &self,
         layer: LayerId,

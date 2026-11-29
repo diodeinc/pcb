@@ -159,9 +159,7 @@ impl<Meta> Default for Fabrication<Meta> {
     }
 }
 
-/// Margin the view keeps around the board.
 const VIEW_MARGIN_MM: f64 = 1.0;
-/// Space between two sides drawn next to each other.
 const SIDE_GAP_MM: f64 = 5.0;
 /// How far past the board the sheet every layer is cut from reaches: further
 /// than any artwork, so none of it is left to show beside the board or over

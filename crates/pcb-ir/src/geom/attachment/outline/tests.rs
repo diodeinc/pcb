@@ -447,10 +447,9 @@ fn blockers_propagate_across_vertices_and_the_cyclic_seam() {
 fn closed_expanded_strip_contact_is_not_lost_to_regularization() {
     let mut board = rectangle(0.0, 0.0, 20.0, 10.0);
     board.uncertainty_mm = 0.0;
-    let obstacle = rectangle(8.0, -3.0, 11.0, -2.125);
+    let mut obstacle = rectangle(8.0, -3.0, 11.0, -2.125);
     let r = Resolution::new(0.0, GeometryAccuracy::new(0.0625).unwrap());
     board.resolution = r;
-    let mut obstacle = obstacle;
     obstacle.resolution = r;
     let result = outline(
         &board,

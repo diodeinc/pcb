@@ -272,7 +272,6 @@ impl PreparedRegion {
         })
     }
 
-    /// Apply [`Self::signed_distance`] in input order, reusing the index.
     pub fn signed_distances(&self, points: &[Point]) -> Vec<Option<Distance>> {
         points
             .iter()
@@ -353,7 +352,6 @@ impl PreparedRegion {
         }
     }
 
-    /// Bounds of the prepared boundary.
     pub(crate) fn bounds(&self) -> BBox {
         self.nodes.first().map_or(BBox::empty(), |root| root.bounds)
     }

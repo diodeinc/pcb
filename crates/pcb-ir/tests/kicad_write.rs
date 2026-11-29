@@ -177,7 +177,6 @@ fn output_is_deterministic_and_kicad_shaped() {
     let text = kicad::write(&sample());
     assert_eq!(text, kicad::write(&sample()));
 
-    // Spot-check the exact shapes pcbnew expects.
     assert!(text.starts_with("(kicad_pcb\n\t(version 20260206)\n"));
     // Nets are written by name where they are used; pcbnew keeps net numbers
     // to itself, and an unconnected pad says nothing.

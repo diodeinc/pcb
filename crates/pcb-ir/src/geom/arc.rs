@@ -385,8 +385,8 @@ mod tests {
 
     #[test]
     fn an_arc_flattened_as_a_full_circle_is_bounded_as_one() {
-        // The ends differ by less than a coincidence but more than the old
-        // angular slack, so the sweep is a whole turn.
+        // The ends differ by less than a coincidence, so the sweep is a
+        // whole turn.
         let arc = Arc::new(
             Point::new(1.0, 0.0),
             Point::new(1.0, 1e-10),

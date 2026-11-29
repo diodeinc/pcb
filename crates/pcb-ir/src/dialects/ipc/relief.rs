@@ -220,8 +220,6 @@ pub fn vscore_feature_lines_for(doc: &Document) -> Vec<(usize, VScoreLine)> {
     lines
 }
 
-/// Whether a feature represents the physical V-cut operation.
-///
 /// V-cut layers may also contain same-layer documentation such as callout
 /// arrows and stroke-font labels. Those features inherit V-cut layer intent,
 /// but only operation geometry references a specification containing a
@@ -398,8 +396,7 @@ fn compute_relief_geometry(
         FillRule::NonZero,
         resolution,
     )?;
-    // B'_i: absorb tolerance-scale slivers along score-cell edges so tiny
-    // source/score mismatches do not become false relief pockets.
+    // B'_i: the board after score alignment.
     let aligned_board = score_aligned_board_region(current_board, score_cell, score_tolerance)?;
     // Edge features request exposure, never permission to remove finished board.
     // Include their exterior portions even when they lie outside this score cell.
@@ -663,9 +660,10 @@ mod tests {
     use super::*;
     use crate::dialects::ipc::{
         Feature, FeatureDomain, FeatureKind, FeaturePlacementGroup, FeatureRole, FeatureSet, Spec,
-        SpecItem, SpecRef, test_symbol as sym,
+        SpecItem, SpecRef, test_set, test_symbol as sym,
     };
     use crate::geom::{Affine2, LineCap, Paint, Polarity, Span, StrokeStyle};
+
     fn path(cmds: Vec<PathCmd>) -> Vec<ContourBuf> {
         vec![ContourBuf::new(cmds)]
     }
@@ -697,20 +695,15 @@ mod tests {
         .collect()
     }
 
-    #[test]
-    fn rectangle_boundary_needs_no_reliefs() {
+    /// Reliefs, with debug geometry, of one board inside a `width` by
+    /// `height` rectangle of score lines.
+    fn reliefs(boundary: Vec<ContourBuf>, width: f64, height: f64) -> VScoreReliefOutput {
         let input = VScoreReliefInput::new(
-            polygon(&[(0.0, 0.0), (10.0, 0.0), (10.0, 5.0), (0.0, 5.0)]),
-            rectangle_score_lines(10.0, 5.0),
+            boundary,
+            rectangle_score_lines(width, height),
             Resolution::default(),
         );
-
-        let output = vscore_route_reliefs(&input, true).unwrap();
-
-        assert!(output.relief_contours.is_empty());
-        assert_eq!(output.debug.entries.len(), 1);
-        assert!(output.debug.entries[0].dead_space_pockets.is_empty());
-        assert!(output.debug.entries[0].legal_tool_centers.is_empty());
+        vscore_route_reliefs(&input, true).unwrap()
     }
 
     #[test]
@@ -732,18 +725,8 @@ mod tests {
         });
         doc.spec_refs.push(SpecRef { spec: sym(10) });
         doc.feature_sets.push(FeatureSet {
-            layer: 0,
-            source_set_index: 0,
-            source_geometry_ref: None,
-            component_ref: None,
-            geometry_usage: None,
-            net: None,
-            polarity: Polarity::Dark,
-            copper_balance: false,
-            copper_balance_void: None,
             spec_refs: Span::single(0),
-            features: Span::single(0),
-            bbox: BBox::empty(),
+            ..test_set(0, Span::single(0))
         });
         let mut feature = Feature::new(FeatureKind::Trace, Polarity::Dark);
         feature.paths = Span::single(path);
@@ -826,7 +809,7 @@ mod tests {
 
     #[test]
     fn inset_boundary_creates_closed_dead_space_pocket() {
-        let input = VScoreReliefInput::new(
+        let output = reliefs(
             polygon(&[
                 (0.0, 0.0),
                 (10.0, 0.0),
@@ -836,11 +819,9 @@ mod tests {
                 (4.0, 5.0),
                 (0.0, 5.0),
             ]),
-            rectangle_score_lines(10.0, 5.0),
-            Resolution::default(),
+            10.0,
+            5.0,
         );
-
-        let output = vscore_route_reliefs(&input, true).unwrap();
         let relief_contours = &output.relief_contours;
         let debug = &output.debug.entries[0];
 
@@ -916,7 +897,7 @@ mod tests {
 
     #[test]
     fn rounded_corners_smaller_than_tool_radius_still_get_relief() {
-        let input = VScoreReliefInput::new(
+        let output = reliefs(
             path(vec![
                 PathCmd::move_to(Point::new(1.0, 0.0)),
                 PathCmd::line_to(Point::new(9.0, 0.0)),
@@ -929,11 +910,9 @@ mod tests {
                 PathCmd::arc_to(Point::new(1.0, 0.0), Point::new(1.0, 1.0), false),
                 PathCmd::close(),
             ]),
-            rectangle_score_lines(10.0, 10.0),
-            Resolution::default(),
+            10.0,
+            10.0,
         );
-
-        let output = vscore_route_reliefs(&input, true).unwrap();
         let relief_contours = &output.relief_contours;
         let debug = &output.debug.entries[0];
 
@@ -958,7 +937,7 @@ mod tests {
 
     #[test]
     fn narrow_pocket_routes_from_sacrificial_margin() {
-        let input = VScoreReliefInput::new(
+        let output = reliefs(
             polygon(&[
                 (0.0, 0.0),
                 (10.0, 0.0),
@@ -968,11 +947,9 @@ mod tests {
                 (4.6, 5.0),
                 (0.0, 5.0),
             ]),
-            rectangle_score_lines(10.0, 5.0),
-            Resolution::default(),
+            10.0,
+            5.0,
         );
-
-        let output = vscore_route_reliefs(&input, true).unwrap();
         let relief_contours = &output.relief_contours;
 
         assert!(!relief_contours.is_empty());
@@ -982,13 +959,11 @@ mod tests {
 
     #[test]
     fn slightly_slanted_score_edges_are_treated_as_scored() {
-        let input = VScoreReliefInput::new(
+        let output = reliefs(
             polygon(&[(0.05, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]),
-            rectangle_score_lines(10.0, 10.0),
-            Resolution::default(),
+            10.0,
+            10.0,
         );
-
-        let output = vscore_route_reliefs(&input, true).unwrap();
 
         assert!(output.relief_contours.is_empty());
         assert!(output.debug.entries[0].dead_space_pockets.is_empty());
@@ -996,7 +971,7 @@ mod tests {
 
     #[test]
     fn score_alignment_tolerance_keeps_real_pockets() {
-        let input = VScoreReliefInput::new(
+        let output = reliefs(
             polygon(&[
                 (0.0, 0.0),
                 (10.0, 0.0),
@@ -1005,11 +980,9 @@ mod tests {
                 (8.0, 10.0),
                 (0.0, 10.0),
             ]),
-            rectangle_score_lines(10.0, 10.0),
-            Resolution::default(),
+            10.0,
+            10.0,
         );
-
-        let output = vscore_route_reliefs(&input, true).unwrap();
         let pocket_bbox = payloads_bbox(&output.debug.entries[0].dead_space_pockets);
 
         assert!(!output.relief_contours.is_empty());
@@ -1021,7 +994,7 @@ mod tests {
 
     #[test]
     fn stepped_outline_routes_only_unscored_boundary_runs() {
-        let input = VScoreReliefInput::new(
+        let output = reliefs(
             polygon(&[
                 (0.0, 0.0),
                 (10.0, 0.0),
@@ -1032,15 +1005,10 @@ mod tests {
                 (6.0, 10.0),
                 (0.0, 10.0),
             ]),
-            rectangle_score_lines(10.0, 10.0),
-            Resolution::default(),
+            10.0,
+            10.0,
         );
-
-        let output = vscore_route_reliefs(&input, true).unwrap();
-        let relief_bbox = output
-            .relief_contours
-            .iter()
-            .fold(BBox::empty(), |bbox, payload| bbox.union(payload.bbox));
+        let relief_bbox = payloads_bbox(&output.relief_contours);
 
         assert!(!relief_bbox.is_empty());
         assert!(

@@ -447,6 +447,14 @@ mod tests {
         }
     }
 
+    /// A round-capped stroke of `width` from `from` to `to`.
+    fn stroke(doc: &mut artwork::Document<(), ()>, width: f64, from: Point, to: Point) -> Geometry {
+        let centerline = ContourBuf::new(vec![PathCmd::move_to(from), PathCmd::line_to(to)]);
+        Geometry::Stroke {
+            path: doc.push_path(Paint::Stroke(StrokeStyle::round(width)), [centerline]),
+        }
+    }
+
     #[test]
     fn arcs_divide_until_their_cubics_stay_within_the_pixel_budget() {
         for (radius_px, pieces) in [(10.0, 4), (1_000.0, 6), (100_000.0, 50)] {
@@ -493,17 +501,8 @@ mod tests {
         // its round ends stretched, reaches 1 mm past each end.
         let mut doc = copper_artwork();
         let block = doc.push_block();
-        let trace = doc.push_path(
-            Paint::Stroke(StrokeStyle::round(1.0)),
-            [ContourBuf::new(vec![
-                PathCmd::move_to(Point::new(1.0, 4.0)),
-                PathCmd::line_to(Point::new(4.0, 4.0)),
-            ])],
-        );
-        doc.push_block_object(
-            block,
-            artwork::Object::new(Polarity::Dark, Geometry::Stroke { path: trace }),
-        );
+        let trace = stroke(&mut doc, 1.0, Point::new(1.0, 4.0), Point::new(4.0, 4.0));
+        doc.push_block_object(block, artwork::Object::new(Polarity::Dark, trace));
         let transform = Affine2 {
             m00: 2.0,
             m11: 0.5,
@@ -686,17 +685,8 @@ mod tests {
         let mut doc = copper_artwork();
         let pad = fill(&mut doc, square(3.0));
         doc.push_object(0, artwork::Object::new(Polarity::Dark, pad));
-        let line = doc.push_path(
-            Paint::Stroke(StrokeStyle::round(0.0)),
-            [ContourBuf::new(vec![
-                PathCmd::move_to(Point::new(0.0, 7.0)),
-                PathCmd::line_to(Point::new(10.0, 7.0)),
-            ])],
-        );
-        doc.push_object(
-            0,
-            artwork::Object::new(Polarity::Dark, Geometry::Stroke { path: line }),
-        );
+        let line = stroke(&mut doc, 0.0, Point::new(0.0, 7.0), Point::new(10.0, 7.0));
+        doc.push_object(0, artwork::Object::new(Polarity::Dark, line));
         artwork::normalize_bounds(&mut doc);
 
         assert_native_and_composed_samples(
@@ -709,17 +699,8 @@ mod tests {
     #[test]
     fn a_zero_length_round_stroke_paints_a_dot() {
         let mut doc = copper_artwork();
-        let dot = doc.push_path(
-            Paint::Stroke(StrokeStyle::round(2.0)),
-            [ContourBuf::new(vec![
-                PathCmd::move_to(Point::new(5.0, 5.0)),
-                PathCmd::line_to(Point::new(5.0, 5.0)),
-            ])],
-        );
-        doc.push_object(
-            0,
-            artwork::Object::new(Polarity::Dark, Geometry::Stroke { path: dot }),
-        );
+        let dot = stroke(&mut doc, 2.0, Point::new(5.0, 5.0), Point::new(5.0, 5.0));
+        doc.push_object(0, artwork::Object::new(Polarity::Dark, dot));
         artwork::normalize_bounds(&mut doc);
 
         assert_native_and_composed_samples(

@@ -20,7 +20,6 @@ fn rect(x: f64, y: f64, w: f64, h: f64) -> ContourSet {
     )
 }
 
-/// One footprint checked against one obstacle.
 fn check<'a>(
     footprint: &ContourSet,
     obstacle: &'a ContourSet,
@@ -80,11 +79,7 @@ fn curved_contours_use_explicit_polygon_model() {
         PathCmd::close(),
     ]);
     let region = ContourSet::from_contours(&[circle], FillRule::NonZero, RESOLUTION).unwrap();
-    let tolerance = QueryTolerance {
-        boundary_mm: 0.0,
-        ..TOL
-    };
-    let query = BoundaryQuery::new(&region, tolerance).unwrap();
+    let query = BoundaryQuery::new(&region, TOL).unwrap();
     let id = query.boundaries().next().unwrap();
     close(
         query.perimeter(id).unwrap(),
@@ -299,11 +294,8 @@ fn transforms_map_vertices_and_keep_each_ring_winding() {
     }
     // A reflection keeps material outside counter-clockwise and holes
     // clockwise without being regularized again.
-    let mirrored = transform_region(
-        &region,
-        Affine2::placement(Point::new(5.0, 1.0), 30.0, Mirror::X, 1.0),
-    )
-    .unwrap();
+    let reflection = Affine2::placement(Point::new(5.0, 1.0), 30.0, Mirror::X, 1.0);
+    let mirrored = transform_region(&region, reflection).unwrap();
     for (ring, mirrored) in region.rings.iter().zip(&mirrored.rings) {
         close(
             crate::geom::region::ring_signed_area(mirrored),
@@ -312,12 +304,7 @@ fn transforms_map_vertices_and_keep_each_ring_winding() {
         );
     }
     close(mirrored.area(), region.area(), 1e-9);
-    assert!(
-        mirrored.contains_point(
-            Affine2::placement(Point::new(5.0, 1.0), 30.0, Mirror::X, 1.0)
-                .transform_point(Point::new(3.5, 1.0))
-        )
-    );
+    assert!(mirrored.contains_point(reflection.transform_point(Point::new(3.5, 1.0))));
 }
 
 #[test]

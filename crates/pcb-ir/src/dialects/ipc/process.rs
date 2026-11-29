@@ -906,7 +906,6 @@ fn cut_features(
     Ok(())
 }
 
-/// The union of the features' painted images.
 fn painted_union(
     doc: &Document,
     features: impl IntoIterator<Item = usize>,
@@ -952,14 +951,15 @@ fn feature_set_span_bbox(doc: &Document, set_index: usize) -> BBox {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dialects::ipc::document::Layer;
     use crate::dialects::ipc::feature::FeatureKind;
     use crate::dialects::ipc::feature::{
         FeatureDomain, FeatureOperation, FeaturePlacementGroup, FeatureRole, FeatureSet,
         PrimitiveRef,
     };
-    use crate::dialects::ipc::test_symbol as sym;
     use crate::dialects::ipc::validate::validate_artwork_ready;
+    use crate::dialects::ipc::{
+        test_layer, test_rect as rect_contour, test_set, test_symbol as sym,
+    };
     use crate::geom::path::PathCmd;
     use crate::geom::{LineCap, Point, StrokeStyle};
 
@@ -1528,12 +1528,7 @@ mod tests {
     fn retaining_features_remaps_placement_and_owner_spans() {
         let mut doc = Document::new();
         for (x0, x1) in [(0.0, 1.0), (0.0, 1.0), (2.0, 3.0)] {
-            doc.push_path(
-                Paint::Fill {
-                    rule: FillRule::NonZero,
-                },
-                [rect_contour(x0, 0.0, x1, 1.0)],
-            );
+            doc.push_path(FILL, [rect_contour(x0, 0.0, x1, 1.0)]);
         }
         let mut borrowed = Feature::new(FeatureKind::Polygon, Polarity::Dark);
         borrowed.paths = Span::single(0);
@@ -1640,51 +1635,12 @@ mod tests {
         );
     }
 
-    fn test_layer(features: Span) -> Layer {
-        Layer {
-            name: "F.Cu".to_string(),
-            source_layer_ref: sym(100),
-            layer_function: ipc2581::types::LayerFunction::Conductor,
-            spec_refs: Span::EMPTY,
-            sets: Span::EMPTY,
-            features,
-            bbox: BBox::empty(),
-        }
-    }
-
-    fn test_set(source_set_index: u32, features: Span) -> FeatureSet {
-        FeatureSet {
-            layer: 0,
-            source_set_index,
-            source_geometry_ref: None,
-            component_ref: None,
-            geometry_usage: None,
-            net: None,
-            polarity: Polarity::Dark,
-            copper_balance: false,
-            copper_balance_void: None,
-            spec_refs: Span::EMPTY,
-            features,
-            bbox: BBox::empty(),
-        }
-    }
-
     fn copper_trace_feature() -> Feature {
         let mut feature = Feature::new(FeatureKind::Trace, Polarity::Dark);
         feature.intent.domain = FeatureDomain::Copper;
         feature.intent.role = FeatureRole::Conductor;
         feature.intent.operation = FeatureOperation::AddMaterial;
         feature
-    }
-
-    fn rect_contour(x0: f64, y0: f64, x1: f64, y1: f64) -> ContourBuf {
-        ContourBuf::new(vec![
-            PathCmd::move_to(Point::new(x0, y0)),
-            PathCmd::line_to(Point::new(x1, y0)),
-            PathCmd::line_to(Point::new(x1, y1)),
-            PathCmd::line_to(Point::new(x0, y1)),
-            PathCmd::close(),
-        ])
     }
 
     #[test]
@@ -1726,6 +1682,7 @@ mod tests {
         assert_eq!(whole.len(), 1);
         assert_eq!(whole[0].primitive_ref, Some(PrimitiveRef::User(sym(7))));
     }
+
     #[test]
     fn layer_imaging_tolerates_arcs_a_native_writer_rejects() {
         // A zero-radius arc is not exportable artwork, but imaging the

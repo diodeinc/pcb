@@ -84,3 +84,49 @@ pub(crate) fn test_symbol(index: u32) -> ipc2581::Symbol {
         .last()
         .expect("the range is never empty")
 }
+
+/// A closed rectangle, counterclockwise when `x0 < x1` and `y0 < y1`.
+#[cfg(test)]
+pub(crate) fn test_rect(x0: f64, y0: f64, x1: f64, y1: f64) -> crate::geom::ContourBuf {
+    use crate::geom::{PathCmd, Point};
+    crate::geom::ContourBuf::new(vec![
+        PathCmd::move_to(Point::new(x0, y0)),
+        PathCmd::line_to(Point::new(x1, y0)),
+        PathCmd::line_to(Point::new(x1, y1)),
+        PathCmd::line_to(Point::new(x0, y1)),
+        PathCmd::close(),
+    ])
+}
+
+/// A conductor layer over `features`, with no sets.
+#[cfg(test)]
+pub(crate) fn test_layer(features: crate::geom::Span) -> Layer {
+    Layer {
+        name: "F.Cu".to_string(),
+        source_layer_ref: test_symbol(100),
+        layer_function: ipc2581::types::LayerFunction::Conductor,
+        spec_refs: crate::geom::Span::EMPTY,
+        sets: crate::geom::Span::EMPTY,
+        features,
+        bbox: crate::geom::BBox::empty(),
+    }
+}
+
+/// A dark set on layer 0 with no net, specs or copper-balance role.
+#[cfg(test)]
+pub(crate) fn test_set(source_set_index: u32, features: crate::geom::Span) -> FeatureSet {
+    FeatureSet {
+        layer: 0,
+        source_set_index,
+        source_geometry_ref: None,
+        component_ref: None,
+        geometry_usage: None,
+        net: None,
+        polarity: crate::geom::Polarity::Dark,
+        copper_balance: false,
+        copper_balance_void: None,
+        spec_refs: crate::geom::Span::EMPTY,
+        features,
+        bbox: crate::geom::BBox::empty(),
+    }
+}

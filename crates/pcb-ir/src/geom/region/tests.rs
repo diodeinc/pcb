@@ -949,23 +949,28 @@ fn disk_gap_regularization_is_symmetric_at_a_three_way_conflict() {
 }
 
 #[test]
-fn disk_gap_regularization_widens_a_same_component_hairpin() {
+fn disk_gap_regularization_widens_narrow_voids_within_one_component() {
     let outer = block(0.0, 0.0, 10.0, 10.0);
-    let narrow_notch = block(4.6, 3.0, 5.4, 10.0);
-    let hairpin = outer.difference(&narrow_notch).unwrap();
+    for (label, void, violation_area) in [
+        ("hairpin notch", block(4.6, 3.0, 5.4, 10.0), 1.0),
+        ("internal void", block(4.6, 3.0, 5.4, 7.0), 3.0),
+    ] {
+        let region = outer.difference(&void).unwrap();
 
-    let before = hairpin.disk_gap_violations(0.5).unwrap();
-    let result = hairpin.disk_regularize_gaps(0.5, 0.5, 0.025).unwrap();
-    let after = result.kept.disk_gap_violations(0.5).unwrap();
+        let before = region.disk_gap_violations(0.5).unwrap();
+        let result = region.disk_regularize_gaps(0.5, 0.5, 0.025).unwrap();
+        let after = result.kept.disk_gap_violations(0.5).unwrap();
 
-    assert_eq!(hairpin.connected_components().len(), 1);
-    assert!(before.area() > 1.0);
-    assert!(result.removed.area() > 1.0);
-    assert!(
-        after.is_empty(),
-        "remaining hairpin gap {:.9} mm²",
-        after.area()
-    );
+        assert_eq!(region.connected_components().len(), 1, "{label}");
+        assert!(before.area() > violation_area, "{label}");
+        assert!(result.removed.area() > 1.0, "{label}");
+        assert!(result.kept.contains_point(Point::new(2.0, 5.0)), "{label}");
+        assert!(
+            after.is_empty(),
+            "{label}: remaining gap {:.9} mm²",
+            after.area()
+        );
+    }
 }
 
 #[test]
@@ -981,26 +986,6 @@ fn disk_gap_regularization_fits_a_tolerance_coarser_than_its_budget() {
 
     assert!(result.removed.area() > 1.0);
     assert!(result.kept.disk_gap_violations(0.5).unwrap().is_empty());
-}
-
-#[test]
-fn disk_gap_regularization_widens_a_narrow_internal_void() {
-    let outer = block(0.0, 0.0, 10.0, 10.0);
-    let narrow_hole = block(4.6, 3.0, 5.4, 7.0);
-    let region = outer.difference(&narrow_hole).unwrap();
-
-    let before = region.disk_gap_violations(0.5).unwrap();
-    let result = region.disk_regularize_gaps(0.5, 0.5, 0.025).unwrap();
-    let after = result.kept.disk_gap_violations(0.5).unwrap();
-
-    assert!(before.area() > 3.0);
-    assert!(result.removed.area() > 1.0);
-    assert!(result.kept.contains_point(Point::new(2.0, 5.0)));
-    assert!(
-        after.is_empty(),
-        "remaining internal-void gap {:.9} mm²",
-        after.area(),
-    );
 }
 
 #[test]
@@ -1051,20 +1036,6 @@ fn dilation_shrinks_but_preserves_a_large_hole() {
         (area - 111.785398163).abs() <= 2e-2,
         "unexpected dilated area {area}"
     );
-}
-
-#[test]
-fn union_contains_both_regions_when_a_hole_overlaps_filled_material() {
-    let outer = block(0.0, 0.0, 10.0, 10.0);
-    let hole = block(3.0, 3.0, 7.0, 7.0);
-    let frame = outer.difference(&hole).unwrap();
-    let plug = block(4.0, 4.0, 6.0, 6.0);
-
-    let union = frame.union(&plug).unwrap();
-
-    assert!(frame.difference(&union).unwrap().is_empty());
-    assert!(plug.difference(&union).unwrap().is_empty());
-    assert!((union.area() - 88.0).abs() <= 1e-6);
 }
 
 #[test]

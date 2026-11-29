@@ -189,7 +189,6 @@ fn split_rings(
 }
 
 impl ContourSet {
-    /// Regularized union of many regions.
     pub fn union_all(
         resolution: Resolution,
         regions: impl IntoIterator<Item = Self>,
@@ -287,7 +286,6 @@ impl ContourSet {
         Ok((region, boundary))
     }
 
-    /// Regularized union: `self ∪ other`.
     pub fn union(&self, other: &Self) -> Result<Self, AccuracyError> {
         // An empty operand that lost nothing on its way here leaves the
         // other's rings as they are, at the resolution the two share.
@@ -309,12 +307,10 @@ impl ContourSet {
         Ok(())
     }
 
-    /// Regularized difference: `self \ cutters`.
     pub fn difference(&self, cutters: &Self) -> Result<Self, AccuracyError> {
         self.boolean(cutters, OverlayRule::Difference)
     }
 
-    /// Regularized intersection: `self ∩ clip`.
     pub fn intersection(&self, clip: &Self) -> Result<Self, AccuracyError> {
         self.boolean(clip, OverlayRule::Intersect)
     }
