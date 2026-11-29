@@ -11,7 +11,6 @@ use crate::geom::{AccuracyError, Resolution};
 use std::collections::HashMap;
 use std::hash::Hash;
 
-use crate::dialects::mask;
 use crate::dialects::{LayerRole, Side};
 use crate::geom::path::ContourBuf;
 use crate::geom::region::{self};
@@ -817,40 +816,6 @@ pub fn compose_layer_image<LayerMeta, ObjectMeta>(
         .next()
         .and_then(|mut owners| owners.pop());
     Ok(image.map_or_else(|| region::ContourSet::empty(resolution), |(_, image)| image))
-}
-
-/// Compose each layer's ordered dark/clear paint into its final positive
-/// image.
-pub fn compose_to_mask<LayerMeta: Clone, ObjectMeta>(
-    doc: &Document<LayerMeta, ObjectMeta>,
-    resolution: Resolution,
-) -> Result<mask::Document<LayerMeta>, AccuracyError> {
-    let (images, diagnostics) = compose_owner_regions(doc, |_| Some(()), resolution.strict())?;
-    let mut mask = mask::Document::new();
-
-    for layer in &doc.layers {
-        mask.push_layer(mask::Layer {
-            name: layer.name.clone(),
-            role: layer.role,
-            side: layer.side,
-            shapes: Span::EMPTY,
-            bbox: BBox::empty(),
-            meta: layer.meta.clone(),
-        });
-    }
-
-    for (layer_index, owners) in images.into_iter().enumerate() {
-        let contours = owners
-            .into_iter()
-            .flat_map(|(_, image)| image.to_contours())
-            .collect::<Vec<_>>();
-        if !contours.is_empty() {
-            mask.push_shape(layer_index as u32, FillRule::NonZero, contours);
-        }
-    }
-
-    mask.diagnostics.extend(diagnostics);
-    Ok(mask)
 }
 
 fn geometry_bbox<LayerMeta, ObjectMeta>(

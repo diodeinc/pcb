@@ -272,13 +272,6 @@ impl PreparedRegion {
         })
     }
 
-    pub fn signed_distances(&self, points: &[Point]) -> Vec<Option<Distance>> {
-        points
-            .iter()
-            .map(|&point| self.signed_distance(point))
-            .collect()
-    }
-
     /// Nearest points between the query segment and boundary within the limit.
     pub fn segment_nearest_within(
         &self,

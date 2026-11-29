@@ -1069,15 +1069,8 @@ mod tests {
             crate::dialects::LayerRole::Copper,
             crate::dialects::Side::Top,
         );
-        let mask =
-            crate::dialects::artwork::compose_to_mask(&artwork, Resolution::default()).unwrap();
-        let shape = mask.layers[0].shapes.slice(&mask.arena.paths)[0];
-        let image = crate::geom::region::ContourSet::from_contours(
-            &mask.arena.path_contours(&shape),
-            FillRule::NonZero,
-            Resolution::default(),
-        )
-        .unwrap();
+        let image =
+            crate::dialects::artwork::compose_layer_image(&artwork, Resolution::default()).unwrap();
         assert!((image.area() - 12.0).abs() < 1e-6);
         assert!(!image.contains_point(Point::new(2.0, 2.0)));
     }
@@ -1237,11 +1230,8 @@ mod tests {
             crate::dialects::Side::Top,
         );
         assert!(artwork.apertures.len() < tiles.len());
-        let mask =
-            crate::dialects::artwork::compose_to_mask(&artwork, Resolution::default()).unwrap();
         let actual =
-            ContourSet::from_painted_paths(&mask.arena, &mask.arena.paths, Resolution::default())
-                .unwrap();
+            crate::dialects::artwork::compose_layer_image(&artwork, Resolution::default()).unwrap();
         let expected = ContourSet::from_contours(
             &image
                 .to_contours()

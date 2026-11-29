@@ -10,57 +10,12 @@ use std::f64::consts::FRAC_PI_2;
 use tiny_skia::{BlendMode, PathBuilder, Pixmap, Stroke, Transform};
 
 use crate::dialects::artwork::{self, Placed, Primitive};
-use crate::dialects::{LayerRole, mask};
 use crate::geom::path::PathCmd;
 use crate::geom::{
     AccuracyError, Affine2, BBox, EllipticalArc, FillRule, GeometryAccuracy, LineCap, Paint, Point,
     Polarity, StrokeStyle,
 };
 use crate::render::{Drawn, LayerStyle, RenderOptions, SizeConstraint};
-
-/// Width of the outline a composed profile layer draws as.
-const PROFILE_STROKE_MM: f64 = 0.1;
-
-/// Rasterize mask layers to a PNG. `Auto` renders at the default maximum
-/// dimension; `MaxDimension`/`Fixed` control the output size.
-pub fn png<LayerMeta>(
-    doc: &mask::Document<LayerMeta>,
-    options: &RenderOptions,
-) -> Result<Vec<u8>, String> {
-    let layers = crate::render::layer_indices(doc.layers.len(), options.layers.as_deref());
-    let bbox = options.viewport_over(layers.iter().map(|&index| doc.layers[index].bbox));
-    let mut canvas = Canvas::new(bbox, options.size)?;
-    for &index in &layers {
-        let layer = &doc.layers[index];
-        let style = options.style(index, layer.role);
-        let ink = |rule| match layer.role {
-            LayerRole::Profile => Ink::Stroke(Stroke {
-                width: PROFILE_STROKE_MM as f32,
-                line_join: tiny_skia::LineJoin::Round,
-                ..Stroke::default()
-            }),
-            _ => Ink::Fill(fill_rule(rule)),
-        };
-        for shape in doc.shapes(layer) {
-            let contours = doc.arena.contours(shape.contours).iter();
-            let path = outline(
-                contours.map(|contour| doc.arena.cmds(*contour)),
-                canvas.px_per_mm(),
-            );
-            if let Some(path) = path {
-                let ink = ink(shape.fill_rule().expect("mask shapes are filled"));
-                canvas.paint(
-                    &Shape { path, ink },
-                    Polarity::Dark,
-                    style,
-                    Affine2::IDENTITY,
-                );
-            }
-        }
-        canvas.composite(style);
-    }
-    canvas.encode()
-}
 
 /// Rasterize artwork layers to a PNG.
 ///
@@ -435,8 +390,8 @@ fn arc_to(path: &mut PathBuilder, arc: EllipticalArc, px_per_unit: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dialects::Side;
     use crate::dialects::artwork::Geometry;
+    use crate::dialects::{LayerRole, Side};
     use crate::geom::path::ContourBuf;
     use crate::render::svg::tests::{assert_native_and_composed_samples, copper_artwork, square};
 

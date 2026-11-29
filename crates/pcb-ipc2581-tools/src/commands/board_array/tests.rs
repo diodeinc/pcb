@@ -1185,27 +1185,11 @@ fn explicit_copper_balance_region_round_trips_as_panel_geometry() {
     }
     .unwrap();
     let parsed_gerber = gerberx2::GerberX2::parse(top_gerber).unwrap();
-    let mask = pcb_ir::dialects::artwork::compose_to_mask(
+    let gerber_copper = pcb_ir::dialects::artwork::compose_layer_image(
         &gerberx2::geometry::extract_document(&parsed_gerber, resolution.accuracy).unwrap(),
         resolution,
     )
     .unwrap();
-    let mut rings = Vec::new();
-    for layer in &mask.layers {
-        for shape in mask.shapes(layer) {
-            rings.extend(
-                pcb_ir::geom::ContourSet::from_contours(
-                    &mask.arena.path_contours(shape),
-                    pcb_ir::geom::FillRule::NonZero,
-                    resolution.strict(),
-                )
-                .unwrap()
-                .rings,
-            );
-        }
-    }
-    let gerber_copper =
-        ContourSet::from_rings(rings, pcb_ir::geom::FillRule::NonZero, resolution).unwrap();
     assert!(
         (gerber_copper.area() - ipc_copper.area()).abs() <= ipc_copper.area() * 1e-3,
         "Gerber area {}, IPC area {}",

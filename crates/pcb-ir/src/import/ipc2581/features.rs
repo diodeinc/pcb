@@ -128,7 +128,8 @@ pub(super) fn push_extracted_feature(
 }
 
 /// One step's features on one layer, as a document of their own.
-pub fn extract_step_layer_local(
+#[cfg(test)]
+pub(crate) fn extract_step_layer_local(
     ipc: &Ipc2581,
     step: &Step,
     layers: &[Layer],

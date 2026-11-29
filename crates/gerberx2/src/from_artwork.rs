@@ -961,13 +961,7 @@ mod tests {
 
     /// The composed image of a document's first layer.
     fn image<L: Clone, O: Clone>(doc: &Document<L, O>) -> ContourSet {
-        let mask = pcb_ir::dialects::artwork::compose_to_mask(doc, Resolution::default()).unwrap();
-        ContourSet::from_painted_paths(
-            &mask.arena,
-            mask.shapes(&mask.layers[0]),
-            Resolution::new(pcb_ir::geom::tol::REGION_MM, GeometryAccuracy::default()),
-        )
-        .unwrap()
+        pcb_ir::dialects::artwork::compose_layer_image(doc, Resolution::default()).unwrap()
     }
 
     /// Area by which two documents' images differ.

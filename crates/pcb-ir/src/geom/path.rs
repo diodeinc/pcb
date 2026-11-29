@@ -746,7 +746,7 @@ mod tests {
     }
 
     #[test]
-    fn signed_area_preserves_arcs_ellipses_and_cubics() {
+    fn signed_area_preserves_arcs_and_ellipses() {
         let circle = ContourBuf::new(vec![
             PathCmd::move_to(Point::new(1.0, 0.0)),
             PathCmd::arc_to(Point::new(1.0, 0.0), Point::ZERO, false),

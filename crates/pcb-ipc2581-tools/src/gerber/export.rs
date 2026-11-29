@@ -2464,10 +2464,8 @@ mod tests {
             let geometry = extracted(contents);
             geometry.validate().unwrap();
 
-            let mask = pcb_ir::dialects::artwork::compose_to_mask(&geometry, resolution).unwrap();
-            mask.validate().unwrap();
-            let svg = pcb_ir::render::svg(&mask, &pcb_ir::render::RenderOptions::layer(0));
-            assert!(svg.contains("<svg"), "{filename} did not render SVG");
+            pcb_ir::dialects::artwork::compose_layer_image(&geometry, resolution)
+                .unwrap_or_else(|error| panic!("{filename} did not compose: {error}"));
         }
 
         let mut layer = geometry::extract_layer(&ipc, "F.Cu", resolution).unwrap();
@@ -2479,10 +2477,6 @@ mod tests {
             pcb_ir::dialects::Side::Top,
         );
         artwork.validate().unwrap();
-        let mask = pcb_ir::dialects::artwork::compose_to_mask(&artwork, resolution).unwrap();
-        mask.validate().unwrap();
-        assert!(
-            pcb_ir::render::svg(&mask, &pcb_ir::render::RenderOptions::layer(0)).contains("<svg")
-        );
+        pcb_ir::dialects::artwork::compose_layer_image(&artwork, resolution).unwrap();
     }
 }

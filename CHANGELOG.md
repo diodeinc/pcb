@@ -12,6 +12,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 - `pcb ipc gerber` and `pcb gerber normalize`/`compare` print a warning for source geometry an exported or compared layer does not carry.
 - `pcb-ir`: the imported IPC-2581 design is `dialects::ipc::Design` (was `import::ipc2581::ImportedDesign`) and the derived physical view is `dialects::physical`; `import::ipc2581` only imports.
+- `pcb-ir`: removed the `dialects::mask` dialect with `artwork::compose_to_mask`, `render::svg` and `render::png`; compose a layer with `artwork::compose_layer_image` and render artwork with `render::artwork_svg`/`artwork_png`.
 
 ### Fixed
 

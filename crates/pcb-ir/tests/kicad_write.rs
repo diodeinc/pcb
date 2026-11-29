@@ -143,10 +143,6 @@ fn sample() -> Document {
 #[test]
 fn writes_a_parseable_board() {
     let text = kicad::write(&sample());
-    // For validating against real KiCad tooling out of band.
-    if let Some(path) = std::env::var_os("KICAD_WRITE_DUMP") {
-        std::fs::write(path, &text).unwrap();
-    }
     let root = pcb_sexpr::parse(&text).expect("writer output parses as s-expressions");
 
     let SexprKind::List(items) = &root.kind else {

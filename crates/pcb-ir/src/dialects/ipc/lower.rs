@@ -86,8 +86,7 @@ pub fn lower_layer_to_artwork(
 /// shared apertures. `meta` is what each object carries for its feature.
 ///
 /// Targets that can express instancing — Gerber apertures, SVG `<use>` —
-/// inherit the shared apertures directly, and targets that cannot expand
-/// them in [`artwork::compose_to_mask`].
+/// inherit the shared apertures directly.
 pub fn lower_layer_to_artwork_with<LayerMeta, ObjectMeta: Default>(
     doc: &Document,
     layer_index: usize,

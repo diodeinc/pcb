@@ -3,32 +3,12 @@ use std::fmt::Write;
 
 use crate::dialects::LayerRole;
 use crate::dialects::artwork::{self, Geometry};
-use crate::dialects::mask;
 use crate::geom::path::PathCmd;
 
 use crate::geom::{
     Affine2, BBox, FillRule, LineCap, Path, PathArena, Point, Polarity, StrokeStyle,
 };
 use crate::render::{Drawn, LayerStyle, Num, PlacementScales, RenderOptions};
-
-/// Render mask layers to an SVG document (millimeter units, y-up source
-/// coordinates flipped for screen display).
-pub fn svg<LayerMeta>(doc: &mask::Document<LayerMeta>, options: &RenderOptions) -> String {
-    let layers = crate::render::layer_indices(doc.layers.len(), options.layers.as_deref());
-    let bbox = options.viewport_over(layers.iter().map(|&index| doc.layers[index].bbox));
-    let title = layers.first().map(|&index| doc.layers[index].name.as_str());
-    let mut svg = open_svg(&bbox, options.size.pixels(bbox), title);
-
-    for &layer_index in &layers {
-        let layer = &doc.layers[layer_index];
-        let style = options.style(layer_index, layer.role);
-        for shape in doc.shapes(layer) {
-            write_shape(&mut svg, &doc.arena, layer.role, style, shape);
-        }
-    }
-
-    close_svg(svg)
-}
 
 /// Render artwork layers to an SVG document.
 ///
@@ -334,48 +314,12 @@ fn fill_rule_name(rule: FillRule) -> &'static str {
     }
 }
 
-fn write_shape(
-    svg: &mut String,
-    arena: &PathArena,
-    role: LayerRole,
-    LayerStyle { color, opacity }: LayerStyle,
-    shape: &Path,
-) {
-    let d = path_data(arena, shape);
-    if d.is_empty() {
-        return;
-    }
-    if role == LayerRole::Profile {
-        writeln!(
-            svg,
-            "    <path d='{d}' fill='none' stroke='#{color:06x}' stroke-width='0.1' stroke-linejoin='round' data-board-outline='true'/>",
-        )
-        .unwrap();
-    } else {
-        writeln!(
-            svg,
-            "    <path d='{d}' fill='#{color:06x}' fill-opacity='{}' fill-rule='{}'/>",
-            num(opacity),
-            fill_rule_name(shape.fill_rule().expect("mask shapes are filled"))
-        )
-        .unwrap();
-    }
-}
-
 /// Native SVG path data in world millimeters, without the document's screen
 /// flip. Arcs and cubic curves remain native, including full-circle arcs.
 pub fn svg_path_data(contours: &[crate::geom::path::ContourBuf]) -> String {
     let mut data = String::new();
     for contour in contours {
         write_contour(&mut data, contour.cmds.iter().copied());
-    }
-    data
-}
-
-fn path_data(arena: &PathArena, shape: &Path) -> String {
-    let mut data = String::new();
-    for contour in arena.contours(shape.contours) {
-        write_contour(&mut data, arena.cmds(*contour).iter().copied());
     }
     data
 }
@@ -442,8 +386,8 @@ fn num(value: f64) -> Num {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::dialects::Side;
     use crate::dialects::artwork::PaintStage;
-    use crate::dialects::{Side, mask::Layer};
     use crate::geom::path::ContourBuf;
     use crate::geom::{BBox, Paint, Resolution};
     use crate::render::SizeConstraint;
@@ -540,10 +484,18 @@ pub(crate) mod tests {
         let measured =
             crate::geom::ContourSet::from_filled_contours(&contours, Resolution::default())
                 .unwrap();
-        let mut doc = mask::Document::<()>::new();
-        let layer = doc.push_layer(mask::Layer::new("Routes", LayerRole::Drill, Side::None));
+        let mut doc = copper_artwork();
         for contour in contours {
-            doc.push_shape(layer, FillRule::EvenOdd, vec![contour]);
+            let path = doc.push_path(
+                Paint::Fill {
+                    rule: FillRule::EvenOdd,
+                },
+                vec![contour],
+            );
+            doc.push_object(
+                0,
+                artwork::Object::new(Polarity::Dark, Geometry::Region { path }),
+            );
         }
         let viewport = BBox::new(Point::new(-4.0, -4.0), Point::new(4.0, 4.0));
         let options =
@@ -553,7 +505,7 @@ pub(crate) mod tests {
                     width_px: 800,
                     height_px: 800,
                 });
-        let png = crate::render::png(&doc, &options).unwrap();
+        let png = crate::render::artwork_png(&doc, &options).unwrap();
         let raster = tiny_skia::Pixmap::decode_png(&png).unwrap();
         for (point, filled) in [
             (Point::ZERO, false),
@@ -587,19 +539,14 @@ pub(crate) mod tests {
                     height_px: 800,
                 });
         let native = crate::render::artwork_png(doc, &options).unwrap();
-        let composed = crate::render::png(
-            &artwork::compose_to_mask(doc, Resolution::default()).unwrap(),
-            &options,
-        )
-        .unwrap();
-        for (name, png) in [("native", native), ("composed", composed)] {
-            let raster = tiny_skia::Pixmap::decode_png(&png).unwrap();
-            for &(at, filled) in samples {
-                let x = (800.0 * (at.x - viewport.min.x) / viewport.width()) as u32;
-                let y = (800.0 * (viewport.max.y - at.y) / viewport.height()) as u32;
-                let alpha = raster.pixel(x, y).unwrap().alpha();
-                assert_eq!(alpha > 0, filled, "{name} image at {at:?}: alpha {alpha}");
-            }
+        let raster = tiny_skia::Pixmap::decode_png(&native).unwrap();
+        let composed = artwork::compose_layer_image(doc, Resolution::default()).unwrap();
+        for &(at, filled) in samples {
+            assert_eq!(composed.contains_point(at), filled, "composed at {at:?}");
+            let x = (800.0 * (at.x - viewport.min.x) / viewport.width()) as u32;
+            let y = (800.0 * (viewport.max.y - at.y) / viewport.height()) as u32;
+            let alpha = raster.pixel(x, y).unwrap().alpha();
+            assert_eq!(alpha > 0, filled, "native at {at:?}: alpha {alpha}");
         }
     }
 
@@ -743,24 +690,22 @@ pub(crate) mod tests {
         let options = RenderOptions::default()
             .with_viewport(viewport)
             .with_size(SizeConstraint::MaxDimension(100));
-        let mut mask = mask::Document::<()>::new();
-        let layer = mask.push_layer(Layer::new("Copper", LayerRole::Copper, Side::Top));
-        mask.push_shape(layer, FillRule::NonZero, vec![square(20.0)]);
-        let rendered = svg(&mask, &options);
+        let mut artwork = copper_artwork();
+        let path = artwork.push_path(
+            Paint::Fill {
+                rule: FillRule::NonZero,
+            },
+            vec![square(20.0)],
+        );
+        artwork.push_object(
+            0,
+            artwork::Object::new(Polarity::Dark, Geometry::Region { path }),
+        );
+        let rendered = artwork_svg(&artwork, &options).unwrap();
         assert!(rendered.contains("viewBox='-4 -9 10 2'"));
         assert!(rendered.contains("width='100' height='20'"));
         assert!(rendered.contains("scale(1 -1)"));
         assert!(rendered.contains("M0 0 L20 0"));
-        let png = crate::render::png(&mask, &options).unwrap();
-        assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 100);
-        assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 20);
-
-        let artwork = copper_artwork();
-        assert!(
-            artwork_svg(&artwork, &options)
-                .unwrap()
-                .contains("viewBox='-4 -9 10 2'")
-        );
         let png = crate::render::artwork_png(&artwork, &options).unwrap();
         assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 100);
         assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 20);
@@ -1009,27 +954,5 @@ pub(crate) mod tests {
             svg.contains("<rect x='-1' y='-1' width='12' height='12'"),
             "{svg}"
         );
-    }
-
-    #[test]
-    fn mask_layers_draw_in_their_role_style() {
-        let mut doc = mask::Document::<()>::new();
-        for (name, role) in [
-            ("F.Cu", LayerRole::Copper),
-            ("F.Silkscreen", LayerRole::Legend),
-            ("Profile", LayerRole::Profile),
-        ] {
-            let layer = doc.push_layer(Layer::new(name, role, Side::Top));
-            doc.push_shape(layer, FillRule::NonZero, vec![square(1.0)]);
-        }
-
-        let svg = svg(&doc, &RenderOptions::default());
-
-        assert!(svg.contains("fill='#d87822'"));
-        // Legend draws black for legibility, the profile as an outline.
-        assert!(svg.contains("fill='#000000'"));
-        assert!(svg.contains("stroke='#000000'"));
-        assert!(svg.contains("data-board-outline='true'"));
-        assert!(svg.contains("stroke-width='0.1'"));
     }
 }

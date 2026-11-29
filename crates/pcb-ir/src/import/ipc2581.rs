@@ -40,7 +40,9 @@ mod tests;
 #[cfg(test)]
 use self::design::*;
 pub use self::design::{extract_layer, extract_layer_for_view, import_design};
-pub use self::features::{StepFiducial, extract_step_fiducials, extract_step_layer_local};
+#[cfg(test)]
+pub(crate) use self::features::extract_step_layer_local;
+pub use self::features::{StepFiducial, extract_step_fiducials};
 pub use self::layout::{extract_layout, primary_step, step_repeat_transform};
 pub use self::primitives::polygon_contour;
 use self::{copper_balance::*, features::*, intent::*, layout::*, primitives::*, specs::*};

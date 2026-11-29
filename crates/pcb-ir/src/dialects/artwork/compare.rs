@@ -231,24 +231,9 @@ mod tests {
     use crate::geom::{Affine2, Paint, Point, Polarity};
 
     #[test]
-    fn compares_processed_geometry_summaries_with_tolerance() {
-        let reference = triangle_doc();
+    fn the_same_image_under_another_file_function_is_a_mismatch() {
+        let mut reference = triangle_doc();
         let mut candidate = triangle_doc();
-        candidate.layers[0].bbox.max.x += 0.005;
-
-        let report = compare_documents(
-            &reference,
-            &candidate,
-            CompareTolerance {
-                bbox_mm: 0.01,
-                area_mm2: 0.001,
-            },
-            Resolution::default(),
-        )
-        .unwrap();
-        assert!(report.is_match(), "{:#?}", report.mismatches);
-
-        let mut reference = reference;
         reference.layers[0].meta = vec!["Copper".to_string(), "L1".to_string(), "Top".to_string()];
         candidate.layers[0].meta = vec!["Copper".to_string(), "L2".to_string(), "Inr".to_string()];
         let report = compare_documents(

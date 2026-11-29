@@ -12,7 +12,7 @@
 //!     holds every Step's features once, with the layout graph that places
 //!     them. It lowers to artwork, to the assembly dialect, and to NC.
 //!   - [`dialects::artwork`] is an ordered stream of fabrication objects per
-//!     layer, which composes to [`dialects::mask`], a final positive image.
+//!     layer; it composes to a [`geom::ContourSet`], the final positive image.
 //!   - [`dialects::assembly`] joins components, packages, BOM and AVL facts
 //!     with the layout and lowers to [`dialects::placement`].
 //!   - [`dialects::nc`] carries drill and rout data.
@@ -22,8 +22,8 @@
 //! - [`import`] reads a source format into its dialect and does nothing else:
 //!   [`import::ipc2581`] turns a parsed IPC-2581 file into a
 //!   [`dialects::ipc::Design`].
-//! - [`render`] turns artwork and mask documents into SVG, PNG, PDF, or
-//!   terminal output.
+//! - [`render`] turns artwork documents into SVG, PNG, PDF, or terminal
+//!   output.
 //!
 //! All geometry is canonically in millimeters.
 //!

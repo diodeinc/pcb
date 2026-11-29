@@ -775,13 +775,12 @@ fn renders_profile_gerber_as_black_board_outline() {
     .unwrap();
 
     let geometry = extract(&gerber);
-    let mask =
-        pcb_ir::dialects::artwork::compose_to_mask(&geometry, Resolution::default()).unwrap();
-    let svg = pcb_ir::render::svg(&mask, &pcb_ir::render::RenderOptions::default());
+    let svg =
+        pcb_ir::render::artwork_svg(&geometry, &pcb_ir::render::RenderOptions::default()).unwrap();
 
-    assert!(svg.contains("fill='none' stroke='#000000'"));
+    assert!(svg.contains("<g fill='#000000' stroke='#000000'"));
+    assert!(svg.contains("' fill='none' stroke-width='0.1'"));
     assert!(svg.contains("data-board-outline='true'"));
-    assert!(!svg.contains("fill='#606060'"));
 }
 
 #[test]
