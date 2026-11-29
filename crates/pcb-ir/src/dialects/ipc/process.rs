@@ -955,8 +955,8 @@ mod tests {
     use crate::dialects::ipc::document::Layer;
     use crate::dialects::ipc::feature::FeatureKind;
     use crate::dialects::ipc::feature::{
-        FeatureDomain, FeatureMaterial, FeatureOperation, FeaturePlacementGroup, FeatureRole,
-        FeatureSet, PrimitiveRef,
+        FeatureDomain, FeatureOperation, FeaturePlacementGroup, FeatureRole, FeatureSet,
+        PrimitiveRef,
     };
     use crate::dialects::ipc::test_symbol as sym;
     use crate::dialects::ipc::validate::validate_artwork_ready;
@@ -1674,7 +1674,6 @@ mod tests {
         feature.intent.domain = FeatureDomain::Copper;
         feature.intent.role = FeatureRole::Conductor;
         feature.intent.operation = FeatureOperation::AddMaterial;
-        feature.intent.material = FeatureMaterial::Copper;
         feature
     }
 

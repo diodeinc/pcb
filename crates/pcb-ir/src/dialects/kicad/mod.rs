@@ -469,7 +469,7 @@ pub enum Graphic {
         text: String,
         at: At,
         layer: String,
-        /// Font (width, height).
+        /// Font (width, height). KiCad writes the height first.
         size: (f64, f64),
         thickness: f64,
         uuid: String,

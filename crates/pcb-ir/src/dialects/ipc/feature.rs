@@ -255,7 +255,6 @@ pub struct FeatureIntent {
     pub domain: FeatureDomain,
     pub role: FeatureRole,
     pub operation: FeatureOperation,
-    pub material: FeatureMaterial,
     pub plating: PlatingKind,
     pub span: FeatureSpan,
     pub side: Side,
@@ -267,7 +266,6 @@ impl Default for FeatureIntent {
             domain: FeatureDomain::Unknown,
             role: FeatureRole::Unknown,
             operation: FeatureOperation::Unknown,
-            material: FeatureMaterial::Unknown,
             plating: PlatingKind::Unknown,
             span: FeatureSpan::Unknown,
             side: Side::None,
@@ -317,19 +315,6 @@ pub enum FeatureOperation {
     Score,
     Profile,
     Mark,
-    RemoveMaterial,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum FeatureMaterial {
-    Unknown,
-    None,
-    Copper,
-    Soldermask,
-    Paste,
-    Ink,
-    Substrate,
-    Other,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -1,5 +1,5 @@
 //! What a layer function says about its features: role, domain, operation,
-//! material, span and side.
+//! span and side.
 
 use super::*;
 use crate::dialects::ipc::classify::layer_class;
@@ -17,9 +17,6 @@ pub(super) fn complete_feature_intent(layer: &Layer, feature: &mut GeometryFeatu
             FeatureKind::Slot => FeatureOperation::Route,
             _ => operation_for_domain(layer_domain),
         };
-    }
-    if feature.intent.material == FeatureMaterial::Unknown {
-        feature.intent.material = material_for_domain(feature.intent.domain);
     }
     if feature.intent.span == FeatureSpan::Unknown {
         feature.intent.span = span_for_layer(layer, layer_domain);
@@ -54,22 +51,6 @@ pub(super) fn operation_for_domain(domain: FeatureDomain) -> FeatureOperation {
         FeatureDomain::Profile => FeatureOperation::Profile,
         FeatureDomain::Mechanical => FeatureOperation::Mark,
         FeatureDomain::Unknown | FeatureDomain::Other => FeatureOperation::Unknown,
-    }
-}
-
-pub(super) fn material_for_domain(domain: FeatureDomain) -> FeatureMaterial {
-    match domain {
-        FeatureDomain::Copper => FeatureMaterial::Copper,
-        FeatureDomain::Soldermask => FeatureMaterial::Soldermask,
-        FeatureDomain::Paste => FeatureMaterial::Paste,
-        FeatureDomain::Legend => FeatureMaterial::Ink,
-        FeatureDomain::Drill
-        | FeatureDomain::Rout
-        | FeatureDomain::VCut
-        | FeatureDomain::Score
-        | FeatureDomain::Profile => FeatureMaterial::Substrate,
-        FeatureDomain::Mechanical | FeatureDomain::Other => FeatureMaterial::Other,
-        FeatureDomain::Unknown => FeatureMaterial::Unknown,
     }
 }
 

@@ -435,10 +435,6 @@ impl DenseCopperBalanceResult {
             radii().max_by(f64::total_cmp)?,
         ))
     }
-
-    pub fn boundary_web(&self) -> Result<ContourSet, AccuracyError> {
-        self.usable.difference(&self.voidable)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

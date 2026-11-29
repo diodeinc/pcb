@@ -15,18 +15,7 @@ impl Design {
             ir::Scope::Board => ArtworkScope::Board,
             ir::Scope::BoardArray => ArtworkScope::ArrayFlattened,
         };
-        let occurrences = self
-            .component_occurrences(artwork_scope)?
-            .into_iter()
-            .map(|occurrence| ir::ComponentOccurrence {
-                id: occurrence.id,
-                root_from_component: occurrence.root_from_component,
-                board: occurrence.board,
-                root_from_board: occurrence.root_from_board,
-                board_from_component: occurrence.board_from_component,
-                population: occurrence.population,
-            })
-            .collect();
+        let occurrences = self.component_occurrences(artwork_scope)?;
         let package_context = package_shape_context(self);
 
         Ok(ir::Document {

@@ -555,7 +555,7 @@ fn lowers_moire_as_rings_and_crosshair() {
     let mut doc = GeometryDocument::new();
     push_moire_path(
         &mut doc,
-        Affine2::identity(),
+        Affine2::IDENTITY,
         &ipc2581::types::Moire {
             diameter: 8.0,
             ring_width: 0.5,
@@ -886,11 +886,11 @@ fn contour_cutout_outside_its_outline_is_reported() {
     let outline = rect(0.0, 0.0, 10.0, 10.0);
     let mut doc = GeometryDocument::new();
     let mut cutouts = vec![rect(2.0, 2.0, 4.0, 4.0)];
-    push_outline_path(&mut doc, &outline, &cutouts, Affine2::identity());
+    push_outline_path(&mut doc, &outline, &cutouts, Affine2::IDENTITY);
     assert!(doc.diagnostics.is_empty());
 
     cutouts.push(rect(8.0, 8.0, 12.0, 9.0));
-    push_outline_path(&mut doc, &outline, &cutouts, Affine2::identity());
+    push_outline_path(&mut doc, &outline, &cutouts, Affine2::IDENTITY);
     assert_eq!(doc.diagnostics.len(), 1);
 }
 
@@ -1017,7 +1017,7 @@ fn lowers_butterfly_with_removed_quadrants() {
         ipc2581::types::ButterflyShape::Square,
         ipc2581::types::ButterflyShape::Round,
     ] {
-        push_butterfly_path(&mut doc, Affine2::identity(), shape, 4.0);
+        push_butterfly_path(&mut doc, Affine2::IDENTITY, shape, 4.0);
     }
 
     assert_eq!(doc.arena.paths.len(), 2);
@@ -1042,7 +1042,7 @@ fn thermal(
 
 fn lowered_thermal(thermal: ipc2581::types::Thermal) -> GeometryDocument {
     let mut doc = GeometryDocument::new();
-    let identity = Affine2::identity();
+    let identity = Affine2::IDENTITY;
     push_thermal_path(&mut doc, identity, &thermal, Resolution::default()).unwrap();
     doc
 }
@@ -1069,7 +1069,7 @@ fn spokeless_thermal_is_exactly_its_donut() {
     let mut donut_doc = GeometryDocument::new();
     push_ring_path(
         &mut donut_doc,
-        Affine2::identity(),
+        Affine2::IDENTITY,
         ConcentricShape::Round,
         10.0,
         6.0,
@@ -1109,7 +1109,7 @@ fn donut_and_thermal_rings_follow_their_shape() {
         (ConcentricShape::Hexagon, false, false),
     ] {
         let mut doc = GeometryDocument::new();
-        push_ring_path(&mut doc, Affine2::identity(), shape, 10.0, 6.0);
+        push_ring_path(&mut doc, Affine2::IDENTITY, shape, 10.0, 6.0);
         let image = painted_image(&doc);
 
         assert_eq!(

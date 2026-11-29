@@ -33,7 +33,7 @@ pub fn extract_layout(ipc: &Ipc2581) -> Result<GeometryDocument> {
         if kind == LayoutStepKind::Panel {
             let parent = LayoutParent {
                 step,
-                transform: Affine2::identity(),
+                transform: Affine2::IDENTITY,
                 layout_step: root,
                 instance: None,
             };

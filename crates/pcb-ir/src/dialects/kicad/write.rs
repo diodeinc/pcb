@@ -413,9 +413,9 @@ fn write_graphic(w: &mut Writer, graphic: &Graphic) {
             w.quoted_line("layer", layer);
             w.quoted_line("uuid", uuid);
             w.begin_line("(effects (font (size ");
-            w.push_num(size.0);
-            w.out.push(' ');
             w.push_num(size.1);
+            w.out.push(' ');
+            w.push_num(size.0);
             w.out.push_str(") (thickness ");
             w.push_num(*thickness);
             w.end_line(")))");

@@ -13,8 +13,8 @@ use super::{
     StepProfileCutout, layer_role, side_for_layer,
 };
 use crate::dialects::assembly::{
-    BomReferenceId, ComponentDefinitionId, ComponentOccurrenceId, LayoutOccurrenceId,
-    PackageDefinitionId, Population,
+    BomReferenceId, ComponentDefinitionId, ComponentOccurrence, ComponentOccurrenceId,
+    LayoutOccurrenceId, PackageDefinitionId, Population,
 };
 use crate::geom::{Affine2, BBox, ContourSet, Resolution, Span};
 
@@ -131,16 +131,6 @@ pub struct PackageDefinition {
     pub step: u32,
     pub source_index: u32,
     pub source: ipc2581::types::Package,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct ComponentOccurrence {
-    pub id: ComponentOccurrenceId,
-    pub root_from_component: Affine2,
-    pub board: Option<LayoutOccurrenceId>,
-    pub root_from_board: Affine2,
-    pub board_from_component: Option<Affine2>,
-    pub population: Population,
 }
 
 #[derive(Debug, Clone, Copy)]

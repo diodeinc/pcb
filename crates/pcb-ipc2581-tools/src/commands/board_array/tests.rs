@@ -1765,7 +1765,6 @@ fn assert_intent_eq(
     assert_eq!(before.domain, after.domain);
     assert_eq!(before.role, after.role);
     assert_eq!(before.operation, after.operation);
-    assert_eq!(before.material, after.material);
     assert_eq!(before.plating, after.plating);
     assert_eq!(before.side, after.side);
     assert_eq!(
