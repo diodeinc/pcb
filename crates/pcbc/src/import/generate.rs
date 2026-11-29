@@ -282,7 +282,8 @@ fn prepatch_imported_layout_kicad_pcb(args: LayoutPrepatchArgs<'_>) -> Result<()
         generated_components,
         sheet_modules,
     } = args;
-    let board = pcb_sexpr::parse(pcb_text).map_err(|e| anyhow::anyhow!(e))?;
+    let arena = pcb_sexpr::Arena::new();
+    let board = arena.parse(pcb_text).map_err(|e| anyhow::anyhow!(e))?;
 
     let mut patches = PatchSet::default();
     let mut untouched_net_names = BTreeSet::new();
@@ -310,7 +311,7 @@ fn prepatch_imported_layout_kicad_pcb(args: LayoutPrepatchArgs<'_>) -> Result<()
     }
 
     let path_patches = compute_import_footprint_path_property_patches(
-        &board,
+        board,
         pcb_text,
         components,
         refdes_instance_names,
@@ -324,10 +325,7 @@ fn prepatch_imported_layout_kicad_pcb(args: LayoutPrepatchArgs<'_>) -> Result<()
         return Ok(());
     }
 
-    let mut out: Vec<u8> = Vec::new();
-    patches
-        .write_to(pcb_text, &mut out)
-        .with_context(|| format!("Failed to apply patches to {}", layout_kicad_pcb.display()))?;
+    let out = patches.apply(pcb_text);
     fs::write(layout_kicad_pcb, &out)
         .with_context(|| format!("Failed to write patched {}", layout_kicad_pcb.display()))?;
 
@@ -335,7 +333,7 @@ fn prepatch_imported_layout_kicad_pcb(args: LayoutPrepatchArgs<'_>) -> Result<()
 }
 
 fn compute_import_footprint_path_property_patches(
-    board: &Sexpr,
+    board: &pcb_sexpr::Node<'_>,
     pcb_text: &str,
     components: &BTreeMap<KiCadUuidPathKey, ImportComponentData>,
     refdes_instance_names: &BTreeMap<KiCadRefDes, String>,
@@ -382,7 +380,7 @@ fn compute_import_footprint_path_property_patches(
 }
 
 fn compute_set_footprint_sync_hook_patches_by_refdes(
-    board: &Sexpr,
+    board: &pcb_sexpr::Node<'_>,
     pcb_text: &str,
     desired_by_refdes: &BTreeMap<KiCadRefDes, String>,
 ) -> std::result::Result<PatchSet, anyhow::Error> {
@@ -396,7 +394,7 @@ fn compute_set_footprint_sync_hook_patches_by_refdes(
         let Some(items) = node.as_list() else {
             continue;
         };
-        if items.first().and_then(Sexpr::as_sym) != Some("footprint") {
+        if items.first().and_then(pcb_sexpr::Node::as_sym) != Some("footprint") {
             continue;
         }
 
@@ -408,20 +406,20 @@ fn compute_set_footprint_sync_hook_patches_by_refdes(
             let Some(list) = child.as_list() else {
                 continue;
             };
-            match list.first().and_then(Sexpr::as_sym) {
+            match list.first().and_then(pcb_sexpr::Node::as_sym) {
                 Some("path") => {
                     let Some(value_node) = list.get(1) else {
                         continue;
                     };
                     if value_node.as_str().is_some() {
-                        path_spans.push(value_node.span);
+                        path_spans.push(value_node.span());
                     }
                 }
                 Some("property") => {
-                    let prop_name = list.get(1).and_then(Sexpr::as_str);
+                    let prop_name = list.get(1).and_then(pcb_sexpr::Node::as_str);
                     if prop_name == Some("Reference")
                         && refdes.is_none()
-                        && let Some(value) = list.get(2).and_then(Sexpr::as_str)
+                        && let Some(value) = list.get(2).and_then(pcb_sexpr::Node::as_str)
                     {
                         refdes = Some(KiCadRefDes::from(value.to_string()));
                     }
@@ -429,7 +427,7 @@ fn compute_set_footprint_sync_hook_patches_by_refdes(
                         continue;
                     }
                     if let Some(value) = list.get(2) {
-                        existing_path_span = Some(value.span);
+                        existing_path_span = Some(value.span());
                     }
                 }
                 _ => {}
@@ -457,7 +455,7 @@ fn compute_set_footprint_sync_hook_patches_by_refdes(
             patches.replace_string(span, desired);
         } else {
             // Insert a new (property "Path" "...") block before the footprint's closing paren.
-            let insert_at = footprint_closing_line_start(pcb_text, node.span);
+            let insert_at = footprint_closing_line_start(pcb_text, node.span());
             let property_text = format!(
                 "\t\t(property \"Path\" {}\n\t\t\t(at 0 0 0)\n\t\t\t(layer \"F.SilkS\")\n\t\t\t(hide yes)\n\t\t)\n",
                 quote_string(desired)
@@ -3459,9 +3457,10 @@ mod tests {
     fn inserted_path_property_round_trips_special_characters() {
         let pcb_text = "(kicad_pcb\n\t(footprint \"lib:FP\"\n\t\t(property \"Reference\" \"R1\")\n\t\t(path \"/old-uuid\")\n\t)\n)";
         let desired = "R\"1\\2\n\r\t.R";
-        let board = pcb_sexpr::parse(pcb_text).unwrap();
+        let arena = pcb_sexpr::Arena::new();
+        let board = arena.parse(pcb_text).unwrap();
         let patches = compute_set_footprint_sync_hook_patches_by_refdes(
-            &board,
+            board,
             pcb_text,
             &BTreeMap::from([(KiCadRefDes::from("R1".to_string()), desired.to_string())]),
         )

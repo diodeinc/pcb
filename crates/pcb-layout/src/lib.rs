@@ -38,8 +38,9 @@ pub fn extract_kicad_design_rules(
     pro_path: &Path,
     pcb_text: &str,
 ) -> AnyhowResult<Option<DesignRules>> {
-    let board = pcb_sexpr::parse(pcb_text).context("Failed to parse KiCad PCB")?;
-    kicad_project_patch::extract_design_rules(pro_path, &board)
+    let arena = pcb_sexpr::Arena::new();
+    let board = arena.parse(pcb_text).context("Failed to parse KiCad PCB")?;
+    kicad_project_patch::extract_design_rules(pro_path, board)
 }
 
 /// Embedded lens module directory (for Python imports)
@@ -236,8 +237,14 @@ fn apply_source_preserving_patches_to_file(
     pcb_content: &str,
     patches: &pcb_sexpr::PatchSet,
 ) -> anyhow::Result<()> {
-    let patched = render_patches(pcb_content, patches)?;
-    write_file_atomically(pcb_path, &patched)
+    AtomicFile::new(pcb_path, OverwriteBehavior::AllowOverwrite)
+        .write(|f| {
+            let mut writer = std::io::BufWriter::new(f);
+            patches.write_to(pcb_content, &mut writer)?;
+            writer.flush()
+        })
+        .with_context(|| format!("Failed to write file atomically: {}", pcb_path.display()))?;
+    Ok(())
 }
 
 fn apply_canonical_patches_to_file(
@@ -245,18 +252,10 @@ fn apply_canonical_patches_to_file(
     pcb_content: &str,
     patches: &pcb_sexpr::PatchSet,
 ) -> anyhow::Result<()> {
-    let patched = render_patches(pcb_content, patches)?;
+    let patched = patches.apply(pcb_content);
     let canonical =
         pcb_sexpr::formatter::prettify(&patched, pcb_sexpr::formatter::FormatMode::Normal);
     write_file_atomically(pcb_path, &canonical)
-}
-
-fn render_patches(source: &str, patches: &pcb_sexpr::PatchSet) -> anyhow::Result<String> {
-    let mut out = Vec::new();
-    patches
-        .write_to(source, &mut out)
-        .context("Failed to apply patches")?;
-    String::from_utf8(out).context("Patched PCB is not valid UTF-8")
 }
 
 #[derive(Debug, Clone)]
@@ -274,12 +273,38 @@ struct SourceEmbeddedModel {
     source_path: PathBuf,
 }
 
-fn child_atom<'a>(items: &'a [pcb_sexpr::Sexpr], name: &str) -> Option<&'a str> {
-    pcb_sexpr::find_child_list(items, name)?.get(1)?.as_atom()
+fn find_node_named_list_index(items: &[pcb_sexpr::Node<'_>], name: &str) -> Option<usize> {
+    items.iter().position(|item| {
+        item.as_list()
+            .and_then(|list| list.first())
+            .and_then(pcb_sexpr::Node::as_sym)
+            == Some(name)
+    })
 }
 
-fn embedded_file_payloads(items: &[pcb_sexpr::Sexpr]) -> anyhow::Result<Vec<EmbeddedFilePayload>> {
-    let Some(embedded_files) = pcb_sexpr::find_child_list(items, "embedded_files") else {
+fn find_node_child_list<'a>(
+    items: &'a [pcb_sexpr::Node<'a>],
+    name: &str,
+) -> Option<&'a [pcb_sexpr::Node<'a>]> {
+    items[find_node_named_list_index(items, name)?].as_list()
+}
+
+fn footprint_property<'a>(items: &'a [pcb_sexpr::Node<'a>], key: &str) -> Option<&'a str> {
+    items.iter().skip(1).find_map(|item| {
+        let list = item.as_list()?;
+        (list.first()?.as_sym() == Some("property") && list.get(1)?.as_str() == Some(key))
+            .then(|| list.get(2)?.as_str())?
+    })
+}
+
+fn child_atom<'a>(items: &'a [pcb_sexpr::Node<'a>], name: &str) -> Option<&'a str> {
+    find_node_child_list(items, name)?.get(1)?.as_atom()
+}
+
+fn embedded_file_payloads(
+    items: &[pcb_sexpr::Node<'_>],
+) -> anyhow::Result<Vec<EmbeddedFilePayload>> {
+    let Some(embedded_files) = find_node_child_list(items, "embedded_files") else {
         return Ok(Vec::new());
     };
 
@@ -288,12 +313,9 @@ fn embedded_file_payloads(items: &[pcb_sexpr::Sexpr]) -> anyhow::Result<Vec<Embe
         .skip(1)
         .filter_map(|node| {
             let file = node.as_list()?;
-            (file.first().and_then(pcb_sexpr::Sexpr::as_sym) == Some("file"))
-                .then_some((node, file))
+            (file.first().and_then(pcb_sexpr::Node::as_sym) == Some("file")).then_some((node, file))
         })
-        .filter(|(_, file)| {
-            pcb_sexpr::find_child_list(file, "data").is_some_and(|data| data.len() > 1)
-        })
+        .filter(|(_, file)| find_node_child_list(file, "data").is_some_and(|data| data.len() > 1))
         .map(|(node, file)| {
             let name = child_atom(file, "name")
                 .with_context(|| "Embedded file is missing its name")?
@@ -311,7 +333,7 @@ fn embedded_file_payloads(items: &[pcb_sexpr::Sexpr]) -> anyhow::Result<Vec<Embe
                 name,
                 file_type,
                 checksum,
-                span: node.span,
+                span: node.span(),
             })
         })
         .collect()
@@ -334,7 +356,9 @@ fn read_source_models(source_path: &Path) -> anyhow::Result<BTreeMap<String, Sou
         .with_context(|| format!("Failed to read source footprint {}", source_path.display()))?;
     pcb_sexpr::kicad::footprint::validate_footprint_source(&source)
         .with_context(|| format!("Invalid source footprint {}", source_path.display()))?;
-    let root = pcb_sexpr::parse(&source)
+    let arena = pcb_sexpr::Arena::new();
+    let root = arena
+        .parse(&source)
         .with_context(|| format!("Failed to parse source footprint {}", source_path.display()))?;
     let root_items = root
         .as_list()
@@ -369,15 +393,15 @@ fn read_source_models(source_path: &Path) -> anyhow::Result<BTreeMap<String, Sou
 
 /// Checksums of the model stubs in a board footprint's own `(embedded_files ...)`, by filename.
 /// KiCad keeps the payload at board level, so these stubs carry no data.
-fn footprint_model_checksums(items: &[pcb_sexpr::Sexpr]) -> BTreeMap<String, String> {
-    let Some(embedded_files) = pcb_sexpr::find_child_list(items, "embedded_files") else {
+fn footprint_model_checksums(items: &[pcb_sexpr::Node<'_>]) -> BTreeMap<String, String> {
+    let Some(embedded_files) = find_node_child_list(items, "embedded_files") else {
         return BTreeMap::new();
     };
     embedded_files
         .iter()
         .skip(1)
-        .filter_map(pcb_sexpr::Sexpr::as_list)
-        .filter(|file| file.first().and_then(pcb_sexpr::Sexpr::as_sym) == Some("file"))
+        .filter_map(pcb_sexpr::Node::as_list)
+        .filter(|file| file.first().and_then(pcb_sexpr::Node::as_sym) == Some("file"))
         .filter(|file| child_atom(file, "type") == Some("model"))
         .filter_map(|file| {
             Some((
@@ -404,7 +428,9 @@ fn refresh_board_embedded_models(
 ) -> anyhow::Result<()> {
     let board_source = fs::read_to_string(pcb_path)
         .with_context(|| format!("Failed to read PCB file: {}", pcb_path.display()))?;
-    let board = pcb_sexpr::parse(&board_source)
+    let arena = pcb_sexpr::Arena::new();
+    let board = arena
+        .parse(&board_source)
         .with_context(|| format!("Failed to parse PCB file: {}", pcb_path.display()))?;
     let board_items = board
         .as_list()
@@ -416,7 +442,7 @@ fn refresh_board_embedded_models(
         .filter(|(_, instance)| instance.kind == InstanceKind::Component)
         .map(|(instance_ref, instance)| (instance_ref.instance_path.join("."), instance))
         .collect();
-    let keyed = extract_keyed_footprints(&board).map_err(anyhow::Error::msg)?;
+    let keyed = extract_keyed_footprints(board).map_err(anyhow::Error::msg)?;
     let mut board_footprints: BTreeMap<String, &FootprintInfo> = BTreeMap::new();
     // Footprints the sync owns: managed ones, and ones with a `Path` but the wrong KIID path,
     // which it deletes. Only the managed ones it keeps stay on the board.
@@ -487,18 +513,19 @@ fn refresh_board_embedded_models(
         let Some(items) = node.as_list() else {
             continue;
         };
-        if items.first().and_then(pcb_sexpr::Sexpr::as_sym) != Some("footprint") {
+        if items.first().and_then(pcb_sexpr::Node::as_sym) != Some("footprint") {
             continue;
         }
-        let kept_source = kept.get(&node.span.start);
-        if synced.contains(&node.span.start) && kept_source.is_none() {
+        let span_start = node.span().start;
+        let kept_source = kept.get(&span_start);
+        if synced.contains(&span_start) && kept_source.is_none() {
             continue;
         }
         let label = match kept_source {
             Some((label, _)) => label.clone(),
-            None => pcb_sexpr::kicad::schematic::schematic_properties(items)
-                .remove("Reference")
-                .unwrap_or_else(|| "an unmanaged footprint".to_string()),
+            None => footprint_property(items, "Reference")
+                .unwrap_or("an unmanaged footprint")
+                .to_string(),
         };
         let stubs = footprint_model_checksums(items);
         for name in stubs.keys() {
@@ -552,6 +579,35 @@ fn refresh_board_embedded_models(
     Ok(())
 }
 
+fn embed_board_fonts_patch(
+    board: &pcb_sexpr::Node<'_>,
+) -> anyhow::Result<Option<(pcb_sexpr::Span, String)>> {
+    let items = board
+        .as_list()
+        .context("PCB root is not an S-expression list")?;
+    let flag = "(embedded_fonts yes)";
+    match find_node_named_list_index(items, "embedded_fonts") {
+        Some(index) => {
+            let node = &items[index];
+            let value = node
+                .as_list()
+                .and_then(|list| list.get(1))
+                .and_then(pcb_sexpr::Node::as_atom);
+            if value == Some("yes") {
+                return Ok(None);
+            }
+            Ok(Some((node.span(), flag.to_string())))
+        }
+        None => {
+            let close = board.span().end - 1;
+            Ok(Some((
+                pcb_sexpr::Span::new(close, close),
+                format!("\t{flag}\n"),
+            )))
+        }
+    }
+}
+
 /// Turn on KiCad's font embedding. KiCad stores the outline fonts a
 /// board's text uses in the board itself whenever it saves with this flag
 /// set, and the sync saves through KiCad, so the fonts the designer sees
@@ -559,30 +615,17 @@ fn refresh_board_embedded_models(
 fn embed_board_fonts(pcb_path: &Path) -> anyhow::Result<()> {
     let board_source = fs::read_to_string(pcb_path)
         .with_context(|| format!("Failed to read PCB file: {}", pcb_path.display()))?;
-    let board = pcb_sexpr::parse(&board_source)
+    let arena = pcb_sexpr::Arena::new();
+    let board = arena
+        .parse(&board_source)
         .with_context(|| format!("Failed to parse PCB file: {}", pcb_path.display()))?;
-    let items = board
-        .as_list()
-        .with_context(|| format!("PCB file {} is not a list", pcb_path.display()))?;
-    let flag = "(embedded_fonts yes)";
+    let Some((span, text)) = embed_board_fonts_patch(board)
+        .with_context(|| format!("PCB file {} is not a list", pcb_path.display()))?
+    else {
+        return Ok(());
+    };
     let mut patches = pcb_sexpr::PatchSet::new();
-    match pcb_sexpr::find_named_list_index(items, "embedded_fonts") {
-        Some(index) => {
-            let node = &items[index];
-            let value = node
-                .as_list()
-                .and_then(|list| list.get(1))
-                .and_then(pcb_sexpr::Sexpr::as_atom);
-            if value == Some("yes") {
-                return Ok(());
-            }
-            patches.replace_raw(node.span, flag.to_string());
-        }
-        None => {
-            let close = board.span.end - 1;
-            patches.replace_raw(pcb_sexpr::Span::new(close, close), format!("\t{flag}\n"));
-        }
-    }
+    patches.replace_raw(span, text);
     info!("Enabling font embedding in {}", pcb_path.display());
     apply_source_preserving_patches_to_file(pcb_path, &board_source, &patches)
 }
@@ -592,11 +635,11 @@ fn embed_board_fonts(pcb_path: &Path) -> anyhow::Result<()> {
 /// substitute when a face is not installed where the sync runs, or
 /// nothing when it finds none, and either way the text is not drawn in
 /// the font the designer chose.
-fn unembedded_faces(pcb_path: &Path) -> anyhow::Result<Vec<String>> {
-    let board_source = fs::read_to_string(pcb_path)
-        .with_context(|| format!("Failed to read PCB file: {}", pcb_path.display()))?;
-    let board = pcb_sexpr::parse(&board_source)
-        .with_context(|| format!("Failed to parse PCB file: {}", pcb_path.display()))?;
+fn unembedded_faces_in_board(
+    pcb_path: &Path,
+    board_source: &str,
+    board: &pcb_sexpr::Node<'_>,
+) -> anyhow::Result<Vec<String>> {
     let embedded = pcb_step::embedded_font_names(board_source.as_bytes()).with_context(|| {
         format!(
             "Failed to read the fonts embedded in {}",
@@ -608,12 +651,12 @@ fn unembedded_faces(pcb_path: &Path) -> anyhow::Result<Vec<String>> {
         let Some(list) = node.as_list() else {
             return;
         };
-        if list.first().and_then(pcb_sexpr::Sexpr::as_sym) == Some("face")
+        if list.first().and_then(pcb_sexpr::Node::as_sym) == Some("face")
             && ctx.parent_tag() == Some("font")
         {
             faces.extend(
                 list.get(1)
-                    .and_then(pcb_sexpr::Sexpr::as_atom)
+                    .and_then(pcb_sexpr::Node::as_atom)
                     .map(str::to_string),
             );
         }
@@ -622,6 +665,17 @@ fn unembedded_faces(pcb_path: &Path) -> anyhow::Result<Vec<String>> {
         .into_iter()
         .filter(|face| !face.starts_with("KiCad") && !embedded.contains(&face.to_lowercase()))
         .collect())
+}
+
+#[cfg(test)]
+fn unembedded_faces(pcb_path: &Path) -> anyhow::Result<Vec<String>> {
+    let board_source = fs::read_to_string(pcb_path)
+        .with_context(|| format!("Failed to read PCB file: {}", pcb_path.display()))?;
+    let arena = pcb_sexpr::Arena::new();
+    let board = arena
+        .parse(&board_source)
+        .with_context(|| format!("Failed to parse PCB file: {}", pcb_path.display()))?;
+    unembedded_faces_in_board(pcb_path, &board_source, board)
 }
 
 /// Apply moved() path renames to a PCB file, then restore paths truncated by older syncs
@@ -636,23 +690,55 @@ fn apply_moved_paths(
         return Ok(());
     }
 
-    let pcb_content = fs::read_to_string(pcb_path)
+    let mut pcb_content = fs::read_to_string(pcb_path)
         .with_context(|| format!("Failed to read PCB file: {}", pcb_path.display()))?;
-    let board = pcb_sexpr::parse(&pcb_content)
-        .with_context(|| format!("Failed to parse PCB file: {}", pcb_path.display()))?;
+    let mut renames = Vec::new();
 
-    let (patches, mut renames) = compute_moved_paths_patches(&board, &schematic.moved_paths);
-    let pcb_content = render_patches(&pcb_content, &patches)?;
-    let board = pcb_sexpr::parse(&pcb_content)
-        .with_context(|| format!("Failed to parse PCB file: {}", pcb_path.display()))?;
-    let (patches, restored) = moved::compute_truncated_path_patches(&board, &truncated_paths);
-    renames.extend(restored);
+    let (mut patches, needs_truncation_pass) = {
+        let arena = pcb_sexpr::Arena::new();
+        let board = arena
+            .parse(&pcb_content)
+            .with_context(|| format!("Failed to parse PCB file: {}", pcb_path.display()))?;
+        let moved_patches = if schematic.moved_paths.is_empty() {
+            pcb_sexpr::PatchSet::default()
+        } else {
+            let (patches, moved_renames) =
+                compute_moved_paths_patches(board, &schematic.moved_paths);
+            renames.extend(moved_renames);
+            patches
+        };
+        if moved_patches.is_empty() && !truncated_paths.is_empty() {
+            let (patches, restored) =
+                moved::compute_truncated_path_patches(board, &truncated_paths);
+            renames.extend(restored);
+            (patches, false)
+        } else {
+            let needs_second_pass = !moved_patches.is_empty() && !truncated_paths.is_empty();
+            (moved_patches, needs_second_pass)
+        }
+    };
+
+    if needs_truncation_pass {
+        pcb_content = patches.apply(&pcb_content);
+        let arena = pcb_sexpr::Arena::new();
+        let board = arena
+            .parse(&pcb_content)
+            .with_context(|| format!("Failed to parse PCB file: {}", pcb_path.display()))?;
+        let (trunc_patches, restored) =
+            moved::compute_truncated_path_patches(board, &truncated_paths);
+        renames.extend(restored);
+        patches = trunc_patches;
+    }
 
     if renames.is_empty() {
         return Ok(());
     }
 
-    apply_source_preserving_patches_to_file(pcb_path, &pcb_content, &patches)?;
+    if !patches.is_empty() {
+        apply_source_preserving_patches_to_file(pcb_path, &pcb_content, &patches)?;
+    } else if needs_truncation_pass {
+        write_file_atomically(pcb_path, &pcb_content)?;
+    }
 
     for (old_path, new_path) in &renames {
         diagnostics.diagnostics.push(Diagnostic::categorized(
@@ -678,10 +764,12 @@ fn repair_net_names(
 ) -> anyhow::Result<()> {
     let pcb_content = fs::read_to_string(pcb_path)
         .with_context(|| format!("Failed to read PCB file: {}", pcb_path.display()))?;
-    let board = pcb_sexpr::parse(&pcb_content)
+    let arena = pcb_sexpr::Arena::new();
+    let board = arena
+        .parse(&pcb_content)
         .with_context(|| format!("Failed to parse PCB file: {}", pcb_path.display()))?;
 
-    let result = repair_nets::detect_implicit_renames(schematic, &board)
+    let result = repair_nets::detect_implicit_renames(schematic, board)
         .context("Failed to detect implicit net renames")?;
 
     if result.renames.is_empty() && result.orphaned_layout_nets.is_empty() {
@@ -703,7 +791,7 @@ fn repair_net_names(
     }
 
     if !result.renames.is_empty() {
-        let (patches, _) = moved::compute_net_renames_patches(&board, &result.renames);
+        let (patches, _) = moved::compute_net_renames_patches(board, &result.renames);
         apply_source_preserving_patches_to_file(pcb_path, &pcb_content, &patches)?;
 
         // Only report implicit renames after the patch successfully applies.
@@ -818,10 +906,12 @@ pub fn check_layout_sync(
 
     let board_content = fs::read_to_string(&pcb_file)
         .with_context(|| format!("Failed to read PCB file: {}", pcb_file.display()))?;
-    let board = pcb_sexpr::parse(&board_content)
+    let arena = pcb_sexpr::Arena::new();
+    let board = arena
+        .parse(&board_content)
         .with_context(|| format!("Failed to parse PCB file: {}", pcb_file.display()))?;
     let expected = source_effective_netlist(schematic)?;
-    let (actual, extraction_diagnostics) = layout_effective_netlist(&board, &expected)?;
+    let (actual, extraction_diagnostics) = layout_effective_netlist(board, &expected)?;
     let mut semantic_diffs = extraction_diagnostics;
     semantic_diffs.extend(diff_effective_netlists(&expected, &actual));
 
@@ -981,19 +1071,6 @@ pub fn generate_layout_in(
 
     // Run the Python sync script
     run_sync_script(&paths, &lens_python_path, sync_footprints)?;
-    // A board the sync just created gets the flag now, so the designer's
-    // first save in KiCad embeds the fonts.
-    embed_board_fonts(&paths.pcb)?;
-    for face in unembedded_faces(&paths.pcb)? {
-        diagnostics.diagnostics.push(Diagnostic::categorized(
-            &diagnostics_pcb_path,
-            &format!(
-                "Font \"{face}\" is not installed here, so the layout does not embed it and its text is drawn in a substitute; install the font and sync again"
-            ),
-            "layout.fonts",
-            EvalSeverity::Warning,
-        ));
-    }
 
     let netclass_assignments = board_config
         .as_ref()
@@ -1005,12 +1082,45 @@ pub fn generate_layout_in(
         &netclass_assignments,
         &layout_name,
     )?;
-    patch_pcb_file(
-        &paths.pcb,
+
+    // Read and parse the synced board once for font diagnostics, font embedding, and PCB patching.
+    let pcb_content = fs::read_to_string(&paths.pcb)
+        .with_context(|| format!("Failed to read PCB file: {}", paths.pcb.display()))?;
+    let arena = pcb_sexpr::Arena::new();
+    let board = arena
+        .parse(&pcb_content)
+        .with_context(|| format!("Failed to parse PCB file: {}", paths.pcb.display()))?;
+    for face in unembedded_faces_in_board(&paths.pcb, &pcb_content, board)? {
+        diagnostics.diagnostics.push(Diagnostic::categorized(
+            &diagnostics_pcb_path,
+            &format!(
+                "Font \"{face}\" is not installed here, so the layout does not embed it and its text is drawn in a substitute; install the font and sync again"
+            ),
+            "layout.fonts",
+            EvalSeverity::Warning,
+        ));
+    }
+    let mut patches = build_pcb_patchset(
+        board,
         board_config.as_ref(),
         &layout_name,
         &component_internal_connectivity_by_path(schematic),
     )?;
+    // A board the sync just created gets the flag now, so the designer's
+    // first save in KiCad embeds the fonts.
+    if let Some((span, text)) = embed_board_fonts_patch(board)? {
+        info!("Enabling font embedding in {}", paths.pcb.display());
+        patches.replace_raw(span, text);
+    }
+    info!("Updating PCB settings in {}", paths.pcb.display());
+    apply_canonical_patches_to_file(&paths.pcb, &pcb_content, &patches).map_err(|e| {
+        LayoutError::StackupPatchingError(format!(
+            "Failed to write updated PCB file {}: {}",
+            paths.pcb.display(),
+            e
+        ))
+    })?;
+    info!("Successfully updated PCB settings");
 
     // Add sync diagnostics from JSON file
     if paths.diagnostics.exists() {
@@ -1497,6 +1607,7 @@ fn patch_project_file(
     kicad_project_patch::patch_kicad_pro(pro_path, board_config, assignments, layout_name)
 }
 
+#[cfg(test)]
 fn patch_pcb_file(
     pcb_path: &Path,
     board_config: Option<&BoardConfig>,
@@ -1507,12 +1618,13 @@ fn patch_pcb_file(
         LayoutError::StackupPatchingError(format!("Failed to read PCB file: {}", e))
     })?;
 
-    let board = pcb_sexpr::parse(&pcb_content).map_err(|e| {
+    let arena = pcb_sexpr::Arena::new();
+    let board = arena.parse(&pcb_content).map_err(|e| {
         LayoutError::StackupPatchingError(format!("Failed to parse PCB file: {}", e))
     })?;
 
     let patches = build_pcb_patchset(
-        &board,
+        board,
         board_config,
         layout_name,
         internal_connectivity_by_path,
@@ -1531,7 +1643,7 @@ fn patch_pcb_file(
 }
 
 fn build_pcb_patchset(
-    board: &pcb_sexpr::Sexpr,
+    board: &pcb_sexpr::Node<'_>,
     board_config: Option<&BoardConfig>,
     layout_name: &str,
     internal_connectivity_by_path: &BTreeMap<String, pcb_sch::InternalConnectivity>,
@@ -1567,7 +1679,7 @@ fn build_pcb_patchset(
 }
 
 fn build_setup_rules_patchset(
-    board: &pcb_sexpr::Sexpr,
+    board: &pcb_sexpr::Node<'_>,
     constraints: &serde_json::Value,
 ) -> Result<pcb_sexpr::PatchSet, LayoutError> {
     let setup = board.find_list("setup").ok_or_else(|| {
@@ -1575,12 +1687,12 @@ fn build_setup_rules_patchset(
     })?;
     let mut patches = pcb_sexpr::PatchSet::new();
     // Missing rules go after the previous rule, else after the stackup, else first.
-    let stackup = pcb_sexpr::find_named_list_index(setup, "stackup").unwrap_or(0);
-    let mut insert_at = setup[stackup].span.end;
+    let stackup = find_node_named_list_index(setup, "stackup").unwrap_or(0);
+    let mut insert_at = setup[stackup].span().end;
     for (path, key, written_when_zero) in kicad_project_patch::SETUP_RULES {
-        let span = pcb_sexpr::find_named_list_index(setup, key)
+        let span = find_node_named_list_index(setup, key)
             .map_or(pcb_sexpr::Span::new(insert_at, insert_at), |i| {
-                setup[i].span
+                setup[i].span()
             });
         insert_at = span.end;
         let Some(iu) = path
@@ -1618,13 +1730,13 @@ fn component_internal_connectivity_by_path(
 }
 
 fn build_footprint_internal_connectivity_patchset(
-    board: &pcb_sexpr::Sexpr,
+    board: &pcb_sexpr::Node<'_>,
     internal_connectivity_by_path: &BTreeMap<String, pcb_sch::InternalConnectivity>,
 ) -> Result<pcb_sexpr::PatchSet, LayoutError> {
     let root_items = board.as_list().ok_or_else(|| {
         LayoutError::StackupPatchingError("PCB root is not an S-expression list".to_string())
     })?;
-    if root_items.first().and_then(pcb_sexpr::Sexpr::as_sym) != Some("kicad_pcb") {
+    if root_items.first().and_then(pcb_sexpr::Node::as_sym) != Some("kicad_pcb") {
         return Err(LayoutError::StackupPatchingError(
             "PCB root must start with (kicad_pcb ...)".to_string(),
         ));
@@ -1635,14 +1747,13 @@ fn build_footprint_internal_connectivity_patchset(
         let Some(footprint) = item.as_list() else {
             continue;
         };
-        if footprint.first().and_then(pcb_sexpr::Sexpr::as_sym) != Some("footprint") {
+        if footprint.first().and_then(pcb_sexpr::Node::as_sym) != Some("footprint") {
             continue;
         }
 
         // Managed footprints carry the schematic component path in their "Path"
         // property (written by the lens, which runs before this postprocess).
-        let Some(connectivity) = pcb_sexpr::kicad::schematic_properties(footprint)
-            .get("Path")
+        let Some(connectivity) = footprint_property(footprint, "Path")
             .and_then(|path| internal_connectivity_by_path.get(path))
         else {
             continue;
@@ -1659,7 +1770,7 @@ fn build_footprint_internal_connectivity_patchset(
             }
         );
         match direct_child_node(footprint, "duplicate_pad_numbers_are_jumpers") {
-            Some(node) => patches.replace_raw(node.span, duplicate_text),
+            Some(node) => patches.replace_raw(node.span(), duplicate_text),
             None if connectivity.duplicate_numbers_are_jumpers => {
                 insert_footprint_child(&mut patches, footprint, &duplicate_text);
             }
@@ -1673,8 +1784,8 @@ fn build_footprint_internal_connectivity_patchset(
             direct_child_node(footprint, "jumper_pad_groups"),
             groups_text,
         ) {
-            (Some(node), Some(text)) => patches.replace_raw(node.span, text),
-            (Some(node), None) => patches.replace_raw(node.span, String::new()),
+            (Some(node), Some(text)) => patches.replace_raw(node.span(), text),
+            (Some(node), None) => patches.replace_raw(node.span(), String::new()),
             (None, Some(text)) => insert_footprint_child(&mut patches, footprint, &text),
             (None, None) => {}
         }
@@ -1685,7 +1796,7 @@ fn build_footprint_internal_connectivity_patchset(
 
 fn insert_footprint_child(
     patches: &mut pcb_sexpr::PatchSet,
-    footprint: &[pcb_sexpr::Sexpr],
+    footprint: &[pcb_sexpr::Node<'_>],
     text: &str,
 ) {
     let at = footprint_internal_connectivity_insert_at(footprint);
@@ -1693,36 +1804,32 @@ fn insert_footprint_child(
 }
 
 fn direct_child_node<'a>(
-    parent: &'a [pcb_sexpr::Sexpr],
+    parent: &'a [pcb_sexpr::Node<'a>],
     name: &str,
-) -> Option<&'a pcb_sexpr::Sexpr> {
-    parent.iter().skip(1).find(|item| {
-        item.as_list()
-            .and_then(|items| items.first())
-            .and_then(pcb_sexpr::Sexpr::as_sym)
-            == Some(name)
-    })
+) -> Option<&'a pcb_sexpr::Node<'a>> {
+    let rest = parent.get(1..)?;
+    Some(&rest[find_node_named_list_index(rest, name)?])
 }
 
-fn footprint_internal_connectivity_insert_at(footprint: &[pcb_sexpr::Sexpr]) -> usize {
+fn footprint_internal_connectivity_insert_at(footprint: &[pcb_sexpr::Node<'_>]) -> usize {
     let mut insert_at = footprint
         .get(1)
-        .map(|node| node.span.end)
-        .or_else(|| footprint.first().map(|node| node.span.end))
+        .map(|node| node.span().end)
+        .or_else(|| footprint.first().map(|node| node.span().end))
         .unwrap_or_default();
 
     for item in footprint.iter().skip(2) {
         let tag = item
             .as_list()
             .and_then(|child| child.first())
-            .and_then(pcb_sexpr::Sexpr::as_sym);
+            .and_then(pcb_sexpr::Node::as_sym);
         // KiCad's board writer emits the jumper nodes right after these, in this
         // order: attr, stackup, private_layers, net_tie_pad_groups.
         if matches!(
             tag,
             Some("property" | "attr" | "stackup" | "private_layers" | "net_tie_pad_groups")
         ) {
-            insert_at = item.span.end;
+            insert_at = item.span().end;
         }
     }
 
@@ -1741,13 +1848,13 @@ fn format_jumper_pad_groups(groups: &[std::collections::BTreeSet<String>]) -> St
 }
 
 fn build_board_properties_patchset(
-    board: &pcb_sexpr::Sexpr,
+    board: &pcb_sexpr::Node<'_>,
     layout_name: &str,
 ) -> Result<pcb_sexpr::PatchSet, LayoutError> {
     let root_items = board.as_list().ok_or_else(|| {
         LayoutError::StackupPatchingError("PCB root is not an S-expression list".to_string())
     })?;
-    if root_items.first().and_then(pcb_sexpr::Sexpr::as_sym) != Some("kicad_pcb") {
+    if root_items.first().and_then(pcb_sexpr::Node::as_sym) != Some("kicad_pcb") {
         return Err(LayoutError::StackupPatchingError(
             "PCB root must start with (kicad_pcb ...)".to_string(),
         ));
@@ -1768,12 +1875,12 @@ fn build_board_properties_patchset(
         .rev()
         .find_map(|item| {
             let items = item.as_list()?;
-            match items.first().and_then(|item| item.as_sym()) {
-                Some("setup" | "layers" | "general") => Some(item.span.end),
+            match items.first().and_then(pcb_sexpr::Node::as_sym) {
+                Some("setup" | "layers" | "general") => Some(item.span().end),
                 _ => None,
             }
         })
-        .unwrap_or_else(|| board.span.end.saturating_sub(1));
+        .unwrap_or_else(|| board.span().end.saturating_sub(1));
 
     let mut patches = pcb_sexpr::PatchSet::new();
     let mut inserted = BTreeMap::<usize, String>::new();
@@ -1784,7 +1891,7 @@ fn build_board_properties_patchset(
     ] {
         if let Some((_, item)) = properties.iter().find(|(existing, _)| *existing == name) {
             if let Some(value_node) = item.as_list().and_then(|items| items.get(2)) {
-                patches.replace_string(value_node.span, value);
+                patches.replace_string(value_node.span(), value);
             }
             continue;
         }
@@ -1795,11 +1902,11 @@ fn build_board_properties_patchset(
             pcb_sexpr::Sexpr::string(value),
         ]);
         let (at, text) = match properties.iter().find(|(existing, _)| *existing > name) {
-            Some((_, next)) => (next.span.start, format!("{property}\n")),
+            Some((_, next)) => (next.span().start, format!("{property}\n")),
             None => (
                 properties
                     .last()
-                    .map_or(after_header, |(_, last)| last.span.end),
+                    .map_or(after_header, |(_, last)| last.span().end),
                 format!("\n{property}"),
             ),
         };
@@ -1814,12 +1921,12 @@ fn build_board_properties_patchset(
 }
 
 fn build_title_block_patchset(
-    board: &pcb_sexpr::Sexpr,
+    board: &pcb_sexpr::Node<'_>,
 ) -> Result<pcb_sexpr::PatchSet, LayoutError> {
     let root_items = board.as_list().ok_or_else(|| {
         LayoutError::StackupPatchingError("PCB root is not an S-expression list".to_string())
     })?;
-    if root_items.first().and_then(pcb_sexpr::Sexpr::as_sym) != Some("kicad_pcb") {
+    if root_items.first().and_then(pcb_sexpr::Node::as_sym) != Some("kicad_pcb") {
         return Err(LayoutError::StackupPatchingError(
             "PCB root must start with (kicad_pcb ...)".to_string(),
         ));
@@ -1839,11 +1946,11 @@ fn build_title_block_patchset(
         pcb_sexpr::Sexpr::string("${PCB_VERSION}"),
     ]);
 
-    if let Some(title_block_idx) = pcb_sexpr::find_named_list_index(root_items, "title_block") {
+    if let Some(title_block_idx) = find_node_named_list_index(root_items, "title_block") {
         let title_block_node = root_items.get(title_block_idx).ok_or_else(|| {
             LayoutError::StackupPatchingError("Invalid title_block span in PCB file".to_string())
         })?;
-        let mut updated_title_block = title_block_node.clone();
+        let mut updated_title_block = title_block_node.to_sexpr();
         let title_block_items = updated_title_block.as_list_mut().ok_or_else(|| {
             LayoutError::StackupPatchingError("title_block section is not a list".to_string())
         })?;
@@ -1867,7 +1974,7 @@ fn build_title_block_patchset(
             }
         }
 
-        patches.replace_raw(title_block_node.span, updated_title_block.to_string());
+        patches.replace_raw(title_block_node.span(), updated_title_block.to_string());
     } else {
         let title_block = pcb_sexpr::Sexpr::list(vec![
             pcb_sexpr::Sexpr::symbol("title_block"),
@@ -1875,15 +1982,15 @@ fn build_title_block_patchset(
             date_expr,
             rev_expr,
         ]);
-        let insert_pos =
-            if let Some(layers_idx) = pcb_sexpr::find_named_list_index(root_items, "layers") {
-                root_items
-                    .get(layers_idx.saturating_sub(1))
-                    .map(|node| node.span.end)
-                    .unwrap_or(board.span.end.saturating_sub(1))
-            } else {
-                board.span.end.saturating_sub(1)
-            };
+        let insert_pos = if let Some(layers_idx) = find_node_named_list_index(root_items, "layers")
+        {
+            root_items
+                .get(layers_idx.saturating_sub(1))
+                .map(|node| node.span().end)
+                .unwrap_or(board.span().end.saturating_sub(1))
+        } else {
+            board.span().end.saturating_sub(1)
+        };
 
         patches.replace_raw(
             pcb_sexpr::Span::new(insert_pos, insert_pos),
@@ -1929,7 +2036,7 @@ impl PcbIu {
 }
 
 fn build_stackup_patchset(
-    board: &pcb_sexpr::Sexpr,
+    board: &pcb_sexpr::Node<'_>,
     layers: &pcb_sexpr::Sexpr,
     stackup: &pcb_sexpr::Sexpr,
     board_thickness_iu: Option<PcbIu>,
@@ -1937,7 +2044,7 @@ fn build_stackup_patchset(
     let root_items = board.as_list().ok_or_else(|| {
         LayoutError::StackupPatchingError("PCB root is not an S-expression list".to_string())
     })?;
-    if root_items.first().and_then(pcb_sexpr::Sexpr::as_sym) != Some("kicad_pcb") {
+    if root_items.first().and_then(pcb_sexpr::Node::as_sym) != Some("kicad_pcb") {
         return Err(LayoutError::StackupPatchingError(
             "PCB root must start with (kicad_pcb ...)".to_string(),
         ));
@@ -1945,7 +2052,7 @@ fn build_stackup_patchset(
 
     let mut patches = pcb_sexpr::PatchSet::new();
 
-    let layers_idx = pcb_sexpr::find_named_list_index(root_items, "layers").ok_or_else(|| {
+    let layers_idx = find_node_named_list_index(root_items, "layers").ok_or_else(|| {
         LayoutError::StackupPatchingError("PCB file is missing (layers ...) section".to_string())
     })?;
     let layers_span = root_items
@@ -1953,14 +2060,14 @@ fn build_stackup_patchset(
         .ok_or_else(|| {
             LayoutError::StackupPatchingError("Invalid layers span in PCB file".to_string())
         })?
-        .span;
+        .span();
     patches.replace_raw(layers_span, layers.to_string());
     patches.extend(
         pcb_sexpr::board::build_prune_items_not_in_layers_patchset(board, layers)
             .map_err(LayoutError::StackupPatchingError)?,
     );
 
-    let setup_idx = pcb_sexpr::find_named_list_index(root_items, "setup").ok_or_else(|| {
+    let setup_idx = find_node_named_list_index(root_items, "setup").ok_or_else(|| {
         LayoutError::StackupPatchingError("PCB file is missing (setup ...) section".to_string())
     })?;
     let setup_node = root_items.get(setup_idx).ok_or_else(|| {
@@ -1969,27 +2076,26 @@ fn build_stackup_patchset(
     let setup_items = setup_node.as_list().ok_or_else(|| {
         LayoutError::StackupPatchingError("setup section is not a list".to_string())
     })?;
-    if let Some(stackup_idx) = pcb_sexpr::find_named_list_index(setup_items, "stackup") {
+    if let Some(stackup_idx) = find_node_named_list_index(setup_items, "stackup") {
         let stackup_span = setup_items
             .get(stackup_idx)
             .ok_or_else(|| {
                 LayoutError::StackupPatchingError("Invalid stackup span in PCB file".to_string())
             })?
-            .span;
+            .span();
         patches.replace_raw(stackup_span, stackup.to_string());
     } else {
         // KiCad writes the stackup first. Insert it so other patches can edit the section.
-        let at = setup_items[0].span.end;
+        let at = setup_items[0].span().end;
         patches.replace_raw(pcb_sexpr::Span::new(at, at), format!(" {stackup}"));
     }
 
     if let Some(board_thickness_iu) = board_thickness_iu {
-        let general_idx =
-            pcb_sexpr::find_named_list_index(root_items, "general").ok_or_else(|| {
-                LayoutError::StackupPatchingError(
-                    "PCB file is missing (general ...) section".to_string(),
-                )
-            })?;
+        let general_idx = find_node_named_list_index(root_items, "general").ok_or_else(|| {
+            LayoutError::StackupPatchingError(
+                "PCB file is missing (general ...) section".to_string(),
+            )
+        })?;
         let general_node = root_items.get(general_idx).ok_or_else(|| {
             LayoutError::StackupPatchingError("Invalid general span in PCB file".to_string())
         })?;
@@ -2002,7 +2108,7 @@ fn build_stackup_patchset(
             pcb_sexpr::Sexpr::symbol(board_thickness_iu.to_kicad_mm_text()),
         ]);
 
-        if let Some(thickness_idx) = pcb_sexpr::find_named_list_index(general_items, "thickness") {
+        if let Some(thickness_idx) = find_node_named_list_index(general_items, "thickness") {
             let thickness_span = general_items
                 .get(thickness_idx)
                 .ok_or_else(|| {
@@ -2010,15 +2116,15 @@ fn build_stackup_patchset(
                         "Invalid thickness span in PCB file".to_string(),
                     )
                 })?
-                .span;
+                .span();
             patches.replace_raw(thickness_span, thickness.to_string());
         } else {
-            let mut new_general = general_node.clone();
+            let mut new_general = general_node.to_sexpr();
             let general_items = new_general.as_list_mut().ok_or_else(|| {
                 LayoutError::StackupPatchingError("general section is not a list".to_string())
             })?;
             general_items.insert(1, thickness);
-            patches.replace_raw(general_node.span, new_general.to_string());
+            patches.replace_raw(general_node.span(), new_general.to_string());
         }
     }
 
@@ -2154,11 +2260,10 @@ mod tests {
 	(setup)
 )"#;
 
-        let board = pcb_sexpr::parse(input).unwrap();
-        let patches = build_board_properties_patchset(&board, "DemoBoard").unwrap();
-        let mut out = Vec::new();
-        patches.write_to(input, &mut out).unwrap();
-        let out = String::from_utf8(out).unwrap();
+        let arena = pcb_sexpr::Arena::new();
+        let board = arena.parse(input).unwrap();
+        let patches = build_board_properties_patchset(board, "DemoBoard").unwrap();
+        let out = patches.apply(input);
 
         assert!(out.contains(r#"(property "PCB_NAME" "DemoBoard")"#));
         assert!(out.contains(&format!(
@@ -2185,7 +2290,8 @@ mod tests {
 	)
 )"#;
 
-        let board = pcb_sexpr::parse(input).unwrap();
+        let arena = pcb_sexpr::Arena::new();
+        let board = arena.parse(input).unwrap();
         let connectivity = BTreeMap::from([(
             "J1".to_string(),
             pcb_sch::InternalConnectivity::new(
@@ -2193,11 +2299,8 @@ mod tests {
                 [BTreeSet::from(["1".to_string(), "3".to_string()])],
             ),
         )]);
-        let patches =
-            build_footprint_internal_connectivity_patchset(&board, &connectivity).unwrap();
-        let mut out = Vec::new();
-        patches.write_to(input, &mut out).unwrap();
-        let out = String::from_utf8(out).unwrap();
+        let patches = build_footprint_internal_connectivity_patchset(board, &connectivity).unwrap();
+        let out = patches.apply(input);
 
         assert!(out.contains("(duplicate_pad_numbers_are_jumpers yes)"));
         assert!(out.contains("(jumper_pad_groups"));
@@ -2220,14 +2323,12 @@ mod tests {
 	)
 )"#;
 
-        let board = pcb_sexpr::parse(input).unwrap();
+        let arena = pcb_sexpr::Arena::new();
+        let board = arena.parse(input).unwrap();
         let connectivity =
             BTreeMap::from([("J1".to_string(), pcb_sch::InternalConnectivity::default())]);
-        let patches =
-            build_footprint_internal_connectivity_patchset(&board, &connectivity).unwrap();
-        let mut out = Vec::new();
-        patches.write_to(input, &mut out).unwrap();
-        let out = String::from_utf8(out).unwrap();
+        let patches = build_footprint_internal_connectivity_patchset(board, &connectivity).unwrap();
+        let out = patches.apply(input);
 
         assert!(out.contains("(duplicate_pad_numbers_are_jumpers no)"));
         assert!(!out.contains("(jumper_pad_groups"));
@@ -2244,11 +2345,11 @@ mod tests {
 	)
 )"#;
 
-        let board = pcb_sexpr::parse(input).unwrap();
+        let arena = pcb_sexpr::Arena::new();
+        let board = arena.parse(input).unwrap();
         let connectivity =
             BTreeMap::from([("J1".to_string(), pcb_sch::InternalConnectivity::default())]);
-        let patches =
-            build_footprint_internal_connectivity_patchset(&board, &connectivity).unwrap();
+        let patches = build_footprint_internal_connectivity_patchset(board, &connectivity).unwrap();
 
         assert!(patches.is_empty());
     }
@@ -2276,7 +2377,8 @@ mod tests {
 	)
 )"#;
 
-        let board = pcb_sexpr::parse(input).unwrap();
+        let arena = pcb_sexpr::Arena::new();
+        let board = arena.parse(input).unwrap();
         let layers = pcb_sexpr::parse(r#"(layers (0 "F.Cu" signal) (2 "B.Cu" signal))"#).unwrap();
         let stackup = pcb_sexpr::parse(
             r#"(stackup
@@ -2290,10 +2392,8 @@ mod tests {
         .unwrap();
 
         let patches =
-            build_stackup_patchset(&board, &layers, &stackup, Some(PcbIu(1_606_200))).unwrap();
-        let mut out = Vec::new();
-        patches.write_to(input, &mut out).unwrap();
-        let out = String::from_utf8(out).unwrap();
+            build_stackup_patchset(board, &layers, &stackup, Some(PcbIu(1_606_200))).unwrap();
+        let out = patches.apply(input);
 
         assert!(out.contains("(dashed_line_dash_ratio 12.000000)"));
         assert!(out.contains("(dashed_line_gap_ratio 3.000000)"));
@@ -2323,7 +2423,8 @@ mod tests {
 	)
 )"#;
 
-        let board = pcb_sexpr::parse(input).unwrap();
+        let arena = pcb_sexpr::Arena::new();
+        let board = arena.parse(input).unwrap();
         let layers = pcb_sexpr::parse(
             r#"(layers
                 (0 "F.Cu" signal)
@@ -2334,10 +2435,8 @@ mod tests {
         .unwrap();
         let stackup = pcb_sexpr::parse(r#"(stackup (layer "F.Cu") (layer "B.Cu"))"#).unwrap();
 
-        let patches = build_stackup_patchset(&board, &layers, &stackup, None).unwrap();
-        let mut out = Vec::new();
-        patches.write_to(input, &mut out).unwrap();
-        let out = String::from_utf8(out).unwrap();
+        let patches = build_stackup_patchset(board, &layers, &stackup, None).unwrap();
+        let out = patches.apply(input);
 
         assert!(!out.contains(r#"(uuid "removed-inner-segment")"#));
         assert!(out.contains(r#"(uuid "keep-front-segment")"#));
@@ -2494,11 +2593,10 @@ mod tests {
 	(setup)
 )"#;
 
-        let board = pcb_sexpr::parse(input).unwrap();
-        let patches = build_title_block_patchset(&board).unwrap();
-        let mut out = Vec::new();
-        patches.write_to(input, &mut out).unwrap();
-        let out = String::from_utf8(out).unwrap();
+        let arena = pcb_sexpr::Arena::new();
+        let board = arena.parse(input).unwrap();
+        let patches = build_title_block_patchset(board).unwrap();
+        let out = patches.apply(input);
 
         // In the order KiCad writes them, so its next save leaves them alone.
         let title_block = pcb_sexpr::parse(&out).unwrap();
@@ -2529,11 +2627,10 @@ mod tests {
 	(setup)
 )"#;
 
-        let board = pcb_sexpr::parse(input).unwrap();
-        let patches = build_title_block_patchset(&board).unwrap();
-        let mut out = Vec::new();
-        patches.write_to(input, &mut out).unwrap();
-        let out = String::from_utf8(out).unwrap();
+        let arena = pcb_sexpr::Arena::new();
+        let board = arena.parse(input).unwrap();
+        let patches = build_title_block_patchset(board).unwrap();
+        let out = patches.apply(input);
 
         assert!(out.contains("(title_block"));
         assert!(out.contains(r#"(title "${PCB_NAME}")"#));

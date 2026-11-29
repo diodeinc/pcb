@@ -116,7 +116,7 @@ pub(crate) fn patch_kicad_pro(
 
 pub(crate) fn extract_design_rules(
     pro_path: &Path,
-    board: &pcb_sexpr::Sexpr,
+    board: &pcb_sexpr::Node<'_>,
 ) -> Result<Option<DesignRules>> {
     let source = fs::read_to_string(pro_path)
         .with_context(|| format!("Failed to read {}", pro_path.display()))?;
@@ -176,7 +176,7 @@ fn patch_text_variables(project: &mut Value, layout_name: &str) {
 
 fn extract_design_rules_from_project_value(
     project: &Value,
-    board: &pcb_sexpr::Sexpr,
+    board: &pcb_sexpr::Node<'_>,
 ) -> Option<DesignRules> {
     let constraints = extract_constraints(project, board);
     let predefined_sizes = extract_predefined_sizes(project);
@@ -193,7 +193,7 @@ fn extract_design_rules_from_project_value(
     })
 }
 
-fn extract_constraints(project: &Value, board: &pcb_sexpr::Sexpr) -> Option<Value> {
+fn extract_constraints(project: &Value, board: &pcb_sexpr::Node<'_>) -> Option<Value> {
     let mut constraints = Value::Object(Map::new());
 
     for (source_path, target_path) in CONSTRAINT_MAPPINGS {
@@ -209,7 +209,12 @@ fn extract_constraints(project: &Value, board: &pcb_sexpr::Sexpr) -> Option<Valu
     }
     let setup = board.find_list("setup").unwrap_or_default();
     for (source_path, key, _) in SETUP_RULES {
-        if let Some(value) = pcb_sexpr::find_child_list(setup, key)
+        if let Some(value) = setup
+            .iter()
+            .find_map(|item| {
+                let list = item.as_list()?;
+                (list.first()?.as_sym() == Some(*key)).then_some(list)
+            })
             .and_then(|item| item.get(1))
             .and_then(|v| v.as_float().or_else(|| v.as_int().map(|v| v as f64)))
         {
@@ -1371,11 +1376,11 @@ mod tests {
         });
 
         // KiCad ignores the project's mask clearance and minimum width; the board's apply.
-        let board = pcb_sexpr::parse(
-            "(kicad_pcb (setup (pad_to_mask_clearance 0.02) (solder_mask_min_width 0.05)))",
-        )
-        .unwrap();
-        let design_rules = extract_design_rules_from_project_value(&project, &board)
+        let arena = pcb_sexpr::Arena::new();
+        let board = arena
+            .parse("(kicad_pcb (setup (pad_to_mask_clearance 0.02) (solder_mask_min_width 0.05)))")
+            .unwrap();
+        let design_rules = extract_design_rules_from_project_value(&project, board)
             .expect("expected design rules");
 
         assert_eq!(
@@ -1434,7 +1439,8 @@ mod tests {
             }
         });
 
-        let board = pcb_sexpr::parse("(kicad_pcb (setup))").unwrap();
-        assert!(extract_design_rules_from_project_value(&project, &board).is_none());
+        let arena = pcb_sexpr::Arena::new();
+        let board = arena.parse("(kicad_pcb (setup))").unwrap();
+        assert!(extract_design_rules_from_project_value(&project, board).is_none());
     }
 }

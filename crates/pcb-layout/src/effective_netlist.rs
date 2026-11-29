@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use pcb_sch::kicad_identity::{footprint_kiid_path, uuid_for_path};
 use pcb_sch::{AttributeValue, Instance, InstanceKind, Schematic};
-use pcb_sexpr::Sexpr;
+use pcb_sexpr::Node;
 use pcb_sexpr::board::{FootprintInfo, extract_keyed_footprints, footprint_name_from_fpid};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -221,7 +221,7 @@ pub(crate) fn match_board_footprints<'a, 'p>(
 }
 
 pub fn layout_effective_netlist(
-    board: &Sexpr,
+    board: &Node<'_>,
     expected: &EffectiveNetlist,
 ) -> Result<(EffectiveNetlist, Vec<SemanticDiff>)> {
     let mut effective = EffectiveNetlist::default();
@@ -714,18 +714,19 @@ mod tests {
     fn duplicate_physical_pads_with_same_net_collapse() {
         let path = "R1";
         let uuid = uuid_for_path(path);
-        let board = pcb_sexpr::parse(&format!(
+        let source = format!(
             r#"(kicad_pcb
               (footprint "Test:FP"
                 (path "/{uuid}/{uuid}")
                 (property "Path" "{path}")
                 (pad "1" smd rect (net 1 "A"))
                 (pad "1" smd rect (net 1 "A"))))"#
-        ))
-        .unwrap();
+        );
+        let arena = pcb_sexpr::Arena::new();
+        let board = arena.parse(&source).unwrap();
         let expected = netlist(&[("R1", "1", "A"), ("R2", "1", "A")]);
 
-        let (actual, diagnostics) = layout_effective_netlist(&board, &expected).unwrap();
+        let (actual, diagnostics) = layout_effective_netlist(board, &expected).unwrap();
 
         assert!(diagnostics.is_empty());
         assert_eq!(actual.port_to_net.get(&port("R1", "1")).unwrap(), "A");
@@ -735,18 +736,19 @@ mod tests {
     fn duplicate_physical_pads_with_conflicting_nets_diagnose() {
         let path = "R1";
         let uuid = uuid_for_path(path);
-        let board = pcb_sexpr::parse(&format!(
+        let source = format!(
             r#"(kicad_pcb
               (footprint "Test:FP"
                 (path "/{uuid}/{uuid}")
                 (property "Path" "{path}")
                 (pad "1" smd rect (net 1 "A"))
                 (pad "1" smd rect (net 2 "B"))))"#
-        ))
-        .unwrap();
+        );
+        let arena = pcb_sexpr::Arena::new();
+        let board = arena.parse(&source).unwrap();
         let expected = netlist(&[("R1", "1", "A"), ("R2", "1", "A")]);
 
-        let (_actual, diagnostics) = layout_effective_netlist(&board, &expected).unwrap();
+        let (_actual, diagnostics) = layout_effective_netlist(board, &expected).unwrap();
 
         assert!(
             diagnostics

@@ -9,9 +9,8 @@ use crate::ParseError;
 /// Makes nodes for [`scan`]. Offsets are byte offsets into the source.
 pub(crate) trait Sink<'s> {
     type Node;
-    fn symbol(&mut self, start: u32, text: &'s str) -> Self::Node;
-    /// `canonical` tells whether formatting the number reproduces `text`.
-    fn number(&mut self, start: u32, text: &'s str, number: Number, canonical: bool) -> Self::Node;
+    /// A bare atom (symbol or number).
+    fn atom(&mut self, start: u32, text: &'s str) -> Self::Node;
     /// `text` is the source between the quotes; `unescaped` is set if it has escapes.
     fn string(
         &mut self,
@@ -36,6 +35,25 @@ pub(crate) enum Number {
     F64(f64),
 }
 
+const WS: u8 = 1;
+const DELIM: u8 = 2;
+
+/// Delimiters are ASCII, so scanning bytes never splits a UTF-8 character.
+const BYTE_CLASS: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut i = 0;
+    while i < 256 {
+        let b = i as u8;
+        if b.is_ascii_whitespace() {
+            table[i] = WS | DELIM;
+        } else if b == b'(' || b == b')' {
+            table[i] = DELIM;
+        }
+        i += 1;
+    }
+    table
+};
+
 /// Scan the top-level nodes of `source`, or only the first when `first_only` is set.
 pub(crate) fn scan<'s, S: Sink<'s>>(
     source: &'s str,
@@ -47,16 +65,26 @@ pub(crate) fn scan<'s, S: Sink<'s>>(
     }
     let bytes = source.as_bytes();
     // Nodes of the open lists, then the finished top-level nodes.
-    let mut pending = Vec::with_capacity(256);
+    let mut pending = Vec::with_capacity((source.len() / 256).clamp(256, 65536));
     // For each open list: where its children start in `pending`, and its offset.
     let mut open: Vec<(usize, u32)> = Vec::with_capacity(32);
     let mut unescaped = String::new();
     let mut pos = 0;
     loop {
-        pos = skip_whitespace(bytes, pos);
-        let Some(&b) = bytes.get(pos) else {
+        while pos < bytes.len() {
+            let b = bytes[pos];
+            if (BYTE_CLASS[b as usize] & WS) != 0 {
+                pos += 1;
+            } else if b == b';' {
+                pos = memchr::memchr(b'\n', &bytes[pos..]).map_or(bytes.len(), |i| pos + i + 1);
+            } else {
+                break;
+            }
+        }
+        if pos >= bytes.len() {
             break;
-        };
+        }
+        let b = bytes[pos];
         let start = pos as u32;
         let node = match b {
             b'(' => {
@@ -76,16 +104,12 @@ pub(crate) fn scan<'s, S: Sink<'s>>(
                 sink.string(start, pos as u32, text, escaped.then_some(&unescaped))
             }
             _ => {
-                let len = bytes[pos..]
-                    .iter()
-                    .position(|&b| is_delimiter(b))
-                    .unwrap_or(bytes.len() - pos);
-                let text = &source[pos..pos + len];
-                pos += len;
-                match parse_number(text) {
-                    None => sink.symbol(start, text),
-                    Some((number, canonical)) => sink.number(start, text, number, canonical),
+                let start_idx = pos;
+                pos += 1;
+                while pos < bytes.len() && (BYTE_CLASS[bytes[pos] as usize] & DELIM) == 0 {
+                    pos += 1;
                 }
+                sink.atom(start, &source[start_idx..pos])
             }
         };
         pending.push(node);
@@ -97,19 +121,6 @@ pub(crate) fn scan<'s, S: Sink<'s>>(
         return Err(ParseError::UnclosedList);
     }
     Ok(pending)
-}
-
-fn skip_whitespace(bytes: &[u8], mut pos: usize) -> usize {
-    while let Some(&b) = bytes.get(pos) {
-        if b.is_ascii_whitespace() {
-            pos += 1;
-        } else if b == b';' {
-            pos = memchr::memchr(b'\n', &bytes[pos..]).map_or(bytes.len(), |i| pos + i + 1);
-        } else {
-            break;
-        }
-    }
-    pos
 }
 
 /// Read the string whose text starts at `pos`. Returns the offset past the
@@ -146,32 +157,27 @@ fn string(source: &str, mut pos: usize, buffer: &mut String) -> Result<(usize, b
     Ok((pos + 1, true))
 }
 
-/// Delimiters are ASCII, so scanning bytes never splits a UTF-8 character.
-fn is_delimiter(b: u8) -> bool {
-    const TABLE: [bool; 256] = {
-        let mut table = [false; 256];
-        let mut i = 0;
-        while i < 256 {
-            let b = i as u8;
-            table[i] = b.is_ascii_whitespace() || b == b'(' || b == b')';
-            i += 1;
-        }
-        table
-    };
-    TABLE[b as usize]
-}
-
 /// Parse `atom` as `i64` if it is one, else as `f64`, as `str::parse` does.
 /// Also returns whether formatting the number reproduces `atom`.
+#[inline]
 pub(crate) fn parse_number(atom: &str) -> Option<(Number, bool)> {
     const POW10: [f64; 20] = [
         1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16,
         1e17, 1e18, 1e19,
     ];
-    // Fast path for `-?\d*\.?\d*` with at most 19 digits.
-    let (negative, digits) = match atom.as_bytes() {
-        [b'-', rest @ ..] => (true, rest),
-        bytes => (false, bytes),
+    let bytes = atom.as_bytes();
+    let &first = bytes.first()?;
+    // Fast path for `-?\d*\.?\d*` with at most 19 digits, rejecting symbols immediately.
+    let (negative, digits) = match first {
+        b'0'..=b'9' => (false, bytes),
+        b'-' => (true, &bytes[1..]),
+        b'+' | b'.' => return parse_number_slow(atom),
+        b'i' | b'I' | b'n' | b'N'
+            if matches!(bytes.len(), 3 | 8) && matches!(bytes[1], b'a' | b'A' | b'n' | b'N') =>
+        {
+            return parse_number_slow(atom);
+        }
+        _ => return None,
     };
     let mut mantissa = 0u64;
     let mut count = 0usize;

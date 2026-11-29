@@ -17,7 +17,7 @@ use pcb_sexpr::board::{
     is_footprint_kiid_path, is_footprint_path_property, is_group_name, is_net_name,
     is_zone_net_name,
 };
-use pcb_sexpr::{PatchSet, Sexpr, WalkCtx};
+use pcb_sexpr::{Node, NodeWalkCtx, PatchSet, Span};
 use std::collections::{HashMap, HashSet};
 
 /// Compute patches for net-only renames (exact match, no prefix matching).
@@ -25,7 +25,7 @@ use std::collections::{HashMap, HashSet};
 /// This is used for implicit net rename detection where we only want to rename
 /// net references, NOT footprint paths or group names.
 pub fn compute_net_renames_patches(
-    board: &Sexpr,
+    board: &Node<'_>,
     net_renames: &HashMap<String, String>,
 ) -> (PatchSet, Vec<(String, String)>) {
     compute_path_patches(
@@ -44,7 +44,7 @@ pub fn compute_net_renames_patches(
 /// - For a path like "Power.R1" and moved_paths {"Power": "Supply"},
 ///   the result is "Supply.R1"
 pub fn compute_moved_paths_patches(
-    board: &Sexpr,
+    board: &Node<'_>,
     moved_paths: &HashMap<String, String>,
 ) -> (PatchSet, Vec<(String, String)>) {
     compute_path_patches(
@@ -95,7 +95,7 @@ pub(crate) fn truncated_paths(schematic: &Schematic) -> HashMap<String, String> 
 
 /// Compute patches restoring truncated footprint paths and group names (exact match).
 pub(crate) fn compute_truncated_path_patches(
-    board: &Sexpr,
+    board: &Node<'_>,
     truncated_paths: &HashMap<String, String>,
 ) -> (PatchSet, Vec<(String, String)>) {
     compute_path_patches(
@@ -110,48 +110,50 @@ pub(crate) fn compute_truncated_path_patches(
 /// Returns patches to apply and a list of (old, new) renames that were applied.
 /// Renamed footprints keep their UUIDs; only their KIID paths follow the new paths.
 fn compute_path_patches(
-    board: &Sexpr,
+    board: &Node<'_>,
     rename: impl Fn(&str) -> Option<String>,
-    is_patchable: impl Fn(&WalkCtx<'_>) -> bool,
+    is_patchable: impl Fn(&NodeWalkCtx<'_>) -> bool,
 ) -> (PatchSet, Vec<(String, String)>) {
     let mut patches = PatchSet::default();
     let mut renames = Vec::new();
+    let mut existing: HashSet<&str> = HashSet::new();
+    let mut candidates: Vec<(&str, Span, bool)> = Vec::new();
+    let mut kiid_paths: Vec<(&str, Span)> = Vec::new();
 
-    // First pass: collect existing identifiers
-    let mut existing: HashSet<String> = HashSet::new();
-    board.walk_strings(|value, _span, ctx| {
+    // Single pass: collect existing identifiers, candidate patchable strings, and footprint KIID paths.
+    board.walk_strings(|value, span, ctx| {
         if is_patchable(&ctx) {
-            existing.insert(value.to_string());
+            existing.insert(value);
+            candidates.push((value, span, is_footprint_path_property(&ctx)));
+        } else if is_footprint_kiid_path(&ctx) {
+            kiid_paths.push((value, span));
         }
     });
 
-    // Second pass: apply renames, skipping if computed target already exists
-    // (idempotency / collision safety)
+    // Apply renames, skipping if computed target already exists (idempotency / collision safety).
     let mut kiid_path_renames: HashMap<String, String> = HashMap::new();
-    board.walk_strings(|value, span, ctx| {
-        if is_patchable(&ctx)
-            && let Some(new_value) = rename(value)
-            && !existing.contains(&new_value)
+    for (value, span, is_fp_path) in candidates {
+        if let Some(new_value) = rename(value)
+            && !existing.contains(new_value.as_str())
         {
             patches.replace_string(span, &new_value);
-            if is_footprint_path_property(&ctx) {
+            if is_fp_path {
                 kiid_path_renames.insert(uuid_for_path(value), footprint_kiid_path(&new_value));
             }
             renames.push((value.to_string(), new_value));
         }
-    });
+    }
 
-    // Third pass: point (path "/old-uuid/old-uuid") entries at the renamed footprint paths
-    board.walk_strings(|value, span, ctx| {
-        if is_footprint_kiid_path(&ctx) {
-            // value is like "/uuid" or "/uuid/uuid"
+    // Point (path "/old-uuid/old-uuid") entries at the renamed footprint paths.
+    if !kiid_path_renames.is_empty() {
+        for (value, span) in kiid_paths {
             let trimmed = value.trim_start_matches('/');
             let first_uuid = trimmed.split('/').next().unwrap_or(trimmed);
             if let Some(new_kiid_path) = kiid_path_renames.get(first_uuid) {
                 patches.replace_string(span, new_kiid_path);
             }
         }
-    });
+    }
 
     (patches, renames)
 }
@@ -188,7 +190,7 @@ fn apply_longest_prefix_match(path: &str, moved_paths: &HashMap<String, String>)
 mod tests {
     use super::*;
     use pcb_sch::{Instance, InstanceRef, ModuleRef};
-    use pcb_sexpr::parse;
+    use pcb_sexpr::Arena;
 
     #[test]
     fn test_truncated_paths() {
@@ -244,11 +246,10 @@ mod tests {
         ]);
 
         let restore = |source: &str| {
+            let arena = Arena::new();
             let (patches, _) =
-                compute_truncated_path_patches(&parse(source).unwrap(), &truncated_paths);
-            let mut buf = Vec::new();
-            patches.write_to(source, &mut buf).unwrap();
-            String::from_utf8(buf).unwrap()
+                compute_truncated_path_patches(arena.parse(source).unwrap(), &truncated_paths);
+            patches.apply(source)
         };
 
         // Only the path, its KIID path, and the group change; the net and UUIDs stay.
@@ -257,14 +258,12 @@ mod tests {
     }
 
     fn apply_to_string(
-        board: &Sexpr,
+        board: &Node<'_>,
         source: &str,
         moved_paths: &HashMap<String, String>,
     ) -> (String, Vec<(String, String)>) {
         let (patches, renames) = compute_moved_paths_patches(board, moved_paths);
-        let mut buf = Vec::new();
-        patches.write_to(source, &mut buf).unwrap();
-        (String::from_utf8(buf).unwrap(), renames)
+        (patches.apply(source), renames)
     }
 
     #[test]
@@ -301,12 +300,13 @@ mod tests {
             )
         )"#;
 
-        let board = parse(input).unwrap();
+        let arena = Arena::new();
+        let board = arena.parse(input).unwrap();
 
         let mut moved = HashMap::new();
         moved.insert("Power".to_string(), "Supply".to_string());
 
-        let (result, renames) = apply_to_string(&board, input, &moved);
+        let (result, renames) = apply_to_string(board, input, &moved);
 
         assert!(result.contains("\"Supply.R1.R\""));
         assert!(!result.contains("\"Power.R1.R\""));
@@ -332,12 +332,13 @@ mod tests {
         )"#
         );
 
-        let board = parse(&input).unwrap();
+        let arena = Arena::new();
+        let board = arena.parse(&input).unwrap();
 
         let mut moved = HashMap::new();
         moved.insert("Power".to_string(), "Supply".to_string());
 
-        let (result, renames) = apply_to_string(&board, &input, &moved);
+        let (result, renames) = apply_to_string(board, &input, &moved);
 
         // Path property should be updated
         assert!(result.contains("\"Supply.R1\""));
@@ -357,13 +358,14 @@ mod tests {
             (net 2 "OLD_GND")
         )"#;
 
-        let board = parse(input).unwrap();
+        let arena = Arena::new();
+        let board = arena.parse(input).unwrap();
 
         let mut moved = HashMap::new();
         moved.insert("OLD_VCC".to_string(), "NEW_VCC".to_string());
         moved.insert("OLD_GND".to_string(), "NEW_GND".to_string());
 
-        let (result, renames) = apply_to_string(&board, input, &moved);
+        let (result, renames) = apply_to_string(board, input, &moved);
 
         assert!(result.contains("\"NEW_VCC\""));
         assert!(result.contains("\"NEW_GND\""));
@@ -385,11 +387,12 @@ mod tests {
             )
         )"#;
 
-        let board = parse(input).unwrap();
+        let arena = Arena::new();
+        let board = arena.parse(input).unwrap();
         let mut moved = HashMap::new();
         moved.insert("Old".to_string(), "New".to_string());
 
-        let (result, renames) = apply_to_string(&board, input, &moved);
+        let (result, renames) = apply_to_string(board, input, &moved);
 
         // "New.R1" already exists, so Old.R1 -> New.R1 rename is skipped
         assert!(result.contains("\"Old.R1\""));
@@ -406,11 +409,12 @@ mod tests {
             )
         )"#;
 
-        let board2 = parse(input2).unwrap();
+        let arena2 = Arena::new();
+        let board2 = arena2.parse(input2).unwrap();
         let mut moved2 = HashMap::new();
         moved2.insert("OldGroup".to_string(), "NewGroup".to_string());
 
-        let (result2, renames2) = apply_to_string(&board2, input2, &moved2);
+        let (result2, renames2) = apply_to_string(board2, input2, &moved2);
 
         assert!(result2.contains("\"OldGroup\""));
         assert!(result2.contains("\"NewGroup\""));
@@ -428,12 +432,13 @@ mod tests {
             )
         )"#;
 
-        let board = parse(input).unwrap();
+        let arena = Arena::new();
+        let board = arena.parse(input).unwrap();
 
         let mut moved = HashMap::new();
         moved.insert("gnd".to_string(), "GND".to_string());
 
-        let (result, renames) = apply_to_string(&board, input, &moved);
+        let (result, renames) = apply_to_string(board, input, &moved);
 
         // Both net declaration and zone net_name should be updated
         assert!(result.contains("(net 1 \"GND\")"));
@@ -459,12 +464,13 @@ mod tests {
             )
         )"#;
 
-        let board = parse(input).unwrap();
+        let arena = Arena::new();
+        let board = arena.parse(input).unwrap();
 
         let mut renames = HashMap::new();
         renames.insert("Power".to_string(), "Supply".to_string());
 
-        let (patches, applied) = super::compute_net_renames_patches(&board, &renames);
+        let (patches, applied) = super::compute_net_renames_patches(board, &renames);
         let mut buf = Vec::new();
         patches.write_to(input, &mut buf).unwrap();
         let result = String::from_utf8(buf).unwrap();
@@ -498,12 +504,13 @@ mod tests {
             )
         )"#;
 
-        let board = parse(input).unwrap();
+        let arena = Arena::new();
+        let board = arena.parse(input).unwrap();
 
         let mut renames = HashMap::new();
         renames.insert("Power".to_string(), "Supply".to_string());
 
-        let (patches, applied) = super::compute_net_renames_patches(&board, &renames);
+        let (patches, applied) = super::compute_net_renames_patches(board, &renames);
         let mut buf = Vec::new();
         patches.write_to(input, &mut buf).unwrap();
         let result = String::from_utf8(buf).unwrap();
