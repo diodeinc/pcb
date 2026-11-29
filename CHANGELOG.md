@@ -8,6 +8,8 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+## [0.4.106] - 2026-11-29
+
 ### Added
 
 - `pcb fmt` accepts multiple file and directory paths.
@@ -2676,7 +2678,8 @@ Tvs(package="DO-214AA", direction="Unidirectional", reverse_standoff_voltage="24
 - Error on invalid type passed to `io()`
 - Format the auto-generated component .zen files
 
-[Unreleased]: https://github.com/diodeinc/pcb/compare/v0.4.105...HEAD
+[Unreleased]: https://github.com/diodeinc/pcb/compare/v0.4.106...HEAD
+[0.4.106]: https://github.com/diodeinc/pcb/compare/v0.4.105...v0.4.106
 [0.4.105]: https://github.com/diodeinc/pcb/compare/v0.4.104...v0.4.105
 [0.4.104]: https://github.com/diodeinc/pcb/compare/v0.4.103...v0.4.104
 [0.4.103]: https://github.com/diodeinc/pcb/compare/v0.4.102...v0.4.103
