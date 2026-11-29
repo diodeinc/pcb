@@ -29,6 +29,10 @@ const GENERATED_HOLE_NAME_PREFIX: &str = "array_tooling_hole";
 pub(crate) struct GeneratedLayerFeature {
     pub layer_name: String,
     pub polarity: Polarity,
+    /// The set's `geometry` name, saying what it is.
+    pub geometry: Option<String>,
+    /// Further `NonstandardAttribute`s on the set: name, type and value.
+    pub attributes: Vec<(&'static str, &'static str, String)>,
     /// Semantic role of this generated copper-balance set.
     pub copper_balance: Option<CopperBalanceKind>,
     /// Declares the set's holes mouse bites, which perforate breakaway tabs.
@@ -67,7 +71,14 @@ pub(crate) fn write_generated_layer_feature(
         "LayerFeature",
         &[("layerRef", layer_feature.layer_name.as_str())],
     );
-    writer.start_element("Set", &[("polarity", layer_feature.polarity.as_str())]);
+    let polarity = ("polarity", layer_feature.polarity.as_str());
+    match &layer_feature.geometry {
+        Some(geometry) => writer.start_element("Set", &[("geometry", geometry.as_str()), polarity]),
+        None => writer.start_element("Set", &[polarity]),
+    }
+    for (name, attribute_type, value) in &layer_feature.attributes {
+        write_nonstandard_attribute(writer, name, attribute_type, value);
+    }
     if let Some(kind) = layer_feature.copper_balance {
         write_nonstandard_attribute(
             writer,

@@ -295,12 +295,25 @@ pub(super) fn morse(fill: Fill) -> Result<Stamp> {
     Ok(stamp)
 }
 
+/// The Data Matrix a panel's serial number is marked with, in rows by
+/// columns of modules, and its module. Mycronic's cameras may read only
+/// square symbols; a square one is a change here.
+pub(super) const SERIAL_SYMBOL_MODULES: (u32, u32) = (12, 36);
+pub(super) const SERIAL_MODULE_MM: f64 = 0.3;
+/// Modules of quiet zone the blank leaves around the symbol.
+pub(super) const SERIAL_QUIET_ZONE_MODULES: u32 = 1;
+
 /// Room for a second Data Matrix, marked later with a serial number: solid
-/// copper under unbroken mask, with no balance pattern and no legend ink.
+/// copper under unbroken mask, with no balance pattern and no legend ink,
+/// and the label area that says so.
 pub(super) fn serial_blank(fill: Fill) -> Result<Stamp> {
-    let (w, h) = DATA_MATRIX_MM;
+    let (rows, columns) = SERIAL_SYMBOL_MODULES;
+    let size = |modules: u32| f64::from(modules + 2 * SERIAL_QUIET_ZONE_MODULES) * SERIAL_MODULE_MM;
+    let (w, h) = (size(columns), size(rows));
     let mut stamp = Stamp::new(w, h);
-    stamp.area(Layer::Copper, fill.rounded_rect((0.0, 0.0, w, h), 0.0)?);
+    let area = fill.rounded_rect((0.0, 0.0, w, h), 0.0)?;
+    stamp.area(Layer::Copper, area.clone());
+    stamp.area(Layer::Serial, area);
     Ok(stamp)
 }
 
