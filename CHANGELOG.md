@@ -8,9 +8,20 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+### Changed
+
+- `pcb ipc gerber` and `pcb gerber normalize`/`compare` print a warning for source geometry an exported or compared layer does not carry.
+- `pcb-ir`: the imported IPC-2581 design is `dialects::ipc::Design` (was `import::ipc2581::ImportedDesign`) and the derived physical view is `dialects::physical`; `import::ipc2581` only imports.
+
 ### Fixed
 
 - `pcb apply schematic` no longer adds scalar sheet pins for interface ports a bus-alias sheet pin already carries, which shorted nets on stacked sheets.
+- `pcb ipc gerber` numbers copper layers and blind/buried drill spans by the stackup instead of layer declaration order, so files that declare both outer layers first no longer give two layers the same `L<n>`.
+- `pcb ipc cpl` takes a component's population from the BOM the design references, so variant BOMs that disagree no longer fail with a conflicting population.
+- `pcb ipc interposer` handles board arrays whose packing Step is nested or rotated on the sheet.
+- `pcb ipc dfm` reports each feature's Set number as it is in its own Step, not shifted by earlier Step occurrences.
+- IPC-2581 rendering keeps butt and square caps on strokes wider than the arc they follow, and PNG output no longer paints zero-width strokes.
+- IPC-2581 import warns about holes and slots on layers that cannot image them, skipped user-primitive text, and StepRepeats on non-panel Steps instead of dropping them silently.
 
 ## [0.4.106] - 2026-11-29
 
