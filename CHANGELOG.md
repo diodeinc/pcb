@@ -15,11 +15,14 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 ### Changed
 
 - Every HTTPS connection from `pcb` and `pcbc` offers the post-quantum hybrid key exchange X25519MLKEM768 first, falling back to X25519, P-256, and P-384 for servers without it. TLS now uses the `aws-lc-rs` crypto provider instead of `ring`.
+- `pcb layout` syncs by editing the KiCad board file directly instead of driving KiCad's Python API: a sync is deterministic, writes the board once and only on change, and no longer needs KiCad's Python. Boards are read and written in the KiCad 10 format. `kicad-cli` runs only to upgrade a board from an older KiCad, to convert a footprint or module layout KiCad 9 or 10 did not write, or to embed a newly used font. `layout.log` lists the operations applied; `snapshot.layout.json` is no longer written.
 
 ### Fixed
 
 - `io(NotConnected(), optional=True)` declares an io that stays not connected when omitted, instead of failing with "requires a Net or interface type, got Net".
 - The `io()` `default=` deprecation warning has kind `deprecated.io_default`, so `-S` suppresses it, and `pcb fix` rewrites `io(Net, default=NotConnected())` to `io(NotConnected())`.
+- `pcb layout` clears the net of a pad the netlist no longer connects, which `pcb layout --check` reported after every sync.
+- Two instances of a module that brings its own layout no longer land on each other's routing and zones.
 
 ## [0.4.107] - 2026-11-30
 

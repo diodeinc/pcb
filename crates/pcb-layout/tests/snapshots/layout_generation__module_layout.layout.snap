@@ -1,0 +1,10 @@
+---
+source: crates/pcb-layout/tests/layout_generation.rs
+expression: summary(& board)
+---
+footprint C2 path=MODULE1.C2.C fpid=stdlib_kicad-footprints_Capacitor_SMD:C_0603_1608Metric value=0F at=(148.5 105.485) layer="F.Cu" attr=(smd) pads=[1=MAIN_POWER 2=MAIN_GND]
+footprint C3 path=MODULE2.C1.C fpid=stdlib_kicad-footprints_Capacitor_SMD:C_0402_1005Metric value=0F at=(147.93 99.765) layer="F.Cu" attr=(smd) pads=[1=MAIN_POWER 2=MAIN_GND]
+footprint C1 path=MODULE1.C1.C fpid=stdlib_kicad-footprints_Capacitor_SMD:C_0402_1005Metric value=0F at=(147.93 104.245) layer="F.Cu" attr=(smd) pads=[1=MAIN_POWER 2=MAIN_GND]
+footprint C4 path=MODULE2.C2.C fpid=stdlib_kicad-footprints_Capacitor_SMD:C_0603_1608Metric value=0F at=(148.5 101.005) layer="F.Cu" attr=(smd) pads=[1=MAIN_POWER 2=MAIN_GND]
+group MODULE1 members=[C1 C2]
+group MODULE2 members=[C3 C4]

@@ -1,0 +1,2129 @@
+//! Library footprints: their size, and the text of one placed on a board.
+//!
+//! [`instantiate`] is the put half of the footprint lens whose get half is
+//! `pcb_sexpr::board::transform_board_instance_footprint_to_standalone`. It
+//! writes what KiCad 10 writes for a library footprint placed at a pose,
+//! checked against pcbnew on every footprint of the standard library.
+
+use anyhow::{Context, Result, bail};
+use pcb_kicad::KiCadCliBuilder;
+use pcb_sch::kicad_identity::{footprint_kiid_path, uuid_for_path};
+use pcb_sexpr::edit::{Edit, apply};
+use pcb_sexpr::formatter::quote_string;
+use pcb_sexpr::kicad::decode_embedded_payload;
+use pcb_sexpr::kicad::footprint::embedded_file_checksum;
+use pcb_sexpr::{Arena, Node, Span};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use super::board::{
+    FORMAT_VERSION, Footprint, KICAD_9, child, child_numbers, child_text, format_version, number,
+    tag,
+};
+use super::hierplace::{Rect, merge};
+use super::view::{Flags, FootprintView};
+
+/// A library footprint in the KiCad 10 format.
+pub struct LibFootprint {
+    pub text: String,
+    /// Bounding box around the origin, without the fabrication layers.
+    pub bbox: Option<Rect>,
+    /// The files the footprint embeds, such as its 3D model, by name.
+    pub files: BTreeMap<String, EmbeddedFile>,
+}
+
+/// An embedded `(file ...)` with its payload, as a board holds it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbeddedFile {
+    /// The compressed, encoded file. KiCad keeps the payload as it is when
+    /// it saves, while the checksum beside it depends on the KiCad version
+    /// that wrote it. See [`same_file`].
+    pub payload: String,
+    pub text: String,
+}
+
+/// Whether two payloads hold the same file. The same bytes can be compressed
+/// in more than one way, so payloads that differ as text are the same file
+/// when they decode to the same bytes. One that does not decode is no file.
+pub fn same_file(a: &str, b: &str) -> bool {
+    let decoded = |payload: &str| decode_embedded_payload(payload.as_bytes()).ok();
+    a == b || decoded(a).is_some_and(|file| Some(file) == decoded(b))
+}
+
+/// Library footprints by FPID.
+pub type Library = BTreeMap<String, LibFootprint>;
+
+/// The payloads of the files library footprints embed, by FPID and file name.
+pub type Models = BTreeMap<String, BTreeMap<String, String>>;
+
+/// The files the `.kicad_mod` files in `sources` embed, read as the files
+/// are, whatever KiCad wrote them.
+pub fn models(sources: &BTreeMap<&str, &Path>) -> Result<Models> {
+    let mut models = Models::new();
+    for (fpid, path) in sources {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("Failed to read footprint {}", path.display()))?;
+        let arena = Arena::new();
+        let root = arena
+            .parse(&text)
+            .map_err(|e| anyhow::anyhow!("footprint {}: {e}", path.display()))?;
+        let files = child(root.as_list().unwrap_or_default(), "embedded_files");
+        let files = files.and_then(|files| files.as_list()).unwrap_or_default();
+        let payloads = files.iter().filter_map(|file| {
+            let (name, file) = embedded_file(&text, file)?;
+            Some((name, file.payload))
+        });
+        models.insert(fpid.to_string(), payloads.collect());
+    }
+    Ok(models)
+}
+
+impl LibFootprint {
+    pub fn parse(text: String) -> Result<Self> {
+        let arena = Arena::new();
+        let root = arena.parse(&text).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let items = root.as_list().context("footprint is not a list")?;
+        if tag(root) != Some("footprint") || format_version(&text) != Some(FORMAT_VERSION) {
+            bail!("not a footprint in KiCad format {FORMAT_VERSION}");
+        }
+        let files = child(items, "embedded_files").and_then(|files| files.as_list());
+        let files = files
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|file| embedded_file(&text, file))
+            .collect();
+        Ok(Self {
+            bbox: bbox(items, Pose::default(), Frame::Library),
+            files,
+            text,
+        })
+    }
+
+    /// The bounding box of the footprint placed at `pose`, in board coordinates.
+    /// The room the footprint takes among others: its bounding box, or for
+    /// a footprint of text alone the half-millimetre square that KiCad
+    /// gives a footprint with nothing to measure.
+    pub fn room(&self) -> Rect {
+        self.bbox.unwrap_or((-250_000, -250_000, 500_000, 500_000))
+    }
+
+    pub fn bbox_at(&self, pose: Pose) -> Option<Rect> {
+        let arena = Arena::new();
+        let root = arena.parse(&self.text).ok()?;
+        bbox(root.as_list()?, pose, Frame::Library)
+    }
+}
+
+/// An embedded `(file ...)` node that carries data, by name.
+pub fn embedded_file(src: &str, file: &Node<'_>) -> Option<(String, EmbeddedFile)> {
+    let parts = file.as_list().filter(|_| tag(file) == Some("file"))?;
+    let name = child_text(parts, "name")?;
+    let data = child(parts, "data").filter(|data| data.as_list().is_some_and(|d| d.len() > 1))?;
+    let payload: String = src[data.span().start..data.span().end]
+        .split('|')
+        .nth(1)
+        .unwrap_or("")
+        .split_ascii_whitespace()
+        .collect();
+    let rest: Vec<String> = parts[1..]
+        .iter()
+        .filter(|part| tag(part) != Some("name"))
+        .map(|part| {
+            if tag(part) == Some("data") {
+                data_text(&payload)
+            } else {
+                src[part.span().start..part.span().end].to_string()
+            }
+        })
+        .collect();
+    let text = format!("(file (name {}) {})", quote_string(name), rest.join(" "));
+    Some((name.to_string(), EmbeddedFile { payload, text }))
+}
+
+/// The names of the files a placed footprint lists in its own
+/// `(embedded_files ...)`. The board holds their payloads.
+pub fn embedded_names<'a>(footprint: &'a [Node<'a>]) -> BTreeSet<&'a str> {
+    let files = child(footprint, "embedded_files").and_then(|files| files.as_list());
+    files
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|file| child_text(file.as_list()?, "name"))
+        .collect()
+}
+
+/// The `.kicad_mod` files in `sources` as KiCad 10 saves them, by FPID.
+///
+/// A file that KiCad 9 or 10 or their footprint generator wrote is read
+/// here. The others, from an older KiCad or from another tool, are saved by
+/// `kicad-cli` in one run over copies of them, so that the board that
+/// receives them is one KiCad saves back unchanged.
+pub fn load(sources: &BTreeMap<&str, &Path>) -> Result<Library> {
+    let mut saved = Vec::with_capacity(sources.len());
+    let dir = tempfile::tempdir()?;
+    let copies = dir.path().join("sync.pretty");
+    let copy = |index: usize| copies.join(format!("{index}.kicad_mod"));
+    for (index, path) in sources.values().enumerate() {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("Failed to read footprint {}", path.display()))?;
+        saved.push(as_saved(&text).with_context(|| format!("footprint {}", path.display()))?);
+        if saved[index].is_none() {
+            std::fs::create_dir_all(&copies)?;
+            std::fs::write(copy(index), text)?;
+        }
+    }
+    if copies.exists() {
+        KiCadCliBuilder::new()
+            .command("fp")
+            .subcommand("upgrade")
+            .arg("--force")
+            .arg(copies.to_string_lossy())
+            .suppress_error_output(true)
+            .run()
+            .context("Failed to upgrade library footprints with `kicad-cli`")?;
+    }
+
+    sources
+        .iter()
+        .zip(saved)
+        .enumerate()
+        .map(|(index, ((fpid, path), saved))| {
+            let saved = match saved {
+                Some(saved) => Some(saved),
+                None => as_saved(&std::fs::read_to_string(copy(index))?)?,
+            };
+            let footprint = saved
+                .context("`kicad-cli` did not save it in the KiCad 10 format; install KiCad 10")
+                .and_then(LibFootprint::parse)
+                .with_context(|| format!("footprint {}", path.display()))?;
+            Ok((fpid.to_string(), footprint))
+        })
+        .collect()
+}
+
+/// A footprint file as KiCad 10 saves it once it has loaded it, or `None`
+/// for a file to leave to KiCad: one that neither KiCad 9 or 10 nor their
+/// footprint generator wrote, and one with a zone from KiCad 9, which KiCad
+/// 10 writes differently in more ways than are worth repeating here.
+///
+/// What KiCad's tools wrote is what KiCad 10 saves, except for what it
+/// corrects when it loads a file and what it writes differently from
+/// KiCad 9: see [`correct`] and [`in_saved_order`]. It also writes two
+/// settings for every footprint.
+pub fn as_saved(text: &str) -> Result<Option<String>> {
+    let head = text.get(..256).unwrap_or(text);
+    let generator = head
+        .split_once("(generator")
+        .map(|(_, rest)| rest.trim_start());
+    let generator = generator.and_then(|rest| rest.split([')', ' ', '\n']).next());
+    let ours = ["pcbnew", "kicad-footprint-generator"];
+    let version =
+        format_version(text).filter(|version| [KICAD_9, FORMAT_VERSION].contains(version));
+    if version.is_none() || !generator.is_some_and(|name| ours.contains(&name.trim_matches('"'))) {
+        return Ok(None);
+    }
+
+    let arena = Arena::new();
+    let root = arena.parse(text).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let items = root.as_list().context("footprint is not a list")?;
+    if version == Some(KICAD_9) && child(items, "zone").is_some() {
+        return Ok(None);
+    }
+    // Neither writes the reference or the value as a text, as KiCad 7 did. A
+    // file with one is not what its stamp says: `pcb import` writes such.
+    let field_as_text = |item: &Node<'_>| {
+        let kind = item.as_list().and_then(|list| list.get(1)?.as_atom());
+        tag(item) == Some("fp_text") && matches!(kind, Some("reference" | "value"))
+    };
+    if items.iter().any(field_as_text) {
+        return Ok(None);
+    }
+    let mut edits = Vec::new();
+    correct(text, root, &mut edits)?;
+    if let Some(version) = child(items, "version").and_then(|version| version.as_list()?.get(1)) {
+        edits.push(Edit {
+            span: version.span(),
+            text: FORMAT_VERSION.to_string(),
+        });
+    }
+
+    // Each setting goes before the first of the items KiCad writes after it.
+    const AFTER_FONTS: &[&str] = &["embedded_files", "model"];
+    const AFTER_JUMPERS: &[&str] = &[
+        "jumper_pad_groups",
+        "pad",
+        "zone",
+        "group",
+        "embedded_fonts",
+    ];
+    let mut default = |name: &str, later: &dyn Fn(&str) -> bool| {
+        if child(items, name).is_none() {
+            let next = items[1..].iter().find(|item| tag(item).is_some_and(later));
+            let at = next.map_or(root.span().end - 1, |item| item.span().start);
+            edits.push(Edit {
+                span: Span::new(at, at),
+                text: format!("({name} no)"),
+            });
+        }
+    };
+    let after_fonts = |kind: &str| AFTER_FONTS.contains(&kind);
+    default("duplicate_pad_numbers_are_jumpers", &|kind| {
+        kind.starts_with("fp_") || AFTER_JUMPERS.contains(&kind) || after_fonts(kind)
+    });
+    default("embedded_fonts", &after_fonts);
+
+    in_saved_order(apply(text, edits)).map(Some)
+}
+
+/// The footprint with what KiCad writes in a fixed order put in that order,
+/// each item in the place of another: the files a footprint embeds before
+/// its models, where KiCad 9 writes them after, and the children of a pad up
+/// to its net, which a file that another tool edited can have in any order.
+fn in_saved_order(text: String) -> Result<String> {
+    let arena = Arena::new();
+    let root = arena.parse(&text).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let items = root.as_list().unwrap_or_default();
+    let mut edits = Vec::new();
+    let mut reorder = |list: &[Node<'_>], order: &[&str]| {
+        let rank = |node: &Node<'_>| order.iter().position(|name| tag(node) == Some(*name));
+        let places: Vec<(usize, Span)> = list
+            .iter()
+            .filter_map(|node| Some((rank(node)?, node.span())))
+            .collect();
+        let mut sorted = places.clone();
+        sorted.sort_by_key(|(rank, _)| *rank);
+        for ((_, place), (_, item)) in places.iter().zip(sorted) {
+            if *place != item {
+                edits.push(Edit {
+                    span: *place,
+                    text: text[item.start..item.end].to_string(),
+                });
+            }
+        }
+    };
+    reorder(items, &["embedded_files", "model"]);
+    for pad in items.iter().filter(|item| tag(item) == Some("pad")) {
+        reorder(pad.as_list().unwrap_or_default(), BEFORE_NET);
+    }
+    Ok(apply(&text, edits))
+}
+
+/// The tags whose numbers are lengths, which KiCad keeps in nanometres.
+const LENGTHS: &[&str] = &["at", "xy", "start", "end", "mid", "center", "size", "width"];
+
+/// Edits that make `node` and what it holds what KiCad 10 saves.
+///
+/// KiCad corrects these when it loads a file: a number written with trailing
+/// zeros or finer than a nanometre, a number on a pad that cannot have one,
+/// unused layers on a pad that is not a plated hole, the angle of a text
+/// outside a full turn, and a checksum from before KiCad 10. KiCad 10 writes these differently from KiCad 9: a footprint
+/// without tags, the paste ratio of a footprint, the copper of a pad that is
+/// on both sides, and the fill of a shape a pad is made of.
+fn correct(src: &str, node: &Node<'_>, edits: &mut Vec<Edit>) -> Result<()> {
+    let Some(list) = node.as_list() else {
+        return Ok(());
+    };
+    let set = |edits: &mut Vec<Edit>, node: &Node<'_>, text: &str| {
+        edits.push(Edit {
+            span: node.span(),
+            text: text.to_string(),
+        })
+    };
+    let kind = tag(node);
+    match kind {
+        // The payload is text that only looks like atoms.
+        Some("data") => return Ok(()),
+        Some("pad") => {
+            // A pad with no copper, or a hole that is not plated, has no number.
+            let layers = child(list, "layers").and_then(|layers| layers.as_list());
+            let layers = layers.unwrap_or_default();
+            let numbered = layers
+                .iter()
+                .filter_map(Node::as_atom)
+                .any(|layer| layer.ends_with(".Cu"))
+                && list.get(2).and_then(Node::as_atom) != Some("np_thru_hole");
+            if let Some(number) = list.get(1).filter(|n| n.as_atom() != Some("") && !numbered) {
+                set(edits, number, "\"\"");
+            }
+            // KiCad 10 has no name for a pad's copper on the two sides only.
+            if let Some(both) = layers
+                .iter()
+                .find(|layer| layer.as_atom() == Some("F&B.Cu"))
+            {
+                set(edits, both, "\"*.Cu\"");
+            }
+            // Only a plated hole says which of its layers keep their copper.
+            if list.get(2).and_then(Node::as_atom) != Some("thru_hole") {
+                let unused = ["remove_unused_layers", "keep_end_layers"];
+                for part in list
+                    .iter()
+                    .filter(|part| tag(part).is_some_and(|t| unused.contains(&t)))
+                {
+                    set(edits, part, "");
+                }
+            }
+        }
+        Some("primitives") => {
+            for shape in &list[1..] {
+                let closed = matches!(tag(shape), Some("gr_poly" | "gr_rect" | "gr_circle"));
+                if closed && child(shape.as_list().unwrap_or_default(), "fill").is_none() {
+                    let at = shape.span().end - 1;
+                    edits.push(Edit {
+                        span: Span::new(at, at),
+                        text: "(fill no)".to_string(),
+                    });
+                }
+            }
+        }
+        Some("fp_text" | "property") => {
+            let angle = child(list, "at").and_then(|at| at.as_list()?.get(3));
+            if let Some((angle, degrees)) = angle.and_then(|angle| Some((angle, number(angle)?)))
+                && !(0.0..360.0).contains(&degrees)
+            {
+                set(edits, angle, &angle_text(degrees.rem_euclid(360.0)));
+            }
+        }
+        Some("tags") if list.get(1).and_then(Node::as_atom) == Some("") => {
+            set(edits, node, "");
+            return Ok(());
+        }
+        Some("solder_paste_ratio") => set(edits, &list[0], "solder_paste_margin_ratio"),
+        Some("file") => {
+            let stored = child(list, "checksum").and_then(|sum| sum.as_list()?.get(1));
+            let data = child(list, "data").map(|data| &src[data.span().start..data.span().end]);
+            let payload = data.and_then(|data| data.split('|').nth(1));
+            let current = |sum: &str| sum.len() == 32 && sum.bytes().all(|b| b.is_ascii_hexdigit());
+            if let (Some(stored), Some(payload)) = (stored, payload)
+                && !stored.as_atom().is_some_and(current)
+            {
+                let file = decode_embedded_payload(payload.as_bytes())
+                    .map_err(|e| anyhow::anyhow!("embedded file has {e}"))?;
+                set(edits, stored, &quote_string(&embedded_file_checksum(&file)));
+            }
+        }
+        _ => {}
+    }
+    for (index, part) in list.iter().enumerate().skip(1) {
+        let raw = &src[part.span().start..part.span().end];
+        if let Some(value) = number(part).filter(|_| raw.contains('.') && !raw.contains(['e', 'E']))
+        {
+            let decimals = raw.len() - raw.find('.').unwrap_or(raw.len()) - 1;
+            let length = kind.is_some_and(|kind| LENGTHS.contains(&kind))
+                && !(kind == Some("at") && index == 3);
+            let written = if decimals > 6 && length {
+                mm(nm(value))
+            } else {
+                let trimmed = raw.trim_end_matches('0').trim_end_matches('.');
+                match trimmed {
+                    "" | "-" | "-0" => "0".to_string(),
+                    other => other.to_string(),
+                }
+            };
+            if written != raw {
+                set(edits, part, &written);
+            }
+        }
+        correct(src, part, edits)?;
+    }
+    Ok(())
+}
+
+/// Where a footprint sits: position in nanometres, rotation in degrees, side.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Pose {
+    pub x: i64,
+    pub y: i64,
+    pub rotation: f64,
+    pub back: bool,
+}
+
+/// A point in nanometres turned by `degrees`, as KiCad turns it: positive is
+/// anticlockwise on screen, and the result is rounded to a nanometre.
+fn rotate((x, y): (i64, i64), degrees: f64) -> (i64, i64) {
+    let (sin, cos) = (degrees * std::f64::consts::PI / 180.0).sin_cos();
+    let (x, y) = (x as f64, y as f64);
+    (
+        (y * sin + x * cos).round() as i64,
+        (y * cos - x * sin).round() as i64,
+    )
+}
+
+impl Pose {
+    /// A point of a placed footprint, in millimetres, on the board. A placed
+    /// footprint stores its points mirrored for its side but not rotated.
+    fn apply(&self, x: f64, y: f64) -> (f64, f64) {
+        let (x, y) = rotate((nm(x), nm(y)), self.rotation);
+        ((self.x + x) as f64, (self.y + y) as f64)
+    }
+
+    /// A point of a library footprint, in millimetres, on the board.
+    fn place(&self, x: f64, y: f64) -> (f64, f64) {
+        let (x, y) = self.stored(x, y);
+        self.apply(x as f64 / 1e6, y as f64 / 1e6)
+    }
+
+    /// A point of a library footprint, in millimetres, as a board stores it,
+    /// in nanometres. KiCad keeps points in board coordinates and turns them
+    /// back when it saves, so off the four right angles a point can come back
+    /// a nanometre from where the library has it.
+    fn stored(&self, x: f64, y: f64) -> (i64, i64) {
+        let mirrored = (nm(x), if self.back { -nm(y) } else { nm(y) });
+        if self.is_cardinal() {
+            mirrored
+        } else {
+            rotate(rotate(mirrored, self.rotation), -self.rotation)
+        }
+    }
+
+    fn is_cardinal(&self) -> bool {
+        self.rotation.rem_euclid(90.0) == 0.0
+    }
+}
+
+pub fn nm(mm: f64) -> i64 {
+    (mm * 1e6).round() as i64
+}
+
+/// Nanometres as KiCad writes millimetres.
+pub fn mm(nm: i64) -> String {
+    let (whole, frac) = (nm.unsigned_abs() / 1_000_000, nm.unsigned_abs() % 1_000_000);
+    let sign = if nm < 0 { "-" } else { "" };
+    if frac == 0 {
+        return format!("{sign}{whole}");
+    }
+    format!(
+        "{sign}{whole}.{}",
+        format!("{frac:06}").trim_end_matches('0')
+    )
+}
+
+/// The bounding box of a footprint's shapes and pads. Fabrication layers and
+/// text do not count.
+pub fn bbox(items: &[Node<'_>], pose: Pose, frame: Frame) -> Option<Rect> {
+    items
+        .iter()
+        .filter_map(|item| item_bbox(item, pose, frame, |layer| !layer.ends_with(".Fab")))
+        .reduce(merge)
+}
+
+/// Whose points a footprint's nodes hold: a library's, or a placed
+/// footprint's, which are already mirrored for its side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Frame {
+    Library,
+    Board,
+}
+
+/// The bounding box of the board outline: the shapes on `Edge.Cuts`.
+pub fn outline_bbox(items: &[Node<'_>]) -> Option<Rect> {
+    items
+        .iter()
+        .filter_map(|item| {
+            let on_outline = |layer: &str| layer == "Edge.Cuts";
+            item_bbox(item, Pose::default(), Frame::Board, on_outline)
+        })
+        .filter(|rect| rect.2 > 0)
+        .reduce(merge)
+}
+
+/// The bounding box of a pad, a shape or a track on a layer `on_layer` accepts.
+pub fn item_bbox(
+    item: &Node<'_>,
+    pose: Pose,
+    frame: Frame,
+    on_layer: impl Fn(&str) -> bool,
+) -> Option<Rect> {
+    let list = item.as_list()?;
+    let kind = tag(item)?;
+    let on_board = |x: f64, y: f64| match frame {
+        Frame::Library => pose.place(x, y),
+        Frame::Board => pose.apply(x, y),
+    };
+
+    if kind == "pad" {
+        let at = child_numbers(list, "at");
+        let size = child_numbers(list, "size");
+        let (x, y) = (*at.first()?, *at.get(1)?);
+        let (cx, cy) = on_board(x, y);
+        let stored = at.get(2).copied().unwrap_or(0.0);
+        let angle = match frame {
+            Frame::Library => pose.pad_angle(stored),
+            Frame::Board => stored,
+        };
+        let (sin, cos) = angle.to_radians().sin_cos();
+        let (w, h) = (size.first()? * 1e6 / 2.0, size.get(1)? * 1e6 / 2.0);
+        let (hw, hh) = (
+            (w * cos).abs() + (h * sin).abs(),
+            (w * sin).abs() + (h * cos).abs(),
+        );
+        let anchor = bounds(&[(cx - hw, cy - hh), (cx + hw, cy + hh)], 0);
+        // The shapes a custom pad is made of are drawn around its centre and
+        // turn with it. A board stores the angle the pad has on the board.
+        let turn = match frame {
+            Frame::Library => stored,
+            Frame::Board => stored - pose.rotation,
+        };
+        let around_pad = |px: f64, py: f64| {
+            let (dx, dy) = rotate((nm(px), nm(py)), turn);
+            on_board(x + dx as f64 / 1e6, y + dy as f64 / 1e6)
+        };
+        let shapes = child(list, "primitives").and_then(|shapes| shapes.as_list());
+        let shapes = shapes.unwrap_or_default().iter().filter_map(|shape| {
+            let kind = tag(shape)?.strip_prefix("gr_")?;
+            shape_bbox(shape.as_list()?, kind, &around_pad)
+        });
+        return Some(shapes.fold(anchor, merge));
+    }
+
+    let shape = match kind {
+        "segment" => "line",
+        "arc" => "arc",
+        _ => kind.strip_prefix("fp_").or(kind.strip_prefix("gr_"))?,
+    };
+    if !on_layer(child_text(list, "layer")?) {
+        return None;
+    }
+    shape_bbox(list, shape, &on_board)
+}
+
+/// The bounding box of the `shape` that `list` describes, each of whose
+/// points `place` puts on the board, with its stroke.
+fn shape_bbox(
+    list: &[Node<'_>],
+    shape: &str,
+    place: &dyn Fn(f64, f64) -> (f64, f64),
+) -> Option<Rect> {
+    let point = |name: &str| {
+        let xy = child_numbers(list, name);
+        Some(place(*xy.first()?, *xy.get(1)?))
+    };
+    let width = child(list, "stroke")
+        .and_then(|stroke| child_numbers(stroke.as_list()?, "width").first().copied())
+        .or_else(|| child_numbers(list, "width").first().copied())
+        .map_or(0, nm);
+    let points = match shape {
+        "line" => vec![point("start")?, point("end")?],
+        "rect" => {
+            let (start, end) = (child_numbers(list, "start"), child_numbers(list, "end"));
+            let (x0, y0, x1, y1) = (*start.first()?, *start.get(1)?, *end.first()?, *end.get(1)?);
+            [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+                .map(|(x, y)| place(x, y))
+                .to_vec()
+        }
+        "circle" => {
+            let (center, end) = (point("center")?, point("end")?);
+            let radius = (end.0 - center.0).hypot(end.1 - center.1);
+            vec![
+                (center.0 - radius, center.1 - radius),
+                (center.0 + radius, center.1 + radius),
+            ]
+        }
+        "arc" => arc_points(point("start")?, point("mid")?, point("end")?),
+        "poly" | "curve" => child(list, "pts")?
+            .as_list()?
+            .iter()
+            .filter(|xy| tag(xy) == Some("xy"))
+            .filter_map(|xy| {
+                let xy: Vec<f64> = xy.as_list()?[1..].iter().filter_map(number).collect();
+                Some(place(*xy.first()?, *xy.get(1)?))
+            })
+            .collect(),
+        _ => return None,
+    };
+    (!points.is_empty()).then(|| bounds(&points, width / 2))
+}
+
+pub fn bounds(points: &[(f64, f64)], inflate: i64) -> Rect {
+    let fold = |pick: fn(&(f64, f64)) -> f64, min: bool| {
+        let values = points.iter().map(pick);
+        let value = if min {
+            values.fold(f64::INFINITY, f64::min)
+        } else {
+            values.fold(f64::NEG_INFINITY, f64::max)
+        };
+        value.round() as i64
+    };
+    let (left, right) = (
+        fold(|p| p.0, true) - inflate,
+        fold(|p| p.0, false) + inflate,
+    );
+    let (top, bottom) = (
+        fold(|p| p.1, true) - inflate,
+        fold(|p| p.1, false) + inflate,
+    );
+    (left, top, right - left, bottom - top)
+}
+
+/// The points that bound the arc through `start`, `mid` and `end`: its ends,
+/// and the circle's extreme points that the arc passes.
+fn arc_points(start: (f64, f64), mid: (f64, f64), end: (f64, f64)) -> Vec<(f64, f64)> {
+    let mut points = vec![start, end];
+    let (ax, ay, bx, by, cx, cy) = (start.0, start.1, mid.0, mid.1, end.0, end.1);
+    let d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
+    if d.abs() < 1e-9 {
+        return points;
+    }
+    let (a2, b2, c2) = (ax * ax + ay * ay, bx * bx + by * by, cx * cx + cy * cy);
+    let ox = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d;
+    let oy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d;
+    let radius = (ax - ox).hypot(ay - oy);
+    let angle = |p: (f64, f64)| (p.1 - oy).atan2(p.0 - ox);
+    let turn = std::f64::consts::TAU;
+    // Whether `a` lies on the way from `from` to `to` by increasing angle.
+    let between =
+        |a: f64, from: f64, to: f64| (a - from).rem_euclid(turn) <= (to - from).rem_euclid(turn);
+    let (from, to) = if between(angle(mid), angle(start), angle(end)) {
+        (angle(start), angle(end))
+    } else {
+        (angle(end), angle(start))
+    };
+    for quarter in 0..4 {
+        let a = quarter as f64 * turn / 4.0;
+        if between(a, from, to) {
+            points.push((ox + radius * a.cos(), oy + radius * a.sin()));
+        }
+    }
+    points
+}
+
+/// The UUID of a new footprint, the same on every machine.
+pub fn footprint_uuid(path: &str, fpid: &str) -> String {
+    uuid_for_path(&format!("{path}\0{fpid}"))
+}
+
+/// The UUID of a new group.
+pub fn group_uuid(path: &str) -> String {
+    uuid_for_path(&format!("{path}\0"))
+}
+
+/// The UUID of something a footprint owns, such as its third pad.
+pub fn child_uuid(footprint_uuid: &str, kind: &str, key: &str) -> String {
+    uuid_for_path(&format!("{footprint_uuid}/{kind}/{key}"))
+}
+
+/// The field sync adds to a footprint that has none of that name: hidden, on
+/// the silkscreen of the footprint's side, in KiCad's default text size.
+pub fn new_field(name: &str, value: &str, back: bool, footprint_uuid: &str) -> String {
+    format!(
+        "(property {} {} (at 0 0 0) (layer \"{}.SilkS\") (hide yes) (uuid \"{}\") \
+         (effects (font (size 1.27 1.27) (thickness {FIELD_THICKNESS}))))",
+        quote_string(name),
+        quote_string(value),
+        if back { "B" } else { "F" },
+        child_uuid(footprint_uuid, "property", name),
+    )
+}
+
+/// The stroke width of the text of a field that is not one of KiCad's four,
+/// in millimetres. When KiCad loads such a field on a board, it starts from
+/// the board's width for text on the fabrication layers, which this is
+/// unless the designer changed it.
+const FIELD_THICKNESS: &str = "0.15";
+
+/// The `property` with that stroke width, unless it gives its own. A
+/// library can leave it out; a board that KiCad saved never does.
+fn with_thickness(property: &str) -> Result<String> {
+    let arena = Arena::new();
+    let root = arena.parse(property).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let effects = child(root.as_list().unwrap_or_default(), "effects");
+    let font = effects.and_then(|effects| child(effects.as_list()?, "font")?.as_list());
+    let Some(font) = font.filter(|font| child(font, "thickness").is_none()) else {
+        return Ok(property.to_string());
+    };
+    // KiCad writes it after the face, the size and the line spacing.
+    let earlier = ["face", "size", "line_spacing"];
+    let earlier = |part: &&Node<'_>| tag(part).is_none_or(|tag| earlier.contains(&tag));
+    let at = font.iter().rev().find(earlier).map(|part| part.span().end);
+    let at = at.context("font is empty")?;
+    let width = Edit {
+        span: Span::new(at, at),
+        text: format!(" (thickness {FIELD_THICKNESS})"),
+    };
+    Ok(apply(property, vec![width]))
+}
+
+/// The `(attr ...)` list for a footprint with `flags`, keeping the tokens of
+/// `existing` that sync does not own. `None` when the list would be empty.
+pub fn attr_text(existing: Option<&Node<'_>>, flags: Flags) -> Option<String> {
+    const ORDER: &[&str] = &[
+        "smd",
+        "through_hole",
+        "board_only",
+        "exclude_from_pos_files",
+        "exclude_from_bom",
+        "allow_missing_courtyard",
+        "dnp",
+        "allow_soldermask_bridges",
+    ];
+    let owned = [
+        ("exclude_from_pos_files", flags.exclude_from_pos),
+        ("exclude_from_bom", flags.exclude_from_bom),
+        ("dnp", flags.dnp),
+    ];
+    let mut tokens: Vec<&str> = existing
+        .and_then(|node| node.as_list())
+        .map(|list| list[1..].iter().filter_map(Node::as_sym).collect())
+        .unwrap_or_default();
+    tokens.retain(|token| owned.iter().all(|(name, _)| name != token));
+    tokens.extend(owned.iter().filter(|(_, set)| *set).map(|(name, _)| *name));
+    tokens.sort_by_key(|token| ORDER.iter().position(|o| o == token).unwrap_or(ORDER.len()));
+    (!tokens.is_empty()).then(|| format!("(attr {})", tokens.join(" ")))
+}
+
+/// The flags a board footprint's `(attr ...)` sets.
+pub fn attr_flags(attr: Option<&Node<'_>>) -> Flags {
+    let has = |name: &str| {
+        attr.and_then(|node| node.as_list())
+            .is_some_and(|list| list[1..].iter().any(|token| token.as_sym() == Some(name)))
+    };
+    Flags {
+        dnp: has("dnp"),
+        exclude_from_bom: has("exclude_from_bom"),
+        exclude_from_pos: has("exclude_from_pos_files"),
+    }
+}
+
+/// The footprint children KiCad writes before `(attr ...)`.
+const BEFORE_ATTR: &[&str] = &[
+    "layer",
+    "uuid",
+    "at",
+    "descr",
+    "tags",
+    "property",
+    "component_classes",
+    "path",
+    "sheetname",
+    "sheetfile",
+    "units",
+    "solder_mask_margin",
+    "solder_paste_margin",
+    "solder_paste_margin_ratio",
+    "clearance",
+    "zone_connect",
+];
+
+/// The index of the footprint child after which `(attr ...)` goes.
+pub fn attr_anchor(footprint: &[Node<'_>]) -> usize {
+    footprint
+        .iter()
+        .rposition(|item| tag(item).is_none_or(|t| BEFORE_ATTR.contains(&t)))
+        .unwrap_or(0)
+}
+
+/// The pad children KiCad writes before `(net ...)`.
+const BEFORE_NET: &[&str] = &[
+    "at",
+    "size",
+    "rect_delta",
+    "drill",
+    "backdrill",
+    "tertiary_drill",
+    "property",
+    "layers",
+    "remove_unused_layers",
+    "keep_end_layers",
+    "zone_layer_connections",
+    "roundrect_rratio",
+    "chamfer_ratio",
+    "chamfer",
+];
+
+/// The index of the pad child after which `(net ...)` goes.
+pub fn net_anchor(pad: &[Node<'_>]) -> usize {
+    pad.iter()
+        .rposition(|item| tag(item).is_none_or(|t| BEFORE_NET.contains(&t)))
+        .unwrap_or(0)
+}
+
+pub fn net_text(net: &str) -> String {
+    format!("(net {})", quote_string(net))
+}
+
+pub fn pintype_text(pintype: &str) -> String {
+    format!("(pintype {})", quote_string(pintype))
+}
+
+/// The placed footprint a new one replaces. The new footprint keeps its
+/// UUIDs, so what refers to it still does, and its fields as the designer
+/// arranged them.
+pub struct Donor<'a> {
+    pub src: &'a str,
+    pub footprint: &'a Footprint<'a>,
+}
+
+/// `library` as the footprint of component `path`, at `pose`.
+pub fn instantiate(
+    library: &LibFootprint,
+    path: &str,
+    view: &FootprintView,
+    uuid: &str,
+    pose: Pose,
+    locked: bool,
+    donor: Option<&Donor<'_>>,
+) -> Result<String> {
+    let src = library.text.as_str();
+    let arena = Arena::new();
+    let root = arena.parse(src).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let items = root.as_list().context("footprint is not a list")?;
+    let placer = Placer { src, pose };
+    let raw = |node: &Node<'_>| &src[node.span().start..node.span().end];
+    let id = |kind: &str, key: &str| format!("(uuid \"{}\")", child_uuid(uuid, kind, key));
+
+    // Fields: KiCad's four first, then the library's, then the replaced
+    // footprint's, then the netlist's.
+    let mut fields: Vec<(String, String)> = Vec::new();
+    let library_field = |name: &str| -> Result<Option<String>> {
+        let Some(node) = items.iter().find(|item| property_name(item) == Some(name)) else {
+            return Ok(None);
+        };
+        let hide = name == "Value" && child(node.as_list().unwrap_or_default(), "hide").is_none();
+        let text = placer.emit(node, Angle::Text)?;
+        Ok(Some(with_child(&text, &id("property", name), hide)?))
+    };
+    let donor_field = |name: &str| {
+        let donor = donor?;
+        let node = donor.footprint.property(name)?.node;
+        Some(donor.src[node.span().start..node.span().end].to_string())
+    };
+    for name in ["Reference", "Value", "Datasheet", "Description"] {
+        let text = match (donor_field(name), library_field(name)?) {
+            (Some(text), _) | (None, Some(text)) => text,
+            (None, None) => format!(
+                "(property \"{name}\" \"\" (at 0 0 {}) (layer \"{}.Fab\") (hide yes) {} \
+                 (effects (font (size 1.27 1.27)){}))",
+                angle_text(pose.text_angle(0.0)),
+                pose.side(),
+                id("property", name),
+                if pose.back { " (justify mirror)" } else { "" },
+            ),
+        };
+        fields.push((name.to_string(), text));
+    }
+    let library_names = items.iter().filter_map(property_name);
+    let donor_names = donor
+        .iter()
+        .flat_map(|d| d.footprint.properties.iter().map(|p| p.name));
+    for name in library_names.chain(donor_names) {
+        if !fields.iter().any(|(existing, _)| existing == name) {
+            let text = match donor_field(name) {
+                Some(text) => Some(text),
+                None => library_field(name)?
+                    .map(|text| with_thickness(&text))
+                    .transpose()?,
+            };
+            fields.extend(text.map(|text| (name.to_string(), text)));
+        }
+    }
+    let values = [("Reference", &view.reference), ("Value", &view.value)]
+        .into_iter()
+        .chain(
+            view.fields
+                .iter()
+                .map(|(name, value)| (name.as_str(), value)),
+        );
+    for (name, value) in values {
+        match fields.iter_mut().find(|(existing, _)| existing == name) {
+            Some((_, text)) => *text = with_value(text, value)?,
+            None => fields.push((name.to_string(), new_field(name, value, pose.back, uuid))),
+        }
+    }
+
+    // Pads, each with the UUID of the pad it replaces, so what refers to a
+    // pad still does: the nearest with its number, and among pads at one
+    // place, such as concentric lands, the one most like it.
+    struct NewPad<'a> {
+        list: &'a [Node<'a>],
+        number: &'a str,
+        at: (i64, i64),
+        uuid: String,
+    }
+    /// A pad's type and copper layers, then its size.
+    fn likeness<'a>(pad: &'a [Node<'a>]) -> ((Option<&'a str>, Vec<&'a str>), Vec<i64>) {
+        let layers = child(pad, "layers")
+            .and_then(|layers| layers.as_list())
+            .unwrap_or_default();
+        let copper = layers
+            .iter()
+            .filter_map(Node::as_atom)
+            .filter(|layer| layer.ends_with(".Cu"));
+        let size = child_numbers(pad, "size").into_iter().map(nm).collect();
+        ((pad.get(2).and_then(Node::as_atom), copper.collect()), size)
+    }
+    let mut pads: Vec<NewPad<'_>> = Vec::new();
+    for item in items.iter().filter(|item| tag(item) == Some("pad")) {
+        let list = item.as_list().unwrap_or_default();
+        let number = list.get(1).and_then(Node::as_atom).unwrap_or("");
+        let nth = pads.iter().filter(|pad| pad.number == number).count();
+        let at = child_numbers(list, "at");
+        pads.push(NewPad {
+            list,
+            number,
+            at: pose.stored(
+                at.first().copied().unwrap_or(0.0),
+                at.get(1).copied().unwrap_or(0.0),
+            ),
+            uuid: child_uuid(uuid, "pad", &format!("{number}/{nth}")),
+        });
+    }
+    if let Some(donor) = donor {
+        let mut pairs = Vec::new();
+        for (i, old) in donor.footprint.pads.iter().enumerate() {
+            let at = child_numbers(old.items, "at");
+            let (Some(x), Some(y)) = (at.first(), at.get(1)) else {
+                continue;
+            };
+            let (old_kind, old_size) = likeness(old.items);
+            for (j, pad) in pads
+                .iter()
+                .enumerate()
+                .filter(|(_, pad)| pad.number == old.number)
+            {
+                let (dx, dy) = ((nm(*x) - pad.at.0) as i128, (nm(*y) - pad.at.1) as i128);
+                let (kind, size) = likeness(pad.list);
+                let resized: i64 = old_size.iter().zip(&size).map(|(a, b)| (a - b).abs()).sum();
+                pairs.push((dx * dx + dy * dy, old_kind != kind, resized, i, j));
+            }
+        }
+        pairs.sort();
+        let (mut used_old, mut used_new) = (BTreeSet::new(), BTreeSet::new());
+        for (.., i, j) in pairs {
+            let old_uuid = child_text(donor.footprint.pads[i].items, "uuid");
+            if let Some(old_uuid) =
+                old_uuid.filter(|_| !used_old.contains(&i) && !used_new.contains(&j))
+            {
+                used_old.insert(i);
+                used_new.insert(j);
+                pads[j].uuid = old_uuid.to_string();
+            }
+        }
+    }
+    // What a group can hold, by its UUID in the library: its UUID on the
+    // board and the layers it is on.
+    let mut placed: BTreeMap<&str, (String, Vec<u32>)> = BTreeMap::new();
+
+    type PadKey = (NaturalKey, (i64, i64), Vec<i64>, Vec<u32>, String);
+    let mut pad_texts: Vec<(PadKey, String)> = Vec::new();
+    for pad in &pads {
+        // KiCad writes a pad's `(property ...)` before its layers.
+        let mut parts: Vec<Node<'_>> = pad.list.to_vec();
+        if let Some(layers) = parts.iter().position(|part| tag(part) == Some("layers")) {
+            parts[layers..].sort_by_key(|part| tag(part) != Some("property"));
+        }
+        let anchor = net_anchor(&parts);
+        let mut text = String::from("(");
+        for (index, part) in parts.iter().enumerate() {
+            if !matches!(tag(part), Some("uuid" | "net" | "pintype")) {
+                text.push_str(&placer.emit(part, Angle::Pad)?);
+                text.push(' ');
+            }
+            if index == anchor
+                && let Some(net) = view.pads.get(pad.number).filter(|_| !pad.number.is_empty())
+            {
+                text.push_str(&net_text(&net.net));
+                if net.no_connect {
+                    text.push_str(&pintype_text("no_connect"));
+                }
+            }
+        }
+        text.push_str(&format!("(uuid \"{}\"))", pad.uuid));
+        let layers = child(pad.list, "layers").and_then(|layers| layers.as_list());
+        let mut layers: Vec<u32> = layers
+            .unwrap_or_default()
+            .iter()
+            .filter_map(Node::as_str)
+            .map(|layer| {
+                layer_id(&if pose.back {
+                    swap_side(layer)
+                } else {
+                    layer.to_string()
+                })
+            })
+            .collect();
+        layers.sort();
+        placed.extend(
+            child_text(pad.list, "uuid").map(|old| (old, (pad.uuid.clone(), layers.clone()))),
+        );
+        let size = child_numbers(pad.list, "size")
+            .into_iter()
+            .map(nm)
+            .collect();
+        let key = (
+            natural_key(pad.number),
+            pad.at,
+            size,
+            layers,
+            pad.uuid.clone(),
+        );
+        pad_texts.push((key, text));
+    }
+    pad_texts.sort_by(|a, b| a.0.cmp(&b.0));
+
+    // Graphics, in the order KiCad saves them.
+    let mut graphics: Vec<(GraphicKey, String)> = Vec::new();
+    for item in items.iter().filter(|item| is_graphic(item)) {
+        let item_id = child_uuid(uuid, "item", &graphics.len().to_string());
+        let (key, text) = placer.graphic(item, item_id)?;
+        placed.extend(library_uuid(item).map(|old| (old, (key.5.clone(), vec![key.1]))));
+        graphics.push((key, text));
+    }
+    graphics.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+    // Zones, in the order KiCad saves them, which depends on where they are.
+    let mut zones: Vec<(ZoneKey, String)> = Vec::new();
+    for item in items.iter().filter(|item| tag(item) == Some("zone")) {
+        let zone_id = child_uuid(uuid, "zone", &zones.len().to_string());
+        let text = with_child(&placer.zone(item)?, &format!("(uuid \"{zone_id}\")"), false)?;
+        let key = zone_key(&text, zone_id)?;
+        placed.extend(library_uuid(item).map(|old| (old, (key.4.clone(), key.1.clone()))));
+        zones.push((key, text));
+    }
+    zones.sort_by(|a, b| a.0.cmp(&b.0));
+
+    // Groups, each holding what its members became. KiCad orders them by the
+    // layers their members are on, then by UUID, writes the members in the
+    // order of their UUIDs, and writes no group without members.
+    let group_lists: Vec<&[Node<'_>]> = items
+        .iter()
+        .filter(|item| tag(item) == Some("group"))
+        .filter_map(Node::as_list)
+        .collect();
+    for (nth, group) in group_lists.iter().enumerate() {
+        let id = child_uuid(uuid, "group", &nth.to_string());
+        placed.extend(child_text(group, "uuid").map(|old| (old, (id, Vec::new()))));
+    }
+    // A group is on the layers of its members, which can be groups.
+    for _ in 0..group_lists.len() {
+        for group in &group_lists {
+            let on = members(group).into_iter().filter_map(|old| placed.get(old));
+            let layers: BTreeSet<u32> = on.flat_map(|(_, layers)| layers).copied().collect();
+            if let Some(group) = child_text(group, "uuid").and_then(|old| placed.get_mut(old)) {
+                group.1 = layers.into_iter().collect();
+            }
+        }
+    }
+    let mut groups: Vec<((&[u32], &str), String)> = Vec::new();
+    for group in &group_lists {
+        let Some((id, layers)) = child_text(group, "uuid").and_then(|old| placed.get(old)) else {
+            continue;
+        };
+        let held = members(group);
+        let mut held: Vec<&str> = held
+            .iter()
+            .filter_map(|old| Some(placed.get(old)?.0.as_str()))
+            .collect();
+        held.sort();
+        if held.is_empty() {
+            continue;
+        }
+        let name = group.get(1).and_then(Node::as_atom).unwrap_or("");
+        let mut text = format!("(group {} (uuid \"{id}\")", quote_string(name));
+        for part in group[2..]
+            .iter()
+            .filter(|part| !matches!(tag(part), Some("uuid" | "members")))
+        {
+            text.push_str(raw(part));
+        }
+        text.push_str("(members");
+        for id in held {
+            text.push_str(&format!(" \"{id}\""));
+        }
+        text.push_str("))");
+        groups.push(((layers, id), text));
+    }
+    groups.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut groups: Vec<String> = groups.into_iter().map(|(_, text)| text).collect();
+
+    let mut out = format!(
+        "(footprint {}{} (layer \"{}.Cu\") (uuid \"{uuid}\") (at {} {}{})",
+        quote_string(&view.fpid),
+        if locked { " (locked yes)" } else { "" },
+        pose.side(),
+        mm(pose.x),
+        mm(pose.y),
+        if pose.rotation == 0.0 {
+            String::new()
+        } else {
+            // KiCad writes a footprint's own rotation between -180 and 180.
+            let rotation = pose.rotation.rem_euclid(360.0);
+            format!(
+                " {}",
+                angle_text(if rotation > 180.0 {
+                    rotation - 360.0
+                } else {
+                    rotation
+                })
+            )
+        },
+    );
+    // Flags the library footprint has no `(attr ...)` for get one where
+    // KiCad writes it.
+    let mut attr = match child(items, "attr") {
+        Some(_) => None,
+        None => attr_text(None, view.flags),
+    };
+    let mut header = Some(fields);
+    let flush = |out: &mut String, header: &mut Option<Vec<(String, String)>>| {
+        let Some(fields) = header.take() else { return };
+        for (_, text) in fields {
+            out.push_str(&text);
+        }
+        out.push_str(&format!("(path \"{}\")", footprint_kiid_path(path)));
+    };
+    for item in &items[2..] {
+        let Some(list) = item.as_list() else { continue };
+        let kind = tag(item).unwrap_or("");
+        match kind {
+            "version" | "generator" | "generator_version" | "layer" | "uuid" | "at" | "path"
+            | "sheetname" | "sheetfile" | "locked" | "property" => continue,
+            "descr" | "tags" => {
+                out.push_str(raw(item));
+                continue;
+            }
+            _ => flush(&mut out, &mut header),
+        }
+        if !BEFORE_ATTR.contains(&kind) {
+            out.extend(attr.take());
+        }
+        match kind {
+            "attr" => out.extend(attr_text(Some(item), view.flags)),
+            "pad" => out.extend(
+                std::mem::take(&mut pad_texts)
+                    .into_iter()
+                    .map(|(_, text)| text),
+            ),
+            _ if is_graphic(item) => {
+                out.extend(
+                    std::mem::take(&mut graphics)
+                        .into_iter()
+                        .map(|(_, text)| text),
+                );
+            }
+            "zone" => out.extend(std::mem::take(&mut zones).into_iter().map(|(_, text)| text)),
+            "group" => out.extend(std::mem::take(&mut groups)),
+            "dimension" | "image" | "table" => {
+                bail!("a footprint with a {kind} cannot be placed yet");
+            }
+            // The board holds the payload; the footprint only names its files.
+            "embedded_files" => {
+                out.push_str("(embedded_files");
+                for parts in list[1..].iter().filter_map(Node::as_list) {
+                    // A board quotes the name; a library file may not.
+                    let stub = parts
+                        .iter()
+                        .filter(|part| tag(part) != Some("data"))
+                        .map(|part| {
+                            match (
+                                tag(part),
+                                part.as_list().and_then(|name| name.get(1)?.as_atom()),
+                            ) {
+                                (Some("name"), Some(name)) => {
+                                    format!("(name {})", quote_string(name))
+                                }
+                                _ => raw(part).to_string(),
+                            }
+                        });
+                    out.push_str(&format!("({})", stub.collect::<Vec<_>>().join(" ")));
+                }
+                out.push(')');
+            }
+            _ => out.push_str(raw(item)),
+        }
+    }
+    flush(&mut out, &mut header);
+    out.extend(attr);
+    out.push(')');
+    Ok(out)
+}
+
+/// What KiCad orders a footprint's zones by: priority, layers, the number of
+/// outline corners, the corners, and the UUID.
+type ZoneKey = (i64, Vec<u32>, usize, Vec<(i64, i64)>, String);
+
+fn zone_key(text: &str, uuid: String) -> Result<ZoneKey> {
+    let arena = Arena::new();
+    let root = arena.parse(text).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let items = root.as_list().unwrap_or_default();
+    let priority = child_numbers(items, "priority").first().copied();
+    let mut layers: Vec<u32> = items
+        .iter()
+        .filter(|item| matches!(tag(item), Some("layer" | "layers")))
+        .flat_map(|layers| &layers.as_list().unwrap_or_default()[1..])
+        .filter_map(Node::as_str)
+        .map(layer_id)
+        .collect();
+    layers.sort();
+    let corners: Vec<(i64, i64)> = items
+        .iter()
+        .filter(|item| tag(item) == Some("polygon"))
+        .filter_map(|polygon| child(polygon.as_list()?, "pts")?.as_list())
+        .flatten()
+        .filter(|point| tag(point) == Some("xy"))
+        .filter_map(|point| {
+            let point = point.as_list()?;
+            Some((nm(number(point.get(1)?)?), nm(number(point.get(2)?)?)))
+        })
+        .collect();
+    Ok((
+        priority.unwrap_or(0.0) as i64,
+        layers,
+        corners.len(),
+        corners,
+        uuid,
+    ))
+}
+
+/// The UUID an item has in the library file.
+fn library_uuid<'a>(item: &Node<'a>) -> Option<&'a str> {
+    child_text(item.as_list()?, "uuid")
+}
+
+/// The UUIDs of what a group holds.
+fn members<'a>(group: &'a [Node<'a>]) -> Vec<&'a str> {
+    let members = child(group, "members").and_then(|members| members.as_list());
+    let members = members.unwrap_or_default().iter().skip(1);
+    members.filter_map(Node::as_atom).collect()
+}
+
+fn is_graphic(node: &Node<'_>) -> bool {
+    tag(node).is_some_and(|kind| kind.starts_with("fp_"))
+}
+
+/// How an `(at x y angle)` angle changes when its footprint is placed.
+#[derive(Clone, Copy, PartialEq)]
+enum Angle {
+    Keep,
+    /// A pad's angle is written board-absolute.
+    Pad,
+    /// So is a text's, and text on the back reads mirrored.
+    Text,
+}
+
+/// The order KiCad saves a footprint's graphics in: kind, layer, shape, then
+/// where it is on the board, its stroke width and its UUID.
+type GraphicKey = (u8, u32, u8, Vec<i64>, i64, String);
+
+/// Rewrites a library footprint's nodes for a pose.
+struct Placer<'s> {
+    src: &'s str,
+    pose: Pose,
+}
+
+impl Placer<'_> {
+    fn raw(&self, node: &Node<'_>) -> &str {
+        &self.src[node.span().start..node.span().end]
+    }
+
+    fn identity(&self) -> bool {
+        !self.pose.back && self.pose.rotation == 0.0
+    }
+
+    /// A coordinate as the placed footprint stores it: mirrored on the back.
+    fn y(&self, node: &Node<'_>) -> String {
+        let text = self.raw(node);
+        match text.strip_prefix('-') {
+            _ if !self.pose.back => text.to_string(),
+            Some(positive) => positive.to_string(),
+            None if number(node) == Some(0.0) => text.to_string(),
+            None => format!("-{text}"),
+        }
+    }
+
+    /// A point as the placed footprint stores it.
+    fn point(&self, x: &Node<'_>, y: &Node<'_>) -> (String, String) {
+        if self.pose.is_cardinal() {
+            return (self.raw(x).to_string(), self.y(y));
+        }
+        let (x, y) = (number(x).unwrap_or(0.0), number(y).unwrap_or(0.0));
+        let (x, y) = self.pose.stored(x, y);
+        (mm(x), mm(y))
+    }
+
+    /// A text's `(effects ...)` with its `mirror` justification toggled.
+    fn mirrored(&self, effects: &Node<'_>) -> Result<String> {
+        let list = effects.as_list().unwrap_or_default();
+        let mut justify: Vec<&str> = child(list, "justify")
+            .and_then(|justify| justify.as_list())
+            .map(|justify| justify[1..].iter().filter_map(Node::as_sym).collect())
+            .unwrap_or_default();
+        match justify.iter().position(|part| *part == "mirror") {
+            Some(index) => drop(justify.remove(index)),
+            None => justify.push("mirror"),
+        }
+        let mut parts: Vec<String> = list
+            .iter()
+            .filter(|part| tag(part) != Some("justify"))
+            .map(|part| self.raw(part).to_string())
+            .collect();
+        if !justify.is_empty() {
+            // KiCad writes the justification right after the font.
+            let after_font = list.iter().position(|part| tag(part) == Some("font"));
+            let at = after_font
+                .map_or(parts.len(), |font| font + 1)
+                .min(parts.len());
+            parts.insert(at, format!("(justify {})", justify.join(" ")));
+        }
+        Ok(format!("({})", parts.join(" ")))
+    }
+
+    fn list(&self, list: &[Node<'_>], angle: Angle) -> Result<String> {
+        let parts: Result<Vec<String>> = list.iter().map(|part| self.emit(part, angle)).collect();
+        Ok(format!("({})", parts?.join(" ")))
+    }
+
+    /// `node` as the placed footprint stores it.
+    fn emit(&self, node: &Node<'_>, angle: Angle) -> Result<String> {
+        let (Some(list), false) = (node.as_list(), self.identity()) else {
+            return Ok(self.raw(node).to_string());
+        };
+        let kind = tag(node).unwrap_or("");
+        let back = self.pose.back;
+        Ok(match kind {
+            "model" => self.raw(node).to_string(),
+            "layer" | "layers" if back => {
+                let parts = list.iter().map(|part| match part.as_str() {
+                    Some(layer) => quote_string(&swap_side(layer)),
+                    None => self.raw(part).to_string(),
+                });
+                format!("({})", parts.collect::<Vec<_>>().join(" "))
+            }
+            "at" if list.len() >= 3 => {
+                let local = list.get(3).and_then(number);
+                let written = match angle {
+                    Angle::Keep => local.map(angle_text),
+                    Angle::Pad => Some(self.pose.pad_angle(local.unwrap_or(0.0)))
+                        .filter(|angle| *angle != 0.0)
+                        .map(angle_text),
+                    Angle::Text => Some(angle_text(self.pose.text_angle(local.unwrap_or(0.0)))),
+                };
+                let rest = list.iter().skip(3).filter(|part| number(part).is_none());
+                let (x, y) = self.point(&list[1], &list[2]);
+                let parts = [x, y]
+                    .into_iter()
+                    .chain(written)
+                    .chain(rest.map(|part| self.raw(part).to_string()));
+                format!("(at {})", parts.collect::<Vec<_>>().join(" "))
+            }
+            "start" | "end" | "mid" | "center" | "xy" if list.len() == 3 && angle != Angle::Pad => {
+                let (x, y) = self.point(&list[1], &list[2]);
+                format!("({kind} {x} {y})")
+            }
+            "start" | "end" | "mid" | "center" | "xy" | "offset" if back && list.len() == 3 => {
+                // Inside a pad, points turn with the pad and are only mirrored.
+                format!("({kind} {} {})", self.raw(&list[1]), self.y(&list[2]))
+            }
+            "property" | "fp_text" => {
+                // Text on a layer of the back side reads mirrored.
+                let sided =
+                    child_text(list, "layer").is_some_and(|layer| swap_side(layer) != layer);
+                let parts: Result<Vec<String>> = list
+                    .iter()
+                    .map(|part| match tag(part) {
+                        Some("effects") if back && sided => self.mirrored(part),
+                        _ => self.emit(part, Angle::Text),
+                    })
+                    .collect();
+                format!("({})", parts?.join(" "))
+            }
+            "chamfers" if back => {
+                let parts = list.iter().map(|part| match part.as_sym() {
+                    Some("top_left") => "bottom_left",
+                    Some("top_right") => "bottom_right",
+                    Some("bottom_left") => "top_left",
+                    Some("bottom_right") => "top_right",
+                    _ => self.raw(part),
+                });
+                format!("({})", parts.collect::<Vec<_>>().join(" "))
+            }
+            "fp_arc" | "gr_arc" | "arc" if back => {
+                // Mirroring reverses an arc's direction, so its ends swap.
+                let (start, end) = (child(list, "start"), child(list, "end"));
+                let parts: Result<Vec<String>> = list
+                    .iter()
+                    .map(|part| match (tag(part), start, end) {
+                        (Some("start"), _, Some(end)) => {
+                            Ok(self.emit(end, angle)?.replacen("(end", "(start", 1))
+                        }
+                        (Some("end"), Some(start), _) => {
+                            Ok(self.emit(start, angle)?.replacen("(start", "(end", 1))
+                        }
+                        _ => self.emit(part, angle),
+                    })
+                    .collect();
+                format!("({})", parts?.join(" "))
+            }
+            "rect_delta" | "fp_text_box" | "dimension" => {
+                bail!("a footprint with a {kind} cannot be placed rotated or on the back yet")
+            }
+            _ => self.list(list, angle)?,
+        })
+    }
+
+    /// A graphic with its UUID, and where KiCad sorts it.
+    fn graphic(&self, node: &Node<'_>, uuid: String) -> Result<(GraphicKey, String)> {
+        let list = node.as_list().unwrap_or_default();
+        let kind = tag(node).unwrap_or("");
+        let layer = child_text(list, "layer").unwrap_or("");
+        let layer = if self.pose.back {
+            swap_side(layer)
+        } else {
+            layer.to_string()
+        };
+        let point = |name: &str| {
+            let xy = child_numbers(list, name);
+            Some((*xy.first()?, *xy.get(1)?))
+        };
+        let on_board = |points: &[(f64, f64)]| -> Vec<i64> {
+            let board = points.iter().map(|(x, y)| self.pose.place(*x, *y));
+            board
+                .flat_map(|(x, y)| [x.round() as i64, y.round() as i64])
+                .collect()
+        };
+        let ends = |a: &str, b: &str| Some(on_board(&[point(a)?, point(b)?]));
+        let polygon = |points: Vec<(f64, f64)>| {
+            let mut key = vec![points.len() as i64];
+            key.extend(on_board(&points));
+            key
+        };
+
+        let mut text = self.emit(node, Angle::Text)?;
+        let (rank, shape, mut position) = match kind {
+            "fp_line" => (0, 0, ends("start", "end")),
+            "fp_rect" if !self.pose.is_cardinal() => {
+                // KiCad keeps a rectangle only while its sides stay on the axes.
+                let (start, end) = (point("start"), point("end"));
+                let (start, end) = (start.context("rectangle")?, end.context("rectangle")?);
+                let flip = if self.pose.back { -1.0 } else { 1.0 };
+                let (x0, x1) = (start.0.min(end.0), start.0.max(end.0));
+                let (y0, y1) = (
+                    (start.1 * flip).min(end.1 * flip),
+                    (start.1 * flip).max(end.1 * flip),
+                );
+                let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+                let pts: Vec<String> = corners
+                    .iter()
+                    .map(|(x, y)| {
+                        let (x, y) = self.pose.stored(*x, y * flip);
+                        format!("(xy {} {})", mm(x), mm(y))
+                    })
+                    .collect();
+                let rest: Result<Vec<String>> = list[1..]
+                    .iter()
+                    .filter(|part| !matches!(tag(part), Some("start" | "end")))
+                    .map(|part| self.emit(part, Angle::Keep))
+                    .collect();
+                text = format!("(fp_poly (pts {}) {})", pts.join(" "), rest?.join(" "));
+                let unflipped: Vec<(f64, f64)> =
+                    corners.iter().map(|(x, y)| (*x, y * flip)).collect();
+                (0, 4, Some(polygon(unflipped)))
+            }
+            "fp_rect" => (0, 1, ends("start", "end")),
+            "fp_arc" => {
+                let swap = self.pose.back;
+                let key = ends(
+                    if swap { "end" } else { "start" },
+                    if swap { "start" } else { "end" },
+                );
+                (
+                    0,
+                    2,
+                    key.zip(ends("mid", "mid")).map(|(mut key, mid)| {
+                        key.extend(mid);
+                        key
+                    }),
+                )
+            }
+            "fp_circle" => (0, 3, ends("center", "end")),
+            "fp_poly" => {
+                let pts = child(list, "pts")
+                    .and_then(|pts| pts.as_list())
+                    .unwrap_or_default();
+                let points = pts
+                    .iter()
+                    .filter(|xy| tag(xy) == Some("xy"))
+                    .filter_map(|xy| {
+                        let xy: Vec<f64> = xy.as_list()?[1..].iter().filter_map(number).collect();
+                        Some((*xy.first()?, *xy.get(1)?))
+                    });
+                (0, 4, Some(polygon(points.collect())))
+            }
+            "fp_curve" => (0, 5, Some(Vec::new())),
+            "fp_text" => (2, 0, point("at").map(|at| on_board(&[at]))),
+            _ if self.identity() => (3, 0, Some(Vec::new())),
+            _ => bail!("a footprint with a {kind} cannot be placed rotated or on the back yet"),
+        };
+        let width = child(list, "stroke")
+            .and_then(|stroke| child_numbers(stroke.as_list()?, "width").first().copied())
+            .map_or(0, nm);
+        let key = (
+            rank,
+            layer_id(&layer),
+            shape,
+            position
+                .take()
+                .with_context(|| format!("{kind} has no position"))?,
+            width,
+            uuid.clone(),
+        );
+        Ok((
+            key,
+            with_child(&text, &format!("(uuid \"{uuid}\")"), false)?,
+        ))
+    }
+
+    /// A footprint's zone, whose outline a board stores in board coordinates.
+    fn zone(&self, node: &Node<'_>) -> Result<String> {
+        let Some(list) = node.as_list() else {
+            return Ok(self.raw(node).to_string());
+        };
+        match tag(node) {
+            Some("xy") if list.len() == 3 => {
+                let (x, y) = (
+                    number(&list[1]).unwrap_or(0.0),
+                    number(&list[2]).unwrap_or(0.0),
+                );
+                let (x, y) = self.pose.place(x, y);
+                Ok(format!(
+                    "(xy {} {})",
+                    mm(x.round() as i64),
+                    mm(y.round() as i64)
+                ))
+            }
+            Some("layer" | "layers") => self.emit(node, Angle::Keep),
+            Some("arc") => bail!("a footprint zone with an arc cannot be placed yet"),
+            _ => {
+                let parts: Result<Vec<String>> = list.iter().map(|part| self.zone(part)).collect();
+                Ok(format!("({})", parts?.join(" ")))
+            }
+        }
+    }
+}
+
+impl Pose {
+    fn side(&self) -> &'static str {
+        if self.back { "B" } else { "F" }
+    }
+
+    /// The angle a board writes for a pad the library draws at `local` degrees.
+    fn pad_angle(&self, local: f64) -> f64 {
+        let angle = if self.back {
+            self.rotation - local
+        } else {
+            self.rotation + local
+        };
+        angle.rem_euclid(360.0)
+    }
+
+    /// The angle a board writes for text the library draws at `local` degrees.
+    fn text_angle(&self, local: f64) -> f64 {
+        let angle = if self.back {
+            self.rotation + 180.0 - local
+        } else {
+            self.rotation + local
+        };
+        angle.rem_euclid(360.0)
+    }
+}
+
+fn angle_text(degrees: f64) -> String {
+    let text = format!("{degrees:.6}");
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+fn swap_side(layer: &str) -> String {
+    match (layer.strip_prefix("F."), layer.strip_prefix("B.")) {
+        (Some(rest), _) => format!("B.{rest}"),
+        (_, Some(rest)) => format!("F.{rest}"),
+        _ => layer.to_string(),
+    }
+}
+
+/// KiCad 10's number for a layer, which orders a footprint's graphics.
+pub fn layer_id(name: &str) -> u32 {
+    const FIXED: &[(&str, u32)] = &[
+        ("F.Cu", 0),
+        ("F.Mask", 1),
+        ("B.Cu", 2),
+        ("B.Mask", 3),
+        ("F.SilkS", 5),
+        ("B.SilkS", 7),
+        ("F.Adhes", 9),
+        ("B.Adhes", 11),
+        ("F.Paste", 13),
+        ("B.Paste", 15),
+        ("Dwgs.User", 17),
+        ("Cmts.User", 19),
+        ("Eco1.User", 21),
+        ("Eco2.User", 23),
+        ("Edge.Cuts", 25),
+        ("Margin", 27),
+        ("B.CrtYd", 29),
+        ("F.CrtYd", 31),
+        ("B.Fab", 33),
+        ("F.Fab", 35),
+    ];
+    let numbered = |prefix: &str, suffix: &str| -> Option<u32> {
+        name.strip_prefix(prefix)?
+            .strip_suffix(suffix)?
+            .parse()
+            .ok()
+    };
+    if let Some((_, id)) = FIXED.iter().find(|(fixed, _)| *fixed == name) {
+        *id
+    } else if let Some(n) = numbered("In", ".Cu") {
+        2 * n + 2
+    } else if let Some(n) = numbered("User.", "") {
+        37 + 2 * n
+    } else {
+        u32::MAX
+    }
+}
+
+/// A pad number split into digit runs and the text between them, so that pad
+/// 2 sorts before pad 10 as in KiCad.
+type NaturalKey = Vec<(String, u64)>;
+
+fn natural_key(text: &str) -> NaturalKey {
+    let mut key = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let split = rest
+            .find(|c: char| c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        let (word, tail) = rest.split_at(split);
+        let digits = tail
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(tail.len());
+        key.push((word.to_string(), tail[..digits].parse().unwrap_or(0)));
+        rest = &tail[digits..];
+    }
+    key
+}
+
+/// An embedded file's `(data |...|)` in the 76-column lines KiCad saves.
+fn data_text(payload: &str) -> String {
+    let lines: Vec<&str> = payload
+        .as_bytes()
+        .chunks(76)
+        .map(|line| std::str::from_utf8(line).unwrap_or(""))
+        .collect();
+    format!("(data |{}|)", lines.join("\n"))
+}
+
+fn property_name<'a>(node: &Node<'a>) -> Option<&'a str> {
+    (tag(node) == Some("property")).then(|| node.as_list()?.get(1)?.as_atom())?
+}
+
+/// `(property "name" "old" ...)` with its value replaced.
+fn with_value(property: &str, value: &str) -> Result<String> {
+    let arena = Arena::new();
+    let root = arena.parse(property).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let span = root
+        .as_list()
+        .and_then(|list| list.get(2))
+        .context("property has no value")?
+        .span();
+    Ok(format!(
+        "{}{}{}",
+        &property[..span.start],
+        quote_string(value),
+        &property[span.end..]
+    ))
+}
+
+/// The list `text` with its UUID replaced by `id`, where KiCad writes it:
+/// before `(effects ...)` on text, after `(layer ...)` on a zone, last on
+/// everything else. With `hide`, also hidden.
+fn with_child(text: &str, id: &str, hide: bool) -> Result<String> {
+    let arena = Arena::new();
+    let root = arena.parse(text).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let list = root.as_list().context("not a list")?;
+    let zone = tag(root) == Some("zone");
+    let mut out = String::from("(");
+    let mut placed = false;
+    for part in list {
+        match tag(part) {
+            Some("uuid") => continue,
+            Some("effects") if !placed => {
+                out.push_str(id);
+                placed = true;
+            }
+            _ => {}
+        }
+        out.push_str(&text[part.span().start..part.span().end]);
+        out.push(' ');
+        if hide && tag(part) == Some("layer") {
+            out.push_str("(hide yes)");
+        }
+        if zone && !placed && matches!(tag(part), Some("layer" | "layers")) {
+            out.push_str(id);
+            placed = true;
+        }
+    }
+    if !placed {
+        out.push_str(id);
+    }
+    out.push(')');
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pcb_sexpr::formatter::{FormatMode, prettify};
+
+    #[test]
+    fn millimetres_are_written_like_kicad() {
+        assert_eq!(mm(146_885_000), "146.885");
+        assert_eq!(mm(-500), "-0.0005");
+        assert_eq!(mm(20_000_000), "20");
+    }
+
+    /// A custom pad is as large as the shapes it is made of, which are
+    /// drawn around its centre and turn with it.
+    #[test]
+    fn the_bounds_of_a_custom_pad_include_its_shapes() {
+        let library = |angle: &str| {
+            LibFootprint::parse(format!(
+                r#"(footprint "X" (version {FORMAT_VERSION}) (generator "pcbnew") (layer "F.Cu")
+                    (pad "1" smd custom (at 10 0{angle}) (size 0.1 0.1) (layers "F.Cu")
+                        (primitives (gr_poly (pts (xy 0 -1) (xy 4 -1) (xy 4 1) (xy 0 1)) (width 0) (fill yes)))))"#
+            ))
+            .unwrap()
+        };
+        let mm = |n: f64| nm(n);
+        assert_eq!(
+            library("").bbox,
+            Some((mm(9.95), mm(-1.0), mm(4.05), mm(2.0)))
+        );
+        // KiCad turns a pad anticlockwise on screen, where y grows downwards.
+        assert_eq!(
+            library(" 90").bbox,
+            Some((mm(9.0), mm(-4.0), mm(2.0), mm(4.05)))
+        );
+    }
+
+    /// The first two payloads are `zstd --no-check` and `zstd --check` of
+    /// the same bytes, the third of other bytes.
+    #[test]
+    fn payloads_that_decode_to_the_same_bytes_are_the_same_file() {
+        let (plain, checked) = (
+            "KLUv/QBYuQAASVNPLTEwMzAzLTIxOyBvbmUgbW9kZWw=",
+            "KLUv/QRYuQAASVNPLTEwMzAzLTIxOyBvbmUgbW9kZWwn/pEU",
+        );
+        let other = "KLUv/QRY2QAASVNPLTEwMzAzLTIxOyBhbm90aGVyIG1vZGVsBNeP+A==";
+        assert_ne!(plain, checked);
+        assert!(same_file(plain, plain));
+        assert!(same_file(plain, checked));
+        assert!(!same_file(checked, other));
+        assert!(
+            !same_file(plain, "KLUv/SBX"),
+            "a payload that does not decode"
+        );
+    }
+
+    #[test]
+    fn arc_bounds_include_the_extreme_it_passes() {
+        // The upper half of a unit circle (y grows down).
+        let points = arc_points((-1.0, 0.0), (0.0, -1.0), (1.0, 0.0));
+        let rect = bounds(&points, 0);
+        assert_eq!(rect, (-1, -1, 2, 1));
+    }
+
+    /// What KiCad 10 changed when it saved library footprints its own tools
+    /// had written.
+    #[test]
+    fn a_library_footprint_is_corrected_as_kicad_corrects_it() {
+        let file = |end: &str, paste: &str, checksum: &str| {
+            format!(
+                r#"(footprint "X" (version {FORMAT_VERSION}) (generator "pcbnew") (layer "F.Cu")
+                    (property "Value" "2.0" (at 0 0 0) (layer "F.Fab"))
+                    (fp_line (start 0 0) (end {end}) (layer "F.SilkS"))
+                    (pad "7" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Paste"))
+                    (pad "{paste}" smd rect (at 0 0) (size 0.5 0.5) (layers "F.Paste"))
+                    (embedded_files (file (name "a.step") (type model) (data |SGVsbG8=|) (checksum "{checksum}"))))"#
+            )
+        };
+        let from_before_kicad_10 = "0".repeat(64);
+        let written = file("-2.0 1.70", "7", &from_before_kicad_10);
+        let saved = file("-2 1.7", "", &embedded_file_checksum(b"Hello"))
+            .replace("(fp_line", "(duplicate_pad_numbers_are_jumpers no)(fp_line")
+            .replace("(embedded_files", "(embedded_fonts no)(embedded_files");
+        assert_eq!(as_saved(&written).unwrap(), Some(saved.clone()));
+        assert_eq!(as_saved(&saved).unwrap(), Some(saved));
+    }
+
+    #[test]
+    fn only_a_file_from_kicads_own_tools_is_read_without_kicad() {
+        let file = |version: i64, generator: &str, rest: &str| {
+            format!("(footprint \"X\"\n\t(version {version})\n\t(generator {generator})\n{rest})")
+        };
+        let read_here = |text: String| as_saved(&text).unwrap().is_some();
+        assert!(read_here(file(FORMAT_VERSION, "\"pcbnew\"", "")));
+        assert!(read_here(file(
+            FORMAT_VERSION,
+            "\"kicad-footprint-generator\"",
+            ""
+        )));
+        assert!(read_here(file(KICAD_9, "\"pcbnew\"", "")));
+        assert!(read_here(file(FORMAT_VERSION, "\"pcbnew\"", "(zone)")));
+        assert!(!read_here(file(KICAD_9, "\"pcbnew\"", "(zone)")));
+        // `pcb import` stamps what it writes as KiCad's, with texts KiCad 7 wrote.
+        let text = |kind: &str| format!("(fp_text {kind} \"REF**\" (at 0 0) (layer \"F.Fab\"))");
+        assert!(read_here(file(FORMAT_VERSION, "\"pcbnew\"", &text("user"))));
+        assert!(!read_here(file(
+            FORMAT_VERSION,
+            "\"pcbnew\"",
+            &text("reference")
+        )));
+        assert!(!read_here(file(
+            FORMAT_VERSION,
+            "\"pcbnew\"",
+            &text("value")
+        )));
+        assert!(!read_here(file(FORMAT_VERSION, "\"kestrel\"", "")));
+        assert!(!read_here(file(20221018, "pcbnew", "")));
+        assert!(!read_here("(module X (layer F.Cu))".to_string()));
+    }
+
+    /// `from_kicad_9.kicad_mod` has each thing that KiCad 10 writes
+    /// differently from KiCad 9 or corrects when it loads a file. Beside it
+    /// is what `kicad-cli fp upgrade` of KiCad 10 saved for it. Both are the
+    /// same footprint on a board, whose UUIDs alone follow the order of the
+    /// file.
+    #[test]
+    fn a_footprint_from_kicad_9_is_placed_as_kicad_10_saves_it() {
+        let written = include_str!("../../tests/resources/footprints/from_kicad_9.kicad_mod");
+        let saved = include_str!(
+            "../../tests/resources/footprints/from_kicad_9.saved_by_kicad_10.kicad_mod"
+        );
+        let view = FootprintView {
+            fpid: "lib:from_kicad_9".to_string(),
+            ..Default::default()
+        };
+        let placed = |file: &str| {
+            let library = LibFootprint::parse(as_saved(file).unwrap().unwrap()).unwrap();
+            let poses = [(0.0, false), (90.0, false), (30.0, true)];
+            let boards = poses.map(|(rotation, back)| {
+                let pose = Pose {
+                    x: nm(100.0),
+                    y: nm(50.0),
+                    rotation,
+                    back,
+                };
+                let text = instantiate(&library, "X", &view, "f", pose, false, None).unwrap();
+                let lines = prettify(&text, FormatMode::Normal);
+                let lines = lines.lines().filter(|line| !line.contains("(uuid "));
+                lines.collect::<Vec<_>>().join("\n")
+            });
+            (boards, library.bbox, library.files)
+        };
+        assert!(written.contains("(version 20241229)"));
+        assert_eq!(placed(written), placed(saved));
+    }
+
+    /// KiCad saves a board with a stroke width on every field that is not
+    /// one of its four, also where the library gave none.
+    #[test]
+    fn a_library_field_without_a_stroke_width_gets_the_boards() {
+        let font = |thickness: &str| format!("(effects (font (size 1.27 1.27){thickness}))");
+        let library = LibFootprint::parse(format!(
+            r#"(footprint "X" (version {FORMAT_VERSION}) (generator "pcbnew") (layer "F.Cu")
+                (property "Datasheet" "" (at 0 0 0) (layer "F.Fab") (hide yes) {plain})
+                (property "LCSC Part" "C1" (at 0 0 0) (layer "F.Fab") (hide yes) {plain})
+                (property "Rating" "5V" (at 0 0 0) (layer "F.Fab") (hide yes) {thin}))"#,
+            plain = font(""),
+            thin = font(" (thickness 0.1)"),
+        ))
+        .unwrap();
+        let view = FootprintView {
+            fpid: "lib:X".to_string(),
+            ..Default::default()
+        };
+        let text = instantiate(&library, "X", &view, "f", Pose::default(), false, None).unwrap();
+        let font_of = |name: &str| {
+            let at = text.find(&format!("(property \"{name}\"")).unwrap();
+            let font = &text[at + text[at..].find("(font").unwrap()..];
+            &font[..font.find("))").unwrap() + 2]
+        };
+        assert_eq!(font_of("Datasheet"), "(font (size 1.27 1.27))");
+        assert_eq!(
+            font_of("LCSC Part"),
+            "(font (size 1.27 1.27) (thickness 0.15))"
+        );
+        assert_eq!(font_of("Rating"), "(font (size 1.27 1.27) (thickness 0.1))");
+    }
+
+    #[test]
+    fn flags_the_library_lacks_go_after_its_margins() {
+        let library = LibFootprint::parse(format!(
+            r#"(footprint "X" (version {FORMAT_VERSION}) (generator "pcbnew") (layer "F.Cu") (solder_paste_margin_ratio -1) (duplicate_pad_numbers_are_jumpers no))"#
+        ))
+        .unwrap();
+        let view = FootprintView {
+            fpid: "lib:X".to_string(),
+            flags: Flags {
+                exclude_from_bom: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let text = instantiate(&library, "X", &view, "f", Pose::default(), false, None).unwrap();
+        assert!(
+            text.contains(
+                "(solder_paste_margin_ratio -1)(attr exclude_from_bom)(duplicate_pad_numbers_are_jumpers no)"
+            ),
+            "{text}"
+        );
+
+        // The same place on a footprint that is already on a board.
+        let arena = Arena::new();
+        let placed = arena.parse(&text).unwrap().as_list().unwrap();
+        let without: Vec<_> = placed
+            .iter()
+            .filter(|item| tag(item) != Some("attr"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            tag(&without[attr_anchor(&without)]),
+            Some("solder_paste_margin_ratio")
+        );
+    }
+
+    #[test]
+    fn a_net_goes_after_the_chamfered_corners() {
+        let pad = r#"(pad "1" smd roundrect (at 0 0) (size 1 1) (layers "F.Cu") (roundrect_rratio 0) (chamfer_ratio 0.45) (chamfer bottom_left) (uuid "u"))"#;
+        let arena = Arena::new();
+        let pad = arena.parse(pad).unwrap().as_list().unwrap();
+        assert_eq!(tag(&pad[net_anchor(pad)]), Some("chamfer"));
+    }
+
+    /// KiCad saves a footprint's zones in the order of their corners on the
+    /// board, so turning the footprint around swaps two zones side by side.
+    #[test]
+    fn zones_are_in_the_order_of_where_they_land() {
+        let zone = |name: &str, x: i32| {
+            format!(
+                r#"(zone (layer "F.Cu") (name "{name}") (polygon (pts (xy {x} -1) (xy {} -1) (xy {} 1) (xy {x} 1))))"#,
+                x + 1,
+                x + 1
+            )
+        };
+        let library = LibFootprint::parse(format!(
+            r#"(footprint "X" (version {FORMAT_VERSION}) (generator "pcbnew") (layer "F.Cu") {} {})"#,
+            zone("left", -3),
+            zone("right", 2)
+        ))
+        .unwrap();
+        let view = FootprintView {
+            fpid: "lib:X".to_string(),
+            ..Default::default()
+        };
+        let order = |rotation: f64| {
+            let pose = Pose {
+                x: nm(10.0),
+                y: nm(10.0),
+                rotation,
+                back: false,
+            };
+            let text = instantiate(&library, "X", &view, "f", pose, false, None).unwrap();
+            text.find("\"left\"").unwrap() < text.find("\"right\"").unwrap()
+        };
+        assert!(order(0.0), "as the library has them");
+        assert!(!order(180.0), "the right zone is now the one further left");
+    }
+
+    /// A group names its members by UUID, and placing a footprint gives each
+    /// of them a new one. The group on the board holds the same items, and a
+    /// group left with none is not written, as KiCad writes none.
+    #[test]
+    fn a_group_holds_what_its_members_became() {
+        let line = |layer: &str, uuid: &str| {
+            format!(
+                r#"(fp_line (start 0 0) (end 1 0) (stroke (width 0.1) (type solid)) (layer "{layer}") (uuid "{uuid}"))"#
+            )
+        };
+        let library = LibFootprint::parse(format!(
+            r#"(footprint "X" (version {FORMAT_VERSION}) (generator "pcbnew") (layer "F.Cu") {} {} {}
+                (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (uuid "00000000-0000-0000-0000-00000000000c"))
+                (group "silk" (uuid "00000000-0000-0000-0000-0000000000e1") (locked yes)
+                    (members "00000000-0000-0000-0000-00000000000b" "00000000-0000-0000-0000-00000000000a" "00000000-0000-0000-0000-0000000000ff"))
+                (group "copper" (uuid "00000000-0000-0000-0000-0000000000e2")
+                    (members "00000000-0000-0000-0000-00000000000c" "00000000-0000-0000-0000-0000000000e1"))
+                (group "gone" (uuid "00000000-0000-0000-0000-0000000000e3")
+                    (members "00000000-0000-0000-0000-0000000000ff")))"#,
+            line("F.SilkS", "00000000-0000-0000-0000-00000000000a"),
+            line("F.SilkS", "00000000-0000-0000-0000-00000000000b"),
+            line("F.Fab", "00000000-0000-0000-0000-00000000000d"),
+        ))
+        .unwrap();
+        let view = FootprintView {
+            fpid: "lib:X".to_string(),
+            ..Default::default()
+        };
+        let text = instantiate(&library, "X", &view, "f", Pose::default(), false, None).unwrap();
+        assert!(!text.contains("00000000-0000-0000-0000"), "{text}");
+
+        let arena = Arena::new();
+        let root = arena.parse(&text).unwrap();
+        let items = root.as_list().unwrap();
+        let uuids = |kind: &str, layer: &str| -> Vec<&str> {
+            let on = |item: &&Node<'_>| {
+                let list = item.as_list().unwrap_or_default();
+                tag(item) == Some(kind) && child_text(list, "layer").is_none_or(|l| l == layer)
+            };
+            let mut uuids: Vec<&str> = items.iter().filter(on).filter_map(library_uuid).collect();
+            uuids.sort();
+            uuids
+        };
+        let groups: Vec<&[Node<'_>]> = items
+            .iter()
+            .filter(|item| tag(item) == Some("group"))
+            .filter_map(Node::as_list)
+            .collect();
+        let name = |group: &[Node<'_>]| group[1].as_atom().map(str::to_string);
+        // KiCad saves the group on copper before the one on silk alone.
+        let names: Vec<_> = groups.iter().map(|group| name(group)).collect();
+        assert_eq!(names, [Some("copper".into()), Some("silk".into())]);
+        let (copper, silk) = (groups[0], groups[1]);
+
+        assert_eq!(members(silk), uuids("fp_line", "F.SilkS"));
+        assert_eq!(child_text(silk, "locked"), Some("yes"));
+        let mut held = uuids("pad", "");
+        held.extend(child_text(silk, "uuid"));
+        held.sort();
+        assert_eq!(members(copper), held);
+    }
+
+    /// Two lands share a number and a centre. Whatever order the library and
+    /// the board list them in, each new pad takes the UUID of the old pad of
+    /// its own type.
+    #[test]
+    fn a_replacement_pairs_concentric_pads_by_what_they_are() {
+        let smd = r#"(pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu")"#;
+        let hole = r#"(pad "1" thru_hole circle (at 0 0) (size 2 2) (drill 1) (layers "*.Cu")"#;
+        let library = LibFootprint::parse(format!(
+            r#"(footprint "X" (version {FORMAT_VERSION}) (generator "pcbnew") (layer "F.Cu") {smd}) {hole}))"#
+        ))
+        .unwrap();
+        let board = format!(
+            r#"(kicad_pcb (version {FORMAT_VERSION}) (generator "pcbnew") (footprint "lib:X" (layer "F.Cu") (uuid "f") (at 5 5) {hole} (uuid "hole")) {smd} (uuid "smd"))))"#
+        );
+        let arena = Arena::new();
+        let placed = crate::sync::board::extract(arena.parse(&board).unwrap()).unwrap();
+        let donor = Donor {
+            src: &board,
+            footprint: &placed.footprints[0],
+        };
+        let view = FootprintView {
+            fpid: "lib:X".to_string(),
+            ..Default::default()
+        };
+        let pose = placed.footprints[0].pose;
+        let text = instantiate(&library, "X", &view, "f", pose, false, Some(&donor)).unwrap();
+        assert!(
+            text.contains(r#"(size 1 1) (layers "F.Cu") (uuid "smd")"#),
+            "{text}"
+        );
+        assert!(text.contains(r#"(layers "*.Cu") (uuid "hole")"#), "{text}");
+    }
+}

@@ -71,7 +71,8 @@
               ./crates/pcb-ipc2581-tools/fonts
               ./crates/pcb-ipc2581-tools/src/commands/html_template.html.jinja
               ./crates/pcb-ipc2581-tools/src/commands/style.css
-              ./crates/pcb-layout/src/scripts
+              ./crates/pcb-layout/src/sync/empty.kicad_pcb
+              ./crates/pcb-layout/src/sync/empty.kicad_pro
               ./crates/pcb-step/fonts
               ./lib/pcb.toml
               ./lib/std
