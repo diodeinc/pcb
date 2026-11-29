@@ -8,6 +8,10 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+### Added
+
+- `pcb ipc board-array create --auto` declares each side's serial blank on a `DOCUMENT` layer (`Board_Array_Marking_Top`, `Board_Array_Marking_Bottom`) in a `Set` tagged `diode.marking_area="serial_data_matrix"`, with the symbol (`ecc200_12x36`) and module size it is sized for, so marking tooling can find it.
+
 ### Changed
 
 - `pcb ipc gerber` and `pcb gerber normalize`/`compare` print a warning for source geometry an exported or compared layer does not carry.

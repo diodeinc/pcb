@@ -41,7 +41,9 @@ pub use analysis::{
 };
 pub use attributes::{
     ARRAY_SEPARATION_ATTRIBUTE_NAME, ARRAY_SEPARATION_MOUSE_BITE_VALUE,
-    COPPER_BALANCE_ATTRIBUTE_NAME, CopperBalanceKind,
+    COPPER_BALANCE_ATTRIBUTE_NAME, CopperBalanceKind, MARKING_AREA_ATTRIBUTE_NAME,
+    MARKING_AREA_MODULE_ATTRIBUTE_NAME, MARKING_AREA_SERIAL_DATA_MATRIX_VALUE,
+    MARKING_AREA_SYMBOL_ATTRIBUTE_NAME,
 };
 pub use balancing_region::{
     BalancingRegionOptions, BoardArrayBalancingInput, BoardArrayBalancingResult,
