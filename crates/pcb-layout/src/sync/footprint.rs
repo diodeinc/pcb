@@ -953,7 +953,6 @@ pub fn instantiate(
     for item in items.iter().filter(|item| tag(item) == Some("pad")) {
         let list = item.as_list().unwrap_or_default();
         let number = list.get(1).and_then(Node::as_atom).unwrap_or("");
-        let nth = pads.iter().filter(|pad| pad.number == number).count();
         let at = child_numbers(list, "at");
         pads.push(NewPad {
             list,
@@ -962,9 +961,10 @@ pub fn instantiate(
                 at.first().copied().unwrap_or(0.0),
                 at.get(1).copied().unwrap_or(0.0),
             ),
-            uuid: child_uuid(uuid, "pad", &format!("{number}/{nth}")),
+            uuid: String::new(),
         });
     }
+    let mut inherited = BTreeSet::new();
     if let Some(donor) = donor {
         let mut pairs = Vec::new();
         for (i, old) in donor.footprint.pads.iter().enumerate() {
@@ -985,17 +985,27 @@ pub fn instantiate(
             }
         }
         pairs.sort();
-        let (mut used_old, mut used_new) = (BTreeSet::new(), BTreeSet::new());
+        let mut used_old = BTreeSet::new();
         for (.., i, j) in pairs {
             let old_uuid = child_text(donor.footprint.pads[i].items, "uuid");
             if let Some(old_uuid) =
-                old_uuid.filter(|_| !used_old.contains(&i) && !used_new.contains(&j))
+                old_uuid.filter(|_| !used_old.contains(&i) && !inherited.contains(&j))
             {
                 used_old.insert(i);
-                used_new.insert(j);
+                inherited.insert(j);
                 pads[j].uuid = old_uuid.to_string();
             }
         }
+    }
+    // A pad that replaces none gets the first UUID of its number that no pad
+    // has: one a pad of the replaced footprint had may be taken already.
+    let mut taken: BTreeSet<String> = pads.iter().map(|pad| pad.uuid.clone()).collect();
+    for index in (0..pads.len()).filter(|index| !inherited.contains(index)) {
+        let number = pads[index].number;
+        let mut ids = (0..).map(|nth| child_uuid(uuid, "pad", &format!("{number}/{nth}")));
+        let free = ids.find(|id| !taken.contains(id)).unwrap_or_default();
+        taken.insert(free.clone());
+        pads[index].uuid = free;
     }
     // What a group can hold, by its UUID in the library: its UUID on the
     // board and the layers it is on.
@@ -1424,15 +1434,14 @@ impl Placer<'_> {
                     .collect();
                 format!("({})", parts?.join(" "))
             }
-            "chamfers" if back => {
-                let parts = list.iter().map(|part| match part.as_sym() {
-                    Some("top_left") => "bottom_left",
-                    Some("top_right") => "bottom_right",
-                    Some("bottom_left") => "top_left",
-                    Some("bottom_right") => "top_right",
-                    _ => self.raw(part),
-                });
-                format!("({})", parts.collect::<Vec<_>>().join(" "))
+            "chamfer" if back => {
+                // Mirrored top to bottom, in the order KiCad names corners.
+                let corners = ["top_left", "top_right", "bottom_left", "bottom_right"];
+                let has = |corner: &str| list[1..].iter().any(|part| part.as_sym() == Some(corner));
+                let mirrored = [2, 3, 0, 1].map(|from| has(corners[from]));
+                let kept = corners.iter().zip(mirrored).filter(|(_, kept)| *kept);
+                let names: Vec<&str> = kept.map(|(corner, _)| *corner).collect();
+                format!("(chamfer {})", names.join(" "))
             }
             "fp_arc" | "gr_arc" | "arc" if back => {
                 // Mirroring reverses an arc's direction, so its ends swap.
@@ -2030,6 +2039,84 @@ mod tests {
         };
         assert!(order(0.0), "as the library has them");
         assert!(!order(180.0), "the right zone is now the one further left");
+    }
+
+    /// The library gains a second pad `1` ahead of the one the board has. The
+    /// pad the board has keeps its UUID, and the new pad gets one of its own.
+    #[test]
+    fn a_pad_added_ahead_of_its_namesake_gets_its_own_uuid() {
+        let pad = |x: i32| format!(r#"(pad "1" smd rect (at {x} 0) (size 1 1) (layers "F.Cu"))"#);
+        let library = |pads: String| {
+            let head = format!(r#"(footprint "X" (version {FORMAT_VERSION}) (generator "pcbnew")"#);
+            LibFootprint::parse(format!(r#"{head} (layer "F.Cu") {pads})"#)).unwrap()
+        };
+        let view = FootprintView {
+            fpid: "lib:X".to_string(),
+            ..Default::default()
+        };
+        let uuids = |text: &str| -> Vec<(String, String)> {
+            let arena = Arena::new();
+            let root = arena.parse(text).unwrap();
+            let pads = root.as_list().unwrap().iter();
+            pads.filter(|item| tag(item) == Some("pad"))
+                .map(|pad| {
+                    let list = pad.as_list().unwrap();
+                    let at = child_numbers(list, "at")[0];
+                    (mm(nm(at)), child_text(list, "uuid").unwrap().to_string())
+                })
+                .collect()
+        };
+        let pose = Pose::default();
+        let old = instantiate(&library(pad(2)), "X", &view, "f", pose, false, None).unwrap();
+        let kept = uuids(&old)[0].1.clone();
+
+        let arena = Arena::new();
+        let src = format!("(kicad_pcb (version {FORMAT_VERSION}) {old})");
+        let board = super::super::board::extract(arena.parse(&src).unwrap()).unwrap();
+        let donor = Donor {
+            src: &src,
+            footprint: &board.footprints[0],
+        };
+        let wider = library(format!("{} {}", pad(0), pad(2)));
+        let new = instantiate(&wider, "X", &view, "f", pose, false, Some(&donor)).unwrap();
+        let new = uuids(&new);
+        assert_eq!(new[1], ("2".to_string(), kept.clone()));
+        assert_eq!(new[0].0, "0");
+        assert_ne!(new[0].1, kept);
+    }
+
+    /// Flipping a footprint to the back mirrors each pad top to bottom, so
+    /// the corners it has chamfered are the other two: what pcbnew writes
+    /// for `L_Bourns_SDR0604` and its `(chamfer top_left top_right)`.
+    #[test]
+    fn a_pad_on_the_back_has_its_other_corners_chamfered() {
+        let library = LibFootprint::parse(format!(
+            r#"(footprint "X" (version {FORMAT_VERSION}) (generator "pcbnew") (layer "F.Cu")
+                (pad "1" smd roundrect (at 0 -2) (size 1 1) (layers "F.Cu") (roundrect_rratio 0) (chamfer_ratio 0.2) (chamfer top_left top_right))
+                (pad "2" smd roundrect (at 0 2) (size 1 1) (layers "F.Cu") (roundrect_rratio 0) (chamfer_ratio 0.2) (chamfer top_left bottom_right)))"#
+        ))
+        .unwrap();
+        let view = FootprintView {
+            fpid: "lib:X".to_string(),
+            ..Default::default()
+        };
+        let placed = |back: bool| {
+            let pose = Pose {
+                back,
+                ..Default::default()
+            };
+            instantiate(&library, "X", &view, "f", pose, false, None).unwrap()
+        };
+        let front = placed(false);
+        assert!(front.contains("(chamfer top_left top_right)"), "{front}");
+        assert!(front.contains("(chamfer top_left bottom_right)"), "{front}");
+        let back = placed(true);
+        assert!(
+            back.contains("(chamfer bottom_left bottom_right)"),
+            "{back}"
+        );
+        // KiCad names the corners in one order: top before bottom.
+        assert!(back.contains("(chamfer top_right bottom_left)"), "{back}");
     }
 
     /// A group names its members by UUID, and placing a footprint gives each

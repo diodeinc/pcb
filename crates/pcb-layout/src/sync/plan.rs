@@ -229,7 +229,8 @@ fn place<'v>(
 
     // A new module with a layout of its own starts from that layout, unless a
     // module around it does. A module some of whose footprints are already on
-    // the board is never moved as a block, so it does not qualify.
+    // the board, its own or those of a module inside it, is never moved as a
+    // block, so it does not qualify.
     let mut seeded: Vec<(&str, &String)> = Vec::new();
     for group in added_groups {
         let Some(text) = view.groups[*group]
@@ -239,13 +240,8 @@ fn place<'v>(
         else {
             continue;
         };
-        let direct = view
-            .footprints
-            .keys()
-            .filter(|path| view.group_of(path) == Some(group));
-        let all_new = direct
-            .into_iter()
-            .all(|path| added.contains(&path.as_str()));
+        let mut inside = view.footprints.keys().filter(|path| within(group, path));
+        let all_new = inside.all(|path| added.contains(&path.as_str()));
         if all_new && !seeded.iter().any(|(outer, _)| within(outer, group)) {
             seeded.push((group, text));
         }

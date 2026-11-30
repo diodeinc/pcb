@@ -363,6 +363,41 @@ fn a_module_layout_seeds_each_new_instance() -> Result<()> {
     Ok(())
 }
 
+/// A designer ungroups a module in KiCad, which leaves its footprints and
+/// routing where they are, and deletes one of its footprints. Sync puts the
+/// footprint back and makes the group again around what is there; it does
+/// not lay the module's routing out a second time.
+#[test]
+fn a_group_made_again_does_not_copy_its_layout_again() -> Result<()> {
+    let temp = fixture("complex")?;
+    let pcb = layout(temp.path(), "Board")?.pcb_file;
+    let board = fs::read_to_string(&pcb)?;
+    let one = |kind: &str, has: &str| {
+        let found = items(&board, &[kind]);
+        let mut found = found.into_iter().filter(|item| item.contains(has));
+        found.next().filter(|_| found.next().is_none())
+    };
+    let group = one("group", "(group \"M1\"").expect("the group of M1");
+    let footprint = one("footprint", "\"M1.S1.R2.R\"").expect("the footprint of M1.S1.R2");
+    let edited = board.replace(&group, "").replace(&footprint, "");
+
+    let schematic = schematic(temp.path(), "Board")?;
+    let (ops, text) = plan(&schematic, &edited, pcb.parent().unwrap())?;
+    let kinds: Vec<&str> = ops.lines().filter_map(|op| op.split(' ').next()).collect();
+    assert_eq!(kinds, ["FP_ADD", "GR_ADD"], "{ops}");
+    assert_eq!(tracks(&text).len(), tracks(&board).len());
+    let zones = |board: &str| items(board, &["zone"]).len();
+    assert_eq!(zones(&text), zones(&board));
+    assert!(footprint_at(&text, "M1.S1.R1.R") == footprint_at(&board, "M1.S1.R1.R"));
+    Ok(())
+}
+
+/// Where the footprint of the component at `path` is.
+fn footprint_at(board: &str, path: &str) -> Option<String> {
+    let mut placed = footprints(board).into_values();
+    placed.find(|p| p.path == path).map(|p| p.placement)
+}
+
 /// Each new instance of a module is placed as one block with the routing and
 /// zones copied for it, so two instances keep clear of each other's copper.
 #[test]
