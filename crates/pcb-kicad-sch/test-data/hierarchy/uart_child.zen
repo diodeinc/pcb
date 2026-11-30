@@ -1,0 +1,11 @@
+"""Linked child whose only port is an interface."""
+
+load("@stdlib/interfaces.zen", "Uart")
+
+Project(name="UartChild", path="kicad", layout=False)
+
+Resistor = Module("@stdlib/generics/Resistor.zen")
+
+UART = io("UART", Uart)
+
+Resistor(name="R1", value="1kohms", package="0402", P1=UART.TX, P2=UART.RX)

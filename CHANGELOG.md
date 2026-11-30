@@ -8,6 +8,10 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+### Fixed
+
+- `pcb apply schematic` no longer adds scalar sheet pins for interface ports a bus-alias sheet pin already carries, which shorted nets on stacked sheets.
+
 ## [0.4.106] - 2026-11-29
 
 ### Added

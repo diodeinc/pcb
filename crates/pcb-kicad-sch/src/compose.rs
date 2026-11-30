@@ -1055,6 +1055,8 @@ fn sync_generated_sheet_pins(
                     || bus_member_names(&pin.name, &aliases).is_some()
             });
         sheet.pins = kept;
+        // Members are named after the net (`UART_TX`), as alias members
+        // are, or after the port (`UART.TX`).
         let bus_members = sheet
             .pins
             .iter()
@@ -1076,6 +1078,7 @@ fn sync_generated_sheet_pins(
             let id = pin_id(port_name);
             if globally_named.contains(net_name)
                 || !connected_nets.contains(net_name)
+                || bus_members.contains(net_name)
                 || bus_members.contains(port_name)
                 || sheet
                     .pins

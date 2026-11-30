@@ -1,0 +1,13 @@
+"""A child module whose interface port the schematic carries on one bus sheet pin."""
+
+load("@stdlib/interfaces.zen", "Uart")
+
+Project(name="RootWithBus", path="kicad", layout=False)
+
+UartChild = Module("uart_child.zen")
+Resistor = Module("@stdlib/generics/Resistor.zen")
+
+UART = Uart("UART")
+
+UartChild(name="CHILD", UART=UART)
+Resistor(name="R2", value="2kohms", package="0402", P1=UART.TX, P2=UART.RX)
