@@ -12,8 +12,8 @@
 //! [`plan`] is pure and [`render`] only edits spans, so a board that is in
 //! sync has an empty plan and its text is returned unchanged. Nothing here
 //! needs KiCad to run, except `kicad-cli` to save in the KiCad 10 format a
-//! board from an older KiCad, or a library footprint or module layout that
-//! neither KiCad 9 nor KiCad 10 wrote.
+//! board from an older KiCad, or a module layout that neither KiCad 9 nor
+//! KiCad 10 wrote. Library footprints of any KiCad are read here.
 
 mod board;
 mod footprint;
@@ -21,6 +21,7 @@ mod fragment;
 mod hierplace;
 mod plan;
 mod render;
+mod saved;
 mod view;
 
 use anyhow::{Context, Result};
@@ -28,7 +29,7 @@ use pcb_sch::Schematic;
 use pcb_sexpr::Arena;
 use std::path::Path;
 
-pub use board::{FORMAT_VERSION, current, saved_by_kicad};
+pub use board::{FORMAT_VERSION, current, format_version, saved_by_kicad};
 pub use plan::{Diagnostic, Op, PlanOptions};
 
 use fragment::Fragments;

@@ -349,6 +349,10 @@ fn repair_net_names(
 
 /// Check the checked-in KiCad layout against the schematic using a semantic effective-netlist
 /// comparison. This is intentionally read-only and ignores byte-level KiCad serialization churn.
+///
+/// When that comparison finds nothing, the sync itself is asked what it would change, and
+/// anything it would is reported as a warning: a layout is in sync when a sync leaves it alone.
+/// A board from an older KiCad is one a sync upgrades first, which a check does not do.
 pub fn check_layout_sync(
     schematic: &Schematic,
     diagnostics: &mut pcb_zen_core::Diagnostics,
@@ -380,6 +384,31 @@ pub fn check_layout_sync(
     let (actual, extraction_diagnostics) = layout_effective_netlist(board, &expected)?;
     let mut semantic_diffs = extraction_diagnostics;
     semantic_diffs.extend(diff_effective_netlists(&expected, &actual));
+
+    if semantic_diffs.is_empty()
+        && sync::format_version(&board_content) == Some(sync::FORMAT_VERSION)
+    {
+        let options = sync::PlanOptions {
+            sync_footprints: false,
+        };
+        let pending = match sync::sync(schematic, &board_content, &layout_dir, options) {
+            Ok(outcome) if outcome.ops.is_empty() => None,
+            Ok(outcome) => Some(format!(
+                "Layout sync would change the layout in {} place(s), starting with `{}`; run `pcb layout` to apply",
+                outcome.ops.len(),
+                outcome.ops[0]
+            )),
+            Err(error) => Some(format!("Layout sync cannot be planned: {error:#}")),
+        };
+        diagnostics.diagnostics.extend(pending.map(|message| {
+            Diagnostic::categorized(
+                &diagnostics_pcb_path,
+                &message,
+                "layout.sync.pending",
+                EvalSeverity::Warning,
+            )
+        }));
+    }
 
     for diff in semantic_diffs {
         diagnostics.diagnostics.push(Diagnostic::categorized(

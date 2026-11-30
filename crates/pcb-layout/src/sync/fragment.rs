@@ -206,25 +206,30 @@ fn from_kicad_9(text: &str) -> Result<Option<String>> {
                     set(&mut edits, part, String::new());
                 }
             }
-            let fill = child(list, "fill")?;
-            let settings = fill.as_list()?;
-            if child(settings, "island_removal_mode").is_none() {
-                // It goes before how small an island may be and how the zone is hatched.
-                let later = |part: &Node<'_>| {
-                    tag(part)
-                        .is_some_and(|tag| tag == "island_area_min" || tag.starts_with("hatch_"))
-                };
-                let at = settings.iter().rev().find(|part| !later(part))?.span().end;
-                edits.push(Edit {
-                    span: Span::new(at, at),
-                    text: " (island_removal_mode 0)".to_string(),
-                });
-            }
+            edits.extend(island_removal(child(list, "fill")?));
         }
         Some(())
     };
     let known = items[1..].iter().all(|item| convert(item).is_some());
     Ok(known.then(|| apply(text, edits)))
+}
+
+/// The edit that makes a zone's `(fill ...)` say how the zone removes
+/// islands, which KiCad 10 says of every zone: always, unless told.
+fn island_removal(fill: &Node<'_>) -> Option<Edit> {
+    let settings = fill.as_list()?;
+    if child(settings, "island_removal_mode").is_some() {
+        return None;
+    }
+    // It goes before how small an island may be and how the zone is hatched.
+    let later = |part: &Node<'_>| {
+        tag(part).is_some_and(|tag| tag == "island_area_min" || tag.starts_with("hatch_"))
+    };
+    let at = settings.iter().rev().find(|part| !later(part))?.span().end;
+    Some(Edit {
+        span: Span::new(at, at),
+        text: " (island_removal_mode 0)".to_string(),
+    })
 }
 
 /// The index of the fragment's footprint for the component at `relative` path

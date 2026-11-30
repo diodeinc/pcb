@@ -15,7 +15,7 @@ use std::path::Path;
 
 use super::board::{Alignment, Board, Footprint, align, child, extract};
 use super::footprint::{
-    Donor, EmbeddedFile, Frame, LibFootprint, Library, Models, Pose, attr_flags, bbox,
+    Donor, EmbeddedFile, Frame, LibFootprint, Library, Models, Pose, Spot, attr_flags, bbox,
     embedded_file, embedded_names, footprint_uuid, group_uuid, instantiate, outline_bbox,
     same_file,
 };
@@ -441,6 +441,13 @@ pub fn plan(
     let alignment = align(view, board);
     let mut ops = Vec::new();
     let mut diagnostics = Vec::new();
+    // The layers the board has, which a new footprint's zones keep to.
+    let board_layers = child(board.items, "layers").and_then(|layers| layers.as_list());
+    let board_layers: BTreeSet<&str> = board_layers
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|layer| layer.as_list()?.get(1)?.as_atom())
+        .collect();
     let reference =
         |footprint: &Footprint<'_>| footprint.text("Reference").unwrap_or("?").to_string();
 
@@ -501,16 +508,14 @@ pub fn plan(
             src,
             footprint: placed,
         };
-        let text = instantiate(
-            library,
-            path,
-            wanted,
-            placed.uuid,
-            placed.pose,
-            placed.locked,
-            Some(&donor),
-        )
-        .with_context(|| format!("footprint {} for {path}", wanted.fpid))?;
+        let spot = Spot {
+            uuid: placed.uuid,
+            pose: placed.pose,
+            locked: placed.locked,
+            board_layers: Some(&board_layers),
+        };
+        let text = instantiate(library, path, wanted, spot, Some(&donor))
+            .with_context(|| format!("footprint {} for {path}", wanted.fpid))?;
         if !changed
             && same_text(
                 &text,
@@ -570,16 +575,14 @@ pub fn plan(
             .remove(path)
             .context("footprint is placed")?;
         let uuid = footprint_uuid(path, &wanted.fpid);
-        let text = instantiate(
-            &library[&wanted.fpid],
-            path,
-            wanted,
-            &uuid,
+        let spot = Spot {
+            uuid: &uuid,
             pose,
             locked,
-            None,
-        )
-        .with_context(|| format!("footprint {} for {path}", wanted.fpid))?;
+            board_layers: Some(&board_layers),
+        };
+        let text = instantiate(&library[&wanted.fpid], path, wanted, spot, None)
+            .with_context(|| format!("footprint {} for {path}", wanted.fpid))?;
         ops.push(Op::AddFootprint {
             path: path.to_string(),
             uuid,

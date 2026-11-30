@@ -267,6 +267,29 @@ fn check_errors(schematic: &Schematic) -> Result<Vec<String>> {
         .collect())
 }
 
+/// A layout is in sync when a sync leaves it alone. The netlists of a board
+/// that lost a module's group still compare equal, so `--check` asks the
+/// sync what it would change and reports that.
+#[test]
+fn check_reports_what_a_sync_would_change() -> Result<()> {
+    let temp = fixture("simple")?;
+    let pcb = layout(temp.path(), "MyBoard")?.pcb_file;
+    let schematic = schematic(temp.path(), "MyBoard")?;
+    assert_eq!(check_errors(&schematic)?, Vec::<String>::new());
+
+    let synced = fs::read_to_string(&pcb)?;
+    let group = regex::Regex::new(r#"(?s)\t\(group "BMI270".*?\n\t\)\n"#).unwrap();
+    let drifted = group.replace(&synced, "").into_owned();
+    fs::write(&pcb, &drifted)?;
+    let reported = check_errors(&schematic)?;
+    assert!(
+        reported.len() == 1 && reported[0].contains("starting with `GR_ADD path=BMI270"),
+        "{reported:?}"
+    );
+    assert_eq!(fs::read_to_string(&pcb)?, drifted, "a check writes nothing");
+    Ok(())
+}
+
 /// A pad the netlist no longer connects loses its net, so `--check` passes
 /// after a sync.
 #[test]
