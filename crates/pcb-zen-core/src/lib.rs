@@ -2,10 +2,11 @@
 #[macro_use(eprintln)]
 extern crate anstream;
 
+#[cfg(feature = "native")]
+use std::{collections::HashMap, sync::RwLock};
 use std::{
-    collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, RwLock},
+    sync::Arc,
 };
 
 use semver::Version;

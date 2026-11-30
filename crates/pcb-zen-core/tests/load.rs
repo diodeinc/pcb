@@ -163,3 +163,32 @@ fn module_attr_access_preserves_deprecation_warning() {
         "expected deprecation warning from Module().attr access, got: {warning_bodies:?}"
     );
 }
+
+#[test]
+fn loaded_and_introspected_modules_preserve_prelude_exports() {
+    let mut files = crate::common::stdlib_test_files();
+    files.insert("helpers.zen".to_string(), "VERSION = 1\n".to_string());
+    files.insert(
+        "test.zen".to_string(),
+        r#"
+            load("helpers.zen", "Power", "VERSION")
+            G = Module("helpers.zen").Ground
+            check(VERSION == 1, "expected VERSION == 1")
+            vcc = Power("VCC")
+            gnd = G("GND")
+        "#
+        .to_string(),
+    );
+
+    let file_provider: std::sync::Arc<dyn pcb_zen_core::FileProvider> =
+        std::sync::Arc::new(crate::common::InMemoryFileProvider::new(files));
+    let result = pcb_zen_core::EvalContext::new(file_provider, crate::common::test_resolution())
+        .set_source_path(std::path::PathBuf::from("test.zen"))
+        .eval();
+
+    assert!(
+        !result.diagnostics.has_errors(),
+        "unexpected errors: {:?}",
+        result.diagnostics
+    );
+}

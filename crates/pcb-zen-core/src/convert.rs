@@ -16,7 +16,7 @@ use itertools::Itertools;
 use pcb_sch::physical::PhysicalValue;
 use pcb_sch::position::{MirrorAxis, Position};
 use pcb_sch::{AttributeValue, Instance, InstanceKind, InstanceRef, ModuleRef, Net, Schematic};
-#[cfg(feature = "native")]
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
@@ -197,13 +197,13 @@ impl<'v> ModuleConverter<'v> {
         let convert_one = |(path, fm): &(&ModulePath, &FrozenModule)| {
             convert_module_standalone(path, &frozen_context(fm).module, &root_modref)
         };
-        #[cfg(feature = "native")]
+        #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
         let converted: anyhow::Result<Vec<_>> = if entries.len() >= 8 {
             entries.par_iter().map(convert_one).collect()
         } else {
             entries.iter().map(convert_one).collect()
         };
-        #[cfg(not(feature = "native"))]
+        #[cfg(not(all(feature = "native", not(target_arch = "wasm32"))))]
         let converted: anyhow::Result<Vec<_>> = entries.iter().map(convert_one).collect();
 
         let converted = match converted {

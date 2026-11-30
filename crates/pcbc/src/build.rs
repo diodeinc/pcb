@@ -157,47 +157,52 @@ impl BuildEvalState {
             spinner.set_message(format!("{file_name}: No output generated"));
         }
         spinner.finish();
-        finalize_build(
+        if finalize_diagnostics(
             &file_name,
-            &mut res,
+            &mut res.diagnostics,
             &passes,
             deny_warnings,
             has_errors,
             has_warnings,
-        );
+        ) {
+            res.schematic = None;
+        }
         res
     }
 }
 
-fn finalize_build(
+fn diagnostics_status(diagnostics: &Diagnostics, deny_warnings: bool) -> (bool, bool) {
+    let (mut warn, mut err) = (false, false);
+    for d in diagnostics.diagnostics.iter().filter(|d| !d.suppressed) {
+        warn |= d.severity == starlark::errors::EvalSeverity::Warning;
+        err |= d.severity == starlark::errors::EvalSeverity::Error;
+    }
+    (warn, err || (deny_warnings && warn))
+}
+
+fn finalize_diagnostics(
     file_name: &str,
-    res: &mut BuildResult,
+    diagnostics: &mut Diagnostics,
     passes: &[Box<dyn DiagnosticsPass>],
     deny_warnings: bool,
     has_errors: &mut bool,
     has_warnings: &mut bool,
-) {
+) -> bool {
     {
         let _span = info_span!("diagnostics_passes").entered();
-        res.diagnostics.apply_passes(passes);
+        diagnostics.apply_passes(passes);
     }
-
-    let (mut unsuppressed_warnings, mut unsuppressed_errors) = (false, false);
-    for d in res.diagnostics.diagnostics.iter().filter(|d| !d.suppressed) {
-        unsuppressed_warnings |= d.severity == starlark::errors::EvalSeverity::Warning;
-        unsuppressed_errors |= d.severity == starlark::errors::EvalSeverity::Error;
-    }
-    *has_warnings |= unsuppressed_warnings;
-
-    if unsuppressed_errors || (deny_warnings && unsuppressed_warnings) {
+    let (warn, failed) = diagnostics_status(diagnostics, deny_warnings);
+    *has_warnings |= warn;
+    if failed {
         *has_errors = true;
         eprintln!(
             "{} {}: Build failed",
             pcb_ui::icons::error(),
             file_name.with_style(Style::Red).bold()
         );
-        res.schematic = None;
     }
+    failed
 }
 
 fn resolve_root_schematic_project_path(eval_output: &pcb_zen_core::EvalOutput) -> Option<PathBuf> {
@@ -375,17 +380,26 @@ pub(crate) fn select_build_input(paths: &[PathBuf], has_config: bool) -> Result<
     })
 }
 
+fn print_component_count(file_name: &str, count: usize) {
+    eprintln!(
+        "{} {} ({count} components)",
+        pcb_ui::icons::success(),
+        file_name.with_style(Style::Green).bold()
+    );
+}
+
 pub fn print_build_success(file_name: &str, schematic: &Schematic) {
     let count = schematic
         .instances
         .values()
         .filter(|i| i.kind == pcb_sch::InstanceKind::Component)
         .count();
-    eprintln!(
-        "{} {} ({count} components)",
-        pcb_ui::icons::success(),
-        file_name.with_style(Style::Green).bold()
-    );
+    print_component_count(file_name, count);
+}
+
+enum TargetOutput {
+    Netlist(Result<String>),
+    Components(usize),
 }
 
 pub fn execute(args: BuildArgs) -> Result<()> {
@@ -408,104 +422,95 @@ pub fn execute(args: BuildArgs) -> Result<()> {
     let (mut has_errors, mut has_warnings) = (false, false);
     let mut diagnostics_report = BTreeMap::new();
     let mut fixable = HashSet::new();
+    let render: Vec<Box<dyn DiagnosticsPass>> = vec![Box::new(pcb_zen::diagnostics::RenderPass)];
+    let single_file = zen_files.len() <= 1;
 
-    let results: Vec<(&PathBuf, BuildResult)> = if zen_files.len() <= 1 {
-        zen_files
-            .iter()
-            .map(|p| {
-                let passes = create_diagnostics_passes(&args.suppress, &args.warn);
-                (
-                    p,
-                    eval_state.build(
-                        p,
-                        config_inputs.clone(),
-                        passes,
-                        deny_warnings,
-                        &mut has_errors,
-                        &mut has_warnings,
-                    ),
+    let run_one = |p: &PathBuf| {
+        let mut res = eval_state.eval_and_analyze(p, config_inputs.clone());
+        let passes = create_diagnostics_processing_passes(&args.suppress, &args.warn);
+        res.diagnostics.apply_passes(&passes);
+        if diagnostics_status(&res.diagnostics, deny_warnings).1 {
+            res.schematic = None;
+        }
+        let sch = res.schematic.take().or_else(|| {
+            args.netlist
+                .then(|| {
+                    res.eval_output
+                        .as_ref()?
+                        .to_schematic_with_diagnostics()
+                        .output
+                })
+                .flatten()
+        });
+        let output = sch.as_ref().map(|s| {
+            if args.netlist {
+                TargetOutput::Netlist(s.to_json())
+            } else {
+                TargetOutput::Components(
+                    s.instances
+                        .values()
+                        .filter(|i| i.kind == pcb_sch::InstanceKind::Component)
+                        .count(),
                 )
-            })
-            .collect()
-    } else {
-        let render: Vec<Box<dyn DiagnosticsPass>> =
-            vec![Box::new(pcb_zen::diagnostics::RenderPass)];
-        let mut results: Vec<_> = zen_files
-            .par_iter()
-            .map(|p| {
-                let mut res = eval_state.eval_and_analyze(p, config_inputs.clone());
-                let passes = create_diagnostics_processing_passes(&args.suppress, &args.warn);
-                res.diagnostics.apply_passes(&passes);
-                (p, res)
-            })
-            .collect();
-        for (p, res) in &mut results {
-            let name = p.file_name().unwrap().to_string_lossy();
-            finalize_build(
-                &name,
-                res,
+            }
+        });
+        let diagnostics = std::mem::take(&mut res.diagnostics);
+        if single_file {
+            std::mem::forget((res, sch));
+        }
+        (diagnostics, output)
+    };
+
+    for batch in zen_files.chunks(32) {
+        let batch_results: Vec<_> = if single_file {
+            batch.iter().map(run_one).collect()
+        } else {
+            batch.par_iter().map(run_one).collect()
+        };
+        for (zen_path, (mut diagnostics, output)) in batch.iter().zip(batch_results) {
+            let file_name = zen_path.file_name().unwrap().to_string_lossy();
+            finalize_diagnostics(
+                &file_name,
+                &mut diagnostics,
                 &render,
                 deny_warnings,
                 &mut has_errors,
                 &mut has_warnings,
             );
-        }
-        results
-    };
-
-    for (zen_path, build_result) in results {
-        let file_name = zen_path.file_name().unwrap().to_string_lossy();
-
-        fixable.extend(
-            build_result
-                .diagnostics
-                .iter()
-                .filter(|d| !d.suppressed)
-                .map(|d| d.innermost())
-                .filter(|d| !d.fix.is_empty())
-                .map(|d| (d.path.clone(), d.span)),
-        );
-
-        if args.diagnostics.is_some() {
-            let source_file = zen_path
-                .strip_prefix(&workspace_root)
-                .unwrap_or(zen_path)
-                .display()
-                .to_string();
-            let entries = pcb_zen_core::DiagnosticsReport::from_diagnostics(
-                &build_result.diagnostics,
-                &source_file,
-            )
-            .files
-            .remove(&source_file)
-            .unwrap_or_default();
-            diagnostics_report.insert(source_file, entries);
-        }
-
-        let schematic = build_result.schematic.or_else(|| {
-            build_result
-                .eval_output
-                .as_ref()
-                .filter(|_| args.netlist)?
-                .to_schematic_with_diagnostics()
-                .output
-        });
-        if let Some(schematic) = schematic {
-            if args.netlist {
-                match schematic.to_json() {
-                    Ok(json) => println!("{json}"),
-                    Err(e) => {
-                        eprintln!("Error serializing netlist to JSON: {e}");
-                        has_errors = true;
-                    }
-                }
-            } else {
-                print_build_success(&file_name, &schematic);
+            fixable.extend(
+                diagnostics
+                    .iter()
+                    .filter(|d| !d.suppressed)
+                    .map(|d| d.innermost())
+                    .filter(|d| !d.fix.is_empty())
+                    .map(|d| (d.path.clone(), d.span)),
+            );
+            if args.diagnostics.is_some() {
+                let source_file = zen_path
+                    .strip_prefix(&workspace_root)
+                    .unwrap_or(zen_path)
+                    .display()
+                    .to_string();
+                let entries =
+                    pcb_zen_core::DiagnosticsReport::from_diagnostics(&diagnostics, &source_file)
+                        .files
+                        .remove(&source_file)
+                        .unwrap_or_default();
+                diagnostics_report.insert(source_file, entries);
             }
-            std::mem::forget(schematic);
+            match output {
+                Some(TargetOutput::Netlist(Ok(json))) => println!("{json}"),
+                Some(TargetOutput::Netlist(Err(e))) => {
+                    eprintln!("Error serializing netlist to JSON: {e}");
+                    has_errors = true;
+                }
+                Some(TargetOutput::Components(count)) => print_component_count(&file_name, count),
+                None => {}
+            }
         }
-        std::mem::forget(build_result.eval_output);
-        std::mem::forget(build_result.diagnostics);
+    }
+    if single_file {
+        std::mem::forget(eval_state);
     }
 
     if let Some(output_path) = &args.diagnostics {
@@ -522,7 +527,6 @@ pub fn execute(args: BuildArgs) -> Result<()> {
     if !fixable.is_empty() {
         eprintln!("{} fixable with `pcb fix`", fixable.len());
     }
-    std::mem::forget(eval_state);
     anyhow::ensure!(!has_errors, "Build failed with errors");
     Ok(())
 }
