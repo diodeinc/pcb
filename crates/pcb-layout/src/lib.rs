@@ -351,6 +351,15 @@ fn embedded_file_payloads(
         .collect()
 }
 
+/// Whether two `(data ...)` payloads hold the same file. Equal text is the common case; otherwise
+/// decode both, since the same file can be compressed into different payloads.
+fn same_model_data(a: &str, b: &str) -> bool {
+    let decode = |data: &str| {
+        pcb_sexpr::kicad::decode_embedded_payload(data.trim_matches('|').as_bytes()).ok()
+    };
+    a == b || decode(a).is_some_and(|a| Some(a) == decode(b))
+}
+
 fn source_footprint_path(
     footprint: &str,
     package_roots: &BTreeMap<String, PathBuf>,
@@ -498,7 +507,7 @@ fn refresh_board_embedded_models(
             _ => {
                 for (name, model) in &source_models[&source_path] {
                     if let Some((existing, _)) = refreshed.get(name)
-                        && existing.data != model.data
+                        && !same_model_data(&existing.data, &model.data)
                     {
                         anyhow::bail!(
                             "Cannot synchronize embedded model `{name}`: source footprints {} and {} contain different payloads ({} and {})",
@@ -545,7 +554,7 @@ fn refresh_board_embedded_models(
             if let Some((model, replacer)) = refreshed.get(name)
                 && board_payloads
                     .get(name)
-                    .is_some_and(|board_file| board_file.data != model.data)
+                    .is_some_and(|board_file| !same_model_data(&board_file.data, &model.data))
             {
                 anyhow::bail!(
                     "Embedded model conflict: {replacer} takes its new footprint definition from the library, which changes embedded model `{name}`, but {label} keeps its board copy and uses the same model file. KiCad stores one model per filename, so {label} would end up with the new model on its old footprint. Move both footprints to one footprint version, or use a different STEP filename in the new version."
@@ -558,7 +567,7 @@ fn refresh_board_embedded_models(
         if let Some((name, _)) = stubs.iter().find(|(name, checksum)| {
             source_models[source_path].get(*name).is_some_and(|model| {
                 match board_payloads.get(*name) {
-                    Some(board_file) => board_file.data != model.data,
+                    Some(board_file) => !same_model_data(&board_file.data, &model.data),
                     None => model.checksum != **checksum,
                 }
             })
@@ -579,7 +588,7 @@ fn refresh_board_embedded_models(
         let Some((model, _)) = refreshed.get(name) else {
             continue;
         };
-        if board_file.data != model.data {
+        if !same_model_data(&board_file.data, &model.data) {
             info!(
                 "Refreshing embedded model {name}: {} -> {}",
                 board_file.checksum, model.checksum
