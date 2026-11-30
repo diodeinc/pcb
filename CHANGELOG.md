@@ -25,6 +25,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 - `pcb ipc dfm` reports each feature's Set number as it is in its own Step, not shifted by earlier Step occurrences.
 - IPC-2581 rendering keeps butt and square caps on strokes wider than the arc they follow, and PNG output no longer paints zero-width strokes.
 - IPC-2581 import warns about holes and slots on layers that cannot image them, skipped user-primitive text, and StepRepeats on non-panel Steps instead of dropping them silently.
+- `pcb layout` no longer warns `layout.sync.stale_footprint` for footprints whose embedded 3D model is unchanged but whose library file carries a KiCad 9 checksum.
 
 ## [0.4.106] - 2026-11-29
 

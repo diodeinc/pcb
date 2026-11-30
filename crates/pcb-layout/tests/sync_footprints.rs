@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use assert_fs::TempDir;
 use assert_fs::prelude::*;
+use base64::Engine;
 use pcb_kicad::footprint::embed_step_in_footprint;
 use pcb_layout::{LayoutOptions, process_layout};
 use pcb_sexpr::kicad::footprint::embedded_file_checksum;
@@ -251,6 +252,79 @@ fn sync_footprints_reloads_same_fpid_models_and_preserves_board_state() -> Resul
     assert!(reloaded_board.contains(&new_checksum));
     assert!(!reloaded_board.contains(&old_checksum));
 
+    Ok(())
+}
+
+/// A library footprint saved by KiCad 9 carries a SHA-256 checksum, while the board KiCad 10
+/// saves carries KiCad 10's own checksum for the same file. Only the payload tells them apart.
+#[test]
+fn kept_footprint_with_kicad9_checksum_is_not_stale() -> Result<()> {
+    let (temp, resolution) = prepare_simple_workspace()?;
+    let zen_file = temp.path().join("MyBoard.zen");
+    let footprint_file = temp.path().join("eda/BMI270.kicad_mod");
+    let source = std::fs::read_to_string(&footprint_file)?;
+    std::fs::write(
+        &footprint_file,
+        embed_step_in_footprint(&source, OLD_STEP, "BMI270.step")?,
+    )?;
+
+    let schematic = evaluate_board(&zen_file, resolution.clone())?;
+    let mut diagnostics = Diagnostics::default();
+    let layout = process_layout(&schematic, LayoutOptions::default(), &mut diagnostics)?
+        .context("initial layout was not generated")?;
+    let board = std::fs::read_to_string(&layout.pcb_file)?;
+
+    // Rewrite the library file as KiCad 9 would: a SHA-256 checksum, and the same payload
+    // wrapped at another width. Otherwise compressed, the payload holds the same file in
+    // different bytes, as another compressor would produce.
+    let resave_as_kicad9 = |step: &[u8], recompress: bool| -> Result<()> {
+        let embedded = embed_step_in_footprint(&source, step, "BMI270.step")?;
+        let checksum = embedded_file_checksum(step);
+        let start = embedded.find("(data |").context("missing data")? + "(data |".len();
+        let end = start + embedded[start..].find('|').context("unterminated data")?;
+        let payload: String = if !recompress {
+            embedded[start..end].split_whitespace().collect()
+        } else {
+            let mut encoder = zstd::Encoder::new(Vec::new(), 3)?;
+            encoder.include_checksum(true)?;
+            std::io::Write::write_all(&mut encoder, step)?;
+            base64::engine::general_purpose::STANDARD.encode(encoder.finish()?)
+        };
+        let rewrapped = payload
+            .as_bytes()
+            .chunks(20)
+            .map(|line| std::str::from_utf8(line).unwrap())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let resaved = format!("{}{rewrapped}{}", &embedded[..start], &embedded[end..]).replace(
+            &checksum,
+            &hex::encode(<sha2::Sha256 as sha2::Digest>::digest(step)),
+        );
+        std::fs::write(&footprint_file, resaved)?;
+        Ok(())
+    };
+    let stale = |diagnostics: &Diagnostics| {
+        diagnostics
+            .diagnostics
+            .iter()
+            .any(|d| d.body.contains("keeps its board copy"))
+    };
+
+    for recompress in [false, true] {
+        resave_as_kicad9(OLD_STEP, recompress)?;
+        let schematic = evaluate_board(&zen_file, resolution.clone())?;
+        let mut diagnostics = Diagnostics::default();
+        process_layout(&schematic, LayoutOptions::default(), &mut diagnostics)?;
+        assert!(!stale(&diagnostics), "{diagnostics:?}");
+        assert_eq!(std::fs::read_to_string(&layout.pcb_file)?, board);
+    }
+
+    // A real model change under a KiCad 9 checksum still warns.
+    resave_as_kicad9(NEW_STEP, false)?;
+    let schematic = evaluate_board(&zen_file, resolution)?;
+    let mut diagnostics = Diagnostics::default();
+    process_layout(&schematic, LayoutOptions::default(), &mut diagnostics)?;
+    assert!(stale(&diagnostics), "{diagnostics:?}");
     Ok(())
 }
 
