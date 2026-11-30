@@ -1,28 +1,40 @@
-use crate::lang::error::CategorizedDiagnostic;
-use crate::{Diagnostic, Diagnostics, DiagnosticsPass, SuppressedDiagnostics};
-use starlark::errors::EvalSeverity;
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
-/// A pass that filters out hidden diagnostics (containing "<hidden>")
+use starlark::errors::EvalSeverity;
+
+use crate::lang::error::CategorizedDiagnostic;
+use crate::{Diagnostic, Diagnostics, DiagnosticsPass, SuppressedDiagnostics};
+
+fn matches_kind(diag: &Diagnostic, pattern: &str) -> bool {
+    diag.innermost()
+        .downcast_error_ref::<CategorizedDiagnostic>()
+        .is_some_and(|c| {
+            c.kind == pattern
+                || c.kind
+                    .strip_prefix(pattern)
+                    .is_some_and(|rest| rest.starts_with('.'))
+        })
+}
+
 pub struct FilterHiddenPass;
 
 impl DiagnosticsPass for FilterHiddenPass {
     fn apply(&self, diagnostics: &mut Diagnostics) {
-        diagnostics.diagnostics.retain(|diag| {
-            // Filter out hidden diagnostics
-            !diag.body.contains("<hidden>")
-        });
+        diagnostics
+            .diagnostics
+            .retain(|d| !d.body.contains("<hidden>"));
     }
 }
 
-/// A pass that filters out diagnostics that are too noisy for LSP/editor display
 pub struct LspFilterPass {
-    _workspace_root: std::path::PathBuf,
+    _workspace_root: PathBuf,
 }
 
 impl LspFilterPass {
-    pub fn new(workspace_root: std::path::PathBuf) -> Self {
+    pub fn new(workspace_root: PathBuf) -> Self {
         Self {
             _workspace_root: workspace_root,
         }
@@ -33,9 +45,7 @@ impl DiagnosticsPass for LspFilterPass {
     fn apply(&self, _diagnostics: &mut Diagnostics) {}
 }
 
-/// Suppress diagnostics by kind or severity.
-/// Special patterns: "warnings", "errors" suppress by severity.
-/// Hierarchical matching: "electrical" matches "electrical.voltage_mismatch".
+/// Suppress diagnostics by kind or severity ("warnings", "errors", or hierarchical kind prefix).
 pub struct SuppressPass {
     patterns: Vec<String>,
 }
@@ -52,104 +62,67 @@ impl DiagnosticsPass for SuppressPass {
             diag.suppressed |= self.patterns.iter().any(|p| match p.as_str() {
                 "warnings" => matches!(diag.severity, EvalSeverity::Warning),
                 "errors" => matches!(diag.severity, EvalSeverity::Error),
-                _ => {
-                    // Check innermost diagnostic for categorization, since that's where
-                    // the kind is set (e.g., from warn(kind="test.match"))
-                    let innermost = diag.innermost();
-                    innermost
-                        .downcast_error_ref::<CategorizedDiagnostic>()
-                        .is_some_and(|c| c.kind == *p || c.kind.starts_with(&format!("{p}.")))
-                }
+                _ => matches_kind(diag, p),
             });
         }
     }
 }
 
-/// A pass that sorts diagnostics by key for deterministic output.
-/// Should be applied before rendering.
 pub struct SortPass;
 
 impl DiagnosticsPass for SortPass {
     fn apply(&self, diagnostics: &mut Diagnostics) {
-        diagnostics.diagnostics.sort_by(|a, b| a.cmp_key(b));
+        diagnostics.diagnostics.sort_by(Diagnostic::cmp_key);
     }
 }
 
-/// A pass that aggregates similar non-error diagnostics into a single representative diagnostic.
+/// Aggregates identical non-error diagnostics into one representative entry.
 pub struct AggregatePass;
 
 impl DiagnosticsPass for AggregatePass {
     fn apply(&self, diagnostics: &mut Diagnostics) {
-        let mut result = Vec::new();
-
+        let mut result: Vec<Diagnostic> = Vec::new();
         for diagnostic in &diagnostics.diagnostics {
-            if aggregate_severity_key(diagnostic.severity).is_none() {
+            if !matches!(
+                diagnostic.severity,
+                EvalSeverity::Warning | EvalSeverity::Advice
+            ) {
                 result.push(diagnostic.clone());
                 continue;
             }
-
             if let Some(existing) = result.iter_mut().find(|d| {
-                aggregate_severity_key(d.severity) == aggregate_severity_key(diagnostic.severity)
+                std::mem::discriminant(&d.severity) == std::mem::discriminant(&diagnostic.severity)
                     && d.same_identity(diagnostic)
             }) {
-                let suppressed = existing
+                let mut suppressed = existing
                     .downcast_error_ref::<SuppressedDiagnostics>()
                     .map(|s| s.suppressed.clone())
                     .unwrap_or_default();
-
-                let mut new_suppressed = suppressed;
-                new_suppressed.push(diagnostic.clone());
-
-                let suppressed_error = SuppressedDiagnostics {
-                    suppressed: new_suppressed,
-                };
-                existing.source_error = Some(Arc::new(suppressed_error.into()));
+                suppressed.push(diagnostic.clone());
+                existing.source_error = Some(Arc::new(SuppressedDiagnostics { suppressed }.into()));
             } else {
                 result.push(diagnostic.clone());
             }
         }
-
         diagnostics.diagnostics = result;
     }
 }
 
-fn aggregate_severity_key(severity: EvalSeverity) -> Option<u8> {
-    match severity {
-        EvalSeverity::Warning => Some(0),
-        EvalSeverity::Advice => Some(1),
-        EvalSeverity::Error | EvalSeverity::Disabled => None,
-    }
-}
-
-/// A pass that suppresses diagnostics based on inline `# suppress:` comments in source code.
-///
-/// Supports two modes:
-/// - End-of-line: `code()  # suppress: pattern` (suppresses that line only)
-/// - Standalone: `# suppress: pattern` on its own line (suppresses next line)
-///
-/// Checks all spans in the diagnostic tree (primary span and call stack) for matching patterns.
+/// Suppress diagnostics via inline `# suppress: pattern` comments (end-of-line or standalone line above).
+#[derive(Default)]
 pub struct CommentSuppressPass {
-    source_cache: std::cell::RefCell<SourceCache>,
+    source_cache: RefCell<SourceCache>,
 }
 
 impl CommentSuppressPass {
     pub fn new() -> Self {
-        Self {
-            source_cache: std::cell::RefCell::new(SourceCache::new()),
-        }
-    }
-}
-
-impl Default for CommentSuppressPass {
-    fn default() -> Self {
-        Self::new()
+        Self::default()
     }
 }
 
 impl DiagnosticsPass for CommentSuppressPass {
     fn apply(&self, diagnostics: &mut Diagnostics) {
         let mut cache = self.source_cache.borrow_mut();
-
         for diag in &mut diagnostics.diagnostics {
             if should_suppress_diagnostic(diag, &mut cache) {
                 diag.suppressed = true;
@@ -158,63 +131,51 @@ impl DiagnosticsPass for CommentSuppressPass {
     }
 }
 
-/// Source file cache to avoid repeated I/O
+#[derive(Default)]
 struct SourceCache {
     files: HashMap<String, Vec<String>>,
 }
 
 impl SourceCache {
-    fn new() -> Self {
-        Self {
-            files: HashMap::new(),
-        }
-    }
-
-    /// Get line content for a given path and line number (0-indexed)
     fn get_line(&mut self, path: &str, line_number: usize) -> Option<&str> {
-        let lines = self.files.entry(path.to_string()).or_insert_with(|| {
-            std::fs::read_to_string(path)
-                .ok()
-                .map(|content| content.lines().map(String::from).collect())
-                .unwrap_or_default()
-        });
-
-        lines.get(line_number).map(|s| s.as_str())
+        self.files
+            .entry(path.to_string())
+            .or_insert_with(|| {
+                std::fs::read_to_string(path)
+                    .ok()
+                    .map(|c| c.lines().map(String::from).collect())
+                    .unwrap_or_default()
+            })
+            .get(line_number)
+            .map(String::as_str)
     }
 }
 
-/// Check if a diagnostic should be suppressed based on inline comments
 fn should_suppress_diagnostic(diagnostic: &Diagnostic, cache: &mut SourceCache) -> bool {
-    // Walk entire diagnostic tree
     let mut current = Some(diagnostic);
     while let Some(diag) = current {
-        // Check primary span
         if let Some(span) = &diag.span
             && check_span_for_suppression(diag, cache, &diag.path, span.begin.line)
         {
             return true;
         }
-
-        // Check call stack frames
         if let Some(call_stack) = &diag.call_stack {
-            for frame in &call_stack.frames {
-                if let Some(loc) = &frame.location {
-                    let span = loc.resolve_span();
-                    if check_span_for_suppression(diag, cache, loc.file.filename(), span.begin.line)
-                    {
-                        return true;
-                    }
+            for loc in call_stack.frames.iter().filter_map(|f| f.location.as_ref()) {
+                if check_span_for_suppression(
+                    diag,
+                    cache,
+                    loc.file.filename(),
+                    loc.resolve_span().begin.line,
+                ) {
+                    return true;
                 }
             }
         }
-
         current = diag.child.as_deref();
     }
-
     false
 }
 
-/// Check if a span (and optionally its previous line) has a suppression comment
 fn check_span_for_suppression(
     diag: &Diagnostic,
     cache: &mut SourceCache,
@@ -222,93 +183,51 @@ fn check_span_for_suppression(
     line: usize,
 ) -> bool {
     let current = cache.get_line(path, line).map(str::to_owned);
-    let previous = line
-        .checked_sub(1)
-        .and_then(|previous| cache.get_line(path, previous));
+    let previous = line.checked_sub(1).and_then(|p| cache.get_line(path, p));
     lines_suppress(diag, current.as_deref(), previous)
 }
 
-/// Whether a `# suppress:` comment on line `line` (0-based) of `source`, or a standalone one on
-/// the line above it, matches `diagnostic`.
 pub(crate) fn source_suppresses(diagnostic: &Diagnostic, source: &str, line: usize) -> bool {
     let mut lines = source.lines();
-    let previous = line.checked_sub(1).and_then(|previous| lines.nth(previous));
-    let current = lines.next();
-    lines_suppress(diagnostic, current, previous)
+    let previous = line.checked_sub(1).and_then(|p| lines.nth(p));
+    lines_suppress(diagnostic, lines.next(), previous)
 }
 
-/// Check a line, and the line above it when that is a standalone comment, for suppression
-/// patterns that match the diagnostic
 fn lines_suppress(diag: &Diagnostic, line: Option<&str>, previous: Option<&str>) -> bool {
-    let matches = |line: &str| {
-        extract_suppress_patterns(line)
+    let matches = |l: &str| {
+        extract_suppress_patterns(l)
             .is_some_and(|patterns| patterns.iter().any(|p| matches_pattern(diag, p)))
     };
     line.is_some_and(matches)
-        || previous
-            .is_some_and(|previous| is_standalone_suppress_comment(previous) && matches(previous))
+        || previous.is_some_and(|p| p.trim_start().starts_with('#') && matches(p))
 }
 
-/// Check if a line contains only a standalone suppress comment (no code before the comment)
-fn is_standalone_suppress_comment(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    trimmed.starts_with('#') && trimmed.to_lowercase().contains("suppress:")
-}
-
-/// Extract suppression patterns from a source line
-fn extract_suppress_patterns(line: &str) -> Option<Vec<String>> {
-    let line_lower = line.to_lowercase();
-
-    // Find "suppress:" marker (with or without space after #)
-    let suppress_idx = line_lower
+fn extract_suppress_patterns(line: &str) -> Option<Vec<&str>> {
+    let lower = line.to_lowercase();
+    let (idx, len) = lower
         .find("# suppress:")
-        .or_else(|| line_lower.find("#suppress:"))?;
-
-    // Extract text after "suppress:" until end or next comment
-    let marker_len = if line_lower[suppress_idx..].starts_with("# suppress:") {
-        "# suppress:".len()
-    } else {
-        "#suppress:".len()
-    };
-
-    let pattern_text = line[suppress_idx + marker_len..].split('#').next()?.trim();
-
-    // Parse comma-separated patterns
-    let patterns: Vec<String> = pattern_text
+        .map(|i| (i, "# suppress:".len()))
+        .or_else(|| lower.find("#suppress:").map(|i| (i, "#suppress:".len())))?;
+    let patterns: Vec<&str> = line[idx + len..]
+        .split('#')
+        .next()?
         .split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(String::from)
         .collect();
-
     (!patterns.is_empty()).then_some(patterns)
 }
 
-/// Check if a pattern matches a diagnostic
 fn matches_pattern(diagnostic: &Diagnostic, pattern: &str) -> bool {
-    let pattern_lower = pattern.to_lowercase();
-
-    match pattern_lower.as_str() {
+    match pattern.to_lowercase().as_str() {
         "all" => true,
         "warnings" => matches!(diagnostic.severity, EvalSeverity::Warning),
         "errors" => matches!(diagnostic.severity, EvalSeverity::Error),
-        _ => {
-            // Check if diagnostic has a categorized kind
-            diagnostic
-                .innermost()
-                .downcast_error_ref::<CategorizedDiagnostic>()
-                .is_some_and(|c| c.kind == pattern || c.kind.starts_with(&format!("{pattern}.")))
-        }
+        _ => matches_kind(diagnostic, pattern),
     }
 }
 
-/// A pass that promotes diagnostics matching specified patterns from Advice to Warning severity.
-///
-/// This is useful for:
-/// - `-W style` in CLI to promote style hints to warnings (visible in output)
-/// - CI pipelines that want to enforce style conventions
-///
-/// Patterns work hierarchically: "style" matches "style.naming.io", "style.naming.config", etc.
+/// Promotes Advice diagnostics matching specified kind patterns to Warning.
 pub struct PromotePass {
     patterns: Vec<String>,
 }
@@ -322,59 +241,35 @@ impl PromotePass {
 impl DiagnosticsPass for PromotePass {
     fn apply(&self, diagnostics: &mut Diagnostics) {
         for diag in &mut diagnostics.diagnostics {
-            // Only promote Advice severity diagnostics
-            if !matches!(diag.severity, EvalSeverity::Advice) {
-                continue;
-            }
-
-            let should_promote = self.patterns.iter().any(|p| {
-                // Check innermost diagnostic for categorization
-                diag.innermost()
-                    .downcast_error_ref::<CategorizedDiagnostic>()
-                    .is_some_and(|c| c.kind == *p || c.kind.starts_with(&format!("{p}.")))
-            });
-
-            if should_promote {
+            if matches!(diag.severity, EvalSeverity::Advice)
+                && self.patterns.iter().any(|p| matches_kind(diag, p))
+            {
                 diag.severity = EvalSeverity::Warning;
             }
         }
     }
 }
 
-/// A pass that promotes all style-related diagnostics from Advice to Warning severity.
-///
-/// This is specifically for LSP use where we want style hints to be more visible.
-/// Style diagnostics have kinds starting with "style." (e.g., "style.naming.io").
+/// Promotes `style` Advice diagnostics to Warning (for LSP visibility).
 pub struct StylePromotePass;
 
 impl DiagnosticsPass for StylePromotePass {
     fn apply(&self, diagnostics: &mut Diagnostics) {
         for diag in &mut diagnostics.diagnostics {
-            // Only promote Advice severity diagnostics
-            if !matches!(diag.severity, EvalSeverity::Advice) {
-                continue;
-            }
-
-            let is_style = diag
-                .innermost()
-                .downcast_error_ref::<CategorizedDiagnostic>()
-                .is_some_and(|c| c.kind.starts_with("style.") || c.kind == "style");
-
-            if is_style {
+            if matches!(diag.severity, EvalSeverity::Advice) && matches_kind(diag, "style") {
                 diag.severity = EvalSeverity::Warning;
             }
         }
     }
 }
 
-/// A pass that exports diagnostics to JSON file
 pub struct JsonExportPass {
-    output_path: std::path::PathBuf,
+    output_path: PathBuf,
     source_file: String,
 }
 
 impl JsonExportPass {
-    pub fn new(output_path: std::path::PathBuf, source_file: String) -> Self {
+    pub fn new(output_path: PathBuf, source_file: String) -> Self {
         Self {
             output_path,
             source_file,
@@ -385,21 +280,16 @@ impl JsonExportPass {
 impl DiagnosticsPass for JsonExportPass {
     fn apply(&self, diagnostics: &mut Diagnostics) {
         let report = crate::DiagnosticsReport::from_diagnostics(diagnostics, &self.source_file);
-
-        let json = match serde_json::to_string_pretty(&report) {
-            Ok(json) => json,
-            Err(e) => {
-                eprintln!("Failed to serialize diagnostics: {}", e);
-                return;
+        match serde_json::to_string_pretty(&report) {
+            Ok(json) => {
+                if let Err(e) = std::fs::write(&self.output_path, &json) {
+                    eprintln!(
+                        "Failed to write diagnostics to {}: {e}",
+                        self.output_path.display()
+                    );
+                }
             }
-        };
-
-        if let Err(e) = std::fs::write(&self.output_path, &json) {
-            eprintln!(
-                "Failed to write diagnostics to {}: {}",
-                self.output_path.display(),
-                e
-            );
+            Err(e) => eprintln!("Failed to serialize diagnostics: {e}"),
         }
     }
 }

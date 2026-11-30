@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     fmt::Display,
     ops::{Deref, DerefMut},
     path::Path,
@@ -13,6 +14,8 @@ use starlark::{
     eval::CallStack,
 };
 
+use crate::lang::error::{CategorizedDiagnostic, SuppressedDiagnostics};
+
 /// Compact rendering parts for diagnostics that may not have source spans.
 #[derive(Debug, Clone)]
 pub struct CompactDiagnostic {
@@ -23,28 +26,21 @@ pub struct CompactDiagnostic {
 
 /// Extract the short kind (last segment) from a diagnostic, if it has one.
 pub fn diagnostic_kind_short(diagnostic: &Diagnostic) -> Option<String> {
-    use crate::lang::error::CategorizedDiagnostic;
     diagnostic
-        .source_error
-        .as_ref()
-        .and_then(|e| e.downcast_ref::<CategorizedDiagnostic>())
+        .downcast_error_ref::<CategorizedDiagnostic>()
         .map(|c| c.kind.rsplit('.').next().unwrap_or(&c.kind).to_string())
 }
 
 /// Extract the full diagnostic kind, if it has one.
 pub fn diagnostic_kind(diagnostic: &Diagnostic) -> Option<String> {
-    use crate::lang::error::{CategorizedDiagnostic, SuppressedDiagnostics};
-
-    let innermost = diagnostic.innermost();
-    innermost
-        .source_error
-        .as_ref()
-        .and_then(|e| e.downcast_ref::<CategorizedDiagnostic>())
+    diagnostic
+        .innermost()
+        .downcast_error_ref::<CategorizedDiagnostic>()
         .map(|c| c.kind.clone())
         .or_else(|| {
             diagnostic
                 .downcast_error_ref::<SuppressedDiagnostics>()
-                .and_then(|suppressed| suppressed.suppressed.first())
+                .and_then(|s| s.suppressed.first())
                 .and_then(diagnostic_kind)
         })
 }
@@ -52,12 +48,10 @@ pub fn diagnostic_kind(diagnostic: &Diagnostic) -> Option<String> {
 /// Prepare a diagnostic for compact, spanless-friendly rendering.
 pub fn compact_diagnostic(diagnostic: &Diagnostic) -> CompactDiagnostic {
     let mut lines = diagnostic.body.lines();
-    let first_line = lines.next().unwrap_or_default().to_string();
-    let extra_lines = lines.map(str::to_string).collect();
     CompactDiagnostic {
         kind_short: diagnostic_kind_short(diagnostic),
-        first_line,
-        extra_lines,
+        first_line: lines.next().unwrap_or_default().to_string(),
+        extra_lines: lines.map(str::to_string).collect(),
     }
 }
 
@@ -65,20 +59,21 @@ pub fn compact_diagnostic(diagnostic: &Diagnostic) -> CompactDiagnostic {
 pub fn diagnostic_headline(diagnostic: &Diagnostic) -> String {
     let parts = compact_diagnostic(diagnostic);
     match parts.kind_short {
-        Some(kind_short) => format!("[{}] {}", kind_short, parts.first_line),
+        Some(kind_short) => format!("[{kind_short}] {}", parts.first_line),
         None => parts.first_line,
     }
 }
 
 /// Format a diagnostic's location as `path[:span]` when available.
 pub fn diagnostic_location(diagnostic: &Diagnostic) -> Option<String> {
-    if diagnostic.path.is_empty() {
-        return None;
+    (!diagnostic.path.is_empty()).then(|| format_location(&diagnostic.path, diagnostic.span))
+}
+
+fn format_location(path: &str, span: Option<ResolvedSpan>) -> String {
+    match span {
+        Some(span) => format!("{path}:{span}"),
+        None => path.to_string(),
     }
-    Some(match &diagnostic.span {
-        Some(span) => format!("{}:{span}", diagnostic.path),
-        None => diagnostic.path.clone(),
-    })
 }
 
 /// Simplified severity enum for diagnostics counting/grouping
@@ -101,27 +96,19 @@ impl From<EvalSeverity> for Severity {
     }
 }
 
-/// A wrapper error type that carries a Diagnostic through the starlark error chain.
-/// This allows us to preserve the full diagnostic information when errors cross
-/// module boundaries during load() operations.
+/// Wrapper error carrying a Diagnostic through the starlark error chain across load() boundaries.
 #[derive(Debug, Clone)]
 pub struct DiagnosticError(pub Diagnostic);
 
 impl Display for DiagnosticError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Just display the inner diagnostic
         write!(f, "{}", self.0)
     }
 }
 
-impl std::error::Error for DiagnosticError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        None
-    }
-}
+impl std::error::Error for DiagnosticError {}
 
-/// Wrapper error that has DiagnosticError as its source, allowing it to be
-/// discovered through the error chain.
+/// Wrapper error with DiagnosticError as its source so it can be discovered in the error chain.
 #[derive(Debug)]
 pub struct LoadError {
     pub message: String,
@@ -130,7 +117,7 @@ pub struct LoadError {
 
 impl Display for LoadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.message)
+        f.write_str(&self.message)
     }
 }
 
@@ -148,10 +135,7 @@ pub struct DiagnosticReference {
 }
 
 impl serde::Serialize for DiagnosticReference {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut state = serializer.serialize_struct("DiagnosticReference", 3)?;
         state.serialize_field("path", &self.path)?;
         state.serialize_field("span", &self.span.to_string())?;
@@ -167,115 +151,67 @@ pub struct Diagnostic {
     pub severity: EvalSeverity,
     pub body: String,
     pub call_stack: Option<CallStack>,
-
-    /// Optional child diagnostic representing a nested error that occurred in a
-    /// downstream (e.g. loaded) module.  When present, this allows callers to
-    /// reconstruct a chain of diagnostics across module/evaluation boundaries
-    /// without needing to rely on parsing rendered strings.
     pub child: Option<Box<Diagnostic>>,
-
-    /// Optional type-erased source error that can be downcast to specific error types
-    /// for detailed analysis while keeping the diagnostic struct generic-free.
-    /// Using Arc to preserve type information during clone operations.
     pub source_error: Option<Arc<anyhow::Error>>,
-
-    /// Additional related locations for editor integrations such as LSP.
     pub related: Vec<DiagnosticReference>,
-
-    /// If true, this diagnostic should be rendered but not cause build failure
     pub suppressed: bool,
-
-    /// Edits to the file at `path` that resolve this diagnostic, for `pcb fix`
     pub fix: Vec<Edit>,
 }
 
 impl From<starlark::Error> for Diagnostic {
     fn from(err: starlark::Error) -> Self {
-        // Check the source chain of the error kind
-        if let Some(source) = err.kind().source() {
-            let mut current: Option<&(dyn std::error::Error + 'static)> = Some(source);
-            while let Some(src) = current {
-                // Check if this source is our DiagnosticError
-                if let Some(diag_err) = src.downcast_ref::<DiagnosticError>() {
-                    return diag_err.0.clone();
-                }
-                current = src.source();
+        let mut current = err.kind().source();
+        while let Some(src) = current {
+            if let Some(diag_err) = src.downcast_ref::<DiagnosticError>() {
+                return diag_err.0.clone();
             }
+            current = src.source();
         }
-
-        // No hidden diagnostic found - create one from the starlark error
-        Self {
-            path: err
-                .span()
-                .map(|span| span.file.filename().to_string())
-                .unwrap_or_default(),
-            span: err.span().map(|span| span.resolve_span()),
-            severity: EvalSeverity::Error,
-            body: err.kind().to_string(),
-            call_stack: Some(err.call_stack().clone()),
-            child: None,
-            source_error: Some(Arc::new(err.into_anyhow())),
-            related: Vec::new(),
-            suppressed: false,
-            fix: Vec::new(),
-        }
+        let path = err
+            .span()
+            .map(|s| s.file.filename().to_string())
+            .unwrap_or_default();
+        let span = err.span().map(|s| s.resolve_span());
+        let call_stack = err.call_stack().clone();
+        Diagnostic::new(
+            err.kind().to_string(),
+            EvalSeverity::Error,
+            Path::new(&path),
+        )
+        .with_span(span)
+        .with_call_stack(call_stack)
+        .with_source_error(Some(err.into_anyhow()))
     }
 }
 
 impl From<EvalMessage> for Diagnostic {
     fn from(msg: EvalMessage) -> Self {
-        Self {
-            path: msg.path,
-            span: msg.span,
-            severity: msg.severity,
-            body: msg.description,
-            call_stack: None,
-            child: None,
-            source_error: None, // EvalMessage doesn't have an underlying error to preserve
-            related: Vec::new(),
-            suppressed: false,
-            fix: Vec::new(),
-        }
+        Diagnostic::new(msg.description, msg.severity, Path::new(&msg.path)).with_span(msg.span)
     }
 }
 
 impl From<anyhow::Error> for Diagnostic {
     fn from(err: anyhow::Error) -> Self {
-        // Create a diagnostic directly from anyhow error, preserving the original
-        let body = err.to_string();
-        Self {
-            path: String::new(), // anyhow errors don't have file info by default
-            span: None,
-            severity: EvalSeverity::Error,
-            body,
-            call_stack: None,
-            child: None,
-            source_error: Some(Arc::new(err)),
-            related: Vec::new(),
-            suppressed: false,
-            fix: Vec::new(),
-        }
+        Diagnostic::new(err.to_string(), EvalSeverity::Error, Path::new(""))
+            .with_source_error(Some(err))
     }
 }
 
 impl serde::Serialize for Diagnostic {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut state = serializer.serialize_struct("Diagnostic", 10)?;
         state.serialize_field("path", &self.path)?;
-        state.serialize_field("span", &self.span.map(|span| span.to_string()))?;
+        state.serialize_field("span", &self.span.map(|s| s.to_string()))?;
         state.serialize_field("severity", &self.severity)?;
         state.serialize_field("body", &self.body)?;
         state.serialize_field(
             "call_stack",
-            &self.call_stack.as_ref().map(|stack| stack.to_string()),
+            &self.call_stack.as_ref().map(ToString::to_string),
         )?;
         state.serialize_field("child", &self.child)?;
         state.serialize_field(
             "source_error",
-            &self.source_error.as_ref().map(|err| err.to_string()),
+            &self.source_error.as_ref().map(ToString::to_string),
         )?;
         state.serialize_field("related", &self.related)?;
         state.serialize_field("suppressed", &self.suppressed)?;
@@ -285,8 +221,6 @@ impl serde::Serialize for Diagnostic {
 }
 
 impl Diagnostic {
-    /// Whether the diagnostic's kind is `prefix` or nested under it
-    /// (`prefix.*`), looking through an aggregate of repeated diagnostics.
     pub fn has_kind(&self, prefix: &str) -> bool {
         diagnostic_kind(self).is_some_and(|kind| {
             kind == prefix
@@ -298,7 +232,7 @@ impl Diagnostic {
 
     pub fn new<S: Into<String>>(body: S, severity: EvalSeverity, path: &Path) -> Self {
         Self {
-            path: path.to_string_lossy().to_string(),
+            path: path.to_string_lossy().into_owned(),
             span: None,
             severity,
             body: body.into(),
@@ -311,23 +245,11 @@ impl Diagnostic {
         }
     }
 
-    /// Create a categorized diagnostic with a kind for filtering/suppression
     pub fn categorized(path: &str, message: &str, kind: &str, severity: EvalSeverity) -> Self {
-        use crate::lang::error::CategorizedDiagnostic;
         let categorized = CategorizedDiagnostic::new(message.to_string(), kind.to_string())
             .expect("Failed to create categorized diagnostic");
-        Self {
-            path: path.to_string(),
-            span: None,
-            severity,
-            body: message.to_string(),
-            call_stack: None,
-            child: None,
-            source_error: Some(Arc::new(anyhow::Error::new(categorized))),
-            related: Vec::new(),
-            suppressed: false,
-            fix: Vec::new(),
-        }
+        Self::new(message, severity, Path::new(path))
+            .with_source_error(Some(anyhow::Error::new(categorized)))
     }
 
     pub fn with_child<D: Into<Option<Box<Diagnostic>>>>(self, child: D) -> Self {
@@ -344,7 +266,6 @@ impl Diagnostic {
         }
     }
 
-    /// Attach the edits that resolve this diagnostic and say what makes them.
     pub fn with_fix(mut self, fix: Vec<Edit>) -> Self {
         if !fix.is_empty() {
             self.body.push_str("; `pcb fix` does this");
@@ -375,68 +296,44 @@ impl Diagnostic {
         Box::new(self)
     }
 
-    /// Return `true` if the diagnostic severity is `Error`.
     pub fn is_error(&self) -> bool {
         matches!(self.severity, EvalSeverity::Error)
     }
 
-    /// Return `true` when two diagnostics represent the same underlying issue.
-    /// This compares the innermost diagnostic identity so wrapped child diagnostics
-    /// deduplicate cleanly against flat diagnostics.
     pub fn same_identity(&self, other: &Self) -> bool {
-        let a = self.innermost();
-        let b = other.innermost();
+        let (a, b) = (self.innermost(), other.innermost());
         std::mem::discriminant(&a.severity) == std::mem::discriminant(&b.severity)
             && a.path == b.path
             && a.span == b.span
             && a.body == b.body
     }
 
-    /// Compare two diagnostics for deterministic ordering without allocating.
-    /// Severity ordering: Warning(0) < Error(1) < Advice(2) < Disabled(3)
+    /// Deterministic ordering: Warning(0) < Error(1) < Advice(2) < Disabled(3).
     pub fn cmp_key(&self, other: &Self) -> std::cmp::Ordering {
-        let severity_rank = |d: &Diagnostic| match d.severity {
+        let rank = |d: &Diagnostic| match d.severity {
             EvalSeverity::Warning => 0u8,
             EvalSeverity::Error => 1,
             EvalSeverity::Advice => 2,
             EvalSeverity::Disabled => 3,
         };
-        let a = self.innermost();
-        let b = other.innermost();
-        severity_rank(self)
-            .cmp(&severity_rank(other))
+        let pos = |d: &Diagnostic| d.span.as_ref().map(|s| (s.begin.line, s.begin.column));
+        let (a, b) = (self.innermost(), other.innermost());
+        rank(self)
+            .cmp(&rank(other))
             .then_with(|| a.path.cmp(&b.path))
-            .then_with(|| {
-                a.span
-                    .as_ref()
-                    .map(|s| s.begin.line)
-                    .cmp(&b.span.as_ref().map(|s| s.begin.line))
-            })
-            .then_with(|| {
-                a.span
-                    .as_ref()
-                    .map(|s| s.begin.column)
-                    .cmp(&b.span.as_ref().map(|s| s.begin.column))
-            })
+            .then_with(|| pos(a).cmp(&pos(b)))
             .then_with(|| a.body.cmp(&b.body))
     }
 
-    /// Get a reference to the source error as a specific type without consuming the diagnostic.
-    /// Returns `Some(&E)` if the downcast succeeds, `None` otherwise.
-    pub fn downcast_error_ref<E>(&self) -> Option<&E>
-    where
-        E: std::error::Error + Send + Sync + 'static,
-    {
+    pub fn downcast_error_ref<E: std::error::Error + Send + Sync + 'static>(&self) -> Option<&E> {
         self.source_error.as_ref()?.downcast_ref::<E>()
     }
 
-    /// Get the count of suppressed diagnostics if this diagnostic represents aggregated warnings
     pub fn suppressed_count(&self) -> Option<usize> {
-        self.downcast_error_ref::<crate::lang::error::SuppressedDiagnostics>()
-            .map(|suppressed| suppressed.suppressed.len())
+        self.downcast_error_ref::<SuppressedDiagnostics>()
+            .map(|s| s.suppressed.len())
     }
 
-    /// Get the innermost diagnostic in a chain (follows child pointers to the end)
     pub fn innermost(&self) -> &Diagnostic {
         let mut current = self;
         while let Some(ref child) = current.child {
@@ -448,53 +345,31 @@ impl Diagnostic {
 
 impl Display for Diagnostic {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Format: "Error: path:line:col-line:col message"
-        write!(f, "{}: ", self.severity)?;
-
-        if !self.path.is_empty() {
-            write!(f, "{}", self.path)?;
-            if let Some(span) = &self.span {
-                write!(f, ":{span}")?;
+        let mut current = Some(self);
+        while let Some(d) = current {
+            if !std::ptr::eq(d, self) {
+                writeln!(f)?;
             }
-            write!(f, " ")?;
-        }
-
-        write!(f, "{}", self.body)?;
-
-        let mut current = &self.child;
-        while let Some(diag) = current {
-            write!(f, "\n{}: ", diag.severity)?;
-
-            if !diag.path.is_empty() {
-                write!(f, "{}", diag.path)?;
-                if let Some(span) = &diag.span {
-                    write!(f, ":{span}")?;
-                }
-                write!(f, " ")?;
+            write!(f, "{}: ", d.severity)?;
+            if !d.path.is_empty() {
+                write!(f, "{} ", format_location(&d.path, d.span))?;
             }
-
-            write!(f, "{}", diag.body)?;
-            current = &diag.child;
+            write!(f, "{}", d.body)?;
+            current = d.child.as_deref();
         }
         Ok(())
     }
 }
 
-impl std::error::Error for Diagnostic {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        // We don't have a source error, as Diagnostic is our root error type
-        None
-    }
-}
+impl std::error::Error for Diagnostic {}
 
 impl From<Diagnostic> for starlark::Error {
     fn from(diag: Diagnostic) -> Self {
-        let diag_err = DiagnosticError(diag);
-        let load_err = LoadError {
-            message: diag_err.0.body.clone(),
-            diagnostic: diag_err,
-        };
-        starlark::Error::new_other(anyhow::Error::new(load_err))
+        let message = diag.body.clone();
+        starlark::Error::new_other(anyhow::Error::new(LoadError {
+            message,
+            diagnostic: DiagnosticError(diag),
+        }))
     }
 }
 
@@ -509,49 +384,30 @@ pub struct Diagnostics {
     pub diagnostics: Vec<Diagnostic>,
 }
 
-/// A frame in a diagnostic stack trace, representing one level of context
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct DiagnosticFrame {
-    /// Combined location as "path:line:col" or "path:line:col-line:col"
     pub location: String,
-    /// Message for this frame
     pub message: String,
 }
 
-/// Flattened diagnostic representation suitable for structured reports
-/// The diagnostic hierarchy is flattened so the innermost error becomes
-/// the primary diagnostic, with parent context in the stack
+/// Flattened diagnostic representation with innermost error first and parent context in `stack`.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct DiagnosticReport {
-    /// Combined location of the innermost diagnostic
     pub location: String,
-    /// Full diagnostic kind, when available
     pub kind: Option<String>,
-    /// Severity of the innermost diagnostic
-    pub severity: starlark::errors::EvalSeverity,
-    /// Body/message of the innermost diagnostic
+    pub severity: EvalSeverity,
     pub body: String,
-    /// Whether this diagnostic was suppressed
     pub suppressed: bool,
-    /// Whether `pcb fix` resolves this diagnostic
     pub fixable: bool,
-    /// Number of times this diagnostic occurred (1 if not aggregated)
     pub occurrences: usize,
-    /// Parent context for this diagnostic (innermost to outermost)
-    /// Empty if there is no parent context. Does not include the innermost diagnostic itself.
     pub stack: Vec<DiagnosticFrame>,
 }
 
 impl DiagnosticReport {
-    /// Convert a potentially nested Diagnostic into a flattened DiagnosticReport
     pub fn from_diagnostic(diagnostic: &Diagnostic) -> Self {
-        // Find innermost diagnostic
         let innermost = diagnostic.innermost();
-
-        // Build stack from outermost to parent (excluding innermost)
         let mut stack = Vec::new();
         let mut current = diagnostic;
-
         while let Some(child) = &current.child {
             stack.push(DiagnosticFrame {
                 location: format_location(&current.path, current.span),
@@ -559,19 +415,16 @@ impl DiagnosticReport {
             });
             current = child.as_ref();
         }
-
-        // Extract occurrence count from SuppressedDiagnostics if present (from AggregatePass)
         let occurrences = diagnostic
-            .downcast_error_ref::<crate::lang::error::SuppressedDiagnostics>()
-            .map(|suppressed| 1 + suppressed.suppressed.len())
-            .unwrap_or(1);
+            .downcast_error_ref::<SuppressedDiagnostics>()
+            .map_or(1, |s| 1 + s.suppressed.len());
 
         DiagnosticReport {
             location: format_location(&innermost.path, innermost.span),
             kind: diagnostic_kind(diagnostic),
             severity: innermost.severity,
             body: innermost.body.clone(),
-            suppressed: diagnostic.suppressed, // Use outermost suppression status
+            suppressed: diagnostic.suppressed,
             fixable: !innermost.fix.is_empty(),
             occurrences,
             stack,
@@ -579,28 +432,16 @@ impl DiagnosticReport {
     }
 }
 
-/// Format a location as "path:span" or just "path" if no span
-fn format_location(path: &str, span: Option<starlark::codemap::ResolvedSpan>) -> String {
-    match span {
-        Some(span) => format!("{}:{}", path, span),
-        None => path.to_string(),
-    }
-}
-
-/// Container for diagnostic reports suitable for JSON export
-/// Maps source file paths (relative to workspace root) to their diagnostics
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct DiagnosticsReport {
     #[serde(flatten)]
-    pub files: std::collections::HashMap<String, Vec<DiagnosticReport>>,
+    pub files: HashMap<String, Vec<DiagnosticReport>>,
 }
 
 impl DiagnosticsReport {
-    /// Convert Diagnostics to DiagnosticsReport by flattening each diagnostic
-    /// The source_file should be the path relative to workspace root
     pub fn from_diagnostics(diagnostics: &Diagnostics, source_file: &str) -> Self {
         Self {
-            files: std::collections::HashMap::from([(
+            files: HashMap::from([(
                 source_file.to_string(),
                 diagnostics
                     .diagnostics
@@ -628,7 +469,6 @@ impl DerefMut for Diagnostics {
 impl IntoIterator for Diagnostics {
     type Item = Diagnostic;
     type IntoIter = std::vec::IntoIter<Self::Item>;
-
     fn into_iter(self) -> Self::IntoIter {
         self.diagnostics.into_iter()
     }
@@ -671,26 +511,17 @@ impl<T> WithDiagnostics<T> {
         self.diagnostics.extend(diagnostics);
     }
 
-    /// Return `true` if evaluation produced an output **and** did not emit
-    /// any error-level diagnostics.
     pub fn is_success(&self) -> bool {
         self.output.is_some() && !self.diagnostics.has_errors()
     }
 
-    pub fn map<U>(mut self, f: impl FnOnce(T) -> U) -> WithDiagnostics<U> {
-        if let Some(output) = self.output.take() {
-            return WithDiagnostics {
-                diagnostics: self.diagnostics,
-                output: Some(f(output)),
-            };
-        }
+    pub fn map<U>(self, f: impl FnOnce(T) -> U) -> WithDiagnostics<U> {
         WithDiagnostics {
             diagnostics: self.diagnostics,
-            output: None,
+            output: self.output.map(f),
         }
     }
 
-    /// Continue with `f` when this result produced an output, merging diagnostics.
     pub fn and_then<U>(mut self, f: impl FnOnce(T) -> WithDiagnostics<U>) -> WithDiagnostics<U> {
         match self.output.take() {
             Some(output) => {
@@ -723,7 +554,7 @@ impl Diagnostics {
         if !self
             .diagnostics
             .iter()
-            .any(|existing| existing.same_identity(&diagnostic))
+            .any(|d| d.same_identity(&diagnostic))
         {
             self.diagnostics.push(diagnostic);
         }
@@ -732,7 +563,7 @@ impl Diagnostics {
     pub fn errors(&self) -> Vec<Diagnostic> {
         self.diagnostics
             .iter()
-            .filter(|diag| matches!(diag.severity, EvalSeverity::Error))
+            .filter(|d| d.is_error())
             .cloned()
             .collect()
     }
@@ -740,22 +571,19 @@ impl Diagnostics {
     pub fn warnings(&self) -> Vec<Diagnostic> {
         self.diagnostics
             .iter()
-            .filter(|diag| matches!(diag.severity, EvalSeverity::Warning))
+            .filter(|d| matches!(d.severity, EvalSeverity::Warning))
             .cloned()
             .collect()
     }
 
     pub fn has_errors(&self) -> bool {
-        self.diagnostics.iter().any(|diag| diag.is_error())
+        self.diagnostics.iter().any(Diagnostic::is_error)
     }
 
-    /// Count active (non-suppressed) errors
-    /// Whether any unsuppressed diagnostic carries the categorized kind
-    /// `prefix` or a `prefix.`-nested kind.
     pub fn has_unsuppressed_kind(&self, prefix: &str) -> bool {
         self.diagnostics
             .iter()
-            .any(|diagnostic| !diagnostic.suppressed && diagnostic.has_kind(prefix))
+            .any(|d| !d.suppressed && d.has_kind(prefix))
     }
 
     pub fn error_count(&self) -> usize {
@@ -765,7 +593,6 @@ impl Diagnostics {
             .count()
     }
 
-    /// Count active (non-suppressed) warnings
     pub fn warning_count(&self) -> usize {
         self.diagnostics
             .iter()
@@ -773,17 +600,12 @@ impl Diagnostics {
             .count()
     }
 
-    /// Get counts grouped by (kind, severity, suppressed)
-    pub fn counts(&self) -> std::collections::HashMap<(String, Severity, bool), usize> {
-        use crate::lang::error::CategorizedDiagnostic;
-        let mut counts = std::collections::HashMap::new();
+    pub fn counts(&self) -> HashMap<(String, Severity, bool), usize> {
+        let mut counts = HashMap::new();
         for d in &self.diagnostics {
             let kind = d
-                .source_error
-                .as_ref()
-                .and_then(|e| e.downcast_ref::<CategorizedDiagnostic>())
-                .map(|c| c.kind.clone())
-                .unwrap_or_else(|| "other".to_string());
+                .downcast_error_ref::<CategorizedDiagnostic>()
+                .map_or_else(|| "other".to_string(), |c| c.kind.clone());
             *counts
                 .entry((kind, d.severity.into(), d.suppressed))
                 .or_insert(0) += 1;
@@ -791,7 +613,6 @@ impl Diagnostics {
         counts
     }
 
-    /// Apply multiple diagnostics passes in sequence
     pub fn apply_passes(&mut self, passes: &[Box<dyn DiagnosticsPass>]) {
         for pass in passes {
             pass.apply(self);
@@ -824,10 +645,8 @@ impl<T, D: Into<Diagnostic>> From<D> for WithDiagnostics<T> {
     }
 }
 
-/// Trait for implementing diagnostic transformation passes.
-/// Each pass can refine, mutate, or generally make changes to a list of diagnostics.
+/// Trait for diagnostic transformation passes.
 pub trait DiagnosticsPass {
-    /// Apply this pass to the given diagnostics, potentially mutating them in-place.
     fn apply(&self, diagnostics: &mut Diagnostics);
 }
 

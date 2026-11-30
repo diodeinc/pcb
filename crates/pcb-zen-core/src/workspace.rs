@@ -1,7 +1,4 @@
 //! Workspace discovery and package metadata types.
-//!
-//! Provides cross-platform workspace discovery using FileProvider abstraction.
-//! Native code can enrich with git tag versions after discovery.
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
@@ -19,7 +16,6 @@ fn is_default<T: Default + PartialEq>(value: &T) -> bool {
 
 pub(crate) const LOCAL_WORKSPACE_ROOT_URL: &str = "workspace";
 pub const WORKSPACE_DISCOVERY_MAX_DEPTH: usize = 8;
-
 pub const WORKSPACE_DISCOVERY_EXCLUDE_DIRS: &[&str] =
     &[".git", ".pcb", "fork", "node_modules", "target", "vendor"];
 
@@ -38,98 +34,55 @@ fn build_workspace_base_url(repository: Option<&str>, path: Option<&str>) -> Opt
     }
 }
 
-fn validate_workspace_pcb_version(config: &PcbToml, source: &Path) -> anyhow::Result<()> {
-    let current = pcb_version_from_cargo();
-    let Some(required) = config
-        .workspace
-        .as_ref()
-        .and_then(|workspace| workspace.pcb_version.as_deref())
-    else {
-        return Ok(());
-    };
-
-    if pcb_version_is_older(&current, required) == Some(true) {
-        anyhow::bail!(
-            "Workspace requires pcb-version = \"{}\" but the current pcb is {}\n  \
-             Upgrade pcb before building or updating this workspace.\n  \
-             Manifest: {}",
-            required,
-            current,
-            source.display()
-        );
-    }
-
-    Ok(())
-}
-
 /// A discovered package in the workspace.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WorkspacePackage {
-    /// Package directory relative to workspace root
     pub rel_path: PathBuf,
-    /// Parsed pcb.toml config
     #[serde(default, skip_serializing_if = "is_default")]
     pub config: PcbToml,
-    /// Latest published version from git tags (None if unpublished or not computed)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
-    /// Publish timestamp for the latest published version (ISO 8601, if available)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub published_at: Option<String>,
-    /// Whether this package is listed in `[workspace].preferred`
     #[serde(default)]
     pub preferred: bool,
-    /// Whether this package has unpublished changes (computed on demand)
     #[serde(default, skip_serializing_if = "is_default")]
     pub dirty: bool,
-    /// Top-level Zener files in this package.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub entrypoints: Vec<PathBuf>,
-    /// Top-level KiCad symbol libraries in this package.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub symbol_files: Vec<SymbolFileInfo>,
 }
 
 impl WorkspacePackage {
-    /// Get absolute package directory
     pub fn dir(&self, workspace_root: &Path) -> PathBuf {
         workspace_root.join(&self.rel_path)
     }
 
-    /// Get dependency URLs from config
     pub fn dependencies(&self) -> impl Iterator<Item = &String> {
         self.config.dependencies.direct.keys()
     }
 }
 
-/// Symbol names discovered from a top-level KiCad symbol library file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SymbolFileInfo {
-    /// Package-relative path to the `.kicad_sym` file.
     pub path: PathBuf,
-    /// Top-level symbols defined in the file.
     pub symbols: Vec<String>,
 }
 
-/// Board discovery information
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BoardInfo {
-    /// Board name
     pub name: String,
-    /// Path to the .zen file (relative to workspace root)
     pub zen_path: String,
-    /// Board description
     pub description: String,
 }
 
 impl BoardInfo {
-    /// Get the absolute path to the board's .zen file
     pub fn absolute_zen_path(&self, workspace_root: &Path) -> PathBuf {
         workspace_root.join(&self.zen_path)
     }
 }
 
-/// Discovery errors that can occur during board discovery
 #[derive(Debug, Clone, Serialize, Deserialize, thiserror::Error)]
 #[error("{error}")]
 pub struct DiscoveryError {
@@ -137,69 +90,57 @@ pub struct DiscoveryError {
     pub error: String,
 }
 
-/// Comprehensive workspace information
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkspaceInfo {
-    /// Workspace root directory
     pub root: PathBuf,
-    /// Global package cache directory (e.g. `~/.pcb/cache`).
-    /// Set by native workspace discovery; empty on WASM.
     #[serde(skip)]
     pub cache_dir: PathBuf,
-    /// Root pcb.toml config (if present)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config: Option<PcbToml>,
-    /// Discovered packages keyed by URL
     pub packages: BTreeMap<String, WorkspacePackage>,
-    /// Discovery errors
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<DiscoveryError>,
 }
 
 impl WorkspaceInfo {
-    /// Workspace-local cache path (typically a symlink to `~/.pcb/cache`).
+    fn ws_section(&self) -> Option<&WorkspaceConfig> {
+        self.config.as_ref()?.workspace.as_ref()
+    }
+
     pub fn workspace_cache_dir(&self) -> PathBuf {
         self.root.join(".pcb/cache")
     }
 
-    /// Workspace-local link to the toolchain stdlib.
     pub fn workspace_stdlib_dir(&self) -> PathBuf {
         crate::workspace_stdlib_root(&self.root)
     }
 
-    /// Get workspace config section (with defaults if not present)
     pub fn workspace_config(&self) -> WorkspaceConfig {
-        self.config
-            .as_ref()
-            .and_then(|c| c.workspace.clone())
-            .unwrap_or_default()
+        self.ws_section().cloned().unwrap_or_default()
     }
 
-    /// Iterate all manifest configs in the workspace (root first, then packages).
     pub fn manifests(&self) -> impl Iterator<Item = &PcbToml> {
         self.config
             .iter()
             .chain(self.packages.values().map(|pkg| &pkg.config))
     }
 
-    /// Get repository URL from workspace config
     pub fn repository(&self) -> Option<&str> {
-        self.config
-            .as_ref()
-            .and_then(|c| c.workspace.as_ref())
-            .and_then(|w| w.repository.as_deref())
+        self.ws_section()?.repository.as_deref()
     }
 
-    /// The workspace package namespace derived from `[workspace].repository` and
-    /// optional `[workspace].path`.
-    ///
-    /// Package URLs are constructed under this base URL during workspace
-    /// discovery. When absent, the workspace has no explicit package namespace.
+    pub fn path(&self) -> Option<&str> {
+        self.ws_section()?.path.as_deref()
+    }
+
+    pub fn pcb_version(&self) -> Option<&str> {
+        self.ws_section()?.pcb_version.as_deref()
+    }
+
     pub fn workspace_base_url(&self) -> Option<String> {
         build_workspace_base_url(self.repository(), self.path())
     }
 
-    /// Return the most specific workspace package URL that contains `url`.
     pub fn package_url_for_url(&self, url: &str) -> Option<&str> {
         self.packages
             .keys()
@@ -208,69 +149,44 @@ impl WorkspaceInfo {
             .map(String::as_str)
     }
 
-    /// Return the most specific workspace package URL that owns `path`.
     pub fn package_url_for_path(
         &self,
         file_provider: &dyn FileProvider,
         path: &Path,
     ) -> Option<&str> {
-        let canonical_workspace_root = file_provider
+        let canonical_root = file_provider
             .canonicalize(&self.root)
             .unwrap_or_else(|_| self.root.clone());
         let canonical_path = file_provider
             .canonicalize(path)
             .unwrap_or_else(|_| path.to_path_buf());
-        let workspace_relative = canonical_path
-            .strip_prefix(&canonical_workspace_root)
-            .ok()?;
-
+        let rel = canonical_path.strip_prefix(&canonical_root).ok()?;
         self.packages
             .iter()
-            .filter(|(_, pkg)| workspace_relative.starts_with(&pkg.rel_path))
+            .filter(|(_, pkg)| rel.starts_with(&pkg.rel_path))
             .max_by_key(|(_, pkg)| pkg.rel_path.as_os_str().len())
             .map(|(url, _)| url.as_str())
     }
 
-    /// Get optional subpath within repository
-    pub fn path(&self) -> Option<&str> {
-        self.config
-            .as_ref()
-            .and_then(|c| c.workspace.as_ref())
-            .and_then(|w| w.path.as_deref())
-    }
-
-    /// Get minimum pcb toolchain version
-    pub fn pcb_version(&self) -> Option<&str> {
-        self.config
-            .as_ref()
-            .and_then(|c| c.workspace.as_ref())
-            .and_then(|w| w.pcb_version.as_deref())
-    }
-
-    /// Get all packages as a vector
     pub fn all_packages(&self) -> Vec<&WorkspacePackage> {
         self.packages.values().collect()
     }
 
-    /// Get total package count
     pub fn package_count(&self) -> usize {
         self.packages.len()
     }
 
-    /// Get boards derived from packages with [board] sections
     pub fn boards(&self) -> BTreeMap<String, BoardInfo> {
         self.packages
             .values()
             .filter_map(|pkg| {
                 let b = pkg.config.board.as_ref()?;
-                // board.path is populated by get_workspace_info()
                 let zen = b.path.as_ref()?;
-                let rel_zen = pkg.rel_path.join(zen);
                 Some((
                     b.name.clone(),
                     BoardInfo {
                         name: b.name.clone(),
-                        zen_path: rel_zen.to_string_lossy().into_owned(),
+                        zen_path: pkg.rel_path.join(zen).to_string_lossy().into_owned(),
                         description: b.description.clone(),
                     },
                 ))
@@ -279,22 +195,20 @@ impl WorkspaceInfo {
     }
 }
 
-/// Find single .zen file in a directory using a FileProvider
 fn find_single_zen_file<F: FileProvider>(file_provider: &F, dir: &Path) -> Option<String> {
-    let entries = file_provider.list_directory_entries(dir).ok()?;
-    let zen_files: Vec<_> = entries
+    let mut zens = file_provider
+        .list_directory_entries(dir)
+        .ok()?
         .into_iter()
-        .filter(|e| !e.is_dir && e.path.extension().is_some_and(|ext| ext == "zen"))
-        .collect();
-
-    if zen_files.len() == 1 {
-        zen_files[0]
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-    } else {
-        None
+        .filter(|e| !e.is_dir && e.path.extension().is_some_and(|ext| ext == "zen"));
+    let first = zens.next()?;
+    if zens.next().is_some() {
+        return None;
     }
+    first
+        .path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
 }
 
 fn rel_path_string(path: &Path) -> String {
@@ -304,8 +218,6 @@ fn rel_path_string(path: &Path) -> String {
         .join("/")
 }
 
-/// Build a GlobSet from exclude patterns, adding exact match variants for
-/// directory subtree patterns like `foo/*` and `foo/**`.
 fn build_glob_set(patterns: &[String]) -> Result<GlobSet, globset::Error> {
     let mut builder = GlobSetBuilder::new();
     for pattern in patterns {
@@ -320,20 +232,11 @@ fn build_glob_set(patterns: &[String]) -> Result<GlobSet, globset::Error> {
     builder.build()
 }
 
-fn is_builtin_excluded_dir(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| WORKSPACE_DISCOVERY_EXCLUDE_DIRS.contains(&name))
-}
-
-/// Run `f` with its parallel iterators on a few reader threads. Work that
-/// waits on the filesystem is rewarded for a handful of concurrent readers;
-/// one per core only has them contend in the kernel.
+/// Run `f` with parallel iterators on a small reader thread pool (avoids kernel contention).
 pub fn with_readers<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     #[cfg(feature = "native")]
     {
-        const READERS: usize = 4;
-        match rayon::ThreadPoolBuilder::new().num_threads(READERS).build() {
+        match rayon::ThreadPoolBuilder::new().num_threads(4).build() {
             Ok(readers) => readers.install(f),
             Err(_) => f(),
         }
@@ -342,7 +245,6 @@ pub fn with_readers<R: Send>(f: impl FnOnce() -> R + Send) -> R {
     f()
 }
 
-/// Map `f` over `items`, across threads where the platform has them.
 fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync + Send) -> Vec<R> {
     #[cfg(feature = "native")]
     {
@@ -353,10 +255,6 @@ fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync + Send) -> 
     items.iter().map(f).collect()
 }
 
-/// Walk workspace directories and collect package roots.
-///
-/// Discovery is implicit: every descendant directory containing `pcb.toml` is a
-/// package candidate unless it is excluded. Excluded directories are pruned.
 fn discover_package_dirs<F: FileProvider>(
     file_provider: &F,
     root: &Path,
@@ -364,7 +262,6 @@ fn discover_package_dirs<F: FileProvider>(
     errors: &mut Vec<DiscoveryError>,
 ) -> Vec<(PathBuf, PathBuf)> {
     let mut result = Vec::new();
-    // Directories at the current depth below `root`, listed together.
     let mut level = vec![root.to_path_buf()];
 
     for depth in 0..=WORKSPACE_DISCOVERY_MAX_DEPTH {
@@ -385,8 +282,6 @@ fn discover_package_dirs<F: FileProvider>(
                 }
             };
 
-            // The listing tells us both whether this directory is a package and
-            // which subdirectories to visit, without any per-entry stat calls.
             if depth > 0
                 && entries
                     .iter()
@@ -396,76 +291,74 @@ fn discover_package_dirs<F: FileProvider>(
                 result.push((dir.clone(), rel_path.to_path_buf()));
             }
 
-            // Never descend into symlinks (e.g., .pcb/cache contains symlinked packages)
             next_level.extend(
                 entries
                     .into_iter()
-                    .filter(|entry| {
-                        entry.is_dir
-                            && !entry.is_symlink
-                            && !is_builtin_excluded_dir(&entry.path)
-                            && entry.path.strip_prefix(root).is_ok_and(|rel_path| {
-                                !exclude_set.is_match(rel_path_string(rel_path))
-                            })
+                    .filter(|e| {
+                        e.is_dir
+                            && !e.is_symlink
+                            && !e
+                                .path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| WORKSPACE_DISCOVERY_EXCLUDE_DIRS.contains(&n))
+                            && e.path
+                                .strip_prefix(root)
+                                .is_ok_and(|rel| !exclude_set.is_match(rel_path_string(rel)))
                     })
-                    .map(|entry| entry.path),
+                    .map(|e| e.path),
             );
         }
-
         level = next_level;
     }
 
     result
 }
 
-fn root_manifest_is_package(config: &PcbToml, no_descendant_packages: bool) -> bool {
-    no_descendant_packages
-        || config.board.is_some()
-        || !config.dependencies.is_empty()
-        || !config.parts.is_empty()
-}
-
-/// Get workspace information using FileProvider for cross-platform support.
-///
-/// This discovers packages and populates board zen paths, but does NOT populate
-/// version fields (that requires git). Native code should use `pcb_zen::workspace::get_workspace_info`
-/// which adds git version enrichment.
+/// Get workspace information using FileProvider (cross-platform; no git enrichment).
 pub fn get_workspace_info<F: FileProvider>(
     file_provider: &F,
     start_path: &Path,
-) -> Result<WorkspaceInfo, anyhow::Error> {
+) -> anyhow::Result<WorkspaceInfo> {
     let workspace_root = find_workspace_root(file_provider, start_path)?;
     let pcb_toml_path = workspace_root.join("pcb.toml");
+    let has_root_toml = file_provider.exists(&pcb_toml_path);
 
-    // Load root config
-    let mut config_source: Option<PathBuf> = None;
-    let config: Option<PcbToml> = if file_provider.exists(&pcb_toml_path) {
-        config_source = Some(pcb_toml_path.clone());
-        Some(PcbToml::from_file(file_provider, &pcb_toml_path)?)
+    let (config, config_source) = if has_root_toml {
+        (
+            Some(PcbToml::from_file(file_provider, &pcb_toml_path)?),
+            pcb_toml_path.as_path(),
+        )
     } else if start_path.extension().is_some_and(|ext| ext == "zen") {
         let zen_content = file_provider.read_file(start_path)?;
-        match PcbToml::from_zen_content(&zen_content) {
-            Some(Ok(cfg)) => {
-                config_source = Some(start_path.to_path_buf());
-                Some(cfg)
-            }
-            Some(Err(e)) => return Err(e),
-            None => None,
-        }
+        (
+            PcbToml::from_zen_content(&zen_content).transpose()?,
+            start_path,
+        )
     } else {
-        None
+        (None, pcb_toml_path.as_path())
     };
 
-    if let Some(cfg) = &config {
-        let src = config_source.as_deref().unwrap_or(pcb_toml_path.as_path());
-        validate_workspace_pcb_version(cfg, src)?;
+    if let Some(required) = config
+        .as_ref()
+        .and_then(|c| c.workspace.as_ref())
+        .and_then(|w| w.pcb_version.as_deref())
+    {
+        let current = pcb_version_from_cargo();
+        if pcb_version_is_older(&current, required) == Some(true) {
+            anyhow::bail!(
+                "Workspace requires pcb-version = \"{required}\" but the current pcb is {current}\n  \
+                 Upgrade pcb before building or updating this workspace.\n  \
+                 Manifest: {}",
+                config_source.display()
+            );
+        }
     }
 
     let workspace_config = config
         .as_ref()
         .and_then(|c| c.workspace.clone())
         .unwrap_or_default();
-
     let base_url = build_workspace_base_url(
         workspace_config.repository.as_deref(),
         workspace_config.path.as_deref(),
@@ -473,19 +366,9 @@ pub fn get_workspace_info<F: FileProvider>(
 
     let mut packages = BTreeMap::new();
     let mut errors = Vec::new();
-    let preferred_paths = workspace_config.preferred.clone();
 
-    // Only a real root workspace manifest discovers descendant packages. Inline
-    // standalone manifests and non-workspace package manifests remain single-package
-    // roots.
-    let discover_descendants = file_provider.exists(&pcb_toml_path)
-        && config
-            .as_ref()
-            .is_some_and(|cfg| cfg.workspace.as_ref().is_some());
-
-    if discover_descendants {
+    if has_root_toml && config.as_ref().is_some_and(PcbToml::is_workspace) {
         let exclude_set = build_glob_set(&workspace_config.exclude)?;
-
         let (dirs, manifests) = with_readers(|| {
             let dirs =
                 discover_package_dirs(file_provider, &workspace_root, &exclude_set, &mut errors);
@@ -498,6 +381,13 @@ pub fn get_workspace_info<F: FileProvider>(
         for ((dir, rel_path), manifest) in dirs.into_iter().zip(manifests) {
             let pkg_toml_path = dir.join("pcb.toml");
             let pkg_config = match manifest {
+                Ok(cfg) if cfg.is_workspace() => {
+                    errors.push(DiscoveryError {
+                        path: pkg_toml_path,
+                        error: "workspace package cannot have a [workspace] section".to_string(),
+                    });
+                    continue;
+                }
                 Ok(cfg) => cfg,
                 Err(e) => {
                     errors.push(DiscoveryError {
@@ -508,67 +398,47 @@ pub fn get_workspace_info<F: FileProvider>(
                 }
             };
 
-            if pkg_config.is_workspace() {
-                errors.push(DiscoveryError {
-                    path: pkg_toml_path,
-                    error: "workspace package cannot have a [workspace] section".to_string(),
-                });
-                continue;
-            }
-
             let rel_str = rel_path_string(&rel_path);
             let url = base_url
                 .as_ref()
-                .map(|base| format!("{}/{}", base, rel_str))
-                .unwrap_or_else(|| rel_str.clone());
-
+                .map_or_else(|| rel_str.clone(), |base| format!("{base}/{rel_str}"));
             packages.insert(
                 url,
                 WorkspacePackage {
                     rel_path,
                     config: pkg_config,
-                    version: None,
-                    published_at: None,
-                    preferred: preferred_paths.contains(&rel_str),
-                    dirty: false,
-                    entrypoints: Vec::new(),
-                    symbol_files: Vec::new(),
+                    preferred: workspace_config.preferred.contains(&rel_str),
+                    ..Default::default()
                 },
             );
         }
     }
 
-    // Add the root package when a real root manifest participates in resolution.
     if let Some(root_config) = config
         .as_ref()
-        .filter(|cfg| root_manifest_is_package(cfg, packages.is_empty()))
+        .filter(|cfg| {
+            packages.is_empty()
+                || cfg.board.is_some()
+                || !cfg.dependencies.is_empty()
+                || !cfg.parts.is_empty()
+        })
         .cloned()
     {
-        let url = base_url
-            .clone()
-            .unwrap_or_else(|| LOCAL_WORKSPACE_ROOT_URL.to_string());
+        let url = base_url.unwrap_or_else(|| LOCAL_WORKSPACE_ROOT_URL.to_string());
         packages.insert(
             url,
             WorkspacePackage {
-                rel_path: PathBuf::new(),
                 config: root_config,
-                version: None,
-                published_at: None,
-                preferred: false,
-                dirty: false,
-                entrypoints: Vec::new(),
-                symbol_files: Vec::new(),
+                ..Default::default()
             },
         );
     }
 
-    // Populate discovered zen paths for boards without explicit paths
     for pkg in packages.values_mut() {
         if let Some(board) = &mut pkg.config.board
             && board.path.is_none()
         {
-            let pkg_dir = workspace_root.join(&pkg.rel_path);
-            board.path = find_single_zen_file(file_provider, &pkg_dir);
+            board.path = find_single_zen_file(file_provider, &workspace_root.join(&pkg.rel_path));
         }
     }
 

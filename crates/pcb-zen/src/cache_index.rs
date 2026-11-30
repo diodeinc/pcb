@@ -1,4 +1,4 @@
-//! SQLite-based cache index for package metadata
+//! SQLite-based cache index for package metadata.
 
 use anyhow::{Context, Result};
 use pcb_ui::Spinner;
@@ -12,28 +12,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 
-use crate::git;
-use crate::tags;
+use crate::{git, tags};
 
-/// Bump this when changing table schemas. Encoded in the filename so a new
-/// version just creates a fresh file — no migration logic needed.
 const SCHEMA_VERSION: i32 = 4;
-static FETCHED_SOURCE_REPOS: LazyLock<Mutex<BTreeSet<String>>> =
-    LazyLock::new(|| Mutex::new(BTreeSet::new()));
-
-fn source_repo_fetched_in_process(repo_url: &str) -> bool {
-    FETCHED_SOURCE_REPOS
-        .lock()
-        .expect("source repo cache mutex poisoned")
-        .contains(repo_url)
-}
-
-fn mark_source_repo_fetched(repo_url: &str) {
-    FETCHED_SOURCE_REPOS
-        .lock()
-        .expect("source repo cache mutex poisoned")
-        .insert(repo_url.to_string());
-}
+static FETCHED_SOURCE_REPOS: LazyLock<Mutex<BTreeSet<String>>> = LazyLock::new(Default::default);
 
 pub struct CacheIndex {
     pool: Pool<SqliteConnectionManager>,
@@ -47,11 +29,12 @@ pub struct RemotePackage {
 
 impl CacheIndex {
     pub fn open() -> Result<Self> {
-        let path = index_path();
+        let path = dirs::home_dir()
+            .expect("Cannot determine home directory")
+            .join(format!(".pcb/cache/index_v{SCHEMA_VERSION}.sqlite"));
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-
         let manager = SqliteConnectionManager::file(&path).with_init(|c| {
             c.busy_timeout(std::time::Duration::from_secs(10))?;
             c.pragma_update(None, "journal_mode", "WAL")
@@ -63,30 +46,20 @@ impl CacheIndex {
             .build(manager)
             .with_context(|| format!("Failed to create connection pool at {}", path.display()))?;
 
-        let conn = pool.get()?;
-        conn.execute_batch(
+        pool.get()?.execute_batch(
             "CREATE TABLE IF NOT EXISTS remote_packages (
-                repo_url TEXT NOT NULL,
-                package_path TEXT NOT NULL,
-                latest_version TEXT NOT NULL,
+                repo_url TEXT NOT NULL, package_path TEXT NOT NULL, latest_version TEXT NOT NULL,
                 PRIMARY KEY (repo_url, package_path)
             );
             CREATE TABLE IF NOT EXISTS commit_metadata (
-                repo_url TEXT NOT NULL,
-                commit_hash TEXT NOT NULL,
-                timestamp INTEGER NOT NULL,
-                base_version TEXT,
-                PRIMARY KEY (repo_url, commit_hash)
+                repo_url TEXT NOT NULL, commit_hash TEXT NOT NULL, timestamp INTEGER NOT NULL,
+                base_version TEXT, PRIMARY KEY (repo_url, commit_hash)
             );
             CREATE TABLE IF NOT EXISTS branch_commits (
-                repo_url TEXT NOT NULL,
-                branch TEXT NOT NULL,
-                commit_hash TEXT NOT NULL,
+                repo_url TEXT NOT NULL, branch TEXT NOT NULL, commit_hash TEXT NOT NULL,
                 PRIMARY KEY (repo_url, branch)
             );",
         )?;
-        drop(conn);
-
         Ok(Self { pool })
     }
 
@@ -94,36 +67,27 @@ impl CacheIndex {
         self.pool.get().expect("failed to get connection from pool")
     }
 
-    // Remote packages (discovered from git tags)
-
     fn find_remote_package_cached(&self, file_url: &str) -> Option<RemotePackage> {
         let conn = self.conn();
         for (repo_url, subpath) in git::repo_prefixes(file_url) {
-            let Some((path, _)) = subpath.rsplit_once('/') else {
+            let Some((mut path, _)) = subpath.rsplit_once('/') else {
                 continue;
             };
-            let mut path = path.to_string();
             while !path.is_empty() {
-                if let Some(version) = conn
+                if let Ok(Some(version)) = conn
                     .query_row(
                         "SELECT latest_version FROM remote_packages WHERE repo_url = ?1 AND package_path = ?2",
                         params![repo_url, path],
                         |row| row.get::<_, String>(0),
                     )
                     .optional()
-                    .ok()
-                    .flatten()
                 {
                     return Some(RemotePackage {
-                        module_path: format!("{}/{}", repo_url, path),
+                        module_path: format!("{repo_url}/{path}"),
                         version,
                     });
                 }
-                path = path
-                    .rsplit_once('/')
-                    .map(|(p, _)| p)
-                    .unwrap_or("")
-                    .to_string();
+                path = path.rsplit_once('/').map_or("", |(p, _)| p);
             }
         }
         None
@@ -133,34 +97,20 @@ impl CacheIndex {
         if let Some(result) = self.find_remote_package_cached(file_url) {
             return Ok(Some(result));
         }
-
         let (repo_url, subpath) = git::split_repo_and_subpath(file_url)?;
         if subpath.is_empty() {
             return Ok(None);
         }
-
-        self.discover_remote_packages(&repo_url)?;
-        Ok(self.find_remote_package_cached(file_url))
-    }
-
-    fn discover_remote_packages(&self, repo_url: &str) -> Result<()> {
-        let source_dir = ensure_source_repo(repo_url)?;
-        let tags = git::list_all_tags(&source_dir)?;
-
-        let mut packages: BTreeMap<String, Version> = BTreeMap::new();
-        for tag in tags {
+        let source_dir = ensure_source_repo(&repo_url)?;
+        let mut packages = BTreeMap::<String, Version>::new();
+        for tag in git::list_all_tags(&source_dir)? {
             if let Some((pkg_path, version)) = tags::parse_tag(&tag) {
                 packages
                     .entry(pkg_path)
-                    .and_modify(|v| {
-                        if version > *v {
-                            *v = version.clone()
-                        }
-                    })
+                    .and_modify(|v| *v = (*v).clone().max(version.clone()))
                     .or_insert(version);
             }
         }
-
         let conn = self.conn();
         conn.execute(
             "DELETE FROM remote_packages WHERE repo_url = ?1",
@@ -172,25 +122,14 @@ impl CacheIndex {
                 params![repo_url, package_path, version.to_string()],
             )?;
         }
-
-        Ok(())
+        Ok(self.find_remote_package_cached(file_url))
     }
-}
-
-fn index_path() -> PathBuf {
-    dirs::home_dir()
-        .expect("Cannot determine home directory")
-        .join(format!(".pcb/cache/index_v{SCHEMA_VERSION}.sqlite"))
 }
 
 pub fn cache_base() -> PathBuf {
     pcb_zen_core::DefaultFileProvider::new().cache_dir()
 }
 
-/// Point `<workspace>/.pcb/stdlib` at the running toolchain's stdlib.
-///
-/// Generated KiCad files reference stdlib footprints through this link, so
-/// their paths stay the same on every machine and toolchain.
 pub fn ensure_workspace_stdlib_symlink(workspace_root: &Path) -> Result<()> {
     ensure_symlink(
         &discover_source()?,
@@ -198,28 +137,17 @@ pub fn ensure_workspace_stdlib_symlink(workspace_root: &Path) -> Result<()> {
     )
 }
 
-/// Ensure the workspace cache symlink exists.
-///
-/// Creates <workspace_root>/.pcb/cache as a symlink to ~/.pcb/cache.
-/// This provides stable workspace-relative paths in generated files.
 pub fn ensure_workspace_cache_symlink(workspace_root: &Path) -> Result<()> {
-    let home_dir = dirs::home_dir().expect("Cannot determine home directory");
-
-    // Skip if workspace_root is home directory - would create self-symlink
-    if workspace_root == home_dir {
+    if workspace_root == dirs::home_dir().expect("Cannot determine home directory") {
         return Ok(());
     }
-
     let home_cache = cache_base();
     std::fs::create_dir_all(&home_cache)?;
     ensure_symlink(&home_cache, &workspace_root.join(".pcb/cache"))
 }
 
-/// Make `link` a symlink to `target`, replacing whatever is there.
 fn ensure_symlink(target: &Path, link: &Path) -> Result<()> {
-    let linked = || std::fs::read_link(link).is_ok_and(|current| current == target);
-    // A concurrent command may relink between our removal and creation: take
-    // its link if it points at `target`, otherwise replace it again.
+    let linked = || std::fs::read_link(link).is_ok_and(|cur| cur == target);
     for _ in 0..3 {
         if linked() {
             return Ok(());
@@ -229,7 +157,6 @@ fn ensure_symlink(target: &Path, link: &Path) -> Result<()> {
         }
         let _ = std::fs::remove_file(link);
         let _ = std::fs::remove_dir_all(link);
-
         #[cfg(unix)]
         let created = std::os::unix::fs::symlink(target, link);
         #[cfg(windows)]
@@ -254,17 +181,15 @@ fn ensure_symlink(target: &Path, link: &Path) -> Result<()> {
 
 pub fn ensure_source_repo(repo_url: &str) -> Result<PathBuf> {
     let source_dir = source_repo_dir(repo_url)?;
-
-    if source_dir.join(".git").exists() && source_repo_fetched_in_process(repo_url) {
+    let fetched = || FETCHED_SOURCE_REPOS.lock().unwrap().contains(repo_url);
+    if source_dir.join(".git").exists() && fetched() {
         return Ok(source_dir);
     }
-
     let _lock = git::lock_dir(&source_dir)?;
     let repo_exists = source_dir.join(".git").exists();
-    if repo_exists && source_repo_fetched_in_process(repo_url) {
+    if repo_exists && fetched() {
         return Ok(source_dir);
     }
-
     let spinner = Spinner::builder(format!("Fetching {repo_url}")).start();
     let result = if repo_exists {
         git::fetch_in_source_repo(&source_dir)
@@ -276,14 +201,15 @@ pub fn ensure_source_repo(repo_url: &str) -> Result<PathBuf> {
         return Err(err);
     }
     spinner.finish();
-    mark_source_repo_fetched(repo_url);
-
+    FETCHED_SOURCE_REPOS
+        .lock()
+        .unwrap()
+        .insert(repo_url.to_string());
     Ok(source_dir)
 }
 
 pub fn source_repo_dir(repo_url: &str) -> Result<PathBuf> {
-    let home =
-        dirs::home_dir().ok_or_else(|| anyhow::anyhow!("Cannot determine home directory"))?;
+    let home = dirs::home_dir().context("Cannot determine home directory")?;
     Ok(home.join(".pcb/src").join(repo_url.replace('/', "--")))
 }
 

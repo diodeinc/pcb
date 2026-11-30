@@ -10,9 +10,9 @@ use super::{
 use crate::{component_slots, root_interface};
 
 pub(super) fn reduce(netlist: &Schematic) -> Result<ConnectivityGraph> {
-    let mut components = component_slots::component_symbols(netlist)?
+    let mut components = component_slots::component_slot_keys(netlist)?
         .into_iter()
-        .map(|(slot, _)| ComponentNode {
+        .map(|slot| ComponentNode {
             managed_slot: Some(slot),
             origin: ComponentOrigin::Zener,
         })

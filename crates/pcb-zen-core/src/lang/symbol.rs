@@ -1,47 +1,44 @@
 #![allow(clippy::needless_lifetimes)]
 
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
 
 use allocative::Allocative;
+use anyhow::anyhow;
+use pcb_eda::kicad::symbol_library::KicadSymbolLibrary;
 use starlark::{
     any::ProvidesStaticType,
     collections::SmallMap,
     eval::Evaluator,
     starlark_simple_value,
     values::{
-        Absent, Freeze, Heap, NoSerialize, StarlarkValue, Trace, Value, list::StarlarkList,
-        starlark_value, tuple::StarlarkTuple,
+        Absent, Freeze, Heap, NoSerialize, StarlarkValue, Trace, Value, dict::AllocDict,
+        list::StarlarkList, starlark_value, tuple::StarlarkTuple,
     },
 };
-use std::sync::LazyLock;
 use tracing::instrument;
 
-use std::collections::{HashMap, HashSet};
-
 use crate::lang::evaluator_ext::EvaluatorExt;
-use crate::{EvalContext, EvalContextConfig, FileProvider};
-
-use anyhow::anyhow;
-use pcb_eda::kicad::symbol_library::KicadSymbolLibrary;
+use crate::{EvalContext, FileProvider};
 
 /// Global cache for parsed symbol libraries.
-/// The `KicadSymbolLibrary` handles its own internal caching of resolved symbols.
 static SYMBOL_LIBRARY_CACHE: LazyLock<RwLock<HashMap<String, Arc<KicadSymbolLibrary>>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
-pub fn invalidate_symbol_library(path: &Path, file_provider: &dyn crate::FileProvider) {
-    let canonical_path = file_provider
+macro_rules! sym_err {
+    ($($arg:tt)*) => {
+        starlark::Error::new_other(anyhow!($($arg)*))
+    };
+}
+
+pub fn invalidate_symbol_library(path: &Path, file_provider: &dyn FileProvider) {
+    let canonical = file_provider
         .canonicalize(path)
         .unwrap_or_else(|_| path.to_path_buf());
-    let canonical_key = canonical_path.to_string_lossy().into_owned();
-    let raw_key = path.to_string_lossy().into_owned();
-
     if let Ok(mut cache) = SYMBOL_LIBRARY_CACHE.write() {
-        cache.remove(&canonical_key);
-        if raw_key != canonical_key {
-            cache.remove(&raw_key);
-        }
+        cache.remove(canonical.to_string_lossy().as_ref());
+        cache.remove(path.to_string_lossy().as_ref());
     }
 }
 
@@ -63,51 +60,75 @@ pub struct SymbolPin {
     pub alternates: Vec<SymbolPinAlternate>,
 }
 
+#[derive(Clone)]
+struct SymbolData {
+    name: Option<String>,
+    pad_to_signal: SmallMap<String, String>,
+    signal_to_pads: Vec<(String, Vec<String>)>,
+    signal_pin_types: HashMap<String, Vec<String>>,
+    has_no_connect_signals: bool,
+    pins: Vec<SymbolPin>,
+    source_uri: Option<String>,
+    source_format_version: Option<i32>,
+    raw_sexp: Option<String>,
+    properties: SmallMap<String, String>,
+    in_bom: bool,
+    internal_connectivity: pcb_sch::InternalConnectivity,
+}
+
+impl Default for SymbolData {
+    fn default() -> Self {
+        Self {
+            name: None,
+            pad_to_signal: SmallMap::new(),
+            signal_to_pads: Vec::new(),
+            signal_pin_types: HashMap::new(),
+            has_no_connect_signals: false,
+            pins: Vec::new(),
+            source_uri: None,
+            source_format_version: None,
+            raw_sexp: None,
+            properties: SmallMap::new(),
+            in_bom: true,
+            internal_connectivity: pcb_sch::InternalConnectivity::default(),
+        }
+    }
+}
+
 #[derive(Clone, Trace, ProvidesStaticType, NoSerialize, Allocative, Freeze)]
 #[repr(C)]
 pub struct SymbolValue {
-    pub name: Option<String>,
-    pub pad_to_signal: SmallMap<String, String>, // pad name -> signal name
-    pub pins: Vec<SymbolPin>, // Full pin metadata preserved from the source symbol
-    pub source_uri: Option<String>, // Stable package URI for the symbol library when available
-    pub source_format_version: Option<i32>, // Declared KiCad symbol-library format version
-    pub raw_sexp: Option<String>, // Raw s-expression of the symbol (if loaded from file, otherwise None)
-    pub properties: SmallMap<String, String>, // Properties from the symbol definition
-    pub in_bom: bool,             // KiCad in_bom flag (inverse of skip_bom)
     #[freeze(identity)]
     #[trace(unsafe_ignore)]
     #[allocative(skip)]
-    pub internal_connectivity: pcb_sch::InternalConnectivity,
+    data: Arc<SymbolData>,
 }
 
 impl std::fmt::Debug for SymbolValue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut debug = f.debug_struct("Symbol");
-        debug.field("name", &self.name);
-        if let Some(source_uri) = &self.source_uri {
+        debug.field("name", &self.data.name);
+        if let Some(source_uri) = &self.data.source_uri {
             debug.field("source_uri", source_uri);
         }
-
-        // Sort pins for deterministic output
-        if !self.pad_to_signal.is_empty() {
-            let mut pins: Vec<_> = self.pad_to_signal.iter().collect();
-            pins.sort_by_key(|(k, _)| k.as_str());
-            let pins_map: std::collections::BTreeMap<_, _> =
-                pins.into_iter().map(|(k, v)| (k.as_str(), v)).collect();
-            debug.field("pins", &pins_map);
+        if !self.data.pad_to_signal.is_empty() {
+            let pins: BTreeMap<&str, &String> = self
+                .data
+                .pad_to_signal
+                .iter()
+                .map(|(k, v)| (k.as_str(), v))
+                .collect();
+            debug.field("pins", &pins);
         }
-
-        // Sort properties for deterministic output
-        if !self.properties.is_empty() {
-            let mut props: Vec<_> = self.properties.iter().collect();
-            props.sort_by_key(|(k, _)| k.as_str());
-            let props_map: std::collections::BTreeMap<_, _> = props
-                .into_iter()
+        if !self.data.properties.is_empty() {
+            let props: BTreeMap<&str, &str> = self
+                .data
+                .properties
+                .iter()
                 .map(|(k, v)| (k.as_str(), v.as_str()))
                 .collect();
-            debug.field("properties", &props_map);
+            debug.field("properties", &props);
         }
-
         debug.finish()
     }
 }
@@ -125,37 +146,28 @@ impl<'v> StarlarkValue<'v> for SymbolValue {
         #[starlark(default = Absent)] library: Option<&str>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<SymbolValue> {
-        let name_val = name.map(str::to_owned);
-        let library_val = library.map(str::to_owned);
-
-        let (resolved_library, resolved_name) = if let Some(spec_val) = library_spec {
-            if let Some(spec_str) = spec_val.unpack_str() {
-                if let Some(colon_pos) = spec_str.rfind(':') {
-                    let lib_part = &spec_str[..colon_pos];
-                    let name_part = &spec_str[colon_pos + 1..];
-
-                    if library_val.is_some() || name_val.is_some() {
-                        return Err(starlark::Error::new_other(anyhow!(
+        let (resolved_library, resolved_name) = match library_spec {
+            Some(spec_val) => {
+                let spec_str = spec_val
+                    .unpack_str()
+                    .ok_or_else(|| sym_err!("Positional argument must be a string"))?;
+                if let Some((lib_part, name_part)) = spec_str.rsplit_once(':') {
+                    if library.is_some() || name.is_some() {
+                        return Err(sym_err!(
                             "Cannot specify both positional 'library:name' argument and named 'library' or 'name' parameters"
-                        )));
+                        ));
                     }
-
                     (Some(lib_part.to_owned()), Some(name_part.to_owned()))
                 } else {
-                    if library_val.is_some() {
-                        return Err(starlark::Error::new_other(anyhow!(
+                    if library.is_some() {
+                        return Err(sym_err!(
                             "Cannot specify both positional library argument and named 'library' parameter"
-                        )));
+                        ));
                     }
-                    (Some(spec_str.to_owned()), name_val)
+                    (Some(spec_str.to_owned()), name.map(str::to_owned))
                 }
-            } else {
-                return Err(starlark::Error::new_other(anyhow!(
-                    "Positional argument must be a string"
-                )));
             }
-        } else {
-            (library_val, name_val)
+            None => (library.map(str::to_owned), name.map(str::to_owned)),
         };
 
         SymbolValue::from_args(
@@ -167,29 +179,19 @@ impl<'v> StarlarkValue<'v> for SymbolValue {
     }
 
     fn get_attr(this: &Self, attr: &str, heap: Heap<'v>) -> Option<Value<'v>> {
-        match attr {
-            "properties" => {
-                let props_vec: Vec<(Value<'v>, Value<'v>)> = this
+        (attr == "properties").then(|| {
+            heap.alloc(AllocDict(
+                this.data
                     .properties
                     .iter()
-                    .map(|(key, value)| {
-                        (
-                            heap.alloc(key.as_str()).to_value(),
-                            heap.alloc(value.as_str()).to_value(),
-                        )
-                    })
-                    .collect();
-                Some(
-                    heap.alloc(starlark::values::dict::AllocDict(props_vec))
-                        .to_value(),
-                )
-            }
-            _ => None,
-        }
+                    .map(|(k, v)| (k.as_str(), v.as_str())),
+            ))
+            .to_value()
+        })
     }
 
     fn has_attr(_this: &Self, attr: &str, _heap: Heap<'v>) -> bool {
-        matches!(attr, "properties")
+        attr == "properties"
     }
 
     fn dir_attr(_this: &Self) -> Vec<String> {
@@ -202,22 +204,21 @@ impl std::fmt::Display for SymbolValue {
         write!(
             f,
             "Symbol {{ name: \"{}\", pins: {{",
-            self.name.as_deref().unwrap_or("<unknown>")
+            self.data.name.as_deref().unwrap_or("<unknown>")
         )?;
-
-        let mut pins: Vec<_> = self.pad_to_signal.iter().collect();
-        pins.sort_by_key(|(key, _)| *key);
-
-        let mut first = true;
-        for (pad_name, signal_value) in pins {
-            if !first {
+        let pins: BTreeMap<&str, &str> = self
+            .data
+            .pad_to_signal
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        for (i, (pad, sig)) in pins.into_iter().enumerate() {
+            if i > 0 {
                 write!(f, ",")?;
             }
-            first = false;
-            write!(f, " \"{pad_name}\": \"{signal_value}\"")?;
+            write!(f, " \"{pad}\": \"{sig}\"")?;
         }
-        write!(f, " }} }}")?;
-        Ok(())
+        write!(f, " }} }}")
     }
 }
 
@@ -229,206 +230,110 @@ impl<'v> SymbolValue {
         library: Option<String>,
         eval_ctx: &EvalContext,
     ) -> Result<SymbolValue, starlark::Error> {
-        // Case 1: Explicit definition
         if let Some(def_val) = definition {
-            let name = name
-                .map(|s| s.to_owned())
-                .unwrap_or_else(|| "Symbol".to_owned());
-
             let def_list = StarlarkList::from_value(def_val).ok_or_else(|| {
-                starlark::Error::new_other(anyhow!(
-                    "`definition` must be a list of (signal_name, [pad_names]) tuples"
-                ))
+                sym_err!("`definition` must be a list of (signal_name, [pad_names]) tuples")
             })?;
-
             let mut pad_to_signal: SmallMap<String, String> = SmallMap::new();
-
             for item in def_list.values() {
                 let tuple = StarlarkTuple::from_value(item).ok_or_else(|| {
-                    starlark::Error::new_other(anyhow!(
-                        "Each definition item must be a tuple of (signal_name, [pad_names])"
-                    ))
+                    sym_err!("Each definition item must be a tuple of (signal_name, [pad_names])")
                 })?;
-
-                let tuple_items: Vec<_> = tuple.values().collect();
-                if tuple_items.len() != 2 {
-                    return Err(starlark::Error::new_other(anyhow!(
+                let [sig_val, pads_val] = tuple.content() else {
+                    return Err(sym_err!(
                         "Each definition tuple must have exactly 2 elements: (signal_name, [pad_names])"
-                    )));
-                }
-
-                let signal_name = tuple_items[0].unpack_str().ok_or_else(|| {
-                    starlark::Error::new_other(anyhow!("Signal name must be a string"))
-                })?;
-
-                let pad_list = StarlarkList::from_value(tuple_items[1]).ok_or_else(|| {
-                    starlark::Error::new_other(anyhow!("Pad names must be a list"))
-                })?;
-
+                    ));
+                };
+                let signal_name = sig_val
+                    .unpack_str()
+                    .ok_or_else(|| sym_err!("Signal name must be a string"))?;
+                let pad_list = StarlarkList::from_value(*pads_val)
+                    .ok_or_else(|| sym_err!("Pad names must be a list"))?;
                 if pad_list.is_empty() {
-                    return Err(starlark::Error::new_other(anyhow!(
-                        "Pad list for signal '{}' cannot be empty",
-                        signal_name
-                    )));
+                    return Err(sym_err!(
+                        "Pad list for signal '{signal_name}' cannot be empty"
+                    ));
                 }
-
-                // For each pad in the list, create a mapping from pad to signal
                 for pad_val in pad_list.values() {
-                    let pad_name = pad_val.unpack_str().ok_or_else(|| {
-                        starlark::Error::new_other(anyhow!("Pad name must be a string"))
-                    })?;
-
-                    // Check for duplicate pad assignments
-                    if pad_to_signal.contains_key(pad_name) {
-                        return Err(starlark::Error::new_other(anyhow!(
-                            "Pad '{}' is already assigned to signal '{}'",
-                            pad_name,
-                            pad_to_signal
-                                .get(pad_name)
-                                .unwrap_or(&"<unknown>".to_string())
-                        )));
+                    let pad_name = pad_val
+                        .unpack_str()
+                        .ok_or_else(|| sym_err!("Pad name must be a string"))?;
+                    if let Some(existing) = pad_to_signal.get(pad_name) {
+                        return Err(sym_err!(
+                            "Pad '{pad_name}' is already assigned to signal '{existing}'"
+                        ));
                     }
-
                     pad_to_signal.insert(pad_name.to_owned(), signal_name.to_owned());
                 }
             }
-
             let pins = symbol_pins_from_pad_map(&pad_to_signal);
-
-            Ok(SymbolValue {
-                name: Some(name),
+            return Ok(SymbolValue::from_data(SymbolData {
+                name: Some(name.unwrap_or_else(|| "Symbol".to_owned())),
                 pad_to_signal,
                 pins,
-                source_uri: None,
-                source_format_version: None,
-                raw_sexp: None,
-                properties: SmallMap::new(),
-                in_bom: true,
-                internal_connectivity: pcb_sch::InternalConnectivity::default(),
-            })
+                ..Default::default()
+            }));
         }
-        // Case 2: Load from library
-        else if let Some(library_path) = library {
-            let current_file = eval_ctx
-                .source_path()
-                .ok_or_else(|| starlark::Error::new_other(anyhow!("No source path available")))?;
 
-            let resolved_path = resolve_symbol_library_path(
-                &library_path,
-                eval_ctx,
-                std::path::Path::new(&current_file),
-            )?;
-
-            // Loading a symbol from a library is pure in (resolved_path, name),
-            // so the constructed value is reusable across evaluations.
-            let cache_key = (resolved_path, name);
-            if let Some(cached) = eval_ctx.caches().symbol_cache.get(&cache_key) {
-                return Ok(cached);
-            }
-            let value = Self::load_library_symbol(&cache_key.0, cache_key.1.clone(), eval_ctx)?;
-            eval_ctx
-                .caches()
-                .symbol_cache
-                .insert(cache_key, value.clone());
-            Ok(value)
-        } else {
-            Err(starlark::Error::new_other(anyhow!(
+        let Some(library_path) = library else {
+            return Err(sym_err!(
                 "Symbol requires either 'definition' or 'library' parameter"
-            )))
-        }
+            ));
+        };
+        let current_file = eval_ctx
+            .source_path()
+            .ok_or_else(|| sym_err!("No source path available"))?;
+        let resolved_path =
+            resolve_symbol_library_path(&library_path, eval_ctx, Path::new(&current_file))?;
+
+        let slot = eval_ctx
+            .caches()
+            .symbol_cache
+            .slot((resolved_path.clone(), name.clone()));
+        let result = slot.get_or_init(|| {
+            Self::load_library_symbol(&resolved_path, name, eval_ctx).map_err(|e| e.to_string())
+        });
+        result.clone().map_err(|msg| sym_err!("{msg}"))
     }
 
-    /// Load a symbol from a resolved library path (a `.kicad_sym` file or a
-    /// split-library directory).
     fn load_library_symbol(
-        resolved_path: &std::path::Path,
+        resolved_path: &Path,
         name: Option<String>,
         eval_ctx: &EvalContext,
-    ) -> Result<SymbolValue, starlark::Error> {
+    ) -> starlark::Result<SymbolValue> {
         let file_provider = eval_ctx.file_provider();
-
-        let (_symbol_name, symbol, source_path, source_format_version) = if file_provider
-            .is_directory(resolved_path)
-        {
-            load_split_library_symbol(resolved_path, name, file_provider)?
-        } else {
-            // Get or load the library (lazy - only scans for symbol names, doesn't parse them)
-            let library = get_or_load_library(resolved_path, file_provider)?;
-
-            // Determine which symbol to use
-            let symbol_name = if let Some(name) = name {
-                // Verify the symbol exists
-                if !library.has_symbol(&name) {
-                    let available: Vec<_> = library.symbol_names();
-                    return Err(starlark::Error::new_other(anyhow!(
-                        "Symbol '{}' not found in library '{}'. Available symbols: {}",
-                        name,
-                        resolved_path.display(),
-                        available.join(", ")
-                    )));
-                }
-                name
+        let (symbol, source_path, source_format_version) =
+            if file_provider.is_directory(resolved_path) {
+                load_split_library_symbol(resolved_path, name, file_provider)?
             } else {
-                // No specific name provided, need exactly one symbol in library
-                let names = library.symbol_names();
-                if names.len() == 1 {
-                    names[0].to_string()
-                } else if names.is_empty() {
-                    return Err(starlark::Error::new_other(anyhow!(
-                        "No symbols found in library '{}'",
-                        resolved_path.display()
-                    )));
-                } else {
-                    return Err(starlark::Error::new_other(anyhow!(
-                        "Library '{}' contains {} symbols. Please specify which one with the 'name' parameter. Available symbols: {}",
-                        resolved_path.display(),
-                        names.len(),
-                        names.join(", ")
-                    )));
-                }
+                let library = get_or_load_library(resolved_path, file_provider)?;
+                let available = library.symbol_names();
+                let symbol_name = select_symbol_name(resolved_path, name, &available)?;
+                let symbol = parse_library_symbol(&library, &symbol_name, None)?;
+                (
+                    symbol,
+                    resolved_path.to_path_buf(),
+                    library.format_version(),
+                )
             };
-
-            // Now get the specific symbol (this does the actual parsing + extends resolution)
-            let symbol = library
-                .get_symbol_lazy_as_eda(&symbol_name)
-                .map_err(|e| {
-                    starlark::Error::new_other(anyhow!(
-                        "Failed to parse symbol '{}': {}",
-                        symbol_name,
-                        e
-                    ))
-                })?
-                .ok_or_else(|| {
-                    starlark::Error::new_other(anyhow!(
-                        "Symbol '{}' not found in library",
-                        symbol_name
-                    ))
-                })?;
-            (
-                symbol_name,
-                symbol,
-                resolved_path.to_path_buf(),
-                library.format_version(),
-            )
-        };
 
         let source_uri = eval_ctx
             .resolution()
             .format_package_uri(&source_path)
             .ok_or_else(|| {
-                starlark::Error::new_other(anyhow!(
+                sym_err!(
                     "Symbol library '{}' must resolve inside a workspace or dependency package",
                     source_path.display()
-                ))
+                )
             })?;
         let sexpr = symbol.raw_sexp.as_ref().map(|s| {
             pcb_sexpr::formatter::format_tree(s, pcb_sexpr::formatter::FormatMode::Normal)
         });
-
-        let mut properties = SmallMap::new();
-        for (key, value) in &symbol.properties {
-            properties.insert(key.clone(), value.clone());
-        }
+        let properties = symbol
+            .properties
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
 
         Ok(SymbolValue::from_eda_symbol(
             &symbol,
@@ -439,59 +344,132 @@ impl<'v> SymbolValue {
         ))
     }
 
+    fn from_data(mut data: SymbolData) -> Self {
+        let mut grouped: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        for (pad_number, signal_val) in data.pad_to_signal.iter() {
+            grouped
+                .entry(signal_val.as_str())
+                .or_default()
+                .push(pad_number.clone());
+        }
+        data.signal_to_pads = grouped
+            .into_iter()
+            .map(|(sig, pads)| (sig.to_owned(), pads))
+            .collect();
+        let mut pin_types_by_signal: HashMap<&str, BTreeSet<&str>> = HashMap::new();
+        for pin in &data.pins {
+            let Some(sig) = data.pad_to_signal.get(&pin.number) else {
+                continue;
+            };
+            let entry = pin_types_by_signal.entry(sig.as_str()).or_default();
+            if let Some(t) = pin.electrical_type.as_deref() {
+                entry.insert(t);
+            }
+            for alt in &pin.alternates {
+                if let Some(t) = alt.electrical_type.as_deref() {
+                    entry.insert(t);
+                }
+            }
+        }
+        data.has_no_connect_signals = false;
+        data.signal_pin_types = pin_types_by_signal
+            .into_iter()
+            .filter(|(_, types)| !types.is_empty())
+            .map(|(sig, types)| {
+                if types.len() == 1 && types.contains("no_connect") {
+                    data.has_no_connect_signals = true;
+                }
+                (
+                    sig.to_owned(),
+                    types.into_iter().map(str::to_owned).collect(),
+                )
+            })
+            .collect();
+        Self {
+            data: Arc::new(data),
+        }
+    }
+
+    pub(crate) fn from_pad_map(pad_to_signal: SmallMap<String, String>) -> Self {
+        let pins = symbol_pins_from_pad_map(&pad_to_signal);
+        Self::from_data(SymbolData {
+            pad_to_signal,
+            pins,
+            ..Default::default()
+        })
+    }
+
+    pub(crate) fn with_pad_to_signal(&self, pad_to_signal: SmallMap<String, String>) -> Self {
+        let mut data = (*self.data).clone();
+        data.pad_to_signal = pad_to_signal;
+        Self::from_data(data)
+    }
+
     pub fn name(&self) -> Option<&str> {
-        self.name.as_deref()
+        self.data.name.as_deref()
     }
-
     pub fn pad_to_signal(&self) -> &SmallMap<String, String> {
-        &self.pad_to_signal
+        &self.data.pad_to_signal
     }
-
+    pub fn signal_to_pads(&self) -> &[(String, Vec<String>)] {
+        &self.data.signal_to_pads
+    }
+    pub fn has_signal(&self, name: &str) -> bool {
+        self.data
+            .signal_to_pads
+            .binary_search_by(|(s, _)| s.as_str().cmp(name))
+            .is_ok()
+    }
+    pub fn signal_pin_types(&self, signal_name: &str) -> &[String] {
+        self.data
+            .signal_pin_types
+            .get(signal_name)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+    pub fn is_signal_only_no_connect(&self, signal_name: &str) -> bool {
+        matches!(self.signal_pin_types(signal_name), [pt] if pt == "no_connect")
+    }
+    pub fn has_no_connect_signals(&self) -> bool {
+        self.data.has_no_connect_signals
+    }
     pub fn pins(&self) -> &[SymbolPin] {
-        &self.pins
+        &self.data.pins
     }
-
     pub fn source_uri(&self) -> Option<&str> {
-        self.source_uri.as_deref()
+        self.data.source_uri.as_deref()
     }
-
     pub fn raw_sexp(&self) -> Option<&str> {
-        self.raw_sexp.as_deref()
+        self.data.raw_sexp.as_deref()
     }
-
     pub fn source_format_version(&self) -> Option<i32> {
-        self.source_format_version
+        self.data.source_format_version
     }
-
     pub fn signal_names(&self) -> impl Iterator<Item = &str> {
-        self.pad_to_signal.values().map(|v| v.as_str())
+        self.data.pad_to_signal.values().map(String::as_str)
     }
-
     pub fn properties(&self) -> &SmallMap<String, String> {
-        &self.properties
+        &self.data.properties
     }
-
+    pub fn in_bom(&self) -> bool {
+        self.data.in_bom
+    }
     pub fn internal_connectivity(&self) -> &pcb_sch::InternalConnectivity {
-        &self.internal_connectivity
+        &self.data.internal_connectivity
     }
 
     pub fn explicit_jumper_signal_groups(&self) -> Vec<Vec<&str>> {
-        self.internal_connectivity
+        self.data
+            .internal_connectivity
             .groups
             .iter()
             .filter_map(|group| {
-                let mut signals = Vec::new();
                 let mut seen = HashSet::new();
-
-                for number in group {
-                    let Some(signal) = self.pad_to_signal.get(number) else {
-                        continue;
-                    };
-                    if seen.insert(signal.as_str()) {
-                        signals.push(signal.as_str());
-                    }
-                }
-
+                let signals: Vec<&str> = group
+                    .iter()
+                    .filter_map(|n| self.data.pad_to_signal.get(n).map(String::as_str))
+                    .filter(|sig| seen.insert(*sig))
+                    .collect();
                 (signals.len() >= 2).then_some(signals)
             })
             .collect()
@@ -509,8 +487,7 @@ impl<'v> SymbolValue {
             .pins
             .iter()
             .map(|pin| {
-                // First occurrence wins: repeated pin numbers are one logical
-                // terminal, and the first occurrence names its public signal.
+                // First occurrence wins for repeated pin numbers.
                 if !pad_to_signal.contains_key(&pin.number) {
                     pad_to_signal.insert(pin.number.clone(), pin.signal_name().to_owned());
                 }
@@ -523,17 +500,17 @@ impl<'v> SymbolValue {
                     alternates: pin
                         .alternates
                         .iter()
-                        .map(|alternate| SymbolPinAlternate {
-                            name: alternate.name.clone(),
-                            electrical_type: alternate.electrical_type.clone(),
-                            graphical_style: alternate.graphical_style.clone(),
+                        .map(|alt| SymbolPinAlternate {
+                            name: alt.name.clone(),
+                            electrical_type: alt.electrical_type.clone(),
+                            graphical_style: alt.graphical_style.clone(),
                         })
                         .collect(),
                 }
             })
             .collect();
 
-        Self {
+        Self::from_data(SymbolData {
             name: Some(symbol.name.clone()),
             pad_to_signal,
             pins,
@@ -546,7 +523,8 @@ impl<'v> SymbolValue {
                 symbol.internal_connectivity.duplicate_numbers_are_jumpers,
                 symbol.internal_connectivity.groups.iter().cloned(),
             ),
-        }
+            ..Default::default()
+        })
     }
 }
 
@@ -564,14 +542,67 @@ pub(crate) fn symbol_pins_from_pad_map(pad_to_signal: &SmallMap<String, String>)
         .collect()
 }
 
-/// Get a library from cache, or load it lazily if not cached.
-///
-/// This only scans the file for symbol names and byte ranges - it does NOT
-/// parse any symbols. Individual symbols are parsed on-demand via `get_symbol_lazy`.
+fn select_symbol_name<S: AsRef<str>>(
+    library_path: &Path,
+    requested: Option<String>,
+    available: &[S],
+) -> starlark::Result<String> {
+    let join_available = || {
+        available
+            .iter()
+            .map(AsRef::as_ref)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if let Some(name) = requested {
+        if available.iter().any(|c| c.as_ref() == name) {
+            Ok(name)
+        } else {
+            Err(sym_err!(
+                "Symbol '{name}' not found in library '{}'. Available symbols: {}",
+                library_path.display(),
+                join_available()
+            ))
+        }
+    } else {
+        match available {
+            [only] => Ok(only.as_ref().to_owned()),
+            [] => Err(sym_err!(
+                "No symbols found in library '{}'",
+                library_path.display()
+            )),
+            _ => Err(sym_err!(
+                "Library '{}' contains {} symbols. Please specify which one with the 'name' parameter. Available symbols: {}",
+                library_path.display(),
+                available.len(),
+                join_available()
+            )),
+        }
+    }
+}
+
+fn parse_library_symbol(
+    library: &KicadSymbolLibrary,
+    symbol_name: &str,
+    dir: Option<&Path>,
+) -> starlark::Result<pcb_eda::Symbol> {
+    library
+        .get_symbol_lazy_as_eda(symbol_name)
+        .map_err(|e| sym_err!("Failed to parse symbol '{symbol_name}': {e}"))?
+        .ok_or_else(|| match dir {
+            Some(d) => sym_err!(
+                "Symbol '{symbol_name}' not found in library '{}'",
+                d.display()
+            ),
+            None => sym_err!("Symbol '{symbol_name}' not found in library"),
+        })
+}
+
+/// Get a library from cache, or load it lazily (scanning names and byte ranges only).
 #[instrument(name = "load_library", skip(file_provider), fields(path = %path.display()))]
 fn get_or_load_library(
-    path: &std::path::Path,
-    file_provider: &dyn crate::FileProvider,
+    path: &Path,
+    file_provider: &dyn FileProvider,
 ) -> starlark::Result<Arc<KicadSymbolLibrary>> {
     let cache_key = file_provider
         .canonicalize(path)
@@ -579,43 +610,25 @@ fn get_or_load_library(
         .to_string_lossy()
         .into_owned();
 
-    // Check cache first (read lock)
+    if let Some(library) = SYMBOL_LIBRARY_CACHE
+        .read()
+        .map_err(|e| sym_err!("Failed to lock cache: {e}"))?
+        .get(&cache_key)
     {
-        let cache = SYMBOL_LIBRARY_CACHE
-            .read()
-            .map_err(|e| starlark::Error::new_other(anyhow!("Failed to lock cache: {}", e)))?;
-        if let Some(library) = cache.get(&cache_key) {
-            return Ok(Arc::clone(library));
-        }
+        return Ok(Arc::clone(library));
     }
 
-    // Not in cache - read and scan the file (lazy, no full parsing)
-    let contents = file_provider.read_file(path).map_err(|e| {
-        starlark::Error::new_other(anyhow!(
-            "Failed to read symbol library '{}': {}",
-            path.display(),
-            e
-        ))
-    })?;
-
-    let library = KicadSymbolLibrary::from_string(contents).map_err(|e| {
-        starlark::Error::new_other(anyhow!(
-            "Failed to parse symbol library {}: {}",
-            path.display(),
-            e
-        ))
-    })?;
-
-    let library = Arc::new(library);
-
-    // Store in cache (write lock)
-    {
-        let mut cache = SYMBOL_LIBRARY_CACHE
-            .write()
-            .map_err(|e| starlark::Error::new_other(anyhow!("Failed to lock cache: {}", e)))?;
-        cache.insert(cache_key, Arc::clone(&library));
-    }
-
+    let contents = file_provider
+        .read_file(path)
+        .map_err(|e| sym_err!("Failed to read symbol library '{}': {e}", path.display()))?;
+    let library = Arc::new(
+        KicadSymbolLibrary::from_string(contents)
+            .map_err(|e| sym_err!("Failed to parse symbol library {}: {e}", path.display()))?,
+    );
+    SYMBOL_LIBRARY_CACHE
+        .write()
+        .map_err(|e| sym_err!("Failed to lock cache: {e}"))?
+        .insert(cache_key, Arc::clone(&library));
     Ok(library)
 }
 
@@ -624,217 +637,131 @@ fn resolve_symbol_library_path(
     eval_ctx: &EvalContext,
     current_file: &Path,
 ) -> starlark::Result<PathBuf> {
-    let config = eval_ctx.get_config();
-    let file_provider = eval_ctx.file_provider();
-
-    match config.resolve_path(library_path, current_file) {
-        Ok(path) if path_exists(file_provider, &path) => Ok(path),
-        Ok(path) => Ok(existing_split_symbol_library_path(
-            library_path,
-            config,
-            current_file,
-            file_provider,
-        )
-        .unwrap_or(path)),
-        Err(err) => {
-            existing_split_symbol_library_path(library_path, config, current_file, file_provider)
-                .ok_or_else(|| unresolved_symbol_library_path(err))
-        }
-    }
-}
-
-fn existing_split_symbol_library_path(
-    library_path: &str,
-    config: &EvalContextConfig,
-    current_file: &Path,
-    file_provider: &dyn FileProvider,
-) -> Option<PathBuf> {
-    let stem = library_path.strip_suffix(".kicad_sym")?;
-    let split_library_path = format!("{stem}.kicad_symdir");
-    let path = config
-        .resolve_path(&split_library_path, current_file)
-        .ok()?;
-
-    path_exists(file_provider, &path).then_some(path)
-}
-
-fn path_exists(file_provider: &dyn FileProvider, path: &Path) -> bool {
-    file_provider.exists(path) || file_provider.is_directory(path)
-}
-
-fn unresolved_symbol_library_path(err: anyhow::Error) -> starlark::Error {
-    starlark::Error::new_other(anyhow!("Failed to resolve library path: {}", err))
-}
-
-fn split_library_symbol_files(
-    dir: &std::path::Path,
-    file_provider: &dyn crate::FileProvider,
-) -> starlark::Result<Vec<(String, std::path::PathBuf)>> {
-    let mut entries = file_provider.list_directory(dir).map_err(|e| {
-        starlark::Error::new_other(anyhow!(
-            "Failed to list symbol library '{}': {}",
-            dir.display(),
-            e
-        ))
-    })?;
-    entries.sort();
-
-    Ok(entries
-        .into_iter()
-        .filter(|entry| entry.extension().and_then(|ext| ext.to_str()) == Some("kicad_sym"))
-        .filter_map(|entry| {
-            let stem = entry.file_stem()?.to_str()?.to_string();
-            Some((stem, entry))
+    eval_ctx
+        .resolve_path_cached(library_path, current_file)
+        .or_else(|err| {
+            library_path
+                .strip_suffix(".kicad_sym")
+                .and_then(|stem| {
+                    eval_ctx
+                        .get_config()
+                        .resolve_path(&format!("{stem}.kicad_symdir"), current_file)
+                        .ok()
+                })
+                .filter(|p| {
+                    let fp = eval_ctx.file_provider();
+                    fp.exists(p) || fp.is_directory(p)
+                })
+                .ok_or_else(|| sym_err!("Failed to resolve library path: {err}"))
         })
-        .collect())
 }
 
 fn collect_split_library_sources(
-    dir: &std::path::Path,
+    dir: &Path,
     symbol_name: &str,
-    file_provider: &dyn crate::FileProvider,
+    file_provider: &dyn FileProvider,
     seen: &mut HashSet<String>,
     sources: &mut Vec<(PathBuf, String)>,
 ) -> starlark::Result<()> {
     if !seen.insert(symbol_name.to_string()) {
         return Ok(());
     }
-
     let symbol_path = dir.join(format!("{symbol_name}.kicad_sym"));
     let contents = file_provider.read_file(&symbol_path).map_err(|e| {
-        starlark::Error::new_other(anyhow!(
-            "Failed to read symbol library '{}': {}",
-            symbol_path.display(),
-            e
-        ))
+        sym_err!(
+            "Failed to read symbol library '{}': {e}",
+            symbol_path.display()
+        )
     })?;
-
     let library = KicadSymbolLibrary::from_string(contents.clone()).map_err(|e| {
-        starlark::Error::new_other(anyhow!(
-            "Failed to parse symbol library {}: {}",
-            symbol_path.display(),
-            e
-        ))
+        sym_err!(
+            "Failed to parse symbol library {}: {e}",
+            symbol_path.display()
+        )
     })?;
     let symbol = library
         .get_symbol_lazy(symbol_name)
-        .map_err(|e| {
-            starlark::Error::new_other(anyhow!("Failed to parse symbol '{}': {}", symbol_name, e))
-        })?
+        .map_err(|e| sym_err!("Failed to parse symbol '{symbol_name}': {e}"))?
         .ok_or_else(|| {
-            starlark::Error::new_other(anyhow!(
-                "Symbol '{}' not found in library '{}'",
-                symbol_name,
+            sym_err!(
+                "Symbol '{symbol_name}' not found in library '{}'",
                 symbol_path.display()
-            ))
+            )
         })?;
-
     if let Some(parent_name) = symbol.extends() {
         collect_split_library_sources(dir, parent_name, file_provider, seen, sources)?;
     }
-
     sources.push((symbol_path, contents));
     Ok(())
 }
 
-/// A split library reduced to `symbol_name` and the symbols it extends,
-/// with the file behind each of its sources.
 fn split_library(
     dir: &Path,
     symbol_name: &str,
-    file_provider: &dyn crate::FileProvider,
+    file_provider: &dyn FileProvider,
 ) -> starlark::Result<(KicadSymbolLibrary, Vec<PathBuf>)> {
-    let mut sources = Vec::new();
-    let mut seen = HashSet::new();
+    let (mut sources, mut seen) = (Vec::new(), HashSet::new());
     collect_split_library_sources(dir, symbol_name, file_provider, &mut seen, &mut sources)?;
     let (paths, contents): (Vec<_>, Vec<_>) = sources.into_iter().unzip();
-    let library = KicadSymbolLibrary::from_sources(contents).map_err(|e| {
-        starlark::Error::new_other(anyhow!(
-            "Failed to parse symbol library {}: {}",
-            dir.display(),
-            e
-        ))
-    })?;
+    let library = KicadSymbolLibrary::from_sources(contents)
+        .map_err(|e| sym_err!("Failed to parse symbol library {}: {e}", dir.display()))?;
     Ok((library, paths))
 }
 
-/// The library that symbol `name` in file `path` was loaded from, with the
-/// file behind each of its sources.
+/// The library that symbol `name` in file `path` was loaded from, with its backing source files.
 pub(crate) fn loaded_symbol_library(
     path: &Path,
     name: &str,
-    file_provider: &dyn crate::FileProvider,
+    file_provider: &dyn FileProvider,
 ) -> starlark::Result<(Arc<KicadSymbolLibrary>, Vec<PathBuf>)> {
-    let split_dir = path
+    if let Some(dir) = path
         .parent()
-        .filter(|dir| dir.extension().is_some_and(|ext| ext == "kicad_symdir"));
-    match split_dir {
-        Some(dir) => {
-            let (library, paths) = split_library(dir, name, file_provider)?;
-            Ok((Arc::new(library), paths))
-        }
-        None => {
-            let library = get_or_load_library(path, file_provider)?;
-            Ok((library, vec![path.to_path_buf()]))
-        }
+        .filter(|d| d.extension().is_some_and(|e| e == "kicad_symdir"))
+    {
+        let (library, paths) = split_library(dir, name, file_provider)?;
+        Ok((Arc::new(library), paths))
+    } else {
+        Ok((
+            get_or_load_library(path, file_provider)?,
+            vec![path.to_path_buf()],
+        ))
     }
 }
 
 fn load_split_library_symbol(
-    dir: &std::path::Path,
+    dir: &Path,
     requested_name: Option<String>,
-    file_provider: &dyn crate::FileProvider,
-) -> starlark::Result<(String, pcb_eda::Symbol, std::path::PathBuf, Option<i32>)> {
-    let symbol_files = split_library_symbol_files(dir, file_provider)?;
-    let available: Vec<String> = symbol_files.iter().map(|(name, _)| name.clone()).collect();
+    file_provider: &dyn FileProvider,
+) -> starlark::Result<(pcb_eda::Symbol, PathBuf, Option<i32>)> {
+    let mut entries = file_provider
+        .list_directory(dir)
+        .map_err(|e| sym_err!("Failed to list symbol library '{}': {e}", dir.display()))?;
+    entries.sort();
+    let available: Vec<String> = entries
+        .into_iter()
+        .filter(|e| e.extension().and_then(|x| x.to_str()) == Some("kicad_sym"))
+        .filter_map(|e| e.file_stem()?.to_str().map(str::to_owned))
+        .collect();
 
-    let symbol_name = if let Some(name) = requested_name {
-        if available.iter().any(|candidate| candidate == &name) {
-            name
-        } else {
-            return Err(starlark::Error::new_other(anyhow!(
-                "Symbol '{}' not found in library '{}'. Available symbols: {}",
-                name,
-                dir.display(),
-                available.join(", ")
-            )));
-        }
-    } else if available.len() == 1 {
-        available[0].clone()
-    } else if available.is_empty() {
-        return Err(starlark::Error::new_other(anyhow!(
-            "No symbols found in library '{}'",
-            dir.display()
-        )));
-    } else {
-        return Err(starlark::Error::new_other(anyhow!(
-            "Library '{}' contains {} symbols. Please specify which one with the 'name' parameter. Available symbols: {}",
-            dir.display(),
-            available.len(),
-            available.join(", ")
-        )));
-    };
-
+    let symbol_name = select_symbol_name(dir, requested_name, &available)?;
     let (library, _) = split_library(dir, &symbol_name, file_provider)?;
-    let symbol = library
-        .get_symbol_lazy_as_eda(&symbol_name)
-        .map_err(|e| {
-            starlark::Error::new_other(anyhow!("Failed to parse symbol '{}': {}", symbol_name, e))
-        })?
-        .ok_or_else(|| {
-            starlark::Error::new_other(anyhow!(
-                "Symbol '{}' not found in library '{}'",
-                symbol_name,
-                dir.display()
-            ))
-        })?;
-
+    let symbol = parse_library_symbol(&library, &symbol_name, Some(dir))?;
     Ok((
-        symbol_name.clone(),
         symbol,
         dir.join(format!("{symbol_name}.kicad_sym")),
         library.format_version(),
     ))
+}
+
+#[cfg(test)]
+impl SymbolValue {
+    pub(crate) fn with_properties(properties: SmallMap<String, String>) -> Self {
+        Self::from_data(SymbolData {
+            name: Some("Test".to_string()),
+            properties,
+            ..Default::default()
+        })
+    }
 }
 
 #[cfg(test)]

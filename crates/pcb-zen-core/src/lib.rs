@@ -567,19 +567,8 @@ pub fn normalize_url_path(url: &str) -> anyhow::Result<String> {
     Ok(result.join("/"))
 }
 
-/// Validate filename case matches exactly on disk.
-/// Prevents macOS/Windows working but Linux CI failing.
-pub(crate) fn validate_path_case(
-    file_provider: &dyn FileProvider,
-    path: &Path,
-) -> anyhow::Result<()> {
-    // Use canonicalize to get the actual case on disk.
-    // On macOS/Windows, canonicalize returns the true filesystem case.
-    let canonical = file_provider.canonicalize(path)?;
-    validate_path_case_with_canonical(path, &canonical)
-}
-
 /// Validate filename case when we already have the canonical path.
+/// Prevents macOS/Windows working but Linux CI failing.
 pub(crate) fn validate_path_case_with_canonical(
     original: &Path,
     canonical: &Path,

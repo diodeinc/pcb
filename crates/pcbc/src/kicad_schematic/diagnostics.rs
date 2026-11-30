@@ -11,26 +11,33 @@ use super::{KicadProject, schematic_project_path};
 
 /// Analyze the design's linked KiCad project, if any, and report every
 /// discrepancy as a `sch.*` warning attributed to the source file.
-pub fn linked_schematic_diagnostics(schematic: &Schematic, source_path: &Path) -> Vec<Diagnostic> {
-    let failed = |error: anyhow::Error| {
-        vec![warning(
-            source_path,
-            "sch.project",
-            format!("Failed to analyze linked KiCad schematic project: {error:#}"),
-        )]
+pub fn linked_schematic_diagnostics(
+    schematic: &Schematic,
+    source_path: &Path,
+    preloaded: Option<anyhow::Result<KicadProject>>,
+) -> Vec<Diagnostic> {
+    let run = || -> anyhow::Result<Option<_>> {
+        let project = match preloaded {
+            Some(loaded) => loaded?,
+            None => match schematic_project_path(schematic)? {
+                Some(path) => KicadProject::load(&path)?,
+                None => return Ok(None),
+            },
+        };
+        Ok(Some(
+            inspect_schematic(&project.document, schematic)?.analysis,
+        ))
     };
-    let project_path = match schematic_project_path(schematic) {
-        Ok(Some(path)) => path,
+    let analysis = match run() {
+        Ok(Some(analysis)) => analysis,
         Ok(None) => return Vec::new(),
-        Err(error) => return failed(error),
-    };
-    let project = match KicadProject::load(&project_path) {
-        Ok(project) => project,
-        Err(error) => return failed(error),
-    };
-    let analysis = match inspect_schematic(&project.document, schematic) {
-        Ok(inspection) => inspection.analysis,
-        Err(error) => return failed(error),
+        Err(error) => {
+            return vec![warning(
+                source_path,
+                "sch.project",
+                format!("Failed to analyze linked KiCad schematic project: {error:#}"),
+            )];
+        }
     };
     analysis
         .issues()

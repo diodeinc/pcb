@@ -13,13 +13,11 @@ use crate::cache_index::{cache_base, ensure_source_repo};
 use crate::git;
 use crate::workspace::WorkspaceInfo;
 
-/// Result of vendoring operation
+const MANIFEST: &str = "pcb.toml";
+
 pub struct VendorResult {
-    /// Number of packages vendored
     pub package_count: usize,
-    /// Number of stale entries pruned from vendor/
     pub pruned_count: usize,
-    /// Path to vendor directory
     pub vendor_dir: PathBuf,
 }
 
@@ -43,13 +41,11 @@ impl VendorPlan {
         for copy in &self.copies {
             copy_package_files(&copy.src, &copy.dst)?;
         }
-
         for root in &self.prunes {
             log::debug!("Pruning stale vendor path: {}", root.display());
             fs::remove_dir_all(root)?;
             remove_empty_ancestors_until(&self.vendor_dir, root)?;
         }
-
         Ok(VendorResult {
             package_count: self.copies.len(),
             pruned_count: self.prunes.len(),
@@ -58,20 +54,7 @@ impl VendorPlan {
     }
 }
 
-/// Vendor dependencies from cache to vendor directory
-///
-/// Vendors package entries matching workspace.vendor patterns plus any additional_patterns.
-/// No-op if combined patterns is empty. Incremental - skips existing entries.
-///
-/// If `target_vendor_dir` is provided, vendors to that directory instead of
-/// `workspace_info.root/vendor`. This is used by `pcb publish` to vendor into
-/// the staging directory.
-///
-/// This function performs an incremental sync:
-/// - Adds matching packages from the resolution that are missing in vendor/
-/// - When `prune=true`, removes any {url}/{version-or-ref} directories not in the resolution
-///
-/// Pruning should be disabled when offline (can't re-fetch deleted deps).
+/// Vendor dependencies matching workspace.vendor and `additional_patterns`.
 #[instrument(name = "vendor_deps", skip_all)]
 pub fn vendor_deps(
     resolution: &ResolutionResult,
@@ -82,11 +65,7 @@ pub fn vendor_deps(
     let package_roots: BTreeSet<_> = resolution
         .remote_package_versions()
         .into_iter()
-        .flat_map(|(path, versions)| {
-            versions
-                .into_iter()
-                .map(move |version| (path.clone(), version))
-        })
+        .flat_map(|(path, versions)| versions.into_iter().map(move |v| (path.clone(), v)))
         .collect();
     vendor_package_roots(
         &resolution.workspace_info,
@@ -127,16 +106,14 @@ pub fn plan_vendor_package_roots(
         .map(PathBuf::from)
         .unwrap_or_else(|| workspace_info.root.join("vendor"));
 
-    // Combine workspace.vendor patterns with additional patterns
     let mut patterns: Vec<&str> = workspace_info
         .config
         .as_ref()
         .and_then(|c| c.workspace.as_ref())
-        .map(|w| w.vendor.iter().map(|s| s.as_str()).collect())
+        .map(|w| w.vendor.iter().map(String::as_str).collect())
         .unwrap_or_default();
-    patterns.extend(additional_patterns.iter().map(|s| s.as_str()));
+    patterns.extend(additional_patterns.iter().map(String::as_str));
 
-    // No patterns = no-op
     if patterns.is_empty() {
         log::debug!("No vendor patterns configured, skipping vendoring");
         return Ok(VendorPlan {
@@ -145,43 +122,32 @@ pub fn plan_vendor_package_roots(
             prunes: Vec::new(),
         });
     }
-    log::debug!("Vendor patterns: {:?}", patterns);
 
-    let cache = &workspace_info.cache_dir;
-    let workspace_vendor = workspace_info.root.join("vendor");
-
-    // Build glob matcher
     let mut builder = GlobSetBuilder::new();
     for pattern in &patterns {
         builder.add(Glob::new(pattern)?);
     }
     let glob_set = builder.build()?;
 
-    // Track all desired {url}/{version-or-ref} roots for pruning stale entries
-    let mut desired_roots: HashSet<PathBuf> = HashSet::new();
-
-    // Copy matching packages from workspace vendor or cache (vendor takes precedence)
+    let workspace_vendor = workspace_info.root.join("vendor");
+    let mut desired_roots = HashSet::new();
     let mut copies = Vec::new();
     for (path, version) in package_roots {
         if !glob_set.is_match(path) {
             continue;
         }
-
-        // Track this package root for pruning
-        let rel_root = PathBuf::from(path).join(version);
-        desired_roots.insert(rel_root);
-
+        desired_roots.insert(PathBuf::from(path).join(version));
         let dst = vendor_dir.join(path).join(version);
         if dst.exists() {
             continue;
         }
-
-        let Some(src) = remote_package_vendor_source(&workspace_vendor, cache, path, version)
-        else {
-            continue;
-        };
-
-        copies.push(VendorCopy { src, dst });
+        let src = [&workspace_vendor, &workspace_info.cache_dir]
+            .into_iter()
+            .map(|base| base.join(path).join(version))
+            .find(|p| p.exists());
+        if let Some(src) = src {
+            copies.push(VendorCopy { src, dst });
+        }
     }
 
     let prunes = if prune {
@@ -189,7 +155,6 @@ pub fn plan_vendor_package_roots(
     } else {
         Vec::new()
     };
-
     Ok(VendorPlan {
         vendor_dir,
         copies,
@@ -197,16 +162,15 @@ pub fn plan_vendor_package_roots(
     })
 }
 
-/// Copy a package's files, skipping hidden files, nested packages and `pcb.sum`.
 fn copy_package_files(src: &Path, dst: &Path) -> Result<()> {
     let src_root = src.to_path_buf();
     let walker = WalkBuilder::new(src)
         .standard_filters(false)
         .hidden(true)
-        .filter_entry(move |entry| {
-            entry.path() == src_root
-                || !entry.file_type().is_some_and(|ft| ft.is_dir())
-                || !entry.path().join("pcb.toml").is_file()
+        .filter_entry(move |e| {
+            e.path() == src_root
+                || !e.file_type().is_some_and(|ft| ft.is_dir())
+                || !e.path().join(MANIFEST).is_file()
         })
         .build();
     for entry in walker {
@@ -221,58 +185,33 @@ fn copy_package_files(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-fn remote_package_vendor_source(
-    workspace_vendor: &Path,
-    cache_dir: &Path,
-    module_path: &str,
-    version: &str,
-) -> Option<PathBuf> {
-    let vendor_src = workspace_vendor.join(module_path).join(version);
-    if vendor_src.exists() {
-        return Some(vendor_src);
-    }
-
-    let cache_src = cache_dir.join(module_path).join(version);
-    if cache_src.exists() {
-        Some(cache_src)
-    } else {
-        None
-    }
-}
-
 fn remove_empty_ancestors_until(base: &Path, removed_root: &Path) -> Result<()> {
-    let Some(mut current) = removed_root.parent().map(Path::to_path_buf) else {
-        return Ok(());
-    };
-
-    while current.starts_with(base) && current != base {
-        if current.read_dir()?.next().is_some() {
+    let mut current = removed_root.parent();
+    while let Some(dir) = current
+        && dir.starts_with(base)
+        && dir != base
+    {
+        if dir.read_dir()?.next().is_some() {
             break;
         }
-        fs::remove_dir(&current)?;
-        let Some(parent) = current.parent().map(Path::to_path_buf) else {
-            break;
-        };
-        current = parent;
+        fs::remove_dir(dir)?;
+        current = dir.parent();
     }
     Ok(())
 }
 
 /// Recursively copy a directory, skipping hidden, git-ignored and symlinked entries.
-///
-/// Optionally excludes specified directory roots (used when copying workspace
-/// packages to exclude nested packages that are separate workspace packages).
 pub fn copy_dir_all(src: &Path, dst: &Path, excluded_roots: &HashSet<PathBuf>) -> Result<()> {
-    let excluded_roots = excluded_roots.clone();
-    let walker = ignore::WalkBuilder::new(src)
-        .filter_entry(move |entry| !excluded_roots.contains(entry.path()))
+    let excluded = excluded_roots.clone();
+    let walker = WalkBuilder::new(src)
+        .filter_entry(move |e| !excluded.contains(e.path()))
         .build();
     for entry in walker {
         let entry = entry?;
         let dst_path = dst.join(entry.path().strip_prefix(src)?);
         match entry.file_type() {
-            Some(kind) if kind.is_dir() => fs::create_dir_all(&dst_path)?,
-            Some(kind) if kind.is_file() => {
+            Some(ft) if ft.is_dir() => fs::create_dir_all(&dst_path)?,
+            Some(ft) if ft.is_file() => {
                 fs::copy(entry.path(), &dst_path)?;
             }
             _ => {}
@@ -281,10 +220,6 @@ pub fn copy_dir_all(src: &Path, dst: &Path, excluded_roots: &HashSet<PathBuf>) -
     Ok(())
 }
 
-/// Collect stale directories from vendor/
-///
-/// Walks vendor/ recursively and returns directories not in desired_roots
-/// or on the path to a desired root.
 fn collect_stale_vendor_roots(
     vendor_dir: &Path,
     desired_roots: &HashSet<PathBuf>,
@@ -292,9 +227,7 @@ fn collect_stale_vendor_roots(
     if !vendor_dir.exists() {
         return Ok(Vec::new());
     }
-
-    // Build set of ancestor paths (paths we must traverse to reach desired roots)
-    let mut ancestors: HashSet<PathBuf> = HashSet::new();
+    let mut ancestors = HashSet::new();
     for root in desired_roots {
         let mut ancestor = PathBuf::new();
         for component in root.components() {
@@ -302,11 +235,10 @@ fn collect_stale_vendor_roots(
             ancestor.push(component);
         }
     }
-
     let mut stale_roots = Vec::new();
     collect_stale_dir(
         vendor_dir,
-        &PathBuf::new(),
+        Path::new(""),
         desired_roots,
         &ancestors,
         &mut stale_roots,
@@ -322,58 +254,53 @@ fn collect_stale_dir(
     stale_roots: &mut Vec<PathBuf>,
 ) -> Result<()> {
     let mut entries = fs::read_dir(base.join(rel))?.collect::<Result<Vec<_>, _>>()?;
-    entries.sort_by_key(|entry| entry.file_name());
-
+    entries.sort_by_key(|e| e.file_name());
     for entry in entries {
-        let name = entry.file_name();
-        let child_rel = if rel.as_os_str().is_empty() {
-            PathBuf::from(&name)
-        } else {
-            rel.join(&name)
-        };
-
-        if entry.file_type()?.is_dir() {
-            if desired_roots.contains(&child_rel) {
-                // This is a desired root - keep everything inside it
-                continue;
-            } else if ancestors.contains(&child_rel) {
-                collect_stale_dir(base, &child_rel, desired_roots, ancestors, stale_roots)?;
-            } else {
-                // Not needed - stale root, prune entire subtree on apply
-                stale_roots.push(entry.path());
-            }
+        if !entry.file_type()?.is_dir() {
+            continue;
         }
-        // Files at the root level of vendor/ shouldn't exist, ignore them
+        let child_rel = rel.join(entry.file_name());
+        if desired_roots.contains(&child_rel) {
+            continue;
+        } else if ancestors.contains(&child_rel) {
+            collect_stale_dir(base, &child_rel, desired_roots, ancestors, stale_roots)?;
+        } else {
+            stale_roots.push(entry.path());
+        }
     }
     Ok(())
 }
 
-/// A package's manifest, which also marks its cache entry as complete.
-const MANIFEST: &str = "pcb.toml";
-
-/// Returns a dependency manifest using the shared cache-backed materialization path.
 pub fn ensure_package_manifest_in_cache(module_path: &str, version: &Version) -> Result<PathBuf> {
     ensure_packages_in_cache([(module_path, version)])?;
     Ok(package_cache_dir(module_path, version).join(MANIFEST))
 }
 
 /// Materialize package versions into the shared cache.
-///
-/// Source repos are blobless clones: the contents of all uncached packages are
-/// fetched together, one fetch per repo, and then each package is archived
-/// from local objects.
 pub fn ensure_packages_in_cache<'a>(
     packages: impl IntoIterator<Item = (&'a str, &'a Version)>,
 ) -> Result<()> {
     let uncached: BTreeSet<_> = packages
         .into_iter()
-        .filter(|(module_path, version)| !is_cached(module_path, version))
+        .filter(|(p, v)| !package_cache_dir(p, v).join(MANIFEST).exists())
         .collect();
-    fetch_package_contents(&uncached)?;
-
+    let mut treeishes_by_repo = BTreeMap::<String, Vec<String>>::new();
+    for &(module_path, version) in &uncached {
+        let (repo_url, subpath) = git::split_repo_and_subpath(module_path)?;
+        let ref_spec = package_ref(&subpath, &version.to_string());
+        treeishes_by_repo
+            .entry(repo_url)
+            .or_default()
+            .push(format!("{ref_spec}:{subpath}"));
+    }
+    for (repo_url, treeishes) in &treeishes_by_repo {
+        let source_dir = ensure_source_repo(repo_url)?;
+        git::fetch_missing_blobs(&source_dir, treeishes)
+            .with_context(|| format!("Failed to fetch package contents from {repo_url}"))?;
+    }
     uncached.into_iter().try_for_each(|(module_path, version)| {
         archive_package_to_cache(module_path, version)
-            .with_context(|| format!("Failed to materialize {}@{}", module_path, version))
+            .with_context(|| format!("Failed to materialize {module_path}@{version}"))
     })
 }
 
@@ -381,149 +308,66 @@ fn package_cache_dir(module_path: &str, version: &Version) -> PathBuf {
     cache_base().join(module_path).join(version.to_string())
 }
 
-fn is_cached(module_path: &str, version: &Version) -> bool {
-    package_cache_dir(module_path, version)
-        .join(MANIFEST)
-        .exists()
-}
-
-/// Fetch the contents of these package versions, one fetch per source repo.
-///
-/// A pseudo-version whose commit is not local yet is skipped here; archiving
-/// it fetches the commit and its contents.
-fn fetch_package_contents(packages: &BTreeSet<(&str, &Version)>) -> Result<()> {
-    let mut treeishes_by_repo = BTreeMap::<String, Vec<String>>::new();
-    for (module_path, version) in packages {
-        let (repo_url, subpath) = git::split_repo_and_subpath(module_path)?;
-        let ref_spec = package_ref(&subpath, &version.to_string());
-        treeishes_by_repo
-            .entry(repo_url)
-            .or_default()
-            .push(package_tree(&ref_spec, &subpath));
-    }
-
-    treeishes_by_repo
-        .iter()
-        .try_for_each(|(repo_url, treeishes)| {
-            let source_dir = ensure_source_repo(repo_url)?;
-            git::fetch_missing_blobs(&source_dir, treeishes)
-                .with_context(|| format!("Failed to fetch package contents from {}", repo_url))
-        })
-}
-
-fn add_parts_to_symbol_map(
-    result: &mut HashMap<String, Vec<ManifestPart>>,
-    package_roots: &BTreeMap<String, PathBuf>,
-    parts: &[ManifestPart],
-    pkg_dir: &Path,
-) -> Result<()> {
-    for part in parts {
-        let abs_symbol = pkg_dir.join(&part.symbol);
-        if let Some(uri) = pcb_sch::format_package_uri(&abs_symbol, package_roots) {
-            result.entry(uri).or_default().push(part.clone());
-        } else {
-            log::warn!(
-                "Could not resolve symbol path '{}' in {} to a package URI",
-                part.symbol,
-                pkg_dir.display()
-            );
-        }
-    }
-
-    Ok(())
-}
-
-/// Build the symbol → parts mapping from all manifests in scope.
-///
-/// Iterates workspace packages plus any resolved dependency roots that have a
-/// parts-bearing manifest, resolving each `ManifestPart.symbol` into a
-/// `package://` URI.
+/// Build the symbol -> parts mapping from all manifests in scope.
 pub fn build_frozen_symbol_parts(
     package_roots: &BTreeMap<String, PathBuf>,
     resolution: &FrozenResolutionMap,
 ) -> Result<HashMap<String, Vec<ManifestPart>>> {
     let mut result: HashMap<String, Vec<ManifestPart>> = HashMap::new();
-
     for (pkg_root, package) in &resolution.packages {
-        if !package.parts.is_empty() {
-            add_parts_to_symbol_map(&mut result, package_roots, &package.parts, pkg_root)
-                .with_context(|| {
-                    format!("Failed to build symbol parts from {}", pkg_root.display())
-                })?;
+        for part in &package.parts {
+            let abs_symbol = pkg_root.join(&part.symbol);
+            if let Some(uri) = pcb_sch::format_package_uri(&abs_symbol, package_roots) {
+                result.entry(uri).or_default().push(part.clone());
+            } else {
+                log::warn!(
+                    "Could not resolve symbol path '{}' in {} to a package URI",
+                    part.symbol,
+                    pkg_root.display()
+                );
+            }
         }
     }
-
     Ok(result)
 }
 
-/// Populate a cache directory with exclusive locking.
-///
-/// The fetch writes to a staging directory that is renamed into place, so
-/// [`MANIFEST`] only ever appears in a complete entry. If the fetching process
-/// crashes, the OS releases the lock and the next caller starts over.
-fn populate_cache<F>(cache_dir: &Path, fetch: F) -> Result<()>
-where
-    F: FnOnce(&Path) -> Result<()>,
-{
+fn populate_cache(cache_dir: &Path, fetch: impl FnOnce(&Path) -> Result<()>) -> Result<()> {
     if cache_dir.join(MANIFEST).exists() {
         return Ok(());
     }
-
     let _lock = git::lock_dir(cache_dir)?;
     if cache_dir.join(MANIFEST).exists() {
         return Ok(());
     }
-
     let staging = tempfile::Builder::new()
         .prefix(".partial-")
         .tempdir_in(cache_dir.parent().context("cache dir has no parent")?)?;
     fetch(staging.path())?;
-    let _ = std::fs::remove_dir_all(cache_dir);
-    std::fs::rename(staging.path(), cache_dir)?;
+    let _ = fs::remove_dir_all(cache_dir);
+    fs::rename(staging.path(), cache_dir)?;
     Ok(())
 }
 
-/// Ensure a cached package entry for a specific version.
-///
-/// On a warm cache hit, this returns the existing immutable cache entry without
-/// touching Git. On a cold miss, it archives the package once from the shared
-/// source repo into `~/.pcb/cache/...`, then later builds reuse that cache.
-/// Tagged versions archive from the version tag; pseudo-versions archive from
-/// the pinned commit.
 fn archive_package_to_cache(module_path: &str, version: &Version) -> Result<()> {
     let (repo_url, subpath) = git::split_repo_and_subpath(module_path)?;
     let ref_spec = package_ref(&subpath, &version.to_string());
-
     populate_cache(&package_cache_dir(module_path, version), |dest| {
         let source_dir = ensure_source_repo(&repo_url)?;
-        // Tags are local once the source repo is fetched; a pseudo-version's
-        // commit may not be.
         git::ensure_rev_in_source_repo(&source_dir, &ref_spec)?;
-        git::archive_to_dir(&source_dir, &package_tree(&ref_spec, &subpath), dest)
+        git::archive_to_dir(&source_dir, &format!("{ref_spec}:{subpath}"), dest)
     })
     .with_context(|| format!("Failed to fetch {module_path} via git archive"))
 }
 
-/// The ref a package version is archived from.
-///
-/// Tagged versions use the tag, with the subpath prefix for nested packages.
-/// Pseudo-versions use the pinned commit hash.
 fn package_ref(subpath: &str, version_str: &str) -> String {
     if version_str.contains("-0.") {
         return version_str.rsplit('-').next().unwrap().to_string();
     }
-    let version_part = format!("v{}", version_str);
     if subpath.is_empty() {
-        version_part
+        format!("v{version_str}")
     } else {
-        format!("{}/{}", subpath, version_part)
+        format!("{subpath}/v{version_str}")
     }
-}
-
-/// The package's tree. For a root package this is `<ref>:`, the root tree,
-/// so listing its objects covers one snapshot rather than the whole history.
-fn package_tree(ref_spec: &str, subpath: &str) -> String {
-    format!("{ref_spec}:{subpath}")
 }
 
 #[cfg(test)]

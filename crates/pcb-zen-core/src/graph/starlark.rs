@@ -1,9 +1,12 @@
-use crate::downcast_frozen_module;
-use crate::graph::CircuitGraph;
-use crate::lang::evaluator_ext::EvaluatorExt;
+use std::path::Path;
+use std::sync::Arc;
+
 use allocative::Allocative;
+use anyhow::anyhow;
 use starlark::{
+    Error,
     environment::MethodsBuilder,
+    errors::EvalSeverity,
     eval::Evaluator,
     starlark_complex_value, starlark_module,
     values::{
@@ -15,9 +18,12 @@ use starlark::{
         tuple::StarlarkTuple,
     },
 };
-use std::sync::Arc;
 
-/// ModuleGraph that contains the circuit graph and module reference
+use crate::diagnostics::Diagnostic;
+use crate::downcast_frozen_module;
+use crate::graph::CircuitGraph;
+use crate::lang::evaluator_ext::EvaluatorExt;
+
 #[derive(Clone, Debug, Trace, ProvidesStaticType, NoSerialize, Allocative, Freeze)]
 #[repr(C)]
 pub struct ModuleGraphValue<'v> {
@@ -28,57 +34,40 @@ pub struct ModuleGraphValue<'v> {
 
 starlark_complex_value!(pub ModuleGraphValue);
 
-/// Path object representing a circuit path with pre-computed data
 #[derive(Clone, Debug, Trace, ProvidesStaticType, NoSerialize, Allocative, Freeze)]
 #[repr(C)]
 pub struct PathValue<'v> {
-    pub ports: Vec<Value<'v>>,      // List of port tuples
-    pub components: Vec<Value<'v>>, // List of component objects
-    pub nets: Vec<Value<'v>>,       // List of net objects
+    pub ports: Vec<Value<'v>>,
+    pub components: Vec<Value<'v>>,
+    pub nets: Vec<Value<'v>>,
 }
 
 starlark_complex_value!(pub PathValue);
 
 impl<'v> PathValue<'v> {
     pub fn description(&self) -> String {
-        let port_names: Vec<String> = self.ports.iter().map(|port| format!("{}", port)).collect();
-        format!("Path [{}]", port_names.join(", "))
+        let ports: Vec<String> = self.ports.iter().map(ToString::to_string).collect();
+        format!("Path [{}]", ports.join(", "))
     }
 
-    fn wrap_matcher_error(
-        &self,
-        original_error: starlark::Error,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Error {
+    fn wrap_matcher_error(&self, original_error: Error, eval: &mut Evaluator<'v, '_, '_>) -> Error {
         let Some(cs) = eval.call_stack_top_location() else {
             return original_error;
         };
-
-        // Build child diagnostic directly from the Starlark error
-        let child = crate::diagnostics::Diagnostic::from(original_error);
-
-        // Create parent diagnostic with path.matches() context
-        let parent = crate::diagnostics::Diagnostic {
-            path: cs.file.filename().to_string(),
-            span: Some(cs.resolve_span()),
-            severity: starlark::errors::EvalSeverity::Error,
-            body: format!("{} failed to match sequence", self.description()),
-            call_stack: None,
-            child: Some(Box::new(child)),
-            source_error: None,
-            related: Vec::new(),
-            suppressed: false,
-            fix: Vec::new(),
-        };
-
-        parent.into()
+        Diagnostic::new(
+            format!("{} failed to match sequence", self.description()),
+            EvalSeverity::Error,
+            Path::new(cs.file.filename()),
+        )
+        .with_span(Some(cs.resolve_span()))
+        .with_child(Some(Diagnostic::from(original_error).boxed()))
+        .into()
     }
 }
 
-// Implementations for ModuleGraphValue
 impl<'v> std::fmt::Display for ModuleGraphValue<'v> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "ModuleGraph")
+        f.write_str("ModuleGraph")
     }
 }
 
@@ -95,39 +84,25 @@ fn module_graph_methods(methods: &mut MethodsBuilder) {
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
         let heap = eval.heap();
-        let max_depth = max_depth.into_option().map(|d| d as usize);
-
-        // Resolve start and end labels to PortIds
         let start_port = this.graph.resolve_label_to_port(start, heap)?;
         let end_port = this.graph.resolve_label_to_port(end, heap)?;
-
-        // Find all simple paths using the CircuitGraph with factor tracking
         let mut paths_with_factors = Vec::new();
         this.graph.all_simple_paths_with_factors(
             start_port,
             end_port,
-            max_depth,
-            |path, factors| {
-                paths_with_factors.push((path.to_vec(), factors.to_vec()));
-            },
+            max_depth.into_option().map(|d| d as usize),
+            |path, factors| paths_with_factors.push((path.to_vec(), factors.to_vec())),
         );
-
-        // Convert paths to PathValue objects
         let module_ref = downcast_frozen_module!(this.module);
         let components = eval.collect_components(module_ref.path());
-        let path_objects: Vec<Value> = paths_with_factors
+        let path_objects = paths_with_factors
             .into_iter()
-            .map(|(port_path, factors)| {
-                this.graph
-                    .create_path_value(&port_path, &factors, &components, heap)
-            })
+            .map(|(p, f)| this.graph.create_path_value(&p, &f, &components, heap))
             .collect::<Result<Vec<_>, _>>()?;
-
         Ok(heap.alloc(AllocList(path_objects)).to_value())
     }
 }
 
-// PathValue implementation
 impl<'v> std::fmt::Display for PathValue<'v> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Path({} components)", self.components.len())
@@ -159,16 +134,11 @@ fn path_methods(methods: &mut MethodsBuilder) {
         #[starlark(require = pos)] matcher: Value<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<i32> {
-        let mut count = 0;
-        for component in &this.components {
-            if eval
-                .eval_function(matcher, &[component.to_value()], &[])
-                .is_ok()
-            {
-                count += 1;
-            }
-        }
-        Ok(count)
+        Ok(this
+            .components
+            .iter()
+            .filter(|&&c| eval.eval_function(matcher, &[c], &[]).is_ok())
+            .count() as i32)
     }
 
     fn any<'v>(
@@ -176,17 +146,17 @@ fn path_methods(methods: &mut MethodsBuilder) {
         #[starlark(require = pos)] matcher: Value<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<NoneType> {
-        for component in &this.components {
-            if eval
-                .eval_function(matcher, &[component.to_value()], &[])
-                .is_ok()
-            {
-                return Ok(NoneType);
-            }
+        if this
+            .components
+            .iter()
+            .any(|&c| eval.eval_function(matcher, &[c], &[]).is_ok())
+        {
+            Ok(NoneType)
+        } else {
+            Err(Error::new_other(anyhow!(
+                "No components matched the condition"
+            )))
         }
-        Err(starlark::Error::new_other(anyhow::anyhow!(
-            "No components matched the condition"
-        )))
     }
 
     fn all<'v>(
@@ -194,8 +164,8 @@ fn path_methods(methods: &mut MethodsBuilder) {
         #[starlark(require = pos)] matcher: Value<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<NoneType> {
-        for component in &this.components {
-            eval.eval_function(matcher, &[component.to_value()], &[])?;
+        for &c in &this.components {
+            eval.eval_function(matcher, &[c], &[])?;
         }
         Ok(NoneType)
     }
@@ -205,17 +175,17 @@ fn path_methods(methods: &mut MethodsBuilder) {
         #[starlark(require = pos)] matcher: Value<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<NoneType> {
-        for component in &this.components {
-            if eval
-                .eval_function(matcher, &[component.to_value()], &[])
-                .is_ok()
-            {
-                return Err(starlark::Error::new_other(anyhow::anyhow!(
-                    "Found component that matched the condition (expected none)"
-                )));
-            }
+        if this
+            .components
+            .iter()
+            .any(|&c| eval.eval_function(matcher, &[c], &[]).is_ok())
+        {
+            Err(Error::new_other(anyhow!(
+                "Found component that matched the condition (expected none)"
+            )))
+        } else {
+            Ok(NoneType)
         }
-        Ok(NoneType)
     }
 
     fn matches<'v>(
@@ -225,78 +195,57 @@ fn path_methods(methods: &mut MethodsBuilder) {
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<bool> {
         let heap = eval.heap();
-
         if matchers.is_empty() {
-            return Err(starlark::Error::new_other(anyhow::anyhow!(
+            return Err(Error::new_other(anyhow!(
                 "matches() requires at least one matcher function"
             )));
         }
 
-        let components = &this.components;
+        let len = this.components.len();
         let mut cursor = 0usize;
-
-        for (matcher_idx, matcher) in matchers.values().enumerate() {
-            let consumed_value = match eval.eval_function(
+        for (i, matcher) in matchers.values().enumerate() {
+            let consumed_val = match eval.eval_function(
                 matcher,
                 &[this.to_value(), heap.alloc(cursor as i32).to_value()],
                 &[],
             ) {
-                Ok(value) => value,
-                Err(e) => {
-                    if suppress_errors {
-                        return Ok(false);
-                    } else {
-                        return Err(this.wrap_matcher_error(e, eval));
-                    }
-                }
+                Ok(v) => v,
+                Err(_) if suppress_errors => return Ok(false),
+                Err(e) => return Err(this.wrap_matcher_error(e, eval)),
             };
-
-            let consumed = consumed_value.unpack_i32().ok_or_else(|| {
-                starlark::Error::new_other(anyhow::anyhow!(
-                    "Matcher {} did not return an int",
-                    matcher_idx + 1
-                ))
+            let consumed = consumed_val.unpack_i32().ok_or_else(|| {
+                Error::new_other(anyhow!("Matcher {} did not return an int", i + 1))
             })?;
-
             if consumed < 0 {
-                return Err(starlark::Error::new_other(anyhow::anyhow!(
-                    "Matcher {} returned negative consumption: {}",
-                    matcher_idx + 1,
-                    consumed
+                return Err(Error::new_other(anyhow!(
+                    "Matcher {} returned negative consumption: {consumed}",
+                    i + 1
                 )));
             }
-
             cursor = cursor.checked_add(consumed as usize).ok_or_else(|| {
-                starlark::Error::new_other(anyhow::anyhow!(
-                    "Integer overflow in cursor advancement"
-                ))
+                Error::new_other(anyhow!("Integer overflow in cursor advancement"))
             })?;
-
-            if cursor > components.len() {
-                if suppress_errors {
-                    return Ok(false);
+            if cursor > len {
+                return if suppress_errors {
+                    Ok(false)
                 } else {
-                    return Err(starlark::Error::new_other(anyhow::anyhow!(
-                        "Matcher {} consumed past end of path (cursor {} > path length {})",
-                        matcher_idx + 1,
-                        cursor,
-                        components.len()
-                    )));
-                }
+                    Err(Error::new_other(anyhow!(
+                        "Matcher {} consumed past end of path (cursor {cursor} > path length {len})",
+                        i + 1
+                    )))
+                };
             }
         }
-
-        if cursor != components.len() {
-            if suppress_errors {
-                return Ok(false);
+        if cursor != len {
+            return if suppress_errors {
+                Ok(false)
             } else {
-                return Err(starlark::Error::new_other(anyhow::anyhow!(
+                Err(Error::new_other(anyhow!(
                     "Unconsumed components remaining ({} left)",
-                    components.len() - cursor
-                )));
-            }
+                    len - cursor
+                )))
+            };
         }
-
         Ok(true)
     }
 }

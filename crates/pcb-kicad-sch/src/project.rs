@@ -87,56 +87,63 @@ fn load(
     let mut pages = Vec::new();
     let mut root_page_ids = Vec::new();
     let mut missing = Vec::new();
-    let mut index = 0;
-    while index < queue.len() {
-        let path = queue[index].0.clone();
-        let content = std::mem::take(&mut queue[index].1);
-        let mut page = parse_kicad_sch_page(Some(&path), &content)
-            .with_context(|| format!("failed to parse {path}"))?;
-        index += 1;
-        if let Some((_, id)) = roots.iter().find(|(root, _)| *root == path) {
-            if let Some(id) = id {
-                page.id.clone_from(id);
+    while !queue.is_empty() {
+        let wave = std::mem::take(&mut queue);
+        let parsed: Result<Vec<_>> = {
+            use rayon::prelude::*;
+            wave.into_par_iter()
+                .map(|(path, content)| {
+                    let mut page = parse_kicad_sch_page(Some(&path), &content)
+                        .with_context(|| format!("failed to parse {path}"))?;
+                    if let Some((_, Some(id))) = roots.iter().find(|(root, _)| *root == path) {
+                        page.id.clone_from(id);
+                    }
+                    restore_sheet_placements(&mut page, &project)
+                        .with_context(|| format!("failed to restore sheet metadata for {path}"))?;
+                    Ok((path, page))
+                })
+                .collect()
+        };
+        for (path, mut page) in parsed? {
+            if roots.iter().any(|(root, _)| *root == path) {
+                root_page_ids.push(page.id.clone());
             }
-            root_page_ids.push(page.id.clone());
+            let mut removed_sheets = BTreeSet::new();
+            for sheet in page.items.iter().filter_map(|item| match item {
+                SchItem::Sheet(sheet) => Some(sheet),
+                _ => None,
+            }) {
+                let child = sheet_file(&path, sheet.file_name())?;
+                if seen.contains(&child) {
+                    continue;
+                }
+                match read(&child)? {
+                    Some(content) => {
+                        seen.insert(child.clone());
+                        queue.push((child, content));
+                    }
+                    // Files are authoritative: a removed child invalidates retained
+                    // placement metadata. Reconciliation can recreate its content.
+                    None if !sheet.placed => {
+                        removed_sheets.insert(sheet.id.clone());
+                    }
+                    None if strict => {
+                        bail!("sheet {} references missing schematic {child}", sheet.id)
+                    }
+                    None => {
+                        removed_sheets.insert(sheet.id.clone());
+                        missing.push(MissingSchematic {
+                            sheet_id: sheet.id.to_string(),
+                            file: child,
+                        });
+                    }
+                }
+            }
+            page.items.retain(
+                |item| !matches!(item, SchItem::Sheet(sheet) if removed_sheets.contains(&sheet.id)),
+            );
+            pages.push(page);
         }
-        restore_sheet_placements(&mut page, &project)
-            .with_context(|| format!("failed to restore sheet metadata for {path}"))?;
-        let mut removed_sheets = BTreeSet::new();
-        for sheet in page.items.iter().filter_map(|item| match item {
-            SchItem::Sheet(sheet) => Some(sheet),
-            _ => None,
-        }) {
-            let child = sheet_file(&path, sheet.file_name())?;
-            if seen.contains(&child) {
-                continue;
-            }
-            match read(&child)? {
-                Some(content) => {
-                    seen.insert(child.clone());
-                    queue.push((child, content));
-                }
-                // Files are authoritative: a removed child invalidates retained
-                // placement metadata. Reconciliation can recreate its content.
-                None if !sheet.placed => {
-                    removed_sheets.insert(sheet.id.clone());
-                }
-                None if strict => {
-                    bail!("sheet {} references missing schematic {child}", sheet.id)
-                }
-                None => {
-                    removed_sheets.insert(sheet.id.clone());
-                    missing.push(MissingSchematic {
-                        sheet_id: sheet.id.to_string(),
-                        file: child,
-                    });
-                }
-            }
-        }
-        page.items.retain(
-            |item| !matches!(item, SchItem::Sheet(sheet) if removed_sheets.contains(&sheet.id)),
-        );
-        pages.push(page);
     }
 
     let bus_aliases = project

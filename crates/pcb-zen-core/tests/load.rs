@@ -124,3 +124,42 @@ fn module_constructor_tolerates_extra_kwargs() {
         result.diagnostics
     );
 }
+
+#[test]
+fn module_attr_access_preserves_deprecation_warning() {
+    let result = eval_zen(vec![
+        (
+            "Deprecated.zen".to_string(),
+            r#"
+                warn("Deprecated.zen is deprecated", kind="deprecated.package")
+                HELPER = 42
+            "#
+            .to_string(),
+        ),
+        (
+            "test.zen".to_string(),
+            r#"
+                VAL = Module("Deprecated.zen").HELPER
+                check(VAL == 42, "expected 42")
+            "#
+            .to_string(),
+        ),
+    ]);
+
+    assert!(
+        !result.diagnostics.has_errors(),
+        "unexpected errors: {:?}",
+        result.diagnostics
+    );
+    let warning_bodies: Vec<&str> = result
+        .diagnostics
+        .iter()
+        .map(|d| d.innermost().body.as_str())
+        .collect();
+    assert!(
+        warning_bodies
+            .iter()
+            .any(|b| b.contains("Deprecated.zen is deprecated")),
+        "expected deprecation warning from Module().attr access, got: {warning_bodies:?}"
+    );
+}

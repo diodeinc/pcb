@@ -1,27 +1,20 @@
 //! Workspace introspection and package discovery.
-//!
-//! Provides high-level APIs for querying workspace information without
-//! running full dependency resolution. Used by `pcb info` and other commands
-//! that need workspace metadata.
 
 use anyhow::Result;
 use path_slash::PathExt;
+use pcb_zen_core::config::PcbToml;
+use pcb_zen_core::{DefaultFileProvider, FileProvider};
+use semver::Version;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::thread;
 use tracing::{info_span, instrument};
 
-use pcb_zen_core::config::PcbToml;
-use pcb_zen_core::{DefaultFileProvider, FileProvider};
-use semver::Version;
-
-// Re-export core types
 pub use pcb_zen_core::workspace::{
     BoardInfo, DiscoveryError, SymbolFileInfo, WorkspaceInfo, WorkspacePackage,
 };
 
-use crate::git;
-use crate::tags;
+use crate::{git, tags};
 
 struct PackageTagInfo {
     tag: git::Tag,
@@ -43,12 +36,9 @@ pub struct InventoryRelease {
 }
 
 /// Inventory physical checkout packages and their selected local releases.
-/// The caller supplies a stable checkout and complete local refs; this never
-/// fetches, resolves dependencies, scans symbols, or inspects dirty status.
 pub fn package_inventory(start_path: &Path) -> Result<Vec<InventoryPackage>> {
     let provider = DefaultFileProvider::new();
     let workspace = pcb_zen_core::workspace::get_workspace_info(&provider, start_path)?;
-    // Core discovery omits root listing errors; inventory must surface them.
     provider.list_directory_entries(&workspace.root)?;
     if let Some(error) = workspace.errors.first() {
         anyhow::bail!("{}: {}", error.path.display(), error.error);
@@ -70,28 +60,29 @@ pub fn package_inventory(start_path: &Path) -> Result<Vec<InventoryPackage>> {
     tags.retain(|tag| merged.contains(tag.commit.as_str()));
     let latest = latest_package_tags(&workspace, &tags);
 
-    let mut packages = Vec::new();
-    for (url, package) in &workspace.packages {
-        let release = latest.get(url).map(|info| InventoryRelease {
-            version: info.version.to_string(),
-            commit: info.tag.commit.clone(),
-        });
-        let path = if package.rel_path.as_os_str().is_empty() {
-            subpath.to_path_buf()
-        } else {
-            subpath.join(&package.rel_path)
-        };
-        packages.push(InventoryPackage {
-            path: path.to_slash_lossy().into_owned(),
-            preferred: package.preferred,
-            release,
-        });
-    }
+    let mut packages: Vec<_> = workspace
+        .packages
+        .iter()
+        .map(|(url, package)| {
+            let path = if package.rel_path.as_os_str().is_empty() {
+                subpath.to_path_buf()
+            } else {
+                subpath.join(&package.rel_path)
+            };
+            InventoryPackage {
+                path: path.to_slash_lossy().into_owned(),
+                preferred: package.preferred,
+                release: latest.get(url).map(|info| InventoryRelease {
+                    version: info.version.to_string(),
+                    commit: info.tag.commit.clone(),
+                }),
+            }
+        })
+        .collect();
     packages.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(packages)
 }
 
-/// Extension methods for WorkspaceInfo that require native features (git, filesystem)
 pub trait WorkspaceInfoExt {
     fn reload(&mut self) -> Result<()>;
     fn board_name_for_zen(&self, zen_path: &Path) -> Option<String>;
@@ -101,24 +92,19 @@ pub trait WorkspaceInfoExt {
 
 impl WorkspaceInfoExt for WorkspaceInfo {
     fn reload(&mut self) -> Result<()> {
-        let file_provider = DefaultFileProvider::new();
-        let pcb_toml_path = self.root.join("pcb.toml");
-        if file_provider.exists(&pcb_toml_path) {
-            self.config = Some(PcbToml::from_file(&file_provider, &pcb_toml_path)?);
+        let provider = DefaultFileProvider::new();
+        let root_toml = self.root.join("pcb.toml");
+        if provider.exists(&root_toml) {
+            self.config = Some(PcbToml::from_file(&provider, &root_toml)?);
         }
         for pkg in self.packages.values_mut() {
-            let pkg_toml_path = pkg.dir(&self.root).join("pcb.toml");
-            pkg.config = PcbToml::from_file(&file_provider, &pkg_toml_path)?;
+            pkg.config = PcbToml::from_file(&provider, &pkg.dir(&self.root).join("pcb.toml"))?;
         }
         Ok(())
     }
 
     fn board_name_for_zen(&self, zen_path: &Path) -> Option<String> {
-        let canon = zen_path.canonicalize().ok()?;
-        self.boards()
-            .into_values()
-            .find(|b| b.absolute_zen_path(&self.root) == canon)
-            .map(|b| b.name)
+        self.board_info_for_zen(zen_path).map(|b| b.name)
     }
 
     fn board_info_for_zen(&self, zen_path: &Path) -> Option<BoardInfo> {
@@ -129,28 +115,9 @@ impl WorkspaceInfoExt for WorkspaceInfo {
     }
 
     fn package_url_for_zen(&self, zen_path: &Path) -> Option<String> {
-        let file_provider = DefaultFileProvider::new();
-        self.package_url_for_path(&file_provider, zen_path)
+        self.package_url_for_path(&DefaultFileProvider::new(), zen_path)
             .map(str::to_string)
     }
-}
-
-/// Packages with no published tag, or with a workspace-relative path changed
-/// since the last publish.
-fn discover_dirty_packages(
-    workspace: &WorkspaceInfo,
-    latest_tags: &HashMap<String, PackageTagInfo>,
-    changed_paths: &[PathBuf],
-) -> HashSet<String> {
-    let unpublished = workspace
-        .packages
-        .keys()
-        .filter(|url| !latest_tags.contains_key(*url))
-        .cloned();
-    let changed = changed_paths
-        .iter()
-        .filter_map(|path| package_url_for_path(workspace, path));
-    unpublished.chain(changed).collect()
 }
 
 fn latest_package_tags(
@@ -158,44 +125,40 @@ fn latest_package_tags(
     all_tags: &[git::Tag],
 ) -> HashMap<String, PackageTagInfo> {
     let workspace_path = workspace.path();
-    let package_urls_by_tag_path: HashMap<_, _> = workspace
+    let urls_by_tag_path: HashMap<_, _> = workspace
         .packages
         .iter()
         .map(|(url, pkg)| {
             let tag_path = match (workspace_path, pkg.rel_path.as_os_str().is_empty()) {
                 (Some(path), true) => path.to_string(),
-                (Some(path), false) => format!("{}/{}", path, pkg.rel_path.to_slash_lossy()),
+                (Some(path), false) => format!("{path}/{}", pkg.rel_path.to_slash_lossy()),
                 (None, _) => pkg.rel_path.to_slash_lossy().into_owned(),
             };
             (tag_path, url.clone())
         })
         .collect();
 
-    let mut latest = HashMap::new();
+    let mut latest: HashMap<String, PackageTagInfo> = HashMap::new();
     for tag in all_tags {
-        let Some((tag_path, version)) = parse_package_tag(&tag.name) else {
+        let Some((tag_path, version)) = tags::parse_tag(&tag.name)
+            .or_else(|| tags::parse_root_tag(&tag.name).map(|v| (String::new(), v)))
+        else {
             continue;
         };
-        let Some(url) = package_urls_by_tag_path.get(&tag_path) else {
+        let Some(url) = urls_by_tag_path.get(&tag_path) else {
             continue;
         };
-        let entry = latest.entry(url.clone()).or_insert_with(|| PackageTagInfo {
-            tag: tag.clone(),
-            version: version.clone(),
-        });
-        if version > entry.version {
-            *entry = PackageTagInfo {
-                tag: tag.clone(),
-                version,
-            };
+        if latest.get(url).is_none_or(|e| version > e.version) {
+            latest.insert(
+                url.clone(),
+                PackageTagInfo {
+                    tag: tag.clone(),
+                    version,
+                },
+            );
         }
     }
     latest
-}
-
-fn parse_package_tag(tag: &str) -> Option<(String, Version)> {
-    tags::parse_tag(tag)
-        .or_else(|| tags::parse_root_tag(tag).map(|version| (String::new(), version)))
 }
 
 fn package_url_for_path(workspace: &WorkspaceInfo, path: &Path) -> Option<String> {
@@ -207,22 +170,15 @@ fn package_url_for_path(workspace: &WorkspaceInfo, path: &Path) -> Option<String
                 && (path == pkg.rel_path || path.starts_with(&pkg.rel_path))
         })
         .max_by_key(|(_, pkg)| pkg.rel_path.as_os_str().len())
-        .map(|(url, _)| url.clone())
         .or_else(|| {
             workspace
                 .packages
                 .iter()
                 .find(|(_, pkg)| pkg.rel_path.as_os_str().is_empty())
-                .map(|(url, _)| url.clone())
         })
+        .map(|(url, _)| url.clone())
 }
 
-/// Get workspace information (native-only).
-///
-/// Calls core's get_workspace_info and adds path-patched forks as workspace
-/// packages. Package `version`/`published_at`/`dirty` are left unset — they
-/// come from git and only matter for presentation; commands that display them
-/// (e.g. `pcb info`, `pcb publish`) call [`enrich_git_metadata`].
 #[instrument(name = "get_workspace_info", skip_all)]
 pub fn get_workspace_info<F: FileProvider>(
     file_provider: &F,
@@ -232,30 +188,16 @@ pub fn get_workspace_info<F: FileProvider>(
         let _span = info_span!("discover_workspace_packages").entered();
         pcb_zen_core::workspace::get_workspace_info(file_provider, start_path)?
     };
-
-    // Add path-patched forks as workspace packages.
-    {
-        let _span = info_span!("add_path_patched_forks").entered();
-        add_path_patched_forks(file_provider, &mut info);
-    }
-
+    let _span = info_span!("add_path_patched_forks").entered();
+    add_path_patched_forks(file_provider, &mut info);
     Ok(info)
 }
 
-/// Populate package `version` from the newest package tags merged into HEAD.
-/// Cheap subset of [`enrich_git_metadata`] for commands that only need
-/// versions (e.g. the workspace pins `pcb sync` writes back).
 #[instrument(name = "enrich_tag_versions", skip_all)]
 pub fn enrich_tag_versions(info: &mut WorkspaceInfo) {
-    let tags = git::list_peeled_tags(&info.root);
-    apply_tag_versions(info, tags);
+    apply_tag_versions(info, git::list_peeled_tags(&info.root));
 }
 
-/// Set each package's version from its newest tag in `tags` merged into HEAD.
-/// Returns those tags and HEAD's history, newest commit first.
-///
-/// For forked packages, version is already set from the fork path, so only
-/// update if we find a tag (don't overwrite with None).
 fn apply_tag_versions(
     info: &mut WorkspaceInfo,
     mut tags: Vec<git::Tag>,
@@ -273,27 +215,20 @@ fn apply_tag_versions(
     (latest_tags, history)
 }
 
-/// Populate package `version`, `published_at`, and `dirty` from `tags`
-/// (usually [`git::list_peeled_tags`]) and working-tree status. Runs several
-/// git commands, so it is opt-in for the commands that actually display this
-/// metadata. Returns the paths changed since the last publish.
+/// Populate package `version`, `published_at`, and `dirty` from `tags` and git status.
 #[instrument(name = "enrich_git_metadata", skip_all)]
 pub fn enrich_git_metadata(info: &mut WorkspaceInfo, tags: Vec<git::Tag>) -> Vec<PathBuf> {
     let root = info.root.clone();
     let (latest_tags, tag_metadata, changed_paths, dirty) = thread::scope(|scope| {
-        // The working-tree scan takes as long as everything else together.
         let status_paths = scope.spawn(|| git::status_paths_in_repo(&root));
-
         let (latest_tags, history) = apply_tag_versions(info, tags);
-        let tags: Vec<_> = latest_tags.values().map(|info| info.tag.clone()).collect();
+        let tags: Vec<_> = latest_tags.values().map(|i| i.tag.clone()).collect();
         let tag_metadata = git::get_tag_metadata(&root, &tags);
 
-        // Changes are measured from the last publish: the newest commit in
-        // HEAD's history that one of the latest package tags names.
-        let published: HashSet<&str> = tags.iter().map(|tag| tag.commit.as_str()).collect();
+        let published: HashSet<&str> = tags.iter().map(|t| t.commit.as_str()).collect();
         let changed_paths = history
             .iter()
-            .find(|commit| published.contains(commit.as_str()))
+            .find(|c| published.contains(c.as_str()))
             .map(|base| git::changed_paths_since_in_repo(&root, base))
             .unwrap_or_default();
 
@@ -301,13 +236,23 @@ pub fn enrich_git_metadata(info: &mut WorkspaceInfo, tags: Vec<git::Tag>) -> Vec
         let changed_paths: Vec<PathBuf> = changed_paths
             .into_iter()
             .chain(status_paths.join().unwrap_or_default())
-            .filter_map(|path| match &workspace_subpath {
-                Some(prefix) => path.strip_prefix(prefix).ok().map(Path::to_path_buf),
-                None => Some(path),
+            .filter_map(|p| match &workspace_subpath {
+                Some(prefix) => p.strip_prefix(prefix).ok().map(Path::to_path_buf),
+                None => Some(p),
             })
             .collect();
 
-        let dirty = discover_dirty_packages(info, &latest_tags, &changed_paths);
+        let dirty: HashSet<String> = info
+            .packages
+            .keys()
+            .filter(|url| !latest_tags.contains_key(*url))
+            .cloned()
+            .chain(
+                changed_paths
+                    .iter()
+                    .filter_map(|p| package_url_for_path(info, p)),
+            )
+            .collect();
         (latest_tags, tag_metadata, changed_paths, dirty)
     });
 
@@ -315,45 +260,30 @@ pub fn enrich_git_metadata(info: &mut WorkspaceInfo, tags: Vec<git::Tag>) -> Vec
         if let Some(tag_info) = latest_tags.get(url) {
             pkg.published_at = tag_metadata
                 .get(&tag_info.tag.name)
-                .map(|metadata| metadata.timestamp.clone());
+                .map(|m| m.timestamp.clone());
         }
         pkg.dirty = dirty.contains(url);
     }
     changed_paths
 }
 
-/// Add path-patched forks as workspace packages.
-///
-/// This allows forks to be treated like regular workspace packages for dependency
-/// resolution, without requiring special handling in resolve.rs.
 fn add_path_patched_forks<F: FileProvider>(file_provider: &F, info: &mut WorkspaceInfo) {
     let Some(root_cfg) = info.config.as_ref() else {
         return;
     };
-
     for (url, patch) in &root_cfg.patch {
         let Some(rel_path) = patch.path.as_ref() else {
             continue;
         };
-
         let abs = info.root.join(rel_path);
-
-        // Only support forks that live under the workspace root
-        if !abs.starts_with(&info.root) {
-            continue;
-        }
-
         let pcb_toml_path = abs.join("pcb.toml");
-        if !file_provider.exists(&pcb_toml_path) {
+        if !abs.starts_with(&info.root)
+            || !file_provider.exists(&pcb_toml_path)
+            || info.packages.contains_key(url)
+        {
             continue;
         }
-
-        // Skip if already discovered.
-        if info.packages.contains_key(url) {
-            continue;
-        }
-
-        let pkg_cfg = match PcbToml::from_file(file_provider, &pcb_toml_path) {
+        let config = match PcbToml::from_file(file_provider, &pcb_toml_path) {
             Ok(config) => config,
             Err(error) => {
                 info.errors.push(DiscoveryError {
@@ -363,25 +293,22 @@ fn add_path_patched_forks<F: FileProvider>(file_provider: &F, info: &mut Workspa
                 continue;
             }
         };
-
-        // Extract version from fork path if under fork/ directory
-        // Fork paths are: fork/<url>/<version>/
-        let fork_version = if rel_path.starts_with("fork/") {
-            Path::new(rel_path)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .and_then(|s| Version::parse(s).ok())
-                .map(|v| v.to_string())
-        } else {
-            None
-        };
-
+        let version = rel_path
+            .starts_with("fork/")
+            .then(|| {
+                Path::new(rel_path)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .and_then(|s| Version::parse(s).ok())
+                    .map(|v| v.to_string())
+            })
+            .flatten();
         info.packages.insert(
             url.clone(),
             WorkspacePackage {
                 rel_path: PathBuf::from(rel_path),
-                config: pkg_cfg,
-                version: fork_version, // Use fork path version if available
+                config,
+                version,
                 published_at: None,
                 preferred: false,
                 dirty: false,
