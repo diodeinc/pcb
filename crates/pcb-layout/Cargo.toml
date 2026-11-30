@@ -35,3 +35,5 @@ assert_fs = { workspace = true }
 insta = { workspace = true }
 pcb-zen = { workspace = true }
 regex = { workspace = true }
+hex = { workspace = true }
+sha2 = { workspace = true }

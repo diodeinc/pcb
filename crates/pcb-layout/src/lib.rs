@@ -263,12 +263,16 @@ struct EmbeddedFilePayload {
     name: String,
     file_type: String,
     checksum: String,
+    /// The `(data ...)` payload with whitespace removed. KiCad 9 and 10 write different
+    /// checksums for the same file, so payloads, not checksums, tell whether two files match.
+    data: String,
     span: pcb_sexpr::Span,
 }
 
 #[derive(Debug, Clone)]
 struct SourceEmbeddedModel {
     checksum: String,
+    data: String,
     file_text: String,
     source_path: PathBuf,
 }
@@ -328,11 +332,19 @@ fn embedded_file_payloads(
                     format!("Embedded file `{name}` with data is missing its checksum")
                 })?
                 .to_ascii_uppercase();
+            // The parser splits the payload at whitespace, so joining its atoms removes it.
+            let data = find_node_child_list(file, "data")
+                .unwrap_or_default()
+                .iter()
+                .skip(1)
+                .filter_map(pcb_sexpr::Node::atom_text)
+                .collect();
 
             Ok(EmbeddedFilePayload {
                 name,
                 file_type,
                 checksum,
+                data,
                 span: node.span(),
             })
         })
@@ -383,6 +395,7 @@ fn read_source_models(source_path: &Path) -> anyhow::Result<BTreeMap<String, Sou
             file.name,
             SourceEmbeddedModel {
                 checksum: file.checksum,
+                data: file.data,
                 file_text,
                 source_path: source_path.to_path_buf(),
             },
@@ -485,7 +498,7 @@ fn refresh_board_embedded_models(
             _ => {
                 for (name, model) in &source_models[&source_path] {
                     if let Some((existing, _)) = refreshed.get(name)
-                        && existing.checksum != model.checksum
+                        && existing.data != model.data
                     {
                         anyhow::bail!(
                             "Cannot synchronize embedded model `{name}`: source footprints {} and {} contain different payloads ({} and {})",
@@ -532,7 +545,7 @@ fn refresh_board_embedded_models(
             if let Some((model, replacer)) = refreshed.get(name)
                 && board_payloads
                     .get(name)
-                    .is_some_and(|board_file| board_file.checksum != model.checksum)
+                    .is_some_and(|board_file| board_file.data != model.data)
             {
                 anyhow::bail!(
                     "Embedded model conflict: {replacer} takes its new footprint definition from the library, which changes embedded model `{name}`, but {label} keeps its board copy and uses the same model file. KiCad stores one model per filename, so {label} would end up with the new model on its old footprint. Move both footprints to one footprint version, or use a different STEP filename in the new version."
@@ -543,9 +556,12 @@ fn refresh_board_embedded_models(
             continue;
         };
         if let Some((name, _)) = stubs.iter().find(|(name, checksum)| {
-            source_models[source_path]
-                .get(*name)
-                .is_some_and(|model| model.checksum != **checksum)
+            source_models[source_path].get(*name).is_some_and(|model| {
+                match board_payloads.get(*name) {
+                    Some(board_file) => board_file.data != model.data,
+                    None => model.checksum != **checksum,
+                }
+            })
         }) {
             diagnostics.diagnostics.push(Diagnostic::categorized(
                 diagnostics_pcb_path,
@@ -563,7 +579,7 @@ fn refresh_board_embedded_models(
         let Some((model, _)) = refreshed.get(name) else {
             continue;
         };
-        if board_file.checksum != model.checksum {
+        if board_file.data != model.data {
             info!(
                 "Refreshing embedded model {name}: {} -> {}",
                 board_file.checksum, model.checksum
