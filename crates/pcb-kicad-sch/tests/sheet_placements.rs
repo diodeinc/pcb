@@ -519,3 +519,86 @@ fn a_port_added_on_a_connected_net_gets_its_own_child_label() {
             .is_equivalent()
     );
 }
+
+#[test]
+fn interface_ports_on_an_alias_bus_sheet_pin_get_no_scalar_pins() {
+    let netlist = common::compile_fixture("hierarchy", "root_with_bus.zen");
+    let mut document = plan_reconciliation(None, &netlist, "root.kicad_sch")
+        .unwrap()
+        .apply(None)
+        .unwrap();
+    // Redraw CHILD's UART interface (ports UART.TX, UART.RX on nets UART_TX,
+    // UART_RX) as one {UART} bus sheet pin, as designers draw interfaces.
+    let sheet_id = pcb_kicad_sch::deterministic_uuid("zener:module-sheet:CHILD");
+    let child_file = sheets(&document)
+        .find(|sheet| sheet.id == sheet_id)
+        .unwrap()
+        .file_name()
+        .to_string();
+    document.bus_aliases.insert(
+        "UART".to_string(),
+        vec!["UART_RX".to_string(), "UART_TX".to_string()],
+    );
+    for page in &mut document.pages {
+        let is_child = page.file_name.as_deref() == Some(child_file.as_str());
+        let mut removed_pins = Vec::new();
+        for item in &mut page.items {
+            match item {
+                SchItem::Sheet(sheet) if sheet.id == sheet_id => {
+                    let at = sheet.at.unwrap();
+                    removed_pins = sheet.pins.iter().map(|pin| pin.at).collect();
+                    let mut pin = sheet.pins[0].clone();
+                    pin.name = "{UART}".to_string();
+                    pin.id = pcb_kicad_sch::deterministic_uuid("test:uart-bus-pin");
+                    pin.at = pcb_kicad_sch::Point::new(at.x, at.y + 5.08);
+                    sheet.pins = vec![pin];
+                }
+                SchItem::Label(label) if is_child => {
+                    label.kind = pcb_kicad_sch::LabelKind::Local;
+                    label.text = label.text.replace('.', "_");
+                }
+                _ => {}
+            }
+        }
+        page.items.retain(
+            |item| !matches!(item, SchItem::Label(label) if removed_pins.contains(&label.at)),
+        );
+        if is_child {
+            let mut bus = pcb_kicad_sch::Label::new(
+                pcb_kicad_sch::deterministic_uuid("test:uart-bus-label"),
+                "{UART}",
+                pcb_kicad_sch::Point::new(50.8, 50.8),
+            );
+            bus.kind = pcb_kicad_sch::LabelKind::Hierarchical {
+                shape: pcb_kicad_sch::LabelShape::Bidirectional,
+            };
+            page.items.push(SchItem::Label(bus));
+        }
+    }
+    assert!(
+        inspect_schematic(&document, &netlist)
+            .unwrap()
+            .analysis
+            .is_equivalent(),
+        "the bus organization must start out equivalent"
+    );
+
+    let repaired = plan_reconciliation(Some(&document), &netlist, "")
+        .unwrap()
+        .apply(Some(&document))
+        .unwrap();
+    let pins = sheets(&repaired)
+        .find(|sheet| sheet.id == sheet_id)
+        .unwrap()
+        .pins
+        .iter()
+        .map(|pin| pin.name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(pins, ["{UART}"]);
+    assert!(
+        inspect_schematic(&repaired, &netlist)
+            .unwrap()
+            .analysis
+            .is_equivalent()
+    );
+}
