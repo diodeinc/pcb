@@ -197,12 +197,12 @@ impl<'v> ContextValue<'v> {
         }
     }
 
-    pub(crate) fn warn_duplicate_child_name(
+    pub(crate) fn error_duplicate_child_name(
         &self,
         name: &str,
         existing_type: &str,
         path: &str,
-        span: ResolvedSpan,
+        span: Option<ResolvedSpan>,
         call_stack: Option<CallStack>,
     ) {
         let body = format!(
@@ -213,20 +213,20 @@ impl<'v> ContextValue<'v> {
                 path,
                 &body,
                 "module.duplicate_child_name",
-                EvalSeverity::Warning,
+                EvalSeverity::Error,
             )
-            .with_span(Some(span))
+            .with_span(span)
             .with_call_stack(call_stack),
         );
     }
 
     pub(crate) fn enqueue_child(&self, child: PendingChild<'v>) {
         if let Some(existing_type) = self.find_existing_child_name(&child.info.final_name) {
-            self.warn_duplicate_child_name(
+            self.error_duplicate_child_name(
                 &child.info.final_name,
                 existing_type,
                 &child.info.call_site_path,
-                child.info.call_site_span,
+                Some(child.info.call_site_span),
                 Some(child.info.call_stack.clone()),
             );
         }
@@ -241,15 +241,12 @@ impl<'v> ContextValue<'v> {
     ) {
         if let Some(child_name) = name
             && let Some(existing_type) = self.find_existing_child_name(child_name)
-            && let Some(site) = call_site
         {
-            self.warn_duplicate_child_name(
-                child_name,
-                existing_type,
-                site.filename(),
-                site.resolve_span(),
-                None,
-            );
+            let (path, span) = match call_site {
+                Some(site) => (site.filename().to_owned(), Some(site.resolve_span())),
+                None => (self.source_path(), None),
+            };
+            self.error_duplicate_child_name(child_name, existing_type, &path, span, None);
         }
         self.module.borrow_mut().add_child(child);
     }
