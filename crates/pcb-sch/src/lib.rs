@@ -224,7 +224,7 @@ impl ModuleRef {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(into = "String", try_from = "String")] // serialize and deserialize using string format
 pub struct InstanceRef {
     /// Reference to the root module this instance belongs to.
@@ -254,16 +254,19 @@ impl InstanceRef {
 
 impl std::hash::Hash for InstanceRef {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        // Hash via Display representation for stable hashing
-        self.to_string().hash(state);
-    }
-}
-
-impl PartialEq for InstanceRef {
-    fn eq(&self, other: &Self) -> bool {
-        self.module.source_path == other.module.source_path
-            && self.module.module_name == other.module.module_name
-            && self.instance_path == other.instance_path
+        // Match Display representation's str::hash bytes without allocating a String.
+        if let Some(path_str) = self.module.source_path.to_str() {
+            state.write(path_str.as_bytes());
+            state.write(b":");
+            state.write(self.module.module_name.as_bytes());
+            for part in &self.instance_path {
+                state.write(b".");
+                state.write(part.as_bytes());
+            }
+            state.write_u8(0xff);
+        } else {
+            self.to_string().hash(state);
+        }
     }
 }
 
@@ -348,87 +351,52 @@ pub enum PhysicalUnit {
 }
 
 impl PhysicalUnit {
+    const TABLE: &[(Self, &str, &str, &str)] = &[
+        (Self::Kilograms, "kg", "Mass", "Kilogram"),
+        (Self::Metres, "m", "Length", "Metre"),
+        // Empty suffix kept for backward compatibility (should be "Ohm")
+        (Self::Ohms, "", "Resistance", "Ohm"),
+        (Self::Volts, "V", "Voltage", "Volt"),
+        (Self::Amperes, "A", "Current", "Ampere"),
+        (Self::Farads, "F", "Capacitance", "Farad"),
+        (Self::Henries, "H", "Inductance", "Henry"),
+        (Self::Hertz, "Hz", "Frequency", "Hertz"),
+        (Self::Seconds, "s", "Time", "Second"),
+        (Self::Kelvin, "K", "Temperature", "Kelvin"),
+        (Self::Coulombs, "C", "Charge", "Coulomb"),
+        (Self::Watts, "W", "Power", "Watt"),
+        (Self::Joules, "J", "Energy", "Joule"),
+        (Self::Siemens, "S", "Conductance", "Siemens"),
+        (Self::Webers, "Wb", "Flux", "Weber"),
+    ];
+
+    const fn meta(self) -> (&'static str, &'static str, &'static str) {
+        let (_, suffix, quantity, display) = Self::TABLE[self as usize];
+        (suffix, quantity, display)
+    }
+
     pub fn from_quantity(quantity: &str) -> Option<Self> {
-        match quantity {
-            "Mass" => Some(PhysicalUnit::Kilograms),
-            "Length" => Some(PhysicalUnit::Metres),
-            "Resistance" => Some(PhysicalUnit::Ohms),
-            "Voltage" => Some(PhysicalUnit::Volts),
-            "Current" => Some(PhysicalUnit::Amperes),
-            "Capacitance" => Some(PhysicalUnit::Farads),
-            "Inductance" => Some(PhysicalUnit::Henries),
-            "Frequency" => Some(PhysicalUnit::Hertz),
-            "Time" => Some(PhysicalUnit::Seconds),
-            "Temperature" => Some(PhysicalUnit::Kelvin),
-            "Charge" => Some(PhysicalUnit::Coulombs),
-            "Power" => Some(PhysicalUnit::Watts),
-            "Energy" => Some(PhysicalUnit::Joules),
-            "Conductance" => Some(PhysicalUnit::Siemens),
-            "MagneticFlux" | "Flux" => Some(PhysicalUnit::Webers),
-            _ => None,
+        if quantity == "MagneticFlux" {
+            return Some(Self::Webers);
         }
+        Self::TABLE
+            .iter()
+            .find(|(_, _, q, _)| *q == quantity)
+            .map(|(u, ..)| *u)
     }
 
     pub const fn suffix(&self) -> &'static str {
-        match self {
-            PhysicalUnit::Kilograms => "kg",
-            PhysicalUnit::Metres => "m",
-            PhysicalUnit::Ohms => "", // This should be "Ohm", but keep as empty for backward compatibility
-            PhysicalUnit::Volts => "V",
-            PhysicalUnit::Amperes => "A",
-            PhysicalUnit::Farads => "F",
-            PhysicalUnit::Henries => "H",
-            PhysicalUnit::Hertz => "Hz",
-            PhysicalUnit::Seconds => "s",
-            PhysicalUnit::Kelvin => "K",
-            PhysicalUnit::Coulombs => "C",
-            PhysicalUnit::Watts => "W",
-            PhysicalUnit::Joules => "J",
-            PhysicalUnit::Siemens => "S",
-            PhysicalUnit::Webers => "Wb",
-        }
+        self.meta().0
     }
 
     pub const fn quantity(&self) -> &'static str {
-        match self {
-            PhysicalUnit::Kilograms => "Mass",
-            PhysicalUnit::Metres => "Length",
-            PhysicalUnit::Ohms => "Resistance",
-            PhysicalUnit::Volts => "Voltage",
-            PhysicalUnit::Amperes => "Current",
-            PhysicalUnit::Farads => "Capacitance",
-            PhysicalUnit::Henries => "Inductance",
-            PhysicalUnit::Hertz => "Frequency",
-            PhysicalUnit::Seconds => "Time",
-            PhysicalUnit::Kelvin => "Temperature",
-            PhysicalUnit::Coulombs => "Charge",
-            PhysicalUnit::Watts => "Power",
-            PhysicalUnit::Joules => "Energy",
-            PhysicalUnit::Siemens => "Conductance",
-            PhysicalUnit::Webers => "Flux",
-        }
+        self.meta().1
     }
 }
 
 impl std::fmt::Display for PhysicalUnit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            PhysicalUnit::Kilograms => write!(f, "Kilogram"),
-            PhysicalUnit::Metres => write!(f, "Metre"),
-            PhysicalUnit::Ohms => write!(f, "Ohm"),
-            PhysicalUnit::Volts => write!(f, "Volt"),
-            PhysicalUnit::Amperes => write!(f, "Ampere"),
-            PhysicalUnit::Farads => write!(f, "Farad"),
-            PhysicalUnit::Henries => write!(f, "Henry"),
-            PhysicalUnit::Hertz => write!(f, "Hertz"),
-            PhysicalUnit::Seconds => write!(f, "Second"),
-            PhysicalUnit::Kelvin => write!(f, "Kelvin"),
-            PhysicalUnit::Coulombs => write!(f, "Coulomb"),
-            PhysicalUnit::Watts => write!(f, "Watt"),
-            PhysicalUnit::Joules => write!(f, "Joule"),
-            PhysicalUnit::Siemens => write!(f, "Siemens"),
-            PhysicalUnit::Webers => write!(f, "Weber"),
-        }
+        f.write_str(self.meta().2)
     }
 }
 

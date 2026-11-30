@@ -2,15 +2,15 @@ pub mod csr;
 pub mod path;
 pub mod starlark;
 
+use std::collections::{HashMap, HashSet};
+
 use csr::{CsrError, CsrList};
 use fixedbitset::FixedBitSet;
 use smallvec::SmallVec;
-use std::collections::{HashMap, HashSet};
 use thiserror::Error;
 
 use crate::lang::module::ModulePath;
 
-/// Port path wrapper type (component path + pin name)
 #[derive(Debug, Clone, PartialEq, Eq, Hash, allocative::Allocative)]
 pub struct PortPath {
     pub component: ModulePath,
@@ -38,7 +38,6 @@ impl std::fmt::Display for PortPath {
     }
 }
 
-// Dense IDs. Keep them opaque.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, allocative::Allocative)]
 pub struct PortId(pub u32);
 
@@ -47,8 +46,8 @@ pub struct FactorId(pub u32);
 
 #[derive(Clone, Debug, Eq, PartialEq, allocative::Allocative)]
 pub enum FactorType {
-    Net(String),       // Net name
-    Component(String), // Component path
+    Net(String),
+    Component(String),
 }
 
 #[derive(Error, Debug)]
@@ -63,35 +62,21 @@ pub enum GraphError {
     InvalidIoFactor(usize),
 }
 
-/// Circuit graph that combines metadata and connectivity functionality
 #[derive(Debug, allocative::Allocative)]
 pub struct CircuitGraph {
-    // Path to ID mappings
     port_by_path: HashMap<PortPath, PortId>,
     factor_by_name: HashMap<String, FactorId>,
-    factor_types: Vec<FactorType>, // FactorId -> FactorType
-
-    // The connectivity graph data (previously in FrozenConnectivity)
-    /// factor -> ports (F rows)
+    factor_types: Vec<FactorType>,
     factor_ports: CsrList<PortId>,
-    /// port -> [factor0, factor1] (order is arbitrary; treat them the same)
     port_factors: Vec<[FactorId; 2]>,
 }
 
 impl CircuitGraph {
-    /// Iterate unique neighbor ports of `p` via either factor (dedup to avoid duplicates
-    /// when two pins share both the same net and the same component).
     pub fn for_each_neighbor<F: FnMut(PortId)>(&self, p: PortId, mut f: F) {
-        let [f0, f1] = self.port_factors[p.0 as usize];
-        // Small linear dedup buffer; degrees are tiny in practice
         let mut seen: SmallVec<[PortId; 8]> = SmallVec::new();
-
-        for &fid in &[f0, f1] {
+        for fid in self.port_factors[p.0 as usize] {
             for &q in self.factor_ports.row_unchecked(fid.0 as usize) {
-                if q == p {
-                    continue;
-                }
-                if !seen.contains(&q) {
+                if q != p && !seen.contains(&q) {
                     seen.push(q);
                     f(q);
                 }
@@ -99,9 +84,7 @@ impl CircuitGraph {
         }
     }
 
-    /// Find all simple paths from start to goal up to max_len ports
-    /// Ensures that no factor (net or component) is visited more than once in any path
-    /// Returns both ports and the factors traversed between them
+    /// Find all simple paths from start to goal up to `max_len` ports, visiting each factor at most once.
     pub fn all_simple_paths_with_factors<F: FnMut(&[PortId], &[FactorId])>(
         &self,
         start: PortId,
@@ -109,94 +92,62 @@ impl CircuitGraph {
         max_len: Option<usize>,
         mut on_path: F,
     ) {
-        let p_count = self.port_factors.len();
-        let f_count = self.factor_count();
-
-        let mut vis_p = FixedBitSet::with_capacity(p_count);
-        let mut vis_f = FixedBitSet::with_capacity(f_count);
-        let mut path: SmallVec<[PortId; 64]> = SmallVec::new();
-        let mut factors: SmallVec<[FactorId; 64]> = SmallVec::new();
-
-        #[allow(clippy::too_many_arguments)]
-        fn dfs<F: FnMut(&[PortId], &[FactorId])>(
-            g: &CircuitGraph,
-            cur: PortId,
+        struct Dfs<'a, F> {
+            g: &'a CircuitGraph,
             goal: PortId,
             max_len: Option<usize>,
-            vis_p: &mut FixedBitSet,
-            vis_f: &mut FixedBitSet,
-            path: &mut SmallVec<[PortId; 64]>,
-            factors: &mut SmallVec<[FactorId; 64]>,
-            on_path: &mut F,
-        ) {
-            if let Some(limit) = max_len
-                && path.len() > limit
-            {
-                return;
-            }
-            if cur == goal {
-                on_path(path.as_slice(), factors.as_slice());
-                return;
-            }
-
-            // For each factor connected to the current port
-            let [cur_f0, cur_f1] = g.port_factors[cur.0 as usize];
-            // Deduplicate factors to avoid duplicate paths from external ports
-            let factors_to_explore = if cur_f0 == cur_f1 {
-                &[cur_f0][..]
-            } else {
-                &[cur_f0, cur_f1][..]
-            };
-            for &factor_id in factors_to_explore {
-                // Skip if this factor has already been traversed
-                if vis_f.contains(factor_id.0 as usize) {
-                    continue;
+            vis_p: FixedBitSet,
+            vis_f: FixedBitSet,
+            path: SmallVec<[PortId; 64]>,
+            factors: SmallVec<[FactorId; 64]>,
+            on_path: &'a mut F,
+        }
+        impl<F: FnMut(&[PortId], &[FactorId])> Dfs<'_, F> {
+            fn visit(&mut self, cur: PortId) {
+                if self.max_len.is_some_and(|limit| self.path.len() > limit) {
+                    return;
                 }
-
-                // Find all other ports connected to this factor
-                for &q in g.factor_ports.row_unchecked(factor_id.0 as usize) {
-                    if q == cur {
-                        continue; // Skip current port
+                if cur == self.goal {
+                    (self.on_path)(&self.path, &self.factors);
+                    return;
+                }
+                let [f0, f1] = self.g.port_factors[cur.0 as usize];
+                let to_explore = if f0 == f1 { &[f0][..] } else { &[f0, f1][..] };
+                for &fid in to_explore {
+                    if self.vis_f.contains(fid.0 as usize) {
+                        continue;
                     }
-
-                    let qi = q.0 as usize;
-                    if vis_p.contains(qi) {
-                        continue; // Skip already visited ports
+                    for &q in self.g.factor_ports.row_unchecked(fid.0 as usize) {
+                        let qi = q.0 as usize;
+                        if q == cur || self.vis_p.contains(qi) {
+                            continue;
+                        }
+                        self.vis_f.insert(fid.0 as usize);
+                        self.vis_p.insert(qi);
+                        self.path.push(q);
+                        self.factors.push(fid);
+                        self.visit(q);
+                        self.factors.pop();
+                        self.path.pop();
+                        self.vis_p.set(qi, false);
+                        self.vis_f.set(fid.0 as usize, false);
                     }
-
-                    // Mark the traversed factor and destination port as visited
-                    vis_f.insert(factor_id.0 as usize);
-                    vis_p.insert(qi);
-                    path.push(q);
-                    factors.push(factor_id);
-
-                    dfs(g, q, goal, max_len, vis_p, vis_f, path, factors, on_path);
-
-                    // Unmark during backtracking
-                    factors.pop();
-                    path.pop();
-                    vis_p.set(qi, false);
-                    vis_f.set(factor_id.0 as usize, false);
                 }
             }
         }
 
-        // Mark starting port as visited, but NOT its factors
-        // Factors should only be marked as visited when we traverse through them
-        vis_p.insert(start.0 as usize);
-        path.push(start);
-
-        dfs(
-            self,
-            start,
+        let mut dfs = Dfs {
+            g: self,
             goal,
             max_len,
-            &mut vis_p,
-            &mut vis_f,
-            &mut path,
-            &mut factors,
-            &mut on_path,
-        );
+            vis_p: FixedBitSet::with_capacity(self.port_factors.len()),
+            vis_f: FixedBitSet::with_capacity(self.factor_count()),
+            path: SmallVec::from_elem(start, 1),
+            factors: SmallVec::new(),
+            on_path: &mut on_path,
+        };
+        dfs.vis_p.insert(start.0 as usize);
+        dfs.visit(start);
     }
 
     pub fn port_count(&self) -> usize {
@@ -215,7 +166,6 @@ impl CircuitGraph {
         self.factor_ports.row_unchecked(factor.0 as usize)
     }
 
-    /// Create a CircuitGraph from components data using new wrapper types
     pub fn new(
         net_to_ports: HashMap<String, Vec<PortPath>>,
         component_pins: HashMap<ModulePath, Vec<String>>,
@@ -227,27 +177,11 @@ impl CircuitGraph {
         let mut factor_buckets = Vec::new();
         let mut port_factors_map: HashMap<PortPath, [Option<FactorId>; 2]> = HashMap::new();
 
-        // Add all nets as factors
-        for (net_name, ports) in &net_to_ports {
-            let factor_id = FactorId(factor_by_name.len() as u32);
-            factor_by_name.insert(net_name.clone(), factor_id);
-            factor_types.push(FactorType::Net(net_name.clone()));
-
-            // Convert port paths to PortIds
-            let mut port_ids = Vec::new();
-            for port_path in ports {
-                let port_id = if let Some(&existing) = port_by_path.get(port_path) {
-                    existing
-                } else {
-                    let id = PortId(port_by_path.len() as u32);
-                    port_by_path.insert(port_path.clone(), id);
-                    port_factors_map.insert(port_path.clone(), [None, None]);
-                    id
-                };
-                port_ids.push(port_id);
-
-                // Add this factor to the port's factor list
-                let slots = port_factors_map.get_mut(port_path).unwrap();
+        let mut attach_port =
+            |port_path: PortPath, factor_id: FactorId| -> Result<PortId, GraphError> {
+                let next_id = PortId(port_by_path.len() as u32);
+                let port_id = *port_by_path.entry(port_path.clone()).or_insert(next_id);
+                let slots = port_factors_map.entry(port_path.clone()).or_default();
                 if slots[0].is_none() {
                     slots[0] = Some(factor_id);
                 } else if slots[1].is_none() {
@@ -255,94 +189,60 @@ impl CircuitGraph {
                 } else {
                     return Err(GraphError::TooManyFactors(port_path.to_string()));
                 }
-            }
+                Ok(port_id)
+            };
+
+        for (net_name, ports) in &net_to_ports {
+            let factor_id = FactorId(factor_by_name.len() as u32);
+            factor_by_name.insert(net_name.clone(), factor_id);
+            factor_types.push(FactorType::Net(net_name.clone()));
+            let port_ids = ports
+                .iter()
+                .map(|p| attach_port(p.clone(), factor_id))
+                .collect::<Result<Vec<_>, _>>()?;
             factor_buckets.push(port_ids);
         }
 
-        // Add all components as factors
         for (comp_path, pins) in &component_pins {
             let factor_id = FactorId(factor_by_name.len() as u32);
             let comp_name = comp_path.to_string();
             factor_by_name.insert(comp_name.clone(), factor_id);
             factor_types.push(FactorType::Component(comp_name));
-
-            // Convert pin names to PortIds using proper PortPath
-            let mut port_ids = Vec::new();
-            for pin_name in pins {
-                let port_path = PortPath::new(comp_path.clone(), pin_name);
-
-                let port_id = if let Some(&existing) = port_by_path.get(&port_path) {
-                    existing
-                } else {
-                    let id = PortId(port_by_path.len() as u32);
-                    port_by_path.insert(port_path.clone(), id);
-                    port_factors_map.insert(port_path.clone(), [None, None]);
-                    id
-                };
-                port_ids.push(port_id);
-
-                // Add this factor to the port's factor list
-                let slots = port_factors_map.get_mut(&port_path).unwrap();
-                if slots[0].is_none() {
-                    slots[0] = Some(factor_id);
-                } else if slots[1].is_none() {
-                    slots[1] = Some(factor_id);
-                } else {
-                    return Err(GraphError::TooManyFactors(port_path.to_string()));
-                }
-            }
+            let port_ids = pins
+                .iter()
+                .map(|pin| attach_port(PortPath::new(comp_path.clone(), pin), factor_id))
+                .collect::<Result<Vec<_>, _>>()?;
             factor_buckets.push(port_ids);
         }
 
-        // Add external ports for public nets (io() parameters)
         for public_net_name in &public_nets {
-            // Only create external port if this net actually exists in the circuit
             if let Some(&factor_id) = factor_by_name.get(public_net_name) {
-                let external_port_path = PortPath::new("<external>", public_net_name);
-                let port_id = PortId(port_by_path.len() as u32);
-
-                port_by_path.insert(external_port_path.clone(), port_id);
-                // External ports only have 1 factor (the net itself), but we need to pad for validation
-                // We'll handle this special case in validation
-                port_factors_map.insert(external_port_path, [Some(factor_id), None]);
-
-                // Add this port to the net's factor bucket
-                let factor_idx = factor_id.0 as usize;
-                if factor_idx < factor_buckets.len() {
-                    factor_buckets[factor_idx].push(port_id);
+                let port_id = attach_port(PortPath::new("<external>", public_net_name), factor_id)?;
+                if let Some(bucket) = factor_buckets.get_mut(factor_id.0 as usize) {
+                    bucket.push(port_id);
                 }
             }
         }
 
-        // Validate that each port has exactly 2 factors (except external ports)
         let mut port_factors = vec![[FactorId(0), FactorId(0)]; port_by_path.len()];
-        for (port_path, port_id) in &port_by_path {
-            let slots = &port_factors_map[port_path];
-            match (slots[0], slots[1]) {
-                (Some(f0), Some(f1)) => {
-                    port_factors[port_id.0 as usize] = [f0, f1];
-                }
-                (Some(f0), None) if port_path.component.to_string() == "<external>" => {
-                    // External ports only have 1 factor, duplicate it for consistency
-                    port_factors[port_id.0 as usize] = [f0, f0];
-                }
+        for (port_path, &port_id) in &port_by_path {
+            let slots = port_factors_map[port_path];
+            port_factors[port_id.0 as usize] = match slots {
+                [Some(f0), Some(f1)] => [f0, f1],
+                [Some(f0), None] if port_path.component.to_string() == "<external>" => [f0, f0],
                 _ => return Err(GraphError::TooFewFactors(port_path.to_string())),
-            }
+            };
         }
-
-        // Create the combined circuit graph
-        let factor_ports = CsrList::from_buckets(factor_buckets);
 
         Ok(Self {
             port_by_path,
             factor_by_name,
             factor_types,
-            factor_ports,
+            factor_ports: CsrList::from_buckets(factor_buckets),
             port_factors,
         })
     }
 
-    // Optional: expose path→id maps for querying
     pub fn port_id(&self, path: &PortPath) -> Option<PortId> {
         self.port_by_path.get(path).copied()
     }
@@ -358,60 +258,49 @@ impl CircuitGraph {
     pub fn port_path(&self, pid: PortId) -> Option<&PortPath> {
         self.port_by_path
             .iter()
-            .find(|&(_, &id)| id == pid)
-            .map(|(path, _)| path)
+            .find_map(|(path, &id)| (id == pid).then_some(path))
     }
 
     pub fn factor_name(&self, fid: FactorId) -> Option<&str> {
         self.factor_by_name
             .iter()
-            .find(|&(_, &id)| id == fid)
-            .map(|(name, _)| name.as_str())
+            .find_map(|(name, &id)| (id == fid).then_some(name.as_str()))
     }
 }
 
 impl std::fmt::Display for CircuitGraph {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        writeln!(f, "CircuitGraph {{")?;
         writeln!(
             f,
-            "  ports: {}, factors: {}",
+            "CircuitGraph {{\n  ports: {}, factors: {}\n  factors:",
             self.port_by_path.len(),
             self.factor_by_name.len()
         )?;
-
-        // Print factors and their connected ports
-        writeln!(f, "  factors:")?;
-        for factor_id in self.factor_by_name.values() {
-            let factor_type = &self.factor_types[factor_id.0 as usize];
-            let ports = self.factor_ports.row_unchecked(factor_id.0 as usize);
-
-            write!(f, "    {:?} -> [", factor_type)?;
-            for (i, &port_id) in ports.iter().enumerate() {
-                if i > 0 {
-                    write!(f, ", ")?;
-                }
-                if let Some(port_path) = self.port_path(port_id) {
-                    write!(f, "{}", port_path)?;
-                } else {
-                    write!(f, "<unknown>")?;
-                }
-            }
-            writeln!(f, "]")?;
+        for &fid in self.factor_by_name.values() {
+            let ports: Vec<String> = self
+                .factor_ports
+                .row_unchecked(fid.0 as usize)
+                .iter()
+                .map(|&pid| {
+                    self.port_path(pid)
+                        .map_or_else(|| "<unknown>".to_string(), ToString::to_string)
+                })
+                .collect();
+            writeln!(
+                f,
+                "    {:?} -> [{}]",
+                self.factor_types[fid.0 as usize],
+                ports.join(", ")
+            )?;
         }
-
-        // Print ports and their connected factors
         writeln!(f, "  ports:")?;
         for (port_path, &port_id) in &self.port_by_path {
-            let [f0, f1] = self.port_factors[port_id.0 as usize];
-            let factor_names: Vec<String> = [f0, f1]
+            let names: Vec<_> = self.port_factors[port_id.0 as usize]
                 .iter()
-                .map(|fid| self.factor_name(*fid).unwrap_or("<unknown>").to_string())
+                .map(|&fid| self.factor_name(fid).unwrap_or("<unknown>"))
                 .collect();
-
-            writeln!(f, "    {} -> [{}]", port_path, factor_names.join(", "))?;
+            writeln!(f, "    {port_path} -> [{}]", names.join(", "))?;
         }
-
         write!(f, "}}")
     }
 }

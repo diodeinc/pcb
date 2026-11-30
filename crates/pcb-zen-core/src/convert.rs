@@ -1,9 +1,9 @@
 use crate::lang::r#enum::EnumValue;
+use crate::lang::eval::frozen_context;
 use crate::lang::interface::InterfaceValue;
 use crate::lang::io_direction::IoDirection;
 use crate::lang::module::{ModulePath, find_moved_span};
-use crate::lang::net::NetValue;
-use crate::lang::net::net_kind_requires_name;
+use crate::lang::net::{NetValue, net_kind_requires_name};
 use crate::lang::part::PartValue;
 use crate::lang::spice_model::SpiceModelValue;
 use crate::lang::symbol::SymbolValue;
@@ -11,60 +11,66 @@ use crate::lang::type_info::TypeInfo;
 use crate::moved::{
     Remapper, collect_existing_paths, is_valid_moved_depth, path_depth, scoped_path,
 };
-use crate::{Diagnostic, Diagnostics, WithDiagnostics};
-use crate::{FrozenComponentValue, ModuleValue, NetId};
+use crate::{Diagnostic, Diagnostics, FrozenComponentValue, ModuleValue, NetId, WithDiagnostics};
 use itertools::Itertools;
 use pcb_sch::physical::PhysicalValue;
 use pcb_sch::position::{MirrorAxis, Position};
 use pcb_sch::{AttributeValue, Instance, InstanceKind, InstanceRef, ModuleRef, Net, Schematic};
+#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map as JsonMap, Number as JsonNumber, Value as JsonValue};
-use starlark::values::list::StarlarkList;
-use starlark::values::{Value, dict::StarlarkDict};
+use serde_json::{Value as JsonValue, json};
+use starlark::environment::FrozenModule;
+use starlark::values::{Value, dict::StarlarkDict, list::StarlarkList};
 use starlark::{codemap::ResolvedSpan, errors::EvalSeverity};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
-use tracing::info_span;
 
 #[derive(Default)]
 struct NetInfo {
-    /// Canonical scoped name for this net, if already determined.
     name: Option<String>,
-    /// Ports attached to this net.
     ports: Vec<InstanceRef>,
-    /// Aggregated properties for this net.
     properties: HashMap<String, AttributeValue>,
-    /// Starlark net kind, if observed during conversion.
     kind: Option<String>,
 }
 
-fn render_attribute(value: &AttributeValue) -> String {
-    match value {
-        AttributeValue::String(s) => s.clone(),
-        other => format!("{other:?}"),
-    }
+struct ConvertedCompModel {
+    instance_ref: InstanceRef,
+    definition: String,
+    name: String,
+    net_ids: Vec<NetId>,
+    arg_str: String,
 }
 
-fn net_info_requires_name(kind: Option<&str>) -> bool {
-    kind.is_none_or(net_kind_requires_name)
+struct ConvertedPortNet {
+    net_id: NetId,
+    port_ref: InstanceRef,
+    kind: String,
+    original_name_is_none: bool,
+    local_name: String,
+    declaration_path: Option<String>,
+    declaration_span: Option<ResolvedSpan>,
+    properties: Vec<(String, AttributeValue)>,
 }
 
-/// Convert a [`ModuleValue`] to a [`Schematic`].
+struct ConvertedModule {
+    instance_ref: InstanceRef,
+    parent_link: Option<(InstanceRef, String)>,
+    instances: Vec<(InstanceRef, Instance)>,
+    introduced_nets: Vec<(NetId, Option<String>, String)>,
+    port_nets: Vec<ConvertedPortNet>,
+    comp_models: Vec<ConvertedCompModel>,
+}
+
 pub(crate) struct ModuleConverter<'v> {
     schematic: Schematic,
     net_to_info: HashMap<NetId, NetInfo>,
-    // Mapping <ref to component instance> -> <spice model>
-    comp_models: Vec<(InstanceRef, SpiceModelValue<'v>)>,
-    // Mapping <module instance ref> -> <module value> for position processing
-    module_instances: Vec<(InstanceRef, ModuleValue<'v>)>,
-    // Net name aliases: when a net appears in multiple modules' introduced_nets,
-    // the child's scoped name maps to the parent's canonical name.
-    // Format: scoped_child_name -> canonical_name
+    comp_models: Vec<ConvertedCompModel>,
+    module_instances: Vec<(InstanceRef, &'v ModuleValue<'v>)>,
     net_name_aliases: HashMap<String, String>,
     net_property_conflicts: Vec<Diagnostic>,
 }
 
-/// Module signature information to be serialized as JSON
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ModuleSignature {
     parameters: Vec<ParameterInfo>,
@@ -76,151 +82,88 @@ struct ParameterInfo {
     typ: TypeInfo,
     optional: bool,
     has_default: bool,
-    is_config: bool, // true for config(), false for io()
+    is_config: bool,
     help: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     direction: Option<IoDirection>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    value: Option<serde_json::Value>,
+    value: Option<JsonValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    default_value: Option<serde_json::Value>,
+    default_value: Option<JsonValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    allowed_values: Option<Vec<serde_json::Value>>,
+    allowed_values: Option<Vec<JsonValue>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     allowed_display: Option<Vec<String>>,
-}
-
-fn serialize_signature_value(value: Value<'_>) -> Option<JsonValue> {
-    Some(serialize_value(value.to_value()))
-}
-
-fn serialize_signature_values(values: Option<&Vec<Value<'_>>>) -> Option<Vec<JsonValue>> {
-    values.map(|values| {
-        values
-            .iter()
-            .filter_map(|value| serialize_signature_value(*value))
-            .collect()
-    })
 }
 
 fn serialize_value(value: Value) -> JsonValue {
     if let Some(list) = StarlarkList::from_value(value) {
         return JsonValue::Array(list.values().map(serialize_value).collect());
     }
-
     if let Some(dict) = StarlarkDict::from_value(value) {
         return JsonValue::Object(
             dict.entries()
-                .map(|(key, val)| {
-                    let key = key
-                        .unpack_str()
-                        .map(str::to_owned)
-                        .unwrap_or_else(|| key.to_string());
-                    (key, serialize_value(val))
+                .map(|(k, v)| {
+                    (
+                        k.unpack_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| k.to_string()),
+                        serialize_value(v),
+                    )
                 })
                 .collect(),
         );
     }
-
     if let Some(net) = value.downcast_ref::<NetValue<'_>>() {
-        return serialize_net(net);
-    }
-
-    if let Some(interface) = value.downcast_ref::<InterfaceValue<'_>>() {
-        return serialize_interface(interface);
-    }
-
-    if let Some(enum_value) = value.downcast_ref::<EnumValue>() {
-        return JsonValue::String(enum_value.value().to_string());
-    }
-
-    if let Some(&physical) = value.downcast_ref::<PhysicalValue>() {
-        return JsonValue::String(physical.to_string());
-    }
-
-    match value.to_json_value() {
-        Ok(json) => json,
-        Err(_) => {
-            let mut unsupported = JsonMap::new();
-            unsupported.insert(
-                "Unsupported".to_string(),
-                JsonValue::String(value.get_type().to_string()),
-            );
-            JsonValue::Object(unsupported)
-        }
-    }
-}
-
-fn serialize_net(net: &NetValue) -> JsonValue {
-    let properties = JsonValue::Object(
-        net.properties()
+        let props: serde_json::Map<_, _> = net
+            .properties()
             .iter()
-            .map(|(key, val)| (key.clone(), serialize_value(val.to_value())))
-            .collect(),
-    );
-
-    wrap(
-        "Net",
-        JsonValue::Object(JsonMap::from_iter([
-            (
-                "id".to_string(),
-                JsonValue::Number(JsonNumber::from(net.id())),
-            ),
-            (
-                "kind".to_string(),
-                JsonValue::String(net.net_kind_name().to_owned()),
-            ),
-            ("name".to_string(), JsonValue::String(net.name().to_owned())),
-            ("properties".to_string(), properties),
-        ])),
-    )
-}
-
-fn serialize_interface(interface: &InterfaceValue) -> JsonValue {
-    let inner = JsonMap::from_iter([(
-        "fields".to_string(),
-        JsonValue::Object(
-            interface
-                .fields()
-                .iter()
-                .map(|(key, val)| (key.clone(), serialize_value(val.to_value())))
-                .collect(),
-        ),
-    )]);
-
-    wrap("Interface", JsonValue::Object(inner))
-}
-
-fn wrap(tag: &str, inner: JsonValue) -> JsonValue {
-    JsonValue::Object(JsonMap::from_iter([(tag.to_string(), inner)]))
-}
-
-/// Walk a signature parameter's default value (Net or Interface, possibly nested) and return the
-/// path of field names leading to a net whose name equals `target_net_name`. Returns `Some(vec![])`
-/// when the value itself is a matching net.
-fn find_net_field_path(value: Value<'_>, target_net_name: &str) -> Option<Vec<String>> {
-    if let Some(net) = value.downcast_ref::<NetValue<'_>>() {
-        return (net.name() == target_net_name).then(Vec::new);
+            .map(|(k, v)| (k.clone(), serialize_value(*v)))
+            .collect();
+        return json!({ "Net": { "id": net.id(), "kind": net.net_kind_name(), "name": net.name(), "properties": props } });
     }
-    let interface = value.downcast_ref::<InterfaceValue<'_>>()?;
-    for (field_name, field_value) in interface.fields().iter() {
-        if let Some(mut path) = find_net_field_path(*field_value, target_net_name) {
-            path.insert(0, field_name.clone());
+    if let Some(iface) = value.downcast_ref::<InterfaceValue<'_>>() {
+        let fields: serde_json::Map<_, _> = iface
+            .fields()
+            .iter()
+            .map(|(k, v)| (k.clone(), serialize_value(*v)))
+            .collect();
+        return json!({ "Interface": { "fields": fields } });
+    }
+    if let Some(ev) = value.downcast_ref::<EnumValue>() {
+        return JsonValue::String(ev.value().to_string());
+    }
+    if let Some(&pv) = value.downcast_ref::<PhysicalValue>() {
+        return JsonValue::String(pv.to_string());
+    }
+    value
+        .to_json_value()
+        .unwrap_or_else(|_| json!({ "Unsupported": value.get_type() }))
+}
+
+fn find_net_field_path(value: Value<'_>, target: &str) -> Option<Vec<String>> {
+    if let Some(net) = value.downcast_ref::<NetValue<'_>>() {
+        return (net.name() == target).then(Vec::new);
+    }
+    let iface = value.downcast_ref::<InterfaceValue<'_>>()?;
+    for (k, v) in iface.fields().iter() {
+        if let Some(mut path) = find_net_field_path(*v, target) {
+            path.insert(0, k.clone());
             return Some(path);
         }
     }
     None
 }
 
-/// Resolve a field path (as produced by [`find_net_field_path`]) against a value, returning the
-/// net id at the end of the path. The terminal value must be a [`NetValue`].
 fn resolve_net_id_along_path(value: Value<'_>, path: &[String]) -> Option<NetId> {
     let Some((head, tail)) = path.split_first() else {
         return value.downcast_ref::<NetValue<'_>>().map(|n| n.id());
     };
-    let interface = value.downcast_ref::<InterfaceValue<'_>>()?;
-    let next_value = *interface.fields().get(head)?;
-    resolve_net_id_along_path(next_value, tail)
+    let next = *value
+        .downcast_ref::<InterfaceValue<'_>>()?
+        .fields()
+        .get(head)?;
+    resolve_net_id_along_path(next, tail)
 }
 
 impl<'v> ModuleConverter<'v> {
@@ -235,28 +178,37 @@ impl<'v> ModuleConverter<'v> {
         }
     }
 
-    fn net_info_mut(&mut self, id: NetId) -> &mut NetInfo {
-        self.net_to_info.entry(id).or_default()
-    }
-
     pub(crate) fn build(
         mut self,
-        module_tree: BTreeMap<ModulePath, &'v ModuleValue<'v>>,
-    ) -> crate::WithDiagnostics<Schematic> {
-        let _span = info_span!("schematic_convert", modules = module_tree.len()).entered();
-        let root_module = module_tree.get(&ModulePath::root()).unwrap();
-        let root_instance_ref = InstanceRef::new(
+        modules: &'v BTreeMap<ModulePath, FrozenModule>,
+    ) -> WithDiagnostics<Schematic> {
+        let module_tree: BTreeMap<ModulePath, &'v ModuleValue<'v>> = modules
+            .iter()
+            .map(|(path, fm)| (path.clone(), &frozen_context(fm).module))
+            .collect();
+        let root_module = module_tree[&ModulePath::root()];
+        let root_modref = ModuleRef::new(root_module.source_path(), root_module.path().name());
+        self.schematic.set_root_ref(InstanceRef::new(
             ModuleRef::new(root_module.source_path(), "<root>"),
             Vec::new(),
-        );
-        self.schematic.set_root_ref(root_instance_ref);
+        ));
 
-        for (path, module) in module_tree.iter() {
-            let instance_ref = InstanceRef::new(
-                ModuleRef::new(root_module.source_path(), root_module.path().name()),
-                path.segments.clone(),
-            );
-            if let Err(err) = self.add_module_at(module, &instance_ref) {
+        let entries: Vec<(&ModulePath, &FrozenModule)> = modules.iter().collect();
+        let convert_one = |(path, fm): &(&ModulePath, &FrozenModule)| {
+            convert_module_standalone(path, &frozen_context(fm).module, &root_modref)
+        };
+        #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+        let converted: anyhow::Result<Vec<_>> = if entries.len() >= 8 {
+            entries.par_iter().map(convert_one).collect()
+        } else {
+            entries.iter().map(convert_one).collect()
+        };
+        #[cfg(not(all(feature = "native", not(target_arch = "wasm32"))))]
+        let converted: anyhow::Result<Vec<_>> = entries.iter().map(convert_one).collect();
+
+        let converted = match converted {
+            Ok(c) => c,
+            Err(err) => {
                 let mut diagnostics = Diagnostics::default();
                 diagnostics.push(err.into());
                 return WithDiagnostics {
@@ -264,26 +216,51 @@ impl<'v> ModuleConverter<'v> {
                     diagnostics,
                 };
             }
+        };
 
-            // Link child to parent module
-            if let Some(parent_path) = path.parent() {
-                let parent_ref = InstanceRef::new(
-                    ModuleRef::new(root_module.source_path(), root_module.path().name()),
-                    parent_path.segments.clone(),
-                );
-                if let Some(parent_inst) = self.schematic.instances.get_mut(&parent_ref) {
-                    parent_inst.add_child(module.path().name(), instance_ref.clone());
+        self.schematic
+            .instances
+            .reserve(converted.iter().map(|c| c.instances.len()).sum());
+        self.module_instances.reserve(converted.len());
+
+        for (cm, (_, fm)) in converted.into_iter().zip(entries.iter()) {
+            for (net_id, scoped_name, kind) in cm.introduced_nets {
+                let info = self.net_to_info.entry(net_id).or_default();
+                if let Some(scoped_name) = scoped_name {
+                    match &info.name {
+                        Some(canonical) if *canonical != scoped_name => {
+                            self.net_name_aliases.insert(scoped_name, canonical.clone());
+                        }
+                        None => info.name = Some(scoped_name),
+                        _ => {}
+                    }
                 }
+                info.kind.get_or_insert(kind);
             }
+            for port_net in cm.port_nets {
+                self.apply_port_net(port_net);
+            }
+            self.comp_models.extend(cm.comp_models);
+            for (inst_ref, inst) in cm.instances {
+                self.schematic.add_instance(inst_ref, inst);
+            }
+            if let Some((parent_ref, child_name)) = cm.parent_link
+                && let Some(parent_inst) = self.schematic.instances.get_mut(&parent_ref)
+            {
+                parent_inst.add_child(child_name, cm.instance_ref.clone());
+            }
+            self.module_instances
+                .push((cm.instance_ref, &frozen_context(fm).module));
         }
 
-        // Create Net objects directly using the accumulated NetInfo.
-        for (net_id, net_info) in &self.net_to_info {
-            if net_info.kind.as_deref() == Some("NotConnected") && net_info.ports.is_empty() {
+        let mut unused_io_diags = Diagnostics::default();
+        self.diagnose_unused_module_io(&module_tree, &mut unused_io_diags);
+
+        for (&net_id, info) in &mut self.net_to_info {
+            if info.kind.as_deref() == Some("NotConnected") && info.ports.is_empty() {
                 continue;
             }
-
-            if net_info_requires_name(net_info.kind.as_deref()) && net_info.name.is_none() {
+            if info.kind.as_deref().is_none_or(net_kind_requires_name) && info.name.is_none() {
                 let mut diagnostics = Diagnostics::default();
                 diagnostics.push(Diagnostic::new(
                     "Net is unnamed",
@@ -295,90 +272,62 @@ impl<'v> ModuleConverter<'v> {
                     diagnostics,
                 };
             }
-            let net_kind = net_info.kind.clone().unwrap_or_else(|| "Net".to_string());
-            let net_name = net_info.name.clone().unwrap_or_else(|| {
-                debug_assert_eq!(net_kind, "NotConnected");
-                String::new()
+            let kind = info.kind.take().unwrap_or_else(|| "Net".to_string());
+            let name = info.name.clone().unwrap_or_default();
+            self.schematic.add_net(Net {
+                kind,
+                id: net_id,
+                name,
+                ports: std::mem::take(&mut info.ports),
+                properties: std::mem::take(&mut info.properties),
             });
-
-            let mut net = Net {
-                kind: net_kind,
-                id: *net_id,
-                name: net_name,
-                ports: Vec::new(),
-                properties: HashMap::new(),
-            };
-
-            for port in &net_info.ports {
-                net.add_port(port.clone());
-            }
-
-            // Add properties to the net.
-            for (key, value) in &net_info.properties {
-                net.add_property(key.clone(), value.clone());
-            }
-
-            self.schematic.add_net(net);
         }
 
-        // Finalize the component models now that we have finalized the net names
-        for (instance_ref, model) in &self.comp_models {
-            assert!(self.schematic.instances.contains_key(instance_ref));
-            let comp_inst: &mut Instance = self.schematic.instances.get_mut(instance_ref).unwrap();
+        for model in &self.comp_models {
+            let comp_inst = self
+                .schematic
+                .instances
+                .get_mut(&model.instance_ref)
+                .unwrap();
             comp_inst.add_attribute(crate::attrs::MODEL_DEF, model.definition.clone());
             comp_inst.add_attribute(crate::attrs::MODEL_NAME, model.name.clone());
-            let mut net_names = Vec::new();
-            for net in model.nets() {
-                let net_id = net.downcast_ref::<NetValue<'_>>().unwrap().id();
-                let net_info = self
-                    .net_to_info
-                    .get(&net_id)
-                    .expect("NetInfo must exist for model net");
-                let name = net_info.name.clone().unwrap_or_else(|| {
-                    debug_assert_eq!(net_info.kind.as_deref(), Some("NotConnected"));
-                    String::new()
-                });
-                net_names.push(AttributeValue::String(name));
-            }
-            comp_inst.add_attribute(crate::attrs::MODEL_NETS, AttributeValue::Array(net_names));
-            let arg_str = model
-                .args()
+            let net_names = model
+                .net_ids
                 .iter()
-                .map(|(k, v)| format!("{k}={v}"))
-                .join(" ");
-            comp_inst.add_attribute(crate::attrs::MODEL_ARGS, AttributeValue::String(arg_str));
+                .map(|id| {
+                    AttributeValue::String(self.net_to_info[id].name.clone().unwrap_or_default())
+                })
+                .collect();
+            comp_inst.add_attribute(crate::attrs::MODEL_NETS, AttributeValue::Array(net_names));
+            comp_inst.add_attribute(
+                crate::attrs::MODEL_ARGS,
+                AttributeValue::String(model.arg_str.clone()),
+            );
         }
 
         self.schematic.assign_reference_designators();
 
-        // Validate moved directives, collect warnings, and filter out problematic ones
         let (mut diagnostics, mut filtered_moved_paths) =
             self.validate_and_filter_moved_directives();
-
-        // These diagnostics are purely schematic/netlist semantics (not layout-specific),
-        // so emit them during schematic conversion rather than in layout sync.
         self.diagnose_missing_bom_part_components(&mut diagnostics);
-        self.diagnose_unused_module_io(&module_tree, &mut diagnostics);
+        diagnostics.diagnostics.extend(unused_io_diags.diagnostics);
         diagnose_ignored_schematic_option(&module_tree, &mut diagnostics);
         self.diagnose_not_connected_multi_port(root_module.source_path(), &mut diagnostics);
+
         let mut seen = HashSet::new();
         for conflict in std::mem::take(&mut self.net_property_conflicts) {
             if seen.insert(conflict.body.clone()) {
                 diagnostics.push(conflict);
             }
         }
-
-        // Merge net name aliases (from nets appearing in multiple modules' introduced_nets)
-        // These map the child's scoped name to the parent's canonical name.
-        for (scoped_name, canonical_name) in &self.net_name_aliases {
+        for (scoped, canonical) in &self.net_name_aliases {
             filtered_moved_paths
-                .entry(scoped_name.clone())
-                .or_insert_with(|| canonical_name.clone());
+                .entry(scoped.clone())
+                .or_insert_with(|| canonical.clone());
         }
 
         self.schematic.moved_paths = filtered_moved_paths;
         self.post_process_all_positions();
-
         WithDiagnostics {
             output: Some(self.schematic),
             diagnostics,
@@ -390,54 +339,46 @@ impl<'v> ModuleConverter<'v> {
         root_source_path: &str,
         diagnostics: &mut Diagnostics,
     ) {
-        for net in self.schematic.nets.values() {
-            if net.kind != "NotConnected" {
-                continue;
-            }
-
-            // Unique logical ports are keyed by (refdes, pin_name).
+        for net in self
+            .schematic
+            .nets
+            .values()
+            .filter(|n| n.kind == "NotConnected")
+        {
             let ports: BTreeSet<(String, String)> = net
                 .ports
                 .iter()
                 .filter_map(|port_ref| {
                     let (comp_ref, pin_name) =
                         self.schematic.component_ref_and_pin_for_port(port_ref)?;
-
                     let refdes = self
                         .schematic
                         .instances
                         .get(&comp_ref)
                         .and_then(|inst| inst.reference_designator.clone())
                         .unwrap_or_else(|| comp_ref.instance_path.join("."));
-
                     Some((refdes, pin_name))
                 })
                 .collect();
-
             if ports.len() <= 1 {
                 continue;
             }
-
             let rendered = ports
                 .iter()
                 .take(8)
-                .map(|(refdes, pin)| format!("{refdes}.{pin}"))
+                .map(|(r, p)| format!("{r}.{p}"))
                 .join(", ");
             let suffix = if ports.len() <= 8 {
                 String::new()
             } else {
                 format!(", … (+{} more)", ports.len() - 8)
             };
-
-            let body = format!(
-                "NotConnected net connects to {} ports: {rendered}{suffix}. NotConnected nets \
-                 should connect to at most one port.",
-                ports.len()
-            );
-
             diagnostics.push(Diagnostic::categorized(
                 root_source_path,
-                &body,
+                &format!(
+                    "NotConnected net connects to {} ports: {rendered}{suffix}. NotConnected nets should connect to at most one port.",
+                    ports.len()
+                ),
                 "net.notconnected.multi_port",
                 EvalSeverity::Warning,
             ));
@@ -445,27 +386,45 @@ impl<'v> ModuleConverter<'v> {
     }
 
     fn diagnose_missing_bom_part_components(&self, diagnostics: &mut Diagnostics) {
-        for instance in self.schematic.instances.values() {
-            if instance.kind != InstanceKind::Component
-                || instance.dnp()
-                || instance.skip_bom()
-                || instance.part().is_some()
+        for inst in self.schematic.instances.values() {
+            if inst.kind != InstanceKind::Component
+                || inst.dnp()
+                || inst.skip_bom()
+                || inst.part().is_some()
             {
                 continue;
             }
-
-            let name = instance
+            let name = inst
                 .reference_designator
                 .as_deref()
-                .unwrap_or(instance.type_ref.module_name.as_ref());
-            let (kind, body) = match instance.string_attr(&[crate::attrs::BOM_MPN]) {
+                .unwrap_or(inst.type_ref.module_name.as_ref());
+            let (kind, body) = match inst.string_attr(&[crate::attrs::BOM_MPN]) {
                 Some(_) => (
                     "bom.underspecified",
                     format!(
                         "Component '{name}' is included in the BOM but is missing manufacturer information. Set `Manufacturer_Name` on the symbol, or pass `part=Part(...)`."
                     ),
                 ),
-                None if Self::is_api_bom_match_eligible(instance) => continue,
+                None if matches!(
+                    inst.component_type().as_deref(),
+                    Some(
+                        "resistor"
+                            | "capacitor"
+                            | "led"
+                            | "ferrite_bead"
+                            | "inductor"
+                            | "rectifier"
+                            | "zener"
+                            | "tvs"
+                            | "crystal"
+                    )
+                ) || (inst.component_type().as_deref() == Some("connector")
+                    && inst
+                        .string_attr(&["connector_type", "Connector_type"])
+                        .is_some_and(|t| t.eq_ignore_ascii_case("pin header"))) =>
+                {
+                    continue;
+                }
                 None => (
                     "bom.unspecified",
                     format!(
@@ -473,27 +432,12 @@ impl<'v> ModuleConverter<'v> {
                     ),
                 ),
             };
-            // A warning, so the design still builds and renders; a release
-            // still blocks on it (`pcbc::release::blocks_release`).
             diagnostics.push(Diagnostic::categorized(
-                &instance.type_ref.source_path.to_string_lossy(),
+                &inst.type_ref.source_path.to_string_lossy(),
                 &body,
                 kind,
                 EvalSeverity::Warning,
             ));
-        }
-    }
-
-    fn is_api_bom_match_eligible(instance: &Instance) -> bool {
-        match instance.component_type().as_deref() {
-            Some(
-                "resistor" | "capacitor" | "led" | "ferrite_bead" | "inductor" | "rectifier"
-                | "zener" | "tvs" | "crystal",
-            ) => true,
-            Some("connector") => instance
-                .string_attr(&["connector_type", "Connector_type"])
-                .is_some_and(|connector_type| connector_type.eq_ignore_ascii_case("pin header")),
-            _ => false,
         }
     }
 
@@ -502,50 +446,53 @@ impl<'v> ModuleConverter<'v> {
         module_tree: &BTreeMap<ModulePath, &'v ModuleValue<'v>>,
         diagnostics: &mut Diagnostics,
     ) {
+        let mut net_modules: HashMap<NetId, HashSet<&[String]>> =
+            HashMap::with_capacity(self.net_to_info.len());
+        for (&net_id, info) in &self.net_to_info {
+            let mut prefixes = HashSet::new();
+            for port in &info.ports {
+                let mut len = port.instance_path.len();
+                while prefixes.insert(&port.instance_path[..len]) && len > 0 {
+                    len -= 1;
+                }
+            }
+            net_modules.insert(net_id, prefixes);
+        }
+
         for (path, module) in module_tree {
+            let segs = path.segments.as_slice();
             for param in module.signature().iter().filter(|p| !p.is_config) {
-                let Some(actual_value) = param.actual_value else {
+                let Some(actual) = param.actual_value else {
                     continue;
                 };
-
-                let net_ids = collect_net_ids_from_value(actual_value.to_value());
-                if net_ids.is_empty() {
+                let mut net_ids = HashSet::new();
+                collect_net_ids_into(actual, &mut net_ids);
+                if net_ids.is_empty()
+                    || net_ids
+                        .iter()
+                        .any(|id| net_modules.get(id).is_some_and(|p| p.contains(segs)))
+                {
                     continue;
                 }
-
-                let used_in_module = net_ids.iter().any(|net_id| {
-                    self.net_to_info.get(net_id).is_some_and(|info| {
-                        info.ports
-                            .iter()
-                            .any(|port| port.instance_path.starts_with(&path.segments))
-                    })
-                });
-
-                if used_in_module {
-                    continue;
-                }
-
                 let body = if path.is_root() {
                     format!("io() '{}' is not connected to any ports", param.name)
                 } else {
                     format!(
-                        "io() '{}' in module '{}' is not connected to any ports",
-                        param.name, path
+                        "io() '{}' in module '{path}' is not connected to any ports",
+                        param.name
                     )
                 };
-
-                let diagnostic_path = param
+                let diag_path = param
                     .declaration_call_stack
                     .frames
                     .iter()
                     .rev()
-                    .find_map(|frame| frame.location.as_ref())
+                    .find_map(|f| f.location.as_ref())
                     .map(|loc| loc.file.filename().to_string())
                     .unwrap_or_else(|| module.source_path().to_string());
-
                 diagnostics.push(
                     Diagnostic::categorized(
-                        &diagnostic_path,
+                        &diag_path,
                         &body,
                         "module.io.unused",
                         EvalSeverity::Warning,
@@ -557,384 +504,86 @@ impl<'v> ModuleConverter<'v> {
         }
     }
 
-    fn add_module_at(
-        &mut self,
-        module: &'v ModuleValue<'v>,
-        instance_ref: &InstanceRef,
-    ) -> anyhow::Result<()> {
-        // Create instance for this module type.
-        let type_modref = ModuleRef::new(module.source_path(), "<root>");
-        let mut inst = Instance::module(type_modref.clone());
+    fn apply_port_net(&mut self, port_net: ConvertedPortNet) {
+        let net_info = self.net_to_info.entry(port_net.net_id).or_default();
+        net_info.ports.push(port_net.port_ref.clone());
+        net_info.kind.get_or_insert(port_net.kind);
 
-        // Add only this module's own properties to this instance.
-        for (key, val) in module.properties().iter() {
-            inst.add_attribute(key.clone(), to_attribute_value(*val)?);
+        if net_info.kind.as_deref() == Some("NotConnected")
+            && port_net.original_name_is_none
+            && net_info.ports.len() == 1
+        {
+            net_info.name = stable_single_port_not_connected_scoped_name(&port_net.port_ref);
         }
-
-        // Consolidate DNP handling for modules. `Module(..., dnp=True)` is stored
-        // as a module property by the loader.
-        let is_dnp = ["dnp"].iter().any(|&key| {
-            module
-                .properties()
-                .get(key)
-                .map(|val| {
-                    // Try to interpret the value as a boolean
-                    if let Some(s) = val.to_value().unpack_str() {
-                        s.eq_ignore_ascii_case("true") || s == "1"
-                    } else {
-                        val.unpack_bool().unwrap_or_default()
-                    }
-                })
-                .unwrap_or(false)
-        });
-
-        // Only emit DNP attribute when it's true (false is the default)
-        if is_dnp {
-            inst.add_attribute(crate::attrs::DNP.to_string(), AttributeValue::Boolean(true));
-        }
-
-        // Build the module signature
-        let mut signature = ModuleSignature {
-            parameters: Vec::new(),
-        };
-
-        // Process the module's signature
-        for param in module.signature().iter() {
-            let type_info = TypeInfo::from_value(param.type_value.to_value());
-            // Add to signature
-            signature.parameters.push(ParameterInfo {
-                name: param.name.clone(),
-                typ: type_info,
-                optional: param.optional,
-                has_default: param.default_value.is_some(),
-                is_config: param.is_config,
-                help: param.help.clone(),
-                direction: param.direction,
-                value: param.actual_value.and_then(serialize_signature_value),
-                default_value: param.default_value.and_then(serialize_signature_value),
-                allowed_values: serialize_signature_values(param.allowed_values.as_ref()),
-                allowed_display: param.allowed_display(),
+        if net_info.name.is_none() && !port_net.local_name.is_empty() {
+            let mod_len = port_net.port_ref.instance_path.len().saturating_sub(2);
+            let segs = &port_net.port_ref.instance_path[..mod_len];
+            net_info.name = Some(if segs.is_empty() {
+                port_net.local_name.clone()
+            } else {
+                format!("{}.{}", segs.join("."), port_net.local_name)
             });
         }
 
-        // Add the signature as a JSON attribute
-        if !signature.parameters.is_empty() {
-            let signature_json = serde_json::to_value(&signature).unwrap_or_default();
-            inst.add_attribute(
-                crate::attrs::SIGNATURE,
-                AttributeValue::Json(signature_json),
-            );
-        }
-
-        // Record final names for nets introduced by this module using the instance path.
-        // For the root module, no prefix is added.
-        let module_path = instance_ref.instance_path.join(".");
-
-        for (net_id, introduced_net) in module.introduced_nets().iter() {
-            let local_name = introduced_net.name.as_str();
-            if !local_name.is_empty() {
-                let scoped_name = if module_path.is_empty() {
-                    local_name.to_string()
-                } else {
-                    format!("{module_path}.{local_name}")
-                };
-
-                // If this net already has a name (from a parent module), don't overwrite.
-                // Instead, record the scoped name as an alias pointing to the canonical name.
-                if let Some(canonical_name) = self
-                    .net_to_info
-                    .get(net_id)
-                    .and_then(|info| info.name.clone())
-                {
-                    if scoped_name != canonical_name {
-                        self.net_name_aliases.insert(scoped_name, canonical_name);
-                    }
-                } else {
-                    let info = self.net_info_mut(*net_id);
-                    info.name = Some(scoped_name);
-                }
-            }
-
-            let info = self.net_info_mut(*net_id);
-            info.kind.get_or_insert_with(|| introduced_net.kind.clone());
-        }
-
-        // Add direct child components
-        for component in module.components() {
-            let child_ref = instance_ref.append(component.name().to_string());
-            self.add_component_at(component, &child_ref)?;
-            inst.add_child(component.name().to_string(), child_ref.clone());
-        }
-
-        // Add instance to schematic.
-        self.schematic.add_instance(instance_ref.clone(), inst);
-
-        // Record this module instance for position post-processing
-        self.module_instances
-            .push((instance_ref.clone(), module.clone()));
-
-        Ok(())
-    }
-
-    fn update_net(&mut self, net: &NetValue, instance_ref: &InstanceRef) {
-        let net_info = self.net_info_mut(net.id());
-        net_info.ports.push(instance_ref.clone());
-        net_info
-            .kind
-            .get_or_insert_with(|| net.net_kind_name().to_string());
-
-        // For unnamed NotConnected nets, use a stable port-derived name when possible.
-        if net_info.kind.as_deref() == Some("NotConnected")
-            && net.original_name_opt().is_none()
-            && net_info.ports.len() == 1
-        {
-            net_info.name = stable_single_port_not_connected_scoped_name(instance_ref);
-        }
-
-        // Honor explicit names on nets encountered during connections unless already set.
-        if net_info.name.is_none() {
-            let local = net.name();
-            if !local.is_empty() {
-                let module_len = instance_ref.instance_path.len().saturating_sub(2);
-                let module_segments = &instance_ref.instance_path[..module_len];
-                net_info.name = Some(if module_segments.is_empty() {
-                    local.to_string()
-                } else {
-                    format!("{}.{local}", module_segments.join("."))
-                });
-            }
-        }
-
-        // Merge properties: the first observed value wins; impedance disagreements are reported.
-        let mut conflicts = Vec::new();
-        for (key, value) in net.properties().iter() {
+        let render = |v: &AttributeValue| match v {
+            AttributeValue::String(s) => s.clone(),
+            other => format!("{other:?}"),
+        };
+        for (key, attr_value) in port_net.properties {
             let checked = matches!(key.as_str(), "impedance" | "differential_impedance");
-            if !checked && net_info.properties.contains_key(key) {
-                continue;
-            }
-            let Ok(attr_value) = to_attribute_value(*value) else {
-                continue;
-            };
-            match net_info.properties.get(key) {
+            match net_info.properties.get(&key) {
                 None => {
-                    net_info.properties.insert(key.clone(), attr_value);
+                    net_info.properties.insert(key, attr_value);
                 }
-                Some(existing) if *existing != attr_value => conflicts.push(
-                    Diagnostic::categorized(
-                        net.declaration_path().unwrap_or_default(),
-                        &format!(
-                            "Net '{}' has conflicting values for '{key}': keeping {}, ignoring {}",
-                            net_info.name.as_deref().unwrap_or(net.name()),
-                            render_attribute(existing),
-                            render_attribute(&attr_value),
-                        ),
-                        "net.property_conflict",
-                        EvalSeverity::Warning,
-                    )
-                    .with_span(net.declaration_span()),
-                ),
+                Some(existing) if checked && *existing != attr_value => {
+                    self.net_property_conflicts.push(
+                        Diagnostic::categorized(
+                            port_net.declaration_path.as_deref().unwrap_or_default(),
+                            &format!(
+                                "Net '{}' has conflicting values for '{key}': keeping {}, ignoring {}",
+                                net_info.name.as_deref().unwrap_or(&port_net.local_name),
+                                render(existing),
+                                render(&attr_value),
+                            ),
+                            "net.property_conflict",
+                            EvalSeverity::Warning,
+                        )
+                        .with_span(port_net.declaration_span),
+                    );
+                }
                 Some(_) => {}
             }
         }
-        self.net_property_conflicts.extend(conflicts);
-    }
-
-    fn add_component_at(
-        &mut self,
-        component: &'v FrozenComponentValue<'v>,
-        instance_ref: &InstanceRef,
-    ) -> anyhow::Result<()> {
-        // Child is a component.
-        let comp_type_ref = ModuleRef::new(component.source_path(), component.name());
-        let mut comp_inst = Instance::component(comp_type_ref.clone());
-
-        // Add component's built-in attributes.
-        comp_inst.add_attribute(
-            crate::attrs::FOOTPRINT,
-            AttributeValue::String(component.footprint().to_owned()),
-        );
-
-        comp_inst.add_attribute(
-            crate::attrs::PREFIX,
-            AttributeValue::String(component.prefix().to_owned()),
-        );
-
-        if let Some(mpn) = component.mpn() {
-            comp_inst.add_attribute(crate::attrs::MPN, AttributeValue::String(mpn.to_owned()));
-        }
-
-        if let Some(manufacturer) = component.manufacturer() {
-            comp_inst.add_attribute(
-                crate::attrs::MANUFACTURER,
-                AttributeValue::String(manufacturer.to_owned()),
-            );
-        }
-
-        if component.part().is_none()
-            && let Some(mpn) = component.bom_mpn()
-        {
-            comp_inst.add_attribute(
-                crate::attrs::BOM_MPN,
-                AttributeValue::String(mpn.to_owned()),
-            );
-        }
-
-        if let Some(part) = component.part() {
-            comp_inst.add_attribute(
-                crate::attrs::PART,
-                AttributeValue::Json(part.to_json_value()),
-            );
-        }
-
-        if let Some(ctype) = component.ctype() {
-            comp_inst.add_attribute(crate::attrs::TYPE, AttributeValue::String(ctype.to_owned()));
-        }
-
-        if let Some(datasheet) = component.datasheet() {
-            comp_inst.add_attribute(
-                crate::attrs::DATASHEET,
-                AttributeValue::String(datasheet.to_owned()),
-            );
-        }
-
-        if let Some(description) = component.description() {
-            comp_inst.add_attribute(
-                crate::attrs::DESCRIPTION,
-                AttributeValue::String(description.to_owned()),
-            );
-        }
-
-        // Add any properties defined directly on the component.
-        for (key, val) in component.properties().iter() {
-            // Preserve typed part metadata emitted from `Component(part=...)`.
-            // Legacy `properties["part"]` must not overwrite the structured JSON payload.
-            if key == crate::attrs::PART {
-                continue;
-            }
-            let attr_value = to_attribute_value(*val)?;
-            comp_inst.add_attribute(key.clone(), attr_value);
-        }
-
-        // Handle DNP, skip_bom, and skip_pos (legacy properties already consolidated in Component constructor)
-        add_bool_attribute_if_true(&mut comp_inst, crate::attrs::DNP, component.dnp());
-        add_bool_attribute_if_true(&mut comp_inst, crate::attrs::SKIP_BOM, component.skip_bom());
-        add_bool_attribute_if_true(&mut comp_inst, crate::attrs::SKIP_POS, component.skip_pos());
-
-        if let Some(model_val) = component.spice_model() {
-            let model = model_val
-                .downcast_ref::<SpiceModelValue<'_>>()
-                .ok_or(anyhow::anyhow!(
-                    "Expected spice model for component {}",
-                    component.name()
-                ))?;
-            self.comp_models.push((instance_ref.clone(), model.clone()));
-        }
-
-        // Add symbol information if the component has a symbol
-        let symbol_value = component.symbol();
-        if !symbol_value.is_none()
-            && let Some(symbol) = symbol_value.downcast_ref::<SymbolValue>()
-        {
-            comp_inst.internal_connectivity = symbol.internal_connectivity().clone();
-
-            // Add symbol_name for backwards compatibility
-            if let Some(name) = symbol.name() {
-                comp_inst.add_attribute(
-                    crate::attrs::SYMBOL_NAME.to_string(),
-                    AttributeValue::String(name.to_string()),
-                );
-            }
-
-            if let Some(path) = symbol.source_uri() {
-                comp_inst.add_attribute(
-                    crate::attrs::SYMBOL_PATH.to_string(),
-                    AttributeValue::String(path.to_string()),
-                );
-            }
-
-            if let Some(version) = symbol.source_format_version() {
-                comp_inst.add_attribute(
-                    pcb_sch::ATTR_SYMBOL_FORMAT_VERSION.to_string(),
-                    AttributeValue::Number(version as f64),
-                );
-            }
-
-            // Add the raw s-expression if available
-            let raw_sexp = symbol.raw_sexp();
-            if let Some(sexp_string) = raw_sexp {
-                // The raw_sexp is stored as a string value in the SymbolValue
-                comp_inst.add_attribute(
-                    crate::attrs::SYMBOL_VALUE.to_string(),
-                    AttributeValue::String(sexp_string.to_string()),
-                );
-            }
-        }
-
-        // Get the symbol from the component to access pin mappings
-        let symbol = component.symbol();
-        if let Some(symbol_value) = symbol.downcast_ref::<SymbolValue>() {
-            // First, group pads by signal name
-            let mut signal_to_pads: BTreeMap<String, Vec<String>> = BTreeMap::new();
-
-            for (pad_number, signal_val) in symbol_value.pad_to_signal().iter() {
-                signal_to_pads
-                    .entry(signal_val.to_string())
-                    .or_default()
-                    .push(pad_number.clone());
-            }
-
-            // Now create one port per signal
-            for (signal_name, pads) in signal_to_pads.iter() {
-                // Create a unique instance reference using the signal name
-                let pin_inst_ref = instance_ref.append(signal_name.to_string());
-                let mut pin_inst = Instance::port(comp_type_ref.clone());
-
-                pin_inst.add_attribute(
-                    crate::attrs::PADS,
-                    AttributeValue::Array(
-                        pads.iter()
-                            .map(|p| AttributeValue::String(p.clone()))
-                            .collect(),
-                    ),
-                );
-
-                self.schematic.add_instance(pin_inst_ref.clone(), pin_inst);
-                comp_inst.add_child(signal_name.clone(), pin_inst_ref.clone());
-
-                // If this signal is connected, record it in net_map
-                if let Some(net_val) = component.connections().get(signal_name) {
-                    let net = net_val
-                        .downcast_ref::<NetValue<'_>>()
-                        .ok_or(anyhow::anyhow!(
-                            "Expected net value for pin '{}' , found '{}'",
-                            signal_name,
-                            net_val
-                        ))?;
-
-                    self.update_net(net, &pin_inst_ref);
-                }
-            }
-        }
-
-        // Finish component instance.
-        self.schematic.add_instance(instance_ref.clone(), comp_inst);
-
-        Ok(())
     }
 
     fn post_process_all_positions(&mut self) {
+        if self
+            .module_instances
+            .iter()
+            .all(|(_, m)| m.positions().is_empty())
+        {
+            return;
+        }
         let remapper = Remapper::from_path_map(self.schematic.moved_paths.clone());
+        let net_names: HashSet<String> = self
+            .net_to_info
+            .values()
+            .filter_map(|info| info.name.clone())
+            .collect();
 
         for (instance_ref, module) in &self.module_instances {
+            if module.positions().is_empty() {
+                continue;
+            }
             let module_path = instance_ref.instance_path.join(".");
+            let prefix = format!("{module_path}.");
             for (key, pos) in module.positions().iter() {
                 let scoped_key = scoped_path(&module_path, key);
-                let remapped_key = remapper.remap(&scoped_key).unwrap_or(scoped_key.clone());
+                let remapped_key = remapper
+                    .remap(&scoped_key)
+                    .unwrap_or_else(|| scoped_key.clone());
                 let is_canonical = remapped_key == scoped_key;
-                let final_key = remapped_key
-                    .strip_prefix(&format!("{}.", module_path))
-                    .unwrap_or(&remapped_key);
-
+                let final_key = remapped_key.strip_prefix(&prefix).unwrap_or(&remapped_key);
                 let position = Position {
                     x: pos.x,
                     y: pos.y,
@@ -944,44 +593,29 @@ impl<'v> ModuleConverter<'v> {
                         .as_deref()
                         .and_then(MirrorAxis::from_comment_value),
                 };
-
-                // Determine position type and convert to unified format using the remapped key
-                let symbol_key = if self.is_instance_position(final_key, instance_ref).is_some() {
-                    // Component position: component_name -> comp:component_name
-                    Some(format!("comp:{}", final_key))
+                let symbol_key = if self.is_instance_position(final_key, instance_ref) {
+                    Some(format!("comp:{final_key}"))
                 } else {
-                    self.find_net_symbol_key(final_key, module, instance_ref)
+                    self.find_net_symbol_key(final_key, module, instance_ref, &net_names)
                 };
-
-                if let (Some(symbol_key), Some(instance)) =
+                if let (Some(symbol_key), Some(inst)) =
                     (symbol_key, self.schematic.instances.get_mut(instance_ref))
+                    && (!inst.symbol_positions.contains_key(&symbol_key) || is_canonical)
                 {
-                    // Only insert if we don't have this symbol yet, or if this is canonical (new name)
-                    if !instance.symbol_positions.contains_key(&symbol_key) || is_canonical {
-                        instance.symbol_positions.insert(symbol_key, position);
-                    }
+                    inst.symbol_positions.insert(symbol_key, position);
                 }
             }
         }
     }
 
-    fn is_instance_position(&self, key: &str, instance_ref: &InstanceRef) -> Option<()> {
-        // Strip @U suffix from the key if present (for multi-unit symbols)
-        // e.g., "U1.OPEN_Q_6490CS@U1" -> "U1.OPEN_Q_6490CS"
+    fn is_instance_position(&self, key: &str, instance_ref: &InstanceRef) -> bool {
         let key_without_unit = key.split('@').next().unwrap_or(key);
-
-        // Traverse the instance hierarchy using the dot-separated key
         key_without_unit
             .split('.')
-            .try_fold(instance_ref, |current_ref, part| {
-                self.schematic
-                    .instances
-                    .get(current_ref)?
-                    .children
-                    .get(part)
+            .try_fold(instance_ref, |cur, part| {
+                self.schematic.instances.get(cur)?.children.get(part)
             })
-            .filter(|final_ref| self.schematic.instances.contains_key(final_ref))
-            .map(|_| ())
+            .is_some_and(|final_ref| self.schematic.instances.contains_key(final_ref))
     }
 
     fn find_net_symbol_key(
@@ -989,106 +623,56 @@ impl<'v> ModuleConverter<'v> {
         key: &str,
         module: &ModuleValue,
         instance_ref: &InstanceRef,
+        net_names: &HashSet<String>,
     ) -> Option<String> {
         let (net_part, suffix) = key.rsplit_once('.').unwrap_or((key, "1"));
 
-        if let Some(symbol_key) =
-            self.find_descendant_override_net_symbol_key(net_part, suffix, instance_ref)
-        {
-            return Some(symbol_key);
-        }
-
-        // First try: public io() nets from signature - these need net ID lookup to get actual name.
-        // Walks the parameter's default value (Net or Interface, possibly nested) looking for a
-        // net whose name matches `net_part`, then resolves the same field path on the actual
-        // value to get the bound net's id.
-        for param in module.signature().iter().filter(|p| !p.is_config) {
-            let Some(default_value) = param.default_value else {
-                continue;
-            };
-            let Some(field_path) = find_net_field_path(default_value, net_part) else {
-                continue;
-            };
-            let Some(actual_value) = param.actual_value else {
-                continue;
-            };
-            let Some(net_id) = resolve_net_id_along_path(actual_value, &field_path) else {
-                continue;
-            };
-            if let Some(actual_net_name) = self
-                .net_to_info
-                .get(&net_id)
-                .and_then(|info| info.name.clone())
-            {
-                return Some(format!("sym:{}#{}", actual_net_name, suffix));
+        let segments: Vec<&str> = net_part.split('.').collect();
+        for split_idx in 1..segments.len() {
+            let valid_mod = segments[..split_idx]
+                .iter()
+                .try_fold(instance_ref, |cur, part| {
+                    let child_ref = self.schematic.instances.get(cur)?.children.get(*part)?;
+                    (self.schematic.instances.get(child_ref)?.kind == InstanceKind::Module)
+                        .then_some(child_ref)
+                })
+                .is_some();
+            if valid_mod && net_names.contains(&segments[split_idx..].join(".")) {
+                return Some(format!("sym:{net_part}#{suffix}"));
             }
         }
 
-        // Second try: internal nets - construct symbol key directly from fq_name
+        for param in module.signature().iter().filter(|p| !p.is_config) {
+            if let (Some(def), Some(actual)) = (param.default_value, param.actual_value)
+                && let Some(field_path) = find_net_field_path(def, net_part)
+                && let Some(net_id) = resolve_net_id_along_path(actual, &field_path)
+                && let Some(name) = self
+                    .net_to_info
+                    .get(&net_id)
+                    .and_then(|i| i.name.as_deref())
+            {
+                return Some(format!("sym:{name}#{suffix}"));
+            }
+        }
+
         let fq_name = if instance_ref.instance_path.is_empty() {
-            // Root module - net name is not prefixed
             net_part.to_string()
         } else {
-            // Sub-module - prefix with module path
-            format!("{}.{}", instance_ref.instance_path.join("."), net_part)
+            format!("{}.{net_part}", instance_ref.instance_path.join("."))
         };
-
-        // Check if this internal net exists in our net mappings
-        if self
-            .net_to_info
-            .values()
-            .any(|info| info.name.as_deref() == Some(&fq_name))
-        {
-            Some(format!("sym:{}#{}", fq_name, suffix))
-        } else {
-            None
-        }
-    }
-
-    fn find_descendant_override_net_symbol_key(
-        &self,
-        net_part: &str,
-        suffix: &str,
-        instance_ref: &InstanceRef,
-    ) -> Option<String> {
-        let segments: Vec<&str> = net_part.split('.').collect();
-        if segments.len() < 2 {
-            return None;
-        }
-
-        for split_idx in 1..segments.len() {
-            // The prefix must resolve to a descendant module instance.
-            segments[..split_idx]
-                .iter()
-                .try_fold(instance_ref, |current_ref, part| {
-                    let child_ref = self
-                        .schematic
-                        .instances
-                        .get(current_ref)?
-                        .children
-                        .get(*part)?;
-                    let child_instance = self.schematic.instances.get(child_ref)?;
-                    (child_instance.kind == InstanceKind::Module).then_some(child_ref)
-                })?;
-
-            // The remainder must name an actual net. Override keys are
-            // `<module path>.<global net name>.<index>` because converted net-symbol
-            // keys use global net names (e.g. a descendant's local `IN_GD.0` comment
-            // converts to `sym:VBUS_RAW#0` when the parent connects `IN_GD=VBUS_RAW`).
-            let rest = segments[split_idx..].join(".");
-            if self
-                .net_to_info
-                .values()
-                .any(|info| info.name.as_deref() == Some(rest.as_str()))
-            {
-                return Some(format!("sym:{}#{}", net_part, suffix));
-            }
-        }
-
-        None
+        net_names
+            .contains(&fq_name)
+            .then(|| format!("sym:{fq_name}#{suffix}"))
     }
 
     fn validate_and_filter_moved_directives(&self) -> (Diagnostics, HashMap<String, String>) {
+        if self
+            .module_instances
+            .iter()
+            .all(|(_, m)| m.moved_directives().is_empty())
+        {
+            return (Diagnostics::default(), HashMap::new());
+        }
         let mut diagnostics = Diagnostics::default();
         let mut filtered = HashMap::new();
         let existing = collect_existing_paths(&self.schematic.instances, &self.schematic.nets);
@@ -1097,72 +681,284 @@ impl<'v> ModuleConverter<'v> {
             for (old, (new, auto_generated)) in module.moved_directives().iter() {
                 let old_scoped = scoped_path(&module_path, old);
                 let new_scoped = scoped_path(&module_path, new);
-                let source = Path::new(module.source_path());
-                let mut push_moved_warning =
-                    |body: String, kind: &str, span: Option<ResolvedSpan>| {
-                        diagnostics.push(
-                            Diagnostic::categorized(
-                                &source.to_string_lossy(),
-                                &body,
-                                kind,
-                                EvalSeverity::Warning,
-                            )
-                            .with_span(span),
-                        );
-                    };
-
-                // Skip validation for auto-generated directives
                 if *auto_generated {
                     if existing.contains(&new_scoped) {
-                        filtered.insert(old_scoped, new_scoped.clone());
+                        filtered.insert(old_scoped, new_scoped);
                     }
                     continue;
                 }
-
-                // Depth constraint: min(depth(old), depth(new)) == 1
-                // At least one path must be a direct child (depth 1, no dots)
-                if !is_valid_moved_depth(old, new) {
-                    let span = find_moved_span(module.source_path(), old, new, false);
-                    let body = format!(
-                        "moved(\"{}\", \"{}\"): at least one path must be a direct child \
-                         (no dots; depth 1), but got depths {} and {}",
-                        old,
-                        new,
-                        path_depth(old),
-                        path_depth(new)
-                    );
-                    push_moved_warning(body, "moved.invalid_depth", span);
-                    continue;
-                }
-
-                if existing.contains(&old_scoped) {
-                    let span = find_moved_span(module.source_path(), old, new, false);
-                    let body = format!("moved() references path '{}' that still exists.", old);
-                    push_moved_warning(body, "moved.old_path_exists", span);
+                let warn = if !is_valid_moved_depth(old, new) {
+                    Some((
+                        format!(
+                            "moved(\"{old}\", \"{new}\"): at least one path must be a direct child (no dots; depth 1), but got depths {} and {}",
+                            path_depth(old),
+                            path_depth(new)
+                        ),
+                        "moved.invalid_depth",
+                        false,
+                    ))
+                } else if existing.contains(&old_scoped) {
+                    Some((
+                        format!("moved() references path '{old}' that still exists."),
+                        "moved.old_path_exists",
+                        false,
+                    ))
                 } else if !existing.contains(&new_scoped) {
-                    let span = find_moved_span(module.source_path(), old, new, true);
-                    let body = format!("moved() references path '{}' that doesn't exist.", new);
-                    push_moved_warning(body, "moved.new_path_missing", span);
+                    Some((
+                        format!("moved() references path '{new}' that doesn't exist."),
+                        "moved.new_path_missing",
+                        true,
+                    ))
                 } else {
-                    filtered.insert(old_scoped, new_scoped.clone());
+                    filtered.insert(old_scoped, new_scoped);
+                    None
+                };
+                if let Some((body, kind, highlight_new)) = warn {
+                    let span = find_moved_span(module.source_path(), old, new, highlight_new);
+                    diagnostics.push(
+                        Diagnostic::categorized(
+                            module.source_path(),
+                            &body,
+                            kind,
+                            EvalSeverity::Warning,
+                        )
+                        .with_span(span),
+                    );
                 }
             }
         }
-
         (diagnostics, filtered)
     }
 }
 
-/// In a linked KiCad schematic, `Project()` alone decides which modules are sheets.
+fn convert_module_standalone<'v>(
+    path: &ModulePath,
+    module: &'v ModuleValue<'v>,
+    root_modref: &ModuleRef,
+) -> anyhow::Result<ConvertedModule> {
+    let instance_ref = InstanceRef::new(root_modref.clone(), path.segments.clone());
+    let parent_link = path.parent().map(|p| {
+        (
+            InstanceRef::new(root_modref.clone(), p.segments),
+            module.path().name(),
+        )
+    });
+
+    let mut inst = Instance::module(ModuleRef::new(module.source_path(), "<root>"));
+    for (k, v) in module.properties().iter() {
+        inst.add_attribute(k.clone(), to_attribute_value(*v));
+    }
+    let is_dnp = module.properties().get("dnp").is_some_and(|v| {
+        v.unpack_str()
+            .map(|s| s.eq_ignore_ascii_case("true") || s == "1")
+            .unwrap_or_else(|| v.unpack_bool().unwrap_or(false))
+    });
+    if is_dnp {
+        inst.add_attribute(crate::attrs::DNP.to_string(), AttributeValue::Boolean(true));
+    }
+
+    let sig = module.signature();
+    if !sig.is_empty() {
+        let parameters = sig
+            .iter()
+            .map(|p| ParameterInfo {
+                name: p.name.clone(),
+                typ: TypeInfo::from_value(p.type_value),
+                optional: p.optional,
+                has_default: p.default_value.is_some(),
+                is_config: p.is_config,
+                help: p.help.clone(),
+                direction: p.direction,
+                value: p.actual_value.map(serialize_value),
+                default_value: p.default_value.map(serialize_value),
+                allowed_values: p
+                    .allowed_values
+                    .as_ref()
+                    .map(|vs| vs.iter().copied().map(serialize_value).collect()),
+                allowed_display: p.allowed_display(),
+            })
+            .collect();
+        inst.add_attribute(
+            crate::attrs::SIGNATURE,
+            AttributeValue::Json(
+                serde_json::to_value(ModuleSignature { parameters }).unwrap_or_default(),
+            ),
+        );
+    }
+
+    let module_path = instance_ref.instance_path.join(".");
+    let introduced_nets = module
+        .introduced_nets()
+        .iter()
+        .map(|(&net_id, net)| {
+            let local = net.name.as_str();
+            let scoped = (!local.is_empty()).then(|| scoped_path(&module_path, local));
+            (net_id, scoped, net.kind.clone())
+        })
+        .collect();
+
+    let components = module.components();
+    let mut instances = Vec::with_capacity(1 + components.size_hint().0 * 4);
+    let mut port_nets = Vec::new();
+    let mut comp_models = Vec::new();
+    for component in components {
+        let child_ref = instance_ref.append(component.name().to_string());
+        convert_component_standalone(
+            component,
+            &child_ref,
+            &mut instances,
+            &mut port_nets,
+            &mut comp_models,
+        )?;
+        inst.add_child(component.name().to_string(), child_ref);
+    }
+    instances.push((instance_ref.clone(), inst));
+
+    Ok(ConvertedModule {
+        instance_ref,
+        parent_link,
+        instances,
+        introduced_nets,
+        port_nets,
+        comp_models,
+    })
+}
+
+fn convert_component_standalone<'v>(
+    component: &'v FrozenComponentValue<'v>,
+    instance_ref: &InstanceRef,
+    instances: &mut Vec<(InstanceRef, Instance)>,
+    port_nets: &mut Vec<ConvertedPortNet>,
+    comp_models: &mut Vec<ConvertedCompModel>,
+) -> anyhow::Result<()> {
+    let comp_type_ref = ModuleRef::new(component.source_path(), component.name());
+    let mut comp_inst = Instance::component(comp_type_ref.clone());
+
+    for (k, v) in [
+        (crate::attrs::FOOTPRINT, Some(component.footprint())),
+        (crate::attrs::PREFIX, Some(component.prefix())),
+        (crate::attrs::MPN, component.mpn()),
+        (crate::attrs::MANUFACTURER, component.manufacturer()),
+        (
+            crate::attrs::BOM_MPN,
+            component
+                .part()
+                .is_none()
+                .then(|| component.bom_mpn())
+                .flatten(),
+        ),
+        (crate::attrs::TYPE, component.ctype()),
+        (crate::attrs::DATASHEET, component.datasheet()),
+        (crate::attrs::DESCRIPTION, component.description()),
+    ] {
+        if let Some(v) = v {
+            comp_inst.add_attribute(k, AttributeValue::String(v.to_owned()));
+        }
+    }
+    if let Some(part) = component.part() {
+        comp_inst.add_attribute(
+            crate::attrs::PART,
+            AttributeValue::Json(part.to_json_value()),
+        );
+    }
+    for (k, v) in component.properties().iter() {
+        if k != crate::attrs::PART {
+            comp_inst.add_attribute(k.clone(), to_attribute_value(*v));
+        }
+    }
+    for (k, flag) in [
+        (crate::attrs::DNP, component.dnp()),
+        (crate::attrs::SKIP_BOM, component.skip_bom()),
+        (crate::attrs::SKIP_POS, component.skip_pos()),
+    ] {
+        if flag {
+            comp_inst.add_attribute(k.to_string(), AttributeValue::Boolean(true));
+        }
+    }
+
+    if let Some(model_val) = component.spice_model() {
+        let model = model_val
+            .downcast_ref::<SpiceModelValue<'_>>()
+            .ok_or_else(|| {
+                anyhow::anyhow!("Expected spice model for component {}", component.name())
+            })?;
+        comp_models.push(ConvertedCompModel {
+            instance_ref: instance_ref.clone(),
+            definition: model.definition.clone(),
+            name: model.name.clone(),
+            net_ids: model
+                .nets()
+                .iter()
+                .map(|n| n.downcast_ref::<NetValue<'_>>().unwrap().id())
+                .collect(),
+            arg_str: model
+                .args()
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .join(" "),
+        });
+    }
+
+    if let Some(symbol) = component.symbol().downcast_ref::<SymbolValue>() {
+        comp_inst.internal_connectivity = symbol.internal_connectivity().clone();
+        for (k, v) in [
+            (crate::attrs::SYMBOL_NAME, symbol.name()),
+            (crate::attrs::SYMBOL_PATH, symbol.source_uri()),
+            (crate::attrs::SYMBOL_VALUE, symbol.raw_sexp()),
+        ] {
+            if let Some(v) = v {
+                comp_inst.add_attribute(k.to_string(), AttributeValue::String(v.to_string()));
+            }
+        }
+        if let Some(ver) = symbol.source_format_version() {
+            comp_inst.add_attribute(
+                pcb_sch::ATTR_SYMBOL_FORMAT_VERSION.to_string(),
+                AttributeValue::Number(ver as f64),
+            );
+        }
+
+        let connections = component.connections();
+        for (signal_name, pads) in symbol.signal_to_pads() {
+            let pin_inst_ref = instance_ref.append(signal_name.clone());
+            let mut pin_inst = Instance::port(comp_type_ref.clone());
+            pin_inst.add_attribute(
+                crate::attrs::PADS,
+                AttributeValue::Array(pads.iter().cloned().map(AttributeValue::String).collect()),
+            );
+            instances.push((pin_inst_ref.clone(), pin_inst));
+            comp_inst.add_child(signal_name.clone(), pin_inst_ref.clone());
+
+            if let Some(net_val) = connections.get(signal_name) {
+                let net = net_val.downcast_ref::<NetValue<'_>>().ok_or_else(|| {
+                    anyhow::anyhow!("Expected net value for pin '{signal_name}', found '{net_val}'")
+                })?;
+                port_nets.push(ConvertedPortNet {
+                    net_id: net.id(),
+                    port_ref: pin_inst_ref,
+                    kind: net.net_kind_name().to_string(),
+                    original_name_is_none: net.original_name_opt().is_none(),
+                    local_name: net.name().to_string(),
+                    declaration_path: net.declaration_path().map(str::to_owned),
+                    declaration_span: net.declaration_span(),
+                    properties: net
+                        .properties()
+                        .iter()
+                        .map(|(k, v)| (k.clone(), to_attribute_value(*v)))
+                        .collect(),
+                });
+            }
+        }
+    }
+
+    instances.push((instance_ref.clone(), comp_inst));
+    Ok(())
+}
+
 fn diagnose_ignored_schematic_option<'v>(
     module_tree: &BTreeMap<ModulePath, &'v ModuleValue<'v>>,
     diagnostics: &mut Diagnostics,
 ) {
-    let linked = |module: &ModuleValue| {
-        module
-            .properties()
-            .contains_key(pcb_sch::ATTR_SCHEMATIC_PATH)
-    };
+    let linked = |m: &ModuleValue| m.properties().contains_key(pcb_sch::ATTR_SCHEMATIC_PATH);
     if !linked(module_tree[&ModulePath::root()]) {
         return;
     }
@@ -1170,14 +966,14 @@ fn diagnose_ignored_schematic_option<'v>(
         let Some((file, span)) = module.call_site.as_ref().filter(|_| linked(module)) else {
             continue;
         };
-        for option in ["collapse", "embed"]
+        for opt in ["collapse", "embed"]
             .into_iter()
-            .filter(|option| module.properties().contains_key(*option))
+            .filter(|o| module.properties().contains_key(*o))
         {
             diagnostics.push(
                 Diagnostic::categorized(
                     file,
-                    &format!("`schematic=\"{option}\"` is ignored: '{path}' declares Project() in a linked schematic"),
+                    &format!("`schematic=\"{opt}\"` is ignored: '{path}' declares Project() in a linked schematic"),
                     "module.schematic.ignored",
                     EvalSeverity::Warning,
                 )
@@ -1188,107 +984,83 @@ fn diagnose_ignored_schematic_option<'v>(
 }
 
 fn stable_single_port_not_connected_scoped_name(port: &InstanceRef) -> Option<String> {
-    if port.instance_path.is_empty() {
+    let path = &port.instance_path;
+    if path.is_empty() {
         return None;
     }
-
-    let path = &port.instance_path;
-    let (module_prefix, local_name) = if path.len() >= 2 {
-        let module_prefix = path[..path.len() - 2].join(".");
-        let comp = sanitize_nc_fragment(&path[path.len() - 2]);
-        let pin = sanitize_nc_fragment(&path[path.len() - 1]);
-        (module_prefix, format!("NC_{comp}_{pin}"))
-    } else {
-        let leaf = sanitize_nc_fragment(path.last().unwrap());
-        (String::new(), format!("NC_{leaf}"))
+    let sanitize = |s: &str| -> String {
+        s.chars()
+            .map(|c| {
+                if !c.is_ascii() || c.is_whitespace() || c == '.' || c == '@' {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .collect()
     };
-
-    Some(if module_prefix.is_empty() {
-        local_name
+    let (prefix, local) = if path.len() >= 2 {
+        (
+            path[..path.len() - 2].join("."),
+            format!(
+                "NC_{}_{}",
+                sanitize(&path[path.len() - 2]),
+                sanitize(&path[path.len() - 1])
+            ),
+        )
     } else {
-        format!("{module_prefix}.{local_name}")
-    })
-}
-
-fn sanitize_nc_fragment(s: &str) -> String {
-    // Be conservative: preserve most ASCII, but eliminate characters that break identifier
-    // semantics for our own hierarchical scoping ('.') or internal suffixing ('@').
-    s.chars()
-        .map(|c| {
-            if !c.is_ascii() || c.is_whitespace() || c == '.' || c == '@' {
-                '_'
-            } else {
-                c
-            }
-        })
-        .collect()
-}
-
-fn collect_net_ids_from_value(value: Value) -> HashSet<NetId> {
-    let mut net_ids = HashSet::new();
-    collect_net_ids_into(value, &mut net_ids);
-    net_ids
+        (
+            String::new(),
+            format!("NC_{}", sanitize(path.last().unwrap())),
+        )
+    };
+    Some(scoped_path(&prefix, &local))
 }
 
 fn collect_net_ids_into(value: Value, net_ids: &mut HashSet<NetId>) {
     if let Some(net) = value.downcast_ref::<NetValue<'_>>() {
         net_ids.insert(net.id());
-        return;
-    }
-
-    if let Some(interface) = value.downcast_ref::<InterfaceValue<'_>>() {
-        for field in interface.fields().values() {
-            collect_net_ids_into(field.to_value(), net_ids);
+    } else if let Some(iface) = value.downcast_ref::<InterfaceValue<'_>>() {
+        for field in iface.fields().values() {
+            collect_net_ids_into(*field, net_ids);
         }
     }
 }
 
-/// Helper to add a boolean attribute only if the value is true
-fn add_bool_attribute_if_true(instance: &mut Instance, attr_name: &str, value: bool) {
-    if value {
-        instance.add_attribute(attr_name.to_string(), AttributeValue::Boolean(true));
-    }
-}
-
-fn to_attribute_value(v: Value<'_>) -> anyhow::Result<AttributeValue> {
-    // Handle scalars first
-    if let Some(s) = v.to_value().unpack_str() {
-        return Ok(AttributeValue::String(s.to_string()));
+fn to_attribute_value(v: Value<'_>) -> AttributeValue {
+    if let Some(s) = v.unpack_str() {
+        AttributeValue::String(s.to_string())
     } else if let Some(n) = v.unpack_i32() {
-        return Ok(AttributeValue::Number(n as f64));
+        AttributeValue::Number(n as f64)
     } else if let Some(b) = v.unpack_bool() {
-        return Ok(AttributeValue::Boolean(b));
-    } else if let Some(&physical) = v.downcast_ref::<PhysicalValue>() {
-        return Ok(AttributeValue::String(physical.to_string()));
-    } else if let Some(enum_val) = v.downcast_ref::<EnumValue>() {
-        return Ok(AttributeValue::String(enum_val.value().to_string()));
+        AttributeValue::Boolean(b)
+    } else if let Some(&pv) = v.downcast_ref::<PhysicalValue>() {
+        AttributeValue::String(pv.to_string())
+    } else if let Some(ev) = v.downcast_ref::<EnumValue>() {
+        AttributeValue::String(ev.value().to_string())
     } else if let Some(part) = v.downcast_ref::<PartValue>() {
-        return Ok(AttributeValue::Json(part.to_json_value()));
+        AttributeValue::Json(part.to_json_value())
+    } else if let Some(list) = StarlarkList::from_value(v) {
+        AttributeValue::Array(
+            list.values()
+                .map(|item| {
+                    if let Some(s) = item.unpack_str() {
+                        AttributeValue::String(s.to_string())
+                    } else if let Some(n) = item.unpack_i32() {
+                        AttributeValue::Number(n as f64)
+                    } else if let Some(b) = item.unpack_bool() {
+                        AttributeValue::Boolean(b)
+                    } else if let Some(part) = item.downcast_ref::<PartValue>() {
+                        AttributeValue::Json(part.to_json_value())
+                    } else {
+                        AttributeValue::String(item.to_string())
+                    }
+                })
+                .collect(),
+        )
+    } else {
+        AttributeValue::String(v.to_string())
     }
-
-    // Handle lists (no nested list support)
-    if let Some(list) = StarlarkList::from_value(v.to_value()) {
-        let mut elements = Vec::with_capacity(list.len());
-        for item in list.values() {
-            let attr = if let Some(s) = item.unpack_str() {
-                AttributeValue::String(s.to_string())
-            } else if let Some(n) = item.unpack_i32() {
-                AttributeValue::Number(n as f64)
-            } else if let Some(b) = item.unpack_bool() {
-                AttributeValue::Boolean(b)
-            } else if let Some(part) = item.downcast_ref::<PartValue>() {
-                AttributeValue::Json(part.to_json_value())
-            } else {
-                // Any nested lists or other types get stringified
-                AttributeValue::String(item.to_string())
-            };
-            elements.push(attr);
-        }
-        return Ok(AttributeValue::Array(elements));
-    }
-
-    // Any other type – fall back to string representation
-    Ok(AttributeValue::String(v.to_string()))
 }
 
 #[cfg(test)]

@@ -9,10 +9,10 @@ use crate::{
     SchDocument, SchItem, SymbolSlotKey,
     connectivity::{
         ComponentIdentity, ComponentOrigin, ConnectionGroup, ConnectionOrigin, ConnectivityGraph,
-        ConnectivityItemRef, IslandRef, PhysicalConnectivity, PhysicalIsland, PinVisibility,
-        SymbolLocation, Terminal, TerminalIndex, connected_component_terminals,
-        kicad::physical_pin_terminals, not_connected_terminals, points_connect,
-        reduce_with_provenance,
+        ConnectivityItemRef, IslandRef, PhysicalConnectivity, PhysicalIsland, PhysicalPinRef,
+        PinVisibility, SymbolLocation, Terminal, TerminalIndex, connected_component_terminals,
+        not_connected_terminals, points_connect, reduce_with_provenance,
+        reduce_with_provenance_and_pins,
     },
     symbol,
 };
@@ -309,11 +309,27 @@ pub fn inspect_schematic(
     document: &SchDocument,
     netlist: &Schematic,
 ) -> anyhow::Result<ConnectivityInspection> {
-    let mut expected = expected_reconcilable_connectivity(document, netlist)?;
-    apply_symbol_or_label_endpoint_requirements(document, netlist, &mut expected)?;
-    let physical = observed_reconcilable_connectivity(document, netlist)?;
+    let (expected_res, (visible_res, hidden_res)) = rayon::join(
+        || {
+            let mut expected = expected_reconcilable_connectivity(document, netlist)?;
+            apply_symbol_or_label_endpoint_requirements(document, netlist, &mut expected)?;
+            Ok::<_, anyhow::Error>(expected)
+        },
+        || {
+            rayon::join(
+                || reduce_with_provenance(document, PinVisibility::VisibleOnly),
+                || reduce_with_provenance_and_pins(document, PinVisibility::IncludeHidden),
+            )
+        },
+    );
+    let expected = expected_res?;
+    let visible = visible_res?;
+    let (hidden, pins) = hidden_res?;
+
+    let physical = finalize_observed_connectivity(visible, Some(&hidden), netlist);
     let mut analysis = analyze_connectivity(&expected, &physical.graph);
-    let (_, no_connect_issues) = inspect_no_connects(document, netlist)?;
+    let (_, no_connect_issues) =
+        inspect_no_connects_with_precomputed(document, netlist, &hidden, &pins);
     analysis.issues.extend(no_connect_issues);
     analysis.issues.splice(
         0..0,
@@ -346,14 +362,49 @@ pub fn inspect_schematic(
 /// implicit power connections, and touching unrelated symbols are not opens.
 pub fn marked_no_connect_targets(document: &SchDocument) -> anyhow::Result<Vec<NoConnectTarget>> {
     let physical = reduce_with_provenance(document, PinVisibility::IncludeHidden)?;
-    Ok(physical
+    let markers = no_connect_positions_by_page(document);
+    Ok(marked_no_connect_targets_from(&physical, &markers))
+}
+
+fn no_connect_positions_by_page(document: &SchDocument) -> BTreeMap<&str, Vec<crate::Point>> {
+    document
+        .pages
+        .iter()
+        .filter_map(|page| {
+            let pts: Vec<_> = page
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    SchItem::NoConnect(marker) => Some(marker.at),
+                    _ => None,
+                })
+                .collect();
+            (!pts.is_empty()).then_some((page.id.as_str(), pts))
+        })
+        .collect()
+}
+
+fn has_no_connect_in(
+    markers: &BTreeMap<&str, Vec<crate::Point>>,
+    target: &NoConnectTarget,
+) -> bool {
+    markers
+        .get(target.page_id.as_str())
+        .is_some_and(|pts| pts.iter().any(|&at| points_connect(at, target.at)))
+}
+
+fn marked_no_connect_targets_from(
+    physical: &PhysicalConnectivity,
+    markers: &BTreeMap<&str, Vec<crate::Point>>,
+) -> Vec<NoConnectTarget> {
+    physical
         .islands
         .values()
         .filter(|island| is_open_pin_stack(island))
         .flat_map(|island| island.pins.iter().map(|pin| pin.no_connect_target()))
         // `no_connect`-type pins never join the marker's island.
-        .filter(|target| has_no_connect(document, target))
-        .collect())
+        .filter(|target| has_no_connect_in(markers, target))
+        .collect()
 }
 
 fn is_open_pin_stack(island: &PhysicalIsland) -> bool {
@@ -398,7 +449,18 @@ pub(crate) fn inspect_no_connects(
     document: &SchDocument,
     netlist: &Schematic,
 ) -> anyhow::Result<(Vec<NoConnectTarget>, Vec<SchematicIssue>)> {
-    let pins = physical_pin_terminals(document)?;
+    let (hidden, pins) = reduce_with_provenance_and_pins(document, PinVisibility::IncludeHidden)?;
+    Ok(inspect_no_connects_with_precomputed(
+        document, netlist, &hidden, &pins,
+    ))
+}
+
+fn inspect_no_connects_with_precomputed(
+    document: &SchDocument,
+    netlist: &Schematic,
+    hidden: &PhysicalConnectivity,
+    pins: &BTreeMap<PhysicalPinRef, Terminal>,
+) -> (Vec<NoConnectTarget>, Vec<SchematicIssue>) {
     let expected_not_connected = not_connected_terminals(netlist);
     let expected_connected = connected_component_terminals(netlist);
     let targets_for = |terminals: &BTreeSet<Terminal>| {
@@ -417,13 +479,18 @@ pub(crate) fn inspect_no_connects(
             .collect::<Vec<_>>()
     };
     let desired = targets_for(&expected_not_connected);
+    let markers_by_page = no_connect_positions_by_page(document);
     // A marker on an already wired pin is inert (KiCad only warns in ERC), so
     // only markers that leave a connected pin open conflict with the netlist.
-    let marked = marked_no_connect_targets(document)?;
-    let connected = targets_for(&expected_connected)
+    let marked = marked_no_connect_targets_from(hidden, &markers_by_page);
+    fn nc_key(t: &NoConnectTarget) -> (&str, &str, &str) {
+        (&t.page_id, &t.symbol_id, &t.pin_number)
+    }
+    let marked_keys: std::collections::HashSet<_> = marked.iter().map(nc_key).collect();
+    let connected: Vec<_> = targets_for(&expected_connected)
         .into_iter()
-        .filter(|target| marked.contains(target))
-        .collect::<Vec<_>>();
+        .filter(|target| marked_keys.contains(&nc_key(target)) && marked.contains(target))
+        .collect();
     let markers = document.pages.iter().flat_map(|page| {
         page.items.iter().filter_map(|item| match item {
             SchItem::NoConnect(marker) => Some((&page.id, marker)),
@@ -432,7 +499,7 @@ pub(crate) fn inspect_no_connects(
     });
     let missing = desired
         .iter()
-        .filter(|target| !has_no_connect(document, target))
+        .filter(|target| !has_no_connect_in(&markers_by_page, target))
         .map(|target| {
             (
                 target.page_id.clone(),
@@ -460,7 +527,7 @@ pub(crate) fn inspect_no_connects(
             id: marker.id.clone(),
         })
     }));
-    Ok((desired, issues))
+    (desired, issues)
 }
 
 pub(crate) fn has_no_connect(document: &SchDocument, target: &NoConnectTarget) -> bool {
@@ -481,18 +548,16 @@ fn apply_symbol_or_label_endpoint_requirements(
         return Ok(());
     };
     let ports = crate::root_interface::symbol_ports_by_net(netlist, root)?;
+    if ports.is_empty() {
+        return Ok(());
+    }
+    let root_items: Vec<_> = document
+        .pages
+        .iter()
+        .filter(|page| document.root_page_ids.contains(&page.id))
+        .flat_map(|page| &page.items)
+        .collect();
     for (net_name, interface_names) in ports {
-        let root_items = document
-            .pages
-            .iter()
-            .filter(|page| document.root_page_ids.contains(&page.id))
-            .flat_map(|page| &page.items)
-            .collect::<Vec<_>>();
-        let has_net_symbol = root_items.iter().any(|item| {
-            matches!(item, SchItem::Symbol(symbol)
-                if symbol.field_value("Path").is_none()
-                    && symbol.field_value("Value") == Some(net_name.as_str()))
-        });
         let Some(group) = expected
             .groups
             .iter_mut()
@@ -500,16 +565,19 @@ fn apply_symbol_or_label_endpoint_requirements(
         else {
             continue;
         };
-        for interface_name in interface_names {
-            let has_hierarchical_label = root_items.iter().any(|item| {
+        let has_net_symbol = root_items.iter().any(|item| {
+            matches!(item, SchItem::Symbol(symbol)
+                if symbol.field_value("Path").is_none()
+                    && symbol.field_value("Value") == Some(net_name.as_str()))
+        });
+        for name in interface_names {
+            let has_hlabel = root_items.iter().any(|item| {
                 matches!(item, SchItem::Label(label)
                     if matches!(label.kind, crate::LabelKind::Hierarchical { .. })
-                        && label.text == interface_name)
+                        && label.text == name)
             });
-            if !has_net_symbol || has_hierarchical_label {
-                group.terminals.insert(Terminal::InterfacePort {
-                    name: interface_name,
-                });
+            if !has_net_symbol || has_hlabel {
+                group.terminals.insert(Terminal::InterfacePort { name });
             }
         }
     }
@@ -559,46 +627,32 @@ pub(crate) fn issue_context(
             BTreeSet::from([symbol_item(location)]),
         ),
         SchematicIssue::DisconnectedNet {
-            net_name,
-            islands: issue_islands,
-            ..
+            net_name, islands, ..
         } => (
             SchematicIssueKey::DisconnectedNet(net_name.clone()),
-            island_items(issue_islands),
+            island_items(islands),
         ),
         SchematicIssue::MissingPort {
-            net_name,
-            islands: issue_islands,
-            ..
+            net_name, islands, ..
         } => (
             SchematicIssueKey::MissingPort(net_name.clone()),
-            island_items(issue_islands),
+            island_items(islands),
         ),
-        SchematicIssue::UnexpectedNet {
-            net_name,
-            islands: issue_islands,
-        } => {
-            let items = island_items(issue_islands);
-            (
-                SchematicIssueKey::UnexpectedNet {
-                    net_name: net_name.clone(),
-                    items: items.clone(),
-                },
-                items,
-            )
+        SchematicIssue::UnexpectedNet { net_name, islands } => {
+            let items = island_items(islands);
+            let key = SchematicIssueKey::UnexpectedNet {
+                net_name: net_name.clone(),
+                items: items.clone(),
+            };
+            (key, items)
         }
-        SchematicIssue::UnexpectedConnection {
-            terminals,
-            islands: issue_islands,
-        } => {
-            let items = island_items(issue_islands);
-            (
-                SchematicIssueKey::UnexpectedConnection {
-                    terminals: terminals.clone(),
-                    items: items.clone(),
-                },
-                items,
-            )
+        SchematicIssue::UnexpectedConnection { terminals, islands } => {
+            let items = island_items(islands);
+            let key = SchematicIssueKey::UnexpectedConnection {
+                terminals: terminals.clone(),
+                items: items.clone(),
+            };
+            (key, items)
         }
         SchematicIssue::MissingNoConnect {
             page_id,
@@ -612,31 +666,23 @@ pub(crate) fn issue_context(
             },
             BTreeSet::new(),
         ),
-        SchematicIssue::UnexpectedNoConnect { page_id, id } => {
-            let item = ConnectivityItemRef::NoConnect {
+        SchematicIssue::UnexpectedNoConnect { page_id, id } => (
+            SchematicIssueKey::UnexpectedNoConnect {
                 page_id: page_id.clone(),
                 id: id.clone(),
+            },
+            BTreeSet::from([ConnectivityItemRef::NoConnect {
+                page_id: page_id.clone(),
+                id: id.clone(),
+            }]),
+        ),
+        SchematicIssue::Shorted { net_names, islands } => {
+            let items = island_items(islands);
+            let key = SchematicIssueKey::Shorted {
+                net_names: net_names.clone(),
+                items: items.clone(),
             };
-            (
-                SchematicIssueKey::UnexpectedNoConnect {
-                    page_id: page_id.clone(),
-                    id: id.clone(),
-                },
-                BTreeSet::from([item]),
-            )
-        }
-        SchematicIssue::Shorted {
-            net_names,
-            islands: issue_islands,
-        } => {
-            let items = island_items(issue_islands);
-            (
-                SchematicIssueKey::Shorted {
-                    net_names: net_names.clone(),
-                    items: items.clone(),
-                },
-                items,
-            )
+            (key, items)
         }
     };
     SchematicIssueContext { key, issue, items }
@@ -646,20 +692,11 @@ pub(crate) fn issue_context(
 /// identity comparisons.
 pub(crate) fn coarse_key(key: &SchematicIssueKey) -> SchematicIssueKey {
     let mut key = key.clone();
-    match &mut key {
-        SchematicIssueKey::UnexpectedNet { items, .. }
-        | SchematicIssueKey::UnexpectedConnection { items, .. }
-        | SchematicIssueKey::Shorted { items, .. } => items.clear(),
-        SchematicIssueKey::MissingSheet { .. }
-        | SchematicIssueKey::MissingSymbol(_)
-        | SchematicIssueKey::DuplicateSymbol(_)
-        | SchematicIssueKey::MismatchedSymbolId { .. }
-        | SchematicIssueKey::UnexpectedSymbol(_)
-        | SchematicIssueKey::UnboundSymbol(_)
-        | SchematicIssueKey::DisconnectedNet(_)
-        | SchematicIssueKey::MissingPort(_)
-        | SchematicIssueKey::MissingNoConnect { .. }
-        | SchematicIssueKey::UnexpectedNoConnect { .. } => {}
+    if let SchematicIssueKey::UnexpectedNet { items, .. }
+    | SchematicIssueKey::UnexpectedConnection { items, .. }
+    | SchematicIssueKey::Shorted { items, .. } = &mut key
+    {
+        items.clear();
     }
     key
 }
@@ -731,23 +768,51 @@ pub(crate) fn observed_reconcilable_connectivity(
     document: &SchDocument,
     netlist: &Schematic,
 ) -> anyhow::Result<PhysicalConnectivity> {
-    let mut observed = reduce_with_provenance(document, PinVisibility::VisibleOnly)?;
+    let observed = reduce_with_provenance(document, PinVisibility::VisibleOnly)?;
+    let pinless = |group: &ConnectionGroup| group.terminals.is_empty() && !group.names.is_empty();
+    let hidden = if observed.graph.groups.iter().any(pinless) {
+        Some(reduce_with_provenance(
+            document,
+            PinVisibility::IncludeHidden,
+        )?)
+    } else {
+        None
+    };
+    Ok(finalize_observed_connectivity(
+        observed,
+        hidden.as_ref(),
+        netlist,
+    ))
+}
+
+fn finalize_observed_connectivity(
+    mut observed: PhysicalConnectivity,
+    hidden: Option<&PhysicalConnectivity>,
+    netlist: &Schematic,
+) -> PhysicalConnectivity {
     let not_connected = not_connected_terminals(netlist);
+    let nc_vec: Vec<&Terminal> = not_connected.iter().collect();
+    let mut nc_index = TerminalIndex::new();
+    for (id, terminal) in nc_vec.iter().enumerate() {
+        nc_index.insert(terminal, id);
+    }
     let islands = &observed.islands;
     observed
         .graph
         .groups
-        .retain(|group| !is_open_not_connected_group(group, islands, &not_connected));
+        .retain(|group| !is_open_not_connected_group(group, islands, &nc_vec, &nc_index));
     // Like KiCad's netlist, drop names that reach no pins (hidden ones
     // included) and no netlist net, e.g. leftover labels or power symbols.
     let pinless = |group: &ConnectionGroup| group.terminals.is_empty() && !group.names.is_empty();
-    if observed.graph.groups.iter().any(pinless) {
-        let mut kept = reduce_with_provenance(document, PinVisibility::IncludeHidden)?
+    if observed.graph.groups.iter().any(pinless)
+        && let Some(hidden) = hidden
+    {
+        let mut kept = hidden
             .graph
             .groups
-            .into_iter()
+            .iter()
             .filter(|group| !group.terminals.is_empty())
-            .flat_map(|group| group.names)
+            .flat_map(|group| group.names.iter().cloned())
             .collect::<BTreeSet<_>>();
         kept.extend(netlist.nets.values().map(|net| net.name.clone()));
         observed.graph.groups.retain_mut(|group| {
@@ -758,21 +823,22 @@ pub(crate) fn observed_reconcilable_connectivity(
             !group.names.is_empty()
         });
     }
-    Ok(observed)
+    observed
 }
 
 fn is_open_not_connected_group(
     group: &ConnectionGroup,
     islands: &BTreeMap<IslandRef, PhysicalIsland>,
-    not_connected: &BTreeSet<Terminal>,
+    not_connected: &[&Terminal],
+    nc_index: &TerminalIndex,
 ) -> bool {
     if !group.names.is_empty() || group.terminals.is_empty() {
         return false;
     }
     if !group.terminals.iter().all(|terminal| {
-        not_connected
-            .iter()
-            .any(|candidate| matches_physical_terminal(terminal, candidate))
+        nc_index
+            .matching(terminal)
+            .any(|id| matches_physical_terminal(terminal, not_connected[id]))
     }) {
         return false;
     }
@@ -814,9 +880,11 @@ pub(crate) fn expected_reconcilable_connectivity(
 fn managed_terminals_by_visibility(
     document: &SchDocument,
 ) -> anyhow::Result<(Vec<Terminal>, Vec<Terminal>)> {
-    let mut visible = Vec::new();
-    let mut hidden = Vec::new();
-    for page in &document.pages {
+    use rayon::prelude::*;
+
+    let page_work = |page: &crate::SchPage| -> anyhow::Result<(Vec<Terminal>, Vec<Terminal>)> {
+        let mut visible = Vec::new();
+        let mut hidden = Vec::new();
         let mut definitions = BTreeMap::new();
         for placed in page.items.iter().filter_map(|item| match item {
             SchItem::Symbol(symbol) => Some(symbol),
@@ -855,6 +923,19 @@ fn managed_terminals_by_visibility(
                 }
             }
         }
+        Ok((visible, hidden))
+    };
+
+    let per_page: anyhow::Result<Vec<_>> = if document.pages.len() > 1 {
+        document.pages.par_iter().map(page_work).collect()
+    } else {
+        document.pages.iter().map(page_work).collect()
+    };
+    let mut visible = Vec::new();
+    let mut hidden = Vec::new();
+    for (v, h) in per_page? {
+        visible.extend(v);
+        hidden.extend(h);
     }
     Ok((visible, hidden))
 }
@@ -865,9 +946,36 @@ pub fn analyze_connectivity(
     observed: &ConnectivityGraph,
 ) -> ConnectivityAnalysis {
     let matches = GroupMatches::new(expected, observed);
-    let components = analyze_components(expected, observed);
+    let expected_slots = expected_component_slots(expected);
+    let observed_locations = observed_component_locations(observed);
+    let components = expected_slots
+        .iter()
+        .map(|slot| {
+            let locations = observed_locations.get(slot).cloned().unwrap_or_default();
+            let placement = match locations.as_slice() {
+                [] => ComponentPlacement::Missing,
+                [location] => ComponentPlacement::Placed(location.clone()),
+                _ => ComponentPlacement::Duplicate(locations),
+            };
+            (
+                slot.clone(),
+                ComponentAnalysis {
+                    slot: slot.clone(),
+                    placement,
+                },
+            )
+        })
+        .collect();
     let nets = analyze_nets(expected, observed, &matches);
-    let issues = collect_issues(expected, observed, &components, &nets, &matches);
+    let mut issues = Vec::new();
+    collect_component_issues(
+        &expected_slots,
+        observed_locations,
+        observed,
+        &components,
+        &mut issues,
+    );
+    collect_connection_issues(expected, observed, &nets, &matches, &mut issues);
     ConnectivityAnalysis {
         components,
         nets,
@@ -921,26 +1029,6 @@ impl<'a> GroupMatches<'a> {
         }
         matches
     }
-}
-
-fn analyze_components(
-    expected: &ConnectivityGraph,
-    observed: &ConnectivityGraph,
-) -> BTreeMap<SymbolSlotKey, ComponentAnalysis> {
-    let expected_slots = expected_component_slots(expected);
-    let observed_locations = observed_component_locations(observed);
-    expected_slots
-        .into_iter()
-        .map(|slot| {
-            let locations = observed_locations.get(&slot).cloned().unwrap_or_default();
-            let placement = match locations.as_slice() {
-                [] => ComponentPlacement::Missing,
-                [location] => ComponentPlacement::Placed(location.clone()),
-                _ => ComponentPlacement::Duplicate(locations),
-            };
-            (slot.clone(), ComponentAnalysis { slot, placement })
-        })
-        .collect()
 }
 
 fn expected_component_slots(graph: &ConnectivityGraph) -> BTreeSet<SymbolSlotKey> {
@@ -1021,21 +1109,9 @@ fn analyze_nets(
         .collect()
 }
 
-fn collect_issues(
-    expected: &ConnectivityGraph,
-    observed: &ConnectivityGraph,
-    components: &BTreeMap<SymbolSlotKey, ComponentAnalysis>,
-    nets: &BTreeMap<String, NetAnalysis>,
-    matches: &GroupMatches<'_>,
-) -> Vec<SchematicIssue> {
-    let mut issues = Vec::new();
-    collect_component_issues(expected, observed, components, &mut issues);
-    collect_connection_issues(expected, observed, nets, matches, &mut issues);
-    issues
-}
-
 fn collect_component_issues(
-    expected: &ConnectivityGraph,
+    expected_slots: &BTreeSet<SymbolSlotKey>,
+    observed_locations: BTreeMap<SymbolSlotKey, Vec<SymbolLocation>>,
     observed: &ConnectivityGraph,
     components: &BTreeMap<SymbolSlotKey, ComponentAnalysis>,
     issues: &mut Vec<SchematicIssue>,
@@ -1055,8 +1131,6 @@ fn collect_component_issues(
         }
     }
 
-    let expected_slots = expected_component_slots(expected);
-    let observed_locations = observed_component_locations(observed);
     for (slot, locations) in observed_locations {
         if !expected_slots.contains(&slot) {
             issues.push(SchematicIssue::UnexpectedSymbol { slot, locations });
@@ -1518,23 +1592,25 @@ mod tests {
             },
         )]);
         let mut not_connected = BTreeSet::from([terminal]);
+        let check_open = |group: &ConnectionGroup,
+                          islands: &BTreeMap<IslandRef, PhysicalIsland>,
+                          not_connected: &BTreeSet<Terminal>| {
+            let nc_vec: Vec<&Terminal> = not_connected.iter().collect();
+            let mut nc_index = TerminalIndex::new();
+            for (id, terminal) in nc_vec.iter().enumerate() {
+                nc_index.insert(terminal, id);
+            }
+            is_open_not_connected_group(group, islands, &nc_vec, &nc_index)
+        };
 
-        assert!(is_open_not_connected_group(
-            &group,
-            &islands,
-            &not_connected
-        ));
+        assert!(check_open(&group, &islands, &not_connected));
         let repeated_physical_pin = Terminal::ComponentPin {
             component: ComponentIdentity::ManagedPath("U1".to_string()),
             pin_name: "NC".to_string(),
             pin_numbers: BTreeSet::from(["2".to_string()]),
         };
         group.terminals.insert(repeated_physical_pin);
-        assert!(is_open_not_connected_group(
-            &group,
-            &islands,
-            &not_connected
-        ));
+        assert!(check_open(&group, &islands, &not_connected));
         let other = Terminal::ComponentPin {
             component: ComponentIdentity::ManagedPath("U2".to_string()),
             pin_name: "NC2".to_string(),
@@ -1548,11 +1624,7 @@ mod tests {
             .unwrap()
             .pins
             .insert(PhysicalPinRef::new("page", "U2", "2", Point::default()));
-        assert!(!is_open_not_connected_group(
-            &group,
-            &islands,
-            &not_connected
-        ));
+        assert!(!check_open(&group, &islands, &not_connected));
         islands
             .values_mut()
             .next()
@@ -1562,11 +1634,7 @@ mod tests {
                 page_id: "page".to_string(),
                 id: "wire".to_string(),
             });
-        assert!(!is_open_not_connected_group(
-            &group,
-            &islands,
-            &not_connected
-        ));
+        assert!(!check_open(&group, &islands, &not_connected));
     }
 
     #[test]

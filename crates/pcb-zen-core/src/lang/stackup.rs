@@ -1,66 +1,33 @@
 use pcb_sch::physical::PhysicalValue;
 use pcb_sexpr::{ListBuilder, Sexpr, kv};
+use rust_decimal::prelude::ToPrimitive;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use std::{borrow::Cow, collections::HashMap, fmt, str::FromStr};
 use thiserror::Error;
 
-// Helper functions for layer mapping
 fn copper_layer_mapping(index: usize, total_copper: usize) -> (u32, Cow<'static, str>) {
     match (index, total_copper) {
         (0, _) => (0, Cow::Borrowed("F.Cu")),
         (i, total) if i == total - 1 => (2, Cow::Borrowed("B.Cu")),
-        (i, _) => (4 + (i - 1) as u32 * 2, Cow::Owned(format!("In{}.Cu", i))),
+        (i, _) => (4 + (i - 1) as u32 * 2, Cow::Owned(format!("In{i}.Cu"))),
     }
 }
 
-// Extension trait for more elegant SExpr building
-trait ListBuilderExt {
-    fn kv_str(&mut self, key: &str, val: &str) -> &mut Self;
-    fn kv_f64(&mut self, key: &str, val: f64) -> &mut Self;
-    fn kv_opt_str(&mut self, key: &str, val: Option<&str>) -> &mut Self;
-    fn kv_opt_f64(&mut self, key: &str, val: Option<f64>) -> &mut Self;
-}
-
-impl ListBuilderExt for ListBuilder {
-    fn kv_str(&mut self, key: &str, val: &str) -> &mut Self {
-        self.push(kv(key, Sexpr::string(val)))
-    }
-
-    fn kv_f64(&mut self, key: &str, val: f64) -> &mut Self {
-        self.push(kv(key, val))
-    }
-
-    fn kv_opt_str(&mut self, key: &str, val: Option<&str>) -> &mut Self {
-        if let Some(v) = val {
-            self.kv_str(key, v);
-        }
-        self
-    }
-
-    fn kv_opt_f64(&mut self, key: &str, val: Option<f64>) -> &mut Self {
-        if let Some(v) = val {
-            self.kv_f64(key, v);
-        }
-        self
-    }
-}
-
-// Tiny helpers for stackup generation
 fn tech_layer(name: &str, layer_type: &str, color: Option<&str>, thickness: Option<f64>) -> Sexpr {
     let mut l = ListBuilder::node(Sexpr::symbol("layer"));
     l.push(Sexpr::string(name))
-        .kv_str("type", layer_type)
-        .kv_opt_str("color", color)
-        .kv_opt_f64("thickness", thickness);
+        .push(kv("type", Sexpr::string(layer_type)));
+    if let Some(c) = color {
+        l.push(kv("color", Sexpr::string(c)));
+    }
+    if let Some(t) = thickness {
+        l.push(kv("thickness", t));
+    }
     l.build()
 }
 
-fn layer_entry<I, T>(name: &str, props: I) -> Sexpr
-where
-    I: IntoIterator<Item = T>,
-    T: Into<Sexpr>,
-{
+fn layer_entry(name: &str, props: impl IntoIterator<Item = Sexpr>) -> Sexpr {
     let mut l = ListBuilder::node(Sexpr::symbol("layer"));
     l.push(Sexpr::string(name)).extend(props);
     l.build()
@@ -70,9 +37,16 @@ impl CopperRole {
     /// Convert to KiCad format string (Ground maps to "power" for KiCad compatibility)
     pub fn to_kicad_str(&self) -> &'static str {
         match self {
+            CopperRole::Ground => "power",
+            _ => self.as_str(),
+        }
+    }
+
+    fn as_str(&self) -> &'static str {
+        match self {
             CopperRole::Signal => "signal",
             CopperRole::Power => "power",
-            CopperRole::Ground => "power", // KiCad doesn't have ground, map to power
+            CopperRole::Ground => "ground",
             CopperRole::Mixed => "mixed",
             CopperRole::Jumper => "jumper",
         }
@@ -81,13 +55,7 @@ impl CopperRole {
 
 impl fmt::Display for CopperRole {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            CopperRole::Signal => "signal",
-            CopperRole::Power => "power",
-            CopperRole::Ground => "ground",
-            CopperRole::Mixed => "mixed",
-            CopperRole::Jumper => "jumper",
-        })
+        f.write_str(self.as_str())
     }
 }
 
@@ -164,9 +132,7 @@ pub enum CopperFinish {
 
 /// PCB stackup layer - either copper or dielectric.
 ///
-/// Custom deserialize impl required because `#[serde(untagged)]` doesn't work
-/// reliably with struct variants. We distinguish by presence of "role" (Copper)
-/// vs "material"/"form" (Dielectric).
+/// Distinguished on deserialize by presence of "role" (Copper) vs "material"/"form" (Dielectric).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum Layer {
@@ -181,43 +147,38 @@ pub enum Layer {
     },
 }
 
-// Helper structs for deserialization
-#[derive(Deserialize)]
-struct CopperLayerData {
-    thickness: f64,
-    role: CopperRole,
-}
-
-#[derive(Deserialize)]
-struct DielectricLayerData {
-    thickness: f64,
-    material: String,
-    form: DielectricForm,
-}
-
 impl<'de> Deserialize<'de> for Layer {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         use serde::de::Error;
-        let value = serde_json::Value::deserialize(deserializer)?;
+        #[derive(Deserialize)]
+        struct RawCopper {
+            thickness: f64,
+            role: CopperRole,
+        }
+        #[derive(Deserialize)]
+        struct RawDielectric {
+            thickness: f64,
+            material: String,
+            form: DielectricForm,
+        }
+
+        let value = JsonValue::deserialize(deserializer)?;
         let obj = value
             .as_object()
             .ok_or_else(|| D::Error::custom("expected object"))?;
-
         if obj.contains_key("role") {
-            serde_json::from_value::<CopperLayerData>(value)
-                .map(|d| Layer::Copper {
-                    thickness: d.thickness,
-                    role: d.role,
-                })
-                .map_err(|e| D::Error::custom(e.to_string()))
+            let d: RawCopper = serde_json::from_value(value).map_err(D::Error::custom)?;
+            Ok(Layer::Copper {
+                thickness: d.thickness,
+                role: d.role,
+            })
         } else {
-            serde_json::from_value::<DielectricLayerData>(value)
-                .map(|d| Layer::Dielectric {
-                    thickness: d.thickness,
-                    material: d.material,
-                    form: d.form,
-                })
-                .map_err(|e| D::Error::custom(e.to_string()))
+            let d: RawDielectric = serde_json::from_value(value).map_err(D::Error::custom)?;
+            Ok(Layer::Dielectric {
+                thickness: d.thickness,
+                material: d.material,
+                form: d.form,
+            })
         }
     }
 }
@@ -229,8 +190,7 @@ impl Layer {
 
     pub fn thickness(&self) -> f64 {
         match self {
-            Layer::Copper { thickness, .. } => *thickness,
-            Layer::Dielectric { thickness, .. } => *thickness,
+            Layer::Copper { thickness, .. } | Layer::Dielectric { thickness, .. } => *thickness,
         }
     }
 }
@@ -285,17 +245,13 @@ pub struct NetClass {
 }
 
 impl NetClass {
-    /// Get the single-ended impedance value in Ohms, if specified
     pub fn single_ended_impedance_ohms(&self) -> Option<f64> {
-        use rust_decimal::prelude::ToPrimitive;
         self.single_ended_impedance
             .as_ref()
             .and_then(|pv| pv.nominal.to_f64())
     }
 
-    /// Get the differential pair impedance value in Ohms, if specified
     pub fn differential_pair_impedance_ohms(&self) -> Option<f64> {
-        use rust_decimal::prelude::ToPrimitive;
         self.differential_pair_impedance
             .as_ref()
             .and_then(|pv| pv.nominal.to_f64())
@@ -325,12 +281,9 @@ impl BoardConfig {
     /// Parse a BoardConfig from JSON string and validate the stackup if present
     pub fn from_json_str(json_str: &str) -> Result<Self, BoardConfigError> {
         let board_config: BoardConfig = serde_json::from_str(json_str)?;
-
-        // Validate stackup if present
         if let Some(ref stackup) = board_config.stackup {
             stackup.validate()?;
         }
-
         Ok(board_config)
     }
 
@@ -338,8 +291,7 @@ impl BoardConfig {
     pub fn netclasses(&self) -> &[NetClass] {
         self.design_rules
             .as_ref()
-            .map(|dr| dr.netclasses.as_slice())
-            .unwrap_or(&[])
+            .map_or(&[], |dr| dr.netclasses.as_slice())
     }
 }
 
@@ -347,7 +299,6 @@ impl BoardConfig {
 pub enum BoardConfigError {
     #[error(transparent)]
     Json(#[from] serde_json::Error),
-
     #[error(transparent)]
     Stackup(#[from] StackupError),
 }
@@ -356,34 +307,24 @@ pub enum BoardConfigError {
 pub enum StackupError {
     #[error("Stackup must have at least 3 layers (2 copper + 1 dielectric), got {0}")]
     TooFewLayers(usize),
-
     #[error("Stackup must have an odd number of layers, got {0}")]
     EvenLayerCount(usize),
-
     #[error("Stackup must have an even number of copper layers, got {0}")]
     OddCopperLayerCount(usize),
-
     #[error("Stackup must start and end with copper layers")]
     MustStartEndWithCopper,
-
     #[error("Stackup layers must alternate between copper and dielectric")]
     LayersMustAlternate,
-
     #[error("Stackup layers must have symmetric structure when symmetric=true")]
     LayersNotSymmetric,
-
     #[error("Dielectric layer {index} references unknown material '{material}'")]
     UnknownMaterial { index: usize, material: String },
-
     #[error("Failed to parse KiCad PCB file")]
     KicadParseError,
-
     #[error("Missing thickness in layer definition")]
     MissingThickness,
-
     #[error("Unknown copper finish: {0}")]
     UnknownCopperFinish(String),
-
     #[error("Unknown copper role: {0}")]
     UnknownCopperRole(String),
 }
@@ -402,18 +343,12 @@ impl Stackup {
             .map(|layers| layers.iter().map(Layer::thickness).sum())
     }
 
-    /// Compute KiCad board thickness from the configured stackup.
-    ///
-    /// KiCad stackup output always includes top and bottom solder mask layers
-    /// with fixed 0.01 mm thickness each.
+    /// Compute KiCad board thickness from the configured stackup (includes 2 × 0.01mm solder mask).
     pub fn kicad_board_thickness(&self) -> Option<f64> {
-        let layers = self.layers.as_ref()?;
-        if layers.is_empty() {
-            return None;
-        }
-
-        let core = layers.iter().map(Layer::thickness).sum::<f64>();
-        Some(core + 2.0 * KICAD_SOLDER_MASK_THICKNESS_MM)
+        let layers = self.layers.as_ref().filter(|l| !l.is_empty())?;
+        Some(
+            layers.iter().map(Layer::thickness).sum::<f64>() + 2.0 * KICAD_SOLDER_MASK_THICKNESS_MM,
+        )
     }
 
     /// Check if stackup is symmetric (mirrors around center)
@@ -432,22 +367,9 @@ impl Stackup {
 
     /// Validate the stackup configuration
     pub fn validate(&self) -> Result<(), StackupError> {
-        let layers = match &self.layers {
-            Some(layers) => layers,
-            None => return Ok(()), // No layers to validate
+        let Some(layers) = &self.layers else {
+            return Ok(());
         };
-
-        self.validate_layer_count(layers)?;
-        self.validate_first_last_copper(layers)?;
-        self.validate_alternating(layers)?;
-        self.validate_materials(layers)?;
-        self.validate_thickness(layers)?;
-        self.validate_symmetry_if_requested(layers)?;
-
-        Ok(())
-    }
-
-    fn validate_layer_count(&self, layers: &[Layer]) -> Result<(), StackupError> {
         if layers.len() < 3 {
             return Err(StackupError::TooFewLayers(layers.len()));
         }
@@ -458,36 +380,27 @@ impl Stackup {
         if !copper_layers.is_multiple_of(2) {
             return Err(StackupError::OddCopperLayerCount(copper_layers));
         }
-        Ok(())
-    }
-
-    fn validate_first_last_copper(&self, layers: &[Layer]) -> Result<(), StackupError> {
-        match (layers.first(), layers.last()) {
-            (Some(Layer::Copper { .. }), Some(Layer::Copper { .. })) => Ok(()),
-            _ => Err(StackupError::MustStartEndWithCopper),
+        if !matches!(
+            (layers.first(), layers.last()),
+            (Some(Layer::Copper { .. }), Some(Layer::Copper { .. }))
+        ) {
+            return Err(StackupError::MustStartEndWithCopper);
         }
-    }
-
-    fn validate_alternating(&self, layers: &[Layer]) -> Result<(), StackupError> {
-        for pair in layers.windows(2) {
-            if let [Layer::Copper { .. }, Layer::Copper { .. }] = pair {
-                return Err(StackupError::LayersMustAlternate);
-            }
+        if layers
+            .windows(2)
+            .any(|pair| matches!(pair, [Layer::Copper { .. }, Layer::Copper { .. }]))
+        {
+            return Err(StackupError::LayersMustAlternate);
         }
-        Ok(())
-    }
-
-    fn validate_materials(&self, layers: &[Layer]) -> Result<(), StackupError> {
         if let Some(materials) = &self.materials {
-            let material_names: std::collections::HashSet<&str> =
+            let names: std::collections::HashSet<&str> =
                 materials.iter().filter_map(|m| m.name.as_deref()).collect();
-
-            for (i, layer) in layers.iter().enumerate() {
+            for (index, layer) in layers.iter().enumerate() {
                 if let Layer::Dielectric { material, .. } = layer
-                    && !material_names.contains(material.as_str())
+                    && !names.contains(material.as_str())
                 {
                     return Err(StackupError::UnknownMaterial {
-                        index: i,
+                        index,
                         material: material.clone(),
                     });
                 }
@@ -496,142 +409,75 @@ impl Stackup {
         Ok(())
     }
 
-    fn validate_thickness(&self, _layers: &[Layer]) -> Result<(), StackupError> {
-        // Thickness is now derived from layers, no validation needed
-        // The computed thickness is always correct by definition
-        Ok(())
-    }
-
-    fn validate_symmetry_if_requested(&self, layers: &[Layer]) -> Result<(), StackupError> {
-        // Use computed is_symmetric() to check if validation should run
-        if self.is_symmetric() {
-            self.validate_symmetry(layers)?;
-        }
-        Ok(())
-    }
-
-    /// Validate symmetric stackup structure
-    fn validate_symmetry(&self, layers: &[Layer]) -> Result<(), StackupError> {
-        let n = layers.len();
-        let middle = n / 2;
-
-        // Check that layers are mirror symmetric around the center
-        for i in 0..middle {
-            let front = &layers[i];
-            let back = &layers[n - 1 - i];
-
-            match (front, back) {
-                (
-                    Layer::Copper {
-                        thickness: t1,
-                        role: _,
-                    },
-                    Layer::Copper {
-                        thickness: t2,
-                        role: _,
-                    },
-                ) => {
-                    if t1 != t2 {
-                        return Err(StackupError::LayersNotSymmetric);
-                    }
-                }
-                (
-                    Layer::Dielectric {
-                        thickness: t1,
-                        material: m1,
-                        form: f1,
-                    },
-                    Layer::Dielectric {
-                        thickness: t2,
-                        material: m2,
-                        form: f2,
-                    },
-                ) => {
-                    if t1 != t2
-                        || m1 != m2
-                        || std::mem::discriminant(f1) != std::mem::discriminant(f2)
-                    {
-                        return Err(StackupError::LayersNotSymmetric);
-                    }
-                }
-                _ => return Err(StackupError::LayersNotSymmetric),
-            }
-        }
-
-        Ok(())
-    }
-
     /// Calculate the number of copper layers
     pub fn copper_layer_count(&self) -> usize {
-        self.layers.as_deref().map_or(0, |layers| {
-            layers.iter().filter(|layer| layer.is_copper()).count()
-        })
+        self.layers
+            .as_deref()
+            .map_or(0, |layers| layers.iter().filter(|l| l.is_copper()).count())
     }
 
     /// Generate KiCad layers S-expression
     pub fn generate_layers_expr(&self, num_user_layers: usize) -> Sexpr {
         let layers = self.layers.as_deref().unwrap_or_default();
-        let copper_layers: Vec<_> = layers.iter().filter(|l| l.is_copper()).collect();
+        let copper_layers: Vec<_> = layers
+            .iter()
+            .filter_map(|l| match l {
+                Layer::Copper { role, .. } => Some(*role),
+                _ => None,
+            })
+            .collect();
         let mut root = ListBuilder::node(Sexpr::symbol("layers"));
 
-        // Copper layers - format as single lines
-        for (i, layer) in copper_layers.iter().enumerate() {
-            if let Layer::Copper { role, .. } = layer {
-                let (id, name) = copper_layer_mapping(i, copper_layers.len());
-                let mut entry = ListBuilder::new();
-                entry
-                    .push(id)
-                    .push(Sexpr::string(name.into_owned()))
-                    .push(Sexpr::symbol(role.to_kicad_str()));
-                root.push(entry.build());
-            }
-        }
-
-        // Standard technical layers that should always be preserved
-        // Layer IDs from KiCad source: include/layer_ids.h (lines 97-119)
-        // Output order from KiCad source: common/lset.cpp TechAndUserUIOrder() (lines 265-284)
-        // Ordered to match KiCad's standard layer output order (grouped logically, not by ID)
-        let technical_layers = [
-            (9_u32, "F.Adhes", "user", Some("F.Adhesive")),
-            (11_u32, "B.Adhes", "user", Some("B.Adhesive")),
-            (13_u32, "F.Paste", "user", None),
-            (15_u32, "B.Paste", "user", None),
-            (5_u32, "F.SilkS", "user", Some("F.Silkscreen")),
-            (7_u32, "B.SilkS", "user", Some("B.Silkscreen")),
-            (1_u32, "F.Mask", "user", None),
-            (3_u32, "B.Mask", "user", None),
-            (17_u32, "Dwgs.User", "user", Some("User.Drawings")),
-            (19_u32, "Cmts.User", "user", Some("User.Comments")),
-            (21_u32, "Eco1.User", "user", Some("User.Eco1")),
-            (23_u32, "Eco2.User", "user", Some("User.Eco2")),
-            (25_u32, "Edge.Cuts", "user", None),
-            (27_u32, "Margin", "user", None),
-            (31_u32, "F.CrtYd", "user", Some("F.Courtyard")),
-            (29_u32, "B.CrtYd", "user", Some("B.Courtyard")),
-            (35_u32, "F.Fab", "user", None),
-            (33_u32, "B.Fab", "user", None),
-        ];
-
-        for (id, name, layer_type, alias) in &technical_layers {
+        for (i, role) in copper_layers.iter().enumerate() {
+            let (id, name) = copper_layer_mapping(i, copper_layers.len());
             let mut entry = ListBuilder::new();
             entry
-                .push(*id)
-                .push(Sexpr::string(*name))
-                .push(Sexpr::symbol(*layer_type));
+                .push(id)
+                .push(Sexpr::string(name.into_owned()))
+                .push(Sexpr::symbol(role.to_kicad_str()));
+            root.push(entry.build());
+        }
+
+        // Standard technical layers ordered per KiCad's common/lset.cpp TechAndUserUIOrder()
+        const TECHNICAL_LAYERS: &[(u32, &str, Option<&str>)] = &[
+            (9, "F.Adhes", Some("F.Adhesive")),
+            (11, "B.Adhes", Some("B.Adhesive")),
+            (13, "F.Paste", None),
+            (15, "B.Paste", None),
+            (5, "F.SilkS", Some("F.Silkscreen")),
+            (7, "B.SilkS", Some("B.Silkscreen")),
+            (1, "F.Mask", None),
+            (3, "B.Mask", None),
+            (17, "Dwgs.User", Some("User.Drawings")),
+            (19, "Cmts.User", Some("User.Comments")),
+            (21, "Eco1.User", Some("User.Eco1")),
+            (23, "Eco2.User", Some("User.Eco2")),
+            (25, "Edge.Cuts", None),
+            (27, "Margin", None),
+            (31, "F.CrtYd", Some("F.Courtyard")),
+            (29, "B.CrtYd", Some("B.Courtyard")),
+            (35, "F.Fab", None),
+            (33, "B.Fab", None),
+        ];
+
+        for &(id, name, alias) in TECHNICAL_LAYERS {
+            let mut entry = ListBuilder::new();
+            entry
+                .push(id)
+                .push(Sexpr::string(name))
+                .push(Sexpr::symbol("user"));
             if let Some(alias_str) = alias {
-                entry.push(Sexpr::string(*alias_str));
+                entry.push(Sexpr::string(alias_str));
             }
             root.push(entry.build());
         }
 
-        // Add User.N layers if requested
-        // User layer IDs: User_1=39, User_2=41, User_3=43, User_4=45, etc. (from layer_ids.h)
+        // User layer IDs: User_1=39, User_2=41, ... (from layer_ids.h)
         for i in 1..=num_user_layers {
-            let layer_id: u32 = 39 + (i as u32 - 1) * 2;
             let mut entry = ListBuilder::new();
             entry
-                .push(layer_id)
-                .push(Sexpr::string(format!("User.{}", i)))
+                .push(39 + (i as u32 - 1) * 2)
+                .push(Sexpr::string(format!("User.{i}")))
                 .push(Sexpr::symbol("user"));
             root.push(entry.build());
         }
@@ -642,361 +488,233 @@ impl Stackup {
     /// Generate KiCad stackup S-expression.
     pub fn generate_stackup_expr(&self) -> Sexpr {
         let layers = self.layers.as_deref().unwrap_or_default();
-        let materials = self
-            .materials
-            .as_ref()
-            .map_or(&[] as &[Material], |v| v.as_slice());
-
+        let materials = self.materials.as_deref().unwrap_or_default();
+        let total_copper = self.copper_layer_count();
         let mut b = ListBuilder::node(Sexpr::symbol("stackup"));
 
-        // Top technical layers
         b.push(tech_layer(
             "F.SilkS",
             "Top Silk Screen",
             self.silk_screen_color.as_deref(),
             None,
-        ));
-        b.push(tech_layer("F.Paste", "Top Solder Paste", None, None));
-        b.push(tech_layer(
+        ))
+        .push(tech_layer("F.Paste", "Top Solder Paste", None, None))
+        .push(tech_layer(
             "F.Mask",
             "Top Solder Mask",
             self.solder_mask_color.as_deref(),
             Some(KICAD_SOLDER_MASK_THICKNESS_MM),
         ));
 
-        // Physical layers
-        let copper_layers: Vec<_> = layers.iter().filter(|l| l.is_copper()).collect();
-        let mut dielectric_index = 1usize;
-        let mut copper_index = 0usize;
-
-        // Group consecutive dielectric layers
-        enum GroupedLayer<'a> {
-            Copper(&'a Layer),
-            DielectricGroup(Vec<&'a Layer>),
-        }
-
-        let mut grouped_layers = Vec::new();
-        let mut current_dielectric_group = Vec::new();
-
-        for layer in layers {
-            match layer {
-                Layer::Copper { .. } => {
-                    // If we have accumulated dielectrics, push them as a group
-                    if !current_dielectric_group.is_empty() {
-                        grouped_layers.push(GroupedLayer::DielectricGroup(std::mem::take(
-                            &mut current_dielectric_group,
-                        )));
+        let (mut dielectric_index, mut copper_index, mut i) = (1usize, 0usize, 0usize);
+        while i < layers.len() {
+            if let Layer::Copper { thickness, .. } = &layers[i] {
+                let (_, name) = copper_layer_mapping(copper_index, total_copper);
+                b.push(layer_entry(
+                    &name,
+                    [
+                        kv("type", Sexpr::string("copper")),
+                        kv("thickness", *thickness),
+                    ],
+                ));
+                copper_index += 1;
+                i += 1;
+            } else {
+                // Group consecutive dielectric layers into one entry with `addsublayer` markers.
+                let mut entries = Vec::new();
+                let mut first = true;
+                while let Some(Layer::Dielectric {
+                    thickness,
+                    material,
+                    form,
+                }) = layers.get(i)
+                {
+                    if first {
+                        entries.push(kv("type", Sexpr::string(form.to_string())));
+                        first = false;
+                    } else {
+                        entries.push(Sexpr::symbol("addsublayer"));
                     }
-                    grouped_layers.push(GroupedLayer::Copper(layer));
-                }
-                Layer::Dielectric { .. } => {
-                    current_dielectric_group.push(layer);
-                }
-            }
-        }
-        // Don't forget the last group if it's dielectrics
-        if !current_dielectric_group.is_empty() {
-            grouped_layers.push(GroupedLayer::DielectricGroup(current_dielectric_group));
-        }
-
-        // Now process the grouped layers
-        for group in grouped_layers {
-            match group {
-                GroupedLayer::Copper(layer) => {
-                    if let Layer::Copper { thickness, .. } = layer {
-                        let (_, name) = copper_layer_mapping(copper_index, copper_layers.len());
-                        b.push(layer_entry(
-                            &name,
-                            [
-                                kv("type", Sexpr::string("copper")),
-                                kv("thickness", *thickness),
-                            ],
-                        ));
-                        copper_index += 1;
-                    }
-                }
-                GroupedLayer::DielectricGroup(dielectrics) => {
-                    // Create a single layer entry with sublayers
-                    let mut layer_entries = Vec::new();
-
-                    for (idx, dielectric) in dielectrics.iter().enumerate() {
-                        if let Layer::Dielectric {
-                            thickness,
-                            material,
-                            form,
-                        } = dielectric
-                        {
-                            // For sublayers (all except the first), add the addsublayer marker before properties
-                            if idx > 0 {
-                                layer_entries.push(Sexpr::symbol("addsublayer"));
-                            }
-
-                            // KiCad serializes dielectric type once per grouped dielectric layer,
-                            // not once per addsublayer segment.
-                            let mut props = Vec::new();
-                            if idx == 0 {
-                                props.push(kv("type", Sexpr::string(form.to_string())));
-                            }
-                            props.push(kv("thickness", *thickness));
-                            props.push(kv("material", Sexpr::string(material)));
-
-                            // Add material properties if available
-                            if let Some(mat) = materials
-                                .iter()
-                                .find(|m| m.name.as_deref() == Some(material.as_str()))
-                            {
-                                if let Some(er) = mat.relative_permittivity {
-                                    props.push(kv("epsilon_r", er));
-                                }
-                                if let Some(tan_d) = mat.loss_tangent {
-                                    props.push(kv("loss_tangent", tan_d));
-                                }
-                            }
-
-                            // Add properties to the layer entries
-                            layer_entries.extend(props);
+                    entries.push(kv("thickness", *thickness));
+                    entries.push(kv("material", Sexpr::string(material)));
+                    if let Some(mat) = materials
+                        .iter()
+                        .find(|m| m.name.as_deref() == Some(material.as_str()))
+                    {
+                        if let Some(er) = mat.relative_permittivity {
+                            entries.push(kv("epsilon_r", er));
+                        }
+                        if let Some(tan_d) = mat.loss_tangent {
+                            entries.push(kv("loss_tangent", tan_d));
                         }
                     }
-
-                    b.push(layer_entry(
-                        &format!("dielectric {}", dielectric_index),
-                        layer_entries,
-                    ));
-                    dielectric_index += 1;
+                    i += 1;
                 }
+                b.push(layer_entry(
+                    &format!("dielectric {dielectric_index}"),
+                    entries,
+                ));
+                dielectric_index += 1;
             }
         }
 
-        // Bottom technical layers
         b.push(tech_layer(
             "B.Mask",
             "Bottom Solder Mask",
             self.solder_mask_color.as_deref(),
             Some(KICAD_SOLDER_MASK_THICKNESS_MM),
-        ));
-        b.push(tech_layer("B.Paste", "Bottom Solder Paste", None, None));
-        b.push(tech_layer(
+        ))
+        .push(tech_layer("B.Paste", "Bottom Solder Paste", None, None))
+        .push(tech_layer(
             "B.SilkS",
             "Bottom Silk Screen",
             self.silk_screen_color.as_deref(),
             None,
         ));
 
-        // Finish and constraints
         if let Some(finish) = &self.copper_finish {
-            b.push(Sexpr::list(vec![
-                Sexpr::symbol("copper_finish"),
-                Sexpr::string(finish.to_string()),
-            ]));
+            b.push(kv("copper_finish", Sexpr::string(finish.to_string())));
         }
-        b.push(Sexpr::list(vec![
-            Sexpr::symbol("dielectric_constraints"),
-            Sexpr::symbol("no"),
-        ]));
-
+        b.push(kv("dielectric_constraints", Sexpr::symbol("no")));
         b.build()
     }
 
     /// Parse stackup configuration from KiCad PCB file content
     pub fn from_kicad_pcb(content: &str) -> Result<Option<Self>, StackupError> {
         let pcb_expr = pcb_sexpr::parse(content)?;
-
-        // First, parse the layers section to get copper roles
-        let copper_roles = Self::parse_copper_roles_from_layers(&pcb_expr)?;
-
-        // KiCad writes a header-only board, without a setup section, when it creates a project.
+        let copper_roles = Self::parse_copper_roles_from_layers(&pcb_expr);
         let Some(setup) = pcb_expr.find_list("setup") else {
             return Ok(None);
         };
-
-        // Find the stackup within setup
-        let setup_expr = Sexpr::list(setup.to_vec());
-        let stackup_data = setup_expr.find_list("stackup");
-
-        match stackup_data {
-            None => Ok(None), // No stackup defined
-            Some(stackup_items) => {
-                let stackup = Self::parse_stackup_section_with_roles(stackup_items, &copper_roles)?;
-                Ok(Some(stackup))
-            }
-        }
+        let Some(stackup_items) = Sexpr::list(setup.to_vec())
+            .find_list("stackup")
+            .map(|s| s.to_vec())
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Self::parse_stackup_section_with_roles(
+            &stackup_items,
+            &copper_roles,
+        )?))
     }
 
-    /// Parse copper roles from the layers section
-    fn parse_copper_roles_from_layers(
-        pcb_expr: &Sexpr,
-    ) -> Result<HashMap<String, CopperRole>, StackupError> {
-        let mut copper_roles = HashMap::new();
-
-        // Find the layers section
-        if let Some(layers_items) = pcb_expr.find_list("layers") {
-            for item in layers_items.iter().skip(1) {
-                // Skip "layers" symbol
-                if let Some(layer_list) = item.as_list()
-                    && layer_list.len() >= 3
-                    && let (Some(layer_name), Some(role_str)) =
-                        (layer_list[1].as_str(), layer_list[2].as_sym())
-                    && layer_name.ends_with(".Cu")
-                {
-                    let role = match role_str {
-                        "signal" => Some(CopperRole::Signal),
-                        "power" => Some(CopperRole::Power),
-                        "mixed" => Some(CopperRole::Mixed),
-                        // KiCad supports other copper layer "types" such as "jumper".
-                        // For stackup purposes we can treat these as signal layers.
-                        "jumper" => Some(CopperRole::Jumper),
-                        // Some projects may use "ground" as a layer type.
-                        "ground" => Some(CopperRole::Ground),
-                        _ => None,
-                    };
-                    if let Some(role) = role {
-                        copper_roles.insert(layer_name.to_string(), role);
-                    }
+    fn parse_copper_roles_from_layers(pcb_expr: &Sexpr) -> HashMap<String, CopperRole> {
+        let Some(layers_items) = pcb_expr.find_list("layers") else {
+            return HashMap::new();
+        };
+        layers_items
+            .iter()
+            .skip(1)
+            .filter_map(|item| {
+                let list = item.as_list()?;
+                let name = list.get(1)?.as_str()?;
+                if !name.ends_with(".Cu") {
+                    return None;
                 }
-            }
-        }
-
-        Ok(copper_roles)
+                let role = match list.get(2)?.as_sym()? {
+                    "signal" => CopperRole::Signal,
+                    "power" => CopperRole::Power,
+                    "mixed" => CopperRole::Mixed,
+                    "jumper" => CopperRole::Jumper,
+                    "ground" => CopperRole::Ground,
+                    _ => return None,
+                };
+                Some((name.to_string(), role))
+            })
+            .collect()
     }
 
     fn parse_stackup_section_with_roles(
         stackup_items: &[Sexpr],
         copper_roles: &HashMap<String, CopperRole>,
     ) -> Result<Self, StackupError> {
-        let mut materials = Vec::new();
-        let mut layers = Vec::new();
-        let mut silk_screen_color = None;
-        let mut solder_mask_color = None;
-        let mut copper_finish = None;
+        let (mut materials, mut layers) = (Vec::<Material>::new(), Vec::new());
+        let (mut silk_screen_color, mut solder_mask_color, mut copper_finish) = (None, None, None);
 
-        // Parse each layer in the stackup
         for item in stackup_items.iter().skip(1) {
-            // Skip "stackup" symbol
-            if let Some(layer_data) = item.as_list()
-                && layer_data.len() >= 2
-                && layer_data[0].as_sym() == Some("layer")
-                && let Some(layer_name) = layer_data[1].as_str()
-            {
-                match layer_name {
-                    "F.SilkS" => {
-                        silk_screen_color = Self::extract_string_prop(&layer_data[2..], "color");
-                    }
-                    "F.Mask" | "B.Mask" if solder_mask_color.is_none() => {
-                        solder_mask_color = Self::extract_string_prop(&layer_data[2..], "color");
-                    }
-                    name if name.ends_with(".Cu") => {
-                        // Copper layer - use actual role from layers section
-                        let thickness = Self::extract_numeric_prop(&layer_data[2..], "thickness")
-                            .ok_or(StackupError::MissingThickness)?;
-                        let role = copper_roles
-                            .get(name)
-                            .cloned()
-                            .unwrap_or_else(|| Self::determine_copper_role(name)); // Fallback to heuristic
-                        layers.push(Layer::Copper { thickness, role });
-                    }
-                    name if name.starts_with("dielectric ") => {
-                        // Dielectric layer
-                        let thickness = Self::extract_numeric_prop(&layer_data[2..], "thickness")
-                            .ok_or(StackupError::MissingThickness)?;
-                        let material = Self::extract_string_prop(&layer_data[2..], "material")
-                            .unwrap_or("FR4".to_string());
-                        let form = Self::extract_string_prop(&layer_data[2..], "type")
-                            .and_then(|s| match s.as_str() {
-                                "core" => Some(DielectricForm::Core),
-                                "prepreg" => Some(DielectricForm::Prepreg),
-                                _ => None,
-                            })
-                            .unwrap_or(DielectricForm::Core);
-
-                        // Extract material properties
-                        if let (Some(er), Some(tan_d)) = (
-                            Self::extract_numeric_prop(&layer_data[2..], "epsilon_r"),
-                            Self::extract_numeric_prop(&layer_data[2..], "loss_tangent"),
-                        ) {
-                            // Check if we already have this material or need to add it
-                            let mat = Material {
-                                name: Some(material.clone()),
-                                vendor: None,
-                                relative_permittivity: Some(er),
-                                loss_tangent: Some(tan_d),
-                                reference_frequency: None,
-                            };
-                            if !materials.iter().any(|m: &Material| m.name == mat.name) {
-                                materials.push(mat);
-                            }
-                        }
-
-                        layers.push(Layer::Dielectric {
-                            thickness,
-                            material,
-                            form,
-                        });
-                    }
-                    _ => {} // Skip other layers
+            let Some(list) = item.as_list().filter(|l| l.len() >= 2) else {
+                continue;
+            };
+            match (list[0].as_sym(), list[1].as_str()) {
+                (Some("copper_finish"), Some(val)) if copper_finish.is_none() => {
+                    copper_finish = val.parse::<CopperFinish>().ok();
                 }
-            }
-        }
-
-        // Extract copper finish from the stackup items
-        for item in stackup_items.iter().skip(1) {
-            // Skip "stackup" symbol
-            if let Some(item_list) = item.as_list()
-                && item_list.len() >= 2
-                && let (Some(prop_name), Some(prop_value)) =
-                    (item_list[0].as_sym(), item_list[1].as_str())
-                && prop_name == "copper_finish"
-            {
-                copper_finish = prop_value.parse::<CopperFinish>().ok();
-                break;
+                (Some("layer"), Some(name)) => {
+                    let props = &list[2..];
+                    match name {
+                        "F.SilkS" => silk_screen_color = Self::str_prop(props, "color"),
+                        "F.Mask" | "B.Mask" if solder_mask_color.is_none() => {
+                            solder_mask_color = Self::str_prop(props, "color");
+                        }
+                        n if n.ends_with(".Cu") => {
+                            let thickness = Self::num_prop(props, "thickness")
+                                .ok_or(StackupError::MissingThickness)?;
+                            let role = copper_roles.get(n).copied().unwrap_or(match n {
+                                "F.Cu" | "B.Cu" => CopperRole::Mixed,
+                                _ => CopperRole::Power,
+                            });
+                            layers.push(Layer::Copper { thickness, role });
+                        }
+                        n if n.starts_with("dielectric ") => {
+                            let thickness = Self::num_prop(props, "thickness")
+                                .ok_or(StackupError::MissingThickness)?;
+                            let material = Self::str_prop(props, "material")
+                                .unwrap_or_else(|| "FR4".to_string());
+                            let form = match Self::str_prop(props, "type").as_deref() {
+                                Some("prepreg") => DielectricForm::Prepreg,
+                                _ => DielectricForm::Core,
+                            };
+                            if let (Some(er), Some(tan_d)) = (
+                                Self::num_prop(props, "epsilon_r"),
+                                Self::num_prop(props, "loss_tangent"),
+                            ) && !materials
+                                .iter()
+                                .any(|m| m.name.as_deref() == Some(material.as_str()))
+                            {
+                                materials.push(Material {
+                                    name: Some(material.clone()),
+                                    vendor: None,
+                                    relative_permittivity: Some(er),
+                                    loss_tangent: Some(tan_d),
+                                    reference_frequency: None,
+                                });
+                            }
+                            layers.push(Layer::Dielectric {
+                                thickness,
+                                material,
+                                form,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
             }
         }
 
         Ok(Self {
-            materials: if materials.is_empty() {
-                None
-            } else {
-                Some(materials)
-            },
+            materials: (!materials.is_empty()).then_some(materials),
             silk_screen_color,
             solder_mask_color,
-            layers: if layers.is_empty() {
-                None
-            } else {
-                Some(layers)
-            },
+            layers: (!layers.is_empty()).then_some(layers),
             copper_finish,
         })
     }
 
-    // Helper methods for extracting properties from S-expressions
-    fn extract_string_prop(props: &[Sexpr], key: &str) -> Option<String> {
+    fn find_prop<'a>(props: &'a [Sexpr], key: &str) -> Option<&'a Sexpr> {
         props.iter().find_map(|prop| {
             let list = prop.as_list()?;
-            (list.len() >= 2 && list[0].as_sym() == Some(key))
-                .then(|| list[1].as_str().map(String::from))
-                .flatten()
+            (list.len() >= 2 && list[0].as_sym() == Some(key)).then_some(&list[1])
         })
     }
 
-    fn extract_numeric_prop(props: &[Sexpr], key: &str) -> Option<f64> {
-        props.iter().find_map(|prop| {
-            let list = prop.as_list()?;
-            (list.len() >= 2 && list[0].as_sym() == Some(key))
-                .then(|| {
-                    list[1]
-                        .as_float()
-                        .or_else(|| list[1].as_int().map(|i| i as f64))
-                })
-                .flatten()
-        })
+    fn str_prop(props: &[Sexpr], key: &str) -> Option<String> {
+        Self::find_prop(props, key)?.as_str().map(String::from)
     }
 
-    fn determine_copper_role(layer_name: &str) -> CopperRole {
-        // Default heuristic based on layer name
-        match layer_name {
-            "F.Cu" | "B.Cu" => CopperRole::Mixed, // Outer layers are typically mixed
-            _ => CopperRole::Power,               // Inner layers often power/ground
-        }
+    fn num_prop(props: &[Sexpr], key: &str) -> Option<f64> {
+        let v = Self::find_prop(props, key)?;
+        v.as_float().or_else(|| v.as_int().map(|i| i as f64))
     }
 }
 

@@ -221,27 +221,20 @@ impl<'v> StarlarkValue<'v> for EnumType {
 #[starlark_module]
 fn enum_type_methods(builder: &mut MethodsBuilder) {
     #[starlark(attribute)]
-    fn r#type(this: Value) -> starlark::Result<&'static str> {
-        // Return the string "enum" as the type name
-        let _ = this;
+    fn r#type(#[allow(unused_variables)] this: Value) -> starlark::Result<&'static str> {
         Ok("enum")
     }
 
-    fn values<'v>(this: Value<'v>, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
-        let enum_type = this
-            .downcast_ref::<EnumType>()
-            .ok_or_else(|| starlark::Error::new_other(anyhow::anyhow!("Expected EnumType")))?;
-
-        let variants: Vec<Value> = (0..enum_type.variants.len())
+    fn values<'v>(this: &EnumType, heap: Heap<'v>) -> starlark::Result<Value<'v>> {
+        let variants: Vec<Value> = (0..this.variants.len())
             .map(|i| {
                 heap.alloc(EnumValue {
-                    r#type: enum_type.clone(),
+                    r#type: this.clone(),
                     index: i as i32,
                 })
                 .to_value()
             })
             .collect();
-
         Ok(heap.alloc(AllocList(variants)).to_value())
     }
 }

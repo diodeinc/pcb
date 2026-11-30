@@ -44,8 +44,7 @@ pub(crate) fn file_globals(builder: &mut GlobalsBuilder) {
         let resolution = eval_context.resolution();
 
         let resolved_path = eval_context
-            .get_config()
-            .resolve_path(path, current_file)
+            .resolve_path_cached(path, current_file)
             .map_err(|e| anyhow::anyhow!("Failed to resolve file path '{}': {}", path, e))?;
 
         let stable_str = stable_path_string(resolution, &resolved_path);

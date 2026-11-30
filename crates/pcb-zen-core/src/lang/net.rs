@@ -1,38 +1,59 @@
-use pcb_sch::physical::PcbTypeIdDomain;
-use std::fmt;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use allocative::Allocative;
+use anyhow::anyhow;
 use mini_map::MiniFixedSortedMap as SortedMap;
-use starlark::typing::TyUserFields;
+use pcb_sch::physical::PcbTypeIdDomain;
 use starlark::{
     any::ProvidesStaticType,
+    codemap::ResolvedSpan,
     collections::SmallMap,
     environment::MethodsBuilder,
+    errors::EvalSeverity,
     eval::{Arguments, Evaluator, ParametersSpec, ParametersSpecParam},
     starlark_complex_value, starlark_module,
-    typing::{ParamIsRequired, ParamSpec, Ty, TyCallable, TyStarlarkValue, TyUser, TyUserParams},
+    typing::{
+        ParamIsRequired, ParamSpec, Ty, TyCallable, TyStarlarkValue, TyUser, TyUserFields,
+        TyUserParams,
+    },
     util::ArcStr,
     values::{
         Freeze, Heap, NoSerialize, StarlarkValue, Trace, Value,
+        none::NoneType,
         record::Field,
         starlark_value,
         typing::{TypeCompiled, TypeInstanceId, TypeMatcher, TypeMatcherDyn, TypeMatcherFactory},
     },
 };
 
-use crate::lang::evaluator_ext::EvaluatorExt;
-use crate::lang::symbol::SymbolValue;
-use crate::lang::type_conversion::{
-    try_implicit_type_conversion, try_physical_conversion_from_compiled_type,
-    try_physical_conversion_from_default,
+use crate::{
+    Diagnostic,
+    lang::{
+        context::ContextValue,
+        evaluator_ext::EvaluatorExt,
+        symbol::SymbolValue,
+        type_conversion::{
+            try_implicit_type_conversion, try_physical_conversion_from_compiled_type,
+            try_physical_conversion_from_default,
+        },
+        validation::validate_identifier_name,
+    },
 };
 
-use super::context::ContextValue;
-use super::validation::validate_identifier_name;
-
 pub type NetId = u64;
+
+static NEXT_NET_ID: AtomicU64 = AtomicU64::new(1);
+
+pub fn generate_net_id() -> NetId {
+    NEXT_NET_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 pub(crate) fn compatible_net_type_view<'a>(actual: &str, expected: &'a str) -> Option<&'a str> {
     (actual != expected && expected == "Net").then_some(expected)
@@ -41,44 +62,17 @@ pub(crate) fn compatible_net_type_view<'a>(actual: &str, expected: &'a str) -> O
 pub(crate) fn net_type_name_from_value<'v>(value: Value<'v>) -> Option<&'v str> {
     value
         .downcast_ref::<NetValue<'v>>()
-        .map(|net| net.net_type_name())
+        .map(NetValue::net_type_name)
 }
 
-pub(crate) fn net_matches_type_name(value: Value<'_>, expected_type_name: &str) -> Option<bool> {
+pub(crate) fn net_matches_type_name(value: Value<'_>, expected: &str) -> Option<bool> {
     value
         .downcast_ref::<NetValue<'_>>()
-        .map(|net| net.is_open() || net.net_type_name() == expected_type_name)
+        .map(|net| net.is_open() || net.net_type_name() == expected)
 }
 
 pub(crate) fn net_kind_requires_name(kind: &str) -> bool {
     kind != "NotConnected"
-}
-
-#[cfg(test)]
-mod net_type_view_tests {
-    use super::compatible_net_type_view;
-
-    #[test]
-    fn compatible_net_type_view_is_not_canonical_promotion() {
-        for (actual, expected, view) in [
-            ("Power", "Net", Some("Net")),
-            ("Ground", "Net", Some("Net")),
-            ("Power", "Power", None),
-            ("Net", "Power", None),
-            ("Ground", "Power", None),
-        ] {
-            assert_eq!(compatible_net_type_view(actual, expected), view);
-        }
-    }
-}
-
-/// Global atomic counter for net IDs. Must be global (not thread-local) to ensure
-/// unique IDs across all threads when using parallel evaluation (rayon).
-static NEXT_NET_ID: AtomicU64 = AtomicU64::new(1);
-
-/// Generate a new unique net ID using the global atomic counter.
-pub fn generate_net_id() -> NetId {
-    NEXT_NET_ID.fetch_add(1, Ordering::Relaxed)
 }
 
 fn builtin_optional_net_fields(type_name: &str) -> &'static [&'static str] {
@@ -87,18 +81,6 @@ fn builtin_optional_net_fields(type_name: &str) -> &'static [&'static str] {
         "Power" => &["voltage"],
         _ => &[],
     }
-}
-
-fn is_builtin_optional_net_field(type_name: &str, field_name: &str) -> bool {
-    builtin_optional_net_fields(type_name).contains(&field_name)
-}
-
-fn is_unset_builtin_optional_net_field<'v>(
-    type_name: &str,
-    field_name: &str,
-    value: Value<'v>,
-) -> bool {
-    value.is_none() && is_builtin_optional_net_field(type_name, field_name)
 }
 
 #[derive(
@@ -126,7 +108,6 @@ impl ConnectionIntent {
     fn is_connected(&self) -> bool {
         *self == Self::Connected
     }
-
     fn is_open(&self) -> bool {
         *self == Self::Open
     }
@@ -135,19 +116,13 @@ impl ConnectionIntent {
 #[derive(Clone, PartialEq, Eq, ProvidesStaticType, Allocative, Trace, Freeze, serde::Serialize)]
 #[repr(C)]
 pub struct NetValue<'v> {
-    /// The globally unique identifier for this net
     pub(crate) net_id: NetId,
-    /// The source-level name for this net, or empty while awaiting assignment inference.
     pub(crate) name: String,
-    /// The explicit constructor-provided leaf name used when cloning templates.
     #[serde(skip, default)]
     pub(crate) template_name: Option<String>,
-    /// The explicit constructor-provided source name, if any.
     pub original_name: Option<String>,
-    /// Whether this net may adopt an assigned variable name after construction.
     #[serde(skip, default)]
     pub(crate) assignment_inferable: bool,
-    /// Whether this net value has been bound to a variable.
     #[serde(skip, default)]
     #[freeze(identity)]
     #[trace(unsafe_ignore)]
@@ -158,85 +133,72 @@ pub struct NetValue<'v> {
     #[trace(unsafe_ignore)]
     #[allocative(skip)]
     pub(crate) inferred_name: OnceLock<String>,
-    /// Source file path where this net was created.
     #[serde(skip, default)]
     pub(crate) declaration_path: String,
-    /// Source span where this net was created.
     #[serde(skip, default)]
     #[freeze(identity)]
     #[trace(unsafe_ignore)]
     #[allocative(skip)]
-    pub(crate) declaration_span: Option<starlark::codemap::ResolvedSpan>,
-    /// The type name (e.g., "Net", "Power", "Ground")
+    pub(crate) declaration_span: Option<ResolvedSpan>,
     pub(crate) type_name: String,
-    /// Whether this net is intended to be connected or intentionally left open.
     #[serde(default, skip_serializing_if = "ConnectionIntent::is_connected")]
     pub(crate) connection_intent: ConnectionIntent,
-    /// Properties (including symbol, voltage, impedance, etc. if provided)
     pub(crate) properties: SmallMap<String, Value<'v>>,
 }
 
 starlark_complex_value!(pub NetValue);
 
-impl<'v> std::fmt::Debug for NetValue<'v> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // Use "Net" as struct name for backwards compatibility with old snapshots
+impl<'v> fmt::Debug for NetValue<'v> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut debug = f.debug_struct("Net");
-        debug.field("name", &self.resolved_name());
-        // Use "id" as field name for backwards compatibility
-        debug.field("id", &"<ID>"); // Normalize ID for stable snapshots
-
-        // Sort properties for deterministic output
+        debug.field("name", &self.name()).field("id", &"<ID>");
         if !self.properties.is_empty() {
-            let mut props: Vec<_> = self.properties.iter().collect();
-            props.sort_by_key(|(k, _)| k.as_str());
-            let props_map: std::collections::BTreeMap<_, _> =
-                props.into_iter().map(|(k, v)| (k.as_str(), v)).collect();
-            debug.field("properties", &props_map);
+            let props: BTreeMap<_, _> = self
+                .properties
+                .iter()
+                .map(|(k, v)| (k.as_str(), v))
+                .collect();
+            debug.field("properties", &props);
         }
-
         debug.finish()
+    }
+}
+
+impl<'v> fmt::Display for NetValue<'v> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
     }
 }
 
 #[starlark_value(type = "Net", methods = builtin_net_methods)]
 impl<'v> StarlarkValue<'v> for NetValue<'v> {
-    fn get_attr(this: &Self, attribute: &str, heap: Heap<'v>) -> Option<Value<'v>> {
-        match attribute {
-            "NET" => Some(this.with_net_type("Net", heap)),
-            _ => this
-                .properties
-                .get(attribute)
-                .map(|v| v.to_value())
-                .or_else(|| {
-                    this.is_builtin_optional_attr(attribute)
-                        .then(|| heap.alloc(starlark::values::none::NoneType).to_value())
-                }),
+    fn get_attr(this: &Self, attr: &str, heap: Heap<'v>) -> Option<Value<'v>> {
+        if attr == "NET" {
+            return Some(this.with_net_type("Net", heap));
         }
+        this.properties.get(attr).copied().or_else(|| {
+            builtin_optional_net_fields(&this.type_name)
+                .contains(&attr)
+                .then(|| heap.alloc(NoneType).to_value())
+        })
     }
 
-    fn has_attr(this: &Self, attribute: &str, _heap: Heap<'v>) -> bool {
-        attribute == "NET"
-            || this.properties.contains_key(attribute)
-            || this.is_builtin_optional_attr(attribute)
+    fn has_attr(this: &Self, attr: &str, _heap: Heap<'v>) -> bool {
+        attr == "NET"
+            || this.properties.contains_key(attr)
+            || builtin_optional_net_fields(&this.type_name).contains(&attr)
     }
 
     fn dir_attr(this: &Self) -> Vec<String> {
         let mut attrs: Vec<String> = this.properties.keys().cloned().collect();
-        if !attrs.iter().any(|existing| existing == "NET") {
-            attrs.push("NET".to_string());
-        }
-        for attr in this.builtin_optional_attrs() {
-            if !attrs.iter().any(|existing| existing == attr) {
+        for attr in std::iter::once("NET")
+            .chain(builtin_optional_net_fields(&this.type_name).iter().copied())
+        {
+            if !attrs.iter().any(|a| a == attr) {
                 attrs.push(attr.to_string());
             }
         }
-        attrs.extend(vec![
-            "name".to_string(),
-            "net_id".to_string(),
-            "original_name".to_string(),
-            "type".to_string(),
-        ]);
+        attrs.extend(["name", "net_id", "original_name", "type"].map(str::to_string));
         attrs
     }
 
@@ -250,93 +212,7 @@ impl<'v> StarlarkValue<'v> for NetValue<'v> {
     }
 }
 
-impl<'v> std::fmt::Display for NetValue<'v> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.name())
-    }
-}
-
 impl<'v> NetValue<'v> {
-    fn is_builtin_optional_attr(&self, attribute: &str) -> bool {
-        is_builtin_optional_net_field(&self.type_name, attribute)
-    }
-
-    fn builtin_optional_attrs(&self) -> &'static [&'static str] {
-        builtin_optional_net_fields(&self.type_name)
-    }
-
-    fn resolved_name(&self) -> &str {
-        self.inferred_name
-            .get()
-            .map_or(&self.name, |name| name.as_str())
-    }
-
-    fn resolved_original_name_opt(&self) -> Option<&str> {
-        self.original_name.as_deref()
-    }
-
-    fn clone_once_lock<T: Clone>(value: &OnceLock<T>) -> OnceLock<T> {
-        let cloned = OnceLock::new();
-        if let Some(value) = value.get() {
-            let _ignore = cloned.set(value.clone());
-        }
-        cloned
-    }
-}
-
-impl<'v> NetValue<'v> {
-    fn clone_with(&self, heap: Heap<'v>, edit: impl FnOnce(&mut NetValue<'v>)) -> Value<'v> {
-        let mut net = NetValue {
-            net_id: self.net_id,
-            name: self.name().to_owned(),
-            template_name: self.template_name.clone(),
-            original_name: self.original_name_opt().map(str::to_owned),
-            assignment_inferable: self.assignment_inferable,
-            was_bound: Self::clone_once_lock(&self.was_bound),
-            inferred_name: Self::clone_once_lock(&self.inferred_name),
-            declaration_path: self.declaration_path.clone(),
-            declaration_span: self.declaration_span,
-            type_name: self.type_name.clone(),
-            connection_intent: self.connection_intent,
-            properties: self
-                .properties
-                .iter()
-                .map(|(k, v)| (k.clone(), v.to_value()))
-                .collect(),
-        };
-        edit(&mut net);
-        heap.alloc(net).to_value()
-    }
-
-    pub(crate) fn mark_bound(&self) {
-        let _ignore = self.was_bound.set(());
-    }
-
-    pub(crate) fn cloned_bound_marker(&self) -> OnceLock<()> {
-        Self::clone_once_lock(&self.was_bound)
-    }
-
-    pub fn infer_assignment_name(
-        &self,
-        inferred_name: &str,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Result<()> {
-        if !self.assignment_inferable {
-            return Ok(());
-        }
-
-        let final_name = if let Some(ctx) = eval.context_value() {
-            ctx.infer_net_name(self.net_id, inferred_name)?
-        } else {
-            inferred_name.to_owned()
-        };
-
-        let _ignore = self.inferred_name.set(final_name.clone());
-
-        Ok(())
-    }
-
-    /// Create a new NetValue
     pub fn new(net_id: NetId, name: String, properties: SmallMap<String, Value<'v>>) -> Self {
         Self {
             net_id,
@@ -354,33 +230,37 @@ impl<'v> NetValue<'v> {
         }
     }
 
-    /// Returns the instance name of this net
-    pub fn name(&self) -> &str {
-        self.resolved_name()
+    fn clone_with(&self, heap: Heap<'v>, edit: impl FnOnce(&mut NetValue<'v>)) -> Value<'v> {
+        let mut net = self.clone();
+        net.name = self.name().to_owned();
+        edit(&mut net);
+        heap.alloc(net).to_value()
     }
 
-    /// Returns the net ID (backwards compatible alias for net_id)
+    pub(crate) fn mark_bound(&self) {
+        let _ = self.was_bound.set(());
+    }
+    pub(crate) fn cloned_bound_marker(&self) -> OnceLock<()> {
+        self.was_bound.clone()
+    }
+    pub fn name(&self) -> &str {
+        self.inferred_name.get().map_or(&self.name, String::as_str)
+    }
     pub fn id(&self) -> NetId {
         self.net_id
     }
-
-    /// Returns the net ID
     pub fn net_id(&self) -> NetId {
         self.net_id
     }
-
-    /// Returns the original requested name, falling back to the final name if no original was stored
     pub fn original_name(&self) -> &str {
-        self.resolved_original_name_opt()
-            .unwrap_or_else(|| self.name())
+        self.original_name.as_deref().unwrap_or_else(|| self.name())
     }
-
-    /// Returns the type name of this net
+    pub fn original_name_opt(&self) -> Option<&str> {
+        self.original_name.as_deref()
+    }
     pub fn net_type_name(&self) -> &str {
         &self.type_name
     }
-
-    /// Returns the serialized/netlist kind for this net.
     pub fn net_kind_name(&self) -> &str {
         if self.connection_intent.is_open() {
             "NotConnected"
@@ -388,82 +268,70 @@ impl<'v> NetValue<'v> {
             &self.type_name
         }
     }
-
     pub(crate) fn is_open(&self) -> bool {
         self.connection_intent.is_open()
     }
-
-    /// Return the properties map of this net instance.
     pub fn properties(&self) -> &SmallMap<String, Value<'v>> {
         &self.properties
     }
-
     pub fn declaration_path(&self) -> Option<&str> {
         (!self.declaration_path.is_empty()).then_some(self.declaration_path.as_str())
     }
-
-    pub fn declaration_span(&self) -> Option<starlark::codemap::ResolvedSpan> {
+    pub fn declaration_span(&self) -> Option<ResolvedSpan> {
         self.declaration_span
     }
-
-    /// Return the explicit constructor-provided source name, if any.
-    pub fn original_name_opt(&self) -> Option<&str> {
-        self.resolved_original_name_opt()
-    }
-
     pub(crate) fn template_name_opt(&self) -> Option<&str> {
         self.template_name.as_deref()
     }
-
     pub(crate) fn was_bound(&self) -> bool {
         self.was_bound.get().is_some()
     }
-
-    pub(crate) fn is_external_reference(&self) -> bool {
-        self.was_bound()
-    }
-
     pub(crate) fn is_template_owned(&self) -> bool {
         !self.was_bound()
     }
-
     pub(crate) fn skips_implicit_checks(&self) -> bool {
-        self.is_external_reference()
+        self.was_bound()
     }
 
-    /// Create a new net with the same fields but a fresh net ID.
-    /// This avoids deep copying - properties are shared via Value references.
+    pub fn infer_assignment_name(
+        &self,
+        inferred_name: &str,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<()> {
+        if !self.assignment_inferable {
+            return Ok(());
+        }
+        let final_name = match eval.context_value() {
+            Some(ctx) => ctx.infer_net_name(self.net_id, inferred_name)?,
+            None => inferred_name.to_owned(),
+        };
+        let _ = self.inferred_name.set(final_name);
+        Ok(())
+    }
+
     pub fn with_new_id(&self, heap: Heap<'v>) -> Value<'v> {
-        self.clone_with(heap, |net| net.net_id = generate_net_id())
+        self.clone_with(heap, |n| n.net_id = generate_net_id())
     }
-
-    /// Create a typed compatibility view with the same identity and properties.
     pub fn with_net_type(&self, new_type_name: &str, heap: Heap<'v>) -> Value<'v> {
-        self.clone_with(heap, |net| net.type_name = new_type_name.to_string())
+        self.clone_with(heap, |n| n.type_name = new_type_name.to_string())
     }
-
-    /// Create a view with the same identity and one additional property.
     pub(crate) fn with_property(&self, key: &str, value: Value<'v>, heap: Heap<'v>) -> Value<'v> {
-        self.clone_with(heap, |net| {
-            net.properties.insert(key.to_owned(), value);
+        self.clone_with(heap, |n| {
+            n.properties.insert(key.to_owned(), value);
         })
     }
-
-    /// Materialize this net on the current heap without changing its type or intent.
     pub fn to_current_heap(&self, heap: Heap<'v>) -> Value<'v> {
         self.clone_with(heap, |_| {})
     }
-
-    /// Create a new net with identical runtime identity but updated declaration metadata.
     pub fn with_declaration_site(
         &self,
         declaration_path: impl Into<String>,
-        declaration_span: Option<starlark::codemap::ResolvedSpan>,
+        declaration_span: Option<ResolvedSpan>,
         heap: Heap<'v>,
     ) -> Value<'v> {
-        self.clone_with(heap, |net| {
-            net.declaration_path = declaration_path.into();
-            net.declaration_span = declaration_span;
+        self.clone_with(heap, |n| {
+            n.declaration_path = declaration_path.into();
+            n.declaration_span = declaration_span;
         })
     }
 }
@@ -474,206 +342,99 @@ fn builtin_net_methods(methods: &mut MethodsBuilder) {
     fn name<'v>(this: &NetValue<'v>) -> starlark::Result<String> {
         Ok(this.name().to_string())
     }
-
     #[starlark(attribute)]
     fn net_id<'v>(this: &NetValue<'v>) -> starlark::Result<i64> {
         Ok(this.net_id() as i64)
     }
-
     #[starlark(attribute)]
     fn original_name<'v>(this: &NetValue<'v>) -> starlark::Result<String> {
         Ok(this.original_name().to_string())
     }
-
     #[starlark(attribute)]
     fn r#type<'v>(this: &NetValue<'v>) -> starlark::Result<String> {
         Ok(this.net_type_name().to_string())
     }
 }
 
+fn warn_not_connected_name_ignored(
+    eval: &Evaluator<'_, '_, '_>,
+    path: &str,
+    span: Option<ResolvedSpan>,
+) {
+    eval.add_diagnostic(
+        Diagnostic::categorized(
+            path,
+            "NotConnected does not support names; name ignored",
+            "net.not_connected_name_ignored",
+            EvalSeverity::Warning,
+        )
+        .with_span(span),
+    );
+}
+
 pub(crate) fn instantiate_not_connected<'v>(
     args: &Arguments<'v, '_>,
     eval: &mut Evaluator<'v, '_, '_>,
 ) -> starlark::Result<Value<'v>> {
-    let mut ignored_name = None;
-    let positional_values: Vec<Value<'v>> = args.positions(eval.heap())?.collect();
-    match positional_values.as_slice() {
+    let mut ignored_name = false;
+    let pos: Vec<Value<'v>> = args.positions(eval.heap())?.collect();
+    match pos.as_slice() {
         [] => {}
-        [value] => {
-            ignored_name = Some(value.unpack_str().ok_or_else(|| {
-                starlark::Error::new_other(anyhow::anyhow!(
+        [v] => {
+            v.unpack_str().ok_or_else(|| {
+                anyhow!(
                     "NotConnected() expects an optional name string, got {}",
-                    value.get_type()
-                ))
-            })?);
+                    v.get_type()
+                )
+            })?;
+            ignored_name = true;
         }
-        _ => {
-            return Err(starlark::Error::new_other(anyhow::anyhow!(
-                "NotConnected() accepts at most one positional argument"
-            )));
-        }
+        _ => return Err(anyhow!("NotConnected() accepts at most one positional argument").into()),
     }
-
-    for (arg_name, value) in args.names_map()? {
-        match arg_name.as_str() {
+    for (k, v) in args.names_map()? {
+        match k.as_str() {
             "name" => {
-                ignored_name = Some(value.unpack_str().ok_or_else(|| {
-                    starlark::Error::new_other(anyhow::anyhow!(
-                        "NotConnected() `name` must be string, got {}",
-                        value.get_type()
-                    ))
-                })?);
+                v.unpack_str().ok_or_else(|| {
+                    anyhow!("NotConnected() `name` must be string, got {}", v.get_type())
+                })?;
+                ignored_name = true;
             }
             other => {
-                return Err(starlark::Error::new_other(anyhow::anyhow!(
-                    "NotConnected() got unexpected named argument `{other}`"
-                )));
+                return Err(
+                    anyhow!("NotConnected() got unexpected named argument `{other}`").into(),
+                );
             }
         }
     }
 
     let (declaration_path, declaration_span) = eval
         .call_stack_top_location()
-        .map(|loc| (loc.file.filename().to_string(), Some(loc.resolve_span())))
+        .map(|l| (l.file.filename().to_string(), Some(l.resolve_span())))
         .unwrap_or_else(|| (eval.source_path().unwrap_or_default(), None));
-
-    if ignored_name.is_some() {
-        eval.add_diagnostic(
-            crate::Diagnostic::categorized(
-                &declaration_path,
-                "NotConnected does not support names; name ignored",
-                "net.not_connected_name_ignored",
-                starlark::errors::EvalSeverity::Warning,
-            )
-            .with_span(declaration_span),
-        );
+    if ignored_name {
+        warn_not_connected_name_ignored(eval, &declaration_path, declaration_span);
     }
 
-    Ok(eval
-        .heap()
-        .alloc(NetValue {
-            net_id: generate_net_id(),
-            name: String::new(),
-            template_name: None,
-            original_name: None,
-            assignment_inferable: false,
-            was_bound: OnceLock::new(),
-            inferred_name: OnceLock::new(),
-            declaration_path,
-            declaration_span,
-            type_name: "Net".to_string(),
-            connection_intent: ConnectionIntent::Open,
-            properties: SmallMap::new(),
-        })
-        .to_value())
+    let mut net = NetValue::new(generate_net_id(), String::new(), SmallMap::new());
+    net.declaration_path = declaration_path;
+    net.declaration_span = declaration_span;
+    net.connection_intent = ConnectionIntent::Open;
+    Ok(eval.heap().alloc(net).to_value())
 }
 
-/// A callable type constructor for creating typed nets
-///
-/// Created by `builtin.net_type(name)`, e.g.:
-/// - `Net = builtin.net_type("Net")`
-/// - `Power = builtin.net_type("Power")`
-/// - `Ground = builtin.net_type("Ground")`
 #[derive(Clone, Debug, Trace, Freeze, ProvidesStaticType, Allocative, NoSerialize)]
 #[repr(C)]
 pub struct NetType<'v> {
-    /// The type name (e.g., "Net", "Power", "Ground")
     pub(crate) type_name: String,
-    /// Field specifications: field name -> field spec value (Field or type constructor)
-    /// Types are validated at net type definition time, re-compiled at net instantiation time
     pub(crate) fields: SmallMap<String, Value<'v>>,
+    param_spec: ParametersSpec<Value<'v>>,
 }
 
 starlark_complex_value!(pub NetType);
 
-impl<'v> NetType<'v> {
-    /// Returns the instance type name (e.g., "Net", "Power", "Ground")
-    fn instance_ty_name(&self) -> String {
-        self.type_name.to_string()
-    }
-
-    /// Returns the callable type name (e.g., "NetType", "PowerType", "GroundType")
-    fn ty_name(&self) -> String {
-        format!("{}Type", self.type_name)
-    }
-
-    fn eval_type_ty(&self) -> Option<Ty> {
-        let id = self.type_instance_id(PcbTypeIdDomain::Net);
-
-        // Build known fields from self.fields
-        // TODO(type-hints): Extract proper Ty from field specs instead of Ty::any()
-        let known_fields: SortedMap<String, Ty> = self
-            .fields
-            .keys()
-            .map(|field_name| (field_name.clone(), Ty::any()))
-            .collect();
-
-        Some(Ty::custom(
-            TyUser::new(
-                self.instance_ty_name(),
-                TyStarlarkValue::new::<NetValue>(),
-                id,
-                TyUserParams {
-                    matcher: Some(TypeMatcherFactory::new(NetTypeMatcher {
-                        type_name: self.type_name.clone(),
-                    })),
-                    fields: TyUserFields {
-                        known: known_fields,
-                        unknown: false,
-                    },
-                    ..TyUserParams::default()
-                },
-            )
-            .ok()?,
-        ))
-    }
-}
-
 impl<'v> fmt::Display for NetType<'v> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.instance_ty_name())
-    }
-}
-
-impl<'v> NetType<'v> {
-    /// Create a new NetType with the given type name and field specifications
-    pub fn new(
-        type_name: String,
-        kwargs: SmallMap<String, Value<'v>>,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Result<NetType<'v>> {
-        let mut fields = SmallMap::new();
-
-        // Process each field parameter and validate types
-        for (field_name, field_value) in kwargs {
-            // Reserved field name
-            if field_name == "name" {
-                return Err(starlark::Error::new_other(anyhow::anyhow!(
-                    "Field name 'name' is reserved (conflicts with implicit name parameter)"
-                )));
-            }
-
-            // Validate the field spec by compiling its type - this fails early if invalid
-            // This handles field(), direct types (str/int), and custom types (Enum/PhysicalValue) uniformly
-            let type_compiled_result =
-                if let Some(field_gen) = field_value.downcast_ref::<Field<'v>>() {
-                    Ok(field_gen.typ)
-                } else {
-                    TypeCompiled::new(field_value, eval.heap())
-                };
-
-            type_compiled_result.map_err(|e| {
-                starlark::Error::new_other(anyhow::anyhow!(
-                    "Invalid type spec for field '{}': {}",
-                    field_name,
-                    e
-                ))
-            })?;
-
-            fields.insert(field_name, field_value);
-        }
-
-        Ok(NetType { type_name, fields })
+        f.write_str(&self.type_name)
     }
 }
 
@@ -691,6 +452,94 @@ pub(crate) struct NetInstantiateOptions {
 }
 
 impl<'v> NetType<'v> {
+    pub fn new(
+        type_name: String,
+        kwargs: SmallMap<String, Value<'v>>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<NetType<'v>> {
+        let mut fields = SmallMap::new();
+        for (field_name, field_value) in kwargs {
+            if field_name == "name" {
+                return Err(anyhow!(
+                    "Field name 'name' is reserved (conflicts with implicit name parameter)"
+                )
+                .into());
+            }
+            compile_field_type(field_value, eval.heap())
+                .map_err(|e| anyhow!("Invalid type spec for field '{field_name}': {e}"))?;
+            fields.insert(field_name, field_value);
+        }
+
+        let mut named = Vec::with_capacity(2 + fields.len());
+        named.push(("name", ParametersSpecParam::Optional));
+        named.push(("__register", ParametersSpecParam::Optional));
+        named.extend(
+            fields
+                .keys()
+                .map(|k| (k.as_str(), ParametersSpecParam::Optional)),
+        );
+        let param_spec = ParametersSpec::new_parts(
+            &type_name,
+            [("value", ParametersSpecParam::Optional)],
+            [],
+            false,
+            named,
+            false,
+        );
+        Ok(NetType {
+            type_name,
+            fields,
+            param_spec,
+        })
+    }
+
+    fn ty_name(&self) -> String {
+        format!("{}Type", self.type_name)
+    }
+
+    fn type_instance_id(&self, domain: PcbTypeIdDomain) -> TypeInstanceId {
+        let mut field_names: Vec<&str> = self.fields.keys().map(String::as_str).collect();
+        field_names.sort();
+        TypeInstanceId::from_identity(domain, &(self.type_name.as_str(), field_names))
+    }
+
+    fn eval_type_ty(&self) -> Option<Ty> {
+        let known: SortedMap<String, Ty> =
+            self.fields.keys().map(|k| (k.clone(), Ty::any())).collect();
+        Some(Ty::custom(
+            TyUser::new(
+                self.type_name.clone(),
+                TyStarlarkValue::new::<NetValue>(),
+                self.type_instance_id(PcbTypeIdDomain::Net),
+                TyUserParams {
+                    matcher: Some(TypeMatcherFactory::new(NetTypeMatcher {
+                        type_name: self.type_name.clone(),
+                    })),
+                    fields: TyUserFields {
+                        known,
+                        unknown: false,
+                    },
+                    ..TyUserParams::default()
+                },
+            )
+            .ok()?,
+        ))
+    }
+
+    fn param_spec(&self) -> ParamSpec {
+        let mut named = vec![
+            (ArcStr::from("NET"), ParamIsRequired::No, Ty::any()),
+            (ArcStr::from("name"), ParamIsRequired::No, Ty::string()),
+        ];
+        named.extend(
+            self.fields
+                .keys()
+                .map(|k| (ArcStr::from(k.as_str()), ParamIsRequired::No, Ty::any())),
+        );
+        ParamSpec::new_parts([(ParamIsRequired::No, Ty::any())], [], None, named, None)
+            .expect("ParamSpec creation should not fail")
+    }
+
     pub(crate) fn instantiate(
         &self,
         base_net: Option<&NetValue<'v>>,
@@ -702,114 +551,81 @@ impl<'v> NetType<'v> {
         let heap = eval.heap();
         let (declaration_path, declaration_span) = eval
             .call_stack_top_location()
-            .map(|loc| (loc.file.filename().to_string(), Some(loc.resolve_span())))
+            .map(|l| (l.file.filename().to_string(), Some(l.resolve_span())))
             .unwrap_or_else(|| (eval.source_path().unwrap_or_default(), None));
 
-        let base_intent = base_net
-            .map(|net| net.connection_intent)
-            .unwrap_or(ConnectionIntent::Connected);
         let connection_intent = match options.intent {
             NetInstantiateIntent::Connected => ConnectionIntent::Connected,
-            NetInstantiateIntent::PreserveBase => base_intent,
+            NetInstantiateIntent::PreserveBase => {
+                base_net.map_or(ConnectionIntent::Connected, |n| n.connection_intent)
+            }
         };
         let source_names_enabled = !connection_intent.is_open();
         if !source_names_enabled && explicit_name.is_some() {
-            eval.add_diagnostic(
-                crate::Diagnostic::categorized(
-                    &declaration_path,
-                    "NotConnected does not support names; name ignored",
-                    "net.not_connected_name_ignored",
-                    starlark::errors::EvalSeverity::Warning,
-                )
-                .with_span(declaration_span),
-            );
+            warn_not_connected_name_ignored(eval, &declaration_path, declaration_span);
             explicit_name = None;
         }
 
-        let source_named_base = source_names_enabled.then_some(base_net).flatten();
+        let named_base = source_names_enabled.then_some(base_net).flatten();
         let requested_name = explicit_name
             .clone()
-            .or_else(|| source_named_base.and_then(|n| n.original_name_opt().map(str::to_owned)));
+            .or_else(|| named_base.and_then(|n| n.original_name_opt().map(str::to_owned)));
         let runtime_name = requested_name
             .clone()
-            .or_else(|| source_named_base.map(|n| n.name().to_owned()));
+            .or_else(|| named_base.map(|n| n.name().to_owned()));
         let assignment_inferable = options.assignment_inferable && source_names_enabled;
-        let template_name = if assignment_inferable {
-            None
-        } else {
-            explicit_name.clone()
-        };
-
         if let Some(ref n) = requested_name {
             validate_identifier_name(n, "Net name")?;
         }
 
-        let (template_name, original_name, mut properties, net_id) =
-            if let Some(base_net) = base_net {
-                (
-                    source_named_base.and_then(|n| n.template_name_opt().map(str::to_owned)),
-                    requested_name,
-                    base_net.properties.clone(),
-                    base_net.net_id,
-                )
-            } else {
-                (
-                    template_name,
-                    requested_name,
-                    SmallMap::new(),
-                    generate_net_id(),
-                )
-            };
+        let (template_name, mut properties, net_id) = match base_net {
+            Some(base) => (
+                named_base.and_then(|n| n.template_name_opt().map(str::to_owned)),
+                base.properties.clone(),
+                base.net_id,
+            ),
+            None => (
+                (!assignment_inferable).then_some(explicit_name).flatten(),
+                SmallMap::new(),
+                generate_net_id(),
+            ),
+        };
 
-        for (field_name, field_spec) in &self.fields {
-            let provided_value = field_values.get(field_name).copied();
-            let result = validate_field(field_name, field_spec.to_value(), provided_value, eval)?;
-
-            if let Some(field_value) = result {
-                match (
-                    is_unset_builtin_optional_net_field(&self.type_name, field_name, field_value),
-                    provided_value.is_some(),
-                ) {
-                    // Preserve inherited built-in values when the field was omitted.
-                    (true, false) => {}
-                    // But let an explicit `field=None` clear any inherited value.
-                    (true, true) => {
-                        properties.shift_remove(field_name.as_str());
-                    }
-                    (false, _) => {
-                        properties.insert(field_name.clone(), field_value);
-                    }
+        for (field_name, &field_spec) in &self.fields {
+            let provided = field_values.get(field_name).copied();
+            if let Some(val) = validate_field(field_name, field_spec, provided, eval)? {
+                let unset_builtin = val.is_none()
+                    && builtin_optional_net_fields(&self.type_name).contains(&field_name.as_str());
+                if unset_builtin && provided.is_some() {
+                    properties.shift_remove(field_name.as_str());
+                } else if !unset_builtin {
+                    properties.insert(field_name.clone(), val);
                 }
             }
         }
 
-        if let Some(symbol_val) = properties.get("symbol")
-            && let Some(sym) = symbol_val.downcast_ref::<SymbolValue>()
+        if let Some(sym) = properties
+            .get("symbol")
+            .and_then(|v| v.downcast_ref::<SymbolValue>())
         {
-            if let Some(name) = sym.name() {
-                properties.insert("symbol_name".to_string(), heap.alloc(name).to_value());
+            for (k, v) in [
+                ("symbol_name", sym.name()),
+                ("symbol_path", sym.source_uri()),
+                ("__symbol_value", sym.raw_sexp()),
+            ] {
+                if let Some(v) = v {
+                    properties.insert(k.to_string(), heap.alloc(v).to_value());
+                }
             }
-            if let Some(path) = sym.source_uri() {
-                properties.insert("symbol_path".to_string(), heap.alloc(path).to_value());
-            }
-            if let Some(version) = sym.source_format_version() {
+            if let Some(ver) = sym.source_format_version() {
                 properties.insert(
                     pcb_sch::ATTR_SYMBOL_FORMAT_VERSION.to_string(),
-                    heap.alloc(version).to_value(),
-                );
-            }
-            if let Some(raw_sexp) = sym.raw_sexp() {
-                properties.insert(
-                    "__symbol_value".to_string(),
-                    heap.alloc(raw_sexp).to_value(),
+                    heap.alloc(ver).to_value(),
                 );
             }
         }
 
         let net_name = runtime_name.unwrap_or_default();
-        let was_bound = base_net
-            .map(|net| net.cloned_bound_marker())
-            .unwrap_or_default();
         let final_name = if options.should_register {
             eval.module()
                 .extra_value()
@@ -823,10 +639,10 @@ impl<'v> NetType<'v> {
                     ctx.register_net(net_id, &net_name, assignment_inferable, kind)
                 })
                 .transpose()
-                .map_err(|e| anyhow::anyhow!(e.to_string()))?
+                .map_err(|e| anyhow!("{e}"))?
                 .unwrap_or_else(|| net_name.clone())
         } else {
-            net_name.clone()
+            net_name
         };
 
         Ok(heap
@@ -834,9 +650,11 @@ impl<'v> NetType<'v> {
                 net_id,
                 name: final_name,
                 template_name,
-                original_name,
+                original_name: requested_name,
                 assignment_inferable,
-                was_bound,
+                was_bound: base_net
+                    .map(NetValue::cloned_bound_marker)
+                    .unwrap_or_default(),
                 inferred_name: OnceLock::new(),
                 declaration_path,
                 declaration_span,
@@ -846,145 +664,51 @@ impl<'v> NetType<'v> {
             })
             .to_value())
     }
-
-    /// Get the unique TypeInstanceId for this NetType based on structural equivalence.
-    /// Net types with identical type_name AND field names share the same TypeInstanceId.
-    fn type_instance_id(&self, domain: PcbTypeIdDomain) -> TypeInstanceId {
-        // Field names only (not types, for backward compat), sorted for structural equivalence.
-        let mut field_names: Vec<&str> = self.fields.keys().map(String::as_str).collect();
-        field_names.sort();
-        TypeInstanceId::from_identity(domain, &(self.type_name.as_str(), field_names))
-    }
-
-    /// Returns the parameter specification for this type's constructor
-    fn param_spec(&self) -> ParamSpec {
-        let mut named_params = vec![
-            (ArcStr::from("NET"), ParamIsRequired::No, Ty::any()),
-            (ArcStr::from("name"), ParamIsRequired::No, Ty::string()),
-        ];
-
-        // Add all field parameters as optional named-only
-        // TODO(type-hints): Extract Ty from field specs for better LSP hints. Currently Ty::any().
-        for field_name in self.fields.keys() {
-            named_params.push((
-                ArcStr::from(field_name.as_str()),
-                ParamIsRequired::No,
-                Ty::any(),
-            ));
-        }
-
-        ParamSpec::new_parts(
-            [(ParamIsRequired::No, Ty::any())], // positional-only - accepts string or NetValue
-            [],                                 // pos_or_named
-            None,                               // *args
-            named_params,                       // keyword-only (NET, name + fields)
-            None,                               // **kwargs
-        )
-        .expect("ParamSpec creation should not fail")
-    }
-
-    /// Returns the runtime parameter specification for parsing arguments
-    fn parameters_spec(&self) -> ParametersSpec<Value<'v>> {
-        let mut named_params = vec![
-            ("name", ParametersSpecParam::Optional),
-            ("__register", ParametersSpecParam::Optional),
-        ];
-
-        for field_name in self.fields.keys() {
-            named_params.push((field_name.as_str(), ParametersSpecParam::Optional));
-        }
-
-        ParametersSpec::new_parts(
-            self.instance_ty_name().as_str(),
-            [("value", ParametersSpecParam::Optional)], // positional-only - accepts string or NetValue
-            [],                                         // pos_or_named (args)
-            false,
-            named_params, // named-only (name + fields + __register)
-            false,
-        )
-    }
 }
 
 fn compile_field_type<'v>(
     field_spec: Value<'v>,
     heap: Heap<'v>,
 ) -> anyhow::Result<TypeCompiled<'v>> {
-    if let Some(field_gen) = field_spec.downcast_ref::<Field<'v>>() {
-        Ok(field_gen.typ)
-    } else {
-        TypeCompiled::new(field_spec, heap)
+    match field_spec.downcast_ref::<Field<'v>>() {
+        Some(fg) => Ok(fg.typ),
+        None => TypeCompiled::new(field_spec, heap),
     }
 }
 
-/// Process a field specification: validate provided value or apply default.
-///
-/// This is the single unified function for field validation used by both
-/// builtin.net() and interface(). It handles:
-/// 1. If value provided: extract type from spec, validate against it
-/// 2. Else if field has default: use the default
-/// 3. Else: return None
 pub(crate) fn validate_field<'v>(
     field_name: &str,
     field_spec: Value<'v>,
     provided_value: Option<Value<'v>>,
     eval: &mut Evaluator<'v, '_, '_>,
 ) -> starlark::Result<Option<Value<'v>>> {
-    let heap = eval.heap();
-
-    // Try to extract default from field() spec first (before type compilation)
     let default = field_spec
         .downcast_ref::<Field<'v>>()
         .and_then(|fg| fg.default);
-
-    // Extract TypeCompiled from field spec (Field or direct type)
-    let type_compiled = compile_field_type(field_spec, heap);
-
-    let type_compiled = match type_compiled {
-        Ok(t) => t,
-        Err(_err) => {
-            // Type compilation failed. If there's a default value, use it without validation.
-            // If there's a provided value, we can't validate it, so just use it.
-            // This is needed for forward compatibility with new field types.
-            return Ok(provided_value.or(default));
-        }
+    let Some(val) = provided_value else {
+        return Ok(default);
     };
-
-    let field_type_error = |provided_val: Value<'v>| {
-        anyhow::anyhow!(
-            "Field `{}` has wrong type: expected `{}`, got value `{}` of type `{}`",
-            field_name,
-            type_compiled,
-            provided_val.to_repr(),
-            provided_val.get_type()
+    let Ok(tc) = compile_field_type(field_spec, eval.heap()) else {
+        return Ok(Some(val));
+    };
+    if tc.matches(val) {
+        return Ok(Some(val));
+    }
+    let converted = match try_implicit_type_conversion(val, field_spec, eval)? {
+        Some(c) => Some(c),
+        None => match try_physical_conversion_from_compiled_type(val, &tc, eval)? {
+            Some(c) => Some(c),
+            None => try_physical_conversion_from_default(val, default, eval)?,
+        },
+    };
+    match converted {
+        Some(c) if tc.matches(c) => Ok(Some(c)),
+        _ => Err(anyhow!(
+            "Field `{field_name}` has wrong type: expected `{tc}`, got value `{}` of type `{}`",
+            val.to_repr(),
+            val.get_type()
         )
-    };
-
-    if let Some(provided_val) = provided_value {
-        if type_compiled.matches(provided_val) {
-            Ok(Some(provided_val))
-        } else {
-            let converted = match try_implicit_type_conversion(provided_val, field_spec, eval)? {
-                Some(converted) => Some(converted),
-                None => {
-                    match try_physical_conversion_from_compiled_type(
-                        provided_val,
-                        &type_compiled,
-                        eval,
-                    )? {
-                        Some(converted) => Some(converted),
-                        None => try_physical_conversion_from_default(provided_val, default, eval)?,
-                    }
-                }
-            };
-
-            match converted {
-                Some(converted) if type_compiled.matches(converted) => Ok(Some(converted)),
-                _ => Err(field_type_error(provided_val).into()),
-            }
-        }
-    } else {
-        // No provided value - use default if available
-        Ok(default)
+        .into()),
     }
 }
 
@@ -995,25 +719,23 @@ pub(crate) fn instantiate_generated_net<'v>(
     assignment_inferable: bool,
     eval: &mut Evaluator<'v, '_, '_>,
 ) -> starlark::Result<Value<'v>> {
-    if let Some(net_type) = spec.downcast_ref::<NetType<'v>>() {
-        return net_type.instantiate(
-            None,
-            Some(generated_name),
-            SmallMap::new(),
-            NetInstantiateOptions {
-                should_register,
-                assignment_inferable,
-                intent: NetInstantiateIntent::Connected,
-            },
-            eval,
-        );
-    }
-
-    Err(anyhow::anyhow!(
-        "internal error: expected NetType when instantiating generated net, got {}",
-        spec.get_type()
+    let net_type = spec.downcast_ref::<NetType<'v>>().ok_or_else(|| {
+        anyhow!(
+            "internal error: expected NetType when instantiating generated net, got {}",
+            spec.get_type()
+        )
+    })?;
+    net_type.instantiate(
+        None,
+        Some(generated_name),
+        SmallMap::new(),
+        NetInstantiateOptions {
+            should_register,
+            assignment_inferable,
+            intent: NetInstantiateIntent::Connected,
+        },
+        eval,
     )
-    .into())
 }
 
 #[starlark_value(type = "NetType", methods = net_type_methods)]
@@ -1023,76 +745,60 @@ impl<'v> StarlarkValue<'v> for NetType<'v> {
         args: &Arguments<'v, '_>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
-        this.parameters_spec()
-            .parser(args, eval, |param_parser, eval| {
-                let type_name = this.instance_ty_name();
-
-                // Parse arguments: positional value, name= keyword, and field values
-                let positional_value: Option<Value> = param_parser.next_opt()?;
-                let name_keyword: Option<Value> = param_parser.next_opt()?;
-
-                // Parse hidden __register parameter (for internal use only)
-                let should_register: bool = param_parser.next_opt()?.unwrap_or(true);
-
-                // Parse field values (all optional)
-                let mut field_values = SmallMap::new();
-                for field_name in this.fields.keys() {
-                    if let Some(field_val) = param_parser.next_opt::<Value>()? {
-                        field_values.insert(field_name.clone(), field_val);
-                    }
+        this.param_spec.parser(args, eval, |parser, eval| {
+            let positional: Option<Value> = parser.next_opt()?;
+            let name_kw: Option<Value> = parser.next_opt()?;
+            let should_register: bool = parser.next_opt()?.unwrap_or(true);
+            let mut field_values = SmallMap::new();
+            for field_name in this.fields.keys() {
+                if let Some(v) = parser.next_opt::<Value>()? {
+                    field_values.insert(field_name.clone(), v);
                 }
+            }
 
-                // Extract name keyword as string if provided
-                let name_from_kw: Option<String> = name_keyword
-                    .map(|v| {
-                        v.unpack_str()
-                            .ok_or_else(|| {
-                                anyhow::anyhow!(
-                                    "{}() 'name' must be string, got {}",
-                                    type_name,
-                                    v.get_type()
-                                )
-                            })
-                            .map(|s| s.to_owned())
+            let name_from_kw = name_kw
+                .map(|v| {
+                    v.unpack_str().map(str::to_owned).ok_or_else(|| {
+                        anyhow!(
+                            "{}() 'name' must be string, got {}",
+                            this.type_name,
+                            v.get_type()
+                        )
                     })
-                    .transpose()?;
+                })
+                .transpose()?;
 
-                // Determine base_net and/or positional name
-                let mut base_net: Option<&NetValue> = None;
-                let mut name_from_pos: Option<String> = None;
-
-                if let Some(v) = positional_value {
-                    if let Some(s) = v.unpack_str() {
-                        name_from_pos = Some(s.to_owned());
-                    } else if let Some(nv) = NetValue::from_value(v) {
-                        base_net = Some(nv);
-                    } else {
-                        return Err(anyhow::anyhow!(
+            let (base_net, name_from_pos) = match positional {
+                Some(v) => match (v.unpack_str(), NetValue::from_value(v)) {
+                    (Some(s), _) => (None, Some(s.to_owned())),
+                    (_, Some(nv)) => (Some(nv), None),
+                    _ => {
+                        return Err(anyhow!(
                             "{}() expects string or Net value as positional, got {}",
-                            type_name,
+                            this.type_name,
                             v.get_type()
                         )
                         .into());
                     }
-                }
+                },
+                None => (None, None),
+            };
 
-                // Choose requested name: name= overrides positional string, which overrides base net's original name
-                let explicit_name = name_from_kw.or(name_from_pos);
-                let assignment_inferable =
-                    explicit_name.is_none() && base_net.is_none_or(NetValue::is_open);
-
-                this.instantiate(
-                    base_net,
-                    explicit_name,
-                    field_values,
-                    NetInstantiateOptions {
-                        should_register,
-                        assignment_inferable,
-                        intent: NetInstantiateIntent::Connected,
-                    },
-                    eval,
-                )
-            })
+            let explicit_name = name_from_kw.or(name_from_pos);
+            let assignment_inferable =
+                explicit_name.is_none() && base_net.is_none_or(NetValue::is_open);
+            this.instantiate(
+                base_net,
+                explicit_name,
+                field_values,
+                NetInstantiateOptions {
+                    should_register,
+                    assignment_inferable,
+                    intent: NetInstantiateIntent::Connected,
+                },
+                eval,
+            )
+        })
     }
 
     fn eval_type(this: &Self) -> Option<Ty> {
@@ -1121,16 +827,12 @@ fn net_type_methods(methods: &mut MethodsBuilder) {
     fn r#type(this: &NetType) -> starlark::Result<String> {
         Ok(this.ty_name())
     }
-
     #[starlark(attribute)]
     fn type_name(this: &NetType) -> starlark::Result<String> {
-        Ok(this.type_name.to_string())
+        Ok(this.type_name.clone())
     }
 }
 
-/// Runtime type matcher for typed nets
-///
-/// Validates that a NetValue instance has the expected type_name
 #[derive(Hash, Debug, PartialEq, Clone, Allocative, pagable::Pagable)]
 #[pagable::pagable_typetag(TypeMatcherDyn)]
 struct NetTypeMatcher {
@@ -1142,8 +844,25 @@ impl TypeMatcher for NetTypeMatcher {
     fn matches(&self, value: Value) -> bool {
         net_matches_type_name(value, &self.type_name).unwrap_or(false)
     }
-
     fn is_stable(&self) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod net_type_view_tests {
+    use super::compatible_net_type_view;
+
+    #[test]
+    fn compatible_net_type_view_is_not_canonical_promotion() {
+        for (actual, expected, view) in [
+            ("Power", "Net", Some("Net")),
+            ("Ground", "Net", Some("Net")),
+            ("Power", "Power", None),
+            ("Net", "Power", None),
+            ("Ground", "Power", None),
+        ] {
+            assert_eq!(compatible_net_type_view(actual, expected), view);
+        }
     }
 }

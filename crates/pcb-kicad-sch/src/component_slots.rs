@@ -59,38 +59,77 @@ pub(crate) fn validate_symbol_library_version(
     Ok(())
 }
 
-pub(crate) fn component_symbols(
+type ComponentRawSlots = Vec<(String, Option<usize>)>;
+
+fn parse_unique_raws<T: Send>(
     netlist: &Schematic,
-) -> Result<Vec<(SymbolSlotKey, Option<SymbolDefinition>)>> {
-    let mut slots = Vec::new();
-    let mut definitions = HashMap::<&str, (SymbolDefinition, Vec<u32>)>::new();
+    parse: impl Fn(&str) -> Result<T> + Sync,
+) -> Result<(ComponentRawSlots, Vec<T>)> {
+    use rayon::prelude::*;
+
+    let mut items = Vec::new();
+    let mut unique = HashMap::<&str, usize>::new();
+    let mut raws = Vec::new();
     for (instance_ref, instance) in &netlist.instances {
         if instance.kind != InstanceKind::Component {
             continue;
         }
-        let component_path = canonical_component_path(&instance_ref.instance_path)
+        let path = canonical_component_path(&instance_ref.instance_path)
             .context("component instance has no canonical path")?;
-        let (definition, units): (_, &[u32]) =
-            if let Some(raw) = raw_symbol_definition(netlist, "component", &instance.attributes)? {
-                let (definition, units) = match definitions.entry(raw) {
-                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(entry) => {
-                        let definition = SymbolDefinition::from_kicad_symbol_sexpr(raw)
-                            .context("failed to parse component symbol definition")?;
-                        let units = symbol::ParsedSymbolDefinition::parse(&definition)?
-                            .unit_indices()
-                            .to_vec();
-                        entry.insert((definition, units))
-                    }
-                };
-                (Some(&*definition), units)
-            } else {
-                (None, &[1])
-            };
+        let idx = raw_symbol_definition(netlist, "component", &instance.attributes)?.map(|raw| {
+            *unique.entry(raw).or_insert_with(|| {
+                let idx = raws.len();
+                raws.push(raw);
+                idx
+            })
+        });
+        items.push((path, idx));
+    }
+    let parsed = if raws.len() > 1 {
+        raws.par_iter()
+            .map(|&r| parse(r))
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        raws.iter().map(|&r| parse(r)).collect::<Result<Vec<_>>>()?
+    };
+    Ok((items, parsed))
+}
+
+fn parse_symbol_and_units(raw: &str) -> Result<(SymbolDefinition, Vec<u32>)> {
+    let def = SymbolDefinition::from_kicad_symbol_sexpr(raw)
+        .context("failed to parse component symbol definition")?;
+    let units = symbol::ParsedSymbolDefinition::parse(&def)?
+        .unit_indices()
+        .to_vec();
+    Ok((def, units))
+}
+
+pub(crate) fn component_slot_keys(netlist: &Schematic) -> Result<Vec<SymbolSlotKey>> {
+    let (items, parsed) = parse_unique_raws(netlist, |raw| Ok(parse_symbol_and_units(raw)?.1))?;
+    let mut slots = Vec::with_capacity(items.len());
+    for (path, idx) in items {
+        for &unit in idx.map_or(&[1][..], |i| &parsed[i]) {
+            slots.push(
+                SymbolSlotKey::new(path.clone(), unit)
+                    .context("component symbol slot has an empty path")?,
+            );
+        }
+    }
+    slots.sort();
+    Ok(slots)
+}
+
+pub(crate) fn component_symbols(
+    netlist: &Schematic,
+) -> Result<Vec<(SymbolSlotKey, Option<SymbolDefinition>)>> {
+    let (items, parsed) = parse_unique_raws(netlist, parse_symbol_and_units)?;
+    let mut slots = Vec::with_capacity(items.len());
+    for (path, idx) in items {
+        let (def, units) = idx.map_or((None, &[1][..]), |i| (Some(&parsed[i].0), &parsed[i].1));
         for &unit in units {
-            let slot = SymbolSlotKey::new(component_path.clone(), unit)
+            let slot = SymbolSlotKey::new(path.clone(), unit)
                 .context("component symbol slot has an empty path")?;
-            slots.push((slot, definition.cloned()));
+            slots.push((slot, def.cloned()));
         }
     }
     slots.sort_by(|a, b| a.0.cmp(&b.0));
@@ -112,46 +151,30 @@ pub(crate) fn component_instances(netlist: &Schematic) -> Result<BTreeMap<String
     Ok(result)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct NetlistDerivedSymbolProperties {
-    dnp: bool,
-    in_bom: bool,
-    on_board: bool,
-    in_pos_files: bool,
-}
-
-impl NetlistDerivedSymbolProperties {
-    fn from_instance(instance: &Instance) -> Self {
-        Self {
-            dnp: instance.dnp(),
-            in_bom: !instance.skip_bom(),
-            // Excluding placement output does not remove the component from the board.
-            on_board: true,
-            in_pos_files: !instance.skip_pos(),
-        }
-    }
-
-    fn from_symbol(symbol: &Symbol) -> Self {
-        Self {
-            dnp: symbol.dnp,
-            in_bom: symbol.in_bom,
-            on_board: symbol.on_board,
-            in_pos_files: symbol.in_pos_files,
-        }
-    }
-}
-
 pub(crate) fn sync_netlist_derived_symbol_properties(
     symbol: &mut Symbol,
     instance: &Instance,
 ) -> bool {
-    let properties = NetlistDerivedSymbolProperties::from_instance(instance);
-    let changed = NetlistDerivedSymbolProperties::from_symbol(symbol) != properties;
-    symbol.dnp = properties.dnp;
-    symbol.in_bom = properties.in_bom;
-    symbol.on_board = properties.on_board;
-    symbol.in_pos_files = properties.in_pos_files;
-    changed
+    // Excluding placement output does not remove the component from the board.
+    let target = (
+        instance.dnp(),
+        !instance.skip_bom(),
+        true,
+        !instance.skip_pos(),
+    );
+    let current = (
+        symbol.dnp,
+        symbol.in_bom,
+        symbol.on_board,
+        symbol.in_pos_files,
+    );
+    (
+        symbol.dnp,
+        symbol.in_bom,
+        symbol.on_board,
+        symbol.in_pos_files,
+    ) = target;
+    current != target
 }
 
 pub(crate) fn port_pad_numbers(netlist: &Schematic, port: &InstanceRef) -> BTreeSet<String> {

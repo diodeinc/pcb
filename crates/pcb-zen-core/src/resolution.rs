@@ -1,14 +1,5 @@
-//! Shared dependency resolution logic.
-//!
-//! This module provides the core resolution map building functionality used by both
-//! native (pcb-zen) and WASM (pcb-zen-wasm) builds. The key abstraction is
-//! `PackagePathResolver` which allows different strategies for resolving package
-//! paths:
-//!
-//! - Native: checks patches, vendor/, then ~/.pcb/cache
-//! - WASM: only checks vendor/ (everything must be pre-vendored)
+//! Shared dependency resolution logic (native and WASM).
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,12 +12,14 @@ use crate::config::{DependencyDetail, DependencySpec, ManifestPart, PcbToml};
 use crate::workspace::{LOCAL_WORKSPACE_ROOT_URL, WorkspaceInfo, package_url_covers};
 use crate::{STDLIB_MODULE_PATH, is_stdlib_module_path, parse_relaxed_version};
 
-/// Stable identity for package-local evaluation state.
-///
-/// Frozen package resolution is package-local: the same file path can be loaded
-/// under different dependency environments. This key captures the loaded
-/// package's semantic resolution scope so eval caches can share modules only
-/// when the package identity and its resolved deps match.
+fn canonical_or(file_provider: &dyn FileProvider, path: &Path) -> PathBuf {
+    file_provider
+        .canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Stable identity for package-local evaluation state so eval caches only share
+/// modules when package identity and resolved deps match.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct PackageScopeKey {
     package_identity: String,
@@ -46,80 +39,62 @@ impl PackageScopeKey {
     }
 }
 
-/// Resolved package-local dependency environment for a file.
-///
-/// This is a read-only view over the frozen package resolution data.
-#[derive(Debug, Clone)]
+/// Read-only view over a file's frozen package resolution scope.
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct ResolvedPackageScope<'a> {
-    root: Cow<'a, Path>,
-    package_url: Option<Cow<'a, str>>,
-    display: Cow<'a, str>,
-    deps: Cow<'a, BTreeMap<String, PathBuf>>,
-    cache_key: PackageScopeKey,
+    root: &'a Path,
+    package: &'a FrozenPackage,
 }
 
 impl<'a> ResolvedPackageScope<'a> {
     fn frozen(root: &'a Path, package: &'a FrozenPackage) -> Self {
-        Self {
-            root: Cow::Borrowed(root),
-            package_url: package.identity.package_url().map(Cow::Borrowed),
-            display: Cow::Owned(package.identity.display()),
-            deps: Cow::Borrowed(&package.deps),
-            cache_key: PackageScopeKey::frozen(package),
-        }
+        Self { root, package }
     }
 
-    pub(crate) fn root(&self) -> &Path {
-        self.root.as_ref()
+    pub(crate) fn root(&self) -> &'a Path {
+        self.root
     }
 
-    pub(crate) fn package_url(&self) -> Option<&str> {
-        self.package_url.as_deref()
+    pub(crate) fn package_url(&self) -> Option<&'a str> {
+        self.package.identity.package_url()
     }
 
-    pub(crate) fn display(&self) -> &str {
-        self.display.as_ref()
+    pub(crate) fn display(&self) -> String {
+        self.package.identity.display()
     }
 
     pub(crate) fn load_cache_key(&self) -> PackageScopeKey {
-        self.cache_key.clone()
+        PackageScopeKey::frozen(self.package)
     }
 
-    pub(crate) fn expand_alias(&self, alias: &str) -> Option<&str> {
-        self.deps.keys().find_map(|url| {
-            url.rsplit('/')
-                .next()
-                .filter(|last_segment| *last_segment == alias)
-                .map(|_| url.as_str())
-        })
+    pub(crate) fn expand_alias(&self, alias: &str) -> Option<&'a str> {
+        self.package
+            .deps
+            .keys()
+            .find(|url| url.rsplit('/').next() == Some(alias))
+            .map(String::as_str)
     }
 
-    pub(crate) fn resolve_package_url<'scope>(
-        &'scope self,
-        full_url: &str,
-    ) -> Option<PackageUrlResolution<'scope>> {
+    pub(crate) fn resolve_package_url(&self, full_url: &str) -> Option<PackageUrlResolution<'a>> {
         let own_url = self
             .package_url()
             .filter(|url| package_url_covers(url, full_url));
         let dep = self
+            .package
             .deps
             .iter()
             .filter(|(dep_url, _)| package_url_covers(dep_url, full_url))
             .max_by_key(|(dep_url, _)| dep_url.len());
 
         match (own_url, dep) {
-            (Some(own_url), Some((dep_url, root))) if dep_url.len() > own_url.len() => {
+            (_, Some((dep_url, root))) if own_url.is_none_or(|own| dep_url.len() > own.len()) => {
                 Some(PackageUrlResolution::Dependency {
                     dep_url: dep_url.as_str(),
                     root: root.as_path(),
                 })
             }
             (Some(_), _) => Some(PackageUrlResolution::OwnPackage),
-            (None, Some((dep_url, root))) => Some(PackageUrlResolution::Dependency {
-                dep_url: dep_url.as_str(),
-                root: root.as_path(),
-            }),
-            (None, None) => None,
+            _ => None,
         }
     }
 }
@@ -129,32 +104,21 @@ pub(crate) enum PackageUrlResolution<'a> {
     Dependency { dep_url: &'a str, root: &'a Path },
 }
 
-/// Compute the semver family for a version.
-///
-/// For 0.x versions, the minor version determines the family (0.2.x and 0.3.x are different).
-/// For 1.x+ versions, the major version determines the family.
+/// Compute the semver family (`v0.<minor>` for 0.x, `v<major>` for 1.x+).
 pub fn semver_family(v: &Version) -> String {
-    if v.major == 0 {
-        format!("v0.{}", v.minor)
-    } else {
-        format!("v{}", v.major)
-    }
+    format!("v{}", compatibility_lane(v))
 }
 
 /// Module line identifier for MVS grouping.
-///
-/// A module line represents a semver family:
-/// - For v0.x: family is "v0.<minor>" (e.g., v0.2, v0.3 are different families)
-/// - For v1.x+: family is "v<major>" (e.g., v1, v2, v3)
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ModuleLine {
-    pub path: String,   // e.g., "github.com/org/pkg"
-    pub family: String, // e.g., "v0.3" or "v1"
+    pub path: String,
+    pub family: String,
 }
 
 impl ModuleLine {
     pub fn new(path: String, version: &Version) -> Self {
-        ModuleLine {
+        Self {
             path,
             family: semver_family(version),
         }
@@ -176,20 +140,13 @@ pub trait PackagePathResolver {
     }
 }
 
-fn pseudo_version_commit(version: &Version) -> Option<&str> {
-    if !version.pre.starts_with("0.") {
-        return None;
-    }
+pub fn pseudo_matches_rev(version: &Version, rev: &str) -> bool {
     version
         .pre
         .as_str()
-        .rsplit_once('-')
-        .map(|(_, commit)| commit)
-}
-
-pub fn pseudo_matches_rev(version: &Version, rev: &str) -> bool {
-    pseudo_version_commit(version)
-        .is_some_and(|commit| commit.starts_with(rev) || rev.starts_with(commit))
+        .strip_prefix("0.")
+        .and_then(|s| s.rsplit_once('-'))
+        .is_some_and(|(_, commit)| commit.starts_with(rev) || rev.starts_with(commit))
 }
 
 pub fn select_version_for_detail(
@@ -200,49 +157,34 @@ pub fn select_version_for_detail(
     if let Some(version) = &detail.version {
         return Some(version.clone());
     }
-
-    let candidates: Vec<_> = selected
+    let candidates: Vec<&Version> = selected
         .iter()
         .filter(|(line, _)| line.path == module_path)
+        .map(|(_, v)| v)
         .collect();
-
     if let Some(rev) = detail.rev.as_deref()
-        && let Some((_, version)) = candidates
-            .iter()
-            .find(|(_, version)| pseudo_matches_rev(version, rev))
+        && let Some(version) = candidates.iter().find(|v| pseudo_matches_rev(v, rev))
     {
         return Some(version.to_string());
     }
-
-    candidates
-        .into_iter()
-        .max_by(|a, b| a.1.cmp(b.1))
-        .map(|(_, version)| version.to_string())
+    candidates.into_iter().max().map(ToString::to_string)
 }
 
 /// Build the package coordinate → absolute root directory mapping.
-///
-/// Workspace packages come from `workspace_info.packages`. External deps are
-/// discovered from resolved package-local dependency maps.
 pub fn build_package_roots<'a>(
     workspace_info: &WorkspaceInfo,
     dependency_maps: impl IntoIterator<Item = &'a BTreeMap<String, PathBuf>>,
 ) -> BTreeMap<String, PathBuf> {
-    let mut roots = BTreeMap::new();
-    roots.insert(
+    let mut roots = BTreeMap::from([(
         STDLIB_MODULE_PATH.to_string(),
         workspace_info.workspace_stdlib_dir(),
-    );
+    )]);
 
-    let has_root_package = workspace_info
-        .packages
-        .values()
-        .any(|pkg| pkg.rel_path.as_os_str().is_empty());
-
+    let mut has_root_package = false;
     for (url, pkg) in &workspace_info.packages {
+        has_root_package |= pkg.rel_path.as_os_str().is_empty();
         roots.insert(url.clone(), pkg.dir(&workspace_info.root));
     }
-
     if !has_root_package {
         roots.insert(
             LOCAL_WORKSPACE_ROOT_URL.to_string(),
@@ -252,16 +194,14 @@ pub fn build_package_roots<'a>(
 
     for deps in dependency_maps {
         for (module_path, dep_root) in deps {
-            let version = dep_root.file_name().and_then(|f| f.to_str());
-            let parent_matches = dep_root
-                .parent()
-                .is_some_and(|p| p.ends_with(Path::new(module_path)));
-            if let Some(version) = version
-                && parent_matches
+            if let Some(version) = dep_root.file_name().and_then(|f| f.to_str())
+                && dep_root
+                    .parent()
+                    .is_some_and(|p| p.ends_with(Path::new(module_path)))
             {
                 roots
                     .entry(format!("{module_path}@{version}"))
-                    .or_insert(dep_root.clone());
+                    .or_insert_with(|| dep_root.clone());
             }
         }
     }
@@ -269,73 +209,41 @@ pub fn build_package_roots<'a>(
     roots
 }
 
-fn frozen_dependency_maps(
-    resolution: &FrozenResolutionSet,
-) -> impl Iterator<Item = &BTreeMap<String, PathBuf>> {
-    resolution
-        .values()
-        .flat_map(|resolution| resolution.packages.values())
-        .map(|package| &package.deps)
-}
-
-/// Resolve a single dependency to its path.
-fn resolve_dep<R: PackagePathResolver>(
-    resolver: &R,
-    workspace: &WorkspaceInfo,
-    base_dir: &Path,
-    url: &str,
-    spec: &DependencySpec,
-) -> Option<PathBuf> {
-    // 1. Local path dependency
-    if let DependencySpec::Detailed(d) = spec
-        && let Some(path_str) = &d.path
-    {
-        return Some(base_dir.join(path_str));
-    }
-
-    // 2. Workspace member
-    if let Some(member) = workspace.packages.get(url) {
-        return Some(member.dir(&workspace.root));
-    }
-
-    // 3. External dependency via resolver
-    let version = match spec {
-        DependencySpec::Version(v) => Some(v.clone()),
-        DependencySpec::Detailed(d) => return resolver.resolve_selected_package(url, d),
-    }?;
-
-    resolver.resolve_package(url, &version)
-}
-
-/// Build resolution map for a single package's [dependencies].
 fn resolve_package_deps<R: PackagePathResolver>(
     resolver: &R,
     workspace: &WorkspaceInfo,
     base_dir: &Path,
     config: &PcbToml,
 ) -> BTreeMap<String, PathBuf> {
-    let mut map = BTreeMap::new();
-
-    for (url, spec) in &config.dependencies.direct {
-        if let Some(path) = resolve_dep(resolver, workspace, base_dir, url, spec) {
-            map.insert(url.clone(), path);
-        }
-    }
-
-    map
+    config
+        .dependencies
+        .direct
+        .iter()
+        .filter_map(|(url, spec)| {
+            let path = if let DependencySpec::Detailed(d) = spec
+                && let Some(path_str) = &d.path
+            {
+                Some(base_dir.join(path_str))
+            } else if let Some(member) = workspace.packages.get(url) {
+                Some(member.dir(&workspace.root))
+            } else {
+                match spec {
+                    DependencySpec::Version(v) => resolver.resolve_package(url, v),
+                    DependencySpec::Detailed(d) => resolver.resolve_selected_package(url, d),
+                }
+            };
+            path.map(|p| (url.clone(), p))
+        })
+        .collect()
 }
 
-/// Path resolver that only looks in the vendor directory.
-///
-/// Used by WASM where all dependencies must be pre-vendored in the zip.
+/// Path resolver that only looks in the vendor directory (used by WASM).
 pub struct VendoredPathResolver {
     vendor_dir: PathBuf,
-    /// Pre-computed closure: ModuleLine -> Version
     closure: HashMap<ModuleLine, Version>,
 }
 
 impl VendoredPathResolver {
-    /// Get the closure (ModuleLine -> Version mapping).
     pub fn closure(&self) -> &HashMap<ModuleLine, Version> {
         &self.closure
     }
@@ -353,15 +261,13 @@ impl VendoredPathResolver {
 
 impl PackagePathResolver for VendoredPathResolver {
     fn resolve_package(&self, module_path: &str, version: &str) -> Option<PathBuf> {
-        // Prefer closure-selected version for pcb.toml packages.
-        if let Ok(ver) = Version::parse(version) {
-            let line = ModuleLine::new(module_path.to_string(), &ver);
-            if let Some(selected) = self.closure.get(&line) {
-                return Some(self.vendor_dir.join(module_path).join(selected.to_string()));
-            }
+        if let Ok(ver) = Version::parse(version)
+            && let Some(selected) = self
+                .closure
+                .get(&ModuleLine::new(module_path.to_string(), &ver))
+        {
+            return Some(self.vendor_dir.join(module_path).join(selected.to_string()));
         }
-
-        // Allow asset dependencies by direct {module}/{version}.
         Some(self.vendor_dir.join(module_path).join(version))
     }
 
@@ -371,24 +277,22 @@ impl PackagePathResolver for VendoredPathResolver {
 }
 
 /// Build the per-package resolution map for workspace packages and all packages in the closure.
-///
-/// Returns a map from package root path to (dependency URL -> resolved path).
 pub fn build_resolution_map<F: FileProvider, R: PackagePathResolver>(
     file_provider: &F,
     resolver: &R,
     workspace: &WorkspaceInfo,
     closure: &HashMap<ModuleLine, Version>,
 ) -> HashMap<PathBuf, BTreeMap<String, PathBuf>> {
-    let mut results = HashMap::new();
+    let mut results: HashMap<PathBuf, BTreeMap<String, PathBuf>> = workspace
+        .packages
+        .values()
+        .map(|pkg| {
+            let dir = pkg.dir(&workspace.root);
+            let deps = resolve_package_deps(resolver, workspace, &dir, &pkg.config);
+            (dir, deps)
+        })
+        .collect();
 
-    // Build map for each workspace package (already have their configs loaded).
-    for package in workspace.packages.values() {
-        let package_dir = package.dir(&workspace.root);
-        let resolved = resolve_package_deps(resolver, workspace, &package_dir, &package.config);
-        results.insert(package_dir, resolved);
-    }
-
-    // Build map for workspace root if not already included as a package.
     results.entry(workspace.root.clone()).or_insert_with(|| {
         workspace
             .config
@@ -397,26 +301,21 @@ pub fn build_resolution_map<F: FileProvider, R: PackagePathResolver>(
             .unwrap_or_default()
     });
 
-    // Build map for external packages in the closure (need to read their pcb.toml).
     for (line, version) in closure {
-        let version_str = version.to_string();
-        let Some(pkg_path) = resolver.resolve_package(&line.path, &version_str) else {
+        let Some(pkg_path) = resolver.resolve_package(&line.path, &version.to_string()) else {
             continue;
         };
         if results.contains_key(&pkg_path) {
             continue;
         }
-
-        let pcb_toml_path = pkg_path.join("pcb.toml");
-        let Ok(content) = file_provider.read_file(&pcb_toml_path) else {
-            continue;
-        };
-        let Ok(config) = PcbToml::parse(&content) else {
-            continue;
-        };
-
-        let resolved = resolve_package_deps(resolver, workspace, &pkg_path, &config);
-        results.insert(pkg_path, resolved);
+        if let Ok(content) = file_provider.read_file(&pkg_path.join("pcb.toml"))
+            && let Ok(config) = PcbToml::parse(&content)
+        {
+            results.insert(
+                pkg_path.clone(),
+                resolve_package_deps(resolver, workspace, &pkg_path, &config),
+            );
+        }
     }
 
     results
@@ -434,32 +333,22 @@ pub struct FrozenResolutionMap {
 
 impl FrozenResolutionMap {
     pub fn package_for_file(&self, file: &Path) -> Option<(&PathBuf, &FrozenPackage)> {
-        // Walking ancestors finds the longest matching package root first,
-        // in O(path depth) map lookups instead of a scan over all packages.
         file.ancestors()
             .find_map(|dir| self.packages.get_key_value(dir))
     }
 
-    fn canonicalize_keys(&mut self, file_provider: &dyn crate::FileProvider) {
+    fn canonicalize_keys(&mut self, file_provider: &dyn FileProvider) {
         self.packages = self
             .packages
             .iter()
             .map(|(root, package)| {
-                let root = file_provider
-                    .canonicalize(root)
-                    .unwrap_or_else(|_| root.clone());
                 let deps = package
                     .deps
                     .iter()
-                    .map(|(dep, path)| {
-                        let path = file_provider
-                            .canonicalize(path)
-                            .unwrap_or_else(|_| path.clone());
-                        (dep.clone(), path)
-                    })
+                    .map(|(dep, path)| (dep.clone(), canonical_or(file_provider, path)))
                     .collect();
                 (
-                    root,
+                    canonical_or(file_provider, root),
                     FrozenPackage {
                         identity: package.identity.clone(),
                         deps,
@@ -503,18 +392,12 @@ pub fn compatibility_lane(version: &Version) -> String {
 }
 
 pub fn parse_lane_qualified_key(raw: &str) -> Result<FrozenDepId> {
-    let Some((path, lane)) = raw.rsplit_once('@') else {
-        bail!(
-            "Expected lane-qualified dependency key '<module>@<lane>', got '{}'",
-            raw
-        );
+    let Some((path, lane)) = raw
+        .rsplit_once('@')
+        .filter(|(p, l)| !p.is_empty() && !l.is_empty())
+    else {
+        bail!("Expected lane-qualified dependency key '<module>@<lane>', got '{raw}'");
     };
-    if path.is_empty() || lane.is_empty() {
-        bail!(
-            "Expected lane-qualified dependency key '<module>@<lane>', got '{}'",
-            raw
-        );
-    }
     Ok(FrozenDepId::new(path, lane))
 }
 
@@ -532,16 +415,17 @@ pub fn selected_remote_from_hydrated_manifest(
         bail!("Unknown workspace package {package_url}");
     };
 
-    selected_remote_from_manifest(workspace, config)
-}
-
-fn selected_remote_from_manifest(
-    workspace: &WorkspaceInfo,
-    config: &PcbToml,
-) -> Result<BTreeMap<FrozenDepId, Version>> {
     let mut selected = BTreeMap::new();
+    let ws_base = workspace.workspace_base_url();
     for (dep_url, spec) in &config.dependencies.direct {
-        if is_remote_manifest_dependency(workspace, dep_url, spec) {
+        let is_remote = !is_stdlib_module_path(dep_url)
+            && !workspace
+                .packages
+                .keys()
+                .any(|pkg_url| package_url_covers(pkg_url, dep_url))
+            && ws_base.as_deref() != Some(dep_url.as_str())
+            && !matches!(spec, DependencySpec::Detailed(d) if d.path.is_some());
+        if is_remote {
             let version = exact_manifest_version(dep_url, spec)?;
             selected.insert(FrozenDepId::for_version(dep_url.clone(), &version), version);
         }
@@ -553,15 +437,13 @@ fn selected_remote_from_manifest(
         let expected_lane = compatibility_lane(&version);
         if dep_id.lane != expected_lane {
             bail!(
-                "Indirect dependency {} resolves to lane {}, not {}",
-                raw_key,
-                expected_lane,
+                "Indirect dependency {raw_key} resolves to lane {expected_lane}, not {}",
                 dep_id.lane
             );
         }
         // Sibling packages recorded for outside consumers resolve locally here.
         if workspace.packages.contains_key(&dep_id.path)
-            || workspace.workspace_base_url().as_deref() == Some(dep_id.path.as_str())
+            || ws_base.as_deref() == Some(dep_id.path.as_str())
         {
             continue;
         }
@@ -571,36 +453,18 @@ fn selected_remote_from_manifest(
     Ok(selected)
 }
 
-fn is_remote_manifest_dependency(
-    workspace: &WorkspaceInfo,
-    dep_url: &str,
-    spec: &DependencySpec,
-) -> bool {
-    !is_stdlib_module_path(dep_url)
-        && !workspace
-            .packages
-            .keys()
-            .any(|package_url| package_url_covers(package_url, dep_url))
-        && workspace.workspace_base_url().as_deref() != Some(dep_url)
-        && !matches!(spec, DependencySpec::Detailed(detail) if detail.path.is_some())
-}
-
 /// The exact version a hydrated manifest pins `dep_url` to.
 pub fn exact_manifest_version(dep_url: &str, spec: &DependencySpec) -> Result<Version> {
     let raw = match spec {
-        DependencySpec::Version(version) => version,
-        DependencySpec::Detailed(detail) if detail.version.is_some() => {
-            detail.version.as_ref().expect("checked above")
-        }
-        DependencySpec::Detailed(_) => {
-            bail!(
-                "Dependency {} must specify an exact version; run `pcb sync` to update dependency versions",
-                dep_url
-            );
-        }
+        DependencySpec::Version(v) => v,
+        DependencySpec::Detailed(d) => d.version.as_ref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "Dependency {dep_url} must specify an exact version; run `pcb sync` to update dependency versions"
+            )
+        })?,
     };
     parse_relaxed_version(raw)
-        .ok_or_else(|| anyhow::anyhow!("Dependency {} has invalid version '{}'", dep_url, raw))
+        .ok_or_else(|| anyhow::anyhow!("Dependency {dep_url} has invalid version '{raw}'"))
 }
 
 #[derive(Debug, Clone)]
@@ -625,77 +489,58 @@ impl FrozenPackageIdentity {
         match self {
             Self::Workspace(url) => url.clone(),
             Self::Remote { dep_id, version } => {
-                format!("{}@{} = {}", dep_id.path, dep_id.lane, version)
+                format!("{}@{} = {version}", dep_id.path, dep_id.lane)
             }
             Self::Stdlib => STDLIB_MODULE_PATH.to_string(),
         }
     }
 
     pub fn package_url(&self) -> Option<&str> {
-        match self {
-            Self::Workspace(url) => Some(url),
-            Self::Remote { dep_id, .. } => Some(&dep_id.path),
-            Self::Stdlib => Some(STDLIB_MODULE_PATH),
-        }
+        Some(match self {
+            Self::Workspace(url) => url,
+            Self::Remote { dep_id, .. } => &dep_id.path,
+            Self::Stdlib => STDLIB_MODULE_PATH,
+        })
     }
 }
 
-/// Result of dependency resolution.
-///
-/// This is a data-only type defined in core so it can be referenced by
-/// `EvalContext` / `EvalOutput`. Construction happens in `pcb-zen` which
-/// performs the actual resolution.
+/// Result of dependency resolution (data-only; constructed in `pcb-zen`).
 #[derive(Debug, Clone)]
 pub struct ResolutionResult {
-    /// Snapshot of workspace info at the time of resolution
     pub workspace_info: WorkspaceInfo,
     resolution: FrozenResolutionSet,
-    /// Symbol-to-parts mapping built from `[parts]` sections across all manifests.
-    ///
-    /// Keys are `package://` URIs for `.kicad_sym` files. Values are ordered lists
-    /// of parts declared for that symbol (preserving manifest order).
+    /// `package://` `.kicad_sym` URI -> ordered list of declared manifest parts.
     pub symbol_parts: HashMap<String, Vec<ManifestPart>>,
     indexes: Arc<PackageIndexes>,
 }
 
-/// Lookup tables derived from the workspace and resolution maps, rebuilt
-/// whenever they change. Package-ownership queries walk a path's ancestors
-/// over these instead of scanning every package.
+/// Precomputed lookup tables so package-ownership queries walk ancestors instead of scanning.
 #[derive(Debug, Default)]
 struct PackageIndexes {
-    /// Coordinate → absolute package root.
     package_roots: BTreeMap<String, PathBuf>,
-    /// `package_roots` with `workspace_cache_path` applied to each root — the
-    /// map returned by [`ResolutionResult::package_roots`].
     workspace_package_roots: BTreeMap<String, PathBuf>,
-    /// Reverse of `workspace_package_roots`: package root path → coordinate,
-    /// for `format_package_uri`.
     root_coords: HashMap<PathBuf, String>,
-    /// Package root path → canonical resolution root for direct evaluation.
-    /// Workspace roots select their own map; dependencies are included only
-    /// when every containing map gives them the same semantic scope.
     file_roots: HashMap<PathBuf, String>,
-    /// Workspace-relative package dir → package URL, for
-    /// `workspace_package_url_for_path`.
     rel_dirs: HashMap<PathBuf, String>,
 }
 
 impl PackageIndexes {
     fn new(workspace_info: &WorkspaceInfo, resolution: &FrozenResolutionSet) -> Self {
-        let package_roots = build_package_roots(workspace_info, frozen_dependency_maps(resolution));
-
+        let dep_maps = resolution
+            .values()
+            .flat_map(|r| r.packages.values())
+            .map(|p| &p.deps);
+        let package_roots = build_package_roots(workspace_info, dep_maps);
         let workspace_package_roots: BTreeMap<String, PathBuf> = package_roots
             .iter()
             .map(|(coord, root)| (coord.clone(), workspace_cache_path(workspace_info, root)))
             .collect();
-        // On duplicate root paths the later coordinate wins, matching the
-        // last-maximum tie-break of the longest-prefix scan this replaces.
-        // The workspace stdlib is a link, so evaluation also sees stdlib files
-        // under its canonical target; both paths name the stdlib.
+
+        // Later coordinate wins on duplicate root paths; also index canonical stdlib targets.
         let canonical_stdlib_roots = resolution
             .values()
             .flat_map(|map| &map.packages)
-            .filter(|(_, package)| matches!(package.identity, FrozenPackageIdentity::Stdlib))
+            .filter(|(_, pkg)| matches!(pkg.identity, FrozenPackageIdentity::Stdlib))
             .map(|(root, _)| (root.clone(), STDLIB_MODULE_PATH.to_string()));
         let root_coords = workspace_package_roots
             .iter()
@@ -710,30 +555,26 @@ impl PackageIndexes {
             for (root, package) in &map.packages {
                 let scope = PackageScopeKey::frozen(package);
                 match inferred_roots.entry(root.clone()) {
-                    Entry::Vacant(entry) => {
-                        entry.insert(Some((root_package.clone(), scope)));
+                    Entry::Vacant(e) => {
+                        e.insert(Some((root_package.clone(), scope)));
                     }
-                    Entry::Occupied(mut entry)
-                        if entry
-                            .get()
-                            .as_ref()
-                            .is_some_and(|(_, candidate)| candidate != &scope) =>
+                    Entry::Occupied(mut e)
+                        if e.get().as_ref().is_some_and(|(_, c)| c != &scope) =>
                     {
-                        entry.insert(None);
+                        e.insert(None);
                     }
                     Entry::Occupied(_) => {}
                 }
-
-                if matches!(&package.identity, FrozenPackageIdentity::Workspace(url) if url == root_package)
+                if matches!(&package.identity, FrozenPackageIdentity::Workspace(u) if u == root_package)
                 {
                     own_roots.insert(root.clone(), root_package.clone());
                 }
             }
         }
-        let mut file_roots = inferred_roots
+        let mut file_roots: HashMap<_, _> = inferred_roots
             .into_iter()
-            .filter_map(|(root, candidate)| candidate.map(|(root_package, _)| (root, root_package)))
-            .collect::<HashMap<_, _>>();
+            .filter_map(|(root, cand)| cand.map(|(rp, _)| (root, rp)))
+            .collect();
         file_roots.extend(own_roots);
 
         let rel_dirs = workspace_info
@@ -752,7 +593,6 @@ impl PackageIndexes {
     }
 }
 
-/// Map a global-cache path to its workspace-local `.pcb/cache` equivalent.
 fn workspace_cache_path(workspace_info: &WorkspaceInfo, path: &Path) -> PathBuf {
     if workspace_info.cache_dir.as_os_str().is_empty() {
         return path.to_path_buf();
@@ -777,7 +617,6 @@ impl ResolutionResult {
         }
     }
 
-    /// Create an empty resolution result with no dependencies.
     pub fn empty() -> Self {
         Self::frozen(
             WorkspaceInfo {
@@ -792,19 +631,15 @@ impl ResolutionResult {
         )
     }
 
-    /// Resolve the package-local dependency scope for a file.
-    ///
-    /// Lookup is intentionally scoped to the active frozen root package. The
-    /// same physical package can have different dependency environments.
     pub(crate) fn package_scope_for_file<'a>(
         &'a self,
         file: &Path,
         active_root_package: Option<&str>,
     ) -> Option<ResolvedPackageScope<'a>> {
-        let resolution = self.frozen_root(active_root_package?)?;
-        resolution
-            .package_for_file(file)
-            .map(|(root, package)| ResolvedPackageScope::frozen(root, package))
+        let (root, package) = self
+            .frozen_root(active_root_package?)?
+            .package_for_file(file)?;
+        Some(ResolvedPackageScope::frozen(root, package))
     }
 
     pub(crate) fn package_url_for_file(
@@ -814,20 +649,17 @@ impl ResolutionResult {
         file_provider: &dyn FileProvider,
     ) -> Option<String> {
         let scope = self.package_scope_for_file(file, active_root_package)?;
-        let package_url = scope.package_url()?.to_string();
-        let canonical_root = file_provider
-            .canonicalize(scope.root())
-            .unwrap_or_else(|_| scope.root().to_path_buf());
+        let package_url = scope.package_url()?;
+        let canonical_root = canonical_or(file_provider, scope.root());
         let rel = file
             .strip_prefix(&canonical_root)
             .or_else(|_| file.strip_prefix(scope.root()))
             .unwrap_or(Path::new(""));
-
-        if rel.as_os_str().is_empty() {
-            Some(package_url)
+        Some(if rel.as_os_str().is_empty() {
+            package_url.to_string()
         } else {
-            Some(format!("{}/{}", package_url, rel.display()))
-        }
+            format!("{package_url}/{}", rel.display())
+        })
     }
 
     pub(crate) fn load_cache_scope_key_for_file(
@@ -839,40 +671,27 @@ impl ResolutionResult {
             .map(|scope| scope.load_cache_key())
     }
 
-    pub fn canonicalize_keys(&mut self, file_provider: &dyn crate::FileProvider) {
+    pub fn canonicalize_keys(&mut self, file_provider: &dyn FileProvider) {
         if !self.workspace_info.cache_dir.as_os_str().is_empty() {
-            self.workspace_info.cache_dir = file_provider
-                .canonicalize(&self.workspace_info.cache_dir)
-                .unwrap_or_else(|_| self.workspace_info.cache_dir.clone());
+            self.workspace_info.cache_dir =
+                canonical_or(file_provider, &self.workspace_info.cache_dir);
         }
         for resolution in self.resolution.values_mut() {
             resolution.canonicalize_keys(file_provider);
         }
-        self.refresh_package_roots();
-    }
-
-    fn refresh_package_roots(&mut self) {
         self.indexes = Arc::new(PackageIndexes::new(&self.workspace_info, &self.resolution));
     }
 
-    /// Return the most specific workspace package URL that owns `path`.
-    /// Equivalent to [`WorkspaceInfo::package_url_for_path`], but answered by
-    /// walking the path's ancestors over a precomputed index.
     pub(crate) fn workspace_package_url_for_path(
         &self,
         file_provider: &dyn FileProvider,
         path: &Path,
     ) -> Option<&str> {
-        let canonical_root = file_provider
-            .canonicalize(&self.workspace_info.root)
-            .unwrap_or_else(|_| self.workspace_info.root.clone());
-        let canonical_path = file_provider
-            .canonicalize(path)
-            .unwrap_or_else(|_| path.to_path_buf());
-        let workspace_relative = canonical_path.strip_prefix(&canonical_root).ok()?;
-
-        // The final empty ancestor matches a root package with an empty rel_path.
-        workspace_relative
+        let canonical_root = canonical_or(file_provider, &self.workspace_info.root);
+        let canonical_path = canonical_or(file_provider, path);
+        canonical_path
+            .strip_prefix(&canonical_root)
+            .ok()?
             .ancestors()
             .find_map(|dir| self.indexes.rel_dirs.get(dir))
             .map(String::as_str)
@@ -884,7 +703,6 @@ impl ResolutionResult {
 
     pub fn remote_package_versions(&self) -> BTreeMap<String, BTreeSet<String>> {
         let mut package_versions: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-
         for resolution in self.resolution.values() {
             for (dep_id, version) in &resolution.selected_remote {
                 package_versions
@@ -893,7 +711,6 @@ impl ResolutionResult {
                     .insert(version.to_string());
             }
         }
-
         package_versions
     }
 
@@ -901,12 +718,10 @@ impl ResolutionResult {
         self.resolution.get(package_url)
     }
 
-    /// Whether a canonical path lies inside the workspace or a resolved
-    /// package (the stdlib included) — the only places a load may read from.
     pub(crate) fn contains_path(&self, file_provider: &dyn FileProvider, path: &Path) -> bool {
         let root = &self.workspace_info.root;
-        let in_workspace = !root.as_os_str().is_empty()
-            && path.starts_with(file_provider.canonicalize(root).unwrap_or(root.clone()));
+        let in_workspace =
+            !root.as_os_str().is_empty() && path.starts_with(canonical_or(file_provider, root));
         in_workspace
             || self
                 .resolution
@@ -915,9 +730,6 @@ impl ResolutionResult {
     }
 
     pub fn frozen_root_for_file(&self, file: &Path) -> Option<(&str, &FrozenResolutionMap)> {
-        // Walk package roots from most to least specific. The index prefers a
-        // workspace package's own map and contains dependency roots only when
-        // their semantic scope is identical in every containing map.
         file.ancestors().find_map(|dir| {
             let root_package = self.indexes.file_roots.get(dir)?;
             let resolution = self.resolution.get(root_package)?;
@@ -926,32 +738,25 @@ impl ResolutionResult {
         })
     }
 
-    /// Resolve a package URI (`package://…`) to an absolute filesystem path.
     pub fn resolve_package_uri(&self, uri: &str) -> anyhow::Result<PathBuf> {
         if let Some(reference) = uri.strip_prefix(pcb_sch::PACKAGE_URI_PREFIX) {
             let canonical = crate::package_url::canonicalize_package_reference(reference);
-            if canonical != reference {
-                let canonical_uri = format!("{}{canonical}", pcb_sch::PACKAGE_URI_PREFIX);
-                if let Ok(path) =
-                    pcb_sch::resolve_package_uri(&canonical_uri, &self.indexes.package_roots)
-                {
-                    return Ok(path);
-                }
+            if canonical != reference
+                && let Ok(path) = pcb_sch::resolve_package_uri(
+                    &format!("{}{canonical}", pcb_sch::PACKAGE_URI_PREFIX),
+                    &self.indexes.package_roots,
+                )
+            {
+                return Ok(path);
             }
         }
-
         pcb_sch::resolve_package_uri(uri, &self.indexes.package_roots)
     }
 
-    /// Whether a `package://` URI names a file of a workspace package rather
-    /// than of a dependency or the stdlib.
     pub fn is_workspace_uri(&self, uri: &str) -> bool {
         let Some(reference) = uri.strip_prefix(pcb_sch::PACKAGE_URI_PREFIX) else {
             return false;
         };
-        // The owner is the longest package coordinate that is a `/`-bounded
-        // prefix of the reference: a versioned dependency published under a
-        // workspace URL owns its own files.
         let owner = [reference]
             .into_iter()
             .chain(
@@ -965,17 +770,11 @@ impl ResolutionResult {
         })
     }
 
-    /// Whether `file` belongs to a workspace package rather than to a
-    /// dependency or the stdlib.
     pub fn is_workspace_file(&self, file: &Path) -> bool {
         self.format_package_uri(file)
             .is_some_and(|uri| self.is_workspace_uri(&uri))
     }
 
-    /// Format an absolute path as a stable URI (`package://…`).
-    ///
-    /// The owning package is the longest package root that prefixes the path,
-    /// found by walking the path's ancestors over the precomputed root index.
     pub fn format_package_uri(&self, abs: &Path) -> Option<String> {
         let effective_abs = workspace_cache_path(&self.workspace_info, abs);
         let (root, coord) = effective_abs

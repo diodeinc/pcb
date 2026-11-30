@@ -15,6 +15,7 @@ pub use kicad::{
 };
 pub(crate) use kicad::{
     CutGraph, CutNode, PhysicalPinRef, bus_aliases, cut_graph, reduce_with_provenance,
+    reduce_with_provenance_and_pins,
 };
 pub(crate) use raw::TerminalIndex;
 pub(crate) use zener::{

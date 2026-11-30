@@ -3821,6 +3821,7 @@ dependencies = [
  "pcb-sexpr",
  "pcb-zen-core",
  "petgraph",
+ "rayon",
  "serde",
  "serde_json",
  "tempfile",
