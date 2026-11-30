@@ -16,6 +16,9 @@ pub(super) enum Layer {
     Silk,
     /// The side's outer copper.
     Copper,
+    /// No mark: the area kept blank for a serial number marked on each panel
+    /// later, declared on the side's documentation layer for marking tooling.
+    SerialMarking,
     /// A copper layer of the stackup, counted from the top one.
     Stack(usize),
     /// A solder-mask opening.

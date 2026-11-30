@@ -7,6 +7,8 @@ use std::f64::consts::{SQRT_2, TAU};
 use anyhow::{Context, Result};
 use datamatrix::{DataMatrix, SymbolSize};
 
+use crate::generated::SerialMarking;
+
 use super::shape::{Fill, Layer, Stamp, Text, chip, pen, rect_ring, row, silk_text, stack};
 
 /// Nothing sits closer than this to the array edge, or further from it than
@@ -296,13 +298,22 @@ pub(super) fn morse(fill: Fill) -> Result<Stamp> {
 }
 
 /// Room for a second Data Matrix, marked later with a serial number: solid
-/// copper under unbroken mask, with no balance pattern and no legend ink.
+/// copper under unbroken mask, with no balance pattern and no legend ink,
+/// declared where marking tooling finds it.
 pub(super) fn serial_blank(fill: Fill) -> Result<Stamp> {
     let (w, h) = DATA_MATRIX_MM;
     let mut stamp = Stamp::new(w, h);
-    stamp.area(Layer::Copper, fill.rounded_rect((0.0, 0.0, w, h), 0.0)?);
+    let area = fill.rounded_rect((0.0, 0.0, w, h), 0.0)?;
+    stamp.area(Layer::SerialMarking, area.clone());
+    stamp.area(Layer::Copper, area);
     Ok(stamp)
 }
+
+/// What the serial blank is sized for: a symbol like the printed one.
+pub(super) const SERIAL_MARKING: SerialMarking = SerialMarking {
+    symbol: "ecc200_12x36",
+    module_mm: DATA_MATRIX_MODULE_MM,
+};
 
 /// The fabrication coupons in one strip, each behind its caption.
 pub(super) fn coupons(fill: Fill, legend: &Legend) -> Result<Stamp> {

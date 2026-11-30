@@ -7,6 +7,14 @@ use anyhow::{Context, Result};
 pub const ARRAY_SEPARATION_ATTRIBUTE_NAME: &str = "diode.array_separation";
 pub const ARRAY_SEPARATION_MOUSE_BITE_VALUE: &str = "mouse_bite";
 
+/// Declares a Set an area kept blank for a mark made on each panel after
+/// fabrication, such as a serial number. IPC-2581 has no element for one. The
+/// symbol and module attributes say what the area is sized for.
+pub const MARKING_AREA_ATTRIBUTE_NAME: &str = "diode.marking_area";
+pub const MARKING_AREA_SERIAL_DATA_MATRIX_VALUE: &str = "serial_data_matrix";
+pub const MARKING_AREA_SYMBOL_ATTRIBUTE_NAME: &str = "diode.marking_area_symbol";
+pub const MARKING_AREA_MODULE_ATTRIBUTE_NAME: &str = "diode.marking_area_module_mm";
+
 pub const COPPER_BALANCE_ATTRIBUTE_NAME: &str = "diode.copper_balance";
 pub const COPPER_BALANCE_LATTICE_ATTRIBUTE_NAME: &str = "diode.copper_balance_lattice";
 pub const COPPER_BALANCE_LATTICE_ORIGIN_X_ATTRIBUTE_NAME: &str =

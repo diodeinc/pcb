@@ -2641,8 +2641,11 @@ fn rail_art_keeps_to_the_frame_and_clear_of_tooling() {
                 })
                 .unwrap_or_else(|| panic!("{case}: no serial blank on {copper}"));
             for (layer, feature) in &art {
-                // Legend and mask layers are named for their side.
-                let over = layer.starts_with(side) && *layer != copper;
+                // Legend and mask layers are named for their side. The
+                // marking layers declare the blank and are not fabricated.
+                let over = layer.starts_with(side)
+                    && *layer != copper
+                    && !layer.starts_with("Board_Array_Marking");
                 assert!(
                     !over || !drawn_bounds(feature).unwrap().intersects(blank),
                     "{case}: {layer} artwork on the serial blank at {blank:?}"
@@ -2720,7 +2723,78 @@ fn auto_mouse_bite_arrays_carry_rail_art_when_asked() {
     let labelled = create(&input, true, Separation::MouseBite, Some(&labels)).unwrap();
     assert_eq!(legend_features(&labelled.xml), 2);
     assert!(labelled.copper_balance.is_some());
-    Ipc2581::parse(&labelled.xml).unwrap();
+
+    // Each side's serial blank is declared on a documentation layer of that
+    // side, where marking tooling finds it by attribute: one rectangle the
+    // size of the printed symbol.
+    let ipc = Ipc2581::parse(&labelled.xml).unwrap();
+    for (name, side) in [
+        ("Board_Array_Marking_Top", Side::Top),
+        ("Board_Array_Marking_Bottom", Side::Bottom),
+    ] {
+        let layer = ipc
+            .ecad()
+            .unwrap()
+            .cad_data
+            .layers
+            .iter()
+            .find(|layer| ipc.resolve(layer.name) == name)
+            .unwrap_or_else(|| panic!("no {name} layer"));
+        assert_eq!(
+            (layer.layer_function, layer.side),
+            (LayerFunction::Document, Some(side))
+        );
+    }
+    let attribute = |layer_feature: &ipc2581::types::LayerFeature,
+                     set: &ipc2581::types::FeatureSet,
+                     name: &str| {
+        set.nonstandard_attributes
+            .slice(&layer_feature.nonstandard_attributes)
+            .iter()
+            .find(|attribute| ipc.resolve(attribute.name) == name)
+            .and_then(|attribute| attribute.value)
+            .map(|value| ipc.resolve(value).to_string())
+    };
+    let mut blanks = Vec::new();
+    for layer_feature in ipc
+        .ecad()
+        .unwrap()
+        .cad_data
+        .steps
+        .iter()
+        .flat_map(|step| &step.layer_features)
+    {
+        for set in &layer_feature.sets {
+            if attribute(layer_feature, set, "diode.marking_area").as_deref()
+                != Some("serial_data_matrix")
+            {
+                continue;
+            }
+            assert_eq!(
+                attribute(layer_feature, set, "diode.marking_area_symbol").as_deref(),
+                Some("ecc200_12x36")
+            );
+            assert_eq!(
+                attribute(layer_feature, set, "diode.marking_area_module_mm").as_deref(),
+                Some("0.3")
+            );
+            let [blank] = set.features.slice(&layer_feature.features) else {
+                panic!("a serial blank set holds one feature");
+            };
+            let bounds = drawn_bounds(blank).unwrap();
+            let (long, short) = (
+                bounds.width().max(bounds.height()),
+                bounds.width().min(bounds.height()),
+            );
+            assert!((long - 11.4).abs() < 1e-3 && (short - 4.2).abs() < 1e-3);
+            blanks.push(ipc.resolve(layer_feature.layer_ref).to_string());
+        }
+    }
+    blanks.sort();
+    assert_eq!(
+        blanks,
+        ["Board_Array_Marking_Bottom", "Board_Array_Marking_Top"]
+    );
 
     let error = create(&input, false, Separation::VScore, Some(&labels)).unwrap_err();
     assert!(error.to_string().contains("mouse-bite"), "{error}");

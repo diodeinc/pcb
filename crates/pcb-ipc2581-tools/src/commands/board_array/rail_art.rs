@@ -37,6 +37,9 @@ const GRID_LABEL_INSET_MM: f64 = 0.9;
 const COLUMN_LETTERS: &[u8] = b"ABCDEFGHJK";
 const _: () = assert!(COLUMN_LETTERS.len() == AUTO_MAX_GRID_COUNT as usize);
 const MAX_LABEL_CHARS: usize = 16;
+/// The documentation layers each side's serial blank is declared on.
+const MARKING_LAYER_TOP_BASE_NAME: &str = "Board_Array_Marking_Top";
+const MARKING_LAYER_BOTTOM_BASE_NAME: &str = "Board_Array_Marking_Bottom";
 
 /// What an order knows about an array that the board file does not. Each is
 /// printed in the title block and encoded in the Data Matrix when given.
@@ -120,6 +123,18 @@ pub(super) fn add_rail_art(
         top: true,
         copper_layers: stack.len(),
     };
+    let mut used_layer_names = ecad
+        .cad_data
+        .layers
+        .iter()
+        .map(|layer| ipc.resolve(layer.name).to_string())
+        .chain(
+            spec.generated_geometry
+                .layers
+                .iter()
+                .map(|layer| layer.name.clone()),
+        )
+        .collect::<HashSet<_>>();
     use pcb_ir::dialects::Side::{Bottom, Top};
     for (side, copper, mask) in [
         (Top, surface.top_copper, surface.top_soldermask),
@@ -141,6 +156,15 @@ pub(super) fn add_rail_art(
             copper: ipc.resolve(copper),
             mask: ipc.resolve(mask),
             stack: &stack,
+            marking: reserve_unique_name(
+                &mut used_layer_names,
+                if top {
+                    MARKING_LAYER_TOP_BASE_NAME
+                } else {
+                    MARKING_LAYER_BOTTOM_BASE_NAME
+                },
+            ),
+            side: if top { Side::Top } else { Side::Bottom },
         };
         let view_to_packing = view_to_packing(&spec.grid, rotated, top);
         let mut panel = Panel::new(
@@ -211,6 +235,10 @@ struct SideLayers<'a> {
     mask: &'a str,
     /// Every copper layer, from the top.
     stack: &'a [String],
+    /// The documentation layer the serial blank is declared on, made only
+    /// when one is placed.
+    marking: String,
+    side: Side,
 }
 
 /// Turn a side's marks into generated features: copper and mask openings the
@@ -224,11 +252,13 @@ fn emit(
 ) -> Result<()> {
     let mut features: Vec<(&str, Vec<SetFeature>)> = Vec::new();
     let mut overlays: Vec<(&str, Vec<SetFeature>)> = Vec::new();
+    let mut serial_blanks: Vec<(&str, Vec<SetFeature>)> = Vec::new();
     for mark in marks {
         let transform = view_to_packing.concat(mark.transform);
         let (sets, layer) = match mark.layer {
             Layer::Silk => (&mut overlays, layers.silk),
             Layer::Copper => (&mut features, layers.copper),
+            Layer::SerialMarking => (&mut serial_blanks, layers.marking.as_str()),
             Layer::Mask => (&mut features, layers.mask),
             Layer::Stack(index) => (&mut features, layers.stack[index].as_str()),
             Layer::Keepout | Layer::Clear => {
@@ -258,6 +288,19 @@ fn emit(
     }
     for (layer, set) in features {
         geometry.add_layer_feature(GeneratedFeatureScope::Array, layer, set);
+    }
+    // A layer nothing is fabricated from, holding only the area, declared so
+    // that tooling that marks serials finds it by attribute.
+    for (layer, set) in serial_blanks {
+        geometry.layers.push(GeneratedLayer {
+            name: layer.to_string(),
+            layer_function: LayerFunction::Document,
+            side: layers.side,
+            span: None,
+        });
+        geometry
+            .add_layer_feature(GeneratedFeatureScope::Array, layer, set)
+            .serial_marking = Some(stamps::SERIAL_MARKING);
     }
     geometry.overlays.extend(
         overlays

@@ -222,6 +222,7 @@ impl BoardArrayGeneratedGeometry {
                 polarity: Polarity::Positive,
                 copper_balance: None,
                 mouse_bites: false,
+                serial_marking: None,
                 spec_refs: Vec::new(),
                 features,
             },

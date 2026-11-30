@@ -11,7 +11,9 @@ use ipc2581::types::{
 use ipc2581::write;
 use pcb_ir::dialects::ipc::{
     ARRAY_SEPARATION_ATTRIBUTE_NAME, ARRAY_SEPARATION_MOUSE_BITE_VALUE,
-    COPPER_BALANCE_ATTRIBUTE_NAME, CopperBalanceKind,
+    COPPER_BALANCE_ATTRIBUTE_NAME, CopperBalanceKind, MARKING_AREA_ATTRIBUTE_NAME,
+    MARKING_AREA_MODULE_ATTRIBUTE_NAME, MARKING_AREA_SERIAL_DATA_MATRIX_VALUE,
+    MARKING_AREA_SYMBOL_ATTRIBUTE_NAME,
 };
 
 /// Only board-array tooling generates named holes today; the prefix stays
@@ -28,8 +30,19 @@ pub(crate) struct GeneratedLayerFeature {
     pub copper_balance: Option<CopperBalanceKind>,
     /// Declares the set's holes mouse bites, which perforate breakaway tabs.
     pub mouse_bites: bool,
+    /// Declares the set's copper kept blank for a serial number marked on
+    /// each panel later.
+    pub serial_marking: Option<SerialMarking>,
     pub spec_refs: Vec<String>,
     pub features: Vec<SetFeature>,
+}
+
+/// The Data Matrix a serial marking area is sized for.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SerialMarking {
+    /// As `ecc200_12x36`: rows by columns, without the quiet zone.
+    pub symbol: &'static str,
+    pub module_mm: f64,
 }
 
 /// Sequential names for generated holes, unique within one Step.
@@ -75,6 +88,25 @@ pub(crate) fn write_generated_layer_feature(
             ARRAY_SEPARATION_ATTRIBUTE_NAME,
             "STRING",
             ARRAY_SEPARATION_MOUSE_BITE_VALUE,
+        );
+    }
+    if let Some(marking) = layer_feature.serial_marking {
+        write_nonstandard_attribute(
+            writer,
+            MARKING_AREA_ATTRIBUTE_NAME,
+            "STRING",
+            MARKING_AREA_SERIAL_DATA_MATRIX_VALUE,
+        );
+        write_nonstandard_attribute(
+            writer,
+            MARKING_AREA_SYMBOL_ATTRIBUTE_NAME,
+            "STRING",
+            marking.symbol,
+        );
+        write_double_attribute(
+            writer,
+            MARKING_AREA_MODULE_ATTRIBUTE_NAME,
+            marking.module_mm,
         );
     }
     for spec_ref in &layer_feature.spec_refs {

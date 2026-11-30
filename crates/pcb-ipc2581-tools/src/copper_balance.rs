@@ -79,6 +79,7 @@ impl BalanceFeatureSets {
             polarity: Polarity::Positive,
             copper_balance: Some(kind),
             mouse_bites: false,
+            serial_marking: None,
             spec_refs: Vec::new(),
             features,
         };
