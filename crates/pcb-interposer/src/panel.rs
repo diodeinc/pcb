@@ -155,9 +155,12 @@ pub fn extract(design: &Design) -> Result<Panel> {
         } else {
             holes.extend(features.filter_map(|feature| {
                 let diameter = feature.shape.and_then(SimpleShape::hole_size)?;
+                // A breakaway tab's perforations share the tooling holes'
+                // layer and plating.
                 (feature.kind == FeatureKind::Hole
-                    && feature.intent.plating == PlatingKind::NonPlated)
-                    .then(|| (flip(feature.center), diameter))
+                    && feature.intent.plating == PlatingKind::NonPlated
+                    && !feature.is_mouse_bite())
+                .then(|| (flip(feature.center), diameter))
             }));
         }
     }

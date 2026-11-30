@@ -21,6 +21,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 - `pcb ipc gerber` numbers copper layers and blind/buried drill spans by the stackup instead of layer declaration order, so files that declare both outer layers first no longer give two layers the same `L<n>`.
 - `pcb ipc cpl` takes a component's population from the BOM the design references, so variant BOMs that disagree no longer fail with a conflicting population.
 - `pcb ipc interposer` handles board arrays whose packing Step is nested or rotated on the sheet.
+- `pcb ipc interposer` no longer drills a mouse-bite array's breakaway perforations into the interposer or keeps pogo pins clear of them.
 - `pcb ipc dfm` reports each feature's Set number as it is in its own Step, not shifted by earlier Step occurrences.
 - IPC-2581 rendering keeps butt and square caps on strokes wider than the arc they follow, and PNG output no longer paints zero-width strokes.
 - IPC-2581 import warns about holes and slots on layers that cannot image them, skipped user-primitive text, and StepRepeats on non-panel Steps instead of dropping them silently.

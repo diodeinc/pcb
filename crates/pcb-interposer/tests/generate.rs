@@ -341,6 +341,15 @@ fn follows_an_array_the_sheet_turns() {
     let profile = &PANEL[PANEL.find("<Profile>").unwrap()..PANEL.find("</Profile>").unwrap()];
     let turned = PANEL
         .replace(r#"<Step name="array">"#, r#"<Step name="array_packing">"#)
+        // A breakaway tab's perforation, on the tooling holes' layer.
+        .replace(
+            r#"<LayerFeature layerRef="Board_Array_Drill">"#,
+            r#"<LayerFeature layerRef="Board_Array_Drill">
+          <Set polarity="POSITIVE">
+            <NonstandardAttribute name="diode.array_separation" type="STRING" value="mouse_bite"/>
+            <Hole name="b0" type="CIRCLE" diameter="0.5" platingStatus="NONPLATED" plusTol="0" minusTol="0" x="30.0" y="50.0"/>
+          </Set>"#,
+        )
         .replace(
             "</CadData>",
             &format!(
@@ -365,6 +374,8 @@ fn follows_an_array_the_sheet_turns() {
     };
     assert!(hole([71.0, 102.0], 2.1), "{:?}", panel.holes);
     assert!(hole([54.0, 2.5], 2.0), "{:?}", panel.holes);
+    // The interposer registers on tooling holes; it is not perforated.
+    assert!(!hole([44.0, 50.0], 0.5), "{:?}", panel.holes);
     // The bottom fiducial at (11, 3.85), Y up, in the packing.
     assert!(near(panel.fids_bottom[0], [63.0, 3.85]));
 
