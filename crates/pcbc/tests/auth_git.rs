@@ -174,7 +174,10 @@ impl TestContext {
             .env("NO_PROXY", "127.0.0.1,localhost")
             .env("no_proxy", "127.0.0.1,localhost")
             .env("PATH", &self.path)
+            .env_remove("DIODE_CLIENT_ID")
+            .env_remove("DIODE_CLIENT_SECRET")
             .env_remove("DIODE_API_AUTH")
+            .env_remove("DIODE_APP_URL")
             .env_remove("RUST_LOG");
     }
 }
