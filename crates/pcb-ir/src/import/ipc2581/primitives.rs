@@ -2,32 +2,7 @@
 //! styles into arena paths.
 
 use super::*;
-
-#[derive(Debug, Clone, Copy)]
-pub(super) struct IpcPlacement {
-    pub(super) center: Point,
-    pub(super) xform: Xform,
-    pub(super) transform: Affine2,
-}
-
-pub(super) fn ipc_placement(location: Point, xform: Option<Xform>) -> IpcPlacement {
-    let xform = xform.unwrap_or_default();
-    let mut transform = Affine2::placement(location, xform.rotation, Mirror::NONE, xform.scale);
-    // IPC-2581C 3.3 mirrors X after rotation, before board-space translation.
-    if xform.mirror {
-        transform.m00 = -transform.m00;
-        transform.m01 = -transform.m01;
-    }
-    let center = transform.transform_point(Point::new(xform.x_offset, xform.y_offset));
-    transform.m02 = center.x;
-    transform.m12 = center.y;
-
-    IpcPlacement {
-        center,
-        xform,
-        transform,
-    }
-}
+pub(super) use crate::dialects::ipc::xform::{IpcPlacement, ipc_placement};
 
 pub(super) fn apply_ipc_placement(feature: &mut GeometryFeature, placement: IpcPlacement) {
     feature.transform = placement.transform;

@@ -5,12 +5,13 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{Context, Result, bail};
 use ipc2581::Symbol;
 use ipc2581::types::StepRepeat;
-use pcb_ir::dialects::artwork::{
+
+use crate::dialects::artwork::{
     Document, Geometry, GridRepeat, Layer, Object, PaintStage, normalize_bounds,
 };
-use pcb_ir::dialects::ipc::{self, Design, LayerId, StepDefinition};
-use pcb_ir::geom::{Point, Polarity};
-use pcb_ir::import::ipc2581::step_repeat_transform;
+use crate::dialects::ipc::xform::step_repeat_transform;
+use crate::dialects::ipc::{self, Design, LayerId, StepDefinition};
+use crate::geom::{Point, Polarity};
 
 /// The Step a scope draws from: the design's primary Step, or the board
 /// definition it places.

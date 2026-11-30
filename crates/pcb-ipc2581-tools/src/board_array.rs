@@ -66,9 +66,13 @@ pub fn render_board_array_overview_svg(
     if board_fills.is_empty() {
         return Ok(None);
     }
-    let score_lines = crate::geometry::board_array_vscore_lines(imported)?;
-    let profile =
-        crate::geometry::board_array_fabrication_profile(imported, doc, &score_lines, resolution)?;
+    let score_lines = pcb_ir::dialects::ipc::board_array_vscore_lines(imported)?;
+    let profile = pcb_ir::dialects::ipc::board_array_fabrication_profile(
+        imported,
+        doc,
+        &score_lines,
+        resolution,
+    )?;
 
     let guide = Paint::Stroke(StrokeStyle::new(OVERVIEW_STROKE_WIDTH_MM, LineCap::Butt));
     overview.place_layer("Boards", BOARD_FILL, board_fills);

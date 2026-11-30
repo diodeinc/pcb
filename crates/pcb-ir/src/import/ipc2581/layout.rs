@@ -1,10 +1,11 @@
 //! The layout graph: steps, their profiles, and StepRepeat expansion.
 
 use super::*;
+use crate::dialects::ipc::xform::step_repeat_transform;
 
 /// The Step a file is about: the first the Content references, else the
 /// first declared.
-pub fn primary_step<'a>(ipc: &Ipc2581, steps: &'a [Step]) -> Option<&'a Step> {
+pub(super) fn primary_step<'a>(ipc: &Ipc2581, steps: &'a [Step]) -> Option<&'a Step> {
     ipc.content()
         .step_refs
         .first()
@@ -61,35 +62,6 @@ fn warn_unexpanded_repeats(doc: &mut GeometryDocument, ipc: &Ipc2581, step: &Ste
             ipc.resolve(step.name)
         ));
     }
-}
-
-/// Placement of one StepRepeat instance in its parent step, given the
-/// repeated child step's Datum.
-///
-/// A Step's Datum is its point of origin, and x/y plus the grid pitch say
-/// where that point goes (IPC-2581C 8.2.3.3 and 8.2.3.5, as in ODB++
-/// step-and-repeat): the child turns and mirrors about its datum.
-pub fn step_repeat_transform(
-    child_datum: Option<Datum>,
-    repeat: &StepRepeat,
-    ix: u32,
-    iy: u32,
-) -> Affine2 {
-    let datum = child_datum.unwrap_or(Datum { x: 0.0, y: 0.0 });
-    ipc_placement(
-        Point::new(
-            repeat.x + ix as f64 * repeat.dx,
-            repeat.y + iy as f64 * repeat.dy,
-        ),
-        Some(Xform {
-            rotation: repeat.angle,
-            mirror: repeat.mirror,
-            x_offset: -datum.x,
-            y_offset: -datum.y,
-            ..Xform::default()
-        }),
-    )
-    .transform
 }
 
 pub(super) fn append_layout_repeats(

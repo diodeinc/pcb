@@ -12,6 +12,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 - `pcb ipc gerber` and `pcb gerber normalize`/`compare` print a warning for source geometry an exported or compared layer does not carry.
 - `pcb-ir`: the imported IPC-2581 design is `dialects::ipc::Design` (was `import::ipc2581::ImportedDesign`) and the derived physical view is `dialects::physical`; `import::ipc2581` only imports.
+- `pcb-ir`: Step-graph artwork lowering (`dialects::ipc::step_graph`) and the board-array fabrication profile with its V-score lines (`dialects::ipc::board_array_fabrication_profile`, `board_array_vscore_lines`) moved in from `pcb-ipc2581-tools`; `import::ipc2581::extract_layer`, `extract_layer_for_view`, `primary_step`, `step_repeat_transform`, `ipc::FabricationProfileOptions` and the V-score relief solver's inputs are no longer public.
 - `pcb-ir`: removed the `dialects::mask` dialect with `artwork::compose_to_mask`, `render::svg` and `render::png`; compose a layer with `artwork::compose_layer_image` and render artwork with `render::artwork_svg`/`artwork_png`.
 
 ### Fixed

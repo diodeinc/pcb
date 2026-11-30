@@ -21,7 +21,7 @@ use super::pdf::{Align, Canvas, Fonts, INK, Pen, TextStyle, Weight};
 use super::sheet::{BODY, HAIR, HEADING, HEAVY, LABEL, MEDIUM, THIN};
 use super::symbols::symbol;
 use crate::geometry::render::layer_objects;
-use crate::geometry::step_artwork::root_step;
+use pcb_ir::dialects::ipc::step_graph::root_step;
 
 type ViewArtwork = artwork::Document<(), Option<Symbol>>;
 type ViewObject = Object<Option<Symbol>>;
@@ -179,7 +179,7 @@ impl View {
     }
 
     fn finish(mut self) -> Result<Self> {
-        crate::geometry::step_artwork::finish_step_graph_artwork(&mut self.artwork)?;
+        pcb_ir::dialects::ipc::step_graph::finish_step_graph_artwork(&mut self.artwork)?;
         Ok(self)
     }
 }

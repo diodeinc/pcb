@@ -7,9 +7,11 @@
 //! copies.
 //!
 //! Lowering flows out of this dialect: [`process`] normalizes documents,
-//! [`lower`] produces per-layer [`artwork`](crate::dialects::artwork) and
-//! fabrication profiles, [`relief`] computes V-score route reliefs, and
-//! [`analysis`] derives board/panel views from the layout graph.
+//! [`lower`] produces one document's per-layer
+//! [`artwork`](crate::dialects::artwork), [`step_graph`] lowers a design's
+//! Steps once each into artwork that keeps their hierarchy, [`relief`]
+//! computes V-score route reliefs, and [`analysis`] derives board/panel views
+//! from the layout graph.
 
 pub mod analysis;
 pub mod attributes;
@@ -17,6 +19,7 @@ pub mod balancing_region;
 pub(crate) mod classify;
 pub mod design;
 pub mod document;
+mod fabrication;
 pub mod feature;
 pub mod layout;
 pub mod lower;
@@ -26,8 +29,10 @@ pub mod relief;
 mod source_defects;
 pub mod spec;
 pub(crate) mod stackup;
+pub mod step_graph;
 pub mod surface_layers;
 pub mod validate;
+pub(crate) mod xform;
 
 pub use analysis::{
     ArtworkScope, ProfileOccurrenceRole, ProfileSet, SimpleBoardArrayLayout, board_bbox,
@@ -52,6 +57,10 @@ pub use design::{
     LayerId, PackageDefinition, StepDefinition, feature_occurrence_id,
 };
 pub use document::{Document, Layer};
+pub use fabrication::{
+    board_array_fabrication_profile, board_array_fabrication_profile_with_debug,
+    board_array_vscore_lines, vscore_lines,
+};
 pub use feature::{
     CopperBalanceVoid, Feature, FeatureBucket, FeatureDomain, FeatureIntent, FeatureKind,
     FeatureOperation, FeaturePlacementGroup, FeatureRole, FeatureSet, FeatureSpan, FiducialKind,
@@ -62,10 +71,8 @@ pub use layout::{
     LayoutStepKind, StepProfile, StepProfileCutout,
 };
 pub use lower::{
-    ArtworkTarget, BoardArrayFabricationProfile, BoardArrayReliefFeatures,
-    FabricationProfileOptions, board_array_fabrication_profile, contour_flash_aperture,
-    lower_layer_to_artwork, lower_layer_to_artwork_objects_with, lower_layer_to_artwork_with,
-    lower_to_nc,
+    ArtworkTarget, BoardArrayFabricationProfile, contour_flash_aperture, lower_layer_to_artwork,
+    lower_layer_to_artwork_objects_with, lower_layer_to_artwork_with, lower_to_nc,
 };
 pub use source_defects::FlippedRotationDefect;
 pub use spec::{Spec, SpecItem, SpecItemKind, SpecRef};

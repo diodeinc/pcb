@@ -2,12 +2,12 @@ use anyhow::Context;
 use ipc2581::Symbol;
 use pcb_ir::geom::Resolution;
 
-use crate::geometry::step_artwork::{
-    Staged, finish_step_graph_artwork, root_step, step_graph_objects,
-};
 use crate::layers::layer_role;
 use ipc2581::types::LayerFunction;
 use pcb_ir::dialects::artwork::{Geometry, Object, PaintOrder, PaintStage};
+use pcb_ir::dialects::ipc::step_graph::{
+    Staged, finish_step_graph_artwork, root_step, step_graph_objects,
+};
 use pcb_ir::dialects::ipc::{
     ArtworkScope, ArtworkTarget, Feature, FeatureBucket, ProfileSet,
     lower_layer_to_artwork_objects_with, profile_occurrences_for,

@@ -13,9 +13,7 @@ use clap::Parser;
 use pcb_ipc2581_tools::commands::board_array::balance::{
     ArraySupportLayerSource, extract_array_support_layers,
 };
-use pcb_ipc2581_tools::geometry::{
-    board_array_fabrication_profile_with_debug, board_array_vscore_lines, extract_layout,
-};
+use pcb_ipc2581_tools::geometry::extract_layout;
 use pcb_ipc2581_tools::ipc2581::{Ipc2581, Symbol};
 use pcb_ipc2581_tools::layers::copper_layers;
 use pcb_ipc2581_tools::utils::file::load_ipc_file;
@@ -26,6 +24,7 @@ use pcb_ir::dialects::ipc::{
     DEFAULT_BALANCING_GAP_RADIUS_MM, DEFAULT_BALANCING_REGULARIZATION_RADIUS_MM,
     board_array_balancing_region, inspect_board_array_balancing_input, root_panel_step,
 };
+use pcb_ir::dialects::ipc::{board_array_fabrication_profile_with_debug, board_array_vscore_lines};
 use pcb_ir::geom::{BBox, ContourSet};
 use serde::Serialize;
 

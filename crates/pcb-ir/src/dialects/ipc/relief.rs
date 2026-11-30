@@ -34,12 +34,12 @@ use crate::dialects::ipc::{Document, SpecItemKind};
 use crate::geom::path::{ContourBuf, PathCmd, PathOp};
 use crate::geom::{BBox, ContourSet, FillRule, PaintKind, Point};
 
-pub const DEFAULT_ROUTE_TOOL_DIAMETER_MM: f64 = 1.0;
-pub const DEFAULT_RELIEF_TOLERANCE_MM: f64 = 0.01;
-pub const DEFAULT_SCORE_ALIGNMENT_TOLERANCE_MM: f64 = 0.10;
+pub(crate) const DEFAULT_ROUTE_TOOL_DIAMETER_MM: f64 = 1.0;
+pub(crate) const DEFAULT_RELIEF_TOLERANCE_MM: f64 = 0.01;
+pub(crate) const DEFAULT_SCORE_ALIGNMENT_TOLERANCE_MM: f64 = 0.10;
 
 #[derive(Debug, Clone)]
-pub struct VScoreReliefInput {
+pub(crate) struct VScoreReliefInput {
     pub board_boundaries: Vec<ContourBuf>,
     pub board_cutouts: Vec<ContourBuf>,
     pub score_blockers: Vec<ContourBuf>,
@@ -50,7 +50,8 @@ pub struct VScoreReliefInput {
 }
 
 impl VScoreReliefInput {
-    pub fn new(
+    #[cfg(test)]
+    fn new(
         board_boundaries: Vec<ContourBuf>,
         score_lines: Vec<VScoreLine>,
         resolution: Resolution,
@@ -78,7 +79,7 @@ pub struct VScoreLine {
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct VScoreReliefOutput {
+pub(crate) struct VScoreReliefOutput {
     pub relief_contours: Vec<ContourBuf>,
     pub debug: VScoreReliefDebug,
 }
@@ -134,7 +135,7 @@ impl std::error::Error for VScoreReliefError {}
 
 /// The relief contours, with per-boundary construction geometry when
 /// `include_debug` asks for it.
-pub fn vscore_route_reliefs(
+pub(crate) fn vscore_route_reliefs(
     input: &VScoreReliefInput,
     include_debug: bool,
 ) -> Result<VScoreReliefOutput, VScoreReliefError> {
@@ -179,7 +180,7 @@ pub fn vscore_route_reliefs(
     })
 }
 
-pub fn vscore_lines_for(doc: &Document) -> Vec<VScoreLine> {
+pub(crate) fn vscore_lines_for(doc: &Document) -> Vec<VScoreLine> {
     vscore_feature_lines_for(doc)
         .into_iter()
         .map(|(_, line)| line)

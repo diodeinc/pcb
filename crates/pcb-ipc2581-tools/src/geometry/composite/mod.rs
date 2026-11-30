@@ -16,9 +16,9 @@ use pcb_ir::render::composite::{
 
 use crate::accessors::{ColorInfo, IpcAccessor};
 use crate::geometry::render::layer_objects;
-use crate::geometry::step_artwork::root_step;
 use crate::layers::{ir_side, layer_role};
 use crate::{BoardSide, LayoutTarget};
+use pcb_ir::dialects::ipc::step_graph::root_step;
 
 pub mod gerber;
 
@@ -250,8 +250,8 @@ fn array_fabrication(
     imported: &Design,
     resolution: Resolution,
 ) -> Result<Fabrication<Option<Symbol>>> {
-    let lines = crate::geometry::board_array_vscore_lines(imported)?;
-    let removal = crate::geometry::board_array_fabrication_profile(
+    let lines = pcb_ir::dialects::ipc::board_array_vscore_lines(imported)?;
+    let removal = pcb_ir::dialects::ipc::board_array_fabrication_profile(
         imported,
         &imported.geometry,
         &lines,

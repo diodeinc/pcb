@@ -246,7 +246,8 @@ pub(super) fn bom_reference(
     }
 }
 
-pub fn extract_layer(
+#[cfg(test)]
+pub(super) fn extract_layer(
     ipc: &Ipc2581,
     layer_name: &str,
     resolution: Resolution,
@@ -254,7 +255,8 @@ pub fn extract_layer(
     extract_layer_for_view(ipc, layer_name, ArtworkScope::ArrayFlattened, resolution)
 }
 
-pub fn extract_layer_for_view(
+#[cfg(test)]
+pub(super) fn extract_layer_for_view(
     ipc: &Ipc2581,
     layer_name: &str,
     view: ArtworkScope,

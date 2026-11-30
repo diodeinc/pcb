@@ -278,9 +278,13 @@ fn exports_separate_nominal_panel_outlines_and_board_cutouts() {
     Ipc2581::validate(&generated).unwrap();
     let parsed = Ipc2581::parse(&generated).unwrap();
     let layout = geometry::extract_layout(&parsed).unwrap();
-    let profile =
-        geometry::board_array_fabrication_profile(&design(&parsed), &layout, &[], resolution)
-            .unwrap();
+    let profile = pcb_ir::dialects::ipc::board_array_fabrication_profile(
+        &design(&parsed),
+        &layout,
+        &[],
+        resolution,
+    )
+    .unwrap();
     let placed_panels = placed_panels(&layout);
 
     assert_eq!(
@@ -844,9 +848,13 @@ fn balances_gutters_at_the_assembly_panel_density_and_leaves_margins_bare() {
         (placed.width() - 40.0).abs() < 1e-6 && (placed.height() - 90.0).abs() < 1e-6
     }));
 
-    let profile =
-        geometry::board_array_fabrication_profile(&design(&parsed), &layout, &[], resolution)
-            .unwrap();
+    let profile = pcb_ir::dialects::ipc::board_array_fabrication_profile(
+        &design(&parsed),
+        &layout,
+        &[],
+        resolution,
+    )
+    .unwrap();
     let panel_contours = profile
         .assembly_panel_outlines
         .iter()

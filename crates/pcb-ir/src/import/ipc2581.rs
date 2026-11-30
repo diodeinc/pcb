@@ -9,7 +9,7 @@ use ipc2581::types::{
     ConcentricShape, FillProperty, HoleShape as IpcHoleShape, LayerFunction, LineDescGroup,
     LineEnd, LineProperty, PadUse, PlatingStatus, Polarity, PolyStep, SlotShape, StandardPrimitive,
     UserPrimitive, UserShapeType, Xform,
-    ecad::{Datum, FeatureShape, Layer, SetFeature, Step, StepRepeat, StepType, StrokePath},
+    ecad::{FeatureShape, Layer, SetFeature, Step, StepType, StrokePath},
 };
 use ipc2581::{Interner, Ipc2581, Symbol};
 
@@ -37,12 +37,12 @@ mod specs;
 #[cfg(test)]
 mod tests;
 
+pub use self::design::import_design;
 #[cfg(test)]
 use self::design::*;
-pub use self::design::{extract_layer, extract_layer_for_view, import_design};
 #[cfg(test)]
 pub(crate) use self::features::extract_step_layer_local;
 pub use self::features::{StepFiducial, extract_step_fiducials};
-pub use self::layout::{extract_layout, primary_step, step_repeat_transform};
+pub use self::layout::extract_layout;
 pub use self::primitives::polygon_contour;
 use self::{copper_balance::*, features::*, intent::*, layout::*, primitives::*, specs::*};

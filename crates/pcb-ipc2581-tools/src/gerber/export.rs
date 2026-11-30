@@ -12,7 +12,6 @@ use gerberx2::trim_decimal;
 use gerberx2::write_layer;
 use ipc2581::types::{LayerFunction, Side as IpcSide, StandardPrimitive, ecad::Layer};
 
-use crate::geometry;
 use gerberx2::from_artwork::lower_artwork_layer;
 use gerberx2::from_artwork::{ArtworkDocument as GerberArtwork, LayerAttributes, ObjectAttributes};
 use pcb_ir::dialects::artwork::{
@@ -441,7 +440,7 @@ impl GerberPart {
 }
 
 fn gerber_part_for_ipc_view(imported: &Design, view: ArtworkScope) -> Result<GerberPart> {
-    let step = geometry::step_artwork::root_step(imported, false)?;
+    let step = pcb_ir::dialects::ipc::step_graph::root_step(imported, false)?;
     Ok(if view == ArtworkScope::Board || !step.is_panel() {
         GerberPart::Single
     } else if imported.resolve(step.name) == crate::steps::FAB_PANEL_STEP_NAME {
@@ -527,10 +526,10 @@ fn hierarchical_artwork_from_ipc_layer(
         bbox: BBox::empty(),
         meta: spec.meta,
     };
-    geometry::step_artwork::step_graph_artwork(
+    pcb_ir::dialects::ipc::step_graph::step_graph_artwork(
         imported,
         layer,
-        geometry::step_artwork::root_step(imported, false)?,
+        pcb_ir::dialects::ipc::step_graph::root_step(imported, false)?,
         header,
         |step, mut local, artwork| {
             retain_gerber_features(&mut local, spec.role);
@@ -635,27 +634,37 @@ fn board_array_profile_gerber_files(
     resolution: Resolution,
 ) -> Result<Vec<GerberX2File>> {
     let doc = &imported.geometry;
-    let score_lines = geometry::board_array_vscore_lines(imported)?;
+    let score_lines = pcb_ir::dialects::ipc::board_array_vscore_lines(imported)?;
     #[cfg(not(feature = "cli"))]
     if relief_debug_dir.is_some() {
         bail!("filesystem debug output requires the cli feature");
     }
     #[cfg(feature = "cli")]
     let profile = if let Some(debug_dir) = relief_debug_dir {
-        let (profile, relief_debug) = geometry::board_array_fabrication_profile_with_debug(
+        let (profile, relief_debug) =
+            pcb_ir::dialects::ipc::board_array_fabrication_profile_with_debug(
+                imported,
+                doc,
+                &score_lines,
+                resolution,
+            )?;
+        write_vscore_relief_debug(debug_dir, &relief_debug)?;
+        profile
+    } else {
+        pcb_ir::dialects::ipc::board_array_fabrication_profile(
             imported,
             doc,
             &score_lines,
             resolution,
-        )?;
-        write_vscore_relief_debug(debug_dir, &relief_debug)?;
-        profile
-    } else {
-        geometry::board_array_fabrication_profile(imported, doc, &score_lines, resolution)?
+        )?
     };
     #[cfg(not(feature = "cli"))]
-    let profile =
-        geometry::board_array_fabrication_profile(imported, doc, &score_lines, resolution)?;
+    let profile = pcb_ir::dialects::ipc::board_array_fabrication_profile(
+        imported,
+        doc,
+        &score_lines,
+        resolution,
+    )?;
     if profile.purpose == LayoutPurpose::Product {
         let mut contour_groups = profile.array_outlines;
         contour_groups.push(profile.material_removal);
@@ -2128,7 +2137,13 @@ mod tests {
             let ipc = ipc::Ipc2581::parse(&source.replace("SIGNAL", function)).unwrap();
 
             // Check source import and normalization before exporting.
-            let mut doc = pcb_ir::import::ipc2581::extract_layer(&ipc, "TOP", resolution).unwrap();
+            let mut doc = crate::geometry::extract_layer_for_view(
+                &ipc,
+                "TOP",
+                ArtworkScope::ArrayFlattened,
+                resolution,
+            )
+            .unwrap();
             let image = |doc: &Document| {
                 pcb_ir::geom::ContourSet::from_painted_paths(
                     &doc.arena,
@@ -2468,7 +2483,13 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{filename} did not compose: {error}"));
         }
 
-        let mut layer = geometry::extract_layer(&ipc, "F.Cu", resolution).unwrap();
+        let mut layer = crate::geometry::extract_layer_for_view(
+            &ipc,
+            "F.Cu",
+            ArtworkScope::ArrayFlattened,
+            resolution,
+        )
+        .unwrap();
         pcb_ir::dialects::ipc::process::normalize_for_artwork(&mut layer, resolution).unwrap();
         let artwork = pcb_ir::dialects::ipc::lower_layer_to_artwork(
             &layer,

@@ -533,13 +533,6 @@ pub fn nc_linear_slot(feature: &Feature) -> Option<(f64, Point, Point)> {
     ))
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct FabricationProfileOptions {
-    pub relief_features: BoardArrayReliefFeatures,
-    /// Collect per-boundary construction geometry in the returned debug data.
-    pub debug: bool,
-}
-
 /// Semantic profile geometry derived from the IPC layout hierarchy.
 ///
 /// The three fields remain separate in IR: the root boundary, direct child
@@ -560,22 +553,14 @@ pub struct BoardArrayFabricationProfile {
     pub material_removal: Vec<ContourBuf>,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct BoardArrayReliefFeatures {
-    /// Source feature envelopes requiring exposure along a scored board edge.
-    ///
-    /// For non-plated holes/slots this is the mechanical aperture. For plated
-    /// holes/slots this is the actual pad/copper envelope. Only material outside
-    /// the finished board is sacrificial; these never authorize inward cuts.
-    pub score_blockers: Vec<ContourBuf>,
-}
-
 /// Compose the physical outline and material removal of a board array,
-/// including tool-aware V-score relief pockets.
-pub fn board_array_fabrication_profile(
+/// including tool-aware V-score relief pockets around `score_blockers`.
+/// `debug` collects per-boundary construction geometry.
+pub(super) fn layout_fabrication_profile(
     doc: &Document,
     score_lines: &[relief::VScoreLine],
-    options: FabricationProfileOptions,
+    score_blockers: Vec<ContourBuf>,
+    debug: bool,
     resolution: Resolution,
 ) -> Result<(BoardArrayFabricationProfile, relief::VScoreReliefDebug), relief::VScoreReliefError> {
     let Some((_, root_panel)) = root_panel_step(doc) else {
@@ -586,7 +571,7 @@ pub fn board_array_fabrication_profile(
     };
 
     let input = collect_board_array_fabrication_profile_input(doc, root_panel.purpose);
-    compose_board_array_fabrication_profile(input, score_lines, options, resolution)
+    compose_board_array_fabrication_profile(input, score_lines, score_blockers, debug, resolution)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -662,7 +647,8 @@ fn collect_board_array_fabrication_profile_input(
 fn compose_board_array_fabrication_profile(
     input: BoardArrayFabricationProfileInput,
     score_lines: &[relief::VScoreLine],
-    options: FabricationProfileOptions,
+    score_blockers: Vec<ContourBuf>,
+    debug: bool,
     resolution: Resolution,
 ) -> Result<(BoardArrayFabricationProfile, relief::VScoreReliefDebug), relief::VScoreReliefError> {
     // M = source cutouts ∪ board cutouts ∪ V-score relief material.
@@ -683,12 +669,12 @@ fn compose_board_array_fabrication_profile(
         let relief_input = relief::VScoreReliefInput {
             board_boundaries: input.board_boundaries,
             board_cutouts: input.board_cutouts,
-            score_blockers: options.relief_features.score_blockers,
+            score_blockers,
             score_lines: score_lines.to_vec(),
             tool_diameter_mm: relief::DEFAULT_ROUTE_TOOL_DIAMETER_MM,
             resolution,
         };
-        let output = relief::vscore_route_reliefs(&relief_input, options.debug)?;
+        let output = relief::vscore_route_reliefs(&relief_input, debug)?;
         relief_debug = output.debug;
         // Relief contours encode a region with holes for protected board material.
         material_removal.union_assign(&ContourSet::from_contours(
@@ -889,12 +875,8 @@ mod tests {
                 ..Default::default()
             },
             &score_lines,
-            FabricationProfileOptions {
-                relief_features: BoardArrayReliefFeatures {
-                    score_blockers: vec![rectangle_contour(-4.0, 1.0, 1.0, 4.0)],
-                },
-                ..Default::default()
-            },
+            vec![rectangle_contour(-4.0, 1.0, 1.0, 4.0)],
+            false,
             resolution,
         )
         .unwrap();

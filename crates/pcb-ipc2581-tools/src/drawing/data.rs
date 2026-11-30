@@ -740,8 +740,8 @@ impl ArrayData {
             })
             .collect::<HashMap<_, _>>();
         let fiducials = fiducials(imported, &cells)?;
-        let scores = crate::geometry::board_array_vscore_lines(imported)?;
-        let profile = crate::geometry::board_array_fabrication_profile(
+        let scores = pcb_ir::dialects::ipc::board_array_vscore_lines(imported)?;
+        let profile = pcb_ir::dialects::ipc::board_array_fabrication_profile(
             imported,
             geometry,
             &scores,
