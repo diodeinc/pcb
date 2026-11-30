@@ -9,31 +9,23 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use anyhow::{Context, Result, ensure};
 use ipc2581::types::StandardPrimitive;
 
-use crate::dialects::ipc::{ArtworkScope, FeatureRole, FeatureSpan, PlatingKind, PrimitiveRef};
+use super::{Association, PhysicalHoleKind};
+use crate::dialects::ipc::stackup::physical_stackup_layers;
+use crate::dialects::ipc::{
+    ArtworkScope, Design, FeatureDefinitionId, FeatureRole, FeatureSpan, LayerId, PlatingKind,
+    PrimitiveRef, is_copper,
+};
 use crate::geom::dfm::{BBoxIndex, region_clearance_within};
 use crate::geom::{Polarity, Resolution};
-use crate::import::ipc2581::{FeatureDefinitionId, ImportedDesign, LayerId, is_copper};
-use crate::import::physical::{Association, PhysicalHoleKind, physical_stackup_layers};
 
 /// Source definitions safe to remove in *every* occurrence in the complete
 /// board/array/panel. The input must have passed a source-completeness check.
 /// No geometry is mutated. Different-net and unknown-net copper also blocks
 /// removal, as do coincident lands and ambiguous hole associations.
 pub fn isolated_via_lands(
-    design: &ImportedDesign,
+    design: &Design,
     resolution: Resolution,
 ) -> Result<BTreeSet<FeatureDefinitionId>> {
-    ensure!(
-        design
-            .layer_definitions
-            .iter()
-            .enumerate()
-            .all(|(i, layer)| {
-                !(is_copper(layer.layer_function) || layer.layer_function.is_fabrication())
-                    || !design.has_layer_diagnostics(LayerId(i as u32))
-            }),
-        "Cannot prove via isolation: import has geometry diagnostics"
-    );
     let layout = &design.geometry.layout;
     let root =
         layout.steps[layout.root_step.context("Missing layout root")? as usize].source_step_ref;
@@ -55,6 +47,17 @@ pub fn isolated_via_lands(
                 placed.contains(&step.name) && (step.step_repeats.is_empty() || step.is_panel())
             }),
         "Cannot prove via isolation: layout has additional roots, unplaced Steps, or unexpanded repeats"
+    );
+    ensure!(
+        design
+            .layer_definitions
+            .iter()
+            .enumerate()
+            .all(|(i, layer)| {
+                !(is_copper(layer.layer_function) || layer.layer_function.is_fabrication())
+                    || !design.has_layer_diagnostics(LayerId(i as u32))
+            }),
+        "Cannot prove via isolation: import has geometry diagnostics"
     );
     let order = physical_stackup_layers(&design.stackups, &design.layer_definitions)?
         .context("Via cleanup requires an explicit physical stackup")?;
@@ -190,7 +193,7 @@ pub fn isolated_via_lands(
             };
             let image = &images[i];
             let margin = image.uncertainty_mm + max_error + 1e-6;
-            let isolated = claims.get(&crate::import::physical::LandId(occurrence.id)) == Some(&1)
+            let isolated = claims.get(&super::LandId(occurrence.id)) == Some(&1)
                 // A neighboring barrel can contact this land without having
                 // its own land here. Conservatively block on all other holes,
                 // even holes whose span or plating cannot establish contact.

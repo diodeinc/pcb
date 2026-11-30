@@ -12,25 +12,25 @@ use pcb_ir::dialects::ipc::{
     ArtworkScope, Feature, FeatureKind, FeatureSpan, FiducialKind, PlatingKind,
     ProfileOccurrenceRole, ProfileSet, SimpleShape, profile_occurrences_for,
 };
+use pcb_ir::dialects::ipc::{Design, Document, LayerId};
 use pcb_ir::dialects::{LayerRole, Side};
 use pcb_ir::geom::{BBox, ContourBuf, Point, Resolution};
-use pcb_ir::import::ipc2581::{GeometryDocument, ImportedDesign, LayerId};
 
 use crate::accessors::{
     BoardArrayGridInfo, ColorInfo, IpcAccessor, StackupDetails, StackupLayerInfo, StackupLayerType,
 };
-use crate::layers::{copper_order, ir_side, is_copper, layer_role};
+use crate::layers::{ir_side, is_copper, layer_role};
 
 pub struct Source<'a> {
     ipc: &'a Ipc2581,
-    pub imported: &'a ImportedDesign,
+    pub imported: &'a Design,
     accessor: IpcAccessor<'a>,
     pub resolution: Resolution,
     pub stackup: Option<StackupDetails>,
 }
 
 impl<'a> Source<'a> {
-    pub fn new(ipc: &'a Ipc2581, imported: &'a ImportedDesign, resolution: Resolution) -> Self {
+    pub fn new(ipc: &'a Ipc2581, imported: &'a Design, resolution: Resolution) -> Self {
         let accessor = IpcAccessor::new(ipc);
         Self {
             ipc,
@@ -171,11 +171,7 @@ pub fn hole_count(tools: &[DrillTool]) -> usize {
 }
 
 /// Counted from one. An end the span leaves unnamed is its side's outer layer.
-pub fn span_layers(
-    imported: &ImportedDesign,
-    copper: &[Symbol],
-    span: FeatureSpan,
-) -> (usize, usize) {
+pub fn span_layers(imported: &Design, copper: &[Symbol], span: FeatureSpan) -> (usize, usize) {
     let number = |layer: Symbol| {
         let name = imported.resolve(layer);
         let mut copper = copper.iter();
@@ -193,8 +189,8 @@ pub fn span_layers(
 }
 
 /// The drill table of what `scope` materializes, smallest tool first.
-pub fn drill_tools(imported: &ImportedDesign, scope: ArtworkScope) -> Result<Vec<DrillTool>> {
-    let copper = copper_order(imported);
+pub fn drill_tools(imported: &Design, scope: ArtworkScope) -> Result<Vec<DrillTool>> {
+    let copper = imported.copper_stack();
     let layer_count = copper.len().max(1);
     let mut tools = BTreeMap::new();
     for (index, layer) in imported.layer_definitions.iter().enumerate() {
@@ -246,7 +242,7 @@ pub fn drill_tools(imported: &ImportedDesign, scope: ArtworkScope) -> Result<Vec
 }
 
 /// A feature's width, its length where it is not round, and where it is cut.
-fn opening(doc: &GeometryDocument, feature: &Feature) -> Option<(f64, Option<f64>, Hit)> {
+fn opening(doc: &Document, feature: &Feature) -> Option<(f64, Option<f64>, Hit)> {
     match (feature.kind, feature.shape) {
         (FeatureKind::Hole, Some(SimpleShape::Circle { diameter })) if diameter > 0.0 => {
             Some((diameter, None, Hit::Hole(feature.center)))
@@ -306,8 +302,8 @@ impl FabLayer {
 }
 
 /// The copper, mask and legend layers as they are built up, top to bottom.
-pub fn fab_layers(imported: &ImportedDesign) -> Vec<FabLayer> {
-    let copper = copper_order(imported);
+pub fn fab_layers(imported: &Design) -> Vec<FabLayer> {
+    let copper = imported.copper_stack();
     let mut layers = imported
         .layer_definitions
         .iter()
@@ -744,8 +740,8 @@ impl ArrayData {
             })
             .collect::<HashMap<_, _>>();
         let fiducials = fiducials(imported, &cells)?;
-        let scores = crate::geometry::board_array_vscore_lines(imported)?;
-        let profile = crate::geometry::board_array_fabrication_profile(
+        let scores = pcb_ir::dialects::ipc::board_array_vscore_lines(imported)?;
+        let profile = pcb_ir::dialects::ipc::board_array_fabrication_profile(
             imported,
             geometry,
             &scores,
@@ -873,7 +869,7 @@ pub fn perforations(tool: &DrillTool) -> (Vec<Vec<Point>>, Vec<Point>) {
 }
 
 /// Fiducials on outer copper; `cells` maps a cell's step instance to its board.
-fn fiducials(imported: &ImportedDesign, cells: &HashMap<u32, usize>) -> Result<Vec<Fiducial>> {
+fn fiducials(imported: &Design, cells: &HashMap<u32, usize>) -> Result<Vec<Fiducial>> {
     let mut fiducials = Vec::new();
     for (index, layer) in imported.layer_definitions.iter().enumerate() {
         let side = ir_side(layer.side);

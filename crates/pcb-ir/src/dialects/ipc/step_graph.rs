@@ -5,34 +5,31 @@ use std::collections::{HashMap, HashSet};
 use anyhow::{Context, Result, bail};
 use ipc2581::Symbol;
 use ipc2581::types::StepRepeat;
-use pcb_ir::dialects::artwork::{
+
+use crate::dialects::artwork::{
     Document, Geometry, GridRepeat, Layer, Object, PaintStage, normalize_bounds,
 };
-use pcb_ir::geom::{Point, Polarity};
-use pcb_ir::import::ipc2581::{
-    GeometryDocument, ImportedDesign, LayerId, StepDefinition, step_repeat_transform,
-};
+use crate::dialects::ipc::xform::step_repeat_transform;
+use crate::dialects::ipc::{self, Design, LayerId, StepDefinition};
+use crate::geom::{Point, Polarity};
 
 /// The Step a scope draws from: the design's primary Step, or the board
 /// definition it places.
-pub fn root_step(imported: &ImportedDesign, board: bool) -> Result<&StepDefinition> {
+pub fn root_step(imported: &Design, board: bool) -> Result<&StepDefinition> {
     let source = if board {
-        pcb_ir::dialects::ipc::layout_steps_by_kind(
-            &imported.geometry,
-            pcb_ir::dialects::ipc::LayoutStepKind::Board,
-        )
-        .next()
-        .map(|(_, step)| step.source_step_ref)
-        .context("IPC-2581 primary step does not reference a board step")?
+        ipc::layout_steps_by_kind(&imported.geometry, ipc::LayoutStepKind::Board)
+            .next()
+            .map(|(_, step)| step.source_step_ref)
+            .context("IPC-2581 primary step does not reference a board step")?
     } else {
-        pcb_ir::dialects::ipc::root_step(&imported.geometry)
+        ipc::root_step(&imported.geometry)
             .map(|(_, step)| step.source_step_ref)
             .context("IPC-2581 primary step has no canonical layout root")?
     };
     find_step(imported, source)
 }
 
-fn find_step(imported: &ImportedDesign, name: Symbol) -> Result<&StepDefinition> {
+fn find_step(imported: &Design, name: Symbol) -> Result<&StepDefinition> {
     imported
         .steps
         .iter()
@@ -54,13 +51,13 @@ fn find_step(imported: &ImportedDesign, name: Symbol) -> Result<&StepDefinition>
 /// stage, so the layer orders cutouts after all paint exactly as its flat
 /// expansion would.
 pub fn step_graph_artwork<LayerMeta, ObjectMeta: Default>(
-    imported: &ImportedDesign,
+    imported: &Design,
     layer: LayerId,
     root: &StepDefinition,
     header: Layer<LayerMeta>,
     lower_step: impl FnMut(
         &StepDefinition,
-        GeometryDocument,
+        ipc::Document,
         &mut Document<LayerMeta, ObjectMeta>,
     ) -> Result<Vec<Object<ObjectMeta>>>,
 ) -> Result<Document<LayerMeta, ObjectMeta>> {
@@ -78,13 +75,13 @@ pub fn step_graph_artwork<LayerMeta, ObjectMeta: Default>(
 /// return the root's objects by stage, on no layer yet: a drawing composed of
 /// several source layers places them on layers of its own.
 pub fn step_graph_objects<LayerMeta, ObjectMeta: Default>(
-    imported: &ImportedDesign,
+    imported: &Design,
     layer: LayerId,
     root: &StepDefinition,
     artwork: &mut Document<LayerMeta, ObjectMeta>,
     mut lower_step: impl FnMut(
         &StepDefinition,
-        GeometryDocument,
+        ipc::Document,
         &mut Document<LayerMeta, ObjectMeta>,
     ) -> Result<Vec<Object<ObjectMeta>>>,
 ) -> Result<Staged<Vec<Object<ObjectMeta>>>> {
@@ -119,13 +116,13 @@ pub type Staged<T> = [T; 2];
 
 type LowerStep<'a, LayerMeta, ObjectMeta> = dyn FnMut(
         &StepDefinition,
-        GeometryDocument,
+        ipc::Document,
         &mut Document<LayerMeta, ObjectMeta>,
     ) -> Result<Vec<Object<ObjectMeta>>>
     + 'a;
 
 struct StepGraph<'a, LayerMeta, ObjectMeta> {
-    imported: &'a ImportedDesign,
+    imported: &'a Design,
     layer: LayerId,
     artwork: &'a mut Document<LayerMeta, ObjectMeta>,
     /// Each Step's blocks by stage, `None` for a stage it leaves empty. A

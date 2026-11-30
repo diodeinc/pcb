@@ -107,7 +107,6 @@ pub struct BoardArrayScopedObstacle {
     pub region: ContourSet,
 }
 
-/// Parameters controlling safe-region construction.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BalancingRegionOptions {
     /// Required Euclidean clearance from the panel boundary and all obstacles.
@@ -712,7 +711,7 @@ mod tests {
     use crate::dialects::ipc::{
         Feature, FeatureDomain, FeatureKind, FeaturePlacementGroup, FeatureRole, FeatureSet,
         LayoutInstance, LayoutPurpose, LayoutStep, LayoutStepKind, Spec, SpecItem, SpecItemKind,
-        SpecRef, StepProfile, test_symbol as sym,
+        SpecRef, StepProfile, test_rect as rectangle_contour, test_set, test_symbol as sym,
     };
     use crate::geom::{
         Affine2, BBox, ContourBuf, GeometryAccuracy, LineCap, Paint, PathCmd, Point, Polarity,
@@ -1160,18 +1159,8 @@ mod tests {
             .feature_sets
             .extend([Span::single(0), Span::EMPTY].into_iter().zip(0..).map(
                 |(spec_refs, index)| FeatureSet {
-                    layer: 0,
-                    source_set_index: index,
-                    source_geometry_ref: None,
-                    component_ref: None,
-                    geometry_usage: None,
-                    net: None,
-                    polarity: Polarity::Dark,
-                    copper_balance: false,
-                    copper_balance_void: None,
                     spec_refs,
-                    features: Span::single(index),
-                    bbox: BBox::empty(),
+                    ..test_set(index, Span::single(index))
                 },
             ));
         support.features.push(vcut_feature(operation_path, 0));
@@ -1381,16 +1370,6 @@ mod tests {
             min: Point::new(min_x, min_y),
             max: Point::new(max_x, max_y),
         }
-    }
-
-    fn rectangle_contour(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> ContourBuf {
-        ContourBuf::new(vec![
-            PathCmd::move_to(Point::new(min_x, min_y)),
-            PathCmd::line_to(Point::new(max_x, min_y)),
-            PathCmd::line_to(Point::new(max_x, max_y)),
-            PathCmd::line_to(Point::new(min_x, max_y)),
-            PathCmd::close(),
-        ])
     }
 
     fn line_contour(start_x: f64, start_y: f64, end_x: f64, end_y: f64) -> ContourBuf {

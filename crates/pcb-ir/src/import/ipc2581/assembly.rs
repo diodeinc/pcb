@@ -2,12 +2,12 @@ use anyhow::Result;
 use ipc2581::Symbol;
 use ipc2581::types;
 
-use super::ImportedDesign;
+use super::Design;
 use crate::dialects::assembly as ir;
 use crate::dialects::ipc::ArtworkScope;
 use crate::geom::{Affine2, Paint, Point, Polarity};
 
-impl ImportedDesign {
+impl Design {
     /// Lower source-faithful IPC-2581 assembly data into the canonical
     /// assembly dialect for one explicit layout scope.
     pub fn assembly_document(&self, scope: ir::Scope) -> Result<ir::Document> {
@@ -15,25 +15,7 @@ impl ImportedDesign {
             ir::Scope::Board => ArtworkScope::Board,
             ir::Scope::BoardArray => ArtworkScope::ArrayFlattened,
         };
-        let primary_bom = self
-            .content
-            .bom_refs
-            .iter()
-            .find_map(|reference| self.boms.iter().position(|bom| bom.name == *reference))
-            .map(|index| index as u32)
-            .or_else(|| (!self.boms.is_empty()).then_some(0));
-        let occurrences = self
-            .component_occurrences(artwork_scope)?
-            .into_iter()
-            .map(|occurrence| ir::ComponentOccurrence {
-                id: occurrence.id,
-                root_from_component: occurrence.root_from_component,
-                board: occurrence.board,
-                root_from_board: occurrence.root_from_board,
-                board_from_component: occurrence.board_from_component,
-                population: occurrence.population,
-            })
-            .collect();
+        let occurrences = self.component_occurrences(artwork_scope)?;
         let package_context = package_shape_context(self);
 
         Ok(ir::Document {
@@ -79,7 +61,7 @@ impl ImportedDesign {
                         .collect(),
                 })
                 .collect(),
-            primary_bom,
+            primary_bom: self.primary_bom(),
             boms: self.boms.iter().map(|bom| map_bom(self, bom)).collect(),
             avl: self.avl.as_ref().map(|avl| map_avl(self, avl)),
             packages: self
@@ -100,7 +82,7 @@ impl ImportedDesign {
 }
 
 fn map_component(
-    design: &ImportedDesign,
+    design: &Design,
     index: u32,
     component: &super::ComponentDefinition,
 ) -> ir::ComponentDefinition {
@@ -129,7 +111,7 @@ fn map_component(
         weight: source.weight,
         height: source.height,
         standoff: source.standoff,
-        source_transform: source.xform.map(map_transform),
+        face_up: source.xform.is_some_and(|xform| xform.face_up),
         local_from_component: component.local_from_component,
         nonstandard_attributes: source
             .nonstandard_attributes
@@ -148,7 +130,7 @@ fn map_component(
 }
 
 fn map_package(
-    design: &ImportedDesign,
+    design: &Design,
     context: &super::ExtractContext<'_>,
     index: u32,
     package: &super::PackageDefinition,
@@ -217,7 +199,7 @@ fn map_package(
 }
 
 fn map_package_pin(
-    design: &ImportedDesign,
+    design: &Design,
     context: &super::ExtractContext<'_>,
     view: ir::PackagePinView,
     pin: &types::PackagePin,
@@ -270,7 +252,7 @@ fn map_package_pin(
 }
 
 fn map_package_view(
-    design: &ImportedDesign,
+    design: &Design,
     context: &super::ExtractContext<'_>,
     kind: ir::PackageViewKind,
     outline: Option<&types::PackageOutline>,
@@ -294,7 +276,7 @@ fn map_package_view(
 }
 
 fn map_package_outline(
-    design: &ImportedDesign,
+    design: &Design,
     context: &super::ExtractContext<'_>,
     outline: &types::PackageOutline,
 ) -> ir::PackageOutline {
@@ -352,7 +334,7 @@ fn map_package_outline(
 }
 
 fn map_land_pattern(
-    design: &ImportedDesign,
+    design: &Design,
     context: &super::ExtractContext<'_>,
     land_pattern: &types::PackageLandPattern,
 ) -> Result<ir::PackageLandPattern> {
@@ -395,7 +377,7 @@ fn map_land_pattern(
 }
 
 fn map_assembly_drawing(
-    design: &ImportedDesign,
+    design: &Design,
     context: &super::ExtractContext<'_>,
     drawing: &types::PackageAssemblyDrawing,
 ) -> Result<ir::PackageAssemblyDrawing> {
@@ -413,7 +395,7 @@ fn map_assembly_drawing(
 }
 
 fn map_silkscreen(
-    design: &ImportedDesign,
+    design: &Design,
     context: &super::ExtractContext<'_>,
     silkscreen: &types::PackageSilkscreen,
 ) -> Result<ir::PackageSilkscreen> {
@@ -432,7 +414,7 @@ fn map_silkscreen(
 }
 
 fn map_package_marking(
-    design: &ImportedDesign,
+    design: &Design,
     context: &super::ExtractContext<'_>,
     marking: &types::PackageMarking,
 ) -> Result<ir::PackageMarking> {
@@ -447,7 +429,7 @@ fn map_package_marking(
 }
 
 fn map_feature_shape(
-    design: &ImportedDesign,
+    design: &Design,
     context: &super::ExtractContext<'_>,
     shape: &types::FeatureShape,
 ) -> Result<ir::PackageGraphic> {
@@ -486,7 +468,7 @@ fn map_feature_shape(
 }
 
 fn map_standard_shape(
-    design: &ImportedDesign,
+    design: &Design,
     context: &super::ExtractContext<'_>,
     shape: &types::StandardShape,
 ) -> Result<ir::PackageShape> {
@@ -501,7 +483,7 @@ fn map_standard_shape(
 }
 
 fn map_standard_reference(
-    design: &ImportedDesign,
+    design: &Design,
     context: &super::ExtractContext<'_>,
     reference: Symbol,
 ) -> Result<ir::PackageShape> {
@@ -520,7 +502,7 @@ fn map_standard_reference(
 }
 
 fn map_user_reference(
-    design: &ImportedDesign,
+    design: &Design,
     context: &super::ExtractContext<'_>,
     reference: Symbol,
 ) -> ir::PackageShape {
@@ -537,7 +519,7 @@ fn map_user_reference(
 }
 
 fn lower_standard_primitive(
-    design: &ImportedDesign,
+    design: &Design,
     context: &super::ExtractContext<'_>,
     primitive: &types::StandardPrimitive,
     mut references: Vec<ir::PackageGeometryReference>,
@@ -629,7 +611,7 @@ fn geometry_status(unresolved: bool, partial: bool) -> ir::PackageGeometryStatus
 }
 
 fn geometry_reference(
-    design: &ImportedDesign,
+    design: &Design,
     kind: ir::PackageGeometryReferenceKind,
     id: Symbol,
 ) -> ir::PackageGeometryReference {
@@ -639,7 +621,7 @@ fn geometry_reference(
     }
 }
 
-fn package_shape_context(design: &ImportedDesign) -> super::ExtractContext<'_> {
+fn package_shape_context(design: &Design) -> super::ExtractContext<'_> {
     super::ExtractContext::new(
         &design.strings,
         &design.content,
@@ -647,7 +629,7 @@ fn package_shape_context(design: &ImportedDesign) -> super::ExtractContext<'_> {
     )
 }
 
-fn map_bom(design: &ImportedDesign, bom: &types::Bom) -> ir::Bom {
+fn map_bom(design: &Design, bom: &types::Bom) -> ir::Bom {
     ir::Bom {
         name: design.resolve(bom.name).to_owned(),
         header: bom.header.as_ref().map(|header| ir::BomHeader {
@@ -683,10 +665,7 @@ fn map_bom(design: &ImportedDesign, bom: &types::Bom) -> ir::Bom {
     }
 }
 
-fn map_bom_designator(
-    design: &ImportedDesign,
-    designator: &types::BomDesignator,
-) -> ir::BomDesignator {
+fn map_bom_designator(design: &Design, designator: &types::BomDesignator) -> ir::BomDesignator {
     match designator {
         types::BomDesignator::Reference(reference) => {
             ir::BomDesignator::Reference(ir::ReferenceDesignator {
@@ -741,10 +720,7 @@ fn map_bom_designator(
     }
 }
 
-fn map_named_designator(
-    design: &ImportedDesign,
-    named: &types::BomNamedDesignator,
-) -> ir::NamedDesignator {
+fn map_named_designator(design: &Design, named: &types::BomNamedDesignator) -> ir::NamedDesignator {
     ir::NamedDesignator {
         name: design.resolve(named.name).to_owned(),
         layer_ref: resolve_optional(design, named.layer_ref),
@@ -752,7 +728,7 @@ fn map_named_designator(
 }
 
 fn map_characteristics(
-    design: &ImportedDesign,
+    design: &Design,
     characteristics: &types::Characteristics,
 ) -> ir::Characteristics {
     let mut values = Vec::new();
@@ -809,7 +785,7 @@ fn map_characteristics(
     }
 }
 
-fn map_avl(design: &ImportedDesign, avl: &types::Avl) -> ir::Avl {
+fn map_avl(design: &Design, avl: &types::Avl) -> ir::Avl {
     ir::Avl {
         name: design.resolve(avl.name).to_owned(),
         header: avl.header.as_ref().map(|header| ir::AvlHeader {
@@ -921,11 +897,11 @@ fn map_moisture_sensitivity(sensitivity: types::MoistureSensitivity) -> ir::Mois
     }
 }
 
-fn resolve_optional(design: &ImportedDesign, symbol: Option<Symbol>) -> Option<String> {
+fn resolve_optional(design: &Design, symbol: Option<Symbol>) -> Option<String> {
     symbol.map(|symbol| design.resolve(symbol).to_owned())
 }
 
-fn resolve_all(design: &ImportedDesign, symbols: &[Symbol]) -> Vec<String> {
+fn resolve_all(design: &Design, symbols: &[Symbol]) -> Vec<String> {
     symbols
         .iter()
         .map(|symbol| design.resolve(*symbol).to_owned())

@@ -35,7 +35,7 @@ impl Document {
         Self::default()
     }
 
-    /// Append a styled path over the given contours; returns the path index.
+    /// Returns the path index.
     pub fn push_path(
         &mut self,
         paint: Paint,
@@ -44,7 +44,6 @@ impl Document {
         self.arena.push_path(paint, contours)
     }
 
-    /// Detach the contours of a path, transformed exactly into another frame.
     pub fn transformed_path_contours(&self, path: u32, transform: Affine2) -> Vec<ContourBuf> {
         let path = self.arena.path(path);
         if transform.is_identity() {
@@ -55,7 +54,6 @@ impl Document {
         }
     }
 
-    /// Bounding box of a path transformed into another frame.
     pub fn transformed_path_bbox(&self, path: u32, transform: Affine2) -> BBox {
         let path = self.arena.path(path);
         self.arena
@@ -77,7 +75,6 @@ impl Document {
         id
     }
 
-    /// The IPC `Set` a feature came from, if it came from one.
     pub fn feature_set(&self, feature: &Feature) -> Option<&FeatureSet> {
         feature
             .set
@@ -122,6 +119,14 @@ impl Document {
             .collect()
     }
 
+    /// Append references to named specs; returns their span of `spec_refs`.
+    pub fn push_spec_refs(&mut self, specs: &[Symbol]) -> crate::geom::Span {
+        let start = self.spec_refs.len() as u32;
+        self.spec_refs
+            .extend(specs.iter().map(|&spec| SpecRef { spec }));
+        crate::geom::Span::new(start, specs.len() as u32)
+    }
+
     pub fn warn(&mut self, message: impl Into<String>) {
         self.diagnostics.push(Diagnostic::warning(message));
     }
@@ -146,7 +151,6 @@ impl Document {
     }
 }
 
-/// One source layer with its extracted features.
 #[derive(Debug, Clone)]
 pub struct Layer {
     pub name: String,

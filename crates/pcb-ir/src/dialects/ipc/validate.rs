@@ -11,89 +11,73 @@ use crate::geom::{Diagnostics, PaintKind, Point, tol};
 /// sequential semantics. All problems are collected.
 pub fn validate_artwork_ready(doc: &Document) -> Result<(), Diagnostics> {
     let mut diagnostics = Diagnostics::default();
-    validate_homogeneous_features_into(doc, &mut diagnostics);
+    for (index, group) in doc.feature_placement_groups.iter().enumerate() {
+        let spans = [
+            group.features.validate(
+                "feature placement group features",
+                index,
+                doc.features.len(),
+            ),
+            group.placements.validate(
+                "feature placement group placements",
+                index,
+                doc.feature_placements.len(),
+            ),
+        ];
+        for error in spans.into_iter().filter_map(Result::err) {
+            diagnostics.error(error);
+        }
+    }
     for (feature_index, feature) in doc.features.iter().enumerate() {
-        if feature.paths.is_empty() {
-            continue;
-        }
-        if feature.clears_previous_in_set {
-            diagnostics.error(format!(
-                "feature {feature_index} still has unresolved set-void clear semantics"
-            ));
-        }
-        validate_feature_arcs(doc, feature_index, feature, &mut diagnostics);
+        validate_feature(doc, feature_index, feature, &mut diagnostics);
     }
     diagnostics.into_result()
 }
 
-fn validate_homogeneous_features_into(doc: &Document, diagnostics: &mut Diagnostics) {
-    let group_spans = doc
-        .feature_placement_groups
-        .iter()
-        .enumerate()
-        .flat_map(|(index, group)| {
-            [
-                group.features.validate(
-                    "feature placement group features",
-                    index,
-                    doc.features.len(),
-                ),
-                group.placements.validate(
-                    "feature placement group placements",
-                    index,
-                    doc.feature_placements.len(),
-                ),
-            ]
-        });
-    for error in group_spans.filter_map(Result::err) {
-        diagnostics.error(error);
-    }
-    for (feature_index, feature) in doc.features.iter().enumerate() {
-        if let Some(group) = feature.placement_group
-            && group as usize >= doc.feature_placement_groups.len()
-        {
-            diagnostics.error(format!(
-                "feature {feature_index} references missing placement group {group}"
-            ));
-        }
-        if let Err(error) =
-            feature
-                .paths
-                .validate("feature paths", feature_index, doc.arena.paths.len())
-        {
-            diagnostics.error(error);
-            continue;
-        }
-        let mut feature_kind = None;
-        for path_index in feature.paths.indices() {
-            let path_kind = doc.arena.paths[path_index as usize].paint.kind();
-            if path_kind == PaintKind::None {
-                diagnostics.error(format!(
-                    "feature {feature_index} path {path_index} is unpainted"
-                ));
-                continue;
-            }
-
-            match feature_kind {
-                Some(previous) if previous != path_kind => {
-                    diagnostics.error(format!(
-                        "feature {feature_index} mixes {previous:?} and {path_kind:?} paths"
-                    ));
-                }
-                None => feature_kind = Some(path_kind),
-                _ => {}
-            }
-        }
-    }
-}
-
-fn validate_feature_arcs(
+fn validate_feature(
     doc: &Document,
     feature_index: usize,
     feature: &Feature,
     diagnostics: &mut Diagnostics,
 ) {
+    if let Some(group) = feature.placement_group
+        && group as usize >= doc.feature_placement_groups.len()
+    {
+        diagnostics.error(format!(
+            "feature {feature_index} references missing placement group {group}"
+        ));
+    }
+    // Nothing below can read paths the arena does not hold.
+    if let Err(error) =
+        feature
+            .paths
+            .validate("feature paths", feature_index, doc.arena.paths.len())
+    {
+        diagnostics.error(error);
+        return;
+    }
+    if feature.paths.is_empty() {
+        return;
+    }
+    if feature.clears_previous_in_set {
+        diagnostics.error(format!(
+            "feature {feature_index} still has unresolved set-void clear semantics"
+        ));
+    }
+    let mut feature_kind = None;
     for path_index in feature.paths.indices() {
+        let path_kind = doc.arena.paths[path_index as usize].paint.kind();
+        if path_kind == PaintKind::None {
+            diagnostics.error(format!(
+                "feature {feature_index} path {path_index} is unpainted"
+            ));
+        } else if let Some(previous) = feature_kind.replace(path_kind)
+            && previous != path_kind
+        {
+            diagnostics.error(format!(
+                "feature {feature_index} mixes {previous:?} and {path_kind:?} paths"
+            ));
+        }
         if let Err(message) = validate_path_arcs(doc, feature_index, path_index) {
             diagnostics.error(message);
         }
@@ -156,4 +140,22 @@ fn validate_arc_command(
 fn arc_radii_nearly_equal(left: f64, right: f64) -> bool {
     (left - right).abs()
         <= tol::ARC_RADIUS_MM.max(tol::EPSILON_MM * left.abs().max(right.abs()).max(1.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dialects::ipc::feature::FeatureKind;
+    use crate::geom::{Polarity, Span};
+
+    #[test]
+    fn a_feature_naming_missing_paths_is_reported_not_read() {
+        let mut doc = Document::new();
+        let mut feature = Feature::new(FeatureKind::Polygon, Polarity::Dark);
+        feature.paths = Span::new(5, 1);
+        doc.features.push(feature);
+        let problems = validate_artwork_ready(&doc).unwrap_err();
+        assert_eq!(problems.0.len(), 1);
+        assert!(problems.to_string().contains("feature paths"));
+    }
 }

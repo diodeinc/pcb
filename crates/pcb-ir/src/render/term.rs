@@ -63,7 +63,7 @@ fn write_terminal_png(png: Vec<u8>) -> Result<(), String> {
     Ok(())
 }
 
-pub fn write_kitty_png<W: Write>(writer: &mut W, png: &[u8]) -> io::Result<()> {
+fn write_kitty_png<W: Write>(writer: &mut W, png: &[u8]) -> io::Result<()> {
     let encoded = STANDARD.encode(png);
     let mut chunks = encoded.as_bytes().chunks(KITTY_CHUNK_SIZE).peekable();
     let mut first = true;

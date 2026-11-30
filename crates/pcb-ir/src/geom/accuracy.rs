@@ -19,32 +19,15 @@
 //!
 //! # Why significance is not a fraction of accuracy
 //!
-//! The default significance is 1 µm and the default approximation budget is
-//! 10 µm, but their ratio is not a geometric invariant. Significance drops
-//! rings whose absolute area is at most `tolerance_mm²`, even for exact
-//! polygons with zero uncertainty; that deliberate removal is not charged
-//! to the approximation budget. For example, an exact 2 µm square survives
-//! a 1 µm tolerance but disappears at 3 µm. Deriving significance as one
-//! tenth of accuracy would therefore delete it merely by loosening the
-//! budget from 10 µm to 30 µm, with no approximation involved. Dropping a
-//! hole ring likewise fills a hole. Containment slack also changes query
-//! answers independently of how accurately the boundary was prepared.
-//!
-//! Existing callers need different policies even with the same budget:
-//! Gerber composition uses zero significance to avoid filtering rings;
-//! V-score relief uses `DEFAULT_RELIEF_TOLERANCE_MM` (0.01 mm) for relief
-//! significance and boundary validation; copper-balance void verification
-//! uses 1e-5 mm. The latter is distinct from its 1e-5 mm² mismatch-area
-//! limit. Relief lowering and void verification retain these significance
-//! tolerances while preserving the caller's accuracy budget.
-//! Export's zero significance does not imply zero approximation uncertainty.
-//!
-//! Neither the allowed budget nor the accumulated uncertainty identifies
-//! which small rings are intentional features and which are approximation
-//! artefacts. An area cutoff cannot certify topology within an uncertainty
-//! band. Keep [`Resolution`] as the pair of caller policy and error budget:
-//! deriving one from the other would change semantics, not just simplify
-//! error accounting.
+//! Significance drops rings whose absolute area is at most `tolerance_mm²`,
+//! even for exact polygons with zero uncertainty, and that removal is not
+//! charged to the approximation budget. An exact 2 µm square survives a 1 µm
+//! tolerance but disappears at 3 µm, so deriving significance as a tenth of
+//! accuracy would delete it merely by loosening the budget from 10 µm to
+//! 30 µm; dropping a hole ring likewise fills the hole. Containment slack
+//! also changes query answers independently of how accurately the boundary
+//! was prepared, and callers with one budget need different significance:
+//! Gerber composition uses zero so that no ring is filtered.
 //!
 //! # What `uncertainty_mm` certifies
 //!
@@ -53,11 +36,10 @@
 //! offsets record the chord or join error they introduce; a boolean's
 //! boundary consists of pieces of its operands' boundaries and their
 //! crossings, so it inherits the larger operand uncertainty plus coordinate
-//! rounding. Every operation checks the accumulated total against the
-//! region's budget and fails rather than return a region it cannot certify;
-//! combining regions prepared at different budgets takes the tighter one.
-//! This bounds positional error, not nearest-contact motion, normals, or
-//! correspondence between individual source and prepared boundary branches.
+//! rounding; combining regions prepared at different budgets takes the
+//! tighter one. This bounds positional error, not nearest-contact motion,
+//! normals, or correspondence between individual source and prepared
+//! boundary branches.
 //!
 //! The band is about the *source* boundary, not the boundary of the exactly
 //! composed set. Two source features that adjoin or overlap along a curve
@@ -79,12 +61,10 @@ pub struct Resolution {
     /// Minimum significant feature size and containment slack, in
     /// millimetres. Zero keeps every ring and tests containment exactly.
     pub tolerance_mm: f64,
-    /// Total accumulated approximation budget.
     pub accuracy: GeometryAccuracy,
 }
 
 impl Default for Resolution {
-    /// Sub-micrometre significance with the default budget.
     fn default() -> Self {
         Self {
             tolerance_mm: super::tol::REGION_MM,
@@ -101,7 +81,6 @@ impl Resolution {
         }
     }
 
-    /// The same budget with a different significance tolerance.
     pub fn with_tolerance(self, tolerance_mm: f64) -> Self {
         Self {
             tolerance_mm,
@@ -109,7 +88,6 @@ impl Resolution {
         }
     }
 
-    /// The same significance with a different budget.
     pub fn with_accuracy(self, accuracy: GeometryAccuracy) -> Self {
         Self { accuracy, ..self }
     }
@@ -176,7 +154,6 @@ impl GeometryAccuracy {
         self.0
     }
 
-    /// The tighter of two budgets.
     pub fn min(self, other: Self) -> Self {
         Self(self.0.min(other.0))
     }

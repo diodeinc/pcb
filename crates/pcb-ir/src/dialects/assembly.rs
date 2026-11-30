@@ -36,15 +36,7 @@ impl Document {
         &self,
         component: &ComponentDefinition,
     ) -> Option<BomReferenceId> {
-        self.primary_bom
-            .and_then(|primary| {
-                component
-                    .bom_references
-                    .iter()
-                    .copied()
-                    .find(|reference| reference.bom == primary)
-            })
-            .or_else(|| component.bom_references.first().copied())
+        BomReferenceId::preferred(&component.bom_references, self.primary_bom)
     }
 }
 
@@ -95,6 +87,18 @@ pub enum LayoutOccurrenceId {
     Instance(u32),
 }
 
+impl BomReferenceId {
+    /// Of one component's references, the one that speaks for it: its entry
+    /// in the primary BOM, else its first.
+    pub fn preferred(references: &[Self], primary_bom: Option<u32>) -> Option<Self> {
+        references
+            .iter()
+            .find(|reference| Some(reference.bom) == primary_bom)
+            .or(references.first())
+            .copied()
+    }
+}
+
 impl LayoutOccurrenceId {
     pub(crate) fn source_instance(self) -> Option<u32> {
         match self {
@@ -122,7 +126,8 @@ pub struct ComponentDefinition {
     pub weight: Option<f64>,
     pub height: Option<f64>,
     pub standoff: Option<f64>,
-    pub source_transform: Option<Transform>,
+    /// Whether the source places the component face up.
+    pub face_up: bool,
     pub local_from_component: Affine2,
     pub nonstandard_attributes: Vec<Attribute>,
     pub slot_cavity_ref: Option<String>,

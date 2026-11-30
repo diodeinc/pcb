@@ -36,11 +36,11 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use ipc2581::Symbol;
+use pcb_ir::dialects::assembly::LayoutOccurrenceId;
 use pcb_ir::dialects::ipc::ArtworkScope;
 use pcb_ir::geom::dfm::{COMPARISON_EPSILON_MM, Distance};
 use pcb_ir::geom::region::PaintComposer;
 use pcb_ir::geom::{BBox, ContourSet, Point, Polarity, Resolution};
-use pcb_ir::import::ipc2581::LayoutOccurrenceId;
 use sha2::{Digest, Sha256};
 
 use super::design::{ConductorId, CopperConductor, Design, Hole, HoleClass, Land, Slot};
@@ -1001,7 +1001,7 @@ pub(super) struct Ownership<'a> {
     step: Option<Symbol>,
     instance: Option<u32>,
     nets: Vec<Symbol>,
-    lands: Vec<pcb_ir::import::physical::LandId>,
+    lands: Vec<pcb_ir::dialects::physical::LandId>,
     drilled: Drilled<'a>,
 }
 

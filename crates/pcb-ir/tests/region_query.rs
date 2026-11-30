@@ -197,11 +197,9 @@ fn batches_match_exhaustive_measurements_and_repeated_queries() {
         })
         .collect::<Vec<_>>();
     let inside = region.contains_points_batch(&points);
-    let distances = prepared.signed_distances(&points);
-    for ((&point, distance), inside) in points.iter().zip(&distances).zip(inside) {
-        assert_eq!(*distance, prepared.signed_distance(point));
+    for (&point, inside) in points.iter().zip(inside) {
         assert_eq!(prepared.winding(point) != 0, inside);
-        let distance = distance.unwrap();
+        let distance = prepared.signed_distance(point).unwrap();
         let expected = region
             .rings
             .iter()
@@ -277,15 +275,17 @@ fn empty_degenerate_and_invalid_queries_have_no_witness() {
     )
     .unwrap()
     .prepare_query();
-    let points = [
+    for point in [
         Point::new(f64::NAN, 1.0),
         Point::new(1.0, f64::INFINITY),
         Point::new(f64::NEG_INFINITY, 1.0),
-        Point::new(1.0, 1.0),
-    ];
-    let distances = prepared.signed_distances(&points);
-    assert_eq!(&distances[..3], &[None, None, None]);
-    near(distances[3].unwrap().mm, -1.0);
+    ] {
+        assert_eq!(prepared.signed_distance(point), None);
+    }
+    near(
+        prepared.signed_distance(Point::new(1.0, 1.0)).unwrap().mm,
+        -1.0,
+    );
 }
 
 #[test]

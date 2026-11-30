@@ -13,17 +13,17 @@ use pcb_ir::dialects::ipc::{
     BoardArraySupportLayerPolicy, board_array_balancing_region,
     collect_board_array_balancing_input,
 };
+use pcb_ir::dialects::ipc::{Design, LayerId};
 use pcb_ir::geom::attachment::transform_region;
 use pcb_ir::geom::copper_balance::{DenseCopperBalanceProfile, map_layers};
 use pcb_ir::geom::{Affine2, ContourSet, Resolution};
-use pcb_ir::import::ipc2581::{ImportedDesign, LayerId, import_design};
+use pcb_ir::import::ipc2581::import_design;
 
 use crate::copper_balance::{
     CERTIFICATE_AREA_TOLERANCE_MM2, CopperBalancePlan, PreparedCopperLayer,
     physical_copper_stack_weights, solve_copper_balance,
 };
 use crate::generated::GeneratedLayerFeature;
-use crate::geometry;
 use crate::ipc2581::Ipc2581;
 
 /// Plan best-effort copper balancing for every copper layer in a board array.
@@ -46,11 +46,15 @@ pub fn generate_automatic_board_array_copper_balance(
     let resolution = Resolution::new(tolerance_mm, DenseCopperBalanceProfile::V1.accuracy);
     let imported = import_design(ipc, resolution)?;
     let layout = &imported.geometry;
-    let score_lines = geometry::board_array_vscore_lines(&imported)
+    let score_lines = pcb_ir::dialects::ipc::board_array_vscore_lines(&imported)
         .context("failed to extract board-array V-scores for copper balancing")?;
-    let fabrication_profile =
-        geometry::board_array_fabrication_profile(&imported, layout, &score_lines, resolution)
-            .context("failed to derive board-array fabrication profile for copper balancing")?;
+    let fabrication_profile = pcb_ir::dialects::ipc::board_array_fabrication_profile(
+        &imported,
+        layout,
+        &score_lines,
+        resolution,
+    )
+    .context("failed to derive board-array fabrication profile for copper balancing")?;
     let ecad = ipc.ecad().context("IPC-2581 file has no ECAD section")?;
     let copper_layers = crate::layers::copper_layers(ecad);
     // Every layer's array-support view copies the whole layout, so the views
@@ -147,7 +151,7 @@ pub struct BalanceKeepout {
 /// their union is the image a flattened composition would reach after
 /// stroking and uniting every board's copper again for every instance.
 pub(crate) fn existing_copper(
-    imported: &ImportedDesign,
+    imported: &Design,
     layer_names: &[String],
     panel: &ContourSet,
     resolution: Resolution,
@@ -247,14 +251,12 @@ pub struct ArraySupportLayerSource {
     pub name: String,
     pub layer_function: LayerFunction,
     pub policy: BoardArraySupportLayerPolicy,
-    pub document: pcb_ir::import::ipc2581::GeometryDocument,
+    pub document: pcb_ir::dialects::ipc::Document,
 }
 
 /// Extract every ECAD layer as an `ArraySupport` document for safe-region
 /// discovery.
-pub fn extract_array_support_layers(
-    imported: &ImportedDesign,
-) -> Result<Vec<ArraySupportLayerSource>> {
+pub fn extract_array_support_layers(imported: &Design) -> Result<Vec<ArraySupportLayerSource>> {
     imported
         .layer_definitions
         .iter()

@@ -27,10 +27,6 @@ impl Affine2 {
         m12: 0.0,
     };
 
-    pub fn identity() -> Self {
-        Self::IDENTITY
-    }
-
     pub fn translation(offset: Point) -> Self {
         Self {
             m02: offset.x,

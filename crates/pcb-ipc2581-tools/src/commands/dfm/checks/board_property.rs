@@ -555,10 +555,7 @@ fn surface_finish(
     Ok(judged(finishes.len(), nonconforming))
 }
 
-fn layer_ref(
-    imported: &pcb_ir::import::ipc2581::ImportedDesign,
-    layer: &ipc2581::types::Layer,
-) -> LayerRef {
+fn layer_ref(imported: &pcb_ir::dialects::ipc::Design, layer: &ipc2581::types::Layer) -> LayerRef {
     LayerRef {
         name: imported.resolve(layer.name).to_owned(),
         function: layer.layer_function.as_str().to_owned(),

@@ -6,10 +6,10 @@ use pcb_ir::dialects::ipc::process::{normalize_for_artwork, retain_features};
 use pcb_ir::dialects::ipc::{
     ArtworkScope, ArtworkTarget, Feature, LayoutStepKind, lower_layer_to_artwork_objects_with,
 };
+use pcb_ir::dialects::ipc::{Design, Document, LayerId};
 use pcb_ir::dialects::{LayerRole, Side};
 use pcb_ir::geom::{BBox, ContourBuf, FillRule, LineCap, Paint, Point, Polarity, Resolution};
 use pcb_ir::geom::{PathCmd, StrokeStyle};
-use pcb_ir::import::ipc2581::{GeometryDocument, ImportedDesign, LayerId};
 use pcb_ir::render::{LayerStyle, RenderOptions};
 
 use crate::accessors::{BoardArrayGridInfo, IpcAccessor};
@@ -36,7 +36,7 @@ const VSCORE_GUIDE: LayerStyle = style(0xdc2626, 1.0);
 
 pub fn render_board_array_overview_svg(
     accessor: &IpcAccessor<'_>,
-    imported: &ImportedDesign,
+    imported: &Design,
     resolution: Resolution,
 ) -> Result<Option<String>> {
     let Some(grid) = accessor
@@ -66,9 +66,13 @@ pub fn render_board_array_overview_svg(
     if board_fills.is_empty() {
         return Ok(None);
     }
-    let score_lines = crate::geometry::board_array_vscore_lines(imported)?;
-    let profile =
-        crate::geometry::board_array_fabrication_profile(imported, doc, &score_lines, resolution)?;
+    let score_lines = pcb_ir::dialects::ipc::board_array_vscore_lines(imported)?;
+    let profile = pcb_ir::dialects::ipc::board_array_fabrication_profile(
+        imported,
+        doc,
+        &score_lines,
+        resolution,
+    )?;
 
     let guide = Paint::Stroke(StrokeStyle::new(OVERVIEW_STROKE_WIDTH_MM, LineCap::Butt));
     overview.place_layer("Boards", BOARD_FILL, board_fills);
@@ -137,7 +141,7 @@ impl Overview {
 
     /// Every placed board, as its fill and as its outline. A board Step's
     /// profile is one block, so the array draws its board once.
-    fn boards(&mut self, doc: &GeometryDocument) -> [Vec<Geometry>; 2] {
+    fn boards(&mut self, doc: &Document) -> [Vec<Geometry>; 2] {
         let mut blocks = HashMap::new();
         let placed = doc
             .layout
@@ -167,7 +171,7 @@ impl Overview {
 
     /// A board Step's profile as a filled block, cutouts open, and as a
     /// block of its outer outline; `None` for a Step without a profile.
-    fn board_blocks(&mut self, doc: &GeometryDocument, step: u32) -> Option<[u32; 2]> {
+    fn board_blocks(&mut self, doc: &Document, step: u32) -> Option<[u32; 2]> {
         let profiles = doc.layout.steps[step as usize]
             .profiles
             .indices()
@@ -232,11 +236,7 @@ impl Overview {
     /// Draw the features native to a single-layer support document. V-score
     /// features draw as guides wide enough to see; everything else lowers as
     /// the artwork it is, so paint polarity images as it fabricates.
-    fn draw_support_layer(
-        &mut self,
-        mut doc: GeometryDocument,
-        resolution: Resolution,
-    ) -> Result<()> {
+    fn draw_support_layer(&mut self, mut doc: Document, resolution: Resolution) -> Result<()> {
         let Some(layer) = doc.layers.first() else {
             return Ok(());
         };
@@ -279,7 +279,7 @@ impl Overview {
     }
 }
 
-fn vscore_guides(doc: &GeometryDocument, feature: &Feature) -> Vec<(StrokeStyle, Vec<ContourBuf>)> {
+fn vscore_guides(doc: &Document, feature: &Feature) -> Vec<(StrokeStyle, Vec<ContourBuf>)> {
     doc.placements_for_feature(feature)
         .iter()
         .flat_map(|&placement| {

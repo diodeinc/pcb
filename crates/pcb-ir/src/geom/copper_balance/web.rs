@@ -47,7 +47,6 @@ pub struct HoneycombPolyline {
     pub points: Vec<Point>,
 }
 
-/// Built honeycomb web together with its measured copper area.
 #[derive(Debug, Clone)]
 pub(super) struct BuiltHoneycombWeb {
     pub(super) polylines: Vec<HoneycombPolyline>,
@@ -549,6 +548,10 @@ impl<'a> WebBuilder<'a> {
                     .push(edge.width_um);
             }
         }
+        // Sums and ring order must not follow the map's iteration order,
+        // which differs between targets.
+        let mut site_widths = site_widths.into_iter().collect::<Vec<_>>();
+        site_widths.sort_unstable_by_key(|(site, _)| (site.column, site.row));
         let mut deep_cells = FxHashMap::default();
         let mut deep_area_mm2 = 0.0;
         for (site, widths) in &site_widths {
@@ -674,14 +677,19 @@ impl<'a> WebBuilder<'a> {
             return Ok(rim_union.area());
         }
         let hex = hex_offsets(self.lattice.pitch_mm / SQRT_3);
-        let border_polys: Vec<Vec<[f64; 2]>> = deep_cells
+        let mut border = deep_cells
             .keys()
-            .filter(|&&site| {
+            .copied()
+            .filter(|&site| {
                 hex_neighbors(site)
                     .iter()
                     .any(|n| !deep_cells.contains_key(n))
             })
-            .map(|&site| {
+            .collect::<Vec<_>>();
+        border.sort_unstable_by_key(|site| (site.column, site.row));
+        let border_polys: Vec<Vec<[f64; 2]>> = border
+            .into_iter()
+            .map(|site| {
                 let c = self.lattice.center(site);
                 hex.iter().map(|&o| [c.x + o.x, c.y + o.y]).collect()
             })
@@ -1097,10 +1105,13 @@ fn polyline_contour(points: &[Point]) -> Option<ContourBuf> {
 mod tests {
     use super::*;
     use crate::geom::copper_balance::{
-        DenseCopperBalanceResult, SpatialCopperBalanceLayerRequest, SpatialCopperBalanceRequest,
+        DenseCopperBalanceMode, DenseCopperBalanceResult, SpatialCopperBalance,
+        SpatialCopperBalanceLayerRequest, SpatialCopperBalanceRequest,
         generate_spatial_dense_copper_balance,
     };
     use crate::geom::{Resolution, shapes};
+
+    const V1: DenseCopperBalanceProfile = DenseCopperBalanceProfile::V1;
 
     fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> ContourSet {
         let res = Resolution::default().with_accuracy(GeometryAccuracy::micrometres(50));
@@ -1112,27 +1123,44 @@ mod tests {
         .unwrap()
     }
 
-    fn solve_single_layer(safe: &ContourSet, target: f64) -> DenseCopperBalanceResult {
-        let profile = DenseCopperBalanceProfile::V1;
-        let empty = ContourSet::empty(safe.resolution);
+    /// Solve `layers`, each `(safe region, existing copper, target density,
+    /// stack weight)` with `panel` as its density domain.
+    fn solve(
+        profile: DenseCopperBalanceProfile,
+        panel: &ContourSet,
+        layers: &[(&ContourSet, &ContourSet, f64, f64)],
+    ) -> SpatialCopperBalance {
+        let layers = layers
+            .iter()
+            .map(
+                |&(safe_region, existing_copper, target_density, stack_weight_mm2)| {
+                    SpatialCopperBalanceLayerRequest {
+                        safe_region,
+                        existing_copper,
+                        density_domain: panel,
+                        target_density,
+                        stack_weight_mm2,
+                    }
+                },
+            )
+            .collect::<Vec<_>>();
         generate_spatial_dense_copper_balance(
             profile,
             SpatialCopperBalanceRequest {
-                panel_region: safe,
+                panel_region: panel,
                 lattice_origin: Point::ZERO,
-                layers: &[SpatialCopperBalanceLayerRequest {
-                    safe_region: safe,
-                    existing_copper: &empty,
-                    density_domain: safe,
-                    target_density: target,
-                    stack_weight_mm2: 0.0,
-                }],
+                layers: &layers,
             },
         )
         .unwrap()
-        .layers
-        .pop()
-        .unwrap()
+    }
+
+    fn solve_single_layer(safe: &ContourSet, target: f64) -> DenseCopperBalanceResult {
+        let empty = ContourSet::empty(safe.resolution);
+        solve(V1, safe, &[(safe, &empty, target, 0.0)])
+            .layers
+            .pop()
+            .unwrap()
     }
 
     fn stroke_web(polylines: &[HoneycombPolyline], res: Resolution) -> ContourSet {
@@ -1290,7 +1318,7 @@ mod tests {
         let crossover = solve_single_layer(&safe, 0.146);
         assert!(matches!(
             crossover.solution.mode,
-            crate::geom::copper_balance::DenseCopperBalanceMode::Perforated { .. }
+            DenseCopperBalanceMode::Perforated { .. }
         ));
         assert!(crossover.solution.residual_error < 0.146);
         assert_web_clean(&safe, &crossover);
@@ -1300,7 +1328,7 @@ mod tests {
         let low_band = solve_single_layer(&safe, 0.29);
         assert!(matches!(
             low_band.solution.mode,
-            crate::geom::copper_balance::DenseCopperBalanceMode::Perforated { .. }
+            DenseCopperBalanceMode::Perforated { .. }
         ));
         assert!(
             low_band.solution.residual_error < 0.015,
@@ -1311,10 +1339,7 @@ mod tests {
 
         // Far below half the minimum web coverage still stays bare.
         let bare = solve_single_layer(&safe, 0.10);
-        assert!(matches!(
-            bare.solution.mode,
-            crate::geom::copper_balance::DenseCopperBalanceMode::None
-        ));
+        assert_eq!(bare.solution.mode, DenseCopperBalanceMode::None);
         assert!(bare.web.is_empty());
 
         // On a weighed stackup, crossover promotion happens before stack-moment
@@ -1324,33 +1349,18 @@ mod tests {
         let existing_l1 = rect(0.0, 0.0, 10.0, 40.0); // 25% fixed copper
         let safe_l1 = rect(10.0, 0.0, 40.0, 40.0); // 75% usable; desired +15% = 20% of usable
         let empty = ContourSet::empty(safe.resolution);
-        let weighted = crate::geom::copper_balance::generate_spatial_dense_copper_balance(
-            DenseCopperBalanceProfile::V1,
-            crate::geom::copper_balance::SpatialCopperBalanceRequest {
-                panel_region: &panel,
-                lattice_origin: Point::ZERO,
-                layers: &[
-                    crate::geom::copper_balance::SpatialCopperBalanceLayerRequest {
-                        density_domain: &panel,
-                        existing_copper: &existing_l1,
-                        safe_region: &safe_l1,
-                        target_density: 0.36, // desired +11% of panel = 14.7% of usable
-                        stack_weight_mm2: 1.0,
-                    },
-                    crate::geom::copper_balance::SpatialCopperBalanceLayerRequest {
-                        density_domain: &panel,
-                        existing_copper: &empty,
-                        safe_region: &panel,
-                        target_density: 0.36,
-                        stack_weight_mm2: -1.0,
-                    },
-                ],
-            },
-        )
-        .unwrap();
+        // Layer 1's target is +11% of the panel, 14.7% of its usable region.
+        let weighted = solve(
+            V1,
+            &panel,
+            &[
+                (&safe_l1, &existing_l1, 0.36, 1.0),
+                (&panel, &empty, 0.36, -1.0),
+            ],
+        );
         assert!(matches!(
             weighted.layers[0].solution.mode,
-            crate::geom::copper_balance::DenseCopperBalanceMode::Perforated { .. }
+            DenseCopperBalanceMode::Perforated { .. }
         ));
         let field = weighted.moment_field.expect("weighed stackup");
         assert!(
@@ -1362,36 +1372,17 @@ mod tests {
         // at `max_void_radius_mm`, stack settlement widens the promoted web to
         // actually reduce the emitted copper imbalance.
         let run_mirrored = |stack_flex_density: f64| {
-            crate::geom::copper_balance::generate_spatial_dense_copper_balance(
+            solve(
                 DenseCopperBalanceProfile {
                     stack_flex_density,
-                    ..DenseCopperBalanceProfile::V1
+                    ..V1
                 },
-                crate::geom::copper_balance::SpatialCopperBalanceRequest {
-                    panel_region: &panel,
-                    lattice_origin: Point::ZERO,
-                    layers: &[
-                        crate::geom::copper_balance::SpatialCopperBalanceLayerRequest {
-                            density_domain: &panel,
-                            existing_copper: &empty,
-                            safe_region: &panel,
-                            target_density: 0.146,
-                            stack_weight_mm2: 1.0,
-                        },
-                        crate::geom::copper_balance::SpatialCopperBalanceLayerRequest {
-                            density_domain: &panel,
-                            existing_copper: &empty,
-                            safe_region: &panel,
-                            target_density: 0.25,
-                            stack_weight_mm2: -1.0,
-                        },
-                    ],
-                },
+                &panel,
+                &[(&panel, &empty, 0.146, 1.0), (&panel, &empty, 0.25, -1.0)],
             )
-            .unwrap()
         };
         let pinned = run_mirrored(0.0);
-        let flexed = run_mirrored(DenseCopperBalanceProfile::V1.stack_flex_density);
+        let flexed = run_mirrored(V1.stack_flex_density);
         assert!(
             flexed.layers[0].solution.generated_area_mm2
                 > pinned.layers[0].solution.generated_area_mm2 + 10.0,

@@ -3,10 +3,8 @@
 use crate::geom::point::Point;
 
 /// A measured length between two witness points, in the IR's canonical
-/// millimeters, with the uncertainty its inputs carry.
-///
-/// `uncertainty_mm` carries the preparation history of the measured inputs.
-/// `mm` is signed where the quantity is: a negative enclosure is a breach.
+/// millimeters, with the uncertainty its inputs carry. `mm` is signed where
+/// the quantity is: a negative enclosure is a breach.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Distance {
     pub mm: f64,
@@ -27,7 +25,6 @@ impl Distance {
         }
     }
 
-    /// A measurement using the accumulated positional errors of its inputs.
     pub fn with_uncertainty(mm: f64, first: Point, second: Point, uncertainty_mm: f64) -> Self {
         Self {
             mm,

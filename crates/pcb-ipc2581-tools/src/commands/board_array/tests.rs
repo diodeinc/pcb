@@ -8,6 +8,7 @@ use crate::ipc2581::types::LayerFunction;
 use crate::manufacturing::{
     ManufacturingExportOptions, ManufacturingPackage, build_manufacturing_package,
 };
+use pcb_ir::dialects::ipc::Design;
 use pcb_ir::dialects::ipc::{
     ArtworkScope, BalancingRegionOptions, BoardArraySupportDocument, FeatureBucket, FeatureDomain,
     FeatureIntent, FeatureKind, FeatureOperation, FeatureRole, FeatureSpan, FiducialKind,
@@ -18,9 +19,8 @@ use pcb_ir::geom::copper_balance::{
     SpatialCopperBalanceRequest, generate_spatial_dense_copper_balance,
 };
 use pcb_ir::geom::{BBox, ContourSet, Point};
-use pcb_ir::import::ipc2581::ImportedDesign;
 
-fn design(ipc: &Ipc2581) -> ImportedDesign {
+fn design(ipc: &Ipc2581) -> Design {
     pcb_ir::import::ipc2581::import_design(ipc, Resolution::default()).unwrap()
 }
 
@@ -129,10 +129,14 @@ fn balancing_collection(
     let resolution = Resolution::default();
     let imported = design(ipc);
     let layout = geometry::extract_layout(ipc).unwrap();
-    let score_lines = geometry::board_array_vscore_lines(&imported).unwrap();
-    let fabrication_profile =
-        geometry::board_array_fabrication_profile(&imported, &layout, &score_lines, resolution)
-            .unwrap();
+    let score_lines = pcb_ir::dialects::ipc::board_array_vscore_lines(&imported).unwrap();
+    let fabrication_profile = pcb_ir::dialects::ipc::board_array_fabrication_profile(
+        &imported,
+        &layout,
+        &score_lines,
+        resolution,
+    )
+    .unwrap();
     let support_layers = extract_array_support_layers(&imported).unwrap();
     let copper_layers = crate::layers::copper_layers(ipc.ecad().unwrap());
     let collection = collect_board_array_balancing_input(
@@ -225,7 +229,7 @@ fn creates_rounded_panel_step_from_board_bbox() {
             .all(|feature| feature.intent.domain == FeatureDomain::VCut)
     );
     assert_eq!(
-        geometry::board_array_vscore_lines(&design(&ipc))
+        pcb_ir::dialects::ipc::board_array_vscore_lines(&design(&ipc))
             .unwrap()
             .len(),
         24
@@ -639,7 +643,7 @@ fn auto_orientation_preserves_packing_and_all_layer_geometry() {
             } else {
                 Affine2::IDENTITY
             };
-            let profile = |design: &ImportedDesign| {
+            let profile = |design: &Design| {
                 let doc = &design.geometry;
                 let (_, root) = pcb_ir::dialects::ipc::root_panel_step(doc).unwrap();
                 let contours = root
@@ -671,7 +675,7 @@ fn auto_orientation_preserves_packing_and_all_layer_geometry() {
             );
             for layer in &manual_design.layer_definitions {
                 let name = manual_design.resolve(layer.name);
-                let image = |design: &ImportedDesign| {
+                let image = |design: &Design| {
                     design
                         .composed_layer_image(
                             design.layer_id(name).unwrap(),
@@ -812,7 +816,7 @@ fn created_board_array_vcuts_flow_to_svg_and_gerber() {
     // starts at the negated top edge.
     assert!(-viewbox.1 > 100.0);
     assert_eq!(
-        geometry::board_array_vscore_lines(&design(&ipc))
+        pcb_ir::dialects::ipc::board_array_vscore_lines(&design(&ipc))
             .unwrap()
             .len(),
         24
@@ -851,10 +855,10 @@ fn created_board_array_profile_gerber_derives_vscore_reliefs() {
 
     let ipc = Ipc2581::parse(&xml).unwrap();
     let layout = geometry::extract_layout(&ipc).unwrap();
-    let fabrication_profile = geometry::board_array_fabrication_profile(
+    let fabrication_profile = pcb_ir::dialects::ipc::board_array_fabrication_profile(
         &design(&ipc),
         &layout,
-        &geometry::board_array_vscore_lines(&design(&ipc)).unwrap(),
+        &pcb_ir::dialects::ipc::board_array_vscore_lines(&design(&ipc)).unwrap(),
         resolution,
     )
     .unwrap();
@@ -877,7 +881,7 @@ fn created_board_array_profile_gerber_derives_vscore_reliefs() {
     assert!(!profile.contains("G36*"));
     assert!(
         profile.matches("D01*").count()
-            > geometry::board_array_vscore_lines(&design(&ipc))
+            > pcb_ir::dialects::ipc::board_array_vscore_lines(&design(&ipc))
                 .unwrap()
                 .len(),
         "routed reliefs should emit closed contour strokes, not only the V-cut guide lines"
@@ -1185,27 +1189,11 @@ fn explicit_copper_balance_region_round_trips_as_panel_geometry() {
     }
     .unwrap();
     let parsed_gerber = gerberx2::GerberX2::parse(top_gerber).unwrap();
-    let mask = pcb_ir::dialects::artwork::compose_to_mask(
+    let gerber_copper = pcb_ir::dialects::artwork::compose_layer_image(
         &gerberx2::geometry::extract_document(&parsed_gerber, resolution.accuracy).unwrap(),
         resolution,
     )
     .unwrap();
-    let mut rings = Vec::new();
-    for layer in &mask.layers {
-        for shape in mask.shapes(layer) {
-            rings.extend(
-                pcb_ir::geom::ContourSet::from_contours(
-                    &mask.arena.path_contours(shape),
-                    pcb_ir::geom::FillRule::NonZero,
-                    resolution.strict(),
-                )
-                .unwrap()
-                .rings,
-            );
-        }
-    }
-    let gerber_copper =
-        ContourSet::from_rings(rings, pcb_ir::geom::FillRule::NonZero, resolution).unwrap();
     assert!(
         (gerber_copper.area() - ipc_copper.area()).abs() <= ipc_copper.area() * 1e-3,
         "Gerber area {}, IPC area {}",
@@ -1765,7 +1753,6 @@ fn assert_intent_eq(
     assert_eq!(before.domain, after.domain);
     assert_eq!(before.role, after.role);
     assert_eq!(before.operation, after.operation);
-    assert_eq!(before.material, after.material);
     assert_eq!(before.plating, after.plating);
     assert_eq!(before.side, after.side);
     assert_eq!(

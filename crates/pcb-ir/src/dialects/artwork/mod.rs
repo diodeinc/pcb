@@ -1,10 +1,8 @@
 //! Source-independent ordered fabrication artwork.
 //!
-//! This dialect intentionally keeps an object stream instead of immediately
-//! flattening everything into polygons. It is the common interchange target
-//! for source dialects such as IPC-2581 and Gerber when we still care about
-//! idiomatic fabrication objects: flashes, strokes, regions, and ordered
-//! dark/clear paint operations.
+//! An object stream rather than flattened polygons: the interchange target
+//! for source dialects such as IPC-2581 and Gerber while flashes, strokes,
+//! regions, and ordered dark/clear paint still matter.
 
 pub mod compare;
 pub mod legalize;
@@ -13,7 +11,6 @@ use crate::geom::{AccuracyError, Resolution};
 use std::collections::HashMap;
 use std::hash::Hash;
 
-use crate::dialects::mask;
 use crate::dialects::{LayerRole, Side};
 use crate::geom::path::ContourBuf;
 use crate::geom::region::{self};
@@ -52,7 +49,6 @@ impl<LayerMeta, ObjectMeta> Document<LayerMeta, ObjectMeta> {
         id
     }
 
-    /// Create an empty reusable artwork block.
     pub fn push_block(&mut self) -> u32 {
         let id = self.blocks.len() as u32;
         self.blocks.push(Block {
@@ -62,7 +58,6 @@ impl<LayerMeta, ObjectMeta> Document<LayerMeta, ObjectMeta> {
         id
     }
 
-    /// Append an object to a block.
     pub fn push_block_object(&mut self, block_id: u32, object: Object<ObjectMeta>) -> u32 {
         let block = &mut self.blocks[block_id as usize];
         let id = block.objects.len() as u32;
@@ -182,6 +177,12 @@ fn geometry_ref_error<LayerMeta, ObjectMeta>(
         {
             Some(format!("references missing path {path}"))
         }
+        Geometry::Stroke { path } if doc.arena.path(path).paint.stroke().is_none() => {
+            Some(format!("strokes path {path}, which is not stroke-painted"))
+        }
+        Geometry::Region { path } if !doc.arena.path(path).is_filled() => {
+            Some(format!("fills path {path}, which is not fill-painted"))
+        }
         Geometry::Instance { block, .. } | Geometry::GridInstance { block, .. }
             if block as usize >= doc.blocks.len() =>
         {
@@ -267,6 +268,21 @@ pub enum PaintStage {
     Overlay,
     /// Deliberate final removals applied after all material has been painted.
     FinalCutout,
+}
+
+impl PaintStage {
+    /// The stage a block's child paints in under an instance staged `self`.
+    ///
+    /// A layer stages only its own objects, so an instance's stage is its
+    /// whole block's: every child of a final cutout cuts last, and a child
+    /// staged a final cutout under any other instance paints in place.
+    pub fn of_child(self, child: Self) -> Self {
+        match (self, child) {
+            (Self::FinalCutout, _) => Self::FinalCutout,
+            (outer, Self::FinalCutout) => outer,
+            (_, child) => child,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -567,7 +583,6 @@ pub(crate) fn placed_layer<'a, LayerMeta, ObjectMeta>(
     placed
 }
 
-/// Walk one object down to its primitives without materializing anything.
 fn place_primitives<'a, LayerMeta, ObjectMeta>(
     doc: &'a Document<LayerMeta, ObjectMeta>,
     object: &'a Object<ObjectMeta>,
@@ -742,8 +757,7 @@ pub fn compose_owner_regions<LayerMeta, ObjectMeta, Owner: Clone + Eq + Hash>(
     for layer in &doc.layers {
         let placed = placed_layer(doc, layer, &mut diagnostics);
 
-        // Preserve first-paint order for deterministic attributed output and
-        // retain constant-time lookup for later objects of the same owner.
+        // First-paint order keeps attributed output deterministic.
         let mut owner_indices: HashMap<Owner, usize> = HashMap::new();
         let mut states: Vec<(Owner, region::PaintComposer, BBox)> = Vec::new();
         for placed in &placed {
@@ -802,40 +816,6 @@ pub fn compose_layer_image<LayerMeta, ObjectMeta>(
         .next()
         .and_then(|mut owners| owners.pop());
     Ok(image.map_or_else(|| region::ContourSet::empty(resolution), |(_, image)| image))
-}
-
-/// Compose each layer's ordered dark/clear paint into its final positive
-/// image.
-pub fn compose_to_mask<LayerMeta: Clone, ObjectMeta>(
-    doc: &Document<LayerMeta, ObjectMeta>,
-    resolution: Resolution,
-) -> Result<mask::Document<LayerMeta>, AccuracyError> {
-    let (images, diagnostics) = compose_owner_regions(doc, |_| Some(()), resolution.strict())?;
-    let mut mask = mask::Document::new();
-
-    for layer in &doc.layers {
-        mask.push_layer(mask::Layer {
-            name: layer.name.clone(),
-            role: layer.role,
-            side: layer.side,
-            shapes: Span::EMPTY,
-            bbox: BBox::empty(),
-            meta: layer.meta.clone(),
-        });
-    }
-
-    for (layer_index, owners) in images.into_iter().enumerate() {
-        let contours = owners
-            .into_iter()
-            .flat_map(|(_, image)| image.to_contours())
-            .collect::<Vec<_>>();
-        if !contours.is_empty() {
-            mask.push_shape(layer_index as u32, FillRule::NonZero, contours);
-        }
-    }
-
-    mask.diagnostics.extend(diagnostics);
-    Ok(mask)
 }
 
 fn geometry_bbox<LayerMeta, ObjectMeta>(
@@ -936,6 +916,7 @@ fn expand_instances_with_grid_policy<LayerMeta: Clone, ObjectMeta: Clone>(
                 InstanceExpansion {
                     transform: Affine2::IDENTITY,
                     polarity: Polarity::Dark,
+                    stage: None,
                     preserve_grids,
                     block_contains_grid: &block_contains_grid,
                 },
@@ -976,7 +957,9 @@ fn flatten_leaf_blocks<LayerMeta, ObjectMeta: Clone>(
                             id,
                             Object {
                                 polarity: object.polarity.compose(child_object.polarity),
-                                order: child_object.order,
+                                order: PaintOrder {
+                                    stage: object.order.stage.of_child(child_object.order.stage),
+                                },
                                 geometry,
                                 bbox: BBox::empty(),
                                 meta: child_object.meta,
@@ -1154,6 +1137,8 @@ pub fn transformed_geometry<LayerMeta, ObjectMeta>(
 struct InstanceExpansion<'a> {
     transform: Affine2,
     polarity: Polarity,
+    /// The stage of the instance being expanded; `None` on the layer itself.
+    stage: Option<PaintStage>,
     preserve_grids: bool,
     block_contains_grid: &'a [bool],
 }
@@ -1168,6 +1153,11 @@ fn expand_object_into_layer<LayerMeta, ObjectMeta: Clone>(
 ) {
     let transform = expansion.transform;
     let polarity = expansion.polarity.compose(object.polarity);
+    let order = PaintOrder {
+        stage: expansion.stage.map_or(object.order.stage, |outer| {
+            outer.of_child(object.order.stage)
+        }),
+    };
     let (block, placement, repeat) = match object.geometry {
         Geometry::Instance { block, transform } => (block, transform, None),
         Geometry::GridInstance {
@@ -1183,7 +1173,7 @@ fn expand_object_into_layer<LayerMeta, ObjectMeta: Clone>(
                 layer,
                 Object {
                     polarity,
-                    order: object.order,
+                    order,
                     geometry,
                     bbox: BBox::empty(),
                     meta: object.meta.clone(),
@@ -1215,7 +1205,7 @@ fn expand_object_into_layer<LayerMeta, ObjectMeta: Clone>(
                 layer,
                 Object {
                     polarity,
-                    order: object.order,
+                    order,
                     geometry,
                     bbox: BBox::empty(),
                     meta: object.meta.clone(),
@@ -1242,6 +1232,7 @@ fn expand_object_into_layer<LayerMeta, ObjectMeta: Clone>(
                 InstanceExpansion {
                     transform: transform.concat(placement),
                     polarity,
+                    stage: Some(order.stage),
                     ..expansion
                 },
                 block as usize,
@@ -1306,7 +1297,7 @@ mod tests {
         let mut doc = Document::<(), ()>::new();
         let block = doc.push_block();
         let path = doc.push_path(
-            Paint::Stroke(crate::geom::StrokeStyle::round(0.2)),
+            Paint::Stroke(StrokeStyle::round(0.2)),
             vec![ContourBuf::new(vec![
                 PathCmd::move_to(Point::new(0.0, 0.0)),
                 PathCmd::line_to(Point::new(1.0, 0.0)),
@@ -1408,56 +1399,6 @@ mod tests {
             "clear block flashes toggle polarity through every nesting level"
         );
         assert_eq!(expanded.layers[0].bbox, doc.layers[0].bbox);
-    }
-
-    #[test]
-    fn composition_stages_overlays_over_base_clears_and_final_cutouts_last() {
-        let mut doc = Document::<(), ()>::new();
-        let layer = doc.push_layer(Layer::new("F.Cu", LayerRole::Copper, Side::Top));
-        let stage_object = |polarity, path, stage| {
-            let mut object = Object::new(polarity, Geometry::Region { path });
-            object.order = PaintOrder { stage };
-            object
-        };
-
-        // The thermal-relief pattern in its paint order: pour, clearance,
-        // then the overlay trace over the cleared area, then a dark-drawn
-        // final cutout. Stage ordering may only permute within polarity
-        // runs, so the trace survives because it follows the clear.
-        let base = rect(&mut doc, 0.0, 0.0, 10.0, 10.0);
-        doc.push_object(layer, stage_object(Polarity::Dark, base, PaintStage::Base));
-        let base_clear = rect(&mut doc, 3.0, 3.0, 7.0, 7.0);
-        doc.push_object(
-            layer,
-            stage_object(Polarity::Clear, base_clear, PaintStage::Base),
-        );
-        let overlay = rect(&mut doc, 4.0, 4.0, 6.0, 6.0);
-        doc.push_object(
-            layer,
-            stage_object(Polarity::Dark, overlay, PaintStage::Overlay),
-        );
-        let cutout = rect(&mut doc, 0.0, 0.0, 1.0, 1.0);
-        doc.push_object(
-            layer,
-            stage_object(Polarity::Dark, cutout, PaintStage::FinalCutout),
-        );
-
-        let mask = compose_to_mask(&doc, Resolution::default()).unwrap();
-        let shape = mask.layers[0].shapes.slice(&mask.arena.paths)[0];
-        let image = region::ContourSet::from_contours(
-            &mask.arena.path_contours(&shape),
-            FillRule::NonZero,
-            Resolution::default(),
-        )
-        .unwrap();
-
-        // The overlay trace follows the clear in paint order and survives.
-        assert!(image.contains_point(Point::new(5.0, 5.0)));
-        // The base clear still removes material around the overlay.
-        assert!(!image.contains_point(Point::new(3.5, 5.0)));
-        // The dark-drawn final cutout removes material.
-        assert!(!image.contains_point(Point::new(0.5, 0.5)));
-        assert!(image.contains_point(Point::new(9.0, 9.0)));
     }
 
     #[test]
@@ -1575,6 +1516,61 @@ mod tests {
         assert!((shared.area() - expanded.area()).abs() < 1e-9);
         assert!(shared.difference(&expanded).unwrap().area() < 1e-9);
         assert!(shared.contains_point(Point::new(9.0, 8.0)));
+    }
+
+    #[test]
+    fn an_instance_stages_its_whole_block_expanded_or_not() {
+        let mut doc = Document::<(), ()>::new();
+        let aperture = doc.push_aperture(Aperture::circle(1.0));
+        let holes = doc.push_block();
+        doc.push_block_object(
+            holes,
+            Object::new(
+                Polarity::Dark,
+                Geometry::Flash {
+                    aperture,
+                    transform: Affine2::IDENTITY,
+                },
+            ),
+        );
+        let layer = doc.push_layer(Layer::new("F.Cu", LayerRole::Copper, Side::Top));
+        let mut drilled = Object::new(
+            Polarity::Dark,
+            Geometry::Instance {
+                block: holes,
+                transform: Affine2::translation(Point::new(5.0, 5.0)),
+            },
+        );
+        drilled.order.stage = PaintStage::FinalCutout;
+        doc.push_object(layer, drilled);
+        let pour = rect(&mut doc, 0.0, 0.0, 10.0, 10.0);
+        doc.push_object(
+            layer,
+            Object::new(Polarity::Dark, Geometry::Region { path: pour }),
+        );
+        normalize_bounds(&mut doc);
+        doc.validate().unwrap();
+
+        let expanded = expand_instances(&doc);
+        for doc in [&doc, &expanded] {
+            let image = compose_layer_image(doc, Resolution::default()).unwrap();
+            assert!(!image.contains_point(Point::new(5.0, 5.0)));
+            assert!(image.contains_point(Point::new(2.0, 2.0)));
+        }
+    }
+
+    #[test]
+    fn a_path_object_must_name_a_path_of_its_own_paint() {
+        let mut doc = Document::<(), ()>::new();
+        let layer = doc.push_layer(Layer::new("F.Cu", LayerRole::Copper, Side::Top));
+        let filled = rect(&mut doc, 0.0, 0.0, 1.0, 1.0);
+        doc.push_object(
+            layer,
+            Object::new(Polarity::Dark, Geometry::Stroke { path: filled }),
+        );
+        normalize_bounds(&mut doc);
+        let problems = doc.validate().unwrap_err().to_string();
+        assert!(problems.contains("not stroke-painted"), "{problems}");
     }
 
     #[test]

@@ -32,9 +32,9 @@ use ipc2581::types::{
     transform::Location,
 };
 use pcb_ir::{
-    dialects::ipc::{LayoutStepKind, root_step},
+    dialects::ipc::{Design, LayoutStepKind, root_step},
     geom::{BBox, Point},
-    import::ipc2581::{ImportedDesign, import_design},
+    import::ipc2581::import_design,
 };
 
 const EPSILON: f64 = 1e-9;
@@ -413,11 +413,7 @@ fn narrowest_rail_mm(options: &BoardArrayCreateOptions, routing_gap_mm: f64) -> 
         .fold(f64::INFINITY, f64::min)
 }
 
-fn auto_board_margin(
-    ipc: &Ipc2581,
-    imported: &ImportedDesign,
-    board_bbox: BBox,
-) -> Result<BoardMarginMm> {
+fn auto_board_margin(ipc: &Ipc2581, imported: &Design, board_bbox: BBox) -> Result<BoardMarginMm> {
     let safe_bbox = board_bbox.union(board_courtyard_bbox(ipc, imported)?);
     Ok(BoardMarginMm {
         top: (safe_bbox.max.y - board_bbox.max.y).max(0.0) + MIN_BOARD_CELL_FIDUCIAL_MARGIN_MM,
@@ -427,7 +423,7 @@ fn auto_board_margin(
     })
 }
 
-fn board_courtyard_bbox(ipc: &Ipc2581, imported: &ImportedDesign) -> Result<BBox> {
+fn board_courtyard_bbox(ipc: &Ipc2581, imported: &Design) -> Result<BBox> {
     let ecad = ipc.ecad().context("IPC-2581 file has no ECAD section")?;
     let mut bbox = BBox::empty();
 

@@ -366,6 +366,12 @@ fn containment_observes_boundaries_and_holes() {
     assert!(region.contains_point(Point::new(2.0, 2.0)));
     assert!(region.contains_point(Point::new(0.0, 5.0)));
     assert!(!region.contains_point(Point::new(5.0, 5.0)));
+    // The boundary has the same tolerance wherever it lies, the edges of
+    // the region's bounds included.
+    let slack = region.tolerance() * 0.4;
+    assert!(region.contains_point(Point::new(-slack, 5.0)));
+    assert!(region.contains_point(Point::new(4.0 + slack, 5.0)));
+    assert!(!region.contains_point(Point::new(-4.0 * slack, 5.0)));
 
     let boundary = region.prepare_query();
     for (subject, side) in [
@@ -943,23 +949,28 @@ fn disk_gap_regularization_is_symmetric_at_a_three_way_conflict() {
 }
 
 #[test]
-fn disk_gap_regularization_widens_a_same_component_hairpin() {
+fn disk_gap_regularization_widens_narrow_voids_within_one_component() {
     let outer = block(0.0, 0.0, 10.0, 10.0);
-    let narrow_notch = block(4.6, 3.0, 5.4, 10.0);
-    let hairpin = outer.difference(&narrow_notch).unwrap();
+    for (label, void, violation_area) in [
+        ("hairpin notch", block(4.6, 3.0, 5.4, 10.0), 1.0),
+        ("internal void", block(4.6, 3.0, 5.4, 7.0), 3.0),
+    ] {
+        let region = outer.difference(&void).unwrap();
 
-    let before = hairpin.disk_gap_violations(0.5).unwrap();
-    let result = hairpin.disk_regularize_gaps(0.5, 0.5, 0.025).unwrap();
-    let after = result.kept.disk_gap_violations(0.5).unwrap();
+        let before = region.disk_gap_violations(0.5).unwrap();
+        let result = region.disk_regularize_gaps(0.5, 0.5, 0.025).unwrap();
+        let after = result.kept.disk_gap_violations(0.5).unwrap();
 
-    assert_eq!(hairpin.connected_components().len(), 1);
-    assert!(before.area() > 1.0);
-    assert!(result.removed.area() > 1.0);
-    assert!(
-        after.is_empty(),
-        "remaining hairpin gap {:.9} mm²",
-        after.area()
-    );
+        assert_eq!(region.connected_components().len(), 1, "{label}");
+        assert!(before.area() > violation_area, "{label}");
+        assert!(result.removed.area() > 1.0, "{label}");
+        assert!(result.kept.contains_point(Point::new(2.0, 5.0)), "{label}");
+        assert!(
+            after.is_empty(),
+            "{label}: remaining gap {:.9} mm²",
+            after.area()
+        );
+    }
 }
 
 #[test]
@@ -975,26 +986,6 @@ fn disk_gap_regularization_fits_a_tolerance_coarser_than_its_budget() {
 
     assert!(result.removed.area() > 1.0);
     assert!(result.kept.disk_gap_violations(0.5).unwrap().is_empty());
-}
-
-#[test]
-fn disk_gap_regularization_widens_a_narrow_internal_void() {
-    let outer = block(0.0, 0.0, 10.0, 10.0);
-    let narrow_hole = block(4.6, 3.0, 5.4, 7.0);
-    let region = outer.difference(&narrow_hole).unwrap();
-
-    let before = region.disk_gap_violations(0.5).unwrap();
-    let result = region.disk_regularize_gaps(0.5, 0.5, 0.025).unwrap();
-    let after = result.kept.disk_gap_violations(0.5).unwrap();
-
-    assert!(before.area() > 3.0);
-    assert!(result.removed.area() > 1.0);
-    assert!(result.kept.contains_point(Point::new(2.0, 5.0)));
-    assert!(
-        after.is_empty(),
-        "remaining internal-void gap {:.9} mm²",
-        after.area(),
-    );
 }
 
 #[test]
@@ -1045,20 +1036,6 @@ fn dilation_shrinks_but_preserves_a_large_hole() {
         (area - 111.785398163).abs() <= 2e-2,
         "unexpected dilated area {area}"
     );
-}
-
-#[test]
-fn union_contains_both_regions_when_a_hole_overlaps_filled_material() {
-    let outer = block(0.0, 0.0, 10.0, 10.0);
-    let hole = block(3.0, 3.0, 7.0, 7.0);
-    let frame = outer.difference(&hole).unwrap();
-    let plug = block(4.0, 4.0, 6.0, 6.0);
-
-    let union = frame.union(&plug).unwrap();
-
-    assert!(frame.difference(&union).unwrap().is_empty());
-    assert!(plug.difference(&union).unwrap().is_empty());
-    assert!((union.area() - 88.0).abs() <= 1e-6);
 }
 
 #[test]
@@ -1818,124 +1795,4 @@ fn union_joins_a_fill_cut_along_an_edge_and_rounded_off_it() {
             .unwrap()
             .is_empty()
     );
-}
-
-/// Bounds on the area a union of disks covers of a region and spills
-/// outside it, the way jet measures paste dots.
-fn coverage(region: &ContourSet, disks: &[(Point, f64)]) -> [AreaBounds; 2] {
-    let circles = disks
-        .iter()
-        .map(|&(center, radius)| {
-            shapes::circle(2.0 * radius)
-                .unwrap()
-                .transformed(Affine2::translation(center))
-        })
-        .collect::<Vec<_>>();
-    let disks =
-        ContourSet::from_contours(&circles, FillRule::NonZero, region.resolution.strict()).unwrap();
-    [
-        disks.intersection(region).unwrap().area_bounds(),
-        disks.difference(region).unwrap().area_bounds(),
-    ]
-}
-
-#[test]
-fn area_bounds_of_disk_booleans_contain_analytic_areas() {
-    use std::f64::consts::PI;
-    let disk = |r: f64| PI * r * r;
-    // The part of a disk beyond a chord `h` from its center.
-    let segment = |r: f64, h: f64| r * r * (h / r).acos() - h * (r * r - h * h).sqrt();
-    // A slab with a hole, an island inside the hole, and a separate island.
-    let region = block(0.0, 0.0, 6.0, 4.0)
-        .difference(&block(3.0, 1.0, 5.0, 3.0))
-        .unwrap()
-        .union(&block(3.8, 1.8, 4.2, 2.2))
-        .unwrap()
-        .union(&block(8.0, 0.0, 9.0, 1.0))
-        .unwrap();
-    let r = 0.25;
-    let point = Point::new;
-    let disks = [
-        // Overlapping pair halved by the bottom edge.
-        (point(1.0, 0.0), r),
-        (point(1.3, 0.0), r),
-        // The same disk twice, wholly inside.
-        (point(1.0, 2.0), r),
-        (point(1.0, 2.0), r),
-        // Halved by the hole's edge, by the corner, and wholly outside.
-        (point(3.0, 2.0), r),
-        (point(6.0, 4.0), r),
-        (point(7.0, 2.0), r),
-        // Halved by the edge of the island inside the hole.
-        (point(4.2, 2.0), 0.15),
-        // Mostly above the separate island, reaching 0.15 into it.
-        (point(8.5, 1.1), r),
-    ];
-    let pair = 2.0 * disk(r) - 2.0 * segment(r, 0.15);
-    let covered =
-        pair / 2.0 + disk(r) + disk(r) / 2.0 + disk(r) / 4.0 + disk(0.15) / 2.0 + segment(r, 0.1);
-    let spill = pair / 2.0
-        + disk(r) / 2.0
-        + 3.0 * disk(r) / 4.0
-        + disk(r)
-        + disk(0.15) / 2.0
-        + (disk(r) - segment(r, 0.1));
-    let perimeter = 2.0 * PI * (7.0 * r + 0.15);
-
-    let mut widths = Vec::new();
-    for budget in [0.01, 1e-4] {
-        let region = region
-            .clone()
-            .rebudget(GeometryAccuracy::new(budget).unwrap())
-            .unwrap();
-        let area = coverage(&region, &disks);
-        for (bounds, exact) in [(area[0], covered), (area[1], spill)] {
-            assert!(
-                bounds.lower <= exact && exact <= bounds.upper,
-                "{exact} outside {bounds:?} at budget {budget}"
-            );
-            assert!(bounds.upper - bounds.lower <= 2.0 * budget * perimeter);
-            widths.push(bounds.upper - bounds.lower);
-        }
-    }
-    // A hundredfold finer budget narrows the intervals about a hundredfold.
-    assert!(widths[2] * 50.0 < widths[0] && widths[3] * 50.0 < widths[1]);
-}
-
-#[test]
-fn area_bounds_hold_for_the_region_source() {
-    // Strips cross one disk many times, so most of what the bounds must
-    // allow for is where the source may lie off the region's edges.
-    let uncertainty = 0.009;
-    let strips = |grow: f64| {
-        (-9..=9).map(move |k| (k as f64 * 0.1 - 0.025 - grow, k as f64 * 0.1 + 0.025 + grow))
-    };
-    let mut region = ContourSet::union_all(
-        res(0.0),
-        strips(0.0).map(|(left, right)| block(left, -2.0, right, 2.0)),
-    )
-    .unwrap();
-    region.uncertainty_mm = uncertainty;
-    // Unit disk area between two verticals.
-    let primitive = |x: f64| {
-        let x = x.clamp(-1.0, 1.0);
-        x * (1.0 - x * x).sqrt() + x.asin()
-    };
-    let area = coverage(&region, &[(Point::ZERO, 1.0)]);
-    for grow in [-uncertainty, 0.0, uncertainty] {
-        let covered = strips(grow)
-            .map(|(left, right)| primitive(right) - primitive(left))
-            .sum::<f64>();
-        let spill = std::f64::consts::PI - covered;
-        assert!(
-            area[0].lower <= covered && covered <= area[0].upper,
-            "{grow}: {covered} outside {:?}",
-            area[0]
-        );
-        assert!(
-            area[1].lower <= spill && spill <= area[1].upper,
-            "{grow}: {spill} outside {:?}",
-            area[1]
-        );
-    }
 }

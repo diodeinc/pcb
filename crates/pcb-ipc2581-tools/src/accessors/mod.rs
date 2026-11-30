@@ -2,7 +2,7 @@ use ipc2581::Ipc2581;
 use ipc2581::types::{Ecad, Step};
 use pcb_ir::dialects::ipc::{LayoutStepKind, layout_steps_by_kind};
 
-use crate::geometry::{self, GeometryDocument};
+use crate::geometry::{self, Document};
 
 mod board;
 mod bom;
@@ -44,7 +44,7 @@ pub(crate) use stackup::{format_ounces, nominal_copper_weight, stated_copper_oz}
 /// into domain models suitable for CLI output and further processing.
 pub struct IpcAccessor<'a> {
     ipc: &'a Ipc2581,
-    layout: Option<GeometryDocument>,
+    layout: Option<Document>,
     board_step: Option<&'a Step>,
 }
 
@@ -78,7 +78,7 @@ impl<'a> IpcAccessor<'a> {
     }
 
     /// The layout graph of the primary step, when the file has one.
-    pub fn layout(&self) -> Option<&GeometryDocument> {
+    pub fn layout(&self) -> Option<&Document> {
         self.layout.as_ref()
     }
 

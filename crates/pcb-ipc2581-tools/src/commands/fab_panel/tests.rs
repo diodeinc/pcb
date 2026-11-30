@@ -7,11 +7,11 @@ use crate::copper_balance::CopperBalanceMode;
 use crate::manufacturing::{
     ManufacturingExportOptions, ManufacturingPackage, build_manufacturing_package,
 };
-use pcb_ir::import::ipc2581::ImportedDesign;
+use pcb_ir::dialects::ipc::Design;
 
 use super::*;
 
-fn design(ipc: &Ipc2581) -> ImportedDesign {
+fn design(ipc: &Ipc2581) -> Design {
     pcb_ir::import::ipc2581::import_design(ipc, Resolution::default()).unwrap()
 }
 
@@ -36,7 +36,7 @@ fn create_fab_panel_xml(source_xml: &[String], occurrences: &[usize]) -> Result<
 }
 
 /// Where each assembly panel landed on the fabrication panel.
-fn placed_panels(layout: &pcb_ir::import::ipc2581::GeometryDocument) -> Vec<BBox> {
+fn placed_panels(layout: &pcb_ir::dialects::ipc::Document) -> Vec<BBox> {
     let steps = &layout.layout.steps;
     let instances = layout.layout.instances.iter().filter(|instance| {
         instance.parent_instance.is_none()
@@ -278,9 +278,13 @@ fn exports_separate_nominal_panel_outlines_and_board_cutouts() {
     Ipc2581::validate(&generated).unwrap();
     let parsed = Ipc2581::parse(&generated).unwrap();
     let layout = geometry::extract_layout(&parsed).unwrap();
-    let profile =
-        geometry::board_array_fabrication_profile(&design(&parsed), &layout, &[], resolution)
-            .unwrap();
+    let profile = pcb_ir::dialects::ipc::board_array_fabrication_profile(
+        &design(&parsed),
+        &layout,
+        &[],
+        resolution,
+    )
+    .unwrap();
     let placed_panels = placed_panels(&layout);
 
     assert_eq!(
@@ -844,9 +848,13 @@ fn balances_gutters_at_the_assembly_panel_density_and_leaves_margins_bare() {
         (placed.width() - 40.0).abs() < 1e-6 && (placed.height() - 90.0).abs() < 1e-6
     }));
 
-    let profile =
-        geometry::board_array_fabrication_profile(&design(&parsed), &layout, &[], resolution)
-            .unwrap();
+    let profile = pcb_ir::dialects::ipc::board_array_fabrication_profile(
+        &design(&parsed),
+        &layout,
+        &[],
+        resolution,
+    )
+    .unwrap();
     let panel_contours = profile
         .assembly_panel_outlines
         .iter()

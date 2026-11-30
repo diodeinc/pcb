@@ -878,11 +878,8 @@ fn two_sided_gap_residual(source: &ContourSet, residual: &ContourSet) -> Contour
                 contacts[index + 1..].iter().any(|right| {
                     let (separation, _, _) =
                         dist::segments(left.start, left.end, right.start, right.end);
-                    // Contacts on distinct rings always face each other across
-                    // void, whatever their relative angle. Same-ring pairs
-                    // must additionally oppose so the rounded bite of one
-                    // smooth concavity is not mistaken for a gap; walls at
-                    // exactly 90° remain ambiguous there by construction.
+                    // Same-ring walls at exactly 90° remain ambiguous by
+                    // construction.
                     !same_wall(left, right) && separation > contact_tolerance
                 })
             })

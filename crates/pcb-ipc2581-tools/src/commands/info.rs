@@ -13,9 +13,9 @@ use comfy_table::presets::UTF8_FULL_CONDENSED;
 #[cfg(feature = "cli")]
 use comfy_table::{Cell, Color, Table};
 use pcb_ir::dialects::ipc::ArtworkScope;
+use pcb_ir::dialects::ipc::Design;
 #[cfg(feature = "cli")]
 use pcb_ir::geom::Resolution;
-use pcb_ir::import::ipc2581::ImportedDesign;
 use serde::Serialize;
 use serde_json::json;
 
@@ -174,11 +174,7 @@ fn canonical_soldermask_kind(color: Option<&ColorInfo>) -> SoldermaskKind {
 }
 
 #[cfg(feature = "cli")]
-fn output_text(
-    accessor: &IpcAccessor,
-    imported: &ImportedDesign,
-    unit_format: UnitFormat,
-) -> Result<()> {
+fn output_text(accessor: &IpcAccessor, imported: &Design, unit_format: UnitFormat) -> Result<()> {
     let board_drills = drill_stats(imported, ArtworkScope::Board)?;
     let array_drills = drill_stats(imported, ArtworkScope::ArrayLocal)?;
 
@@ -686,7 +682,7 @@ fn drill_stats_json(drills: &DrillStats) -> serde_json::Value {
 }
 
 #[cfg(feature = "cli")]
-fn output_json(accessor: &IpcAccessor, imported: &ImportedDesign) -> Result<()> {
+fn output_json(accessor: &IpcAccessor, imported: &Design) -> Result<()> {
     println!(
         "{}",
         serde_json::to_string_pretty(&info_json(accessor, imported)?)?
@@ -695,10 +691,7 @@ fn output_json(accessor: &IpcAccessor, imported: &ImportedDesign) -> Result<()> 
 }
 
 /// Extract the same board, assembly, and fabrication summary emitted by `ipc info --format json`.
-pub fn info_json(
-    accessor: &IpcAccessor,
-    imported: &ImportedDesign,
-) -> anyhow::Result<serde_json::Value> {
+pub fn info_json(accessor: &IpcAccessor, imported: &Design) -> anyhow::Result<serde_json::Value> {
     let ipc = accessor.ipc();
     let content = ipc.content();
     let layer_side_map: BTreeMap<_, _> = ipc

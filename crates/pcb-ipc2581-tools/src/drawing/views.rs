@@ -5,13 +5,13 @@ use anyhow::Result;
 use ipc2581::Symbol;
 use ipc2581::types::LayerFunction;
 use pcb_ir::dialects::artwork::{self, Aperture, ApertureShape, Geometry, Object, PaintStage};
+use pcb_ir::dialects::ipc::{Design, LayerId};
 use pcb_ir::dialects::ipc::{FeatureSpan, ProfileSet, profile_occurrences_for};
 use pcb_ir::dialects::{LayerRole, Side};
 use pcb_ir::geom::{
     Affine2, BBox, ContourBuf, FillRule, LineCap, LinePattern, Paint, PathCmd, Point, Polarity,
     StrokeStyle,
 };
-use pcb_ir::import::ipc2581::{ImportedDesign, LayerId};
 use pcb_ir::render::LayerStyle;
 
 use super::data::{
@@ -21,7 +21,7 @@ use super::pdf::{Align, Canvas, Fonts, INK, Pen, TextStyle, Weight};
 use super::sheet::{BODY, HAIR, HEADING, HEAVY, LABEL, MEDIUM, THIN};
 use super::symbols::symbol;
 use crate::geometry::render::layer_objects;
-use crate::geometry::step_artwork::root_step;
+use pcb_ir::dialects::ipc::step_graph::root_step;
 
 type ViewArtwork = artwork::Document<(), Option<Symbol>>;
 type ViewObject = Object<Option<Symbol>>;
@@ -179,12 +179,12 @@ impl View {
     }
 
     fn finish(mut self) -> Result<Self> {
-        crate::geometry::step_artwork::finish_step_graph_artwork(&mut self.artwork)?;
+        pcb_ir::dialects::ipc::step_graph::finish_step_graph_artwork(&mut self.artwork)?;
         Ok(self)
     }
 }
 
-pub fn outline(imported: &ImportedDesign, set: ProfileSet) -> (Vec<ContourBuf>, BBox) {
+pub fn outline(imported: &Design, set: ProfileSet) -> (Vec<ContourBuf>, BBox) {
     let geometry = &imported.geometry;
     let mut bounds = BBox::empty();
     let mut contours = Vec::new();
@@ -530,7 +530,7 @@ pub fn layer_view(
     // An opening images only on its own layer, so drills and routs are laid
     // over copper.
     if let Some(this) = layer.number.filter(|_| layer.role == LayerRole::Copper) {
-        let copper = crate::layers::copper_order(imported);
+        let copper = imported.copper_stack();
         for (index, drill) in imported.layer_definitions.iter().enumerate() {
             if !matches!(
                 drill.layer_function,

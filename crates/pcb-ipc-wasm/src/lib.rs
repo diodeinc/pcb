@@ -12,7 +12,8 @@ use ipc2581::Ipc2581;
 use pcb_ipc2581_tools::accessors::IpcAccessor;
 use pcb_ipc2581_tools::commands::{self, dfm};
 use pcb_ipc2581_tools::{UnitFormat, geometry, manufacturing, placement};
-use pcb_ir::import::ipc2581::{ImportedDesign, import_design};
+use pcb_ir::dialects::ipc::Design;
+use pcb_ir::import::ipc2581::import_design;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use wasm_bindgen::prelude::*;
@@ -39,7 +40,7 @@ pub struct IpcDocument {
     xml: String,
     ipc: Ipc2581,
     input: dfm::report::FileIdentity,
-    imported: Result<ImportedDesign, String>,
+    imported: Result<Design, String>,
 }
 
 #[wasm_bindgen]
@@ -175,7 +176,7 @@ impl IpcDocument {
         IpcAccessor::new(&self.ipc)
     }
 
-    fn design(&self) -> Result<&ImportedDesign> {
+    fn design(&self) -> Result<&Design> {
         self.imported
             .as_ref()
             .map_err(|error| anyhow::anyhow!("{error}"))

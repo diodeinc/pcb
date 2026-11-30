@@ -2,32 +2,7 @@
 //! styles into arena paths.
 
 use super::*;
-
-#[derive(Debug, Clone, Copy)]
-pub(super) struct IpcPlacement {
-    pub(super) center: Point,
-    pub(super) xform: Xform,
-    pub(super) transform: Affine2,
-}
-
-pub(super) fn ipc_placement(location: Point, xform: Option<Xform>) -> IpcPlacement {
-    let xform = xform.unwrap_or_default();
-    let mut transform = Affine2::placement(location, xform.rotation, Mirror::NONE, xform.scale);
-    // IPC-2581C 3.3 mirrors X after rotation, before board-space translation.
-    if xform.mirror {
-        transform.m00 = -transform.m00;
-        transform.m01 = -transform.m01;
-    }
-    let center = transform.transform_point(Point::new(xform.x_offset, xform.y_offset));
-    transform.m02 = center.x;
-    transform.m12 = center.y;
-
-    IpcPlacement {
-        center,
-        xform,
-        transform,
-    }
-}
+pub(super) use crate::dialects::ipc::xform::{IpcPlacement, ipc_placement};
 
 pub(super) fn apply_ipc_placement(feature: &mut GeometryFeature, placement: IpcPlacement) {
     feature.transform = placement.transform;
@@ -128,7 +103,6 @@ pub(super) fn require_line_desc(
     resolve_line_desc(context, doc, what, reference, inline)
 }
 
-/// Paint for a line description whose geometry is placed at `scale`.
 pub(super) fn stroke_paint(line_desc: ipc2581::types::LineDesc, scale: f64) -> Paint {
     let mut stroke = StrokeStyle::new(
         line_desc.line_width * scale,
@@ -138,8 +112,7 @@ pub(super) fn stroke_paint(line_desc: ipc2581::types::LineDesc, scale: f64) -> P
     Paint::Stroke(stroke)
 }
 
-/// Lower a standard primitive into paths under `transform` and report
-/// whether it is a VOID, which clears instead of painting.
+/// Reports whether the primitive is a VOID, which clears instead of painting.
 pub(super) fn lower_standard_primitive(
     context: &ExtractContext<'_>,
     doc: &mut GeometryDocument,
@@ -363,8 +336,9 @@ pub(super) fn lower_user_shape(
         UserShapeType::Outline(outline) => {
             void = lower_outline_polygon(context, doc, outline, transform);
         }
-        // Text without explicit glyph geometry cannot be imaged here.
-        UserShapeType::Text(_) => {}
+        UserShapeType::Text(_) => {
+            doc.warn("Skipping user primitive text without glyph geometry");
+        }
         UserShapeType::UserPrimitive(primitive) => {
             lower_user_primitive(context, doc, primitive, transform)?;
         }
@@ -644,8 +618,6 @@ pub(super) fn push_outline_path(
         contours,
     )
 }
-
-// Outlines of the shapes standard and user primitives share.
 
 pub(super) fn rect_round_outline(rect: &ipc2581::types::RectRound) -> Option<ContourBuf> {
     shapes::rounded_rect(

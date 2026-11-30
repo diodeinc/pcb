@@ -1,17 +1,17 @@
 use anyhow::{Context, Result};
 use ipc2581::types::LayerFunction;
 use pcb_ir::dialects::ipc::ArtworkScope;
+use pcb_ir::dialects::ipc::{Design, LayerId};
 use pcb_ir::dialects::nc;
-use pcb_ir::import::ipc2581::{ImportedDesign, LayerId};
 
 use crate::manufacturing::ManufacturingFile;
 use crate::xnc::{XncAttribute, XncBuilder, write_xnc};
 
 pub(crate) fn build_xnc_drill_files_from_design(
-    imported: &ImportedDesign,
+    imported: &Design,
     view: ArtworkScope,
 ) -> Result<Vec<ManufacturingFile>> {
-    let copper_layers = copper_layer_refs(&imported.layer_definitions);
+    let copper_layers = imported.copper_stack();
     let mut nc = nc::Document::new();
 
     for (layer_index, layer) in imported.layer_definitions.iter().enumerate() {
@@ -33,14 +33,6 @@ pub(crate) fn build_xnc_drill_files_from_design(
     xnc_files_from_nc(imported, &nc, &copper_layers)
 }
 
-fn copper_layer_refs(layers: &[ipc2581::types::ecad::Layer]) -> Vec<ipc2581::Symbol> {
-    layers
-        .iter()
-        .filter(|layer| crate::layers::is_copper(layer.layer_function))
-        .map(|layer| layer.name)
-        .collect()
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct XncGroupKey {
     plating: nc::Plating,
@@ -54,7 +46,7 @@ enum XncSpanKey {
 }
 
 fn xnc_files_from_nc(
-    imported: &ImportedDesign,
+    imported: &Design,
     nc: &nc::Document,
     copper_layers: &[ipc2581::Symbol],
 ) -> Result<Vec<ManufacturingFile>> {
@@ -135,7 +127,7 @@ fn xnc_tool_attributes(object: &nc::Object, span: XncSpanKey) -> Vec<XncAttribut
     )]
 }
 
-fn xnc_object_attributes(imported: &ImportedDesign, object: &nc::Object) -> Vec<XncAttribute> {
+fn xnc_object_attributes(imported: &Design, object: &nc::Object) -> Vec<XncAttribute> {
     let mut attributes = Vec::new();
     if let Some(net) = object.net {
         attributes.push(XncAttribute::object("N", [imported.resolve(net)]));
@@ -219,6 +211,8 @@ fn xnc_filename(key: &XncGroupKey) -> String {
 mod tests {
     use super::*;
 
+    /// Layers are numbered down the stack: the file declares both outer
+    /// layers before the inner ones, as KiCad's exporter does.
     #[test]
     fn drill_tools_follow_normalized_layer_spans() {
         for (from, to, filename, file_function, tool_function) in [
@@ -250,9 +244,9 @@ mod tests {
                   <Content roleRef="owner"><FunctionMode mode="FABRICATION"/><StepRef name="board"/></Content>
                   <Ecad><CadHeader units="MILLIMETER"/><CadData>
                     <Layer name="TOP" layerFunction="SIGNAL" side="TOP" polarity="POSITIVE"/>
+                    <Layer name="BOTTOM" layerFunction="SIGNAL" side="BOTTOM" polarity="POSITIVE"/>
                     <Layer name="INNER1" layerFunction="SIGNAL" side="INTERNAL" polarity="POSITIVE"/>
                     <Layer name="INNER2" layerFunction="SIGNAL" side="INTERNAL" polarity="POSITIVE"/>
-                    <Layer name="BOTTOM" layerFunction="SIGNAL" side="BOTTOM" polarity="POSITIVE"/>
                     <Layer name="DRILL" layerFunction="DRILL" side="ALL" polarity="POSITIVE">
                       <Span fromLayer="{from}" toLayer="{to}"/>
                     </Layer>

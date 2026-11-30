@@ -9,7 +9,6 @@ use std::fmt::Write as _;
 use super::{At, Document, Graphic, LayerKind, Mount, Pad, PadKind, PadShape, ZoneConnect};
 use crate::geom::Point;
 
-/// Render the document as complete `.kicad_pcb` text.
 pub fn write(document: &Document) -> String {
     let est_cap = 2048
         + document.footprints.len() * 512
@@ -413,9 +412,9 @@ fn write_graphic(w: &mut Writer, graphic: &Graphic) {
             w.quoted_line("layer", layer);
             w.quoted_line("uuid", uuid);
             w.begin_line("(effects (font (size ");
-            w.push_num(size.0);
-            w.out.push(' ');
             w.push_num(size.1);
+            w.out.push(' ');
+            w.push_num(size.0);
             w.out.push_str(") (thickness ");
             w.push_num(*thickness);
             w.end_line(")))");
@@ -476,7 +475,6 @@ impl Writer {
         self.depth += 1;
     }
 
-    /// Open a node that carries inline arguments after its name.
     fn open_with(&mut self, name: &str, args: &str) {
         self.indent();
         self.out.push('(');

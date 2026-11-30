@@ -158,13 +158,6 @@ pub fn rings_area(rings: &[Ring]) -> f64 {
     rings.iter().map(ring_signed_area).sum::<f64>().abs()
 }
 
-/// A closed interval that contains an area, in mm².
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct AreaBounds {
-    pub lower: f64,
-    pub upper: f64,
-}
-
 /// Regularized filled planar point set.
 ///
 /// A `ContourSet` is always in canonical form: rings are regularized
@@ -238,22 +231,18 @@ impl ContourSet {
         self.rings.len()
     }
 
-    /// The vertices of one ring.
     pub fn ring(&self, index: usize) -> &[[f64; 2]] {
         &self.rings[index]
     }
 
-    /// The vertices of every ring, in ring order.
     pub fn rings(&self) -> impl ExactSizeIterator<Item = &[[f64; 2]]> + Clone {
         self.rings.iter().map(Vec::as_slice)
     }
 
-    /// Every boundary edge, ring after ring.
     pub fn edges(&self) -> impl Iterator<Item = (Point, Point)> + '_ {
         self.rings().flat_map(edges_of)
     }
 
-    /// The rings as owned polygons, for interfaces that take them so.
     pub fn to_rings(&self) -> Vec<Ring> {
         self.rings().map(<[_]>::to_vec).collect()
     }
@@ -266,7 +255,6 @@ impl ContourSet {
         self.ring_bounds[index]
     }
 
-    /// Every ring with its bounds.
     pub(crate) fn bounded_rings(&self) -> impl Iterator<Item = (&[[f64; 2]], BBox)> {
         self.rings().zip(self.ring_bounds.iter().copied())
     }
@@ -275,41 +263,8 @@ impl ContourSet {
         self.bbox
     }
 
-    /// Net enclosed area.
     pub fn area(&self) -> f64 {
         self.rings().map(signed_area_of).sum::<f64>().abs()
-    }
-
-    /// Bounds on the area of the source this region was prepared from.
-    ///
-    /// Every point of the boundary lies within `uncertainty_mm` of the
-    /// source boundary, so the two regions differ only within a band that
-    /// wide around the edges: each edge's stadium, plus the shoelace sum's
-    /// own rounding per vertex.
-    ///
-    /// The bounds exclude a source feature thinner than the overlay lattice
-    /// that a boolean erased: it has no edge left to charge, so its area,
-    /// at most the lattice step times its length, can lie outside them.
-    pub fn area_bounds(&self) -> AreaBounds {
-        let delta = self.uncertainty_mm;
-        let band = self
-            .bounded_rings()
-            .map(|(ring, bounds)| {
-                let extent = bounds.width().max(bounds.height());
-                edges_of(ring)
-                    .map(|(start, end)| {
-                        2.0 * delta * (start.distance_to(end) + 2.0 * delta)
-                            + std::f64::consts::PI * delta * delta
-                            + 8.0 * f64::EPSILON * extent * extent
-                    })
-                    .sum::<f64>()
-            })
-            .sum::<f64>();
-        let area = self.area();
-        AreaBounds {
-            lower: (area - band).max(0.0),
-            upper: area + band,
-        }
     }
 
     /// Portions of `start..end` the region covers, in query direction. The
@@ -322,12 +277,10 @@ impl ContourSet {
             .collect()
     }
 
-    /// Test many points against the same region in one sweep.
+    /// Test many points against the same region in one sweep, solving the
+    /// edge crossings once per height and sharing them along that line.
     ///
-    /// Testing points one at a time walks every edge per point. This sweeps
-    /// them instead: sort by height, and at each height solve the edge
-    /// crossings once and share them across every point on that line. Unlike
-    /// [`Self::contains_point`] it tests the strict interior by winding
+    /// Unlike [`Self::contains_point`] it tests the strict interior by winding
     /// number: points on or within tolerance of the boundary may land on
     /// either side. A caller that keeps a [`PreparedRegion`] asks its
     /// [`PreparedRegion::winding`] instead, which agrees point for point.
@@ -456,11 +409,11 @@ impl ContourSet {
 
     /// Whether the regularized region contains the point, including its boundary.
     pub fn contains_point(&self, point: Point) -> bool {
-        if self.is_empty() || !self.bbox.contains_point(point) {
+        let epsilon = self.tolerance().max(tol::EPSILON_MM);
+        if self.is_empty() || !self.bbox.expand(epsilon).contains_point(point) {
             return false;
         }
 
-        let epsilon = self.tolerance().max(tol::EPSILON_MM);
         let rings_near = |reach: f64| {
             self.bounded_rings()
                 .filter(move |(_, bounds)| bounds.expand(reach).contains_point(point))
@@ -502,7 +455,6 @@ pub(crate) fn horizontal_crossing(start: Point, end: Point, y: f64) -> Option<(f
     ))
 }
 
-/// The winding number of one ring around a point.
 fn ring_winding(ring: &[[f64; 2]], point: Point) -> i32 {
     edges_of(ring)
         .filter_map(|(start, end)| horizontal_crossing(start, end, point.y))

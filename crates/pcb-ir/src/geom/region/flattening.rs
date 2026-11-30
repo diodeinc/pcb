@@ -50,7 +50,6 @@ pub(super) fn flatten_contours(
     Ok((rings, deviation))
 }
 
-/// Convert polygon rings back into closed line contours.
 pub fn rings_to_contours(rings: Vec<Ring>) -> Vec<ContourBuf> {
     rings.into_iter().filter_map(ring_to_contour).collect()
 }
