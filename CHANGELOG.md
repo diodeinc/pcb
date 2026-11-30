@@ -8,6 +8,8 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+## [0.4.107] - 2026-11-30
+
 ### Added
 
 - `pcb ipc board-array create --auto` declares each side's serial blank on a `DOCUMENT` layer (`Board_Array_Marking_Top`, `Board_Array_Marking_Bottom`) in a `Set` tagged `diode.marking_area="serial_data_matrix"`, with the symbol (`ecc200_12x36`) and module size it is sized for, so marking tooling can find it.
@@ -2701,7 +2703,8 @@ Tvs(package="DO-214AA", direction="Unidirectional", reverse_standoff_voltage="24
 - Error on invalid type passed to `io()`
 - Format the auto-generated component .zen files
 
-[Unreleased]: https://github.com/diodeinc/pcb/compare/v0.4.106...HEAD
+[Unreleased]: https://github.com/diodeinc/pcb/compare/v0.4.107...HEAD
+[0.4.107]: https://github.com/diodeinc/pcb/compare/v0.4.106...v0.4.107
 [0.4.106]: https://github.com/diodeinc/pcb/compare/v0.4.105...v0.4.106
 [0.4.105]: https://github.com/diodeinc/pcb/compare/v0.4.104...v0.4.105
 [0.4.104]: https://github.com/diodeinc/pcb/compare/v0.4.103...v0.4.104
