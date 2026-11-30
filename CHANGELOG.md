@@ -10,22 +10,22 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ### Changed
 
-- `pcb ipc gerber` and `pcb gerber normalize`/`compare` print a warning for source geometry an exported or compared layer does not carry.
-- `pcb-ir`: the imported IPC-2581 design is `dialects::ipc::Design` (was `import::ipc2581::ImportedDesign`) and the derived physical view is `dialects::physical`; `import::ipc2581` only imports.
-- `pcb-ir`: Step-graph artwork lowering (`dialects::ipc::step_graph`) and the board-array fabrication profile with its V-score lines (`dialects::ipc::board_array_fabrication_profile`, `board_array_vscore_lines`) moved in from `pcb-ipc2581-tools`; `import::ipc2581::extract_layer`, `extract_layer_for_view`, `primary_step`, `step_repeat_transform`, `ipc::FabricationProfileOptions` and the V-score relief solver's inputs are no longer public.
-- `pcb-ir`: removed the `dialects::mask` dialect with `artwork::compose_to_mask`, `render::svg` and `render::png`; compose a layer with `artwork::compose_layer_image` and render artwork with `render::artwork_svg`/`artwork_png`.
+- `pcb build` is over 2x faster.
+- `pcb layout` and `pcb import` parse, patch, format, and write KiCad files faster.
+- Duplicate child names in a module (`module.duplicate_child_name`) are an error instead of a warning.
+- `pcb ipc gerber` and `pcb gerber normalize`/`compare` warn about source geometry a layer cannot carry.
+- `pcb-ir`: the imported IPC-2581 design is `dialects::ipc::Design` and its physical view is `dialects::physical`; Step-graph artwork and board-array fabrication profiles moved in from `pcb-ipc2581-tools`; the `mask` dialect is removed in favour of `artwork::compose_layer_image`.
 
 ### Fixed
 
-- `pcb apply schematic` no longer adds scalar sheet pins for interface ports a bus-alias sheet pin already carries, which shorted nets on stacked sheets.
-- `pcb ipc gerber` numbers copper layers and blind/buried drill spans by the stackup instead of layer declaration order, so files that declare both outer layers first no longer give two layers the same `L<n>`.
-- `pcb ipc cpl` takes a component's population from the BOM the design references, so variant BOMs that disagree no longer fail with a conflicting population.
-- `pcb ipc interposer` handles board arrays whose packing Step is nested or rotated on the sheet.
-- `pcb ipc interposer` no longer drills a mouse-bite array's breakaway perforations into the interposer or keeps pogo pins clear of them.
-- `pcb ipc dfm` reports each feature's Set number as it is in its own Step, not shifted by earlier Step occurrences.
-- IPC-2581 rendering keeps butt and square caps on strokes wider than the arc they follow, and PNG output no longer paints zero-width strokes.
-- IPC-2581 import warns about holes and slots on layers that cannot image them, skipped user-primitive text, and StepRepeats on non-panel Steps instead of dropping them silently.
-- `pcb layout` no longer warns `layout.sync.stale_footprint` for footprints whose embedded 3D model is unchanged but whose library file carries a KiCad 9 checksum.
+- `pcb apply schematic` no longer adds scalar sheet pins for ports a bus-alias sheet pin already carries.
+- `pcb layout` no longer warns `layout.sync.stale_footprint` for unchanged embedded 3D models saved by KiCad 9.
+- `pcb ipc gerber` numbers copper layers and blind/buried drill spans by the stackup, not declaration order.
+- `pcb ipc cpl` takes population from the BOM the design references, so variant BOMs that disagree no longer fail.
+- `pcb ipc interposer` handles nested or rotated packing Steps and no longer drills mouse-bite perforations.
+- `pcb ipc dfm` reports a feature's Set number as it is in its own Step.
+- IPC-2581 rendering keeps butt and square caps on strokes wider than their arc, and PNG output skips zero-width strokes.
+- IPC-2581 import warns about holes and slots on layers that cannot image them, skipped user-primitive text, and StepRepeats on non-panel Steps.
 
 ## [0.4.106] - 2026-11-29
 
