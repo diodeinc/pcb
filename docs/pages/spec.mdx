@@ -402,7 +402,7 @@ An open `NotConnected()` net is a template too: `io(NotConnected(), optional=Tru
 accepts any net and leaves the pins open when the parent omits it.
 
 `default=` is deprecated for `io()`; `io(T, default=V)` is written `io(V)`, and
-`pcb fix` rewrites `io(T, default=NotConnected())` to `io(NotConnected())`.
+`pcb fix` rewrites `io(Net, default=NotConnected())` to `io(NotConnected())`.
 
 Use `direction` only for one-way signal or power flow. Leave shared rails such
 as `GND` as plain `io()` declarations.

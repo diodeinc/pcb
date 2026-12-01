@@ -11,9 +11,10 @@ kept = config("kept", str, default = "")  # suppress: style.redundant_name
 A = io("A", Net)
 B = Net("B")
 C = io(NotConnected(), optional = True)
-# Deprecated, but not rewritten: the template would give the shared net a new
-# identity, a variable name hides which argument is the type, and a local
-# `output` is not the prelude's.
+# Deprecated, but not rewritten: `io(NotConnected())` would accept any net, not
+# just Power; the template would give the shared net a new identity; a variable
+# name hides which argument is the type; and a local `output` is not the prelude's.
+G = io(Power, optional = True, default = NotConnected())
 SHARED = Net("SHARED")
 D = io(Net, optional = True, default = Net(SHARED))
 NAME = "E"

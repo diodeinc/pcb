@@ -254,9 +254,12 @@ impl StyleLinter<'_> {
         )
         .with_span(Some(span));
         let open_default = matches!(&value.node, ExprP::Call(callee, _)
-            if matches!(&callee.node, ExprP::Identifier(id) if id.node.ident == "NotConnected"))
-            && !self.shadowed.contains("NotConnected");
-        let fix = if open_default {
+            if matches!(&callee.node, ExprP::Identifier(id) if id.node.ident == "NotConnected"));
+        let fix = if open_default
+            && !["Net", "NotConnected"]
+                .iter()
+                .any(|n| self.shadowed.contains(*n))
+        {
             io_default_fix(self.ast, args, index, value)
         } else {
             Vec::new()
@@ -265,10 +268,11 @@ impl StyleLinter<'_> {
     }
 }
 
-/// Edits rewriting `io(T, default=NotConnected())` to `io(NotConnected())`.
-/// Only an open default is rewritten: it has no net identity for the template
-/// to lose. The call must say which argument is the type: `io(T, ...)` or
-/// `io("NAME", T, ...)`, with no `typ=`, `*args`, or `**kwargs`.
+/// Edits rewriting `io(Net, default=NotConnected())` to `io(NotConnected())`,
+/// the one case where the template declares the same io: an open net has no
+/// identity to lose, and `NotConnected()` is a `Net`, so another type would
+/// widen what callers may pass. The call must be `io(Net, ...)` or
+/// `io("NAME", Net, ...)`, with no `typ=`, `*args`, or `**kwargs`.
 fn io_default_fix(
     ast: &AstModule,
     args: &[AstArgument],
@@ -290,6 +294,9 @@ fn io_default_fix(
         [typ] if !is_str(typ) => typ,
         _ => return Vec::new(),
     };
+    if !matches!(&typ.node, ExprP::Identifier(id) if id.node.ident == "Net") {
+        return Vec::new();
+    }
 
     // `default=` follows the type, so deleting from the end of the argument before it
     // takes its separator and keeps the layout of the arguments around it.
