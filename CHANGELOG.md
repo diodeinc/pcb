@@ -8,6 +8,10 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+### Added
+
+- `pcb ipc board-array create --auto` docks a framed SERIAL cell to each side's serial blank, its value left blank for the serial number as human-readable text and declared on the marking layer in a `Set` tagged `diode.marking_area="serial_text"`. The serial blank is placed before the Morse bar; when the cell does not fit, the blank is placed without it.
+
 ### Fixed
 
 - `io(NotConnected(), optional=True)` declares an io that stays not connected when omitted, instead of failing with "requires a Net or interface type, got Net".

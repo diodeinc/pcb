@@ -19,6 +19,8 @@ pub(super) enum Layer {
     /// No mark: the area kept blank for a serial number marked on each panel
     /// later, declared on the side's documentation layer for marking tooling.
     SerialMarking,
+    /// No mark: as `SerialMarking`, for the serial number as text.
+    SerialText,
     /// A copper layer of the stackup, counted from the top one.
     Stack(usize),
     /// A solder-mask opening.

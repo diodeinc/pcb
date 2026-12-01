@@ -2726,7 +2726,7 @@ fn auto_mouse_bite_arrays_carry_rail_art_when_asked() {
 
     // Each side's serial blank is declared on a documentation layer of that
     // side, where marking tooling finds it by attribute: one rectangle the
-    // size of the printed symbol.
+    // size of the printed symbol, and one as long for the serial as text.
     let ipc = Ipc2581::parse(&labelled.xml).unwrap();
     for (name, side) in [
         ("Board_Array_Marking_Top", Side::Top),
@@ -2755,7 +2755,7 @@ fn auto_mouse_bite_arrays_carry_rail_art_when_asked() {
             .and_then(|attribute| attribute.value)
             .map(|value| ipc.resolve(value).to_string())
     };
-    let mut blanks = Vec::new();
+    let (mut blanks, mut texts) = (Vec::new(), Vec::new());
     for layer_feature in ipc
         .ecad()
         .unwrap()
@@ -2765,10 +2765,23 @@ fn auto_mouse_bite_arrays_carry_rail_art_when_asked() {
         .flat_map(|step| &step.layer_features)
     {
         for set in &layer_feature.sets {
-            if attribute(layer_feature, set, "diode.marking_area").as_deref()
-                != Some("serial_data_matrix")
-            {
-                continue;
+            let layer = ipc.resolve(layer_feature.layer_ref).to_string();
+            match attribute(layer_feature, set, "diode.marking_area").as_deref() {
+                Some("serial_data_matrix") => {}
+                Some("serial_text") => {
+                    let [blank] = set.features.slice(&layer_feature.features) else {
+                        panic!("a serial text set holds one feature");
+                    };
+                    let bounds = drawn_bounds(blank).unwrap();
+                    let (long, short) = (
+                        bounds.width().max(bounds.height()),
+                        bounds.width().min(bounds.height()),
+                    );
+                    assert!((long - 11.4).abs() < 1e-3 && short > 1.5, "{bounds:?}");
+                    texts.push(layer);
+                    continue;
+                }
+                _ => continue,
             }
             assert_eq!(
                 attribute(layer_feature, set, "diode.marking_area_symbol").as_deref(),
@@ -2787,14 +2800,16 @@ fn auto_mouse_bite_arrays_carry_rail_art_when_asked() {
                 bounds.width().min(bounds.height()),
             );
             assert!((long - 11.4).abs() < 1e-3 && (short - 4.2).abs() < 1e-3);
-            blanks.push(ipc.resolve(layer_feature.layer_ref).to_string());
+            blanks.push(layer);
         }
     }
-    blanks.sort();
-    assert_eq!(
-        blanks,
-        ["Board_Array_Marking_Bottom", "Board_Array_Marking_Top"]
-    );
+    for found in [&mut blanks, &mut texts] {
+        found.sort();
+        assert_eq!(
+            *found,
+            ["Board_Array_Marking_Bottom", "Board_Array_Marking_Top"]
+        );
+    }
 
     let error = create(&input, false, Separation::VScore, Some(&labels)).unwrap_err();
     assert!(error.to_string().contains("mouse-bite"), "{error}");

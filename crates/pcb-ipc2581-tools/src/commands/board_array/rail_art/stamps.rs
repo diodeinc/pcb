@@ -299,18 +299,39 @@ pub(super) fn morse(fill: Fill) -> Result<Stamp> {
 
 /// Room for a second Data Matrix, marked later with a serial number: solid
 /// copper under unbroken mask, with no balance pattern and no legend ink,
-/// declared where marking tooling finds it.
-pub(super) fn serial_blank(fill: Fill) -> Result<Stamp> {
-    let (w, h) = DATA_MATRIX_MM;
-    let mut stamp = Stamp::new(w, h);
-    let area = fill.rounded_rect((0.0, 0.0, w, h), 0.0)?;
-    stamp.area(Layer::SerialMarking, area.clone());
-    stamp.area(Layer::Copper, area);
-    Ok(stamp)
+/// declared where marking tooling finds it. With `text`, docked to a framed
+/// title-block cell captioned SERIAL, whose value is left the same kind of
+/// blank for the number as text.
+pub(super) fn serial_blank(fill: Fill, text: bool) -> Result<Stamp> {
+    let blank = |layer, (w, h): (f64, f64)| -> Result<Stamp> {
+        let mut stamp = Stamp::new(w, h);
+        let area = fill.rounded_rect((0.0, 0.0, w, h), 0.0)?;
+        stamp.area(layer, area.clone());
+        stamp.area(Layer::Copper, area);
+        Ok(stamp)
+    };
+    let symbol = blank(Layer::SerialMarking, DATA_MATRIX_MM)?;
+    if !text {
+        return Ok(symbol);
+    }
+    let (h, pad_u, half) = (FULL_MM, 0.75, RULE_MM / 2.0);
+    let pad_v = (h - CAPTION_MM - VALUE_MM) / 3.0;
+    let caption = Text::new("SERIAL", CAPTION_MM, pen(CAPTION_MM, false), 0.05);
+    // As wide as the symbol, and 0.4 mm clear of the frame below and the
+    // caption above.
+    let value = blank(
+        Layer::SerialText,
+        (DATA_MATRIX_MM.0, h - pad_v - CAPTION_MM - 0.8),
+    )?;
+    let mut cell = Stamp::new(value.w + 2.0 * pad_u, h);
+    cell.frame(Layer::Silk, (half, half, cell.w - half, h - half), RULE_MM);
+    cell.place(&caption.stamp(Layer::Silk), pad_u, h - pad_v - CAPTION_MM);
+    cell.place(&value, pad_u, 0.4);
+    Ok(row(&[symbol, cell], 0.6))
 }
 
 /// What the serial blank is sized for: a symbol like the printed one.
-pub(super) const SERIAL_MARKING: SerialMarking = SerialMarking {
+pub(super) const SERIAL_MARKING: SerialMarking = SerialMarking::DataMatrix {
     symbol: "ecc200_12x36",
     module_mm: DATA_MATRIX_MODULE_MM,
 };
