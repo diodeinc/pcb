@@ -40,6 +40,8 @@ struct Shape {
 enum Form {
     /// Copper that touches what it overlaps.
     Plain,
+    /// A straight line with a stroke, which a track and an oval pad are.
+    Line,
     /// A pad that is a rectangle with its sides along the board's.
     Upright,
     /// A piece of an arc: two points of its line, and half its stroke.
@@ -66,10 +68,10 @@ impl Shape {
     ///   outline, so not a curve that is all within the pad;
     /// - a disc, which a round pad and a via are, only where the curve
     ///   reaches its rim;
-    /// - a line, which a track and an oval pad are, where it reaches the
-    ///   line of a ring and not only the ring's stroke.
+    /// - a straight line, where it reaches the line of a ring and not only
+    ///   the ring's stroke.
     fn curve_touches(&self, other: &Shape) -> Option<bool> {
-        let (&[a, b], true) = (&self.points[..], self.form != Form::Plain) else {
+        let (&[a, b], Form::Arc | Form::Ring) = (&self.points[..], self.form) else {
             return None;
         };
         match (other.form, &other.points[..]) {
@@ -82,7 +84,7 @@ impl Shape {
                 let rim = other.radius;
                 Some(near - self.radius < rim && rim < far + self.radius)
             }
-            (Form::Plain, &[c, d]) if self.form == Form::Ring => {
+            (Form::Line, &[c, d]) if self.form == Form::Ring => {
                 let gap = segment_distance((a, b), (c, d));
                 Some(gap == 0.0 || gap < other.radius)
             }
@@ -306,9 +308,10 @@ fn arc(start: Point, mid: Point, end: Point) -> Vec<Point> {
 
 /// A line along `points` that reaches `radius` to either side.
 fn line(points: &[Point], radius: f64) -> Vec<Shape> {
-    let sides = points
-        .windows(2)
-        .map(|ends| Shape::new(ends.to_vec(), radius));
+    let sides = points.windows(2).map(|ends| Shape {
+        form: Form::Line,
+        ..Shape::new(ends.to_vec(), radius)
+    });
     sides.collect()
 }
 
@@ -463,10 +466,7 @@ fn pad_outline(
         "oval" if half_x != half_y => {
             let radius = half_x.min(half_y);
             let reach = (half_x - radius, half_y - radius);
-            vec![Shape::new(
-                vec![place((-reach.0, -reach.1)), place(reach)],
-                radius as f64,
-            )]
+            line(&[place((-reach.0, -reach.1)), place(reach)], radius as f64)
         }
         "circle" | "oval" => vec![Shape::new(vec![place((0, 0))], half_x as f64)],
         // Around the pad, each corner cut off or rounded.
@@ -571,13 +571,15 @@ fn pad(pad: &Node<'_>, origin: (i64, i64), turn: f64, board: u64) -> Option<Copp
         _ => (outline, None),
     };
     let mut shapes = pad_outline(list, outline, size, &place);
-    // KiCad makes one outline of what is drawn, so a curve of it is no
-    // curve to KiCad.
+    // A curve that a pad draws touches what it overlaps.
     let drawn = drawn.and_then(|drawn| drawn.as_list()).unwrap_or_default();
     let drawn = drawn.iter().flat_map(|shape| graphic(shape, &place));
-    shapes.extend(drawn.map(|shape| Shape {
-        form: Form::Plain,
-        ..shape
+    shapes.extend(drawn.map(|shape| match shape.form {
+        Form::Arc | Form::Ring => Shape {
+            form: Form::Plain,
+            ..shape
+        },
+        _ => shape,
     }));
 
     // The pad of a pin that may be joined to any net, and is to none yet,
@@ -1092,6 +1094,23 @@ mod tests {
         assert!(!joins(&ring, &to("32.85 30")));
         assert!(joins(&ring, &to("32.95 30")));
         assert!(!joins(&ring, &[gnd("oval", "31.475 30", "2.95 1", "")]));
+
+        // What a custom pad draws: a line is a line, and a curve is copper
+        // that touches what it overlaps.
+        let draws = |drawn: &str| {
+            let custom = format!("(options (anchor circle)) (primitives {drawn}) (layers");
+            gnd("custom", "30 30", "0.4 0.4", "").replace("(layers", &custom)
+        };
+        assert!(!joins(
+            &ring,
+            &[draws("(gr_line (start 0 0) (end 2.85 0) (width 0.2))")]
+        ));
+        assert!(joins(
+            &ring,
+            &[draws("(gr_line (start 0 0) (end 2.95 0) (width 0.2))")]
+        ));
+        let within = "(gr_circle (center 0 0) (end 2.82 0) (width 0.2) (fill no))";
+        assert!(joins(&ring, &[draws(within)]));
 
         // The stroke of a disc is a ring around it.
         let far = gnd("rect", "40 30", "1 1", "");
