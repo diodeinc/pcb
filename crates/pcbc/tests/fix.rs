@@ -11,6 +11,18 @@ kept = config("kept", str, default = "")  # suppress: style.redundant_name
 A = io("A", Net)
 B = Net("B")
 C = io(NotConnected(), optional = True)
+# Deprecated, but not rewritten: the template would give the shared net a new
+# identity, a variable name hides which argument is the type, and a local
+# `output` is not the prelude's.
+SHARED = Net("SHARED")
+D = io(Net, optional = True, default = Net(SHARED))
+NAME = "E"
+E = io(NAME, Net, optional = True, default = NotConnected())
+
+def output(value, default):
+    return default if value == None else value
+
+F = output(None, default = NotConnected())
 
 Component(
     name = "U1",

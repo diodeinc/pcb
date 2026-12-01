@@ -96,20 +96,37 @@ impl DirectStyleCall {
 pub(crate) fn ast_style_lints(ast: &AstModule, fixable: bool) -> Vec<Diagnostic> {
     let top_level = top_level_stmts(ast.statement());
     let mut interface_names = HashSet::new();
+    // Names a top-level `def`, non-stdlib `load()`, or assignment of anything
+    // but a `builtin.` value rebinds, so calls to them are not the prelude's.
+    let mut shadowed = HashSet::new();
     for stmt in &top_level {
         match &stmt.node {
-            StmtP::Load(load) if load.module.node.ends_with("interfaces.zen") => {
+            StmtP::Load(load) => {
+                let stdlib = load.module.node.starts_with("@stdlib/");
                 for LoadArgP { local, .. } in &load.args {
-                    interface_names.insert(local.node.ident.to_owned());
+                    if load.module.node.ends_with("interfaces.zen") {
+                        interface_names.insert(local.node.ident.to_owned());
+                    }
+                    if !stdlib {
+                        shadowed.insert(local.node.ident.to_owned());
+                    }
                 }
             }
-            StmtP::Assign(assign)
-                if let AssignTargetP::Identifier(ident) = &assign.lhs.node
-                    && let ExprP::Call(fun, _) = &assign.rhs.node
+            StmtP::Def(def) => {
+                shadowed.insert(def.name.ident.to_owned());
+            }
+            StmtP::Assign(assign) if let AssignTargetP::Identifier(ident) = &assign.lhs.node => {
+                if let ExprP::Call(fun, _) = &assign.rhs.node
                     && let ExprP::Identifier(callee) = &fun.node
-                    && callee.node.ident == "interface" =>
-            {
-                interface_names.insert(ident.node.ident.to_owned());
+                    && callee.node.ident == "interface"
+                {
+                    interface_names.insert(ident.node.ident.to_owned());
+                }
+                if !matches!(&assign.rhs.node, ExprP::Dot(obj, _)
+                    if matches!(&obj.node, ExprP::Identifier(id) if id.node.ident == "builtin"))
+                {
+                    shadowed.insert(ident.node.ident.to_owned());
+                }
             }
             _ => {}
         }
@@ -120,6 +137,7 @@ pub(crate) fn ast_style_lints(ast: &AstModule, fixable: bool) -> Vec<Diagnostic>
         path: Path::new(ast.codemap().filename()),
         fixable,
         interface_names,
+        shadowed,
         diagnostics: Vec::new(),
     };
     for stmt in &top_level {
@@ -142,6 +160,7 @@ struct StyleLinter<'a> {
     fixable: bool,
     path: &'a Path,
     interface_names: HashSet<String>,
+    shadowed: HashSet<String>,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -198,7 +217,9 @@ impl StyleLinter<'_> {
         // Only workspace code can act on a deprecation; packages such as stdlib forward `default=`.
         if self.fixable
             && let Some(DirectStyleCall::Io) = call
-            && let ExprP::Call(_, call_args) = &expr.node
+            && let ExprP::Call(fun, call_args) = &expr.node
+            && let ExprP::Identifier(ident) = &fun.node
+            && !self.shadowed.contains(&ident.node.ident)
         {
             self.lint_io_default(&call_args.args);
         }
@@ -232,13 +253,22 @@ impl StyleLinter<'_> {
             EvalSeverity::Warning,
         )
         .with_span(Some(span));
-        self.diagnostics
-            .push(diag.with_fix(io_default_fix(self.ast, args, index, value)));
+        let open_default = matches!(&value.node, ExprP::Call(callee, _)
+            if matches!(&callee.node, ExprP::Identifier(id) if id.node.ident == "NotConnected"))
+            && !self.shadowed.contains("NotConnected");
+        let fix = if open_default {
+            io_default_fix(self.ast, args, index, value)
+        } else {
+            Vec::new()
+        };
+        self.diagnostics.push(diag.with_fix(fix));
     }
 }
 
-/// Edits rewriting `io(T, default=V)` to `io(V)` when `V` is `NotConnected(...)`
-/// or a `T(...)` constructor, so the template declares the same io.
+/// Edits rewriting `io(T, default=NotConnected())` to `io(NotConnected())`.
+/// Only an open default is rewritten: it has no net identity for the template
+/// to lose. The call must say which argument is the type: `io(T, ...)` or
+/// `io("NAME", T, ...)`, with no `typ=`, `*args`, or `**kwargs`.
 fn io_default_fix(
     ast: &AstModule,
     args: &[AstArgument],
@@ -246,28 +276,20 @@ fn io_default_fix(
     value: &AstExpr,
 ) -> Vec<Edit> {
     let source = ast.codemap().source();
-    let text = |span: starlark::codemap::Span| {
-        &source[span.begin().get() as usize..span.end().get() as usize]
-    };
-    let positionals: Vec<&AstExpr> = args
-        .iter()
-        .filter_map(|arg| match &arg.node {
-            ArgumentP::Positional(e) => Some(e),
-            _ => None,
-        })
-        .collect();
-    let typ = match positionals.as_slice() {
-        [name, typ, ..] if matches!(name.node, ExprP::Literal(AstLiteral::String(_))) => typ,
-        [typ, ..] => typ,
-        [] => return Vec::new(),
-    };
-    let ExprP::Call(callee, _) = &value.node else {
-        return Vec::new();
-    };
-    let callee = text(callee.span);
-    if callee != "NotConnected" && callee != text(typ.span) {
-        return Vec::new();
+    let mut positionals = Vec::new();
+    for arg in args {
+        match &arg.node {
+            ArgumentP::Positional(e) => positionals.push(e),
+            ArgumentP::Named(name, _) if name.node != "typ" => {}
+            _ => return Vec::new(),
+        }
     }
+    let is_str = |e: &AstExpr| matches!(e.node, ExprP::Literal(AstLiteral::String(_)));
+    let typ = match positionals.as_slice() {
+        [name, typ, ..] if is_str(name) => typ,
+        [typ] if !is_str(typ) => typ,
+        _ => return Vec::new(),
+    };
 
     // `default=` follows the type, so deleting from the end of the argument before it
     // takes its separator and keeps the layout of the arguments around it.
@@ -284,7 +306,8 @@ fn io_default_fix(
                 typ.span.begin().get() as usize,
                 typ.span.end().get() as usize,
             ),
-            text: text(value.span).to_owned(),
+            text: source[value.span.begin().get() as usize..value.span.end().get() as usize]
+                .to_owned(),
         },
         Edit::delete(deletion),
     ]
