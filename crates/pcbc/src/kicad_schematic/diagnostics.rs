@@ -17,10 +17,9 @@ pub fn linked_schematic_diagnostics(
     schematic: &Schematic,
     source_path: &Path,
     preloaded: Option<anyhow::Result<(KicadProject, PreparedInspection)>>,
-    leak_on_exit: bool,
 ) -> Vec<Diagnostic> {
     let run = || -> anyhow::Result<Option<_>> {
-        let (project, inspection) = match preloaded {
+        let (_project, inspection) = match preloaded {
             Some(loaded) => {
                 let (project, prepared) = loaded?;
                 let inspection =
@@ -48,9 +47,6 @@ pub fn linked_schematic_diagnostics(
                 )
             })
             .collect();
-        if leak_on_exit {
-            std::mem::forget((project, inspection));
-        }
         Ok(Some(issues))
     };
     match run() {

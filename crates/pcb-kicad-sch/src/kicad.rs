@@ -169,20 +169,7 @@ fn make_ids_unique(root: &mut Sexpr) -> Vec<(Span, String)> {
         let tag = list_tag(items);
         if matches!(
             tag,
-            Some(
-                "lib_symbols"
-                    | "pts"
-                    | "effects"
-                    | "stroke"
-                    | "fill"
-                    | "polyline"
-                    | "rectangle"
-                    | "circle"
-                    | "arc"
-                    | "bezier"
-                    | "property"
-                    | "pin"
-            )
+            Some("lib_symbols" | "pts" | "effects" | "stroke" | "fill" | "property")
         ) {
             return;
         }
@@ -2528,8 +2515,12 @@ mod tests {
     fn duplicate_ids_increment_like_kicad() {
         let symbol = &SAMPLE
             [SAMPLE.find("  (symbol\n").unwrap()..SAMPLE.find("  (sheet_instances").unwrap()];
+        let rect = concat!(
+            "  (rectangle (start 0 0) (end 10 10) (stroke (width 0) (type default)) ",
+            "(fill (type none)) (uuid \"2a9674a1-79f5-440b-979f-7638894d2fb0\"))\n"
+        );
         let source = SAMPLE
-            .replacen(symbol, &format!("{symbol}{symbol}"), 1)
+            .replacen(symbol, &format!("{symbol}{symbol}{rect}{rect}"), 1)
             .replace("sym-1", "2a9674a1-79f5-440b-979f-7638894d2fa2")
             .replace("wire-1", "2a9674a1-79f5-440b-979f-7638894d2fa3");
         let ids = |source: &str| {
@@ -2556,6 +2547,21 @@ mod tests {
         ));
 
         let mut page = parse_kicad_sch_page(None, &source).unwrap();
+        let rect_ids: Vec<_> = page
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                SchItem::Graphic(g) => Some(g.id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            rect_ids,
+            [
+                "2a9674a1-79f5-440b-979f-7638894d2fb0",
+                "2a9674a1-79f5-440b-979f-7638894d2fb1",
+            ]
+        );
         assert_eq!(crate::patch_page_source(&source, &page).unwrap(), None);
         page.items.retain(|item| !matches!(item, SchItem::Wire(_)));
         let patched = crate::patch_page_source(&source, &page).unwrap().unwrap();

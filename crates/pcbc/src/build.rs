@@ -99,7 +99,6 @@ impl BuildEvalState {
         )
         .set_source_path(source_path);
         ctx.set_json_inputs(inputs);
-        let in_rayon = rayon::current_thread_index().is_some();
         let (eval_result, spawned_preload) = ctx.eval_with_root_hook(|root_output| {
             resolve_root_schematic_project_path(root_output)
                 .map(|path| std::thread::spawn(move || load_and_prepare_kicad(&path)))
@@ -169,9 +168,7 @@ impl BuildEvalState {
             {
                 let preloaded = pending_linked.take().and_then(|h| h.join().ok());
                 let _span = info_span!("linked_schematic_diagnostics").entered();
-                pcbc::kicad_schematic::linked_schematic_diagnostics(
-                    schematic, zen_path, preloaded, !in_rayon,
-                )
+                pcbc::kicad_schematic::linked_schematic_diagnostics(schematic, zen_path, preloaded)
             } else {
                 Vec::new()
             };
@@ -493,7 +490,7 @@ pub fn execute(args: BuildArgs) -> Result<()> {
             let preloaded = handle.join().ok();
             let _span = info_span!("linked_schematic_diagnostics").entered();
             res.diagnostics.diagnostics.extend(
-                pcbc::kicad_schematic::linked_schematic_diagnostics(schematic, p, preloaded, true),
+                pcbc::kicad_schematic::linked_schematic_diagnostics(schematic, p, preloaded),
             );
         }
         {

@@ -1122,7 +1122,7 @@ impl EvalContext {
             );
             if is_stdlib {
                 return Ok(Arc::new(ParsedSource {
-                    positions: Arc::new(LazyPositions::default()),
+                    positions: Arc::new(LazyPositions::from_source(&contents)),
                     binding_diagnostics: Vec::new(),
                     style_lints: Vec::new(),
                     prelude_load_diagnostics: Some(Vec::new()),

@@ -231,9 +231,9 @@ def default_stackup(layers: int, oz: str = "1oz") -> Stackup | None:
 def default_netclasses(layers: int, oz: str = "1oz") -> list[NetClass] | None:
     if layers not in STACKUP_SPECS:
         return None
-    two_oz = oz == "2oz"
-    if layers not in IMPEDANCE_SPECS or (layers == 4 and two_oz):
-        return [default_netclass(two_oz)]
+    four_layer_two_oz = layers == 4 and oz == "2oz"
+    if layers not in IMPEDANCE_SPECS or four_layer_two_oz:
+        return [default_netclass(four_layer_two_oz)]
     w50, w85, g85, w90, g90, w100, g100 = IMPEDANCE_SPECS[layers]
     return [
         default_netclass(False),

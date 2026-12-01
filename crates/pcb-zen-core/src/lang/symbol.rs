@@ -723,7 +723,7 @@ fn collect_split_library_sources(
             symbol_path.display()
         )
     })?;
-    if contents.contains("(extends ") {
+    if contents.contains("extends") {
         let library = KicadSymbolLibrary::from_string(contents.clone()).map_err(|e| {
             sym_err!(
                 "Failed to parse symbol library {}: {e}",
@@ -757,7 +757,7 @@ fn split_library(
         && library
             .sources()
             .first()
-            .is_some_and(|s| !s.contains("(extends "))
+            .is_some_and(|s| !s.contains("extends"))
     {
         return Ok((library, vec![symbol_path]));
     }

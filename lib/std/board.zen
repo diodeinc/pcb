@@ -129,9 +129,10 @@ def _default_board_config(layers, oz, finish, solder_mask_color, track_widths, v
     if oz not in ("1oz", "2oz") or layers not in STACKUP_SPECS:
         return None
     two_oz = oz == "2oz"
+    four_layer_two_oz = layers == 4 and two_oz
     mats_spec, layer_specs = STACKUP_SPECS[layers]
     materials = [{"name": m[0], "relative_permittivity": m[1], "loss_tangent": 0.025} for m in mats_spec]
-    outer = 0.07 if (layers == 4 and two_oz) else 0.035
+    outer = 0.07 if four_layer_two_oz else 0.035
     layer_list = []
     n = len(layer_specs)
     for i, s in enumerate(layer_specs):
@@ -143,15 +144,15 @@ def _default_board_config(layers, oz, finish, solder_mask_color, track_widths, v
 
     default_nc = {
         "name": "Default",
-        "clearance": 0.2 if two_oz else 0.16,
+        "clearance": 0.2 if four_layer_two_oz else 0.16,
         "track_width": 0.16,
-        "via_diameter": 0.6 if two_oz else 0.45,
-        "via_drill": 0.3 if two_oz else 0.2,
+        "via_diameter": 0.6 if four_layer_two_oz else 0.45,
+        "via_drill": 0.3 if four_layer_two_oz else 0.2,
         "diff_pair_width": 0.2,
         "diff_pair_gap": 0.2,
     }
     netclasses = [default_nc]
-    if layers in IMPEDANCE_SPECS and not (layers == 4 and two_oz):
+    if layers in IMPEDANCE_SPECS and not four_layer_two_oz:
         w50, w85, g85, w90, g90, w100, g100 = IMPEDANCE_SPECS[layers]
         netclasses.extend(
             [
