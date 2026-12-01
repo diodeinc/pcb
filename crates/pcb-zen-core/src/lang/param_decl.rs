@@ -316,12 +316,12 @@ fn resolve_io<'v>(
     site: &DeclarationSite,
     eval: &mut Evaluator<'v, '_, '_>,
 ) -> starlark::Result<Value<'v>> {
-    let template = match args.typ.downcast_ref::<NetValue<'v>>() {
-        Some(net) if !net.is_open() => Some(IoTemplate::Net(args.typ)),
-        None if args.typ.downcast_ref::<InterfaceValue<'v>>().is_some() => {
-            Some(IoTemplate::Interface(args.typ))
-        }
-        _ => None,
+    let template = if args.typ.downcast_ref::<NetValue<'v>>().is_some() {
+        Some(IoTemplate::Net(args.typ))
+    } else if args.typ.downcast_ref::<InterfaceValue<'v>>().is_some() {
+        Some(IoTemplate::Interface(args.typ))
+    } else {
+        None
     };
 
     if template.is_some() && args.default.is_some() {
@@ -330,18 +330,10 @@ fn resolve_io<'v>(
         )
         .into());
     }
-    if let Some(tmpl) = template {
-        if let Some(ctx) = eval.context_value() {
-            unregister_template_owned_nets(tmpl.value(), ctx);
-        }
-    } else if args.default.is_some() {
-        let mut diag = EvalMessage::from_any_error(
-            Path::new(&site.path),
-            &"io() parameter `default` is deprecated; prefer template-first `io(template)` instead",
-        );
-        diag.span = site.span;
-        diag.severity = EvalSeverity::Warning;
-        eval.add_diagnostic(diag);
+    if let Some(tmpl) = template
+        && let Some(ctx) = eval.context_value()
+    {
+        unregister_template_owned_nets(tmpl.value(), ctx);
     }
 
     let typ = match template {
@@ -477,7 +469,8 @@ impl<'v> IoTemplate<'v> {
                 let net_type = NetType::new(net.net_type_name().to_owned(), SmallMap::new(), eval)?;
                 net_type.instantiate(
                     Some(net),
-                    net.template_name_opt().is_none().then(|| name.to_owned()),
+                    // An open net has no source name; instantiate would warn it ignores one.
+                    (!net.is_open() && net.template_name_opt().is_none()).then(|| name.to_owned()),
                     SmallMap::new(),
                     NetInstantiateOptions {
                         should_register,

@@ -134,7 +134,8 @@ automatically promote to specialized types.
 Explicit constructors assert the resulting connected net type. For example,
 `Net(NotConnected())` constructs a regular connected `Net`, while passing
 `NotConnected()` directly to `io(Net)` keeps it open. `NotConnected` itself is
-not valid where a type is expected, such as `io(NotConnected)`.
+not valid where a type is expected, such as `io(NotConnected)`; the template
+`io(NotConnected())` declares an io whose default is open.
 
 ### Interfaces
 
@@ -396,6 +397,12 @@ When `typ_or_template` is a template value, `io()` derives all three of these fr
 - implicit checks that constrain any provided input
 
 For example, `io(Power(voltage="1.8V - 3.6V"))` requires any supplied `Power` net to stay within that voltage range.
+
+An open `NotConnected()` net is a template too: `io(NotConnected(), optional=True)`
+accepts any net and leaves the pins open when the parent omits it.
+
+`default=` is deprecated for `io()`; `io(T, default=V)` is written `io(V)`, and
+`pcb fix` rewrites `io(Net, default=NotConnected())` to `io(NotConnected())`.
 
 Use `direction` only for one-way signal or power flow. Leave shared rails such
 as `GND` as plain `io()` declarations.

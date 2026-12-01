@@ -327,6 +327,68 @@ Component(
 }
 
 #[test]
+fn not_connected_template_io_is_open_until_provided() {
+    let mut files = std::collections::HashMap::new();
+    files.insert(
+        "child.zen".to_string(),
+        r#"
+NotConnected = builtin.not_connected
+io = builtin.io
+
+MH = io(NotConnected(), optional=True)
+check(MH.type == "Net", "open template should declare a Net io")
+
+Component(
+    name = "J1",
+    prefix = "J",
+    footprint = File("@kicad-footprints/Resistor_SMD.pretty/R_0402_1005Metric.kicad_mod"),
+    skip_bom = True,
+    pin_defs = {"MH": "1"},
+    pins = {"MH": MH},
+)
+"#
+        .to_string(),
+    );
+    files.insert(
+        "test.zen".to_string(),
+        r#"
+Power = builtin.net_type("Power")
+Child = Module("child.zen")
+
+Child(name = "OPEN")
+Child(name = "WIRED", MH = Power("VMH"))
+"#
+        .to_string(),
+    );
+
+    let result = eval_to_schematic(files, "test.zen");
+    assert!(
+        result.is_success() && result.diagnostics.is_empty(),
+        "expected schematic output without diagnostics, got: {:?}",
+        result.diagnostics
+    );
+    let schematic = result.output.expect("expected schematic output");
+    let net_of = |instance: &str| {
+        schematic
+            .nets
+            .values()
+            .find(|net| {
+                net.ports.iter().any(|port| {
+                    port.instance_path.ends_with(&[
+                        instance.to_string(),
+                        "J1".to_string(),
+                        "MH".to_string(),
+                    ])
+                })
+            })
+            .unwrap_or_else(|| panic!("expected net on {instance}.J1.MH"))
+    };
+    assert_eq!(net_of("OPEN").kind, "NotConnected");
+    assert_eq!(net_of("WIRED").kind, "Power");
+    assert_eq!(net_of("WIRED").name, "VMH");
+}
+
+#[test]
 fn net_wrapped_not_connected_io_is_regular_net() {
     for _ in 0..64 {
         let mut files = std::collections::HashMap::new();
