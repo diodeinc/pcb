@@ -19,6 +19,7 @@ mod board;
 mod footprint;
 mod fragment;
 mod hierplace;
+mod nets;
 mod plan;
 mod render;
 mod saved;
