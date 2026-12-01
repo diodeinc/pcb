@@ -1,5 +1,4 @@
 use anyhow::{Context, Result};
-use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, time::Duration};
 
@@ -250,7 +249,7 @@ fn call_bom_match_api(
         "{}/api/boms/match",
         ctx.api_base_url().trim_end_matches('/')
     );
-    let client = Client::builder()
+    let client = crate::http_client_builder()
         .timeout(Duration::from_secs(timeout_secs))
         .build()?;
     let mut body = serde_json::json!({

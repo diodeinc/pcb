@@ -83,7 +83,7 @@ steps:
       cargo nextest run --locked --workspace --profile ci
 
       echo "--- Local installer smoke test"
-      ./install.sh --local
+      PCB_LOCAL_PROFILE=dev ./install.sh --local
       pcb toolchain list
       pcb +local --help
       pcb +local build test-workspaces/with-pcb-toml/boards/WorkspaceTestBoard.zen -S bom
@@ -122,7 +122,6 @@ steps:
     if: build.branch != pipeline.default_branch
     if_changed:
       - crates/**
-      - lib/std/**
       - Cargo.{toml,lock}
       - .cargo/**
       - rust-toolchain{,.toml}
@@ -132,17 +131,19 @@ steps:
       - flake.{nix,lock}
       - .buildkite/**
     timeout_in_minutes: 10
+    env: &lint-env
+      CARGO_INCREMENTAL: "0"
     command: &lint-checks |
       set -euo pipefail
 
-      # Compile-dependent checks stay separate from the fast source checks; no KiCad needed.
-      cargo run --locked -p pcbc -- fmt --check lib/std
+      # Keep lint check-only (no binary codegen/link); lib/std fmt --check runs in test-cli.sh.
       cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
   - label: ":rust: Workspace lint"
     key: lint-main
     if: build.branch == pipeline.default_branch
     timeout_in_minutes: 10
+    env: *lint-env
     command: *lint-checks
 
   - label: ":rust: Workspace tests"
@@ -179,7 +180,7 @@ steps:
       cargo test --locked --workspace --doc
 
       # Check WASM compatibility without optimizing or packaging a published product.
-      RUST_LOG=warn CARGO_PROFILE_DEV_DEBUG=0 bin/build-wasm-bundle.sh zen --dev --no-opt --no-pack
+      RUST_LOG=warn bin/build-wasm-bundle.sh zen --dev --no-opt --no-pack
 
       # Reuse nextest's native binaries for CLI smoke and a publish -> WASM round trip.
       bash .buildkite/test-cli.sh

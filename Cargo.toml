@@ -122,7 +122,9 @@ percent-encoding = "2.3"
 petgraph = "0.8"
 rayon = "1.12"
 rustc-hash = "2.1"
-reqwest = { version = "0.13", default-features = false, features = ["blocking", "gzip", "http2", "json", "multipart", "rustls", "system-proxy"] }
+# Use ring (already in the tree via ureq) instead of compiling aws-lc-sys alongside it.
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "gzip", "http2", "json", "multipart", "rustls-no-provider", "system-proxy"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 ureq = { version = "3.4", default-features = false, features = ["rustls"] }
 rand = "0.10"
 js-sys = "0.3"
@@ -168,10 +170,10 @@ sha2 = "0.11"
 semver = { version = "1.0", features = ["serde"] }
 kurbo = "0.13"
 tiny-skia = "0.12"
-zstd = "0.14"
+zstd = { version = "0.14", default-features = false }
 # Only UTC timestamps and fixed Git offsets are used, not timezone databases.
 jiff = { version = "0.2", default-features = false, features = ["std"] }
-rusqlite = { version = "0.41", features = ["bundled"] }
+rusqlite = { version = "0.41", default-features = false, features = ["bundled"] }
 r2d2 = "0.8"
 r2d2_sqlite = "0.35"
 tracing = "0.1"
@@ -196,29 +198,26 @@ r2d2_sqlite = { git = "https://github.com/ivanceras/r2d2-sqlite", rev = "4947668
 # solver loops and the polygon-boolean crates under them. Optimizing these
 # packages in dev keeps everything else debuggable while the tests that
 # exercise panel geometry run several times faster.
-[profile.dev.package.pcb-ir]
-opt-level = 2
-[profile.dev.package.i_overlay]
-opt-level = 2
-[profile.dev.package.i_triangle]
-opt-level = 2
-[profile.dev.package.i_float]
-opt-level = 2
-[profile.dev.package.i_shape]
-opt-level = 2
-[profile.dev.package.i_tree]
-opt-level = 2
-[profile.dev.package.i_key_sort]
-opt-level = 2
-[profile.dev.package.ipc2581]
-opt-level = 2
-[profile.dev.package.uppsala]
-opt-level = 2
+[profile.dev.package]
+pcb-ir.opt-level = 2
+i_overlay.opt-level = 2
+i_triangle.opt-level = 2
+i_float.opt-level = 2
+i_shape.opt-level = 2
+i_tree.opt-level = 2
+i_key_sort.opt-level = 2
+ipc2581.opt-level = 2
+uppsala.opt-level = 2
 
-# Test binaries are short-lived and do not need the full debug information that
-# made this workspace's integration-test artifacts hundreds of megabytes each.
-[profile.test]
+# Unify dev and test caches, omit debuginfo, and disable ThinLocal LTO on dev-optimized crates.
+[profile.dev]
 debug = 0
+lto = "off"
+
+# Disable ThinLocal LTO for fast release builds (nix-pcbc, build-perf); [profile.dist] sets lto = "thin".
+[profile.release]
+lto = "off"
+package.libsqlite3-sys.opt-level = 1
 
 [profile.dist]
 inherits = "release"

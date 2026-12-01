@@ -1,6 +1,5 @@
 use anyhow::{Context, Result, bail};
 use clap::Args;
-use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -152,7 +151,7 @@ fn exchange_credential(
     path: &str,
 ) -> Result<MintedGitCredential> {
     let url = format!("{}/api/git/credentials", ctx.api_base_url());
-    let client = Client::builder()
+    let client = crate::http_client_builder()
         .user_agent(format!("diode-pcb/{}", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(30))
         .build()

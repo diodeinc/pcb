@@ -278,7 +278,7 @@ impl SandboxClient {
             ctx,
             connections: Arc::default(),
             scope: RequestScope::Unleased,
-            http: Client::builder()
+            http: crate::http_client_builder()
                 .connect_timeout(Duration::from_secs(10))
                 // Minted headers are scoped to the returned endpoint. Never
                 // forward them to a redirect target.
@@ -1093,7 +1093,7 @@ mod tests {
         let mut client = SandboxClient {
             api_base_url: "http://localhost".to_string(),
             ctx: WorkspaceContext::from_api_base_url("http://localhost"),
-            http: Client::new(),
+            http: crate::http_client_builder().build().unwrap(),
             connections: Arc::default(),
             scope: RequestScope::Unleased,
         };

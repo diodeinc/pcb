@@ -79,7 +79,10 @@ install_local() {
   fi
 
   target_dir="$source_dir/target"
-  cargo build --release -p pcb -p pcb-launcher -p pcbc --manifest-path "$source_dir/Cargo.toml" --target-dir "$target_dir"
+  profile="${PCB_LOCAL_PROFILE:-release}"
+  profile_dir="$profile"
+  [ "$profile" = "dev" ] && profile_dir="debug"
+  cargo build --profile "$profile" -p pcb -p pcb-launcher -p pcbc --manifest-path "$source_dir/Cargo.toml" --target-dir "$target_dir"
 
   local_target_dir="$data_dir/toolchains/local/$target"
   stdlib_dir="$local_target_dir/lib/std"
@@ -87,16 +90,16 @@ install_local() {
   [ -d "$source_dir/lib/std" ] || { echo "missing stdlib: $source_dir/lib/std" >&2; exit 1; }
 
   mkdir -p "$install_dir"
-  install -m 755 "$target_dir/release/pcb" "$install_dir/pcb"
+  install -m 755 "$target_dir/$profile_dir/pcb" "$install_dir/pcb"
   launcher_installed=""
-  if install -m 755 "$target_dir/release/pcb-launcher" "$install_dir/pcb-launcher"; then
+  if install -m 755 "$target_dir/$profile_dir/pcb-launcher" "$install_dir/pcb-launcher"; then
     launcher_installed="true"
   else
     echo "Warning: installed pcb, but could not install the Diode URL launcher" >&2
   fi
 
   mkdir -p "$local_target_dir/lib"
-  install -m 755 "$target_dir/release/pcbc" "$local_target_dir/pcbc"
+  install -m 755 "$target_dir/$profile_dir/pcbc" "$local_target_dir/pcbc"
   rm -f "$install_dir/pcbc"
   rm -rf "$stdlib_dir"
   cp -R "$source_dir/lib/std" "$stdlib_dir"

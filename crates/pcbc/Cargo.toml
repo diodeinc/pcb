@@ -32,7 +32,7 @@ pcb-sch = { workspace = true, features = ["table"] }
 pcb-layout = { workspace = true }
 pcb-sim = { workspace = true }
 pcb-diode-api = { workspace = true }
-pcb-ipc2581-tools = { workspace = true, features = ["cli"] }
+pcb-ipc2581-tools = { workspace = true, default-features = true }
 pcb-interposer = { path = "../pcb-interposer" }
 pcb-eda = { workspace = true }
 pcb-sexpr = { workspace = true }

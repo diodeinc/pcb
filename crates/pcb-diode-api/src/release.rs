@@ -34,7 +34,7 @@ pub fn upload_release(
     workspace: &str,
     ctx: &WorkspaceContext,
 ) -> Result<ReleaseResult> {
-    let client = Client::builder()
+    let client = crate::http_client_builder()
         .user_agent(format!("diode-pcb/{}", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(300))
         .build()?;

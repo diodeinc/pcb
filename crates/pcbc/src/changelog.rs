@@ -26,7 +26,9 @@ pub fn execute(args: ChangelogArgs) -> Result<()> {
 }
 
 fn fetch_changelog() -> Result<String> {
-    reqwest::blocking::Client::new()
+    pcb_diode_api::http_client_builder()
+        .build()
+        .context("Failed to create HTTP client")?
         .get(CHANGELOG_URL)
         .header(reqwest::header::USER_AGENT, "pcb")
         .send()
