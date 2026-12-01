@@ -214,11 +214,6 @@ uppsala.opt-level = 2
 debug = 0
 lto = "off"
 
-# Disable ThinLocal LTO for fast release builds (nix-pcbc, build-perf); [profile.dist] sets lto = "thin".
-[profile.release]
-lto = "off"
-package.libsqlite3-sys.opt-level = 1
-
 [profile.dist]
 inherits = "release"
 lto = "thin"          # Parallel LTO; fat LTO with one codegen unit made release builds ~3x slower.
