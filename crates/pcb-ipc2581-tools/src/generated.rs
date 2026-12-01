@@ -13,7 +13,7 @@ use pcb_ir::dialects::ipc::{
     ARRAY_SEPARATION_ATTRIBUTE_NAME, ARRAY_SEPARATION_MOUSE_BITE_VALUE,
     COPPER_BALANCE_ATTRIBUTE_NAME, CopperBalanceKind, MARKING_AREA_ATTRIBUTE_NAME,
     MARKING_AREA_MODULE_ATTRIBUTE_NAME, MARKING_AREA_SERIAL_DATA_MATRIX_VALUE,
-    MARKING_AREA_SYMBOL_ATTRIBUTE_NAME,
+    MARKING_AREA_SERIAL_TEXT_VALUE, MARKING_AREA_SYMBOL_ATTRIBUTE_NAME,
 };
 
 /// Only board-array tooling generates named holes today; the prefix stays
@@ -37,12 +37,17 @@ pub(crate) struct GeneratedLayerFeature {
     pub features: Vec<SetFeature>,
 }
 
-/// The Data Matrix a serial marking area is sized for.
+/// What a serial marking area is kept blank for.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct SerialMarking {
-    /// As `ecc200_12x36`: rows by columns, without the quiet zone.
-    pub symbol: &'static str,
-    pub module_mm: f64,
+pub(crate) enum SerialMarking {
+    /// A Data Matrix of this size.
+    DataMatrix {
+        /// As `ecc200_12x36`: rows by columns, without the quiet zone.
+        symbol: &'static str,
+        module_mm: f64,
+    },
+    /// The serial number as human-readable text, sized by the area.
+    Text,
 }
 
 /// Sequential names for generated holes, unique within one Step.
@@ -90,24 +95,29 @@ pub(crate) fn write_generated_layer_feature(
             ARRAY_SEPARATION_MOUSE_BITE_VALUE,
         );
     }
-    if let Some(marking) = layer_feature.serial_marking {
-        write_nonstandard_attribute(
+    match layer_feature.serial_marking {
+        Some(SerialMarking::DataMatrix { symbol, module_mm }) => {
+            write_nonstandard_attribute(
+                writer,
+                MARKING_AREA_ATTRIBUTE_NAME,
+                "STRING",
+                MARKING_AREA_SERIAL_DATA_MATRIX_VALUE,
+            );
+            write_nonstandard_attribute(
+                writer,
+                MARKING_AREA_SYMBOL_ATTRIBUTE_NAME,
+                "STRING",
+                symbol,
+            );
+            write_double_attribute(writer, MARKING_AREA_MODULE_ATTRIBUTE_NAME, module_mm);
+        }
+        Some(SerialMarking::Text) => write_nonstandard_attribute(
             writer,
             MARKING_AREA_ATTRIBUTE_NAME,
             "STRING",
-            MARKING_AREA_SERIAL_DATA_MATRIX_VALUE,
-        );
-        write_nonstandard_attribute(
-            writer,
-            MARKING_AREA_SYMBOL_ATTRIBUTE_NAME,
-            "STRING",
-            marking.symbol,
-        );
-        write_double_attribute(
-            writer,
-            MARKING_AREA_MODULE_ATTRIBUTE_NAME,
-            marking.module_mm,
-        );
+            MARKING_AREA_SERIAL_TEXT_VALUE,
+        ),
+        None => {}
     }
     for spec_ref in &layer_feature.spec_refs {
         write::spec_ref(writer, spec_ref);

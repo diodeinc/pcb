@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 
 use super::*;
 use crate::commands::board_array_auto::AUTO_MAX_GRID_COUNT;
+use crate::generated::SerialMarking;
 use shape::{Fill, Layer, Mark, Shape, Stamp};
 use stamps::{BAND_MM, EDGE_MM, Legend};
 
@@ -252,13 +253,29 @@ fn emit(
 ) -> Result<()> {
     let mut features: Vec<(&str, Vec<SetFeature>)> = Vec::new();
     let mut overlays: Vec<(&str, Vec<SetFeature>)> = Vec::new();
-    let mut serial_blanks: Vec<(&str, Vec<SetFeature>)> = Vec::new();
+    // Each in a set of its own: a piece is placed once.
+    let mut serial_blanks: Vec<(Layer, Vec<SetFeature>)> = Vec::new();
     for mark in marks {
         let transform = view_to_packing.concat(mark.transform);
+        let draw = || -> Result<Vec<SetFeature>> {
+            Ok(match &mark.shape {
+                Shape::Line { from, to, width } => vec![solid_line_feature(
+                    transform.transform_point(*from),
+                    transform.transform_point(*to),
+                    *width,
+                )],
+                Shape::Area(area) => crate::copper_balance::ipc_region_features(
+                    &pcb_ir::geom::attachment::transform_region(area, transform)?,
+                )?,
+            })
+        };
         let (sets, layer) = match mark.layer {
             Layer::Silk => (&mut overlays, layers.silk),
             Layer::Copper => (&mut features, layers.copper),
-            Layer::SerialMarking => (&mut serial_blanks, layers.marking.as_str()),
+            Layer::SerialMarking | Layer::SerialText => {
+                serial_blanks.push((mark.layer, draw()?));
+                continue;
+            }
             Layer::Mask => (&mut features, layers.mask),
             Layer::Stack(index) => (&mut features, layers.stack[index].as_str()),
             Layer::Keepout | Layer::Clear => {
@@ -271,16 +288,7 @@ fn emit(
                 continue;
             }
         };
-        let drawn = match &mark.shape {
-            Shape::Line { from, to, width } => vec![solid_line_feature(
-                transform.transform_point(*from),
-                transform.transform_point(*to),
-                *width,
-            )],
-            Shape::Area(area) => crate::copper_balance::ipc_region_features(
-                &pcb_ir::geom::attachment::transform_region(area, transform)?,
-            )?,
-        };
+        let drawn = draw()?;
         match sets.iter_mut().find(|(name, _)| *name == layer) {
             Some((_, set)) => set.extend(drawn),
             None => sets.push((layer, drawn)),
@@ -289,18 +297,24 @@ fn emit(
     for (layer, set) in features {
         geometry.add_layer_feature(GeneratedFeatureScope::Array, layer, set);
     }
-    // A layer nothing is fabricated from, holding only the area, declared so
-    // that tooling that marks serials finds it by attribute.
-    for (layer, set) in serial_blanks {
+    // A layer nothing is fabricated from, holding only the areas, declared
+    // so that tooling that marks serials finds them by attribute.
+    if !serial_blanks.is_empty() {
         geometry.layers.push(GeneratedLayer {
-            name: layer.to_string(),
+            name: layers.marking.clone(),
             layer_function: LayerFunction::Document,
             side: layers.side,
             span: None,
         });
+    }
+    for (kind, set) in serial_blanks {
         geometry
-            .add_layer_feature(GeneratedFeatureScope::Array, layer, set)
-            .serial_marking = Some(stamps::SERIAL_MARKING);
+            .add_layer_feature(GeneratedFeatureScope::Array, &layers.marking, set)
+            .serial_marking = Some(if kind == Layer::SerialText {
+            SerialMarking::Text
+        } else {
+            stamps::SERIAL_MARKING
+        });
     }
     geometry.overlays.extend(
         overlays
@@ -656,8 +670,12 @@ impl Panel {
         }
         self.place(&stamps::graduation(fill)?, (identity, Start));
         self.place(&stamps::coupons(fill, legend)?, (data, End));
+        // Before the Morse bar, which only decorates. The serial number's
+        // text cell is dropped before its symbol.
+        if !self.place(&stamps::serial_blank(fill, true)?, (data, Start)) {
+            self.place(&stamps::serial_blank(fill, false)?, (data, Start));
+        }
         self.place(&stamps::morse(fill)?, (identity, Middle));
-        self.place(&stamps::serial_blank(fill)?, (data, Start));
         Ok(())
     }
 
