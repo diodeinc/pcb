@@ -347,7 +347,6 @@ fn empty(geometry: Geometry) -> Connectable {
         hierarchy: None,
         internal_links: BTreeSet::new(),
         source: None,
-        hidden: false,
     }
 }
 

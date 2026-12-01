@@ -244,7 +244,7 @@ impl<'v> ModuleConverter<'v> {
                             let net = net_val.downcast_ref::<NetValue<'_>>().unwrap();
                             self.apply_port_net(
                                 net,
-                                Some(port_refs.next().unwrap()),
+                                port_refs.next().unwrap(),
                                 include_symbol_values,
                             );
                         }
@@ -372,7 +372,28 @@ impl<'v> ModuleConverter<'v> {
                     Some((refdes, pin_name))
                 })
                 .collect();
-            report_not_connected_multi_port(root_source_path, ports, diagnostics);
+            if ports.len() <= 1 {
+                continue;
+            }
+            let rendered = ports
+                .iter()
+                .take(8)
+                .map(|(r, p)| format!("{r}.{p}"))
+                .join(", ");
+            let suffix = if ports.len() <= 8 {
+                String::new()
+            } else {
+                format!(", … (+{} more)", ports.len() - 8)
+            };
+            diagnostics.push(Diagnostic::categorized(
+                root_source_path,
+                &format!(
+                    "NotConnected net connects to {} ports: {rendered}{suffix}. NotConnected nets should connect to at most one port.",
+                    ports.len()
+                ),
+                "net.notconnected.multi_port",
+                EvalSeverity::Warning,
+            ));
         }
     }
 
@@ -389,20 +410,43 @@ impl<'v> ModuleConverter<'v> {
                 .reference_designator
                 .as_deref()
                 .unwrap_or(inst.type_ref.module_name.as_ref());
-            let kind = if inst.string_attr(&[crate::attrs::BOM_MPN]).is_some() {
-                "bom.underspecified"
-            } else if is_generic_bom_exempt(
-                inst.component_type().as_deref(),
-                inst.string_attr(&["connector_type", "Connector_type"])
-                    .as_deref(),
-            ) {
-                continue;
-            } else {
-                "bom.unspecified"
+            let (kind, body) = match inst.string_attr(&[crate::attrs::BOM_MPN]) {
+                Some(_) => (
+                    "bom.underspecified",
+                    format!(
+                        "Component '{name}' is included in the BOM but is missing manufacturer information. Set `Manufacturer_Name` on the symbol, or pass `part=Part(...)`."
+                    ),
+                ),
+                None if matches!(
+                    inst.component_type().as_deref(),
+                    Some(
+                        "resistor"
+                            | "capacitor"
+                            | "led"
+                            | "ferrite_bead"
+                            | "inductor"
+                            | "rectifier"
+                            | "zener"
+                            | "tvs"
+                            | "crystal"
+                    )
+                ) || (inst.component_type().as_deref() == Some("connector")
+                    && inst
+                        .string_attr(&["connector_type", "Connector_type"])
+                        .is_some_and(|t| t.eq_ignore_ascii_case("pin header"))) =>
+                {
+                    continue;
+                }
+                None => (
+                    "bom.unspecified",
+                    format!(
+                        "Component '{name}' is included in the BOM but is missing part information. Set `Manufacturer_Part_Number` and `Manufacturer_Name` on the symbol, or pass `part=Part(...)`."
+                    ),
+                ),
             };
             diagnostics.push(Diagnostic::categorized(
                 &inst.type_ref.source_path.to_string_lossy(),
-                &missing_bom_body(kind, name),
+                &body,
                 kind,
                 EvalSeverity::Warning,
             ));
@@ -468,7 +512,7 @@ impl<'v> ModuleConverter<'v> {
     fn apply_port_net(
         &mut self,
         net: &NetValue<'_>,
-        port_ref: Option<InstanceRef>,
+        port_ref: InstanceRef,
         include_symbol_values: bool,
     ) {
         let net_info = self.net_to_info.entry(net.id()).or_default();
@@ -476,25 +520,21 @@ impl<'v> ModuleConverter<'v> {
             .kind
             .get_or_insert_with(|| net.net_kind_name().to_string());
 
-        if let Some(port_ref) = port_ref {
-            net_info.ports.push(port_ref.clone());
-            if net_info.kind.as_deref() == Some("NotConnected")
-                && net.original_name_opt().is_none()
-                && net_info.ports.len() == 1
-            {
-                net_info.name = stable_single_port_not_connected_scoped_name(&port_ref);
-            }
-            if net_info.name.is_none() && !net.name().is_empty() {
-                let mod_len = port_ref.instance_path.len().saturating_sub(2);
-                let segs = &port_ref.instance_path[..mod_len];
-                net_info.name = Some(if segs.is_empty() {
-                    net.name().to_string()
-                } else {
-                    format!("{}.{}", segs.join("."), net.name())
-                });
-            }
-        } else if net_info.name.is_none() && !net.name().is_empty() {
-            net_info.name = Some(net.name().to_string());
+        net_info.ports.push(port_ref.clone());
+        if net_info.kind.as_deref() == Some("NotConnected")
+            && net.original_name_opt().is_none()
+            && net_info.ports.len() == 1
+        {
+            net_info.name = stable_single_port_not_connected_scoped_name(&port_ref);
+        }
+        if net_info.name.is_none() && !net.name().is_empty() {
+            let mod_len = port_ref.instance_path.len().saturating_sub(2);
+            let segs = &port_ref.instance_path[..mod_len];
+            net_info.name = Some(if segs.is_empty() {
+                net.name().to_string()
+            } else {
+                format!("{}.{}", segs.join("."), net.name())
+            });
         }
 
         let render = |v: &AttributeValue| match v {
@@ -656,77 +696,58 @@ impl<'v> ModuleConverter<'v> {
         let mut diagnostics = Diagnostics::default();
         let mut filtered = HashMap::new();
         let existing = collect_existing_paths(&self.schematic.instances, &self.schematic.nets);
-        validate_moved_directives(
-            self.module_instances
-                .iter()
-                .map(|(r, m)| (r.instance_path.join("."), *m)),
-            &existing,
-            &mut diagnostics,
-            Some(&mut filtered),
-        );
-        (diagnostics, filtered)
-    }
-}
-
-fn validate_moved_directives<'v>(
-    modules: impl Iterator<Item = (String, &'v ModuleValue<'v>)>,
-    existing: &HashSet<String>,
-    diagnostics: &mut Diagnostics,
-    mut filtered: Option<&mut HashMap<String, String>>,
-) {
-    for (module_path, module) in modules {
-        for (old, (new, auto_generated)) in module.moved_directives().iter() {
-            let old_scoped = scoped_path(&module_path, old);
-            let new_scoped = scoped_path(&module_path, new);
-            if *auto_generated {
-                if let Some(f) = filtered.as_deref_mut()
-                    && existing.contains(&new_scoped)
-                {
-                    f.insert(old_scoped, new_scoped);
+        for (instance_ref, module) in &self.module_instances {
+            let module_path = instance_ref.instance_path.join(".");
+            for (old, (new, auto_generated)) in module.moved_directives().iter() {
+                let old_scoped = scoped_path(&module_path, old);
+                let new_scoped = scoped_path(&module_path, new);
+                if *auto_generated {
+                    if existing.contains(&new_scoped) {
+                        filtered.insert(old_scoped, new_scoped);
+                    }
+                    continue;
                 }
-                continue;
-            }
-            let warn = if !is_valid_moved_depth(old, new) {
-                Some((
-                    format!(
-                        "moved(\"{old}\", \"{new}\"): at least one path must be a direct child (no dots; depth 1), but got depths {} and {}",
-                        path_depth(old),
-                        path_depth(new)
-                    ),
-                    "moved.invalid_depth",
-                    false,
-                ))
-            } else if existing.contains(&old_scoped) {
-                Some((
-                    format!("moved() references path '{old}' that still exists."),
-                    "moved.old_path_exists",
-                    false,
-                ))
-            } else if !existing.contains(&new_scoped) {
-                Some((
-                    format!("moved() references path '{new}' that doesn't exist."),
-                    "moved.new_path_missing",
-                    true,
-                ))
-            } else {
-                if let Some(f) = filtered.as_deref_mut() {
-                    f.insert(old_scoped, new_scoped);
+                let warn = if !is_valid_moved_depth(old, new) {
+                    Some((
+                        format!(
+                            "moved(\"{old}\", \"{new}\"): at least one path must be a direct child (no dots; depth 1), but got depths {} and {}",
+                            path_depth(old),
+                            path_depth(new)
+                        ),
+                        "moved.invalid_depth",
+                        false,
+                    ))
+                } else if existing.contains(&old_scoped) {
+                    Some((
+                        format!("moved() references path '{old}' that still exists."),
+                        "moved.old_path_exists",
+                        false,
+                    ))
+                } else if !existing.contains(&new_scoped) {
+                    Some((
+                        format!("moved() references path '{new}' that doesn't exist."),
+                        "moved.new_path_missing",
+                        true,
+                    ))
+                } else {
+                    filtered.insert(old_scoped, new_scoped);
+                    None
+                };
+                if let Some((body, kind, highlight_new)) = warn {
+                    let span = find_moved_span(module.source_path(), old, new, highlight_new);
+                    diagnostics.push(
+                        Diagnostic::categorized(
+                            module.source_path(),
+                            &body,
+                            kind,
+                            EvalSeverity::Warning,
+                        )
+                        .with_span(span),
+                    );
                 }
-                None
-            };
-            if let Some((body, kind, highlight_new)) = warn {
-                let span = find_moved_span(module.source_path(), old, new, highlight_new);
-                diagnostics.push(
-                    Diagnostic::categorized(
-                        module.source_path(),
-                        &body,
-                        kind,
-                        EvalSeverity::Warning,
-                    )
-                    .with_span(span),
-                );
             }
         }
+        (diagnostics, filtered)
     }
 }
 
@@ -978,65 +999,6 @@ fn convert_component_standalone<'v>(
 
     instances.push((instance_ref.clone(), comp_inst));
     Ok(())
-}
-
-fn is_generic_bom_exempt(ctype: Option<&str>, connector_type: Option<&str>) -> bool {
-    matches!(
-        ctype,
-        Some(
-            "resistor"
-                | "capacitor"
-                | "led"
-                | "ferrite_bead"
-                | "inductor"
-                | "rectifier"
-                | "zener"
-                | "tvs"
-                | "crystal"
-        )
-    ) || (ctype == Some("connector")
-        && connector_type.is_some_and(|t| t.eq_ignore_ascii_case("pin header")))
-}
-
-fn missing_bom_body(kind: &str, name: &str) -> String {
-    if kind == "bom.underspecified" {
-        format!(
-            "Component '{name}' is included in the BOM but is missing manufacturer information. Set `Manufacturer_Name` on the symbol, or pass `part=Part(...)`."
-        )
-    } else {
-        format!(
-            "Component '{name}' is included in the BOM but is missing part information. Set `Manufacturer_Part_Number` and `Manufacturer_Name` on the symbol, or pass `part=Part(...)`."
-        )
-    }
-}
-
-fn report_not_connected_multi_port(
-    root_source_path: &str,
-    ports: BTreeSet<(String, String)>,
-    diagnostics: &mut Diagnostics,
-) {
-    if ports.len() <= 1 {
-        return;
-    }
-    let rendered = ports
-        .iter()
-        .take(8)
-        .map(|(r, p)| format!("{r}.{p}"))
-        .join(", ");
-    let suffix = if ports.len() <= 8 {
-        String::new()
-    } else {
-        format!(", … (+{} more)", ports.len() - 8)
-    };
-    diagnostics.push(Diagnostic::categorized(
-        root_source_path,
-        &format!(
-            "NotConnected net connects to {} ports: {rendered}{suffix}. NotConnected nets should connect to at most one port.",
-            ports.len()
-        ),
-        "net.notconnected.multi_port",
-        EvalSeverity::Warning,
-    ));
 }
 
 fn diagnose_ignored_schematic_option<'v>(

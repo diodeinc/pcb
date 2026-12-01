@@ -30,7 +30,15 @@ pub struct KicadSymbol {
     pub(super) description: Option<String>,
     pub(super) distributors: HashMap<String, Part>,
     pub(super) properties: HashMap<String, String>,
+    #[serde(serialize_with = "serialize_opt_arc")]
     pub(super) raw_sexp: Option<std::sync::Arc<Sexpr>>,
+}
+
+fn serialize_opt_arc<T: Serialize, S: serde::Serializer>(
+    v: &Option<std::sync::Arc<T>>,
+    s: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    v.as_deref().serialize(s)
 }
 
 impl KicadSymbol {

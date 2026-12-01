@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use anyhow::Context;
 use pcb_sch::Schematic;
 
 use crate::{
@@ -9,10 +10,11 @@ use crate::{
     connectivity::{
         ComponentIdentity, ComponentOrigin, ConnectionGroup, ConnectionOrigin, ConnectivityGraph,
         ConnectivityItemRef, IslandRef, PhysicalConnectivity, PhysicalIsland, PhysicalPinRef,
-        PinVisibility, SymbolLocation, Terminal, TerminalIndex, connected_terminals_for_components,
+        PinVisibility, SymbolLocation, Terminal, TerminalIndex, connected_component_terminals,
         not_connected_terminals, points_connect, reduce_with_provenance,
-        reduce_with_provenance_and_pins, reduce_with_provenance_both,
+        reduce_with_provenance_and_pins,
     },
+    symbol,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -303,85 +305,31 @@ impl ConnectivityAnalysis {
 
 /// Analyze a typed in-memory document and retain the physical provenance used
 /// to identify and repair each issue.
-/// Precomputed document-only connectivity reduction for [`inspect_schematic_with_prepared`].
-pub struct PreparedInspection {
-    reduced: crate::connectivity::InspectionReduction,
-    marked_nc: Vec<NoConnectTarget>,
-}
-
-/// Reduce a schematic's physical connectivity before a Zener netlist is available.
-pub fn prepare_inspection(document: &SchDocument) -> anyhow::Result<PreparedInspection> {
-    prepare_inspection_with_parallel(document, true)
-}
-
-/// Sequential variant of [`prepare_inspection`] for background OS threads that
-/// should not push work into the global Rayon pool while Starlark eval runs.
-pub fn prepare_inspection_sequential(document: &SchDocument) -> anyhow::Result<PreparedInspection> {
-    prepare_inspection_with_parallel(document, false)
-}
-
-fn prepare_inspection_with_parallel(
-    document: &SchDocument,
-    parallel: bool,
-) -> anyhow::Result<PreparedInspection> {
-    let reduced = reduce_with_provenance_both(document, parallel)?;
-    let markers_by_page = no_connect_positions_by_page(document);
-    let marked_nc = marked_no_connect_targets_from(&reduced.hidden, &markers_by_page);
-    Ok(PreparedInspection { reduced, marked_nc })
-}
-
 pub fn inspect_schematic(
     document: &SchDocument,
     netlist: &Schematic,
 ) -> anyhow::Result<ConnectivityInspection> {
-    let prepared = prepare_inspection(document)?;
-    inspect_schematic_with_prepared(document, netlist, prepared)
-}
-
-pub fn inspect_schematic_with_prepared(
-    document: &SchDocument,
-    netlist: &Schematic,
-    prepared: PreparedInspection,
-) -> anyhow::Result<ConnectivityInspection> {
-    let PreparedInspection { reduced, marked_nc } = prepared;
-    let (visible, hidden, pins, visible_managed, hidden_managed) = (
-        reduced.visible,
-        reduced.hidden,
-        reduced.pins,
-        reduced.visible_managed,
-        reduced.hidden_managed,
-    );
-    let not_connected = not_connected_terminals(netlist);
-    let nc_vec: Vec<&Terminal> = not_connected.iter().collect();
-    let mut nc_index = TerminalIndex::new();
-    for (id, terminal) in nc_vec.iter().enumerate() {
-        nc_index.insert(terminal, id);
-    }
-    let (expected_res, physical) = rayon::join(
-        || -> anyhow::Result<ConnectivityGraph> {
-            let mut expected = expected_reconcilable_connectivity_from_terminals(
-                &visible_managed,
-                &hidden_managed,
-                netlist,
-            )?;
+    let (expected_res, (visible_res, hidden_res)) = rayon::join(
+        || {
+            let mut expected = expected_reconcilable_connectivity(document, netlist)?;
             apply_symbol_or_label_endpoint_requirements(document, netlist, &mut expected)?;
-            Ok(expected)
+            Ok::<_, anyhow::Error>(expected)
         },
         || {
-            finalize_observed_connectivity_with_nc(
-                visible,
-                Some(&hidden),
-                netlist,
-                &nc_vec,
-                &nc_index,
+            rayon::join(
+                || reduce_with_provenance(document, PinVisibility::VisibleOnly),
+                || reduce_with_provenance_and_pins(document, PinVisibility::IncludeHidden),
             )
         },
     );
     let expected = expected_res?;
-    let (mut analysis, (_, no_connect_issues)) = rayon::join(
-        || analyze_connectivity(&expected, &physical.graph),
-        || inspect_no_connects_fast(document, netlist, &pins, &nc_vec, &nc_index, marked_nc),
-    );
+    let visible = visible_res?;
+    let (hidden, pins) = hidden_res?;
+
+    let physical = finalize_observed_connectivity(visible, Some(&hidden), netlist);
+    let mut analysis = analyze_connectivity(&expected, &physical.graph);
+    let (_, no_connect_issues) =
+        inspect_no_connects_with_precomputed(document, netlist, &hidden, &pins);
     analysis.issues.extend(no_connect_issues);
     analysis.issues.splice(
         0..0,
@@ -502,89 +450,47 @@ pub(crate) fn inspect_no_connects(
     netlist: &Schematic,
 ) -> anyhow::Result<(Vec<NoConnectTarget>, Vec<SchematicIssue>)> {
     let (hidden, pins) = reduce_with_provenance_and_pins(document, PinVisibility::IncludeHidden)?;
-    let not_connected = not_connected_terminals(netlist);
-    let nc_vec: Vec<&Terminal> = not_connected.iter().collect();
-    let mut nc_index = TerminalIndex::new();
-    for (id, terminal) in nc_vec.iter().enumerate() {
-        nc_index.insert(terminal, id);
-    }
-    let markers_by_page = no_connect_positions_by_page(document);
-    let marked = marked_no_connect_targets_from(&hidden, &markers_by_page);
-    Ok(inspect_no_connects_fast(
-        document, netlist, &pins, &nc_vec, &nc_index, marked,
+    Ok(inspect_no_connects_with_precomputed(
+        document, netlist, &hidden, &pins,
     ))
 }
 
-fn inspect_no_connects_fast(
+fn inspect_no_connects_with_precomputed(
     document: &SchDocument,
     netlist: &Schematic,
+    hidden: &PhysicalConnectivity,
     pins: &BTreeMap<PhysicalPinRef, Terminal>,
-    nc_vec: &[&Terminal],
-    nc_index: &TerminalIndex<'_>,
-    marked: Vec<NoConnectTarget>,
 ) -> (Vec<NoConnectTarget>, Vec<SchematicIssue>) {
-    let desired: Vec<NoConnectTarget> = if nc_vec.is_empty() {
-        Vec::new()
-    } else {
+    let expected_not_connected = not_connected_terminals(netlist);
+    let expected_connected = connected_component_terminals(netlist);
+    let targets_for = |terminals: &BTreeSet<Terminal>| {
+        let terminals = terminals.iter().collect::<Vec<_>>();
+        let mut index = TerminalIndex::new();
+        for (id, terminal) in terminals.iter().enumerate() {
+            index.insert(terminal, id);
+        }
         pins.iter()
             .filter(|(_, pin_terminal)| {
-                nc_index
+                index
                     .matching(pin_terminal)
-                    .any(|id| matches_physical_terminal(pin_terminal, nc_vec[id]))
+                    .any(|id| matches_physical_terminal(pin_terminal, terminals[id]))
             })
             .map(|(pin, _)| pin.no_connect_target())
-            .collect()
+            .collect::<Vec<_>>()
     };
-    let markers_by_page = (!desired.is_empty()).then(|| no_connect_positions_by_page(document));
+    let desired = targets_for(&expected_not_connected);
+    let markers_by_page = no_connect_positions_by_page(document);
     // A marker on an already wired pin is inert (KiCad only warns in ERC), so
     // only markers that leave a connected pin open conflict with the netlist.
+    let marked = marked_no_connect_targets_from(hidden, &markers_by_page);
     fn nc_key(t: &NoConnectTarget) -> (&str, &str, &str) {
         (&t.page_id, &t.symbol_id, &t.pin_number)
     }
-    let connected: Vec<NoConnectTarget> = if marked.is_empty() {
-        Vec::new()
-    } else {
-        let mut marked_by_key: std::collections::HashMap<_, Vec<&NoConnectTarget>> =
-            std::collections::HashMap::with_capacity(marked.len());
-        for t in &marked {
-            marked_by_key.entry(nc_key(t)).or_default().push(t);
-        }
-        let marked_pins: Vec<_> = pins
-            .iter()
-            .filter_map(|(pin, terminal)| {
-                let target = pin.no_connect_target();
-                marked_by_key
-                    .get(&nc_key(&target))
-                    .is_some_and(|v| v.contains(&&target))
-                    .then_some((target, terminal))
-            })
-            .collect();
-        let wanted_components: std::collections::HashSet<&str> = marked_pins
-            .iter()
-            .filter_map(|(_, terminal)| match terminal {
-                Terminal::ComponentPin {
-                    component: ComponentIdentity::ManagedPath(path),
-                    ..
-                } => Some(path.as_str()),
-                _ => None,
-            })
-            .collect();
-        let expected_connected = connected_terminals_for_components(netlist, &wanted_components);
-        let conn_vec: Vec<&Terminal> = expected_connected.iter().collect();
-        let mut conn_index = TerminalIndex::new();
-        for (id, terminal) in conn_vec.iter().enumerate() {
-            conn_index.insert(terminal, id);
-        }
-        marked_pins
-            .into_iter()
-            .filter(|(_, pin_terminal)| {
-                conn_index
-                    .matching(pin_terminal)
-                    .any(|id| matches_physical_terminal(pin_terminal, conn_vec[id]))
-            })
-            .map(|(target, _)| target)
-            .collect()
-    };
+    let marked_keys: std::collections::HashSet<_> = marked.iter().map(nc_key).collect();
+    let connected: Vec<_> = targets_for(&expected_connected)
+        .into_iter()
+        .filter(|target| marked_keys.contains(&nc_key(target)) && marked.contains(target))
+        .collect();
     let markers = document.pages.iter().flat_map(|page| {
         page.items.iter().filter_map(|item| match item {
             SchItem::NoConnect(marker) => Some((&page.id, marker)),
@@ -593,11 +499,7 @@ fn inspect_no_connects_fast(
     });
     let missing = desired
         .iter()
-        .filter(|target| {
-            markers_by_page
-                .as_ref()
-                .is_none_or(|m| !has_no_connect_in(m, target))
-        })
+        .filter(|target| !has_no_connect_in(&markers_by_page, target))
         .map(|target| {
             (
                 target.page_id.clone(),
@@ -884,7 +786,7 @@ pub(crate) fn observed_reconcilable_connectivity(
 }
 
 fn finalize_observed_connectivity(
-    observed: PhysicalConnectivity,
+    mut observed: PhysicalConnectivity,
     hidden: Option<&PhysicalConnectivity>,
     netlist: &Schematic,
 ) -> PhysicalConnectivity {
@@ -894,23 +796,11 @@ fn finalize_observed_connectivity(
     for (id, terminal) in nc_vec.iter().enumerate() {
         nc_index.insert(terminal, id);
     }
-    finalize_observed_connectivity_with_nc(observed, hidden, netlist, &nc_vec, &nc_index)
-}
-
-fn finalize_observed_connectivity_with_nc(
-    mut observed: PhysicalConnectivity,
-    hidden: Option<&PhysicalConnectivity>,
-    netlist: &Schematic,
-    nc_vec: &[&Terminal],
-    nc_index: &TerminalIndex<'_>,
-) -> PhysicalConnectivity {
-    if !nc_vec.is_empty() {
-        let islands = &observed.islands;
-        observed
-            .graph
-            .groups
-            .retain(|group| !is_open_not_connected_group(group, islands, nc_vec, nc_index));
-    }
+    let islands = &observed.islands;
+    observed
+        .graph
+        .groups
+        .retain(|group| !is_open_not_connected_group(group, islands, &nc_vec, &nc_index));
     // Like KiCad's netlist, drop names that reach no pins (hidden ones
     // included) and no netlist net, e.g. leftover labels or power symbols.
     let pinless = |group: &ConnectionGroup| group.terminals.is_empty() && !group.names.is_empty();
@@ -962,26 +852,20 @@ fn is_open_not_connected_group(
     islands.get(island).is_some_and(is_open_pin_stack)
 }
 
-fn expected_reconcilable_connectivity_from_terminals(
-    visible: &[Terminal],
-    hidden: &[Terminal],
+pub(crate) fn expected_reconcilable_connectivity(
+    document: &SchDocument,
     netlist: &Schematic,
 ) -> anyhow::Result<ConnectivityGraph> {
-    let ((visible_index, hidden_index), graph) = rayon::join(
-        || {
-            let mut visible_index = TerminalIndex::new();
-            let mut hidden_index = TerminalIndex::new();
-            for terminal in visible {
-                visible_index.insert(terminal, 0);
-            }
-            for terminal in hidden {
-                hidden_index.insert(terminal, 0);
-            }
-            (visible_index, hidden_index)
-        },
-        || ConnectivityGraph::from_zener(netlist),
-    );
-    let mut graph = graph?;
+    let (visible, hidden) = managed_terminals_by_visibility(document)?;
+    let mut visible_index = TerminalIndex::new();
+    let mut hidden_index = TerminalIndex::new();
+    for terminal in &visible {
+        visible_index.insert(terminal, 0);
+    }
+    for terminal in &hidden {
+        hidden_index.insert(terminal, 0);
+    }
+    let mut graph = ConnectivityGraph::from_zener(netlist)?;
     graph.groups.retain_mut(|group| {
         let original_len = group.terminals.len();
         group.terminals.retain(|terminal| {
@@ -993,12 +877,67 @@ fn expected_reconcilable_connectivity_from_terminals(
     Ok(graph)
 }
 
-#[cfg(test)]
 fn managed_terminals_by_visibility(
     document: &SchDocument,
 ) -> anyhow::Result<(Vec<Terminal>, Vec<Terminal>)> {
-    let reduced = reduce_with_provenance_both(document, false)?;
-    Ok((reduced.visible_managed, reduced.hidden_managed))
+    use rayon::prelude::*;
+
+    let page_work = |page: &crate::SchPage| -> anyhow::Result<(Vec<Terminal>, Vec<Terminal>)> {
+        let mut visible = Vec::new();
+        let mut hidden = Vec::new();
+        let mut definitions = BTreeMap::new();
+        for placed in page.items.iter().filter_map(|item| match item {
+            SchItem::Symbol(symbol) => Some(symbol),
+            _ => None,
+        }) {
+            let Some(component_path) = placed.field_value("Path").filter(|path| !path.is_empty())
+            else {
+                continue;
+            };
+            let parsed = match definitions.entry(placed.library_key()) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let definition = page
+                        .library
+                        .definitions
+                        .get(placed.library_key())
+                        .with_context(|| {
+                            format!(
+                                "managed symbol {} has no cached definition {}",
+                                placed.id, placed.lib_id
+                            )
+                        })?;
+                    entry.insert(symbol::ParsedSymbolDefinition::parse(definition)?)
+                }
+            };
+            for pin in parsed.placed_pins(placed)? {
+                let terminal = Terminal::ComponentPin {
+                    component: ComponentIdentity::ManagedPath(component_path.to_string()),
+                    pin_name: pin.name,
+                    pin_numbers: pin.numbers,
+                };
+                if pin.hidden {
+                    hidden.push(terminal);
+                } else {
+                    visible.push(terminal);
+                }
+            }
+        }
+        Ok((visible, hidden))
+    };
+
+    let per_page: anyhow::Result<Vec<_>> = if document.pages.len() > 1 {
+        document.pages.par_iter().map(page_work).collect()
+    } else {
+        document.pages.iter().map(page_work).collect()
+    };
+    let mut visible = Vec::new();
+    let mut hidden = Vec::new();
+    for (v, h) in per_page? {
+        visible.extend(v);
+        hidden.extend(h);
+    }
+    Ok((visible, hidden))
 }
 
 /// Compare an expected logical graph with an observed physical graph.

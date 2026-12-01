@@ -635,44 +635,12 @@ fn library_fault(text: &str) -> Option<(usize, String, Vec<Edit>)> {
     stray(read..read + text[read..].find(')').unwrap_or_default())
 }
 
-/// Result of checking a symbol before pairing it with a footprint's pads.
-pub struct CheckedSymbol {
-    issues: Vec<SymbolIssue>,
-    pad_check: Option<(Def, bool)>,
-}
-
-impl CheckedSymbol {
-    /// Complete the check with `footprint` pads and return issues ordered by source position.
-    pub fn finish(
-        mut self,
-        library: &KicadSymbolLibrary,
-        name: &str,
-        footprint: Option<FootprintPads>,
-    ) -> Vec<SymbolIssue> {
-        if let Some((def, multi_unit)) = self.pad_check
-            && let Some(footprint) = footprint.filter(|fp| !fp.numbers.is_empty())
-            && let Some(loaded) = library
-                .resolved(name)
-                .ok()
-                .flatten()
-                .filter(|l| !l.pins().is_empty())
-        {
-            let mut out = Reporter {
-                symbol: &def,
-                multi_unit,
-                issues: &mut self.issues,
-            };
-            check_footprint(&def, &loaded, footprint, &mut out);
-        }
-        self.issues
-            .sort_by_key(|issue| (issue.source, issue.span.start));
-        self.issues
-    }
-}
-
-/// Check symbol `name` of `library` without footprint pad pairing.
-/// Call [`CheckedSymbol::finish`] to compare pins against footprint pads.
-pub fn check_symbol_without_footprint(library: &KicadSymbolLibrary, name: &str) -> CheckedSymbol {
+/// Check symbol `name` of `library`. Issues are ordered by source position.
+pub fn check_symbol(
+    library: &KicadSymbolLibrary,
+    name: &str,
+    footprint: Option<FootprintPads>,
+) -> Vec<SymbolIssue> {
     let find = |name: &str| {
         let (source, offset, node) = library.definition(name).ok()??;
         Some(Def {
@@ -683,10 +651,7 @@ pub fn check_symbol_without_footprint(library: &KicadSymbolLibrary, name: &str) 
         })
     };
     let Some(symbol) = find(name) else {
-        return CheckedSymbol {
-            issues: Vec::new(),
-            pad_check: None,
-        };
+        return Vec::new();
     };
 
     // The symbol followed by each symbol it extends, nearest parent first.
@@ -711,36 +676,33 @@ pub fn check_symbol_without_footprint(library: &KicadSymbolLibrary, name: &str) 
                 def.name,
                 quoted(target)
             );
-            return CheckedSymbol {
-                issues: vec![def.issue(&EXTENDS, target.span, message)],
-                pad_check: None,
-            };
+            return vec![def.issue(&EXTENDS, target.span, message)];
         };
         chain.push(parent);
     }
     // A derived symbol that draws its own units replaces its parent's.
-    let body_idx = chain
+    let body = chain
         .iter()
-        .position(|def| has_section(def.items(), &["symbol", "pin"]))
-        .unwrap_or(chain.len() - 1);
+        .find(|def| has_section(def.items(), &["symbol", "pin"]))
+        .unwrap_or(&chain[chain.len() - 1]);
 
     let mut issues = Vec::new();
     check_properties(&chain, &mut issues);
     for def in &chain {
         check_forms(def, false, &mut issues);
     }
-    let (numbering_ok, multi_unit) = check_body(&chain[body_idx], &mut issues);
-    let pad_check = numbering_ok.then(|| (chain.swap_remove(body_idx), multi_unit));
-    CheckedSymbol { issues, pad_check }
-}
-
-/// Check symbol `name` of `library`. Issues are ordered by source position.
-pub fn check_symbol(
-    library: &KicadSymbolLibrary,
-    name: &str,
-    footprint: Option<FootprintPads>,
-) -> Vec<SymbolIssue> {
-    check_symbol_without_footprint(library, name).finish(library, name, footprint)
+    // Pads are compared with the pins a component gets from loading. A
+    // footprint without pads is a mechanical outline and a symbol without
+    // pins a mechanical part: neither has a pinout to compare.
+    let loaded = footprint
+        .filter(|footprint| !footprint.numbers.is_empty())
+        .and_then(|_| library.resolved(name).ok().flatten());
+    let pairing = footprint
+        .zip(loaded.as_deref())
+        .filter(|(_, loaded)| !loaded.pins().is_empty());
+    check_body(body, pairing, &mut issues);
+    issues.sort_by_key(|issue| (issue.source, issue.span.start));
+    issues
 }
 
 /// A symbol as written in the library, before `extends` resolution.
@@ -1078,7 +1040,11 @@ fn check_unit_names(def: &Def, issues: &mut Vec<SymbolIssue>) {
     }
 }
 
-fn check_body(def: &Def, issues: &mut Vec<SymbolIssue>) -> (bool, bool) {
+fn check_body(
+    def: &Def,
+    pairing: Option<(FootprintPads, &KicadSymbol)>,
+    issues: &mut Vec<SymbolIssue>,
+) {
     let mut body = Body {
         def,
         pins: Vec::new(),
@@ -1107,20 +1073,23 @@ fn check_body(def: &Def, issues: &mut Vec<SymbolIssue>) -> (bool, bool) {
             .extend(filled.filter_map(|node| Some((unit, node, rectangle_bounds(node)?))));
     }
 
-    let multi_unit = body.units.keys().filter(|unit| **unit > 0).count() > 1;
     let mut out = Reporter {
         symbol: def,
-        multi_unit,
+        multi_unit: body.units.keys().filter(|unit| **unit > 0).count() > 1,
         issues,
     };
     check_pin_style(&body, &mut out);
     check_pin_types(&body, &mut out);
-    let numbering_ok = check_numbering(&body, &mut out);
+    // Pads are compared against pin numbers only once the numbers are sound.
+    if check_numbering(&body, &mut out)
+        && let Some((footprint, loaded)) = pairing
+    {
+        check_footprint(&body, loaded, footprint, &mut out);
+    }
     check_stacks(&body, &mut out);
     check_power_names(&body, &mut out);
     check_units(&body, &mut out);
     check_layout(&body, &mut out);
-    (numbering_ok, multi_unit)
 }
 
 /// Pins that miss a style rule the same way share one finding: a symbol drawn
@@ -1359,31 +1328,12 @@ fn check_units(body: &Body, out: &mut Reporter) {
     }
 }
 
-fn find_pin_number_span(def: &Def, target: &str) -> Option<Span> {
-    let pin_match = |node: &Sexpr| {
-        let items = node.as_list()?;
-        let num = child(items, "number")?;
-        let text = num.as_list()?.get(1)?.as_atom()?;
-        (text == target).then(|| {
-            num.as_list()
-                .and_then(|i| i.get(1))
-                .map_or(num.span, |v| v.span)
-        })
-    };
-    for section in sections(def.items(), &["symbol", "pin"]) {
-        let items = section.as_list().unwrap_or_default();
-        if items[0].as_sym() == Some("pin") {
-            if let Some(span) = pin_match(section) {
-                return Some(span);
-            }
-        } else if let Some(span) = sections(items, &["pin"]).find_map(pin_match) {
-            return Some(span);
-        }
-    }
-    None
-}
-
-fn check_footprint(def: &Def, loaded: &KicadSymbol, footprint: FootprintPads, out: &mut Reporter) {
+fn check_footprint(
+    body: &Body,
+    loaded: &KicadSymbol,
+    footprint: FootprintPads,
+    out: &mut Reporter,
+) {
     let numbers: BTreeSet<&str> = loaded.pins().iter().map(KicadPin::number).collect();
     let padless: Vec<&str> = numbers
         .iter()
@@ -1398,7 +1348,8 @@ fn check_footprint(def: &Def, loaded: &KicadSymbol, footprint: FootprintPads, ou
             footprint.name
         );
         // A native stack such as `[1-4]` has no pin written with this number.
-        let span = find_pin_number_span(def, first).unwrap_or_else(|| def.name_span());
+        let drawn = body.pins.iter().find(|pin| pin.number() == *first);
+        let span = drawn.map_or(body.def.name_span(), |pin| pin.value_span("number"));
         out.push(&PIN_NO_PAD, 0, span, message);
     }
     let pinless: Vec<&str> = footprint
@@ -1414,7 +1365,7 @@ fn check_footprint(def: &Def, loaded: &KicadSymbol, footprint: FootprintPads, ou
             footprint.name,
             if pinless.len() == 1 { "has" } else { "have" }
         );
-        let span = def.name_span();
+        let span = body.def.name_span();
         out.push(&PAD_NO_PIN, 0, span, message);
     }
 }

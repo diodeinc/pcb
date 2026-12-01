@@ -140,135 +140,6 @@ pub(crate) fn reduce_with_provenance_and_pins(
     reduce_with_provenance_impl(document, pin_visibility, true)
 }
 
-pub(crate) struct InspectionReduction {
-    pub(crate) visible: PhysicalConnectivity,
-    pub(crate) hidden: PhysicalConnectivity,
-    pub(crate) pins: BTreeMap<PhysicalPinRef, Terminal>,
-    pub(crate) visible_managed: Vec<Terminal>,
-    pub(crate) hidden_managed: Vec<Terminal>,
-}
-
-pub(crate) fn reduce_with_provenance_both(
-    document: &SchDocument,
-    parallel: bool,
-) -> Result<InspectionReduction> {
-    let page_results = map_page_connectables(
-        document,
-        PinVisibility::IncludeHidden,
-        parallel,
-        |id, page_components, mut connectables| {
-            let (mut page_pins, mut vis_managed, mut hid_managed) =
-                (Vec::new(), Vec::new(), Vec::new());
-            let mut has_hidden = false;
-            for item in &connectables {
-                has_hidden |= item.hidden;
-                let Some(terminal) = &item.terminal else {
-                    continue;
-                };
-                if let Some(pin) = &item.pin {
-                    page_pins.push((pin.clone(), terminal.clone()));
-                }
-                if matches!(
-                    terminal,
-                    Terminal::ComponentPin {
-                        component: ComponentIdentity::ManagedPath(_),
-                        ..
-                    }
-                ) {
-                    (if item.hidden {
-                        &mut hid_managed
-                    } else {
-                        &mut vis_managed
-                    })
-                    .push(terminal.clone());
-                }
-            }
-            let (visible_groups, hidden_groups) = if has_hidden {
-                let mut vis: Vec<_> = connectables.iter().filter(|i| !i.hidden).cloned().collect();
-                let (v, h) = if parallel {
-                    rayon::join(
-                        || reduce_page_groups(&id, &mut vis),
-                        || reduce_page_groups(&id, &mut connectables),
-                    )
-                } else {
-                    (
-                        reduce_page_groups(&id, &mut vis),
-                        reduce_page_groups(&id, &mut connectables),
-                    )
-                };
-                (Some(v), h)
-            } else {
-                (None, reduce_page_groups(&id, &mut connectables))
-            };
-            (
-                page_components,
-                hidden_groups,
-                visible_groups,
-                page_pins,
-                vis_managed,
-                hid_managed,
-            )
-        },
-    )?;
-
-    let any_hidden = page_results.iter().any(|(_, _, v, ..)| v.is_some());
-    let (mut components, mut hidden_groups, mut visible_groups) =
-        (Vec::new(), Vec::new(), Vec::new());
-    let (mut hidden_islands, mut visible_islands, mut pins) =
-        (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
-    let (mut visible_managed, mut hidden_managed) = (Vec::new(), Vec::new());
-    let collect_groups = |groups: &mut Vec<ScopedConnectionGroup>,
-                          islands: &mut BTreeMap<_, _>,
-                          mut incoming: Vec<ScopedConnectionGroup>| {
-        for g in &mut incoming {
-            islands.insert(g.island.clone(), std::mem::take(&mut g.provenance));
-        }
-        groups.extend(incoming);
-    };
-    for (page_components, h_groups, v_groups, page_pins, vis_m, hid_m) in page_results {
-        components.extend(page_components);
-        pins.extend(page_pins);
-        visible_managed.extend(vis_m);
-        hidden_managed.extend(hid_m);
-        if any_hidden {
-            let v = v_groups.unwrap_or_else(|| h_groups.clone());
-            collect_groups(&mut visible_groups, &mut visible_islands, v);
-        }
-        collect_groups(&mut hidden_groups, &mut hidden_islands, h_groups);
-    }
-    components.sort();
-    components.dedup();
-    let make = |comps, groups, islands| PhysicalConnectivity {
-        graph: ConnectivityGraph {
-            components: comps,
-            groups: merge_scoped_groups(groups),
-        },
-        islands,
-    };
-    let hidden = make(components.clone(), hidden_groups, hidden_islands);
-    let visible = if any_hidden {
-        make(components, visible_groups, visible_islands)
-    } else {
-        hidden.clone()
-    };
-    Ok(InspectionReduction {
-        visible,
-        hidden,
-        pins,
-        visible_managed,
-        hidden_managed,
-    })
-}
-
-fn reduce_page_groups(id: &str, connectables: &mut Vec<Connectable>) -> Vec<ScopedConnectionGroup> {
-    let mut union_find = UnionFind::new(connectables.len());
-    union_internal_connections(connectables, &mut union_find);
-    union_touching(connectables, &mut union_find);
-    resolve_legacy_power_drivers(connectables, &mut union_find);
-    union_same_page_drivers(connectables, &mut union_find);
-    connection_groups(id, std::mem::take(connectables), union_find)
-}
-
 fn reduce_with_provenance_impl(
     document: &SchDocument,
     pin_visibility: PinVisibility,
@@ -277,7 +148,6 @@ fn reduce_with_provenance_impl(
     let page_results = map_page_connectables(
         document,
         pin_visibility,
-        true,
         |id, page_components, mut connectables| {
             let page_pins: Vec<_> = if collect_pins {
                 connectables
@@ -287,7 +157,12 @@ fn reduce_with_provenance_impl(
             } else {
                 Vec::new()
             };
-            let page_groups = reduce_page_groups(&id, &mut connectables);
+            let mut union_find = UnionFind::new(connectables.len());
+            union_internal_connections(&connectables, &mut union_find);
+            union_touching(&connectables, &mut union_find);
+            resolve_legacy_power_drivers(&mut connectables, &mut union_find);
+            union_same_page_drivers(&connectables, &mut union_find);
+            let page_groups = connection_groups(&id, connectables, union_find);
             (page_components, page_groups, page_pins)
         },
     )?;
@@ -470,7 +345,6 @@ impl PagesByFile {
 fn map_page_connectables<T: Send>(
     document: &SchDocument,
     pin_visibility: PinVisibility,
-    parallel: bool,
     f: impl Fn(String, Vec<ComponentNode>, Vec<Connectable>) -> T + Sync,
 ) -> Result<Vec<T>> {
     use rayon::prelude::*;
@@ -495,7 +369,7 @@ fn map_page_connectables<T: Send>(
         )?;
         Ok(f(instance.id, components, connectables))
     };
-    if parallel && pairs.len() > 1 {
+    if pairs.len() > 1 {
         pairs.into_par_iter().map(run).collect()
     } else {
         pairs.into_iter().map(run).collect()
@@ -553,7 +427,6 @@ fn collect_page_connectables(
                     page_id: page.id.clone(),
                     id: wire.id.clone(),
                 }),
-                hidden: false,
             }),
             SchItem::Label(label) => {
                 if !buses.is_label(&label.id)
@@ -578,7 +451,6 @@ fn collect_page_connectables(
                         page_id: page.id.clone(),
                         id: junction.id.clone(),
                     }),
-                    hidden: false,
                 })
             }
             SchItem::NoConnect(no_connect) => connectables.push(Connectable {
@@ -595,7 +467,6 @@ fn collect_page_connectables(
                     page_id: page.id.clone(),
                     id: no_connect.id.clone(),
                 }),
-                hidden: false,
             }),
             SchItem::Sheet(sheet) => {
                 if !sheet.placed {
@@ -636,7 +507,6 @@ fn collect_page_connectables(
                             sheet_id: sheet.id.clone(),
                             pin_id: pin.id.clone(),
                         }),
-                        hidden: false,
                     });
                 }
             }
@@ -683,9 +553,7 @@ pub(crate) fn cut_graph(document: &SchDocument, pin_visibility: PinVisibility) -
         edges: Vec::new(),
     };
     let mut shared_nodes = BTreeMap::<String, usize>::new();
-    for (id, connectables) in
-        map_page_connectables(document, pin_visibility, true, |id, _, c| (id, c))?
-    {
+    for (id, connectables) in map_page_connectables(document, pin_visibility, |id, _, c| (id, c))? {
         let base = graph.nodes.len();
         for item in &connectables {
             graph.nodes.push(CutNode {
@@ -860,7 +728,6 @@ fn collect_symbol(
                     page_id: page.id.clone(),
                     id: placed.id.clone(),
                 }),
-                hidden: false,
             });
         }
         return Ok(());
@@ -945,7 +812,6 @@ fn collect_symbol(
                 jumper_groups,
             ),
             source: None,
-            hidden: pin.hidden,
         });
     }
     Ok(())
@@ -977,7 +843,6 @@ fn collect_label(
                 page_id: page_id.to_string(),
                 id: label.id.clone(),
             }),
-            hidden: false,
         });
         return Ok(());
     }
@@ -1018,7 +883,6 @@ fn collect_label(
             page_id: page_id.to_string(),
             id: label.id.clone(),
         }),
-        hidden: false,
     });
     Ok(())
 }
@@ -1109,7 +973,6 @@ struct Connectable {
     hierarchy: Option<HierarchyEndpoint>,
     internal_links: BTreeSet<String>,
     source: Option<ConnectivityItemRef>,
-    hidden: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1238,14 +1101,7 @@ fn union_touching(connectables: &[Connectable], union_find: &mut UnionFind<usize
             Geometry::Segment(segment) => {
                 at_point.entry(segment.a).or_default().push(index);
                 at_point.entry(segment.b).or_default().push(index);
-                segments.push((
-                    index,
-                    segment,
-                    segment.a.x.min(segment.b.x),
-                    segment.a.x.max(segment.b.x),
-                    segment.a.y.min(segment.b.y),
-                    segment.a.y.max(segment.b.y),
-                ));
+                segments.push((index, segment));
             }
         }
     }
@@ -1270,14 +1126,9 @@ fn union_touching(connectables: &[Connectable], union_find: &mut UnionFind<usize
         else {
             continue;
         };
-        for &(segment_index, segment, min_x, max_x, min_y, max_y) in &segments {
-            if at.x >= min_x - tolerance
-                && at.x <= max_x + tolerance
-                && at.y >= min_y - tolerance
-                && at.y <= max_y + tolerance
-                && point_near_segment(at, segment, tolerance)
-            {
-                union_find.union(point_index, segment_index);
+        for (segment_index, segment) in &segments {
+            if point_near_segment(at, *segment, tolerance) {
+                union_find.union(point_index, *segment_index);
             }
         }
     }
@@ -1413,7 +1264,6 @@ fn connection_groups(
         .collect()
 }
 
-#[derive(Clone)]
 struct ScopedConnectionGroup {
     island: IslandRef,
     provenance: PhysicalIsland,

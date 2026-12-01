@@ -23,23 +23,9 @@ pub struct NetSymbolSpec {
 }
 
 pub(crate) fn specs(netlist: &Schematic) -> Result<BTreeMap<String, NetSymbolSpec>> {
-    let mut parsed_cache: Vec<(SymbolDefinition, u32, Point, LabelSpin)> = Vec::new();
     definitions_by_net(netlist)?
         .into_iter()
         .map(|(net_name, definition)| {
-            if let Some((_, unit, pin_offset, pin_outward_spin)) =
-                parsed_cache.iter().find(|(def, ..)| def == &definition)
-            {
-                return Ok((
-                    net_name,
-                    NetSymbolSpec {
-                        definition,
-                        unit: *unit,
-                        pin_offset: *pin_offset,
-                        pin_outward_spin: *pin_outward_spin,
-                    },
-                ));
-            }
             let owner = format!("net '{net_name}'");
             let parsed = symbol::ParsedSymbolDefinition::parse(&definition)?;
             if parsed.power_scope().is_none() {
@@ -86,7 +72,6 @@ pub(crate) fn specs(netlist: &Schematic) -> Result<BTreeMap<String, NetSymbolSpe
                     definition.lib_id
                 );
             };
-            parsed_cache.push((definition.clone(), *unit, pin.point, pin.outward_spin));
             Ok((
                 net_name,
                 NetSymbolSpec {
@@ -102,36 +87,12 @@ pub(crate) fn specs(netlist: &Schematic) -> Result<BTreeMap<String, NetSymbolSpe
 
 fn definitions_by_net(netlist: &Schematic) -> Result<BTreeMap<String, SymbolDefinition>> {
     let mut definitions = BTreeMap::new();
-    let mut attr_cache: HashMap<(Option<String>, Option<String>), Option<SymbolDefinition>> =
-        HashMap::new();
-    let mut resolve_def = |owner: &str,
-                           attrs: &HashMap<String, AttributeValue>|
-     -> Result<Option<SymbolDefinition>> {
-        validate_symbol_library_version(owner, attrs)?;
-        let key = (
-            attrs
-                .get(SYMBOL_PATH_ATTR)
-                .and_then(|v| v.string().map(str::to_owned)),
-            attrs
-                .get(SYMBOL_VALUE_ATTR)
-                .and_then(|v| v.string().map(str::to_owned)),
-        );
-        if key.0.is_none() && key.1.is_none() {
-            return Ok(None);
-        }
-        if let Some(cached) = attr_cache.get(&key) {
-            return Ok(cached.clone());
-        }
-        let def = component_slots::symbol_definition(netlist, owner, attrs)?;
-        attr_cache.insert(key, def.clone());
-        Ok(def)
-    };
     for net in named_connected_nets(netlist) {
         let owner = format!("net '{}'", net.name);
         insert_definition(
             &mut definitions,
             &net.name,
-            resolve_def(&owner, &net.properties)?,
+            definition_from_attributes(netlist, &owner, &net.properties)?,
         )?;
     }
 
@@ -165,7 +126,7 @@ fn definitions_by_net(netlist: &Schematic) -> Result<BTreeMap<String, SymbolDefi
                     insert_definition(
                         &mut signature_definitions,
                         net_name,
-                        resolve_def(&owner, &attributes)?,
+                        definition_from_attributes(netlist, &owner, &attributes)?,
                     )?;
                 }
                 Ok(())
@@ -211,6 +172,15 @@ fn json_symbol_attributes(properties: &Map<String, Value>) -> HashMap<String, At
         })
     })
     .collect()
+}
+
+fn definition_from_attributes(
+    netlist: &Schematic,
+    owner: &str,
+    attributes: &HashMap<String, AttributeValue>,
+) -> Result<Option<SymbolDefinition>> {
+    validate_symbol_library_version(owner, attributes)?;
+    component_slots::symbol_definition(netlist, owner, attributes)
 }
 
 fn insert_definition(

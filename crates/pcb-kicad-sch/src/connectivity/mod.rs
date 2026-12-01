@@ -14,12 +14,12 @@ pub use kicad::{
     ConnectivityItemRef, PhysicalConnectivity, PhysicalIsland, PinVisibility, points_connect,
 };
 pub(crate) use kicad::{
-    CutGraph, CutNode, InspectionReduction, PhysicalPinRef, bus_aliases, cut_graph,
-    reduce_with_provenance, reduce_with_provenance_and_pins, reduce_with_provenance_both,
+    CutGraph, CutNode, PhysicalPinRef, bus_aliases, cut_graph, reduce_with_provenance,
+    reduce_with_provenance_and_pins,
 };
 pub(crate) use raw::TerminalIndex;
 pub(crate) use zener::{
-    connected_terminals_for_components, named_connected_nets, not_connected_terminals,
+    connected_component_terminals, named_connected_nets, not_connected_terminals,
 };
 
 pub use raw::{

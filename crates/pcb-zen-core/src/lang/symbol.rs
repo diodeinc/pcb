@@ -287,15 +287,6 @@ impl<'v> SymbolValue {
         let current_file = eval_ctx
             .source_path()
             .ok_or_else(|| sym_err!("No source path available"))?;
-        let direct_key = (
-            eval_ctx.get_config().active_root_package.clone(),
-            PathBuf::from(&current_file),
-            library_path.clone(),
-            name.clone(),
-        );
-        if let Some(cached) = eval_ctx.caches().direct_symbol_cache.get(&direct_key) {
-            return Ok(cached);
-        }
         let resolved_path =
             resolve_symbol_library_path(&library_path, eval_ctx, Path::new(&current_file))?;
         let canonical_path = eval_ctx.canonical_path(&resolved_path);
@@ -307,16 +298,7 @@ impl<'v> SymbolValue {
         let result = slot.get_or_init(|| {
             Self::load_library_symbol(&resolved_path, name, eval_ctx).map_err(|e| e.to_string())
         });
-        match result {
-            Ok(sym) => {
-                eval_ctx
-                    .caches()
-                    .direct_symbol_cache
-                    .insert(direct_key, sym.clone());
-                Ok(sym.clone())
-            }
-            Err(msg) => Err(sym_err!("{msg}")),
-        }
+        result.clone().map_err(|msg| sym_err!("{msg}"))
     }
 
     fn load_library_symbol(

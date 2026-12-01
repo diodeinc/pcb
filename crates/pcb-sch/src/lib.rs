@@ -175,9 +175,12 @@ mod refdes_alloc {
     }
 
     pub(super) fn extract_hint_number(
-        prefix_path: &[Symbol],
+        instance_path: &[Symbol],
         component_prefix: &str,
     ) -> Option<u32> {
+        // Hints are allowed in any non-leaf segment of the path.
+        let (_, prefix_path) = instance_path.split_last()?;
+
         let mut matching = prefix_path
             .iter()
             .filter_map(|part| parse_hint(part))
@@ -833,24 +836,80 @@ impl Schematic {
             .iter()
             .map(|(_, _, inst)| get_component_prefix(inst))
             .collect();
-        let items: Vec<(&[String], &str, Option<&str>)> = components
+
+        let mut used_by_prefix: HashMap<&str, std::collections::HashSet<u32>> = HashMap::new();
+        let fixed_numbers: Vec<Option<u32>> = components
             .iter()
             .zip(&prefixes)
-            .map(|((_, inst_ref, inst), prefix)| {
-                let prefix_path = inst_ref
-                    .instance_path
-                    .split_last()
-                    .map_or(&[][..], |(_, p)| p);
-                (
-                    prefix_path,
-                    prefix.as_str(),
-                    inst.reference_designator.as_deref(),
-                )
+            .map(|((_, _, inst), prefix)| {
+                let parsed = refdes_alloc::parse_existing(inst.reference_designator.as_deref()?)?;
+                (parsed.prefix == *prefix).then_some(parsed.number)
             })
             .collect();
-        let assigned = assign_sorted_reference_designators(&items);
-        for ((_, _, inst), refdes) in components.into_iter().zip(assigned) {
-            inst.reference_designator = Some(refdes);
+
+        let mut fixed_counts: HashMap<(&str, u32), usize> = HashMap::new();
+        for (prefix, number) in prefixes.iter().zip(&fixed_numbers) {
+            if let Some(&n) = number.as_ref() {
+                *fixed_counts.entry((prefix.as_str(), n)).or_insert(0) += 1;
+            }
+        }
+
+        let mut assigned: Vec<Option<u32>> = vec![None; components.len()];
+        for (i, (prefix, number)) in prefixes.iter().zip(fixed_numbers).enumerate() {
+            if let Some(n) = number
+                && fixed_counts.get(&(prefix.as_str(), n)).copied() == Some(1)
+            {
+                used_by_prefix.entry(prefix.as_str()).or_default().insert(n);
+                assigned[i] = Some(n);
+            }
+        }
+
+        let hint_numbers: Vec<Option<u32>> = components
+            .iter()
+            .zip(&prefixes)
+            .enumerate()
+            .map(|(i, ((_, inst_ref, _), prefix))| {
+                assigned[i].is_none().then_some(())?;
+                refdes_alloc::extract_hint_number(&inst_ref.instance_path, prefix)
+            })
+            .collect();
+
+        let mut hint_counts: HashMap<(&str, u32), usize> = HashMap::new();
+        for (prefix, number) in prefixes.iter().zip(&hint_numbers) {
+            if let Some(&n) = number.as_ref()
+                && !used_by_prefix
+                    .get(prefix.as_str())
+                    .is_some_and(|used| used.contains(&n))
+            {
+                *hint_counts.entry((prefix.as_str(), n)).or_insert(0) += 1;
+            }
+        }
+
+        for (i, (prefix, number)) in prefixes.iter().zip(hint_numbers).enumerate() {
+            let Some(n) = number.filter(|_| assigned[i].is_none()) else {
+                continue;
+            };
+            let used = used_by_prefix.entry(prefix.as_str()).or_default();
+            if !used.contains(&n) && hint_counts.get(&(prefix.as_str(), n)).copied() == Some(1) {
+                used.insert(n);
+                assigned[i] = Some(n);
+            }
+        }
+
+        let mut next_by_prefix: HashMap<&str, u32> = HashMap::new();
+        for (((_, _, inst), prefix), fixed) in components.into_iter().zip(&prefixes).zip(assigned) {
+            let number = fixed.unwrap_or_else(|| {
+                let used = used_by_prefix.entry(prefix.as_str()).or_default();
+                let next = next_by_prefix.entry(prefix.as_str()).or_insert(1);
+                while used.contains(next) {
+                    *next += 1;
+                }
+                let n = *next;
+                used.insert(n);
+                *next += 1;
+                n
+            });
+            inst.reference_designator = Some(format!("{prefix}{number}"));
         }
     }
 
@@ -871,83 +930,6 @@ impl Schematic {
     pub fn bom(&self) -> bom::Bom {
         bom::Bom::from_schematic(self)
     }
-}
-
-/// Assign deterministic reference designators for `(prefix_path, prefix, existing_refdes)` items
-/// already sorted by `natord::compare` on their dotted path.
-fn assign_sorted_reference_designators(items: &[(&[String], &str, Option<&str>)]) -> Vec<String> {
-    let mut used_numbers_by_prefix: HashMap<&str, std::collections::HashSet<u32>> = HashMap::new();
-    let fixed_numbers: Vec<Option<u32>> = items
-        .iter()
-        .map(|(_, prefix, existing)| {
-            let parsed = refdes_alloc::parse_existing((*existing)?)?;
-            (parsed.prefix == *prefix).then_some(parsed.number)
-        })
-        .collect();
-    let mut fixed_counts: HashMap<(&str, u32), usize> = HashMap::new();
-    for ((_, prefix, _), number) in items.iter().zip(&fixed_numbers) {
-        if let Some(&number) = number.as_ref() {
-            *fixed_counts.entry((*prefix, number)).or_insert(0) += 1;
-        }
-    }
-    let mut assigned_numbers: Vec<Option<u32>> = vec![None; items.len()];
-    for (i, ((_, prefix, _), number)) in items.iter().zip(fixed_numbers).enumerate() {
-        let Some(number) = number else { continue };
-        if fixed_counts.get(&(*prefix, number)).copied() == Some(1) {
-            used_numbers_by_prefix
-                .entry(*prefix)
-                .or_default()
-                .insert(number);
-            assigned_numbers[i] = Some(number);
-        }
-    }
-    let hint_numbers: Vec<Option<u32>> = items
-        .iter()
-        .enumerate()
-        .map(|(i, (path, prefix, _))| {
-            assigned_numbers[i].is_none().then_some(())?;
-            refdes_alloc::extract_hint_number(path, prefix)
-        })
-        .collect();
-    let mut hint_counts: HashMap<(&str, u32), usize> = HashMap::new();
-    for ((_, prefix, _), number) in items.iter().zip(&hint_numbers) {
-        if let Some(&number) = number.as_ref()
-            && !used_numbers_by_prefix
-                .get(*prefix)
-                .is_some_and(|used| used.contains(&number))
-        {
-            *hint_counts.entry((*prefix, number)).or_insert(0) += 1;
-        }
-    }
-    for (i, ((_, prefix, _), number)) in items.iter().zip(hint_numbers).enumerate() {
-        let Some(number) = number.filter(|_| assigned_numbers[i].is_none()) else {
-            continue;
-        };
-        let used = used_numbers_by_prefix.entry(*prefix).or_default();
-        if !used.contains(&number) && hint_counts.get(&(*prefix, number)).copied() == Some(1) {
-            used.insert(number);
-            assigned_numbers[i] = Some(number);
-        }
-    }
-    let mut next_number_by_prefix: HashMap<&str, u32> = HashMap::new();
-    items
-        .iter()
-        .zip(assigned_numbers)
-        .map(|((_, prefix, _), assigned)| {
-            let number = assigned.unwrap_or_else(|| {
-                let used = used_numbers_by_prefix.entry(*prefix).or_default();
-                let next = next_number_by_prefix.entry(*prefix).or_insert(1);
-                while used.contains(next) {
-                    *next += 1;
-                }
-                let number = *next;
-                used.insert(number);
-                *next += 1;
-                number
-            });
-            format!("{prefix}{number}")
-        })
-        .collect()
 }
 
 /// Extract a prefix string for a component.

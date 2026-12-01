@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::SymbolSlotKey;
 
@@ -22,7 +22,7 @@ pub enum ComponentOrigin {
     KiCad(SymbolLocation),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SymbolLocation {
     pub page_id: String,
     pub symbol_id: String,
@@ -32,7 +32,7 @@ pub struct SymbolLocation {
 ///
 /// Managed paths can be compared across source formats. A KiCad-local identity
 /// preserves connectivity for ordinary symbols that do not carry that metadata.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ComponentIdentity {
     ManagedPath(String),
     KiCadSymbol(SymbolLocation),
@@ -94,10 +94,10 @@ impl Terminal {
 /// name or number is nontransitive, so aliases must never be unioned together.
 #[derive(Default)]
 pub(crate) struct TerminalIndex<'a> {
-    points: HashMap<ConnectionPoint<'a>, Vec<usize>>,
+    points: BTreeMap<ConnectionPoint<'a>, Vec<usize>>,
 }
 
-#[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
 enum ConnectionPoint<'a> {
     PinName(&'a ComponentIdentity, &'a str),
     PinNumber(&'a ComponentIdentity, &'a str),

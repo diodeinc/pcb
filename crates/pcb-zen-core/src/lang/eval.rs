@@ -389,13 +389,6 @@ impl EvalOutput {
         fix_symbols(&self.module_tree(), &self.resolution, fp, fixed)
     }
 
-    pub fn component_count(&self) -> usize {
-        self.modules
-            .values()
-            .map(|m| frozen_context(m).module.components().count())
-            .sum()
-    }
-
     pub fn to_schematic_with_diagnostics(&self) -> WithDiagnostics<pcb_sch::Schematic> {
         self.to_schematic_with_mode(crate::convert::SchematicBuildMode::Full)
     }
@@ -498,12 +491,8 @@ pub struct EvalCaches {
     pub(crate) source_cache: SingleFlightCache<PathBuf, Result<Arc<ParsedSource>, Box<Diagnostic>>>,
     load_cache: CacheMap<LoadCacheKey, CachedModule>,
     stdlib_load_cache: SingleFlightCache<PathBuf, Result<CachedModule, Option<Box<Diagnostic>>>>,
-    direct_load_cache: CacheMap<(Option<String>, PathBuf, String), (PathBuf, CachedModule)>,
     resolve_cache: CacheMap<(Option<String>, PathBuf, String), PathBuf>,
     canonical_cache: CacheMap<PathBuf, PathBuf>,
-    pub(crate) file_cache: CacheMap<(Option<String>, PathBuf, String), String>,
-    pub(crate) direct_symbol_cache:
-        CacheMap<(Option<String>, PathBuf, String, Option<String>), SymbolValue>,
     stdlib_roots: OnceLock<(PathBuf, PathBuf)>,
     prelude_modules: [OnceLock<FrozenModule>; 4],
     pub(crate) symbol_cache: SingleFlightCache<SymbolCacheKey, Result<SymbolValue, String>>,
@@ -1478,11 +1467,6 @@ impl EvalContext {
         let diags_before = self.load_diagnostics.borrow().len();
         let caches = &self.caches;
         let config = &self.config;
-        #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
-        let warm_stdlib = |path: &str| {
-            let ctx = Self::from_caches_and_config(caches.clone(), config.clone());
-            let _ = ctx.resolve_and_eval_module(path, None);
-        };
         let load_one = |&i: &usize| {
             let (primary, symbols) = prelude[i];
             let module_path = match PRELUDE_FALLBACKS[i] {
@@ -1503,42 +1487,7 @@ impl EvalContext {
         };
         #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
         let loaded: Vec<_> = if missing.len() > 1 {
-            if missing.contains(&3) {
-                let has_nets = missing.contains(&1);
-                let has_io = missing.contains(&0);
-                let has_props = missing.contains(&2);
-                let (nets_res, (io_res, board_res)) = rayon::join(
-                    || {
-                        warm_stdlib("@stdlib/units.zen");
-                        has_nets.then(|| load_one(&1))
-                    },
-                    || {
-                        rayon::join(
-                            || has_io.then(|| load_one(&0)),
-                            || {
-                                let mut out = Vec::with_capacity(2);
-                                if has_props {
-                                    out.push(load_one(&2));
-                                } else {
-                                    warm_stdlib("@stdlib/properties.zen");
-                                }
-                                out.push(load_one(&3));
-                                out
-                            },
-                        )
-                    },
-                );
-                let mut out = board_res;
-                if let Some(r) = nets_res {
-                    out.push(r);
-                }
-                if let Some(r) = io_res {
-                    out.push(r);
-                }
-                out
-            } else {
-                missing.par_iter().map(load_one).collect()
-            }
+            missing.par_iter().map(load_one).collect()
         } else {
             missing.iter().map(load_one).collect()
         };
@@ -1589,25 +1538,6 @@ impl EvalContext {
             )));
         };
 
-        let direct_key = (
-            self.config.active_root_package.clone(),
-            current_file.to_path_buf(),
-            path.to_string(),
-        );
-        if let Some((canonical_target, cached)) = self.caches.direct_load_cache.get(&direct_key)
-            && !self.config.load_chain.contains(&canonical_target)
-        {
-            if !cached.warnings.is_empty() {
-                self.add_cached_load_warnings(
-                    path,
-                    current_file,
-                    span.or_else(|| self.resolve_load_span(path)),
-                    &cached.warnings,
-                );
-            }
-            return Ok(cached.module);
-        }
-
         let canonical_path = self.resolve_path_cached(path, current_file)?;
         let (cache_key, is_stdlib) = self.load_cache_key(&canonical_path);
         if self.config.load_chain.iter().any(|p| {
@@ -1650,9 +1580,6 @@ impl EvalContext {
         };
 
         if !is_stdlib && let Some(cached) = self.caches.load_cache.get(&cache_key) {
-            self.caches
-                .direct_load_cache
-                .insert(direct_key, (cache_key.1.clone(), cached.clone()));
             return finish_loaded(Ok(cached));
         }
 
@@ -1693,22 +1620,15 @@ impl EvalContext {
         };
 
         let loaded = if is_stdlib {
-            let slot = self.caches.stdlib_load_cache.slot(cache_key.1.clone());
+            let slot = self.caches.stdlib_load_cache.slot(cache_key.1);
             slot.get_or_init(eval_uncached).clone()
         } else {
             let loaded = eval_uncached();
             if let Ok(ref cached) = loaded {
-                self.caches
-                    .load_cache
-                    .insert(cache_key.clone(), cached.clone());
+                self.caches.load_cache.insert(cache_key, cached.clone());
             }
             loaded
         };
-        if let Ok(ref cached) = loaded {
-            self.caches
-                .direct_load_cache
-                .insert(direct_key, (cache_key.1, cached.clone()));
-        }
         finish_loaded(loaded)
     }
 
