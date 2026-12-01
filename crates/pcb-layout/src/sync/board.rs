@@ -551,16 +551,9 @@ fn shape_order(shape: &str, list: &[Node<'_>]) -> Option<Vec<i64>> {
             xy.into_iter().take(2).map(nm).collect()
         }
     };
-    let pts = || -> Vec<i64> {
-        let pts = child(list, "pts")
-            .and_then(|pts| pts.as_list())
-            .unwrap_or_default();
-        let xy = pts
-            .iter()
-            .filter(|xy| tag(xy) == Some("xy"))
-            .filter_map(|xy| xy.as_list());
-        xy.flat_map(|xy| xy[1..].iter().filter_map(number).map(nm))
-            .collect()
+    let numbers = |point: &Node<'_>| -> Vec<i64> {
+        let point = point.as_list().unwrap_or_default();
+        point.iter().filter_map(number).map(nm).collect()
     };
     let (ends, kind, rest) = match shape {
         "line" => ([point("start"), point("end")].concat(), 0, Vec::new()),
@@ -568,13 +561,31 @@ fn shape_order(shape: &str, list: &[Node<'_>]) -> Option<Vec<i64>> {
         "arc" => ([point("start"), point("end")].concat(), 2, point("mid")),
         "circle" => ([point("center"), point("end")].concat(), 3, Vec::new()),
         "poly" => {
-            let pts = pts();
-            let count = pts.len() as i64 / 2 * EXACT;
-            (vec![0; 4], 4, [vec![count], pts].concat())
+            // An outline is corners and arcs, and KiCad compares the points
+            // it draws them with, so a corner is not a point of an arc.
+            let pts = child(list, "pts").and_then(|pts| pts.as_list());
+            let parts = pts.unwrap_or_default()[1..].iter();
+            let parts = parts.filter_map(|part| match tag(part)? {
+                "xy" => Some([vec![0], numbers(part)].concat()),
+                "arc" => {
+                    let ends = ["start", "mid", "end"].map(|end| child(part.as_list()?, end));
+                    let ends = ends.into_iter().flatten().flat_map(numbers);
+                    Some([vec![EXACT], ends.collect()].concat())
+                }
+                _ => None,
+            });
+            let parts: Vec<Vec<i64>> = parts.collect();
+            let count = parts.len() as i64 * EXACT;
+            (vec![0; 4], 4, [vec![count], parts.concat()].concat())
         }
         "curve" => {
             // A curve's points are its start, its two controls and its end.
-            let pts = pts();
+            let pts = child(list, "pts").and_then(|pts| pts.as_list());
+            let pts = pts.unwrap_or_default().iter();
+            let pts: Vec<i64> = pts
+                .filter(|xy| tag(xy) == Some("xy"))
+                .flat_map(numbers)
+                .collect();
             let ends = [pts.get(..2)?, pts.get(6..8)?].concat();
             (ends, 5, pts[2..6].to_vec())
         }

@@ -137,12 +137,21 @@ fn from_kicad_9(text: &str) -> Result<String> {
                     "segment" | "arc" | "via" => r#"(net "")"#,
                     _ => "",
                 };
-                named(
-                    &mut edits,
-                    list,
-                    moved.get(&item.span().start).copied(),
-                    bare,
-                );
+                let other = moved.get(&item.span().start).copied();
+                named(&mut edits, list, other, bare);
+                // A shape that says no net and is given one says it before
+                // its uuid.
+                let name = other.and_then(|net| names.get(&net));
+                let name = name.filter(|name| !name.is_empty());
+                if let (None, Some(name), Some(uuid)) =
+                    (child(list, "net"), name, child(list, "uuid"))
+                {
+                    let at = uuid.span().start;
+                    edits.push(Edit {
+                        span: Span::new(at, at),
+                        text: format!("(net {}) ", quote_string(name)),
+                    });
+                }
             }
         }
         if kind == "via" {
@@ -491,6 +500,31 @@ mod tests {
         assert!(off_pad.contains(r#"(net "GND") (uuid "v")"#), "{off_pad}");
     }
 
+    /// KiCad 9 says nothing of the net of a shape without one.
+    #[test]
+    fn a_copper_shape_from_kicad_9_without_a_net_has_the_net_of_the_pad_it_is_on() {
+        let board = |end: &str| {
+            format!(
+                r#"(kicad_pcb (version {KICAD_9}) (generator "pcbnew")
+                (layers (0 "F.Cu" signal) (2 "B.Cu" signal))
+                (net 0 "") (net 1 "GND")
+                (footprint "R" (at 10 10)
+                    (pad "1" smd rect (at 0 0) (size 4 2) (layers "F.Cu") (net 1 "GND") (uuid "p")))
+                (gr_line (start 20 10) (end {end}) (stroke (width 0.2) (type solid)) (layer "F.Cu") (uuid "l")))"#
+            )
+        };
+        let on_pad = from_kicad_9(&board("10 10")).unwrap();
+        assert!(
+            on_pad.contains(r#"(layer "F.Cu") (net "GND") (uuid "l")"#),
+            "{on_pad}"
+        );
+        let off_pad = from_kicad_9(&board("15 10")).unwrap();
+        assert!(
+            off_pad.contains(r#"(layer "F.Cu") (uuid "l")"#),
+            "{off_pad}"
+        );
+    }
+
     /// Which of these `kicad-cli pcb upgrade` of KiCad 10 saves.
     #[test]
     fn drawings_from_kicad_9_that_kicad_cannot_tell_apart_are_read_once() {
@@ -502,6 +536,13 @@ mod tests {
         let text = |says: &str, uuid: &str| {
             format!(
                 r#"(gr_text "{says}" (at 1 1) (layer "Cmts.User") (uuid "{uuid}") (effects (font (size 1 1))))"#
+            )
+        };
+        // Two outlines with the same corners, one bowed out and one in.
+        let poly = |mid: &str, uuid: &str| {
+            format!(
+                r#"(gr_poly (pts (xy 0 0) (xy 4 0) (arc (start 4 0) (mid {mid}) (end 4 4)) (xy 0 4))
+                (stroke (width 0.1) (type solid)) (fill yes) (layer "Cmts.User") (uuid "{uuid}"))"#
             )
         };
         let user = r#"(layer "Cmts.User")"#;
@@ -516,6 +557,9 @@ mod tests {
             text("A", "text"),
             text("A", "same-text"),
             text("B", "other-text"),
+            poly("5 2", "bowed-out"),
+            poly("5 2", "same-bow"),
+            poly("3 2", "bowed-in"),
         ];
         let board = format!(
             r#"(kicad_pcb (version {KICAD_9}) (net 0 "") (net 1 "GND") (net 2 "VIN") {})"#,
@@ -535,7 +579,9 @@ mod tests {
                 "far",
                 "copper",
                 "text",
-                "other-text"
+                "other-text",
+                "bowed-out",
+                "bowed-in"
             ]
         );
         assert!(read.contains(r#"(net "GND") (uuid "copper")"#), "{read}");
