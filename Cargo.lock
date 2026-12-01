@@ -570,7 +570,7 @@ dependencies = [
 [[package]]
 name = "cdt"
 version = "0.1.0"
-source = "git+https://github.com/diodeinc/foxtrot.git?rev=16b35c6b45c57672150022982412067ad307ee04#16b35c6b45c57672150022982412067ad307ee04"
+source = "git+https://github.com/diodeinc/foxtrot.git?rev=9e1165c9dd844f08cc4a4a48fd8e8fd409863643#9e1165c9dd844f08cc4a4a48fd8e8fd409863643"
 dependencies = [
  "spade",
  "thiserror",
@@ -3315,12 +3315,9 @@ dependencies = [
 [[package]]
 name = "nurbs"
 version = "0.1.0"
-source = "git+https://github.com/diodeinc/foxtrot.git?rev=16b35c6b45c57672150022982412067ad307ee04#16b35c6b45c57672150022982412067ad307ee04"
+source = "git+https://github.com/diodeinc/foxtrot.git?rev=9e1165c9dd844f08cc4a4a48fd8e8fd409863643#9e1165c9dd844f08cc4a4a48fd8e8fd409863643"
 dependencies = [
- "log",
  "nalgebra-glm",
- "num-integer",
- "ordered-float 5.5.1",
  "robust",
  "smallvec",
 ]
@@ -5980,7 +5977,7 @@ dependencies = [
 [[package]]
 name = "step"
 version = "0.1.0"
-source = "git+https://github.com/diodeinc/foxtrot.git?rev=16b35c6b45c57672150022982412067ad307ee04#16b35c6b45c57672150022982412067ad307ee04"
+source = "git+https://github.com/diodeinc/foxtrot.git?rev=9e1165c9dd844f08cc4a4a48fd8e8fd409863643#9e1165c9dd844f08cc4a4a48fd8e8fd409863643"
 dependencies = [
  "arrayvec",
  "fast-float2",
@@ -6602,7 +6599,7 @@ dependencies = [
 [[package]]
 name = "triangulate"
 version = "0.1.0"
-source = "git+https://github.com/diodeinc/foxtrot.git?rev=16b35c6b45c57672150022982412067ad307ee04#16b35c6b45c57672150022982412067ad307ee04"
+source = "git+https://github.com/diodeinc/foxtrot.git?rev=9e1165c9dd844f08cc4a4a48fd8e8fd409863643#9e1165c9dd844f08cc4a4a48fd8e8fd409863643"
 dependencies = [
  "cdt",
  "log",
