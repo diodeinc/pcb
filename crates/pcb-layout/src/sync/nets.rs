@@ -7,12 +7,14 @@
 //! fill of its own net is among them.
 //!
 //! [`propagated`] is that rule for a KiCad 9 board, with copper touching
-//! where its shapes overlap. KiCad has no rule of its own in two places, and
-//! this has one: copper that joins no pad and has several nets keeps them,
-//! where KiCad takes the net of the item that is first in memory, and an arc
-//! touches what its curve does, where KiCad misses some of it. A pad or via
-//! is taken as the one outline it has on every layer: layers that have
-//! another shape, or only the hole, are not looked at.
+//! where its shapes overlap, but for an arc or a ring, which KiCad joins to
+//! pads, vias and tracks by other rules: see [`Shape::curve_touches`]. KiCad
+//! has no rule of its own in two places, and this has one: copper that joins
+//! no pad and has several nets keeps them, where KiCad takes the net of the
+//! item that is first in memory, and an arc is on an upright pad wherever
+//! its line crosses the pad's outline, where KiCad misses some crossings. A
+//! pad or via is taken as the one outline it has on every layer: layers that
+//! have another shape, or only the hole, are not looked at.
 
 use pcb_sexpr::Node;
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,6 +32,20 @@ struct Shape {
     radius: f64,
     /// `(left, top, right, bottom)`.
     bbox: [f64; 4],
+    form: Form,
+}
+
+/// What KiCad takes a shape for, where that decides what it touches.
+#[derive(Clone, Copy, PartialEq)]
+enum Form {
+    /// Copper that touches what it overlaps.
+    Plain,
+    /// A pad that is a rectangle with its sides along the board's.
+    Upright,
+    /// A piece of an arc: two points of its line, and half its stroke.
+    Arc,
+    /// A piece of the line around a circle, as of an arc.
+    Ring,
 }
 
 impl Shape {
@@ -39,6 +55,38 @@ impl Shape {
             points,
             radius,
             bbox,
+            form: Form::Plain,
+        }
+    }
+
+    /// What KiCad says of whether a piece of an arc or a ring touches
+    /// `other`, where it does not go by whether the two overlap:
+    ///
+    /// - an upright pad, only where the line of the curve crosses the pad's
+    ///   outline, so not a curve that is all within the pad;
+    /// - a disc, which a round pad and a via are, only where the curve
+    ///   reaches its rim;
+    /// - a line, which a track and an oval pad are, where it reaches the
+    ///   line of a ring and not only the ring's stroke.
+    fn curve_touches(&self, other: &Shape) -> Option<bool> {
+        let (&[a, b], true) = (&self.points[..], self.form != Form::Plain) else {
+            return None;
+        };
+        match (other.form, &other.points[..]) {
+            (Form::Upright, corners) => {
+                Some(edges(corners).any(|side| segment_distance((a, b), side) == 0.0))
+            }
+            (Form::Plain, &[centre]) => {
+                let from = |p: Point| (p.0 - centre.0).hypot(p.1 - centre.1);
+                let (near, far) = (point_segment(centre, (a, b)), from(a).max(from(b)));
+                let rim = other.radius;
+                Some(near - self.radius < rim && rim < far + self.radius)
+            }
+            (Form::Plain, &[c, d]) if self.form == Form::Ring => {
+                let gap = segment_distance((a, b), (c, d));
+                Some(gap == 0.0 || gap < other.radius)
+            }
+            _ => None,
         }
     }
 
@@ -46,6 +94,10 @@ impl Shape {
     fn touches(&self, other: &Shape) -> bool {
         if apart(&self.bbox, &other.bbox) {
             return false;
+        }
+        let curve = self.curve_touches(other);
+        if let Some(touches) = curve.or_else(|| other.curve_touches(self)) {
+            return touches;
         }
         if inside(self.points[0], &other.points) || inside(other.points[0], &self.points) {
             return true;
@@ -260,6 +312,12 @@ fn line(points: &[Point], radius: f64) -> Vec<Shape> {
     sides.collect()
 }
 
+/// The line along the `points` of an arc or a ring, in pieces.
+fn curve(points: &[Point], radius: f64, form: Form) -> Vec<Shape> {
+    let pieces = line(points, radius).into_iter();
+    pieces.map(|piece| Shape { form, ..piece }).collect()
+}
+
 /// The copper a shape draws: `gr_line`, `gr_rect`, `gr_circle`, `gr_arc`,
 /// `gr_poly` or `gr_curve`, with its points put on the board by `place`.
 fn graphic(shape: &Node<'_>, place: &dyn Fn((i64, i64)) -> Point) -> Vec<Shape> {
@@ -305,25 +363,27 @@ fn graphic(shape: &Node<'_>, place: &dyn Fn((i64, i64)) -> Point) -> Vec<Shape> 
     match tag(shape).unwrap_or("") {
         "gr_line" => line(&at(&["start", "end"]), radius),
         "gr_arc" => match at(&["start", "mid", "end"])[..] {
-            [start, mid, end] => line(&arc(start, mid, end), radius),
+            [start, mid, end] => curve(&arc(start, mid, end), radius, Form::Arc),
             _ => Vec::new(),
         },
         "gr_rect" => match (xy(list, "start"), xy(list, "end")) {
             (Some(a), Some(b)) => closed([a, (b.0, a.1), b, (a.0, b.1)].map(place).to_vec()),
             _ => Vec::new(),
         },
+        // A ring, and within it a disc when the circle is filled.
         "gr_circle" => match at(&["center", "end"])[..] {
-            [centre, end] if filled => vec![Shape::new(
-                vec![centre],
-                (end.0 - centre.0).hypot(end.1 - centre.1) + radius,
-            )],
-            // Two halves, each an arc by a point a quarter of the way.
             [centre, end] => {
                 let (x, y) = (end.0 - centre.0, end.1 - centre.1);
+                let disc = filled.then(|| Shape::new(vec![centre], x.hypot(y)));
+                // Two halves, each an arc by a point a quarter of the way.
                 let far = (centre.0 - x, centre.1 - y);
                 let mut around = arc(end, (centre.0 - y, centre.1 + x), far);
                 around.extend(arc(far, (centre.0 + y, centre.1 - x), end));
-                line(&around, radius)
+                let ring = match filled && radius == 0.0 {
+                    true => Vec::new(),
+                    false => curve(&around, radius, Form::Ring),
+                };
+                disc.into_iter().chain(ring).collect()
             }
             _ => Vec::new(),
         },
@@ -392,7 +452,7 @@ fn pad_outline(
     outline: &str,
     size: (i64, i64),
     place: &dyn Fn((i64, i64)) -> Point,
-) -> Shape {
+) -> Vec<Shape> {
     let (half_x, half_y) = (size.0 / 2, size.1 / 2);
     let least = size.0.min(size.1) as f64;
     let ratio = |name: &str| child_numbers(list, name).first().copied().unwrap_or(0.0);
@@ -403,12 +463,12 @@ fn pad_outline(
         "oval" if half_x != half_y => {
             let radius = half_x.min(half_y);
             let reach = (half_x - radius, half_y - radius);
-            Shape::new(
+            vec![Shape::new(
                 vec![place((-reach.0, -reach.1)), place(reach)],
                 radius as f64,
-            )
+            )]
         }
-        "circle" | "oval" => Shape::new(vec![place((0, 0))], half_x as f64),
+        "circle" | "oval" => vec![Shape::new(vec![place((0, 0))], half_x as f64)],
         // Around the pad, each corner cut off or rounded.
         "roundrect" if !cut.is_empty() => {
             let round = (least * ratio("roundrect_rratio")).round();
@@ -440,9 +500,9 @@ fn pad_outline(
                 }
             });
             let points = points.map(|(x, y)| place((x.round() as i64, y.round() as i64)));
-            Shape::new(points.collect(), 0.0)
+            vec![Shape::new(points.collect(), 0.0)]
         }
-        // Four corners, which a radius rounds.
+        // Four corners, and along each side a line that rounds them.
         _ => {
             let radius = match outline {
                 "roundrect" => (least * ratio("roundrect_rratio")).round() as i64,
@@ -459,7 +519,18 @@ fn pad_outline(
                 (x - slant.1, -y + slant.0),
                 (-x + slant.1, -y - slant.0),
             ];
-            Shape::new(corners.map(place).to_vec(), radius as f64)
+            let [a, b, c, d] = corners.map(place);
+            let upright = (a.1 == b.1 && b.0 == c.0 && c.1 == d.1 && d.0 == a.0)
+                || (a.0 == b.0 && b.1 == c.1 && c.0 == d.0 && d.1 == a.1);
+            let within = Shape {
+                form: if upright { Form::Upright } else { Form::Plain },
+                ..Shape::new(vec![a, b, c, d], 0.0)
+            };
+            let sides = match radius {
+                0 => Vec::new(),
+                _ => line(&[a, b, c, d, a], radius as f64),
+            };
+            std::iter::once(within).chain(sides).collect()
         }
     }
 }
@@ -499,9 +570,15 @@ fn pad(pad: &Node<'_>, origin: (i64, i64), turn: f64, board: u64) -> Option<Copp
         "custom" => (anchor.unwrap_or("circle"), child(list, "primitives")),
         _ => (outline, None),
     };
-    let mut shapes = vec![pad_outline(list, outline, size, &place)];
+    let mut shapes = pad_outline(list, outline, size, &place);
+    // KiCad makes one outline of what is drawn, so a curve of it is no
+    // curve to KiCad.
     let drawn = drawn.and_then(|drawn| drawn.as_list()).unwrap_or_default();
-    shapes.extend(drawn.iter().flat_map(|shape| graphic(shape, &place)));
+    let drawn = drawn.iter().flat_map(|shape| graphic(shape, &place));
+    shapes.extend(drawn.map(|shape| Shape {
+        form: Form::Plain,
+        ..shape
+    }));
 
     // The pad of a pin that may be joined to any net, and is to none yet,
     // has a net of its own that is not one to give.
@@ -577,7 +654,9 @@ fn read(items: &[Node<'_>]) -> (Vec<Copper>, Vec<Fill>) {
             }
             "arc" => {
                 let track = match at(&["start", "mid", "end"])[..] {
-                    [start, mid, end] => line(&arc(start, mid, end), half(list, "width")),
+                    [start, mid, end] => {
+                        curve(&arc(start, mid, end), half(list, "width"), Form::Arc)
+                    }
                     _ => Vec::new(),
                 };
                 (named_layers(list, board), track, Kind::Drawn)
@@ -964,5 +1043,75 @@ mod tests {
         // starts 0.5 to either side.
         let vin = footprint("10 10", pad("rect", "0 0", VIN));
         assert_eq!(moved(&[vin, arc_track(1)]), [change("a", 2)]);
+    }
+
+    #[test]
+    fn an_arc_or_a_ring_touches_what_kicad_joins_it_to() {
+        let gnd = |shape: &str, at: &str, size: &str, turn: &str| {
+            format!(
+                r#"(footprint "F" (layer "F.Cu") (at {at} {turn}) (pad "1" smd {shape} (at 0 0 {turn}) (size {size}) (layers "F.Cu") (net 1 "GND") (uuid "p")))"#
+            )
+        };
+        let joins = |curve: &str, rest: &[String]| {
+            let moved = moved(&[curve.to_string(), rest.concat()]);
+            moved.contains(&change("c", 1))
+        };
+        // A ring of 3 about 30,30, drawn 0.2 wide: copper from 2.9 to 3.1.
+        let circle = |fill: &str, width: &str| {
+            format!(
+                r#"(gr_circle (center 30 30) (end 33 30) (stroke (width {width}) (type default)) (fill {fill}) (layer "F.Cu") (uuid "c"))"#
+            )
+        };
+        let ring = circle("no", "0.2");
+        let middle = gnd("rect", "30 30", "0.5 0.5", "");
+
+        // An upright pad whose corners are 2.95 from the middle is in the
+        // stroke, and not on the line. Turned, it is no rectangle to KiCad.
+        let corners = |turn: &str| gnd("rect", "30 30", "4.1719 4.1719", turn);
+        assert!(!joins(&ring, &[corners("")]));
+        assert!(!joins(&ring, &[corners("90")]));
+        assert!(joins(&ring, &[corners("30")]));
+        assert!(joins(&ring, &[gnd("rect", "30 30", "4.3 4.3", "")]));
+        // The ring is all within the pad.
+        assert!(!joins(&ring, &[gnd("rect", "30 30", "10 10", "")]));
+        assert!(joins(&ring, &[gnd("rect", "30 30", "10 10", "30")]));
+        // A rounded pad is a rectangle, and a line along each of its sides.
+        let round = |at: &str, size: &str| {
+            gnd("roundrect", at, size, "").replace("(layers", "(roundrect_rratio 0.25) (layers")
+        };
+        assert!(!joins(&ring, &[round("31.475 30", "2.95 1")]));
+        assert!(joins(&ring, &[round("30 30", "10 10")]));
+
+        // A round pad, by its rim.
+        assert!(joins(&ring, &[gnd("circle", "32.45 30", "1 1", "")]));
+        assert!(joins(&ring, &[gnd("circle", "33.55 30", "1 1", "")]));
+        assert!(!joins(&ring, &[gnd("circle", "30 30", "10 10", "")]));
+
+        // A track that ends in the stroke, and one that ends on the line.
+        let to = |end: &str| [middle.clone(), track("s", "30 30", end, "F.Cu", 1)];
+        assert!(!joins(&ring, &to("32.85 30")));
+        assert!(joins(&ring, &to("32.95 30")));
+        assert!(!joins(&ring, &[gnd("oval", "31.475 30", "2.95 1", "")]));
+
+        // The stroke of a disc is a ring around it.
+        let far = gnd("rect", "40 30", "1 1", "");
+        let from = |end: &str| [far.clone(), track("s", "40 30", end, "F.Cu", 1)];
+        assert!(!joins(&circle("yes", "0.4"), &from("33.25 30")));
+        assert!(joins(&circle("yes", "0.4"), &from("33.05 30")));
+        assert!(joins(&circle("yes", "0"), &from("33.05 30")));
+
+        // A quarter of the ring, as a track: a track reaches its stroke.
+        let arc = r#"(arc (start 33 30) (mid 32.1213 32.1213) (end 30 33) (width 0.2) (layer "F.Cu") (net 0) (uuid "c"))"#;
+        let within = [
+            middle.clone(),
+            track("s", "30 30", "32.015 32.015", "F.Cu", 1),
+        ];
+        assert!(joins(arc, &within));
+        assert!(!joins(arc, &[corners("")]));
+        assert!(!joins(arc, &[gnd("rect", "30 30", "10 10", "")]));
+        assert!(!joins(arc, &[gnd("circle", "30 30", "10 10", "")]));
+        assert!(joins(arc, &[gnd("rect", "33 30", "1 1", "")]));
+        assert!(!joins(arc, &[gnd("rect", "33 29.45", "1 1", "")]));
+        assert!(joins(arc, &[gnd("circle", "33 29.45", "1 1", "")]));
     }
 }
