@@ -532,8 +532,16 @@ fn text_order(list: &[Node<'_>]) -> (String, Vec<i64>, String) {
     (face, shape, text.to_string())
 }
 
+/// How near two lengths are, in nanometres, for KiCad to take them for the
+/// same when it compares shapes.
+const NEAR: i64 = 2;
+
+/// What KiCad compares exactly is counted in steps too far apart to be near.
+const EXACT: i64 = NEAR + 1;
+
 /// How KiCad compares a board's shapes on one layer: by their two ends, then
-/// their type, then their other points, then their stroke width.
+/// their type, then their other points, then their stroke and whether they
+/// are filled.
 fn shape_order(shape: &str, list: &[Node<'_>]) -> Option<Vec<i64>> {
     let point = |name: &str| -> Vec<i64> {
         let xy = child_numbers(list, name);
@@ -554,45 +562,100 @@ fn shape_order(shape: &str, list: &[Node<'_>]) -> Option<Vec<i64>> {
         xy.flat_map(|xy| xy[1..].iter().filter_map(number).map(nm))
             .collect()
     };
-    let (start, kind, rest) = match shape {
-        "line" => ("start", 0, Vec::new()),
-        "rect" => ("start", 1, Vec::new()),
-        "arc" => ("start", 2, point("mid")),
-        "circle" => ("center", 3, Vec::new()),
+    let (ends, kind, rest) = match shape {
+        "line" => ([point("start"), point("end")].concat(), 0, Vec::new()),
+        "rect" => ([point("start"), point("end")].concat(), 1, Vec::new()),
+        "arc" => ([point("start"), point("end")].concat(), 2, point("mid")),
+        "circle" => ([point("center"), point("end")].concat(), 3, Vec::new()),
         "poly" => {
             let pts = pts();
-            ("", 4, [vec![pts.len() as i64 / 2], pts].concat())
+            let count = pts.len() as i64 / 2 * EXACT;
+            (vec![0; 4], 4, [vec![count], pts].concat())
         }
         "curve" => {
             // A curve's points are its start, its two controls and its end.
             let pts = pts();
             let ends = [pts.get(..2)?, pts.get(6..8)?].concat();
-            return Some([ends, vec![5], pts[2..6].to_vec(), stroke_width(list)].concat());
+            (ends, 5, pts[2..6].to_vec())
         }
         _ => return None,
     };
-    Some(
-        [
-            point(start),
-            point("end"),
-            vec![kind],
-            rest,
-            stroke_width(list),
-        ]
-        .concat(),
-    )
-}
-
-fn stroke_width(list: &[Node<'_>]) -> Vec<i64> {
     let stroke = child(list, "stroke")
         .and_then(|stroke| stroke.as_list())
         .unwrap_or_default();
-    vec![
-        child_numbers(stroke, "width")
-            .first()
-            .copied()
-            .map_or(0, nm),
-    ]
+    let width = child_numbers(stroke, "width").first().copied();
+    let style = match child_text(stroke, "type") {
+        Some("solid") => 1,
+        Some("dash") => 2,
+        Some("dot") => 3,
+        Some("dash_dot") => 4,
+        Some("dash_dot_dot") => 5,
+        _ => 0,
+    };
+    let fill = match child_text(list, "fill") {
+        Some("yes" | "solid") => 2,
+        Some("hatch") => 5,
+        Some("reverse_hatch") => 6,
+        Some("cross_hatch") => 7,
+        _ => 1,
+    };
+    // KiCad draws a shape that has neither a stroke nor a fill 0.1 mm wide.
+    let width = width.map(nm).filter(|width| *width > 0 || fill != 1);
+    let stroke = vec![width.unwrap_or(100_000), style * EXACT, fill * EXACT];
+    Some([ends, vec![kind * EXACT], rest, stroke].concat())
+}
+
+/// The top-level shapes and texts among `items` that KiCad drops when it
+/// saves the board, because it has another just like them. It keeps the
+/// first of them, and reads neither their uuid nor their net.
+///
+/// Two shapes are alike when they are on the same layer and their ends,
+/// type, other points, stroke and fill are the same, where lengths within
+/// 2 nm of each other are the same. Two texts are alike when all of what
+/// [`text_order`] compares is the same.
+pub fn duplicates<'a, 'n>(items: &'a [Node<'n>]) -> Vec<&'a Node<'n>> {
+    // Whether a drawing is a text, its layer, and what `Slot::Drawing` has
+    // of it: its font, how it is drawn and what it says.
+    type Drawing = (bool, u32, String, Vec<i64>, String);
+    // KiCad saves the drawings from a set in this order, so one that orders
+    // with neither side of another is not saved. Being near is not being
+    // equal, so which shapes go depends on how the set is searched; this
+    // searches it as a sorted list.
+    let order = |a: &Drawing, b: &Drawing| {
+        let ((is_text, layer, font, drawn, says), (b_is_text, b_layer, b_font, b_drawn, b_says)) =
+            (a, b);
+        let near = if *is_text { 0 } else { NEAR };
+        let far = drawn
+            .iter()
+            .zip(b_drawn)
+            .find(|(a, b)| (**a - **b).abs() > near);
+        let drawn = far.map_or(drawn.len().cmp(&b_drawn.len()), |(a, b)| a.cmp(b));
+        let before = (is_text, layer, font).cmp(&(b_is_text, b_layer, b_font));
+        before.then(drawn).then(says.cmp(b_says))
+    };
+    let mut kept: Vec<Drawing> = Vec::new();
+    let mut duplicates = Vec::new();
+    for item in items {
+        let Some(list) = item.as_list() else { continue };
+        let (font, shape, text) = match tag(item).and_then(|kind| kind.strip_prefix("gr_")) {
+            Some("text") => text_order(list),
+            Some(kind) => match shape_order(kind, list) {
+                Some(shape) => (String::new(), shape, String::new()),
+                None => continue,
+            },
+            None => continue,
+        };
+        let layers = ["layer", "layers"].map(|name| child(list, name));
+        let layers = layers.into_iter().flatten().filter_map(Node::as_list);
+        let layers = layers.flat_map(|layers| layers[1..].iter().filter_map(Node::as_atom));
+        let layer = layers.map(layer_id).min().unwrap_or(u32::MAX);
+        let drawing = (tag(item) == Some("gr_text"), layer, font, shape, text);
+        match kept.binary_search_by(|other| order(other, &drawing)) {
+            Ok(_) => duplicates.push(item),
+            Err(at) => kept.insert(at, drawing),
+        }
+    }
+    duplicates
 }
 
 /// Which board footprint belongs to which component.

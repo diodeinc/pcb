@@ -15,8 +15,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use super::board::{
-    Board, FORMAT_VERSION, Footprint, KICAD_9, child, child_numbers, child_text, format_version,
-    number, tag,
+    Board, FORMAT_VERSION, Footprint, KICAD_9, child, child_numbers, child_text, duplicates,
+    format_version, number, tag,
 };
 use super::footprint::{Frame, Pose, bounds, child_uuid, item_bbox, mm, nm};
 use super::hierplace::{Rect, merge};
@@ -61,7 +61,8 @@ fn children<'a, 'n>(list: &'a [Node<'n>], name: &'a str) -> impl Iterator<Item =
 /// KiCad 9 numbers the nets of a board where KiCad 10 names them, and its
 /// vias are ones that nothing covers, plugs, caps or fills, which a via of
 /// KiCad 10 has to say. KiCad also gives the copper of any board it loads
-/// the nets of the pads it touches: see [`propagated`].
+/// the nets of the pads it touches: see [`propagated`]. And it saves one of
+/// the shapes and texts that it cannot tell apart: see [`duplicates`].
 ///
 /// All else KiCad 10 reads as KiCad 9 wrote it, and stays as it is, but for
 /// what most layouts have, which is put as KiCad 10 writes it so that KiCad
@@ -84,6 +85,8 @@ fn from_kicad_9(text: &str) -> Result<String> {
         .filter_map(|layer| layer.as_list()?.get(1)?.as_atom())
         .collect();
     let moved = propagated(items);
+    let duplicates = duplicates(items).into_iter();
+    let duplicates: BTreeSet<usize> = duplicates.map(|item| item.span().start).collect();
 
     let mut edits = Vec::new();
     let set = |edits: &mut Vec<Edit>, node: &Node<'_>, text: String| {
@@ -112,6 +115,10 @@ fn from_kicad_9(text: &str) -> Result<String> {
         let (Some(list), Some(kind)) = (item.as_list(), tag(item)) else {
             continue;
         };
+        if duplicates.contains(&item.span().start) {
+            set(&mut edits, item, String::new());
+            continue;
+        }
         match kind {
             "version" => {
                 if let Some(version) = list.get(1) {
@@ -482,6 +489,56 @@ mod tests {
         assert!(on_pad.contains(r#"(net "VIN") (uuid "v")"#), "{on_pad}");
         let off_pad = from_kicad_9(&board("14 10")).unwrap();
         assert!(off_pad.contains(r#"(net "GND") (uuid "v")"#), "{off_pad}");
+    }
+
+    /// Which of these `kicad-cli pcb upgrade` of KiCad 10 saves.
+    #[test]
+    fn drawings_from_kicad_9_that_kicad_cannot_tell_apart_are_read_once() {
+        let line = |start: &str, rest: &str, uuid: &str| {
+            format!(
+                r#"(gr_line (start {start}) (end 5 1) (stroke (width 0.1) (type solid)) {rest} (uuid "{uuid}"))"#
+            )
+        };
+        let text = |says: &str, uuid: &str| {
+            format!(
+                r#"(gr_text "{says}" (at 1 1) (layer "Cmts.User") (uuid "{uuid}") (effects (font (size 1 1))))"#
+            )
+        };
+        let user = r#"(layer "Cmts.User")"#;
+        let items = [
+            line("1 1", user, "first"),
+            line("1 1", user, "same"),
+            line("1 1", r#"(layer "Dwgs.User")"#, "other-layer"),
+            line("1.000002 1", user, "near"),
+            line("1.000003 1", user, "far"),
+            line("1 2", r#"(layer "F.Cu") (net 1)"#, "copper"),
+            line("1 2", r#"(layer "F.Cu") (net 2)"#, "other-net"),
+            text("A", "text"),
+            text("A", "same-text"),
+            text("B", "other-text"),
+        ];
+        let board = format!(
+            r#"(kicad_pcb (version {KICAD_9}) (net 0 "") (net 1 "GND") (net 2 "VIN") {})"#,
+            items.join(" ")
+        );
+        let read = from_kicad_9(&board).unwrap();
+        let kept: Vec<&str> = read.split("(uuid \"").skip(1).collect();
+        let kept: Vec<&str> = kept
+            .iter()
+            .filter_map(|rest| rest.split('"').next())
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                "first",
+                "other-layer",
+                "far",
+                "copper",
+                "text",
+                "other-text"
+            ]
+        );
+        assert!(read.contains(r#"(net "GND") (uuid "copper")"#), "{read}");
     }
 
     /// The items are as KiCad 9.0 writes them and the expected ones as
