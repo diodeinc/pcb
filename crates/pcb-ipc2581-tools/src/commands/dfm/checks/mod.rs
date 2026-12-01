@@ -100,11 +100,8 @@ pub(super) fn run(rules: &[Rule], designs: &[Design]) -> anyhow::Result<Results>
         }
     }
     super::par_into_map(thin_jobs.into_iter().collect(), |(di, ci, bits)| {
-        let _ = thin_regions::cached_layer_thin(
-            &designs[di],
-            &designs[di].copper_layers[ci],
-            f64::from_bits(bits),
-        );
+        let d = &designs[di];
+        let _ = thin_regions::cached_layer_thin(d, &d.copper_layers[ci], f64::from_bits(bits));
     });
 
     let per_rule = super::par_map(rules, |rule| {
@@ -541,14 +538,6 @@ fn unresolved_span(rule: &Rule, design: &Design) -> Option<String> {
 fn evaluate(rule: &Rule, rules: &[Rule], design: &Design) -> anyhow::Result<RuleEvaluation> {
     use RuleKind as K;
     let lim = || rule.limit.length().millimeters();
-    let req_lim = || {
-        required_tier(&rule.id).and_then(|req| {
-            rules
-                .iter()
-                .find(|r| r.id == req && r.kind == rule.kind)
-                .map(|r| r.limit.length().millimeters())
-        })
-    };
     let c = &rule.conditions;
     Ok(match rule.kind {
         K::AssemblyDiagnostic(d) => {
@@ -596,7 +585,21 @@ fn evaluate(rule: &Rule, rules: &[Rule], design: &Design) -> anyhow::Result<Rule
         K::SlotToBoardEdgeClearance(p) => {
             drilled_board_edge_clearance::evaluate_slots(lim(), p, design)?.into()
         }
-        K::AnnularRing(cls) => annular_ring::evaluate(lim(), req_lim(), cls, c, design)?.into(),
+        K::AnnularRing(cls) => {
+            let req = required_tier(&rule.id)
+                .filter(|id| required_tier(id).is_none())
+                .and_then(|id| {
+                    rules.iter().find(|r| {
+                        r.id == id
+                            && r.kind == rule.kind
+                            && r.conditions == *c
+                            && r.limit.length().millimeters() <= lim()
+                            && unevaluated(r, design).is_none()
+                    })
+                })
+                .map(|r| r.limit.length().millimeters());
+            annular_ring::evaluate(lim(), req, cls, c, design)?.into()
+        }
         K::PlatedSlotEnclosure => annular_ring::plated_slot_enclosure(lim(), c, design)?.into(),
         K::HoleToCopperClearance(cls) => {
             hole_clearance::evaluate_holes(lim(), cls, c, design)?.into()

@@ -105,11 +105,12 @@ impl<'a> Dom<'a> {
         let mut open: Vec<(u32, u32, &[u8])> = Vec::with_capacity(32);
         let mut root_done = false;
         let mut root_prefixes: Vec<&[u8]> = Vec::new();
-        let mut pos = if bytes.starts_with(b"\xEF\xBB\xBF") {
+        let start = if bytes.starts_with(b"\xEF\xBB\xBF") {
             3
         } else {
             0
         };
+        let mut pos = start;
         let is_ws = |b: u8| matches!(b, b' ' | b'\t' | b'\r' | b'\n');
         let is_start = |b: u8| b.is_ascii_alphabetic() || b == b'_';
         let is_name = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.');
@@ -152,15 +153,14 @@ impl<'a> Dom<'a> {
             let tag_start = pos;
             match *bytes.get(pos + 1)? {
                 b'?' => {
-                    pos += 2;
-                    loop {
-                        let q = pos + memchr::memchr(b'?', &bytes[pos..])?;
-                        if bytes.get(q + 1) == Some(&b'>') {
-                            pos = q + 2;
-                            break;
-                        }
-                        pos = q + 1;
+                    if pos != start || !bytes[pos..].starts_with(b"<?xml") {
+                        return None;
                     }
+                    let q = pos + 5 + memchr::memchr(b'?', &bytes[pos + 5..])?;
+                    if bytes.get(q + 1) != Some(&b'>') || !is_valid_xml_decl(&bytes[pos + 5..q]) {
+                        return None;
+                    }
+                    pos = q + 2;
                 }
                 b'!' => {
                     if !bytes[pos..].starts_with(b"<!--") {
@@ -601,6 +601,65 @@ impl<'a> Dom<'a> {
     }
 }
 
+fn is_valid_xml_decl(body: &[u8]) -> bool {
+    fn is_ws(b: u8) -> bool {
+        matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+    }
+    fn parse_attr<'a>(rest: &'a [u8], name: &[u8]) -> Option<(&'a [u8], &'a [u8])> {
+        let mut i = 0;
+        while i < rest.len() && is_ws(rest[i]) {
+            i += 1;
+        }
+        if i == 0 {
+            return None;
+        }
+        let rest = rest[i..].strip_prefix(name)?;
+        let mut i = 0;
+        while i < rest.len() && is_ws(rest[i]) {
+            i += 1;
+        }
+        let rest = rest[i..].strip_prefix(b"=")?;
+        let mut i = 0;
+        while i < rest.len() && is_ws(rest[i]) {
+            i += 1;
+        }
+        let &q = rest.get(i)?;
+        if q != b'"' && q != b'\'' {
+            return None;
+        }
+        let rest = &rest[i + 1..];
+        let end = memchr::memchr(q, rest)?;
+        Some((&rest[..end], &rest[end + 1..]))
+    }
+
+    let Some((ver, mut rest)) = parse_attr(body, b"version") else {
+        return false;
+    };
+    if !ver
+        .strip_prefix(b"1.")
+        .is_some_and(|m| !m.is_empty() && m.iter().all(u8::is_ascii_digit))
+    {
+        return false;
+    }
+    if let Some((enc, next)) = parse_attr(rest, b"encoding") {
+        if !enc.first().is_some_and(u8::is_ascii_alphabetic)
+            || !enc[1..]
+                .iter()
+                .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        {
+            return false;
+        }
+        rest = next;
+    }
+    if let Some((sd, next)) = parse_attr(rest, b"standalone") {
+        if sd != b"yes" && sd != b"no" {
+            return false;
+        }
+        rest = next;
+    }
+    rest.iter().all(|&b| is_ws(b))
+}
+
 fn decode_entity(ent: &[u8]) -> Option<char> {
     match ent {
         b"amp" => Some('&'),
@@ -697,7 +756,16 @@ mod tests {
 
     #[test]
     fn reports_malformed_xml() {
-        for xml in ["", "<a><b></a>", "<a/><b/>", "<a/>trailing"] {
+        for xml in [
+            "",
+            "<a><b></a>",
+            "<a/><b/>",
+            "<a/>trailing",
+            "<?xml version=\"1.0\"?><?xml version=\"1.0\"?><a/>",
+            " <?xml version=\"1.0\"?><a/>",
+            "<a><?xml version=\"1.0\"?></a>",
+            "<?xml version=\"2.0\"?><a/>",
+        ] {
             assert!(
                 matches!(Dom::parse(xml, Keep::Tree), Err(Ipc2581Error::XmlParse(_))),
                 "{xml}"

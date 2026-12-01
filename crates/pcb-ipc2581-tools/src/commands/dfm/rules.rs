@@ -22,7 +22,7 @@ pub(super) struct Rule {
     pub conditions: Conditions,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub(super) struct Conditions {
     pub minimum_copper_layers: Option<u32>,
     pub maximum_copper_layers: Option<u32>,

@@ -577,6 +577,40 @@ limit = { minimum = "0.4 mm", preferred = "0.6 mm" }"#,
     }
 
     #[test]
+    fn independent_ring_rules_sharing_prefix_export_sqlite_report() {
+        let pdk = fixtures::pdk(
+            r#"[[rules.copper.annular_ring]]
+id = "ring"
+select = { hole = "pth" }
+cases = [{ id = "outer", when = { copper = { position = "outer" } }, limit = { minimum = "0.4 mm" } }]
+
+[[rules.copper.annular_ring]]
+id = "ring.outer"
+select = { hole = "pth" }
+limit = { preferred = "0.6 mm" }"#,
+        );
+        // 3-layer board: outer L0/L2 have 0.5 mm rings (pass 0.4 mm minimum),
+        // while inner L1 has a 0.25 mm ring (< 0.4 mm, violating 0.6 mm preferred).
+        let xml = board_xml(3, &[0, 1, 2], None).replace(
+            r#"<LayerFeature layerRef="L1"><Set polarity="POSITIVE"><Features><Contour><Polygon>
+                      <PolyBegin x="-1" y="-1"/><PolyStepSegment x="1" y="-1"/><PolyStepSegment x="1" y="1"/>
+                      <PolyStepSegment x="-1" y="1"/><PolyStepSegment x="-1" y="-1"/>"#,
+            r#"<LayerFeature layerRef="L1"><Set polarity="POSITIVE"><Features><Contour><Polygon>
+                      <PolyBegin x="-0.75" y="-0.75"/><PolyStepSegment x="0.75" y="-0.75"/><PolyStepSegment x="0.75" y="0.75"/>
+                      <PolyStepSegment x="-0.75" y="0.75"/><PolyStepSegment x="-0.75" y="-0.75"/>"#,
+        );
+        let report = fixtures::report(&xml, &pdk, crate::LayoutTarget::Board);
+        let pref = report
+            .findings
+            .iter()
+            .find(|f| f.rule_id == "ring.outer.preferred")
+            .expect("ring.outer.preferred finding");
+        assert!(!pref.sites.is_empty());
+        assert_eq!(pref.measurement.actual_mm(), Some(0.25));
+        crate::commands::dfm::store::database(&report).expect("sqlite report exports cleanly");
+    }
+
+    #[test]
     fn fully_cleared_intermediate_source_land_still_requires_an_annular_ring() {
         let ipc = Ipc2581::parse(
             r#"<IPC-2581 revision="C" xmlns="http://webstds.ipc.org/2581">

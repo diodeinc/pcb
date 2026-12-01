@@ -39,29 +39,26 @@ pub(super) fn cached_layer_thin(
 ) -> anyhow::Result<Arc<Result<LayerThin, String>>> {
     let key = (canonical_layer(design, layer), limit_mm.to_bits());
     let hit = design.thin_copper.lock().unwrap().get(&key).cloned();
-    let entry = match hit {
-        Some(e) => e,
-        None => {
-            // Compute outside the lock so nested Rayon work cannot deadlock.
-            let res = (|| {
-                let pieces =
-                    thin_features_with_boundary(&layer.image, limit_mm, Some(&layer.boundary))?;
+    let entry = hit.unwrap_or_else(|| {
+        // Compute outside the lock so nested Rayon work cannot deadlock.
+        let res = thin_features_with_boundary(&layer.image, limit_mm, Some(&layer.boundary))
+            .map_err(anyhow::Error::from)
+            .and_then(|pieces| {
                 let survivors = (!pieces.is_empty())
                     .then(|| Survivors::of(&layer.image, &pieces))
                     .transpose()?;
-                Ok::<_, anyhow::Error>(LayerThin { pieces, survivors })
-            })()
+                Ok(LayerThin { pieces, survivors })
+            })
             .map_err(|e| format!("{e:#}"));
-            Arc::clone(
-                design
-                    .thin_copper
-                    .lock()
-                    .unwrap()
-                    .entry(key)
-                    .or_insert_with(|| Arc::new(res)),
-            )
-        }
-    };
+        Arc::clone(
+            design
+                .thin_copper
+                .lock()
+                .unwrap()
+                .entry(key)
+                .or_insert_with(|| Arc::new(res)),
+        )
+    });
     entry
         .as_ref()
         .as_ref()
