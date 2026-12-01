@@ -8,6 +8,11 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+### Fixed
+
+- `io(NotConnected(), optional=True)` declares an io that stays not connected when omitted, instead of failing with "requires a Net or interface type, got Net".
+- The `io()` `default=` deprecation warning has kind `deprecated.io_default`, so `-S` suppresses it, and `pcb fix` rewrites `io(T, default=V)` to `io(V)` when `V` is `NotConnected()` or a `T(...)` constructor.
+
 ## [0.4.107] - 2026-11-30
 
 ### Added

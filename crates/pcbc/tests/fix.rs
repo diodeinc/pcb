@@ -10,6 +10,7 @@ kept = config("kept", str, default = "")  # suppress: style.redundant_name
 # A net named by its assignment is not the same net as one named outright.
 A = io("A", Net)
 B = Net("B")
+C = io(NotConnected(), optional = True)
 
 Component(
     name = "U1",
@@ -55,7 +56,8 @@ fn fix_applies_what_build_points_to() {
         .replacen("(type background)", "(type solid)", 1)
         .replacen("(at -5.08 0 0)", "(at -5.08 -0.0 0)", 1);
     let fixed = SYMBOL.replacen("(type background)", "(type outline)", 1);
-    // What the prelude already loads and what an assignment already names.
+    // What the prelude already loads, what an assignment already names, and
+    // an io default that its template says.
     let wordy = BOARD_ZEN
         .replacen(
             "load(",
@@ -63,7 +65,12 @@ fn fix_applies_what_build_points_to() {
             1,
         )
         .replacen("\"Uart\")", "\"Uart\", \"Net\")", 1)
-        .replacen("config(str", "config(\"value\", str", 1);
+        .replacen("config(str", "config(\"value\", str", 1)
+        .replacen(
+            "io(NotConnected(), optional = True)",
+            "io(Net, optional = True, default = NotConnected())",
+            1,
+        );
 
     let mut sandbox = Sandbox::new().with_workspace();
     sandbox
@@ -76,7 +83,7 @@ fn fix_applies_what_build_points_to() {
     let build = sandbox.snapshot_run("pcbc", ["build", "board.zen"]);
     assert!(build.contains("Exit Code: 1"), "{build}");
     assert!(build.contains("`pcb fix` does this"), "{build}");
-    assert!(build.contains("4 fixable with `pcb fix`"), "{build}");
+    assert!(build.contains("5 fixable with `pcb fix`"), "{build}");
 
     let diff = sandbox.snapshot_run("pcbc", ["fix", "--diff"]);
     assert!(

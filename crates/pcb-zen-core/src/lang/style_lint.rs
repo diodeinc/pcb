@@ -3,11 +3,12 @@ use std::path::Path;
 
 use pcb_sexpr::{Span, edit::Edit};
 use starlark::codemap::ResolvedSpan;
+use starlark::errors::EvalSeverity;
 use starlark::syntax::{
     AstModule,
     ast::{
-        ArgumentP, AssignTargetP, AstExpr, AstLiteral, AstNoPayload, AstStmt, ExprP, LoadArgP,
-        StmtP,
+        ArgumentP, AssignTargetP, AstArgument, AstExpr, AstLiteral, AstNoPayload, AstStmt, ExprP,
+        LoadArgP, StmtP,
     },
 };
 use starlark_syntax::syntax::{
@@ -127,10 +128,13 @@ pub(crate) fn ast_style_lints(ast: &AstModule, fixable: bool) -> Vec<Diagnostic>
     linter.diagnostics
 }
 
+const IO_DEFAULT_DEPRECATED: &str = "deprecated.io_default";
+
+/// Whether `diagnostic` came from [`ast_style_lints`], so it is about the source, not one instance.
 pub(crate) fn is_ast_style_diagnostic(diagnostic: &Diagnostic) -> bool {
     diagnostic
         .downcast_error_ref::<crate::lang::error::CategorizedDiagnostic>()
-        .is_some_and(|c| c.kind.starts_with("style."))
+        .is_some_and(|c| c.kind.starts_with("style.") || c.kind == IO_DEFAULT_DEPRECATED)
 }
 
 struct StyleLinter<'a> {
@@ -183,15 +187,107 @@ impl StyleLinter<'_> {
     }
 
     fn lint_expr(&mut self, expr: &AstExpr) {
-        if let Some(call) = DirectStyleCall::classify(&expr.node, &self.interface_names)
+        let call = DirectStyleCall::classify(&expr.node, &self.interface_names);
+        if let Some(call) = call
             && let Some((arg, explicit_name)) = first_positional_string_arg(&expr.node)
         {
             let span = self.ast.codemap().file_span(arg.span).resolve_span();
             self.diagnostics
                 .extend(call.explicit_name_diagnostic(explicit_name, span, self.path));
         }
+        // Only workspace code can act on a deprecation; packages such as stdlib forward `default=`.
+        if self.fixable
+            && let Some(DirectStyleCall::Io) = call
+            && let ExprP::Call(_, call_args) = &expr.node
+        {
+            self.lint_io_default(&call_args.args);
+        }
         expr.visit_expr(|child| self.lint_expr(child));
     }
+
+    /// `io(T, default=V)` is the deprecated spelling of `io(V)`.
+    fn lint_io_default(&mut self, args: &[AstArgument]) {
+        let Some((index, value)) = args
+            .iter()
+            .enumerate()
+            .find_map(|(i, arg)| match &arg.node {
+                ArgumentP::Named(name, value) if name.node == "default" => Some((i, value)),
+                _ => None,
+            })
+        else {
+            return;
+        };
+        if matches!(&value.node, ExprP::Identifier(id) if id.node.ident == "None") {
+            return;
+        }
+        let span = self
+            .ast
+            .codemap()
+            .file_span(args[index].span)
+            .resolve_span();
+        let diag = Diagnostic::categorized(
+            &self.path.to_string_lossy(),
+            "io() parameter `default` is deprecated; pass the default as the template, `io(default)`",
+            IO_DEFAULT_DEPRECATED,
+            EvalSeverity::Warning,
+        )
+        .with_span(Some(span));
+        self.diagnostics
+            .push(diag.with_fix(io_default_fix(self.ast, args, index, value)));
+    }
+}
+
+/// Edits rewriting `io(T, default=V)` to `io(V)` when `V` is `NotConnected(...)`
+/// or a `T(...)` constructor, so the template declares the same io.
+fn io_default_fix(
+    ast: &AstModule,
+    args: &[AstArgument],
+    index: usize,
+    value: &AstExpr,
+) -> Vec<Edit> {
+    let source = ast.codemap().source();
+    let text = |span: starlark::codemap::Span| {
+        &source[span.begin().get() as usize..span.end().get() as usize]
+    };
+    let positionals: Vec<&AstExpr> = args
+        .iter()
+        .filter_map(|arg| match &arg.node {
+            ArgumentP::Positional(e) => Some(e),
+            _ => None,
+        })
+        .collect();
+    let typ = match positionals.as_slice() {
+        [name, typ, ..] if matches!(name.node, ExprP::Literal(AstLiteral::String(_))) => typ,
+        [typ, ..] => typ,
+        [] => return Vec::new(),
+    };
+    let ExprP::Call(callee, _) = &value.node else {
+        return Vec::new();
+    };
+    let callee = text(callee.span);
+    if callee != "NotConnected" && callee != text(typ.span) {
+        return Vec::new();
+    }
+
+    // `default=` follows the type, so deleting from the end of the argument before it
+    // takes its separator and keeps the layout of the arguments around it.
+    let deletion = Span::new(
+        args[index - 1].span.end().get() as usize,
+        args[index].span.end().get() as usize,
+    );
+    if source[deletion.start..deletion.end].contains('#') {
+        return Vec::new();
+    }
+    vec![
+        Edit {
+            span: Span::new(
+                typ.span.begin().get() as usize,
+                typ.span.end().get() as usize,
+            ),
+            text: text(value.span).to_owned(),
+        },
+        Edit::delete(deletion),
+    ]
 }
 
 fn first_positional_string_arg(expr: &ExprP<AstNoPayload>) -> Option<(&AstExpr, &str)> {
