@@ -104,8 +104,49 @@ fn parse_symbol_and_units(raw: &str) -> Result<(SymbolDefinition, Vec<u32>)> {
     Ok((def, units))
 }
 
+fn scan_unit_indices(raw: &str) -> Option<Vec<u32>> {
+    let trimmed = raw.trim_start();
+    if !trimmed.starts_with('(')
+        || pcb_sexpr::scan::head(trimmed, 0) != "symbol"
+        || pcb_sexpr::scan::malformed(trimmed).is_some()
+    {
+        return None;
+    }
+    let mut units = BTreeSet::new();
+    for child in pcb_sexpr::scan::children(trimmed) {
+        if pcb_sexpr::scan::head(trimmed, child.start) != "symbol" {
+            continue;
+        }
+        let rest = trimmed[child.start + 1 + "symbol".len()..child.end - 1].trim_start();
+        let name = if let Some(q) = rest.strip_prefix('"') {
+            let end = q.find('"')?;
+            if q[..end].contains('\\') {
+                return None;
+            }
+            &q[..end]
+        } else {
+            let end = rest
+                .find(|c: char| c.is_ascii_whitespace() || matches!(c, '(' | ')'))
+                .unwrap_or(rest.len());
+            &rest[..end]
+        };
+        let (unit, _) = symbol::section_unit_style(name).ok()?;
+        if unit > 0 {
+            units.insert(unit);
+        }
+    }
+    Some(if units.is_empty() {
+        vec![1]
+    } else {
+        units.into_iter().collect()
+    })
+}
+
 pub(crate) fn component_slot_keys(netlist: &Schematic) -> Result<Vec<SymbolSlotKey>> {
-    let (items, parsed) = parse_unique_raws(netlist, |raw| Ok(parse_symbol_and_units(raw)?.1))?;
+    let (items, parsed) = parse_unique_raws(netlist, |raw| match scan_unit_indices(raw) {
+        Some(units) => Ok(units),
+        None => Ok(parse_symbol_and_units(raw)?.1),
+    })?;
     let mut slots = Vec::with_capacity(items.len());
     for (path, idx) in items {
         for &unit in idx.map_or(&[1][..], |i| &parsed[i]) {

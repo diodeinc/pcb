@@ -46,7 +46,7 @@ use crate::{
         file::file_globals,
         footprint::validate_footprints,
         interface::interface_globals,
-        module::{ModulePath, ModuleValue, PositionMap, module_globals, parse_positions},
+        module::{LazyPositions, ModulePath, ModuleValue, module_globals},
         path::format_relative_path_as_package_uri,
         spice_model::{CachedSpiceModel, model_globals},
         style_lint::{ast_style_lints, is_ast_style_diagnostic},
@@ -64,11 +64,18 @@ pub use super::evaluator_ext::EvalContextRef;
 const PRELUDE: &[(&str, &[&str])] = &[
     ("@stdlib/io.zen", &["io", "input", "output"]),
     (
-        "@stdlib/interfaces.zen",
+        "@stdlib/nets.zen",
         &["Net", "Power", "Ground", "NotConnected"],
     ),
     ("@stdlib/properties.zen", &["Project", "Layout", "Part"]),
-    ("@stdlib/board_config.zen", &["Board"]),
+    ("@stdlib/board.zen", &["Board"]),
+];
+
+const PRELUDE_FALLBACKS: &[Option<&str>] = &[
+    None,
+    Some("@stdlib/interfaces.zen"),
+    None,
+    Some("@stdlib/board_config.zen"),
 ];
 
 fn canonical_or_self(path: &Path, fp: &dyn FileProvider) -> PathBuf {
@@ -77,19 +84,6 @@ fn canonical_or_self(path: &Path, fp: &dyn FileProvider) -> PathBuf {
 
 fn path_starts_with_canonical(path: &Path, prefix: &Path, fp: &dyn FileProvider) -> bool {
     canonical_or_self(path, fp).starts_with(canonical_or_self(prefix, fp))
-}
-
-fn is_stdlib_source_path(path: &Path, config: &EvalContextConfig) -> bool {
-    let fp = config.file_provider.as_ref();
-    path_starts_with_canonical(
-        path,
-        &config.resolution.workspace_info.workspace_stdlib_dir(),
-        fp,
-    ) || path_starts_with_canonical(
-        path,
-        &config.resolution.workspace_info.root.join("stdlib"),
-        fp,
-    )
 }
 
 fn explicit_prelude_load_diagnostics(
@@ -103,7 +97,14 @@ fn explicit_prelude_load_diagnostics(
     else {
         return Vec::new();
     };
-    if is_stdlib_source_path(source_path, config) {
+
+    let top_level = top_level_stmts(ast.statement());
+    let has_candidate_load = top_level.iter().any(|stmt| {
+        matches!(stmt.node, StmtP::Load(ref load) if load.args.iter().any(|arg| {
+            PRELUDE.iter().any(|(_, syms)| syms.contains(&arg.their.node.as_str()))
+        }))
+    });
+    if !has_candidate_load {
         return Vec::new();
     }
 
@@ -111,11 +112,16 @@ fn explicit_prelude_load_diagnostics(
     let prelude_modules: Vec<_> = config
         .prelude()
         .iter()
-        .filter_map(|(m, syms)| {
-            config
-                .resolve_path(m, source_path)
-                .ok()
-                .map(|p| (canonical_or_self(&p, fp), *syms))
+        .enumerate()
+        .flat_map(|(i, (m, syms))| {
+            std::iter::once(*m)
+                .chain(PRELUDE_FALLBACKS[i])
+                .filter_map(|path| {
+                    config
+                        .resolve_path(path, source_path)
+                        .ok()
+                        .map(|p| (canonical_or_self(&p, fp), *syms))
+                })
         })
         .collect();
 
@@ -123,10 +129,17 @@ fn explicit_prelude_load_diagnostics(
     let source = ast.codemap().source();
     let mut diagnostics = Vec::new();
 
-    for stmt in top_level_stmts(ast.statement()) {
+    for stmt in top_level {
         let StmtP::Load(load) = &stmt.node else {
             continue;
         };
+        if !load.args.iter().any(|arg| {
+            PRELUDE
+                .iter()
+                .any(|(_, syms)| syms.contains(&arg.their.node.as_str()))
+        }) {
+            continue;
+        }
         let Ok(load_path) = config.resolve_path(&load.module.node, source_path) else {
             continue;
         };
@@ -238,7 +251,7 @@ pub(crate) type SpiceCacheKey = (PathBuf, String);
 
 pub(crate) struct ParsedSource {
     pub(crate) ast: Arc<AstModule>,
-    pub(crate) positions: Arc<PositionMap>,
+    pub(crate) positions: Arc<LazyPositions>,
     pub(crate) binding_diagnostics: Vec<Diagnostic>,
     pub(crate) style_lints: Vec<Diagnostic>,
     pub(crate) prelude_load_diagnostics: Option<Vec<Diagnostic>>,
@@ -363,14 +376,35 @@ impl EvalOutput {
         validate_footprints(&self.module_tree(), &self.resolution, fp)
     }
     pub fn check_symbols(&self, fp: &dyn FileProvider) -> Vec<Diagnostic> {
-        check_symbols(&self.module_tree(), &self.resolution, fp)
+        check_symbols(&self.module_tree(), &self.resolution, fp, None)
+    }
+    pub fn check_symbols_with_caches(
+        &self,
+        fp: &dyn FileProvider,
+        caches: &EvalCaches,
+    ) -> Vec<Diagnostic> {
+        check_symbols(&self.module_tree(), &self.resolution, fp, Some(caches))
     }
     pub fn fix_symbols(&self, fp: &dyn FileProvider, fixed: &mut BTreeMap<PathBuf, String>) {
         fix_symbols(&self.module_tree(), &self.resolution, fp, fixed)
     }
 
+    pub fn component_count(&self) -> usize {
+        self.modules
+            .values()
+            .map(|m| frozen_context(m).module.components().count())
+            .sum()
+    }
+
     pub fn to_schematic_with_diagnostics(&self) -> WithDiagnostics<pcb_sch::Schematic> {
-        let mut result = ModuleConverter::new().build(&self.modules);
+        self.to_schematic_with_mode(crate::convert::SchematicBuildMode::Full)
+    }
+
+    pub fn to_schematic_with_mode(
+        &self,
+        mode: crate::convert::SchematicBuildMode,
+    ) -> WithDiagnostics<pcb_sch::Schematic> {
+        let mut result = ModuleConverter::new().build(&self.modules, mode);
         if let Some(ref mut schematic) = result.output {
             schematic.package_roots = self.resolution.package_roots();
             for inst in schematic
@@ -463,13 +497,22 @@ pub(crate) fn frozen_context(module: &FrozenModule) -> &FrozenContextValue<'_> {
 pub struct EvalCaches {
     pub(crate) source_cache: SingleFlightCache<PathBuf, Result<Arc<ParsedSource>, Box<Diagnostic>>>,
     load_cache: CacheMap<LoadCacheKey, CachedModule>,
-    stdlib_load_cache: CacheMap<LoadCacheKey, Result<CachedModule, Option<Box<Diagnostic>>>>,
+    stdlib_load_cache: SingleFlightCache<PathBuf, Result<CachedModule, Option<Box<Diagnostic>>>>,
+    direct_load_cache: CacheMap<(Option<String>, PathBuf, String), (PathBuf, CachedModule)>,
     resolve_cache: CacheMap<(Option<String>, PathBuf, String), PathBuf>,
     canonical_cache: CacheMap<PathBuf, PathBuf>,
+    pub(crate) file_cache: CacheMap<(Option<String>, PathBuf, String), String>,
+    pub(crate) direct_symbol_cache:
+        CacheMap<(Option<String>, PathBuf, String, Option<String>), SymbolValue>,
     stdlib_roots: OnceLock<(PathBuf, PathBuf)>,
     prelude_modules: [OnceLock<FrozenModule>; 4],
     pub(crate) symbol_cache: SingleFlightCache<SymbolCacheKey, Result<SymbolValue, String>>,
     pub(crate) spice_cache: CacheMap<SpiceCacheKey, CachedSpiceModel>,
+    pub(crate) footprint_pads_cache: CacheMap<PathBuf, Option<std::collections::BTreeSet<String>>>,
+    pub(crate) symbol_check_cache: CacheMap<
+        (PathBuf, String, Option<PathBuf>),
+        Vec<pcb_eda::kicad::symbol_check::SymbolIssue>,
+    >,
 }
 
 #[derive(Clone)]
@@ -894,7 +937,7 @@ impl EvalContext {
             .clone()
     }
 
-    fn canonical_path(&self, path: &Path) -> PathBuf {
+    pub(crate) fn canonical_path(&self, path: &Path) -> PathBuf {
         let key = path.to_path_buf();
         self.caches.canonical_cache.get(&key).unwrap_or_else(|| {
             let c = canonical_or_self(path, self.file_provider());
@@ -923,17 +966,21 @@ impl EvalContext {
     fn load_cache_key(&self, path: &Path) -> (LoadCacheKey, bool) {
         let canonical = self.canonical_path(path);
         let is_stdlib = self.is_stdlib_canonical(&canonical);
-        let scope = self
-            .config
-            .resolution
-            .load_cache_scope_key_for_file(&canonical, self.config.active_root_package.as_deref());
+        let scope = if is_stdlib {
+            None
+        } else {
+            self.config.resolution.load_cache_scope_key_for_file(
+                &canonical,
+                self.config.active_root_package.as_deref(),
+            )
+        };
         ((scope, canonical), is_stdlib)
     }
 
     fn get_cached_module(&self, path: &Path) -> Option<CachedModule> {
         let (key, is_stdlib) = self.load_cache_key(path);
         if is_stdlib {
-            self.caches.stdlib_load_cache.get(&key)?.ok()
+            self.caches.stdlib_load_cache.get_cloned(&key.1)?.ok()
         } else {
             self.caches.load_cache.get(&key)
         }
@@ -954,30 +1001,37 @@ impl EvalContext {
         }
         let caches = self.caches.clone();
         let (key, is_stdlib) = self.load_cache_key(canonical_path);
-        let result = self.eval_body_with_prelude(true);
-        if result.diagnostics.iter().any(Diagnostic::is_error) {
-            return None;
-        }
-        let module = result.output?.star_module().clone();
-        let warnings: Vec<Diagnostic> = result
-            .diagnostics
-            .iter()
-            .filter(|d| matches!(d.severity, EvalSeverity::Warning))
-            .cloned()
-            .collect();
-        let cached = CachedModule {
-            module: module.clone(),
-            warnings: warnings.clone(),
+        let run = || {
+            let result = self.eval_body_with_prelude(true);
+            if result.diagnostics.iter().any(Diagnostic::is_error) {
+                return Err(None);
+            }
+            let Some(output) = result.output else {
+                return Err(None);
+            };
+            let warnings: Vec<Diagnostic> = result
+                .diagnostics
+                .iter()
+                .filter(|d| matches!(d.severity, EvalSeverity::Warning))
+                .cloned()
+                .collect();
+            Ok(CachedModule {
+                module: output.star_module().clone(),
+                warnings,
+            })
         };
-        if is_stdlib {
-            caches.stdlib_load_cache.insert(key, Ok(cached));
+        let cached = if is_stdlib {
+            let slot = caches.stdlib_load_cache.slot(key.1);
+            slot.get_or_init(run).clone().ok()?
         } else {
-            caches.load_cache.insert(key, cached);
-        }
-        Some((module, warnings))
+            let cached = run().ok()?;
+            caches.load_cache.insert(key, cached.clone());
+            cached
+        };
+        Some((cached.module, cached.warnings))
     }
 
-    fn initialize_context_value<'v>(&self, module: &Module<'v>, positions: Arc<PositionMap>) {
+    fn initialize_context_value<'v>(&self, module: &Module<'v>, positions: Arc<LazyPositions>) {
         let heap = module.heap();
         let ctx_val = heap
             .alloc(ContextValue::from_context_with_positions(self, positions))
@@ -1055,6 +1109,7 @@ impl EvalContext {
             .as_deref()
             .expect("source_path is set before eval");
         let canonical = self.canonical_path(source_path);
+        let is_stdlib = self.is_stdlib_canonical(&canonical);
         let build = |contents: String| -> Result<Arc<ParsedSource>, Box<Diagnostic>> {
             let ast = Arc::new(
                 self.parse_ast(
@@ -1065,10 +1120,21 @@ impl EvalContext {
                     Box::new(Diagnostic::from(EvalMessage::from_error(source_path, &err)))
                 })?,
             );
+            if is_stdlib {
+                return Ok(Arc::new(ParsedSource {
+                    positions: Arc::new(LazyPositions::default()),
+                    binding_diagnostics: Vec::new(),
+                    style_lints: Vec::new(),
+                    prelude_load_diagnostics: Some(Vec::new()),
+                    prelude_mask: 0,
+                    needs_static_typechecking: false,
+                    ast,
+                }));
+            }
             let (prelude_mask, has_defs) = analyze_ast_usage(&ast);
             Ok(Arc::new(ParsedSource {
-                positions: Arc::new(parse_positions(&contents)),
-                binding_diagnostics: binding::check_bindings(&ast, source_path, &contents),
+                positions: Arc::new(LazyPositions::from_source(&contents)),
+                binding_diagnostics: binding::check_bindings(&ast, source_path),
                 style_lints: ast_style_lints(
                     &ast,
                     self.config.resolution.is_workspace_file(source_path),
@@ -1078,16 +1144,21 @@ impl EvalContext {
                     .inject_prelude
                     .then(|| explicit_prelude_load_diagnostics(&ast, &self.config)),
                 prelude_mask,
-                needs_static_typechecking: has_defs && !self.is_stdlib_canonical(&canonical),
+                needs_static_typechecking: has_defs,
                 ast,
             }))
         };
         let res = if let Some(contents) = &self.config.contents {
             build(contents.clone())
         } else {
+            let cache_key = if is_stdlib {
+                canonical
+            } else {
+                source_path.to_path_buf()
+            };
             self.caches
                 .source_cache
-                .slot(source_path.to_path_buf())
+                .slot(cache_key)
                 .get_or_init(|| {
                     let contents = self.file_provider().read_file(source_path).map_err(|err| {
                         Box::new(Diagnostic::from(anyhow!("Failed to read file: {err}")))
@@ -1113,10 +1184,21 @@ impl EvalContext {
         )
     )]
     pub fn eval(self) -> WithDiagnostics<EvalOutput> {
+        self.eval_with_root_hook(|_| ()).0
+    }
+
+    /// Evaluate the root module, invoke `on_root` once the root body completes,
+    /// then evaluate child modules in parallel.
+    pub fn eval_with_root_hook<R>(
+        self,
+        on_root: impl FnOnce(&EvalOutput) -> R,
+    ) -> (WithDiagnostics<EvalOutput>, Option<R>) {
         let config = self.config.clone();
         let caches = self.caches.clone();
         let mut result = self.eval_body();
+        let mut hook_result = None;
         if let Some(output) = &mut result.output {
+            hook_result = Some(on_root(output));
             let parent = output.star_module().clone();
             let pending: Vec<PendingChildInfo> = frozen_context(&parent)
                 .pending_children
@@ -1147,7 +1229,7 @@ impl EvalContext {
                 }
             }
         }
-        result
+        (result, hook_result)
     }
 
     fn eval_body(self) -> WithDiagnostics<EvalOutput> {
@@ -1308,9 +1390,21 @@ impl EvalContext {
         })
     }
 
+    fn cached_parsed_source(&self, source_path: &PathBuf) -> Option<Arc<ParsedSource>> {
+        self.caches
+            .source_cache
+            .get_cloned(source_path)
+            .or_else(|| {
+                self.caches
+                    .source_cache
+                    .get_cloned(&self.canonical_path(source_path))
+            })
+            .and_then(Result::ok)
+    }
+
     pub fn get_codemap(&self) -> Option<starlark::codemap::CodeMap> {
         let source_path = self.config.source_path.as_ref()?;
-        if let Some(Ok(cached)) = self.caches.source_cache.get_cloned(source_path) {
+        if let Some(cached) = self.cached_parsed_source(source_path) {
             return Some(cached.ast.codemap().clone());
         }
         let contents = self.config.contents.as_ref()?;
@@ -1322,9 +1416,9 @@ impl EvalContext {
 
     pub fn resolve_load_span(&self, path: &str) -> Option<ResolvedSpan> {
         let source_path = self.config.source_path.as_ref()?;
-        let ast = match self.caches.source_cache.get_cloned(source_path) {
-            Some(Ok(s)) => s.ast.clone(),
-            _ => Arc::new(
+        let ast = match self.cached_parsed_source(source_path) {
+            Some(s) => s.ast.clone(),
+            None => Arc::new(
                 self.parse_ast(
                     &source_path.to_string_lossy(),
                     self.config.contents.as_ref()?.clone(),
@@ -1384,16 +1478,67 @@ impl EvalContext {
         let diags_before = self.load_diagnostics.borrow().len();
         let caches = &self.caches;
         let config = &self.config;
+        #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+        let warm_stdlib = |path: &str| {
+            let ctx = Self::from_caches_and_config(caches.clone(), config.clone());
+            let _ = ctx.resolve_and_eval_module(path, None);
+        };
         let load_one = |&i: &usize| {
-            let (module_path, symbols) = prelude[i];
+            let (primary, symbols) = prelude[i];
+            let module_path = match PRELUDE_FALLBACKS[i] {
+                Some(fallback)
+                    if config
+                        .source_path
+                        .as_deref()
+                        .and_then(|s| config.resolve_path(primary, s).ok())
+                        .is_none() =>
+                {
+                    fallback
+                }
+                _ => primary,
+            };
             let ctx = Self::from_caches_and_config(caches.clone(), config.clone());
             let res = ctx.resolve_and_eval_module(module_path, None);
             (i, module_path, symbols, res, ctx.take_load_diagnostics())
         };
         #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
         let loaded: Vec<_> = if missing.len() > 1 {
-            let _ = Self::build_globals();
-            missing.par_iter().map(load_one).collect()
+            if missing.contains(&3) {
+                let has_nets = missing.contains(&1);
+                let has_io = missing.contains(&0);
+                let has_props = missing.contains(&2);
+                let (nets_res, (io_res, board_res)) = rayon::join(
+                    || {
+                        warm_stdlib("@stdlib/units.zen");
+                        has_nets.then(|| load_one(&1))
+                    },
+                    || {
+                        rayon::join(
+                            || has_io.then(|| load_one(&0)),
+                            || {
+                                let mut out = Vec::with_capacity(2);
+                                if has_props {
+                                    out.push(load_one(&2));
+                                } else {
+                                    warm_stdlib("@stdlib/properties.zen");
+                                }
+                                out.push(load_one(&3));
+                                out
+                            },
+                        )
+                    },
+                );
+                let mut out = board_res;
+                if let Some(r) = nets_res {
+                    out.push(r);
+                }
+                if let Some(r) = io_res {
+                    out.push(r);
+                }
+                out
+            } else {
+                missing.par_iter().map(load_one).collect()
+            }
         } else {
             missing.iter().map(load_one).collect()
         };
@@ -1444,6 +1589,25 @@ impl EvalContext {
             )));
         };
 
+        let direct_key = (
+            self.config.active_root_package.clone(),
+            current_file.to_path_buf(),
+            path.to_string(),
+        );
+        if let Some((canonical_target, cached)) = self.caches.direct_load_cache.get(&direct_key)
+            && !self.config.load_chain.contains(&canonical_target)
+        {
+            if !cached.warnings.is_empty() {
+                self.add_cached_load_warnings(
+                    path,
+                    current_file,
+                    span.or_else(|| self.resolve_load_span(path)),
+                    &cached.warnings,
+                );
+            }
+            return Ok(cached.module);
+        }
+
         let canonical_path = self.resolve_path_cached(path, current_file)?;
         let (cache_key, is_stdlib) = self.load_cache_key(&canonical_path);
         if self.config.load_chain.iter().any(|p| {
@@ -1485,11 +1649,10 @@ impl EvalContext {
             .into()),
         };
 
-        if is_stdlib {
-            if let Some(loaded) = self.caches.stdlib_load_cache.get(&cache_key) {
-                return finish_loaded(loaded);
-            }
-        } else if let Some(cached) = self.caches.load_cache.get(&cache_key) {
+        if !is_stdlib && let Some(cached) = self.caches.load_cache.get(&cache_key) {
+            self.caches
+                .direct_load_cache
+                .insert(direct_key, (cache_key.1.clone(), cached.clone()));
             return finish_loaded(Ok(cached));
         }
 
@@ -1529,13 +1692,22 @@ impl EvalContext {
             }
         };
 
-        let loaded = eval_uncached();
-        if is_stdlib {
+        let loaded = if is_stdlib {
+            let slot = self.caches.stdlib_load_cache.slot(cache_key.1.clone());
+            slot.get_or_init(eval_uncached).clone()
+        } else {
+            let loaded = eval_uncached();
+            if let Ok(ref cached) = loaded {
+                self.caches
+                    .load_cache
+                    .insert(cache_key.clone(), cached.clone());
+            }
+            loaded
+        };
+        if let Ok(ref cached) = loaded {
             self.caches
-                .stdlib_load_cache
-                .insert(cache_key, loaded.clone());
-        } else if let Ok(ref cached) = loaded {
-            self.caches.load_cache.insert(cache_key, cached.clone());
+                .direct_load_cache
+                .insert(direct_key, (cache_key.1, cached.clone()));
         }
         finish_loaded(loaded)
     }

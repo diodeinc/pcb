@@ -30,7 +30,7 @@ pub struct KicadSymbol {
     pub(super) description: Option<String>,
     pub(super) distributors: HashMap<String, Part>,
     pub(super) properties: HashMap<String, String>,
-    pub(super) raw_sexp: Option<Sexpr>,
+    pub(super) raw_sexp: Option<std::sync::Arc<Sexpr>>,
 }
 
 impl KicadSymbol {
@@ -43,7 +43,7 @@ impl KicadSymbol {
     }
 
     pub fn raw_sexp(&self) -> Option<&Sexpr> {
-        self.raw_sexp.as_ref()
+        self.raw_sexp.as_deref()
     }
 
     pub fn pins(&self) -> &[KicadPin] {
@@ -166,7 +166,7 @@ impl FromStr for KicadSymbol {
             _ => return Err(anyhow::anyhow!("Invalid S-expression format")),
         };
 
-        parse_symbol(&symbol_sexp)
+        parse_symbol(std::sync::Arc::new(symbol_sexp))
     }
 }
 
@@ -177,7 +177,7 @@ impl KicadSymbol {
     }
 }
 
-pub(super) fn parse_symbol(node: &Sexpr) -> Result<KicadSymbol> {
+pub(super) fn parse_symbol(node: std::sync::Arc<Sexpr>) -> Result<KicadSymbol> {
     let symbol_data = node
         .as_list()
         .ok_or(anyhow::anyhow!("Expected symbol S-expression list"))?;
@@ -192,7 +192,7 @@ pub(super) fn parse_symbol(node: &Sexpr) -> Result<KicadSymbol> {
 
     let mut symbol = KicadSymbol {
         name,
-        raw_sexp: Some(node.clone()),
+        raw_sexp: Some(std::sync::Arc::clone(&node)),
         in_bom: true, // KiCad default; overridden by explicit (in_bom no)
         ..Default::default()
     };

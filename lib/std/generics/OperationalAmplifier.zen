@@ -1,7 +1,7 @@
 load("../io.zen", "io")
 load("../interfaces.zen", "Opamp", "Power")
 load("../units.zen", "Frequency", "Resistance", "Voltage")
-load("../utils.zen", "format_value")
+load("_tables.zen", "format_value")
 
 warn("generics/OperationalAmplifier.zen is deprecated.", kind="deprecated")
 

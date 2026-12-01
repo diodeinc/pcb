@@ -41,6 +41,15 @@ pub(crate) fn file_globals(builder: &mut GlobalsBuilder) {
             .get_source_path()
             .ok_or_else(|| anyhow::anyhow!("No source path available"))?;
 
+        let cache_key = (
+            eval_context.get_config().active_root_package.clone(),
+            current_file.to_path_buf(),
+            path.to_owned(),
+        );
+        if let Some(cached) = eval_context.caches().file_cache.get(&cache_key) {
+            return Ok(eval.heap().alloc(cached).to_value());
+        }
+
         let resolution = eval_context.resolution();
 
         let resolved_path = eval_context
@@ -48,6 +57,10 @@ pub(crate) fn file_globals(builder: &mut GlobalsBuilder) {
             .map_err(|e| anyhow::anyhow!("Failed to resolve file path '{}': {}", path, e))?;
 
         let stable_str = stable_path_string(resolution, &resolved_path);
+        eval_context
+            .caches()
+            .file_cache
+            .insert(cache_key, stable_str.clone());
 
         Ok(eval.heap().alloc(stable_str).to_value())
     }

@@ -7,6 +7,7 @@ use starlark::codemap::{CodeMap, Span};
 use starlark::errors::EvalSeverity;
 use starlark::syntax::AstModule;
 use starlark_syntax::syntax::ast::{AssignP, AstAssignTarget, AstStmt, Stmt};
+use starlark_syntax::syntax::module::AstModuleFields;
 
 use crate::{Diagnostic, DiagnosticReference};
 
@@ -15,19 +16,19 @@ pub const BINDING_REBIND: &str = "binding.rebind";
 
 struct BindingChecker<'a> {
     path: &'a Path,
-    codemap: CodeMap,
+    codemap: &'a CodeMap,
     diagnostics: Vec<Diagnostic>,
 }
 
 #[derive(Clone, Default)]
-struct ScopeState {
+struct ScopeState<'a> {
     /// Names that are bound on at least one path reaching the current point.
-    maybe_bound: HashMap<String, Span>,
+    maybe_bound: HashMap<&'a str, Span>,
 }
 
-impl ScopeState {
-    fn bind(&mut self, name: &str, span: Span) {
-        self.maybe_bound.insert(name.to_owned(), span);
+impl<'a> ScopeState<'a> {
+    fn bind(&mut self, name: &'a str, span: Span) {
+        self.maybe_bound.insert(name, span);
     }
 
     fn merge(lhs: Self, rhs: Self) -> Self {
@@ -39,20 +40,20 @@ impl ScopeState {
 }
 
 impl<'a> BindingChecker<'a> {
-    fn new(path: &'a Path, contents: &str) -> Self {
+    fn new(path: &'a Path, codemap: &'a CodeMap) -> Self {
         Self {
             path,
-            codemap: CodeMap::new(path.to_string_lossy().to_string(), contents.to_owned()),
+            codemap,
             diagnostics: Vec::new(),
         }
     }
 
-    fn check(mut self, ast: &AstModule) -> Vec<Diagnostic> {
+    fn check(mut self, ast: &'a AstModule) -> Vec<Diagnostic> {
         self.visit_stmt(ast.statement(), ScopeState::default());
         self.diagnostics
     }
 
-    fn bind_name(&mut self, state: &mut ScopeState, name: &str, span: Span) {
+    fn bind_name(&mut self, state: &mut ScopeState<'a>, name: &'a str, span: Span) {
         // `_` is conventionally used as a discard target, so repeated uses should
         // not participate in same-scope rebinding diagnostics.
         if name == "_" {
@@ -81,11 +82,11 @@ impl<'a> BindingChecker<'a> {
         state.bind(name, span);
     }
 
-    fn visit_lvalue(&mut self, state: &mut ScopeState, target: &AstAssignTarget) {
+    fn visit_lvalue(&mut self, state: &mut ScopeState<'a>, target: &'a AstAssignTarget) {
         target.visit_lvalue(|ident| self.bind_name(state, ident.ident.as_str(), ident.span));
     }
 
-    fn visit_stmt(&mut self, stmt: &AstStmt, mut state: ScopeState) -> ScopeState {
+    fn visit_stmt(&mut self, stmt: &'a AstStmt, mut state: ScopeState<'a>) -> ScopeState<'a> {
         match &**stmt {
             Stmt::Statements(stmts) => {
                 for stmt in stmts {
@@ -118,8 +119,8 @@ impl<'a> BindingChecker<'a> {
     }
 }
 
-pub fn check_bindings(ast: &AstModule, path: &Path, contents: &str) -> Vec<Diagnostic> {
-    BindingChecker::new(path, contents).check(ast)
+pub fn check_bindings(ast: &AstModule, path: &Path) -> Vec<Diagnostic> {
+    BindingChecker::new(path, ast.codemap()).check(ast)
 }
 
 #[cfg(test)]
@@ -167,7 +168,7 @@ mod tests {
             )
             .unwrap_or_else(|err| panic!("failed to parse {}: {err}", path.display()));
 
-            let diagnostics = check_bindings(&ast, &path, &contents);
+            let diagnostics = check_bindings(&ast, &path);
             for diagnostic in diagnostics {
                 let Some(kind) = diagnostic
                     .source_error

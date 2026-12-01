@@ -175,13 +175,9 @@ mod refdes_alloc {
     }
 
     pub(super) fn extract_hint_number(
-        instance_path: &[Symbol],
+        prefix_path: &[Symbol],
         component_prefix: &str,
     ) -> Option<u32> {
-        // Hints are allowed in any non-leaf segment of the path.
-        let (leaf, prefix_path) = instance_path.split_last()?;
-        let _ = leaf;
-
         let mut matching = prefix_path
             .iter()
             .filter_map(|part| parse_hint(part))
@@ -820,141 +816,127 @@ impl Schematic {
     ///    and an incrementing counter
     ///
     /// Returns a map from InstanceRef to the assigned reference designator.
-    pub fn assign_reference_designators(&mut self) -> HashMap<InstanceRef, String> {
-        struct ComponentForRefdes<'a> {
-            hier: String,
-            inst_ref: InstanceRef,
-            inst: &'a mut Instance,
-        }
-
-        // Collect components and cache their hierarchical name for deterministic ordering.
-        // Use *natural* ordering so instance names like `R2` sort before `R10`.
-        let mut components: Vec<ComponentForRefdes<'_>> = self
+    /// Assigns deterministic reference designators for all component instances in place.
+    pub fn assign_reference_designators_in_place(&mut self) {
+        let mut components: Vec<(String, &InstanceRef, &mut Instance)> = self
             .instances
             .iter_mut()
             .filter_map(|(inst_ref, inst)| {
-                (inst.kind == InstanceKind::Component).then_some(ComponentForRefdes {
-                    hier: inst_ref.instance_path.join("."),
-                    inst_ref: inst_ref.clone(),
-                    inst,
-                })
+                (inst.kind == InstanceKind::Component)
+                    .then(|| (inst_ref.instance_path.join("."), inst_ref, inst))
             })
             .collect();
 
-        components.sort_by(|a, b| natord::compare(&a.hier, &b.hier));
-
-        // Opportunistic heuristic:
-        // If any non-leaf segment of the hierarchical instance path looks like a valid refdes
-        // (e.g. `foo.R22.part`) and matches the component's prefix, honor it when safe.
-        //
-        // Safety rules:
-        // - Only accept 1-3 uppercase letters + 1-4 digits, no leading zeros.
-        // - Require the hint prefix to match the component's prefix.
-        // - If multiple components hint the same refdes, drop those hints and auto-assign.
-        // - If a single component contains multiple matching hints, treat it as ambiguous.
+        components.sort_by(|a, b| natord::compare(&a.0, &b.0));
 
         let prefixes: Vec<String> = components
             .iter()
-            .map(|component| get_component_prefix(component.inst))
+            .map(|(_, _, inst)| get_component_prefix(inst))
             .collect();
-
-        let mut used_numbers_by_prefix: HashMap<String, std::collections::HashSet<u32>> =
-            HashMap::new();
-
-        // Preserve any pre-assigned reference designators on component instances, as long as they
-        // look valid and match the component's prefix. Conflicts are dropped and reassigned.
-        let fixed_numbers: Vec<Option<u32>> = components
+        let items: Vec<(&[String], &str, Option<&str>)> = components
             .iter()
-            .enumerate()
-            .map(|(i, component)| {
-                let refdes = component.inst.reference_designator.as_deref()?;
-                let parsed = refdes_alloc::parse_existing(refdes)?;
-                (parsed.prefix == prefixes[i]).then_some(parsed.number)
+            .zip(&prefixes)
+            .map(|((_, inst_ref, inst), prefix)| {
+                let prefix_path = inst_ref
+                    .instance_path
+                    .split_last()
+                    .map_or(&[][..], |(_, p)| p);
+                (
+                    prefix_path,
+                    prefix.as_str(),
+                    inst.reference_designator.as_deref(),
+                )
             })
             .collect();
-
-        let mut fixed_counts: HashMap<(String, u32), usize> = HashMap::new();
-        for (i, number) in fixed_numbers.iter().enumerate() {
-            let Some(number) = number else {
-                continue;
-            };
-            *fixed_counts
-                .entry((prefixes[i].clone(), *number))
-                .or_insert(0) += 1;
+        let assigned = assign_sorted_reference_designators(&items);
+        for ((_, _, inst), refdes) in components.into_iter().zip(assigned) {
+            inst.reference_designator = Some(refdes);
         }
+    }
 
-        let mut assigned_numbers: Vec<Option<u32>> = vec![None; components.len()];
-        for (i, number) in fixed_numbers.into_iter().enumerate() {
-            let Some(number) = number else { continue };
-            let key = (prefixes[i].clone(), number);
-            if fixed_counts.get(&key).copied().unwrap_or(0) != 1 {
-                continue;
-            }
+    pub fn assign_reference_designators(&mut self) -> HashMap<InstanceRef, String> {
+        self.assign_reference_designators_in_place();
+        self.instances
+            .iter()
+            .filter(|(_, inst)| inst.kind == InstanceKind::Component)
+            .map(|(inst_ref, inst)| {
+                (
+                    inst_ref.clone(),
+                    inst.reference_designator.clone().unwrap_or_default(),
+                )
+            })
+            .collect()
+    }
+
+    pub fn bom(&self) -> bom::Bom {
+        bom::Bom::from_schematic(self)
+    }
+}
+
+/// Assign deterministic reference designators for `(prefix_path, prefix, existing_refdes)` items
+/// already sorted by `natord::compare` on their dotted path.
+fn assign_sorted_reference_designators(items: &[(&[String], &str, Option<&str>)]) -> Vec<String> {
+    let mut used_numbers_by_prefix: HashMap<&str, std::collections::HashSet<u32>> = HashMap::new();
+    let fixed_numbers: Vec<Option<u32>> = items
+        .iter()
+        .map(|(_, prefix, existing)| {
+            let parsed = refdes_alloc::parse_existing((*existing)?)?;
+            (parsed.prefix == *prefix).then_some(parsed.number)
+        })
+        .collect();
+    let mut fixed_counts: HashMap<(&str, u32), usize> = HashMap::new();
+    for ((_, prefix, _), number) in items.iter().zip(&fixed_numbers) {
+        if let Some(&number) = number.as_ref() {
+            *fixed_counts.entry((*prefix, number)).or_insert(0) += 1;
+        }
+    }
+    let mut assigned_numbers: Vec<Option<u32>> = vec![None; items.len()];
+    for (i, ((_, prefix, _), number)) in items.iter().zip(fixed_numbers).enumerate() {
+        let Some(number) = number else { continue };
+        if fixed_counts.get(&(*prefix, number)).copied() == Some(1) {
             used_numbers_by_prefix
-                .entry(prefixes[i].clone())
+                .entry(*prefix)
                 .or_default()
                 .insert(number);
             assigned_numbers[i] = Some(number);
         }
-
-        // Opportunistically assign hints for components that didn't have a fixed refdes.
-        let hint_numbers: Vec<Option<u32>> = components
-            .iter()
-            .enumerate()
-            .map(|(i, component)| {
-                assigned_numbers[i].is_none().then_some(())?;
-                refdes_alloc::extract_hint_number(&component.inst_ref.instance_path, &prefixes[i])
-            })
-            .collect();
-
-        let mut hint_counts: HashMap<(String, u32), usize> = HashMap::new();
-        for (i, number) in hint_numbers.iter().enumerate() {
-            let Some(number) = number else {
-                continue;
-            };
-            let prefix = &prefixes[i];
-            let is_reserved = used_numbers_by_prefix
-                .get(prefix)
-                .is_some_and(|used| used.contains(number));
-            if is_reserved {
-                continue;
-            }
-            *hint_counts.entry((prefix.clone(), *number)).or_insert(0) += 1;
+    }
+    let hint_numbers: Vec<Option<u32>> = items
+        .iter()
+        .enumerate()
+        .map(|(i, (path, prefix, _))| {
+            assigned_numbers[i].is_none().then_some(())?;
+            refdes_alloc::extract_hint_number(path, prefix)
+        })
+        .collect();
+    let mut hint_counts: HashMap<(&str, u32), usize> = HashMap::new();
+    for ((_, prefix, _), number) in items.iter().zip(&hint_numbers) {
+        if let Some(&number) = number.as_ref()
+            && !used_numbers_by_prefix
+                .get(*prefix)
+                .is_some_and(|used| used.contains(&number))
+        {
+            *hint_counts.entry((*prefix, number)).or_insert(0) += 1;
         }
-
-        for (i, number) in hint_numbers.into_iter().enumerate() {
-            if assigned_numbers[i].is_some() {
-                continue;
-            }
-            let Some(number) = number else {
-                continue;
-            };
-
-            let prefix = prefixes[i].clone();
-            let used = used_numbers_by_prefix.entry(prefix.clone()).or_default();
-            if used.contains(&number) {
-                continue;
-            }
-
-            let count = hint_counts
-                .get(&(prefix.clone(), number))
-                .copied()
-                .unwrap_or(0);
-            if count == 1 {
-                used.insert(number);
-                assigned_numbers[i] = Some(number);
-            }
+    }
+    for (i, ((_, prefix, _), number)) in items.iter().zip(hint_numbers).enumerate() {
+        let Some(number) = number.filter(|_| assigned_numbers[i].is_none()) else {
+            continue;
+        };
+        let used = used_numbers_by_prefix.entry(*prefix).or_default();
+        if !used.contains(&number) && hint_counts.get(&(*prefix, number)).copied() == Some(1) {
+            used.insert(number);
+            assigned_numbers[i] = Some(number);
         }
-
-        let mut ref_map: HashMap<InstanceRef, String> = HashMap::new();
-
-        let mut next_number_by_prefix: HashMap<String, u32> = HashMap::new();
-
-        for (i, component) in components.into_iter().enumerate() {
-            let prefix = prefixes[i].clone();
-            let number = assigned_numbers[i].unwrap_or_else(|| {
-                let used = used_numbers_by_prefix.entry(prefix.clone()).or_default();
-                let next = next_number_by_prefix.entry(prefix.clone()).or_insert(1);
+    }
+    let mut next_number_by_prefix: HashMap<&str, u32> = HashMap::new();
+    items
+        .iter()
+        .zip(assigned_numbers)
+        .map(|((_, prefix, _), assigned)| {
+            let number = assigned.unwrap_or_else(|| {
+                let used = used_numbers_by_prefix.entry(*prefix).or_default();
+                let next = next_number_by_prefix.entry(*prefix).or_insert(1);
                 while used.contains(next) {
                     *next += 1;
                 }
@@ -963,18 +945,9 @@ impl Schematic {
                 *next += 1;
                 number
             });
-
-            let refdes = format!("{prefix}{number}");
-            component.inst.reference_designator = Some(refdes.clone());
-            ref_map.insert(component.inst_ref, refdes);
-        }
-
-        ref_map
-    }
-
-    pub fn bom(&self) -> bom::Bom {
-        bom::Bom::from_schematic(self)
-    }
+            format!("{prefix}{number}")
+        })
+        .collect()
 }
 
 /// Extract a prefix string for a component.

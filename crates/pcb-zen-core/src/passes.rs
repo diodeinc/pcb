@@ -81,28 +81,40 @@ pub struct AggregatePass;
 
 impl DiagnosticsPass for AggregatePass {
     fn apply(&self, diagnostics: &mut Diagnostics) {
-        let mut result: Vec<Diagnostic> = Vec::new();
-        for diagnostic in &diagnostics.diagnostics {
+        let mut result: Vec<Diagnostic> = Vec::with_capacity(diagnostics.diagnostics.len());
+        let mut seen: HashMap<_, usize> = HashMap::new();
+        let mut extra: HashMap<usize, Vec<Diagnostic>> = HashMap::new();
+
+        for diagnostic in std::mem::take(&mut diagnostics.diagnostics) {
             if !matches!(
                 diagnostic.severity,
                 EvalSeverity::Warning | EvalSeverity::Advice
             ) {
-                result.push(diagnostic.clone());
+                result.push(diagnostic);
                 continue;
             }
-            if let Some(existing) = result.iter_mut().find(|d| {
-                std::mem::discriminant(&d.severity) == std::mem::discriminant(&diagnostic.severity)
-                    && d.same_identity(diagnostic)
-            }) {
-                let mut suppressed = existing
-                    .downcast_error_ref::<SuppressedDiagnostics>()
-                    .map(|s| s.suppressed.clone())
-                    .unwrap_or_default();
-                suppressed.push(diagnostic.clone());
-                existing.source_error = Some(Arc::new(SuppressedDiagnostics { suppressed }.into()));
+            let inner = diagnostic.innermost();
+            let key = (
+                std::mem::discriminant(&diagnostic.severity),
+                std::mem::discriminant(&inner.severity),
+                inner.path.clone(),
+                inner.span,
+                inner.body.clone(),
+            );
+            if let Some(&idx) = seen.get(&key) {
+                extra.entry(idx).or_default().push(diagnostic);
             } else {
-                result.push(diagnostic.clone());
+                seen.insert(key, result.len());
+                result.push(diagnostic);
             }
+        }
+        for (idx, mut suppressed) in extra {
+            if let Some(existing) = result[idx].downcast_error_ref::<SuppressedDiagnostics>() {
+                let mut merged = existing.suppressed.clone();
+                merged.append(&mut suppressed);
+                suppressed = merged;
+            }
+            result[idx].source_error = Some(Arc::new(SuppressedDiagnostics { suppressed }.into()));
         }
         diagnostics.diagnostics = result;
     }
@@ -124,7 +136,7 @@ impl DiagnosticsPass for CommentSuppressPass {
     fn apply(&self, diagnostics: &mut Diagnostics) {
         let mut cache = self.source_cache.borrow_mut();
         for diag in &mut diagnostics.diagnostics {
-            if should_suppress_diagnostic(diag, &mut cache) {
+            if !diag.suppressed && should_suppress_diagnostic(diag, &mut cache) {
                 diag.suppressed = true;
             }
         }
@@ -133,21 +145,30 @@ impl DiagnosticsPass for CommentSuppressPass {
 
 #[derive(Default)]
 struct SourceCache {
-    files: HashMap<String, Vec<String>>,
+    files: HashMap<String, (String, Vec<usize>)>,
 }
 
 impl SourceCache {
-    fn get_line(&mut self, path: &str, line_number: usize) -> Option<&str> {
-        self.files
-            .entry(path.to_string())
-            .or_insert_with(|| {
-                std::fs::read_to_string(path)
-                    .ok()
-                    .map(|c| c.lines().map(String::from).collect())
-                    .unwrap_or_default()
-            })
-            .get(line_number)
-            .map(String::as_str)
+    fn get_lines(&mut self, path: &str, line: usize) -> (Option<&str>, Option<&str>) {
+        let (content, starts) = self.files.entry(path.to_string()).or_insert_with(|| {
+            let content = std::fs::read_to_string(path).unwrap_or_default();
+            let mut starts = vec![0];
+            for (i, b) in content.bytes().enumerate() {
+                if b == b'\n' {
+                    starts.push(i + 1);
+                }
+            }
+            (content, starts)
+        });
+        let slice = |idx: usize| -> Option<&str> {
+            let start = *starts.get(idx)?;
+            if start >= content.len() && idx > 0 {
+                return None;
+            }
+            let end = starts.get(idx + 1).copied().unwrap_or(content.len());
+            Some(content[start..end].trim_end_matches(['\r', '\n']))
+        };
+        (slice(line), line.checked_sub(1).and_then(slice))
     }
 }
 
@@ -182,9 +203,8 @@ fn check_span_for_suppression(
     path: &str,
     line: usize,
 ) -> bool {
-    let current = cache.get_line(path, line).map(str::to_owned);
-    let previous = line.checked_sub(1).and_then(|p| cache.get_line(path, p));
-    lines_suppress(diag, current.as_deref(), previous)
+    let (current, previous) = cache.get_lines(path, line);
+    lines_suppress(diag, current, previous)
 }
 
 pub(crate) fn source_suppresses(diagnostic: &Diagnostic, source: &str, line: usize) -> bool {
@@ -203,6 +223,9 @@ fn lines_suppress(diag: &Diagnostic, line: Option<&str>, previous: Option<&str>)
 }
 
 fn extract_suppress_patterns(line: &str) -> Option<Vec<&str>> {
+    if !line.contains('#') {
+        return None;
+    }
     let lower = line.to_lowercase();
     let (idx, len) = lower
         .find("# suppress:")

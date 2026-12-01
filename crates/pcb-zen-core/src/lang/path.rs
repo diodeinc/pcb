@@ -20,7 +20,7 @@ pub(crate) fn normalize_path_to_package_uri(path: &str, ctx: Option<&EvalContext
     let resolution = eval_ctx.resolution();
 
     if let Some(current_file) = eval_ctx.get_source_path()
-        && let Ok(resolved) = eval_ctx.get_config().resolve_path(path, current_file)
+        && let Ok(resolved) = eval_ctx.resolve_path_cached(path, current_file)
     {
         return resolution
             .format_package_uri(&resolved)

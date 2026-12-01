@@ -1,18 +1,78 @@
-use ariadne::{ColorGenerator, Label, Report, ReportKind, sources};
+use ariadne::{Cache, ColorGenerator, Label, Report, ReportKind, Source};
 use pcb_ui::prelude::*;
 use pcb_zen_core::diagnostics::{compact_diagnostic, diagnostic_headline, diagnostic_location};
 use starlark::errors::EvalSeverity;
 use std::collections::HashMap;
-use std::io::Write;
+use std::fmt;
+use std::io::{BufWriter, Write};
 use std::ops::Range;
 
 use crate::{Diagnostic, Diagnostics};
 
+struct CachedSource {
+    source: Source<String>,
+    line_starts: Vec<usize>,
+    char_len: usize,
+}
+
+impl CachedSource {
+    fn new(text: String) -> Self {
+        let mut line_starts = vec![0];
+        let mut char_len = 0;
+        for ch in text.chars() {
+            char_len += 1;
+            if ch == '\n' {
+                line_starts.push(char_len);
+            }
+        }
+        Self {
+            source: Source::from(text),
+            line_starts,
+            char_len,
+        }
+    }
+
+    fn compute_span(&self, msg: &Diagnostic) -> Option<Range<usize>> {
+        let span = msg.span.as_ref()?;
+        let start = *self.line_starts.get(span.begin.line)? + span.begin.column;
+        let end = *self.line_starts.get(span.end.line)? + span.end.column;
+        (start < end && end <= self.char_len).then_some(start..end)
+    }
+}
+
+#[derive(Default)]
+struct RenderSourceCache {
+    files: HashMap<String, CachedSource>,
+}
+
+impl RenderSourceCache {
+    fn get_or_load(&mut self, path: &str) -> &CachedSource {
+        if !self.files.contains_key(path) {
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            self.files.insert(path.to_owned(), CachedSource::new(text));
+        }
+        &self.files[path]
+    }
+}
+
+impl Cache<String> for RenderSourceCache {
+    type Storage = String;
+
+    fn fetch(&mut self, id: &String) -> Result<&Source<String>, impl fmt::Debug> {
+        Ok::<_, ()>(&self.get_or_load(id).source)
+    }
+
+    fn display<'a>(&self, id: &'a String) -> Option<impl fmt::Display + 'a> {
+        Some(id)
+    }
+}
+
 /// Render all diagnostics to a string for snapshot testing.
 pub fn render_diagnostics_to_string(diagnostics: &Diagnostics) -> String {
     let mut output = Vec::new();
+    let mut cache = RenderSourceCache::default();
     for diag in &diagnostics.diagnostics {
-        render_diagnostic_to_writer(diag, &mut output, false);
+        render_diagnostic_to_writer(diag, &mut cache, &mut output, false);
         writeln!(output).ok();
     }
     String::from_utf8(output).unwrap_or_default()
@@ -23,6 +83,9 @@ pub struct RenderPass;
 impl pcb_zen_core::DiagnosticsPass for RenderPass {
     fn apply(&self, diagnostics: &mut Diagnostics) {
         let (mut suppressed_errors, mut suppressed_warnings) = (0usize, 0usize);
+        let mut cache = RenderSourceCache::default();
+        let stderr = anstream::stderr();
+        let mut writer = BufWriter::new(stderr.lock());
         for diag in &diagnostics.diagnostics {
             if matches!(diag.severity, EvalSeverity::Advice) {
                 continue;
@@ -35,8 +98,8 @@ impl pcb_zen_core::DiagnosticsPass for RenderPass {
                 }
                 continue;
             }
-            render_diagnostic_to_writer(diag, &mut std::io::stderr(), true);
-            eprintln!();
+            render_diagnostic_to_writer(diag, &mut cache, &mut writer, true);
+            let _ = writeln!(writer);
         }
 
         let mut parts = Vec::new();
@@ -50,8 +113,9 @@ impl pcb_zen_core::DiagnosticsPass for RenderPass {
             }
         }
         if !parts.is_empty() {
-            eprintln!("{} {}", "Suppressed".dimmed(), parts.join(", "));
+            let _ = writeln!(writer, "{} {}", "Suppressed".dimmed(), parts.join(", "));
         }
+        let _ = writer.flush();
     }
 }
 
@@ -59,7 +123,12 @@ fn first_line(message: &str) -> &str {
     message.lines().next().unwrap_or(message)
 }
 
-fn render_diagnostic_to_writer<W: Write>(diagnostic: &Diagnostic, writer: &mut W, color: bool) {
+fn render_diagnostic_to_writer<W: Write>(
+    diagnostic: &Diagnostic,
+    cache: &mut RenderSourceCache,
+    writer: &mut W,
+    color: bool,
+) {
     let mut messages = Vec::new();
     let mut cur = Some(diagnostic);
     while let Some(d) = cur {
@@ -67,19 +136,11 @@ fn render_diagnostic_to_writer<W: Write>(diagnostic: &Diagnostic, writer: &mut W
         cur = d.child.as_deref();
     }
 
-    let mut sources_map = HashMap::new();
-    for msg in &messages {
-        if msg.span.is_some() {
-            sources_map
-                .entry(msg.path.clone())
-                .or_insert_with(|| std::fs::read_to_string(&msg.path).unwrap_or_default());
-        }
-    }
-
     let deepest = *messages.last().unwrap_or(&diagnostic);
-    let primary_span = sources_map
-        .get(&deepest.path)
-        .and_then(|src| compute_span(src, deepest));
+    let primary_span = deepest
+        .span
+        .as_ref()
+        .and_then(|_| cache.get_or_load(&deepest.path).compute_span(deepest));
 
     let Some(primary_span) = primary_span else {
         let (sev_str, sev_style) = match diagnostic.severity {
@@ -160,8 +221,8 @@ fn render_diagnostic_to_writer<W: Write>(diagnostic: &Diagnostic, writer: &mut W
         );
 
     for (idx, msg) in messages.iter().enumerate().rev().skip(1) {
-        if let Some(src) = sources_map.get(&msg.path)
-            && let Some(span) = compute_span(src, msg)
+        if msg.span.is_some()
+            && let Some(span) = cache.get_or_load(&msg.path).compute_span(msg)
         {
             report = report.with_label(
                 Label::new((msg.path.clone(), span))
@@ -172,10 +233,7 @@ fn render_diagnostic_to_writer<W: Write>(diagnostic: &Diagnostic, writer: &mut W
         }
     }
 
-    let _ = report.finish().write(
-        sources(sources_map.into_iter().collect::<Vec<_>>()),
-        &mut *writer,
-    );
+    let _ = report.finish().write(&mut *cache, &mut *writer);
 
     if color && !compact && messages.iter().any(|m| m.call_stack.is_some()) {
         writeln!(writer, "\nStack trace (most recent call last):").ok();
@@ -198,31 +256,4 @@ fn render_diagnostic_to_writer<W: Write>(diagnostic: &Diagnostic, writer: &mut W
             }
         }
     }
-}
-
-/// Convert a ResolvedSpan (line/column) to a character range for Ariadne.
-fn compute_span(source: &str, msg: &Diagnostic) -> Option<Range<usize>> {
-    let span = msg.span.as_ref()?;
-    let mut char_offset = 0;
-    let mut lines = source.lines().enumerate();
-    for (line_idx, line) in &mut lines {
-        if line_idx == span.begin.line {
-            let start = char_offset + span.begin.column;
-            let end = if line_idx == span.end.line {
-                char_offset + span.end.column
-            } else {
-                let mut end_offset = char_offset + line.chars().count() + 1;
-                for (idx, l) in lines {
-                    if idx == span.end.line {
-                        return Some(start..end_offset + span.end.column);
-                    }
-                    end_offset += l.chars().count() + 1;
-                }
-                return None;
-            };
-            return (start < end && end <= source.chars().count()).then_some(start..end);
-        }
-        char_offset += line.chars().count() + 1;
-    }
-    None
 }

@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use pcb_eda::kicad::symbol_check::{
-    FootprintPads, Severity, SymbolIssue, check_symbol, fix, unloadable,
+    CheckedSymbol, FootprintPads, Severity, SymbolIssue, check_library, check_symbol_blocking,
+    check_symbol_without_footprint, fix, unloadable_with,
 };
 use pcb_eda::kicad::symbol_library::KicadSymbolLibrary;
 use starlark::{codemap::CodeMap, errors::EvalSeverity};
@@ -123,20 +124,25 @@ pub(crate) fn check_symbols<'v>(
     module_tree: &BTreeMap<ModulePath, &'v ModuleValue<'v>>,
     resolution: &ResolutionResult,
     file_provider: &dyn FileProvider,
+    caches: Option<&super::eval::EvalCaches>,
 ) -> Vec<Diagnostic> {
     let entries: Vec<_> = symbols(module_tree, resolution).collect();
     if entries.is_empty() {
         return Vec::new();
     }
 
-    let mut unique_libs = Vec::new();
+    let (mut ws_libs, mut vendor_libs) = (Vec::new(), Vec::new());
     let mut seen_libs = HashSet::new();
     let mut footprints = Vec::with_capacity(entries.len());
     let mut unique_footprints = Vec::new();
     let mut seen_footprints = HashSet::new();
     for (component, path, name, workspace) in &entries {
         if seen_libs.insert(path.as_path()) {
-            unique_libs.push((path.clone(), *name, *workspace));
+            if *workspace {
+                ws_libs.push((path.clone(), *name, true));
+            } else {
+                vendor_libs.push((path.clone(), *name, false));
+            }
         }
         let fp = workspace
             .then(|| {
@@ -159,7 +165,26 @@ pub(crate) fn check_symbols<'v>(
         let Some(library) = Library::load(&path, name, file_provider) else {
             return (path, Vec::new(), None);
         };
-        let faults = unloadable(&library.library);
+        if workspace && library.library.symbol_names().len() == 1 {
+            if let Some(fault) = check_library(&library.library) {
+                return (path, vec![library.diagnostic(&fault, true)], None);
+            }
+            return (path, Vec::new(), Some(library));
+        }
+        let faults = unloadable_with(&library.library, |names| {
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            if names.len() > 4 {
+                use rayon::prelude::*;
+                return names
+                    .par_iter()
+                    .flat_map_iter(|n| check_symbol_blocking(&library.library, n))
+                    .collect();
+            }
+            names
+                .iter()
+                .flat_map(|n| check_symbol_blocking(&library.library, n))
+                .collect()
+        });
         let diags: Vec<_> = faults
             .iter()
             .map(|issue| library.diagnostic(issue, workspace))
@@ -167,58 +192,141 @@ pub(crate) fn check_symbols<'v>(
         (path, diags, faults.is_empty().then_some(library))
     };
     let parse_fp = |fp_path: PathBuf| {
+        if let Some(cached) = caches.and_then(|c| c.footprint_pads_cache.get(&fp_path)) {
+            return (fp_path, cached);
+        }
         let numbers = file_provider
             .read_file(&fp_path)
             .ok()
             .map(|text| pcb_sexpr::kicad::footprint::pad_numbers(&text));
+        if let Some(c) = caches {
+            c.footprint_pads_cache
+                .insert(fp_path.clone(), numbers.clone());
+        }
         (fp_path, numbers)
     };
 
-    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
-    let (lib_results, fp_results) = rayon::join(
-        || par_into_map(unique_libs, check_lib),
-        || par_into_map(unique_footprints, parse_fp),
-    );
-    #[cfg(not(all(feature = "native", not(target_arch = "wasm32"))))]
-    let (lib_results, fp_results) = (
-        par_into_map(unique_libs, check_lib),
-        par_into_map(unique_footprints, parse_fp),
-    );
+    let entry_ws_keys: Vec<Option<(usize, &str, Option<&Path>)>> = {
+        let mut ws_idx = HashMap::new();
+        for (i, (p, ..)) in ws_libs.iter().enumerate() {
+            ws_idx.insert(p.as_path(), i);
+        }
+        entries
+            .iter()
+            .zip(&footprints)
+            .map(|((_, path, name, workspace), fp)| {
+                (*workspace).then(|| (ws_idx[path.as_path()], *name, fp.as_deref()))
+            })
+            .collect()
+    };
 
-    let mut diagnostics = Vec::new();
-    let mut libraries = HashMap::with_capacity(lib_results.len());
-    for (path, diags, usable) in lib_results {
-        diagnostics.extend(diags);
-        libraries.insert(path, usable);
+    enum SymStage {
+        Cached(Vec<SymbolIssue>),
+        Pending(CheckedSymbol),
     }
-    let pads: HashMap<PathBuf, Option<BTreeSet<String>>> = fp_results.into_iter().collect();
 
-    let mut unique_sym_checks = Vec::new();
-    let mut sym_check_idx = HashMap::new();
-    let entry_check_idx: Vec<_> = entries
-        .iter()
-        .zip(&footprints)
-        .map(|((_, path, name, workspace), fp)| {
-            (*workspace && libraries.get(path).and_then(Option::as_ref).is_some()).then(|| {
-                let key = (path.as_path(), *name, fp.as_deref());
-                *sym_check_idx.entry(key).or_insert_with(|| {
+    let run_ws_syms = || {
+        let ws_results = par_into_map(ws_libs, check_lib);
+        let mut ws_diags = Vec::new();
+        let mut ws_usable: Vec<(PathBuf, Option<Library>)> = Vec::with_capacity(ws_results.len());
+        for (path, diags, usable) in ws_results {
+            ws_diags.extend(diags);
+            ws_usable.push((path, usable));
+        }
+        let mut unique_sym_checks = Vec::new();
+        let mut sym_check_idx = HashMap::new();
+        let entry_check_idx: Vec<_> = entry_ws_keys
+            .iter()
+            .map(|k| {
+                let (lib_i, name, fp) = (*k)?;
+                ws_usable[lib_i].1.as_ref()?;
+                let key = (lib_i, name, fp);
+                Some(*sym_check_idx.entry(key).or_insert_with(|| {
                     unique_sym_checks.push(key);
                     unique_sym_checks.len() - 1
-                })
+                }))
             })
+            .collect();
+        let stages = par_into_map(unique_sym_checks.clone(), |(lib_i, name, fp)| {
+            let (path, lib) = &ws_usable[lib_i];
+            if let Some(c) = caches
+                && let Some(hit) = c.symbol_check_cache.get(&(
+                    path.clone(),
+                    name.to_owned(),
+                    fp.map(Path::to_path_buf),
+                ))
+            {
+                return SymStage::Cached(hit);
+            }
+            SymStage::Pending(check_symbol_without_footprint(
+                &lib.as_ref().unwrap().library,
+                name,
+            ))
+        });
+        (
+            ws_diags,
+            ws_usable,
+            entry_check_idx,
+            unique_sym_checks,
+            stages,
+        )
+    };
+
+    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+    let (
+        (vendor_results, fp_results),
+        (mut diagnostics, ws_usable, entry_check_idx, unique_sym_checks, stages),
+    ) = rayon::join(
+        || {
+            rayon::join(
+                || par_into_map(vendor_libs, check_lib),
+                || par_into_map(unique_footprints, parse_fp),
+            )
+        },
+        run_ws_syms,
+    );
+    #[cfg(not(all(feature = "native", not(target_arch = "wasm32"))))]
+    let (
+        (vendor_results, fp_results),
+        (mut diagnostics, ws_usable, entry_check_idx, unique_sym_checks, stages),
+    ) = (
+        (
+            par_into_map(vendor_libs, check_lib),
+            par_into_map(unique_footprints, parse_fp),
+        ),
+        run_ws_syms(),
+    );
+
+    let pads: HashMap<PathBuf, Option<BTreeSet<String>>> = fp_results.into_iter().collect();
+    let sym_issues: Vec<Vec<SymbolIssue>> = unique_sym_checks
+        .into_iter()
+        .zip(stages)
+        .map(|((lib_i, name, fp), stage)| match stage {
+            SymStage::Cached(hit) => hit,
+            SymStage::Pending(checked) => {
+                let (path, lib) = &ws_usable[lib_i];
+                let footprint_pads = fp.and_then(|footprint| {
+                    Some(FootprintPads {
+                        name: footprint.file_name()?.to_str()?,
+                        numbers: pads.get(footprint)?.as_ref()?,
+                    })
+                });
+                let issues = checked.finish(&lib.as_ref().unwrap().library, name, footprint_pads);
+                if let Some(c) = caches {
+                    c.symbol_check_cache.insert(
+                        (path.clone(), name.to_owned(), fp.map(Path::to_path_buf)),
+                        issues.clone(),
+                    );
+                }
+                issues
+            }
         })
         .collect();
+    let libraries: HashMap<PathBuf, Option<Library>> = ws_usable.into_iter().collect();
 
-    let sym_issues = par_into_map(unique_sym_checks, |(path, name, fp)| {
-        let library = libraries[path].as_ref().unwrap();
-        let footprint_pads = fp.and_then(|footprint| {
-            Some(FootprintPads {
-                name: footprint.file_name()?.to_str()?,
-                numbers: pads.get(footprint)?.as_ref()?,
-            })
-        });
-        check_symbol(&library.library, name, footprint_pads)
-    });
+    for (_, diags, _) in vendor_results {
+        diagnostics.extend(diags);
+    }
 
     let mut reported: HashMap<(String, usize, String), usize> = HashMap::new();
     let mut sources: HashMap<PathBuf, Option<String>> = HashMap::new();
@@ -227,9 +335,10 @@ pub(crate) fn check_symbols<'v>(
             continue;
         };
         let library = libraries[path].as_ref().unwrap();
-        for issue in issues {
+        let has_blocking = issues.iter().any(SymbolIssue::blocks_kicad);
+        for issue in issues.iter().filter(|i| !has_blocking || i.blocks_kicad()) {
             let mut diagnostic = library.diagnostic(issue, true);
-            if let Some(span) = component.declaration_span() {
+            if !has_blocking && let Some(span) = component.declaration_span() {
                 let src_path = component.source_path();
                 diagnostic.suppressed = sources
                     .entry(PathBuf::from(src_path))

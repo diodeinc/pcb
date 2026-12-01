@@ -2,12 +2,10 @@
 
 use std::collections::HashSet;
 use std::path::Path;
-use std::sync::LazyLock;
 
 use allocative::Allocative;
 use anyhow::anyhow;
 use pcb_sch::physical::PhysicalValue;
-use regex::Regex;
 use starlark::{
     Error,
     any::ProvidesStaticType,
@@ -22,9 +20,6 @@ use starlark::{
 };
 
 use crate::lang::evaluator_ext::EvaluatorExt;
-
-static PARAMS_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)^\s*\+\s*params:\s*(.*)$").unwrap());
 
 #[derive(Clone, Trace, ProvidesStaticType, NoSerialize, Allocative, Freeze)]
 #[repr(C)]
@@ -169,8 +164,7 @@ pub(crate) fn resolve_spice_subcircuit(
     name: &str,
 ) -> starlark::Result<(String, SubCircuit)> {
     let resolved_path = eval_ctx
-        .get_config()
-        .resolve_path(path, resolve_from)
+        .resolve_path_cached(path, resolve_from)
         .map_err(|e| Error::new_other(anyhow!("Failed to resolve spice model path: {e}")))?;
 
     let cache_key = (resolved_path, name.to_string());
@@ -243,33 +237,58 @@ fn parse_params(s: &str, circuit: &mut SubCircuit) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &s[prefix.len()..])
+}
+
 fn get_sub_circuit(s: &str, name: &str) -> anyhow::Result<SubCircuit> {
-    let decl_re = Regex::new(&format!(
-        r"(?i)^\.subckt\s+{}\b\s*((?:\S+\s*)*?)\s*(?:params:\s*(.*))?$",
-        regex::escape(name)
-    ))
-    .unwrap();
     let mut lines = s.lines();
-    let caps = lines
-        .by_ref()
-        .find_map(|line| decl_re.captures(line))
-        .ok_or_else(|| anyhow!("cannot find subckt named {name}"))?;
+    let rest = loop {
+        let Some(line) = lines.next() else {
+            anyhow::bail!("cannot find subckt named {name}");
+        };
+        let Some(after_kw) = strip_prefix_ignore_ascii_case(line, ".subckt") else {
+            continue;
+        };
+        if !after_kw.starts_with(char::is_whitespace) {
+            continue;
+        }
+        let after_ws = after_kw.trim_start();
+        let Some(after_name) = strip_prefix_ignore_ascii_case(after_ws, name) else {
+            continue;
+        };
+        if after_name.is_empty()
+            || !after_name
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            break after_name;
+        }
+    };
+
+    let (nets_part, params_part) = rest
+        .as_bytes()
+        .windows(7)
+        .position(|w| w.eq_ignore_ascii_case(b"params:"))
+        .map_or((rest, ""), |idx| (&rest[..idx], &rest[idx + 7..]));
 
     let mut circuit = SubCircuit {
-        nets: caps
-            .get(1)
-            .map_or("", |m| m.as_str())
-            .split_whitespace()
-            .map(str::to_string)
-            .collect(),
+        nets: nets_part.split_whitespace().map(str::to_string).collect(),
         params: HashSet::new(),
     };
-    parse_params(caps.get(2).map_or("", |m| m.as_str()), &mut circuit)?;
+    parse_params(params_part, &mut circuit)?;
     for line in lines {
-        let Some(caps) = PARAMS_RE.captures(line) else {
+        let Some(after_plus) = line.trim_start().strip_prefix('+') else {
             break;
         };
-        parse_params(caps.get(1).map_or("", |m| m.as_str()), &mut circuit)?;
+        let Some(params) = strip_prefix_ignore_ascii_case(after_plus.trim_start(), "params:")
+        else {
+            break;
+        };
+        parse_params(params, &mut circuit)?;
     }
     Ok(circuit)
 }
