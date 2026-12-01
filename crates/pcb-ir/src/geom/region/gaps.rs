@@ -1,10 +1,10 @@
 //! Two-sided morphology residues, local widths, and void-gap regularization.
 
-use super::simplification::integer_shapes_on_grid;
-use super::widths::{ContactIndex, WidthAxis};
+use super::simplification::{bounds_connected_groups, integer_shapes_on_grid, overlay, untagged};
+use super::widths::{VertexEdges, WidthAxis};
 use super::{
-    ContourSet, PreparedRegion, edges_of, horizontal_crossing, ring_winding, signed_area_of,
-    simplify_rings,
+    ContourSet, PreparedRegion, edges_of, flatten_shapes, horizontal_crossing, ring_winding,
+    rings_bbox, signed_area_of, simplify_rings,
 };
 use crate::geom::accuracy::numerical_error;
 use crate::geom::dist;
@@ -12,6 +12,7 @@ use crate::geom::path::{ContourBuf, PathCmd};
 use crate::geom::store::PathArena;
 use crate::geom::{AccuracyError, BBox, FillRule, Paint, Point, tol};
 use rayon::prelude::*;
+use rustc_hash::FxHashSet;
 use std::borrow::Cow;
 use std::fmt;
 use std::sync::OnceLock;
@@ -72,44 +73,69 @@ impl ContourSet {
     /// not regularized input and bounds a component of its own, so every
     /// ring has one.
     pub(crate) fn ring_components(&self) -> (Vec<usize>, Vec<usize>) {
-        let areas = self.rings().map(signed_area_of).collect::<Vec<_>>();
-        let mut outers = (0..self.ring_count())
-            .filter(|&ring| areas[ring] > 0.0)
-            .collect::<Vec<_>>();
-        outers.sort_by(|&left, &right| areas[left].total_cmp(&areas[right]));
+        let areas: Vec<f64> = self.rings().map(signed_area_of).collect();
+        let mut outers: Vec<usize> = (0..self.ring_count()).filter(|&r| areas[r] > 0.0).collect();
+        outers.sort_by(|&l, &r| areas[l].total_cmp(&areas[r]));
         let mut components = vec![usize::MAX; self.ring_count()];
-        for (component, &outer) in outers.iter().enumerate() {
-            components[outer] = component;
+        for (c, &o) in outers.iter().enumerate() {
+            components[o] = c;
         }
         let enclosing = outers.len();
-        // Many holes can share one long outer boundary. Index that boundary
-        // once rather than scanning all its edges for every hole; small rings
-        // and regions with few holes keep the cheaper linear query.
-        let many_holes = self.ring_count() - enclosing >= 8;
-        let mut boundaries = std::collections::HashMap::new();
-        for hole in (0..self.ring_count()).filter(|&ring| areas[ring] <= 0.0) {
-            let larger = outers[..enclosing].partition_point(|&outer| areas[outer] <= -areas[hole]);
-            let outer =
-                ring_interior_point(self.ring(hole), self.ring_bounds(hole)).and_then(|point| {
-                    outers[larger..enclosing].iter().copied().find(|&outer| {
-                        self.ring_bounds(outer).contains_point(point)
-                            && if many_holes && self.ring(outer).len() >= 64 {
-                                boundaries
-                                    .entry(outer)
-                                    .or_insert_with(|| {
-                                        PreparedRegion::from_segments(
-                                            edges_of(self.ring(outer)).collect(),
-                                            self.uncertainty_mm,
-                                        )
-                                    })
-                                    .winding(point)
-                                    != 0
-                            } else {
-                                ring_winding(self.ring(outer), point) != 0
-                            }
+        let holes: Vec<usize> = (0..self.ring_count())
+            .filter(|&r| areas[r] <= 0.0)
+            .collect();
+        let many_holes = holes.len() >= 8;
+        let outer_index = (enclosing >= 16 && many_holes).then(|| {
+            crate::geom::dfm::BBoxIndex::new(outers.iter().map(|&r| self.ring_bounds(r)).collect())
+        });
+        let boundaries: Vec<OnceLock<PreparedRegion>> =
+            (0..enclosing).map(|_| OnceLock::new()).collect();
+        let contains = |idx: usize, point: Point| {
+            let outer = outers[idx];
+            if !self.ring_bounds(outer).contains_point(point) {
+                return false;
+            }
+            if many_holes && self.ring(outer).len() >= 64 {
+                boundaries[idx]
+                    .get_or_init(|| {
+                        PreparedRegion::from_segments(
+                            edges_of(self.ring(outer)).collect(),
+                            self.uncertainty_mm,
+                        )
                     })
-                });
-            components[hole] = outer.map_or(outers.len(), |outer| components[outer]);
+                    .winding(point)
+                    != 0
+            } else {
+                ring_winding(self.ring(outer), point) != 0
+            }
+        };
+        let find_outer = |&hole: &usize| -> Option<usize> {
+            let point = ring_interior_point(self.ring(hole), self.ring_bounds(hole))?;
+            let larger = outers[..enclosing].partition_point(|&o| areas[o] <= -areas[hole]);
+            if let Some(index) = outer_index.as_ref() {
+                let mut cands: Vec<usize> = index
+                    .query(BBox::from_point(point))
+                    .into_iter()
+                    .filter(|&i| i >= larger)
+                    .collect();
+                cands.sort_unstable();
+                cands
+                    .into_iter()
+                    .find(|&i| contains(i, point))
+                    .map(|i| outers[i])
+            } else {
+                (larger..enclosing)
+                    .find(|&i| contains(i, point))
+                    .map(|i| outers[i])
+            }
+        };
+        let found: Vec<Option<usize>> = if holes.len() >= 64 {
+            holes.par_iter().map(find_outer).collect()
+        } else {
+            holes.iter().map(find_outer).collect()
+        };
+        for (hole, outer) in holes.into_iter().zip(found) {
+            components[hole] = outer.map_or(outers.len(), |o| components[o]);
             if outer.is_none() {
                 outers.push(hole);
             }
@@ -152,16 +178,13 @@ impl ContourSet {
             (turn.abs() > scale).then_some(turn > 0.0)
         };
         let faces = |left: &OrientedBoundarySegment, right: &OrientedBoundarySegment| {
-            if same_wall(left, right) {
-                return false;
-            }
             let same_component = components[left.topology.ring] == components[right.topology.ring];
             let farthest = if same_component {
                 material_mm.max(void_mm)
             } else {
                 void_mm
             };
-            if !left.bbox.expand(farthest).intersects(right.bbox) {
+            if !left.bbox.expand(farthest).intersects(right.bbox) || same_wall(left, right) {
                 return false;
             }
             let (separation, nearest_left, nearest_right) =
@@ -179,14 +202,66 @@ impl ContourSet {
             separation <= reach
         };
         let reach = material_mm.max(void_mm);
-        let facing = boundary.paired_segments(reach, |left, right| {
-            let (Some(left), Some(right)) = (prepared.wall_ids[left], prepared.wall_ids[right])
-            else {
-                return false;
-            };
-            let (left, right) = (&segments[left], &segments[right]);
-            left.bbox.expand(reach).intersects(right.bbox) && faces(left, right)
-        });
+        let is_strictly_convex = |r: &[[f64; 2]], sign: f64| -> bool {
+            r.len() >= 3
+                && signed_area_of(r) * sign > 0.0
+                && (0..r.len()).all(|i| {
+                    let a = r[i];
+                    let b = r[(i + 1) % r.len()];
+                    let c = r[(i + 2) % r.len()];
+                    let (ux, uy) = (b[0] - a[0], b[1] - a[1]);
+                    let (vx, vy) = (c[0] - b[0], c[1] - b[1]);
+                    let cross = (ux * vy - uy * vx) * sign;
+                    let len2 = (ux * ux + uy * uy) * (vx * vx + vy * vy);
+                    cross > 0.0 && cross * cross > 1e-8 * len2
+                })
+        };
+        let (diff_reach, edge_comp, edge_convex, convex_ring) = if material_mm > void_mm {
+            let convex_hole: Vec<bool> =
+                self.rings().map(|r| is_strictly_convex(r, -1.0)).collect();
+            let mut ec = vec![u32::MAX; boundary.segments.len()];
+            let mut eh = vec![u32::MAX; boundary.segments.len()];
+            for seg in segments {
+                ec[seg.source_edge] = components[seg.topology.ring] as u32;
+                if convex_hole[seg.topology.ring] {
+                    eh[seg.source_edge] = seg.topology.ring as u32;
+                }
+            }
+            (void_mm, ec, eh, convex_hole)
+        } else if material_mm == 0.0 {
+            let convex_outer: Vec<bool> =
+                self.rings().map(|r| is_strictly_convex(r, 1.0)).collect();
+            let mut eo = vec![u32::MAX; boundary.segments.len()];
+            for seg in segments {
+                if convex_outer[seg.topology.ring] {
+                    eo[seg.source_edge] = seg.topology.ring as u32;
+                }
+            }
+            (-1.0, Vec::new(), eo, convex_outer)
+        } else {
+            (reach, Vec::new(), Vec::new(), Vec::new())
+        };
+        let facing = boundary.paired_segments(
+            reach,
+            diff_reach,
+            &edge_comp,
+            &edge_convex,
+            |left, right| {
+                let (Some(left), Some(right)) = (prepared.wall_ids[left], prepared.wall_ids[right])
+                else {
+                    return false;
+                };
+                let (left, right) = (&segments[left], &segments[right]);
+                if !convex_ring.is_empty()
+                    && left.topology.ring == right.topology.ring
+                    && convex_ring[left.topology.ring]
+                    && (diff_reach < 0.0 || !left.bbox.expand(diff_reach).intersects(right.bbox))
+                {
+                    return false;
+                }
+                left.bbox.expand(reach).intersects(right.bbox) && faces(left, right)
+            },
+        );
         let mut kept = vec![false; self.ring_count()];
         let mut windows = Vec::new();
         for segment in segments
@@ -194,15 +269,12 @@ impl ContourSet {
             .filter(|segment| facing[segment.source_edge])
         {
             let window = segment.bbox.expand(reach_mm);
-            windows.push(vec![
-                [window.min.x, window.min.y],
-                [window.max.x, window.min.y],
-                [window.max.x, window.max.y],
-                [window.min.x, window.max.y],
-            ]);
-            for other in prepared.walls_meeting(window) {
-                kept[segments[other].topology.ring] = true;
-            }
+            windows.push(window);
+            boundary.for_each_segment_meeting(window, |id| {
+                if let Some(other) = prepared.wall_ids[id] {
+                    kept[segments[other].topology.ring] = true;
+                }
+            });
         }
         for (ring, &component) in components.iter().enumerate() {
             if kept[ring] {
@@ -218,11 +290,62 @@ impl ContourSet {
             self.resolution,
             self.uncertainty_mm,
         );
-        material.intersection(&Self::from_regularized(
-            simplify_rings(windows, FillRule::NonZero),
-            self.resolution,
-            0.0,
-        ))
+        let win_rings = union_rectangles(&windows);
+        if win_rings.is_empty() || material.is_empty() {
+            return Ok(Self::empty(self.resolution));
+        }
+        let win_groups =
+            bounds_connected_groups(win_rings.iter().cloned().map(|r| (r, ())).collect(), 0.0);
+        if win_groups.len() >= 2 && material.ring_count() >= 64 {
+            let mat_boxes: Vec<BBox> = material.bounded_rings().map(|(_, b)| b).collect();
+            let mat_idx = crate::geom::dfm::BBoxIndex::new(mat_boxes.clone());
+            let pad = super::simplification::ON_EDGE_MM;
+            let parts: Vec<Vec<super::Ring>> = win_groups
+                .into_par_iter()
+                .map(|g| {
+                    let group = untagged(g);
+                    let bb = rings_bbox(&group);
+                    let hits = mat_idx.query(bb.expand(pad));
+                    if hits.is_empty() {
+                        return Vec::new();
+                    }
+                    let clip_bb = bb.expand(0.01_f64.max(pad * 16.0));
+                    let mut clipped = Vec::with_capacity(hits.len());
+                    for hi in hits {
+                        let ring = material.ring(hi);
+                        let rbb = mat_boxes[hi];
+                        if ring.len() >= 64
+                            && (rbb.min.x < clip_bb.min.x
+                                || rbb.max.x > clip_bb.max.x
+                                || rbb.min.y < clip_bb.min.y
+                                || rbb.max.y > clip_bb.max.y)
+                        {
+                            let c = clip_ring_to_bbox(ring, clip_bb);
+                            if c.len() >= 3 {
+                                clipped.push(c);
+                            }
+                        } else {
+                            clipped.push(ring.to_vec());
+                        }
+                    }
+                    if clipped.is_empty() {
+                        return Vec::new();
+                    }
+                    flatten_shapes(overlay(
+                        &clipped,
+                        &group,
+                        i_overlay::core::overlay_rule::OverlayRule::Intersect,
+                        i_overlay::core::fill_rule::FillRule::NonZero,
+                    ))
+                })
+                .collect();
+            let rings: Vec<_> = parts.into_iter().flatten().collect();
+            let win_bbox = rings_bbox(&win_rings);
+            let uncertainty =
+                material.uncertainty_mm + numerical_error(material.bbox.union(win_bbox));
+            return Self::from_regularized(rings, self.resolution, uncertainty).checked();
+        }
+        material.intersection(&Self::from_regularized(win_rings, self.resolution, 0.0))
     }
     /// Diagnose distinct components whose Euclidean separation is less than
     /// the disk diameter `2 * radius`.
@@ -485,16 +608,15 @@ impl ContourSet {
         prepared: Option<&PreparedRegion>,
         residual: impl FnOnce(&Self, f64, &FacingBoundary) -> Result<Self, AccuracyError>,
     ) -> Result<Vec<TwoSidedResidualComponent>, AccuracyError> {
+        self.budget().check(self.uncertainty_mm)?;
         if self.is_empty() || !(radius > 0.0 && radius.is_finite()) {
             return Ok(Vec::new());
         }
-        // Facing-wall selection and the residual's axes read the same source
-        // segments. Prepare their topology and spatial index only once.
         let boundary = FacingBoundary::with_boundary(self, prepared);
         let residue = residual(self, radius, &boundary)?;
-        let components =
-            two_sided_residual_components(self, &residue, radius, minimum_mm, &boundary);
-        Ok(components)
+        Ok(two_sided_residual_components(
+            self, &residue, radius, minimum_mm, &boundary,
+        ))
     }
 }
 
@@ -550,7 +672,10 @@ struct OrientedBoundarySegment {
 }
 
 fn closing_residual(region: &ContourSet, radius: f64) -> Result<ContourSet, AccuracyError> {
-    region.disk_close(radius)?.difference(region)
+    region
+        .disk_dilate(radius)?
+        .disk_erode(radius)?
+        .difference(region)
 }
 
 /// Every source boundary edge longer than the region tolerance, in ring
@@ -615,7 +740,7 @@ struct FacingBoundary<'a> {
     segments: Vec<OrientedBoundarySegment>,
     boundary: Cow<'a, PreparedRegion>,
     wall_ids: Vec<Option<usize>>,
-    contacts: OnceLock<ContactIndex>,
+    vertex_edges: OnceLock<VertexEdges>,
 }
 
 impl<'a> FacingBoundary<'a> {
@@ -634,8 +759,13 @@ impl<'a> FacingBoundary<'a> {
             segments,
             boundary,
             wall_ids,
-            contacts: OnceLock::new(),
+            vertex_edges: OnceLock::new(),
         }
+    }
+
+    fn vertex_edges(&self) -> &VertexEdges {
+        self.vertex_edges
+            .get_or_init(|| VertexEdges::new(&self.boundary))
     }
 
     fn walls_meeting(&self, bounds: BBox) -> Vec<usize> {
@@ -725,12 +855,49 @@ fn two_sided_residual_components(
     // Only disks below the acceptance threshold survive. Their contacts
     // cannot be farther than half the minimum width from their centers;
     // keep the original sites and clip predicates, but bound pair searches.
+    let eff_reach = reach.min(minimum_mm / 2.0);
     let measure = |component: ContourSet| {
+        let error = numerical_error(component.bbox);
+        let mut sites = prepared.walls_meeting(component.bbox.expand(eff_reach + error));
+        if sites.len() < 2 {
+            return None;
+        }
+        let segments = &prepared.segments;
+        let clearance_bound = sites.iter().fold(eff_reach, |bound, &site| {
+            let s = &segments[site];
+            if s.bbox.distance_to(component.bbox) >= bound {
+                return bound;
+            }
+            component
+                .rings()
+                .flat_map(|r| r.iter())
+                .try_fold(0.0, |farthest: f64, &[x, y]| {
+                    let distance = dist::point_segment(Point::new(x, y), s.start, s.end).0;
+                    (distance < bound).then_some(farthest.max(distance))
+                })
+                .unwrap_or(bound)
+        }) + error;
+        let query_bb = component.bbox.expand(clearance_bound);
+        sites.retain(|&site| segments[site].bbox.intersects(query_bb));
+        let candidate_diameter = (2.0 * eff_reach + error).min(2.0 * radius_cap + 4.0 * error);
+        if sites.len() < 2
+            || !sites.iter().enumerate().any(|(i, &a)| {
+                let wa = &segments[a];
+                let a_bb = wa.bbox.expand(candidate_diameter);
+                sites[i + 1..].iter().any(|&b| {
+                    let wb = &segments[b];
+                    a_bb.intersects(wb.bbox) && !same_wall(wa, wb)
+                })
+            })
+        {
+            return None;
+        }
         let axis = component_axis(
-            &prepared.walls_meeting(component.bbox.expand(reach)),
+            &sites,
             prepared,
             &component.prepare_query(),
-            reach.min(minimum_mm / 2.0),
+            eff_reach,
+            clearance_bound,
             radius_cap,
         );
         (!axis.is_empty()).then_some(TwoSidedResidualComponent {
@@ -759,6 +926,7 @@ fn component_axis(
     prepared: &FacingBoundary,
     component: &PreparedRegion,
     reach: f64,
+    clearance_bound: f64,
     radius_cap: f64,
 ) -> Vec<WidthAxis> {
     if sites.len() < 2 {
@@ -768,84 +936,93 @@ fn component_axis(
         segments, boundary, ..
     } = prepared;
     let error = numerical_error(component.bounds());
-    // A component disk is no larger than its clearance to its nearest
-    // source site. The farthest component vertex from that site is an exact
-    // upper bound, so walls farther from the component cannot participate.
-    // The accepted disk radius also cannot exceed `reach`. Start there;
-    // a site with any vertex beyond the bound so far cannot lower it.
-    let farthest_vertex_below = |bound: f64, site: &OrientedBoundarySegment| {
-        component
-            .segments
-            .iter()
-            .try_fold(0.0, |farthest: f64, &(vertex, _)| {
-                let distance = dist::point_segment(vertex, site.start, site.end).0;
-                (distance < bound).then_some(farthest.max(distance))
-            })
-    };
-    let clearance_bound = sites.iter().fold(reach, |bound, &site| {
-        farthest_vertex_below(bound, &segments[site]).unwrap_or(bound)
-    }) + error;
     let reachable = sites
         .iter()
         .map(|&site| &segments[site])
         .map(|site| component.has_segment_within(site.start, site.end, clearance_bound))
         .collect::<Vec<_>>();
-    let reachable = reachable.as_slice();
+    if reachable.iter().filter(|&&r| r).count() < 2 {
+        return Vec::new();
+    }
     // A disk touching two finite walls is at least their separation wide.
     // Radius clipping retains at most radius_cap + error, and contact
     // constraints allow another error at each wall. Pairs beyond that
     // cannot contribute a retained axis, even at a tolerated endpoint.
     let candidate_diameter = (2.0 * reach + error).min(2.0 * radius_cap + 4.0 * error);
 
-    // Validate one first wall's partners at a time, retaining only their
-    // axes, not a quadratic list of wall pairs and empty validation results.
-    // Ordered parallel collection preserves first-major axis order on both
-    // native and wasm targets.
-    let validate = |(first, &site): (usize, &usize)| {
+    // Adjacent walls share vertices, so naive pair enumeration generates the
+    // same point-segment bisector twice and point-point bisector four times.
+    // Deduplicate contact pairs before running `in_region_indexed`.
+    let norm = |v: f64| if v == 0.0 { 0.0 } else { v };
+    let contact_key = |[a, b]: [(Point, Point); 2]| {
+        [
+            norm(a.0.x).to_bits(),
+            norm(a.0.y).to_bits(),
+            norm(a.1.x).to_bits(),
+            norm(a.1.y).to_bits(),
+            norm(b.0.x).to_bits(),
+            norm(b.0.y).to_bits(),
+            norm(b.1.x).to_bits(),
+            norm(b.1.y).to_bits(),
+        ]
+    };
+    let mut seen: FxHashSet<[u64; 8]> = FxHashSet::default();
+    let mut candidates = Vec::new();
+    let mut seconds = Vec::new();
+    for (first, &site) in sites.iter().enumerate() {
         if !reachable[first] {
-            return Vec::new();
+            continue;
         }
         let wall = &segments[site];
-        boundary
-            .segment_ids_near(wall.start, wall.end, candidate_diameter)
-            .into_iter()
-            .filter_map(|id| prepared.wall_ids[id])
-            .filter_map(|id| sites.binary_search(&id).ok())
-            .filter(|&second| second > first && reachable[second])
-            .map(|second| &segments[sites[second]])
-            .filter(|partner| {
-                !same_wall(wall, partner)
-                    && dist::segments(wall.start, wall.end, partner.start, partner.end).0
-                        <= candidate_diameter
-            })
-            .flat_map(|partner| {
-                WidthAxis::between(
-                    (wall.start, wall.end),
-                    (partner.start, partner.end),
-                    component.bounds(),
-                )
-                .into_iter()
-                .flat_map(|axis| {
-                    axis.in_region_with_contact_index(
-                        component,
-                        boundary,
-                        radius_cap,
-                        prepared
-                            .contacts
-                            .get_or_init(|| ContactIndex::for_segments(&boundary.segments)),
-                    )
-                })
-            })
+        seconds.clear();
+        boundary.for_each_segment_meeting(wall.bbox.expand(candidate_diameter), |id| {
+            if let Some(wall_id) = prepared.wall_ids[id]
+                && let Ok(second) = sites.binary_search(&wall_id)
+                && second > first
+                && reachable[second]
+            {
+                seconds.push(second);
+            }
+        });
+        seconds.sort_unstable();
+        seconds.dedup();
+        for &second in &seconds {
+            let partner = &segments[sites[second]];
+            if same_wall(wall, partner)
+                || dist::segments(wall.start, wall.end, partner.start, partner.end).0
+                    > candidate_diameter
+            {
+                continue;
+            }
+            WidthAxis::push_between(
+                (wall.start, wall.end),
+                (partner.start, partner.end),
+                component.bounds(),
+                &mut |contacts| seen.insert(contact_key(contacts)),
+                &mut candidates,
+            );
+        }
+    }
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let vertex_edges = prepared.vertex_edges();
+    if candidates.len() >= 128 {
+        candidates
+            .into_par_iter()
+            .map(|axis| axis.in_region_indexed(component, boundary, Some(vertex_edges), radius_cap))
             .collect::<Vec<_>>()
-    };
-    sites
-        .par_iter()
-        .enumerate()
-        .map(validate)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .flatten()
-        .collect()
+            .into_iter()
+            .flatten()
+            .collect()
+    } else {
+        candidates
+            .into_iter()
+            .flat_map(|axis| {
+                axis.in_region_indexed(component, boundary, Some(vertex_edges), radius_cap)
+            })
+            .collect()
+    }
 }
 
 /// The closing residue kept only where two distinct source-boundary
@@ -1297,6 +1474,219 @@ fn voronoi_cell_segment<'a>(
     segments.get(index).ok_or_else(|| {
         GapRegularizationError("Voronoi cell references an unknown segment".to_string())
     })
+}
+
+fn norm_zero(v: f64) -> f64 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
+fn f64_order_key(v: f64) -> u64 {
+    let b = norm_zero(v).to_bits();
+    if b >> 63 != 0 { !b } else { b ^ (1 << 63) }
+}
+
+fn interval_diff(a: &[(f64, f64)], b: &[(f64, f64)], out: &mut Vec<(f64, f64)>) {
+    out.clear();
+    let mut j = 0;
+    for &(mut lo, hi) in a {
+        while j < b.len() && b[j].1 <= lo {
+            j += 1;
+        }
+        for &(b0, b1) in &b[j..] {
+            if b0 >= hi {
+                break;
+            }
+            if b0 > lo {
+                out.push((lo, b0));
+            }
+            lo = lo.max(b1);
+            if lo >= hi {
+                break;
+            }
+        }
+        if lo < hi {
+            out.push((lo, hi));
+        }
+    }
+}
+
+fn clip_ring_to_bbox(ring: &[[f64; 2]], bb: BBox) -> Vec<[f64; 2]> {
+    let mut cur: Vec<[f64; 2]> = ring.to_vec();
+    let mut next: Vec<[f64; 2]> = Vec::with_capacity(cur.len());
+    let clip_axis =
+        |src: &[[f64; 2]], dst: &mut Vec<[f64; 2]>, axis: usize, limit: f64, keep_ge: bool| {
+            dst.clear();
+            let n = src.len();
+            if n == 0 {
+                return;
+            }
+            let inside = |p: [f64; 2]| {
+                if keep_ge {
+                    p[axis] >= limit
+                } else {
+                    p[axis] <= limit
+                }
+            };
+            let mut prev = src[n - 1];
+            let mut prev_in = inside(prev);
+            for &pt in src {
+                let pt_in = inside(pt);
+                if pt_in != prev_in {
+                    let t = (limit - prev[axis]) / (pt[axis] - prev[axis]);
+                    let mut hit = [
+                        prev[0] + t * (pt[0] - prev[0]),
+                        prev[1] + t * (pt[1] - prev[1]),
+                    ];
+                    hit[axis] = limit;
+                    dst.push(hit);
+                }
+                if pt_in {
+                    dst.push(pt);
+                }
+                prev = pt;
+                prev_in = pt_in;
+            }
+        };
+    for (axis, limit, keep_ge) in [
+        (0, bb.min.x, true),
+        (0, bb.max.x, false),
+        (1, bb.min.y, true),
+        (1, bb.max.y, false),
+    ] {
+        clip_axis(&cur, &mut next, axis, limit, keep_ge);
+        std::mem::swap(&mut cur, &mut next);
+        if cur.len() < 3 {
+            cur.clear();
+            break;
+        }
+    }
+    cur
+}
+
+/// Exact union of axis-aligned rectangles as non-crossing CCW outer / CW hole rings.
+fn union_rectangles(rects: &[BBox]) -> Vec<Vec<[f64; 2]>> {
+    use std::collections::{BTreeMap, HashMap};
+
+    let mut events: Vec<_> = rects
+        .iter()
+        .filter_map(|r| {
+            let (x0, x1, y0, y1) = (
+                norm_zero(r.min.x),
+                norm_zero(r.max.x),
+                norm_zero(r.min.y),
+                norm_zero(r.max.y),
+            );
+            (x0 < x1 && y0 < y1).then_some([(x0, true, y0, y1), (x1, false, y0, y1)])
+        })
+        .flatten()
+        .collect();
+    if events.is_empty() {
+        return Vec::new();
+    }
+    events.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut active: BTreeMap<(u64, u64), (f64, f64, u32)> = BTreeMap::new();
+    let mut prev: Vec<(f64, f64)> = Vec::new();
+    let mut curr: Vec<(f64, f64)> = Vec::new();
+    let mut diff: Vec<(f64, f64)> = Vec::new();
+    let (mut h_edges, mut edges) = (Vec::new(), Vec::new());
+    let (mut prev_x, mut i) = (events[0].0, 0);
+
+    while i < events.len() {
+        let x = events[i].0;
+        if x > prev_x {
+            for &(y0, y1) in &prev {
+                h_edges.push((y0, true, prev_x, x));
+                h_edges.push((y1, false, prev_x, x));
+            }
+        }
+        while i < events.len() && events[i].0 == x {
+            let (_, is_start, y0, y1) = events[i];
+            let key = (f64_order_key(y0), f64_order_key(y1));
+            if is_start {
+                active
+                    .entry(key)
+                    .and_modify(|e| e.2 += 1)
+                    .or_insert((y0, y1, 1));
+            } else if let std::collections::btree_map::Entry::Occupied(mut e) = active.entry(key) {
+                if e.get().2 <= 1 {
+                    e.remove();
+                } else {
+                    e.get_mut().2 -= 1;
+                }
+            }
+            i += 1;
+        }
+        curr.clear();
+        for &(y0, y1, _) in active.values() {
+            if let Some(last) = curr.last_mut().filter(|l| y0 <= l.1) {
+                last.1 = last.1.max(y1);
+            } else {
+                curr.push((y0, y1));
+            }
+        }
+        interval_diff(&curr, &prev, &mut diff);
+        edges.extend(diff.iter().map(|&(y0, y1)| ([x, y1], [x, y0], 0i8, -1i8)));
+        interval_diff(&prev, &curr, &mut diff);
+        edges.extend(diff.iter().map(|&(y0, y1)| ([x, y0], [x, y1], 0i8, 1i8)));
+        std::mem::swap(&mut prev, &mut curr);
+        prev_x = x;
+    }
+
+    h_edges.sort_unstable_by_key(|&(y, r, x0, _)| (f64_order_key(y), r, f64_order_key(x0)));
+    let mut k = 0;
+    while k < h_edges.len() {
+        let (y, is_right, x_lo, mut x_hi) = h_edges[k];
+        k += 1;
+        while k < h_edges.len()
+            && h_edges[k].0 == y
+            && h_edges[k].1 == is_right
+            && h_edges[k].2 == x_hi
+        {
+            x_hi = h_edges[k].3;
+            k += 1;
+        }
+        edges.push(if is_right {
+            ([x_lo, y], [x_hi, y], 1, 0)
+        } else {
+            ([x_hi, y], [x_lo, y], -1, 0)
+        });
+    }
+
+    let pt_key = |p: [f64; 2]| [norm_zero(p[0]).to_bits(), norm_zero(p[1]).to_bits()];
+    let mut out_map: HashMap<[u64; 2], [usize; 2]> = HashMap::with_capacity(edges.len());
+    for (idx, &(start, ..)) in edges.iter().enumerate() {
+        out_map
+            .entry(pt_key(start))
+            .and_modify(|s| s[1] = idx)
+            .or_insert([idx, usize::MAX]);
+    }
+    let (mut used, mut rings) = (vec![false; edges.len()], Vec::new());
+    for start_idx in 0..edges.len() {
+        if used[start_idx] {
+            continue;
+        }
+        let (mut ring, mut cur) = (Vec::new(), start_idx);
+        loop {
+            used[cur] = true;
+            let (p0, p1, dx, dy) = edges[cur];
+            ring.push(p0);
+            let s = out_map[&pt_key(p1)];
+            let next = if s[1] == usize::MAX || (edges[s[0]].2, edges[s[0]].3) == (-dy, dx) {
+                s[0]
+            } else {
+                s[1]
+            };
+            if next == start_idx {
+                break;
+            }
+            cur = next;
+        }
+        if ring.len() >= 3 {
+            rings.push(ring);
+        }
+    }
+    rings
 }
 
 #[cfg(test)]

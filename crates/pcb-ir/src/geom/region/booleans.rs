@@ -4,7 +4,7 @@ use super::simplification::{
     ON_EDGE_MM, bounds_connected_groups, overlay, overlay_rules, resolve_groups, untagged,
 };
 use super::{ContourSet, PreparedRegion, Ring, Shape, flatten_shapes, rings_bbox};
-use crate::geom::accuracy::numerical_error;
+use crate::geom::accuracy::{lattice_per_mm, numerical_error};
 use crate::geom::{AccuracyError, BBox, Polarity, Resolution};
 use i_overlay::core::fill_rule::FillRule as OverlayFillRule;
 use i_overlay::core::overlay_rule::OverlayRule;
@@ -25,6 +25,106 @@ fn sourced(rings: Vec<Ring>, source: u32) -> impl Iterator<Item = (Ring, u32)> {
     rings.into_iter().map(move |ring| (ring, source))
 }
 
+/// Partition out rings of the most populous `subject` source inside a single
+/// connected group whose bounds stay clear of every other source and every clip
+/// ring. Snapping bypassed rings to the group's lattice preserves exact
+/// coordinates when `active` retains the same lattice scale.
+fn bypass_untouched_dominant(subject: Vec<(Ring, u32)>, clip: &[Ring]) -> (Vec<Ring>, Vec<Ring>) {
+    if subject.len() < 16 {
+        return (untagged(subject), Vec::new());
+    }
+    let mut counts: FxHashMap<u32, usize> = FxHashMap::default();
+    for &(_, src) in &subject {
+        *counts.entry(src).or_insert(0) += 1;
+    }
+    let Some((&dom, &dom_count)) = counts.iter().max_by_key(|&(_, &c)| c) else {
+        return (untagged(subject), Vec::new());
+    };
+    if dom_count < 16 || (counts.len() == 1 && clip.is_empty()) {
+        return (untagged(subject), Vec::new());
+    }
+    let subj_boxes: Vec<BBox> = subject
+        .iter()
+        .map(|(r, _)| rings_bbox(std::slice::from_ref(r)))
+        .collect();
+    let mut other_boxes = Vec::new();
+    let mut total_bbox = BBox::empty();
+    for (&bb, &(_, src)) in subj_boxes.iter().zip(&subject) {
+        total_bbox = total_bbox.union(bb);
+        if src != dom {
+            other_boxes.push(bb);
+        }
+    }
+    for r in clip {
+        let bb = rings_bbox(std::slice::from_ref(r));
+        total_bbox = total_bbox.union(bb);
+        other_boxes.push(bb);
+    }
+    if other_boxes.is_empty() {
+        return (untagged(subject), Vec::new());
+    }
+    let other_idx =
+        (other_boxes.len() > 8).then(|| crate::geom::dfm::BBoxIndex::new(other_boxes.clone()));
+    let mut is_bypass = vec![false; subject.len()];
+    let mut active_bbox = clip.iter().fold(BBox::empty(), |a, r| {
+        a.union(rings_bbox(std::slice::from_ref(r)))
+    });
+    let mut any_bypass = false;
+    for (i, (&bb, &(_, src))) in subj_boxes.iter().zip(&subject).enumerate() {
+        if src == dom {
+            let query = bb.expand(ON_EDGE_MM);
+            let hits = match &other_idx {
+                Some(idx) => !idx.query(query).is_empty(),
+                None => other_boxes.iter().any(|b| b.intersects(query)),
+            };
+            if !hits {
+                is_bypass[i] = true;
+                any_bypass = true;
+                continue;
+            }
+        }
+        active_bbox = active_bbox.union(bb);
+    }
+    let scale = lattice_per_mm(total_bbox);
+    if !any_bypass || lattice_per_mm(active_bbox) != scale {
+        return (untagged(subject), Vec::new());
+    }
+    let mut active = Vec::with_capacity(subject.len());
+    let mut bypass = Vec::new();
+    for ((mut ring, _), skip) in subject.into_iter().zip(is_bypass) {
+        if skip {
+            for p in &mut ring {
+                p[0] = (p[0] * scale).round() / scale;
+                p[1] = (p[1] * scale).round() / scale;
+            }
+            bypass.push(ring);
+        } else {
+            active.push(ring);
+        }
+    }
+    (active, bypass)
+}
+
+fn merge_bypass(mut out: Vec<Ring>, mut bypass: Vec<Ring>) -> Vec<Ring> {
+    if bypass.is_empty() {
+        return out;
+    }
+    out.append(&mut bypass);
+    let mut keyed: Vec<_> = out
+        .into_iter()
+        .map(|r| {
+            let k = r
+                .iter()
+                .copied()
+                .min_by(|p, q| p[0].total_cmp(&q[0]).then_with(|| p[1].total_cmp(&q[1])))
+                .unwrap_or([0.0, 0.0]);
+            (k, r)
+        })
+        .collect();
+    keyed.sort_by(|(a, _), (b, _)| a[0].total_cmp(&b[0]).then_with(|| a[1].total_cmp(&b[1])));
+    keyed.into_iter().map(|(_, r)| r).collect()
+}
+
 /// Union of regularized sources. Each source winds once over its own interior
 /// and not at all outside, so their sum is nonzero exactly on the union and
 /// one simplification replaces the pairwise overlay. A group drawn from a
@@ -33,18 +133,21 @@ fn sourced(rings: Vec<Ring>, source: u32) -> impl Iterator<Item = (Ring, u32)> {
 fn union_rings(rings: Vec<(Ring, u32)>) -> Vec<Ring> {
     resolve_groups(rings, 0.0, |group| {
         let source = group[0].1;
-        let regular = group.iter().all(|(_, other)| *other == source);
-        let rings = untagged(group);
-        if regular {
-            rings
+        if group.iter().all(|(_, other)| *other == source) {
+            return untagged(group);
+        }
+        let (active, bypass) = bypass_untouched_dominant(group, &[]);
+        let out = if active.is_empty() {
+            Vec::new()
         } else {
             flatten_shapes(overlay(
-                &rings,
+                &active,
                 &[],
                 OverlayRule::Subject,
                 OverlayFillRule::NonZero,
             ))
-        }
+        };
+        merge_bypass(out, bypass)
     })
 }
 
@@ -71,12 +174,23 @@ fn union_difference_rings(subject: Vec<(Ring, u32)>, clip: Vec<Ring>) -> Vec<Rin
                         .collect(),
                 )
             } else {
-                flatten_shapes(overlay(
-                    &untagged(subject),
-                    &untagged(clip),
-                    OverlayRule::Difference,
-                    OverlayFillRule::NonZero,
-                ))
+                let subj = subject
+                    .into_iter()
+                    .map(|(ring, id)| (ring, id.unwrap()))
+                    .collect();
+                let clip = untagged(clip);
+                let (active, bypass) = bypass_untouched_dominant(subj, &clip);
+                let out = if active.is_empty() {
+                    Vec::new()
+                } else {
+                    flatten_shapes(overlay(
+                        &active,
+                        &clip,
+                        OverlayRule::Difference,
+                        OverlayFillRule::NonZero,
+                    ))
+                };
+                merge_bypass(out, bypass)
             }
         },
     )
@@ -86,8 +200,53 @@ fn union_difference_rings(subject: Vec<(Ring, u32)>, clip: Vec<Ring>) -> Vec<Rin
 /// only one operand needs no overlay: subject rings no clip ring reaches
 /// survive a difference verbatim, and everything else contributes nothing.
 fn overlay_rings(subject: Vec<Ring>, clip: Vec<Ring>, rule: OverlayRule) -> Vec<Ring> {
+    let mut bypass = Vec::new();
+    let (subject, clip) = if matches!(rule, OverlayRule::Difference | OverlayRule::Intersect)
+        && subject.len() >= 16
+        && !clip.is_empty()
+    {
+        let clip_boxes: Vec<BBox> = clip
+            .iter()
+            .map(|r| rings_bbox(std::slice::from_ref(r)))
+            .collect();
+        let clip_idx =
+            (clip.len() > 8).then(|| crate::geom::dfm::BBoxIndex::new(clip_boxes.clone()));
+        let mut active_subject = Vec::new();
+        let mut active_boxes = Vec::new();
+        for ring in subject {
+            let bb = rings_bbox(std::slice::from_ref(&ring));
+            let query = bb.expand(ON_EDGE_MM);
+            let hits = match &clip_idx {
+                Some(idx) => !idx.query(query).is_empty(),
+                None => clip_boxes.iter().any(|b| b.intersects(query)),
+            };
+            if hits {
+                active_boxes.push(bb);
+                active_subject.push(ring);
+            } else if rule == OverlayRule::Difference {
+                bypass.push(ring);
+            }
+        }
+        if active_subject.is_empty() {
+            return bypass;
+        }
+        let active_clip = if clip.len() >= 16 {
+            let subj_idx = crate::geom::dfm::BBoxIndex::new(active_boxes);
+            clip.into_iter()
+                .zip(clip_boxes)
+                .filter_map(|(r, bb)| {
+                    (!subj_idx.query(bb.expand(ON_EDGE_MM)).is_empty()).then_some(r)
+                })
+                .collect()
+        } else {
+            clip
+        };
+        (active_subject, active_clip)
+    } else {
+        (subject, clip)
+    };
     let rings = sourced(subject, 0).chain(sourced(clip, 1)).collect();
-    resolve_groups(rings, 0.0, |group| {
+    let out = resolve_groups(rings, 0.0, |group| {
         let (subject, clip): (Vec<_>, Vec<_>) =
             group.into_iter().partition(|(_, source)| *source == 0);
         let (subject, clip) = (untagged(subject), untagged(clip));
@@ -101,7 +260,8 @@ fn overlay_rings(subject: Vec<Ring>, clip: Vec<Ring>, rule: OverlayRule) -> Vec<
         } else {
             flatten_shapes(overlay(&subject, &clip, rule, OverlayFillRule::NonZero))
         }
-    })
+    });
+    merge_bypass(out, bypass)
 }
 
 /// Intersection and difference of two regularized operands, each resolved
@@ -188,7 +348,237 @@ fn split_rings(
     (inside, outside)
 }
 
+fn clip_segment_to_bbox(
+    a: crate::geom::Point,
+    b: crate::geom::Point,
+    bbox: BBox,
+) -> Option<(crate::geom::Point, crate::geom::Point)> {
+    let (dx, dy) = (b.x - a.x, b.y - a.y);
+    let (mut t0, mut t1) = (0.0_f64, 1.0_f64);
+    for (p, q) in [
+        (-dx, a.x - bbox.min.x),
+        (dx, bbox.max.x - a.x),
+        (-dy, a.y - bbox.min.y),
+        (dy, bbox.max.y - a.y),
+    ] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                t0 = t0.max(r);
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                t1 = t1.min(r);
+            }
+        }
+    }
+    let eps = numerical_error(bbox);
+    let endpoint = |t: f64, orig: crate::geom::Point| {
+        if t == 0.0 || t == 1.0 {
+            return orig;
+        }
+        let mut x = a.x + t * dx;
+        let mut y = a.y + t * dy;
+        if (x - bbox.min.x).abs() <= eps {
+            x = bbox.min.x;
+        } else if (x - bbox.max.x).abs() <= eps {
+            x = bbox.max.x;
+        }
+        if (y - bbox.min.y).abs() <= eps {
+            y = bbox.min.y;
+        } else if (y - bbox.max.y).abs() <= eps {
+            y = bbox.max.y;
+        }
+        crate::geom::Point::new(x, y)
+    };
+    Some((endpoint(t0, a), endpoint(t1, b)))
+}
+
 impl ContourSet {
+    pub fn clip_to_bbox(&self, clip_bbox: BBox, boundary: &PreparedRegion) -> Self {
+        if self.is_empty()
+            || !self.bbox.intersects(clip_bbox)
+            || clip_bbox.width() <= 0.0
+            || clip_bbox.height() <= 0.0
+        {
+            return Self::empty(self.resolution);
+        }
+        if boundary.segments.len() <= 256
+            || (self.ring_count() <= 64
+                && self
+                    .bounded_rings()
+                    .filter(|(_, b)| b.intersects(clip_bbox))
+                    .map(|(r, _)| r.len())
+                    .sum::<usize>()
+                    <= 256)
+        {
+            return self.reaching(clip_bbox);
+        }
+        let (x0, x1, y0, y1) = (
+            clip_bbox.min.x,
+            clip_bbox.max.x,
+            clip_bbox.min.y,
+            clip_bbox.max.y,
+        );
+        let mut chords = Vec::new();
+        let mut clipped_any = false;
+        let (mut bottom, mut right, mut top, mut left) =
+            (vec![x0, x1], vec![y0, y1], vec![x0, x1], vec![y0, y1]);
+        boundary.for_each_segment_meeting(clip_bbox, |id| {
+            let (a, b) = boundary.segments[id];
+            let Some((p, q)) = clip_segment_to_bbox(a, b, clip_bbox) else {
+                return;
+            };
+            if p != a || q != b {
+                clipped_any = true;
+            }
+            if p == q
+                || (p.x == q.x && (p.x == x0 || p.x == x1))
+                || (p.y == q.y && (p.y == y0 || p.y == y1))
+            {
+                return;
+            }
+            for pt in [p, q] {
+                if pt.y == y0 {
+                    bottom.push(pt.x);
+                }
+                if pt.x == x1 {
+                    right.push(pt.y);
+                }
+                if pt.y == y1 {
+                    top.push(pt.x);
+                }
+                if pt.x == x0 {
+                    left.push(pt.y);
+                }
+            }
+            chords.push((p, q));
+        });
+        if chords.is_empty() {
+            return if boundary.winding(clip_bbox.center()) != 0 {
+                Self::from_regularized(
+                    vec![vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1]]],
+                    self.resolution,
+                    self.uncertainty_mm,
+                )
+            } else {
+                Self::empty(self.resolution)
+            };
+        }
+        let max_step = clip_bbox.width().min(clip_bbox.height()) * 0.25;
+        let mut border_edges = Vec::new();
+        for (coords, rev, inward, horiz, fixed) in [
+            (
+                &mut bottom,
+                false,
+                crate::geom::Point::new(0.0, 1.0),
+                true,
+                y0,
+            ),
+            (
+                &mut right,
+                false,
+                crate::geom::Point::new(-1.0, 0.0),
+                false,
+                x1,
+            ),
+            (&mut top, true, crate::geom::Point::new(0.0, -1.0), true, y1),
+            (
+                &mut left,
+                true,
+                crate::geom::Point::new(1.0, 0.0),
+                false,
+                x0,
+            ),
+        ] {
+            coords.sort_by(f64::total_cmp);
+            coords.dedup();
+            if rev {
+                coords.reverse();
+            }
+            let pt = |c: f64| {
+                if horiz {
+                    crate::geom::Point::new(c, fixed)
+                } else {
+                    crate::geom::Point::new(fixed, c)
+                }
+            };
+            for pair in coords.windows(2) {
+                if pair[0] == pair[1] {
+                    continue;
+                }
+                let (u, v) = (pt(pair[0]), pt(pair[1]));
+                let mid = u.midpoint(v);
+                let d_min = if chords.len() > 32 {
+                    boundary
+                        .nearest_within(mid, max_step)
+                        .map_or(max_step, |d| d.mm)
+                } else {
+                    chords
+                        .iter()
+                        .map(|&(a, b)| crate::geom::dist::point_segment(mid, a, b).0)
+                        .fold(max_step, f64::min)
+                };
+                if boundary.winding(mid + inward * (d_min * 0.5).max(1e-12)) != 0 {
+                    border_edges.push((u, v));
+                }
+            }
+        }
+        let unclipped_inside = !clipped_any && border_edges.is_empty();
+        chords.extend(border_edges);
+        let key = |p: crate::geom::Point| {
+            (
+                (if p.x == 0.0 { 0.0 } else { p.x }).to_bits(),
+                (if p.y == 0.0 { 0.0 } else { p.y }).to_bits(),
+            )
+        };
+        let mut out: FxHashMap<(u64, u64), Vec<crate::geom::Point>> =
+            FxHashMap::with_capacity_and_hasher(chords.len(), Default::default());
+        let mut branched = false;
+        for (u, v) in chords {
+            let entry = out.entry(key(u)).or_default();
+            if !entry.is_empty() {
+                branched = true;
+            }
+            entry.push(v);
+        }
+        let mut raw_rings = Vec::new();
+        let keys: Vec<_> = out.keys().copied().collect();
+        for start_key in keys {
+            while let Some(mut next) = out.get_mut(&start_key).and_then(Vec::pop) {
+                let mut ring = vec![[f64::from_bits(start_key.0), f64::from_bits(start_key.1)]];
+                while key(next) != start_key {
+                    ring.push([next.x, next.y]);
+                    let Some(n) = out.get_mut(&key(next)).and_then(Vec::pop) else {
+                        return self.reaching(clip_bbox);
+                    };
+                    next = n;
+                }
+                if ring.len() >= 3 {
+                    raw_rings.push(ring);
+                }
+            }
+        }
+        let simplified = if unclipped_inside && !branched {
+            raw_rings
+        } else {
+            super::simplify_rings(raw_rings, crate::geom::FillRule::NonZero)
+        };
+        if simplified.is_empty() {
+            Self::empty(self.resolution)
+        } else {
+            Self::from_regularized(simplified, self.resolution, self.uncertainty_mm)
+        }
+    }
+
     pub fn union_all(
         resolution: Resolution,
         regions: impl IntoIterator<Item = Self>,
@@ -225,43 +615,62 @@ impl ContourSet {
             }
             id
         }
-        for first in 0..regions.len() {
+        let contains = |region: &Self, boundary: &PreparedRegion| {
+            region.rings().any(|ring| {
+                boundary.contains_regular_point(crate::geom::Point::new(ring[0][0], ring[0][1]))
+            })
+        };
+        let bboxes: Vec<BBox> = regions
+            .iter()
+            .map(|(region, _)| region.bbox.expand(guard))
+            .collect();
+        let bbox_index = crate::geom::dfm::BBoxIndex::new(bboxes);
+        let mut candidate_pairs = Vec::new();
+        for (first, &(left, _)) in regions.iter().enumerate() {
+            for second in bbox_index.query(left.bbox) {
+                if second < first {
+                    candidate_pairs.push((first, second));
+                }
+            }
+        }
+        let test_pair = |&(first, second): &(usize, usize)| -> bool {
             let (left, left_boundary) = regions[first];
-            for (second, &(right, right_boundary)) in regions[..first].iter().enumerate() {
-                if !left.bbox.expand(guard).intersects(right.bbox) {
-                    continue;
-                }
-                let a = root(&mut parents, first);
-                let b = root(&mut parents, second);
-                if a == b {
-                    continue;
-                }
-                // Once boundaries are separated, winding is constant on
-                // each ring; one vertex settles its containment.
-                let contains = |region: &Self, boundary: &PreparedRegion| {
-                    region.rings().any(|ring| {
-                        boundary
-                            .contains_regular_point(crate::geom::Point::new(ring[0][0], ring[0][1]))
-                    })
-                };
-                if left_boundary.has_boundary_within(right_boundary, guard)
-                    || contains(left, right_boundary)
-                    || contains(right, left_boundary)
-                {
-                    parents[a] = b;
-                }
+            let (right, right_boundary) = regions[second];
+            left_boundary.has_boundary_within(right_boundary, guard)
+                || contains(left, right_boundary)
+                || contains(right, left_boundary)
+        };
+        use rayon::prelude::*;
+        let touching: Vec<_> = if candidate_pairs.len() >= 128 {
+            candidate_pairs
+                .par_iter()
+                .filter(|p| test_pair(p))
+                .copied()
+                .collect()
+        } else {
+            candidate_pairs
+                .into_iter()
+                .filter(|p| test_pair(p))
+                .collect()
+        };
+        for (first, second) in touching {
+            let a = root(&mut parents, first);
+            let b = root(&mut parents, second);
+            if a != b {
+                parents[a] = b;
             }
         }
         let mut groups = (0..regions.len()).map(|_| Vec::new()).collect::<Vec<_>>();
         for (id, region) in regions.into_iter().enumerate() {
             groups[root(&mut parents, id)].push(region);
         }
-        let mut rings = Vec::new();
-        let mut boundaries = Vec::new();
-        for group in groups.into_iter().filter(|group| !group.is_empty()) {
+        let non_empty: Vec<_> = groups
+            .into_iter()
+            .filter(|group| !group.is_empty())
+            .collect();
+        let merge_group = |group: Vec<(&'a Self, &'a PreparedRegion)>| -> (Vec<Ring>, std::borrow::Cow<'a, PreparedRegion>) {
             if let [(region, boundary)] = group.as_slice() {
-                rings.extend(region.to_rings());
-                boundaries.push(std::borrow::Cow::Borrowed(*boundary));
+                (region.to_rings(), std::borrow::Cow::Borrowed(*boundary))
             } else {
                 let group = Self::from_regularized(
                     union_rings(
@@ -274,9 +683,20 @@ impl ContourSet {
                     resolution,
                     uncertainty + numeric,
                 );
-                boundaries.push(std::borrow::Cow::Owned(group.prepare_query()));
-                rings.extend(group.into_rings());
+                let boundary = std::borrow::Cow::Owned(group.prepare_query());
+                (group.into_rings(), boundary)
             }
+        };
+        let merged: Vec<_> = if non_empty.len() >= 16 {
+            non_empty.into_par_iter().map(merge_group).collect()
+        } else {
+            non_empty.into_iter().map(merge_group).collect()
+        };
+        let mut rings = Vec::new();
+        let mut boundaries = Vec::with_capacity(merged.len());
+        for (group_rings, boundary) in merged {
+            rings.extend(group_rings);
+            boundaries.push(boundary);
         }
         let region = Self::from_regularized(rings, resolution, uncertainty + numeric).checked()?;
         let boundary = PreparedRegion::joined(
@@ -326,8 +746,14 @@ impl ContourSet {
         boundary: &PreparedRegion,
     ) -> Result<Self, AccuracyError> {
         let numeric = numerical_error(self.bbox.union(clip.bbox));
+        let resolution = self.resolution.meet(clip.resolution);
+        let uncertainty = self.uncertainty_mm.max(clip.uncertainty_mm) + numeric;
         let separated = match self.side_of(boundary) {
-            Some(inside) => !inside,
+            Some(true) if boundary.segments.len() > 256 => {
+                return Self::from_regularized(self.to_rings(), resolution, uncertainty).checked();
+            }
+            Some(true) => false,
+            Some(false) => true,
             None => {
                 // Overlapping boxes need not mean overlapping regions. With
                 // separated boundaries, winding is constant along each ring.
@@ -348,16 +774,27 @@ impl ContourSet {
                     }
             }
         };
-        if !separated {
+        if separated {
+            return Self::from_regularized(Vec::new(), resolution, uncertainty).checked();
+        }
+        if boundary.segments.len() <= 256 {
             return self.intersection(clip);
         }
-        let uncertainty = self.uncertainty_mm.max(clip.uncertainty_mm) + numeric;
-        Self::from_regularized(
-            Vec::new(),
-            self.resolution.meet(clip.resolution),
-            uncertainty,
-        )
-        .checked()
+        let local_clip = clip.clip_to_bbox(
+            self.bbox
+                .expand(numeric + 4.0 * crate::geom::tol::REGION_MM),
+            boundary,
+        );
+        let rings = if local_clip.is_empty() {
+            Vec::new()
+        } else {
+            overlay_rings(
+                self.to_rings(),
+                local_clip.into_rings(),
+                OverlayRule::Intersect,
+            )
+        };
+        Self::from_regularized(rings, resolution, uncertainty).checked()
     }
 
     /// The parts of `self` inside and outside `clip`: exactly
@@ -376,6 +813,40 @@ impl ContourSet {
         );
         let resolution = self.resolution.meet(clip.resolution);
         let uncertainty = self.uncertainty_mm.max(clip.uncertainty_mm) + numeric;
+        Ok((
+            Self::from_regularized(inside, resolution, uncertainty).checked()?,
+            Self::from_regularized(outside, resolution, uncertainty).checked()?,
+        ))
+    }
+
+    pub fn intersection_and_difference_with_index(
+        &self,
+        clip: &Self,
+        boundary: &PreparedRegion,
+    ) -> Result<(Self, Self), AccuracyError> {
+        let numeric = numerical_error(self.bbox.union(clip.bbox));
+        let resolution = self.resolution.meet(clip.resolution);
+        let uncertainty = self.uncertainty_mm.max(clip.uncertainty_mm) + numeric;
+        if let Some(inside) = self.side_of(boundary) {
+            let empty = Self::from_regularized(Vec::new(), resolution, uncertainty).checked()?;
+            let copy =
+                Self::from_regularized(self.to_rings(), resolution, uncertainty).checked()?;
+            return Ok(if inside { (copy, empty) } else { (empty, copy) });
+        }
+        let local_clip = clip.clip_to_bbox(
+            self.bbox
+                .expand(numeric + 4.0 * crate::geom::tol::REGION_MM),
+            boundary,
+        );
+        if local_clip.is_empty() {
+            let empty = Self::from_regularized(Vec::new(), resolution, uncertainty).checked()?;
+            let copy =
+                Self::from_regularized(self.to_rings(), resolution, uncertainty).checked()?;
+            return Ok((empty, copy));
+        }
+        let reaching = self.reaching(local_clip.bbox.expand(numeric));
+        let reaching = (reaching.rings.len() < self.rings.len()).then(|| reaching.into_rings());
+        let (inside, outside) = split_rings(self.to_rings(), reaching, local_clip.into_rings());
         Ok((
             Self::from_regularized(inside, resolution, uncertainty).checked()?,
             Self::from_regularized(outside, resolution, uncertainty).checked()?,
@@ -576,6 +1047,7 @@ impl PaintComposer {
         let run = std::mem::take(&mut self.run);
         let image = std::mem::take(&mut self.image);
         let pending_dark = std::mem::take(&mut self.pending_dark);
+        let run_sources = self.run_sources;
         self.run_sources = 0;
         self.uncertainty_mm += numerical_error(
             run.iter()
@@ -584,6 +1056,7 @@ impl PaintComposer {
                 .fold(rings_bbox(&image), |bbox, ring| bbox.union(ring)),
         );
         self.image = match polarity {
+            Polarity::Dark if image.is_empty() && run_sources <= 1 => untagged(run),
             Polarity::Dark => union_rings(sourced(image, 0).chain(run).collect()),
             Polarity::Clear if !pending_dark.is_empty() => {
                 union_difference_rings(pending_dark, untagged(run))

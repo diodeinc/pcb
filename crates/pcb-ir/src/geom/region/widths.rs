@@ -1,8 +1,55 @@
 //! Widths on unsnapped segment bisectors. All classification boundaries are
 //! quadratic roots; polylines are made only after measurement, for display.
 
+use rustc_hash::FxHashMap;
+
 use super::PreparedRegion;
 use crate::geom::{BBox, Point, accuracy::numerical_error, dist};
+
+fn vertex_key(p: Point) -> (u64, u64) {
+    let norm = |v: f64| if v == 0.0 { 0.0 } else { v };
+    (norm(p.x).to_bits(), norm(p.y).to_bits())
+}
+
+pub(crate) struct VertexEdges {
+    ranges: FxHashMap<(u64, u64), (u32, u32)>,
+    edges: Vec<usize>,
+}
+
+impl VertexEdges {
+    pub(crate) fn new(boundary: &PreparedRegion) -> Self {
+        let mut counts: FxHashMap<(u64, u64), u32> =
+            FxHashMap::with_capacity_and_hasher(boundary.segments.len(), Default::default());
+        for &(a, b) in &boundary.segments {
+            *counts.entry(vertex_key(a)).or_insert(0) += 1;
+            if a != b {
+                *counts.entry(vertex_key(b)).or_insert(0) += 1;
+            }
+        }
+        let mut ranges: FxHashMap<(u64, u64), (u32, u32)> =
+            FxHashMap::with_capacity_and_hasher(counts.len(), Default::default());
+        let mut total = 0u32;
+        for (k, c) in counts {
+            ranges.insert(k, (total, total));
+            total += c;
+        }
+        let mut edges = vec![0usize; total as usize];
+        for (id, &(a, b)) in boundary.segments.iter().enumerate() {
+            for p in [Some(a), (a != b).then_some(b)].into_iter().flatten() {
+                let (_, end) = ranges.get_mut(&vertex_key(p)).unwrap();
+                edges[*end as usize] = id;
+                *end += 1;
+            }
+        }
+        Self { ranges, edges }
+    }
+
+    fn incident(&self, p: Point) -> &[usize] {
+        self.ranges
+            .get(&vertex_key(p))
+            .map_or(&[], |&(s, e)| &self.edges[s as usize..e as usize])
+    }
+}
 
 type Polynomial = [f64; 3];
 
@@ -18,19 +65,23 @@ fn value(p: Polynomial, t: f64) -> f64 {
     p[2].mul_add(t, p[1]).mul_add(t, p[0])
 }
 
-fn roots([c, b, a]: Polynomial) -> Vec<f64> {
+fn roots([c, b, a]: Polynomial) -> ([f64; 2], usize) {
     if a == 0.0 {
-        return if b == 0.0 { vec![] } else { vec![-c / b] };
+        return if b == 0.0 {
+            ([0.0; 2], 0)
+        } else {
+            ([-c / b, 0.0], 1)
+        };
     }
     let discriminant = b.mul_add(b, -4.0 * a * c);
     if discriminant < 0.0 {
-        return vec![];
+        return ([0.0; 2], 0);
     }
     let q = -0.5 * (b + discriminant.sqrt().copysign(b));
     if q == 0.0 {
-        vec![-b / (2.0 * a)]
+        ([-b / (2.0 * a), 0.0], 1)
     } else {
-        vec![q / a, c / q]
+        ([q / a, c / q], 2)
     }
 }
 
@@ -40,7 +91,8 @@ struct SegmentClearance {
     projection: Polynomial,
     length: f64,
     endpoints: [Polynomial; 2],
-    line: Vec<Polynomial>,
+    line: [Polynomial; 2],
+    line_len: u8,
 }
 
 impl SegmentClearance {
@@ -53,41 +105,11 @@ impl SegmentClearance {
             value(self.endpoints[0], t) >= 0.0
         } else if projection >= self.length {
             value(self.endpoints[1], t) >= 0.0
+        } else if self.line_len == 1 {
+            value(self.line[0], t) >= 0.0
         } else {
-            self.line.iter().map(|&p| value(p, t)).product::<f64>() >= 0.0
+            value(self.line[0], t) * value(self.line[1], t) >= 0.0
         }
-    }
-}
-
-/// Index from exact boundary vertices to their segment ids, for endpoint
-/// contact constraints that must not depend on a spatial query box.
-#[derive(Default)]
-pub(crate) struct ContactIndex {
-    map: std::collections::HashMap<(u64, u64), Vec<usize>>,
-}
-
-fn point_key(point: Point) -> (u64, u64) {
-    // Normalize signed zero: `Point` equality treats `-0.0 == 0.0`, so the
-    // index must hash them identically or contacts miss incident segments.
-    let normalize = |value: f64| if value == 0.0 { 0.0 } else { value };
-    (normalize(point.x).to_bits(), normalize(point.y).to_bits())
-}
-
-impl ContactIndex {
-    pub(crate) fn for_segments(segments: &[(Point, Point)]) -> Self {
-        let mut index = Self::default();
-        for (id, &(start, end)) in segments.iter().enumerate() {
-            index.map.entry(point_key(start)).or_default().push(id);
-            if point_key(end) != point_key(start) {
-                index.map.entry(point_key(end)).or_default().push(id);
-            }
-        }
-        index
-    }
-
-    /// Ids of segments sharing `point`, in source order.
-    pub(crate) fn sharers(&self, point: Point) -> &[usize] {
-        self.map.get(&point_key(point)).map_or(&[], Vec::as_slice)
     }
 }
 
@@ -103,23 +125,40 @@ pub(crate) struct WidthAxis {
 }
 
 impl WidthAxis {
+    #[cfg(test)]
     pub fn between(first: (Point, Point), second: (Point, Point), bounds: BBox) -> Vec<Self> {
+        let mut axes = Vec::with_capacity(9);
+        Self::push_between(first, second, bounds, &mut |_| true, &mut axes);
+        axes
+    }
+
+    pub(crate) fn push_between(
+        first: (Point, Point),
+        second: (Point, Point),
+        bounds: BBox,
+        accept: &mut impl FnMut([(Point, Point); 2]) -> bool,
+        axes: &mut Vec<Self>,
+    ) {
         let features = |(a, b)| {
             if a == b {
-                vec![(a, a)]
+                ([(a, a), (a, a), (a, a)], 1)
             } else {
-                vec![(a, a), (b, b), (a, b)]
+                ([(a, a), (b, b), (a, b)], 3)
             }
         };
-        let mut axes = Vec::new();
-        for first in features(first) {
-            for second in features(second) {
+        let (f1, n1) = features(first);
+        let (f2, n2) = features(second);
+        for &first in &f1[..n1] {
+            for &second in &f2[..n2] {
                 let (mut first, mut second) = (first, second);
                 // Put the point first in point/line pairs.
                 if first.0 != first.1 && second.0 == second.1 {
                     std::mem::swap(&mut first, &mut second);
                 }
                 let contacts = [first, second];
+                if !accept(contacts) {
+                    continue;
+                }
                 if first.0 == first.1 && second.0 == second.1 {
                     let across = second.0 - first.0;
                     let diameter = across.length();
@@ -196,7 +235,6 @@ impl WidthAxis {
                 }
             }
         }
-        axes
     }
 
     fn at(self, t: f64) -> Point {
@@ -288,7 +326,8 @@ impl WidthAxis {
                 } else {
                     sign * limit
                 };
-                cuts.extend(roots(polynomial));
+                let (r, n) = roots(polynomial);
+                cuts.extend_from_slice(&r[..n]);
             }
         }
         self.clip(cuts, |t, _| {
@@ -318,45 +357,30 @@ impl WidthAxis {
         }
     }
 
-    pub(crate) fn in_region_with_contact_index(
+    #[cfg(test)]
+    pub(crate) fn in_region_fast(
         self,
         region: &PreparedRegion,
         boundary: &PreparedRegion,
         radius_cap: f64,
-        contact_index: &ContactIndex,
+    ) -> Vec<Self> {
+        self.in_region_indexed(region, boundary, None, radius_cap)
+    }
+
+    pub(crate) fn in_region_indexed(
+        self,
+        region: &PreparedRegion,
+        boundary: &PreparedRegion,
+        vertex_edges: Option<&VertexEdges>,
+        radius_cap: f64,
     ) -> Vec<Self> {
         let bounds = self.bounds();
         if !bounds.intersects(region.bounds()) {
             return Vec::new();
         }
         let error = numerical_error(bounds.union(region.bounds()));
-        // Endpoint contact constraints must match the un-narrowed query
-        // exactly: they cut along half-planes through far contact vertices,
-        // so a spatial box around the axis cannot decide them. Resolve every
-        // segment sharing a contact endpoint through the index, keeping those
-        // the original query box would have returned.
-        let original_box = self.disk_bounds(error);
-        let mut cone_ids = Vec::new();
-        for (a, b) in self.contacts {
-            for point in [a, b] {
-                cone_ids.extend(contact_index.sharers(point).iter().copied());
-            }
-        }
-        cone_ids.sort_unstable();
-        cone_ids.dedup();
-        let cones = cone_ids
-            .into_iter()
-            .filter(|&id| {
-                let (start, end) = boundary.segments[id];
-                BBox::spanning(start, end).intersects(original_box)
-            })
-            .map(|id| boundary.segments[id])
-            .collect::<Vec<_>>();
         // Narrow the parameter range to radii the downstream measurement can
-        // keep: every kept axis portion has radius at most the acceptance
-        // threshold (plus evaluation slack), so portions beyond it are
-        // discarded either way. The hull is a superset of the sublevel set,
-        // hence safe.
+        // keep before doing any contact-index or BVH work.
         let mut narrowed = self;
         if radius_cap.is_finite() {
             let Some(range) = narrowed.range_with_radius_below(radius_cap + error) else {
@@ -366,89 +390,140 @@ impl WidthAxis {
             if narrowed.range.0 > narrowed.range.1 {
                 return Vec::new();
             }
+            if !narrowed.bounds().intersects(region.bounds()) {
+                return Vec::new();
+            }
         }
         let cut_bounds = narrowed.disk_bounds(error);
-        let constraints = self.contact_constraints(&cones);
-        // Supporting lines can extend across an entire component even when
-        // their finite contact edges are tiny. Reject impossible contacts
-        // before querying walls, then confine clearance work to their hull.
-        // Keep twice the final singleton slack so a new hull endpoint cannot
-        // itself establish a tolerated contact.
-        for &constraint in &constraints {
-            let mut guarded = constraint;
-            guarded[0] += 2.0 * error;
-            let Some(range) = Self::sublevel_hull(guarded, false, narrowed.range) else {
-                return Vec::new();
-            };
-            narrowed.range = range;
-        }
-        let clearance_bounds = narrowed.disk_bounds(error);
-        // Even a remote wall's supporting line can supply an isolated cut
-        // that validates within tolerance. Preserve those events from the
-        // original radius-only query, not just the walls that can obstruct
-        // a disk in the contact hull.
-        let cut_sources = boundary.segments_meeting(cut_bounds).collect();
-        narrowed.in_region_narrowed(region, error, cut_sources, constraints, clearance_bounds)
-    }
-
-    fn contact_constraints(self, cones: &[(Point, Point)]) -> Vec<Polynomial> {
-        let mut constraints = Vec::new();
+        let original_box = self.disk_bounds(error);
+        let mut constraints = Vec::with_capacity(8);
+        // Apply finite-segment contact constraints first so degenerate or
+        // out-of-range axes exit before touching the BVH for point cones.
         for (a, b) in self.contacts {
             if a != b {
                 let length = a.distance_to(b);
                 let projection = self.projection(a, (b - a) / length);
-                constraints.push(projection);
-                constraints.push([length - projection[0], -projection[1], -projection[2]]);
-            } else {
-                // Endpoint normal cones must include incident edges outside
-                // the narrowed query: their half-planes constrain the contact
-                // even where their finite segments cannot obstruct its disk.
-                for &(start, end) in cones {
+                let p0 = projection;
+                let p1 = [length - projection[0], -projection[1], -projection[2]];
+                for constraint in [p0, p1] {
+                    constraints.push(constraint);
+                    let mut guarded = constraint;
+                    guarded[0] += 2.0 * error;
+                    let Some(range) = Self::sublevel_hull(guarded, false, narrowed.range) else {
+                        return Vec::new();
+                    };
+                    narrowed.range = range;
+                }
+            }
+        }
+        if !narrowed.bounds().intersects(region.bounds()) {
+            return Vec::new();
+        }
+        for (a, b) in self.contacts {
+            if a == b {
+                let mut aborted = false;
+                let mut apply_incident = |id: usize| {
+                    if aborted {
+                        return;
+                    }
+                    let (start, end) = boundary.segments[id];
                     let direction = if a == start {
                         end - start
                     } else if a == end {
                         start - end
                     } else {
-                        continue;
+                        return;
                     };
-                    if direction.length() > 0.0 {
-                        constraints.push(self.projection(a, -direction / direction.length()));
+                    if !BBox::spanning(start, end).intersects(original_box) {
+                        return;
                     }
+                    let len = direction.length();
+                    if len > 0.0 {
+                        let constraint = self.projection(a, -direction / len);
+                        constraints.push(constraint);
+                        let mut guarded = constraint;
+                        guarded[0] += 2.0 * error;
+                        match Self::sublevel_hull(guarded, false, narrowed.range) {
+                            Some(range) => narrowed.range = range,
+                            None => aborted = true,
+                        }
+                    }
+                };
+                if let Some(index) = vertex_edges {
+                    for &id in index.incident(a) {
+                        apply_incident(id);
+                    }
+                } else {
+                    boundary.for_each_segment_meeting(BBox::from_point(a), apply_incident);
+                }
+                if aborted {
+                    return Vec::new();
                 }
             }
         }
-        constraints
+        if !narrowed.bounds().intersects(region.bounds()) {
+            return Vec::new();
+        }
+        let clearance_bounds = narrowed.disk_bounds(error);
+        // Reject impossible axes against the tight post-constraint box before
+        // querying and allocating the wider `cut_bounds` source list.
+        {
+            let radius = narrowed
+                .radius_at(narrowed.range.0)
+                .max(narrowed.radius_at(narrowed.range.1));
+            let guard = 8.0 * error * radius.max(1.0);
+            let mut hull = narrowed.range;
+            let mut rejected = false;
+            boundary.for_each_segment_meeting(clearance_bounds, |id| {
+                if rejected {
+                    return;
+                }
+                let (a, b) = boundary.segments[id];
+                let mut clearance = narrowed.point_clearance(a.midpoint(b));
+                clearance[0] += guard;
+                match Self::sublevel_hull(clearance, false, hull) {
+                    Some(range) => hull = range,
+                    None => rejected = true,
+                }
+            });
+            if rejected {
+                return Vec::new();
+            }
+        }
+        let cut_sources = boundary.segments_meeting(cut_bounds).collect();
+        narrowed.in_region_narrowed(region, error, cut_sources, constraints, clearance_bounds)
     }
 
     /// Hull of the `{t ∈ range}` sublevel set of a polynomial predicate.
     /// The hull is a superset, used only to drop provably useless spans.
     fn sublevel_hull(poly: Polynomial, le_zero: bool, range: (f64, f64)) -> Option<(f64, f64)> {
         let poly = if le_zero { poly } else { poly.map(|p| -p) };
-        let crossings = roots(poly);
-        let mut points = vec![range.0, range.1];
-        points.extend(
-            crossings
-                .iter()
-                .copied()
-                .filter(|&t| t > range.0 && t < range.1),
-        );
-        points.sort_by(f64::total_cmp);
-        points.dedup();
+        let (crossings_arr, crossings_len) = roots(poly);
+        let crossings = &crossings_arr[..crossings_len];
+        let mut points = [0.0; 4];
+        let mut n = 2;
+        points[0] = range.0;
+        points[1] = range.1;
+        for &t in crossings {
+            if t > range.0 && t < range.1 {
+                points[n] = t;
+                n += 1;
+            }
+        }
+        let pts = &mut points[..n];
+        pts.sort_by(f64::total_cmp);
         let mut low = f64::INFINITY;
         let mut high = f64::NEG_INFINITY;
         let satisfies = |t| value(poly, t) <= 0.0;
-        // A tangent root or range endpoint can be the entire closed set.
-        // Retain computed roots conservatively even if evaluation at the
-        // rounded root lands just outside the predicate.
-        for &point in &points {
+        for &point in pts.iter() {
             if satisfies(point) || crossings.contains(&point) {
                 low = low.min(point);
                 high = high.max(point);
             }
         }
-        for pair in points.windows(2) {
+        for pair in pts.windows(2) {
             let (a, b) = (pair[0], pair[1]);
-            if satisfies(a.midpoint(b)) {
+            if a != b && satisfies(a.midpoint(b)) {
                 low = low.min(a);
                 high = high.max(b);
             }
@@ -486,7 +561,7 @@ impl WidthAxis {
         // point on a source wall must lie outside a valid disk. Guard these
         // necessary constraints beyond singleton slack, retaining every
         // original wall cut and final predicate after narrowing the search.
-        if region.segments.len() >= cut_sources.len() {
+        if region.segments.len() >= cut_sources.len() || cut_sources.len() >= 8 {
             let radius = self
                 .radius_at(self.range.0)
                 .max(self.radius_at(self.range.1));
@@ -494,32 +569,47 @@ impl WidthAxis {
             // Leave additional rounding headroom so a new hull endpoint
             // cannot itself establish a tolerated singleton.
             let guard = 8.0 * error * radius.max(1.0);
+            let mut hull = self.range;
             for &(a, b) in &cut_sources {
                 let mut clearance = self.point_clearance(a.midpoint(b));
                 clearance[0] += guard;
-                let Some(range) = Self::sublevel_hull(clearance, false, self.range) else {
+                let Some(range) = Self::sublevel_hull(clearance, false, hull) else {
                     return Vec::new();
                 };
-                self.range = range;
+                hull = range;
+            }
+            if region.segments.len() >= cut_sources.len() {
+                self.range = hull;
             }
         }
-        let mut cuts = constraints
-            .iter()
-            .flat_map(|&polynomial| roots(polynomial))
-            .collect::<Vec<_>>();
-        cuts.extend(roots(self.radius));
+        let (r_lo, r_hi) = self.range;
+        let push_roots = |cuts: &mut Vec<f64>, p: Polynomial| {
+            let (r, n) = roots(p);
+            for &t in &r[..n] {
+                if t > r_lo && t < r_hi {
+                    cuts.push(t);
+                }
+            }
+        };
+        let mut cuts = Vec::with_capacity(constraints.len() * 2 + 16);
+        for &polynomial in &constraints {
+            push_roots(&mut cuts, polynomial);
+        }
+        push_roots(&mut cuts, self.radius);
         // Containment changes only when the center crosses a finite region
         // edge. Remote supporting lines do not introduce containment events.
         // Keep an error margin for tangencies at rounded range endpoints.
-        for (a, b) in region.segments_meeting(self.bounds().expand(error)) {
-            cuts.extend(roots(self.projection(a, perpendicular(b - a))));
-        }
-        let mut clearance = Vec::new();
-        let mut nearby = Vec::new();
+        region.for_each_segment_meeting(self.bounds().expand(error), |id| {
+            let (a, b) = region.segments[id];
+            push_roots(&mut cuts, self.projection(a, perpendicular(b - a)));
+        });
+        let mut clearance = Vec::with_capacity(cut_sources.len());
+        let mut nearby = Vec::with_capacity(cut_sources.len());
         for &(a, b) in &cut_sources {
-            let local = BBox::spanning(a, b).intersects(clearance_bounds);
+            let seg_bbox = BBox::spanning(a, b);
+            let local = seg_bbox.intersects(clearance_bounds);
             if local {
-                nearby.push((a, b));
+                nearby.push((a, b, seg_bbox));
             }
             // These equalities hold by construction, including endpoint
             // contacts after their incident normal-cone constraints above.
@@ -528,8 +618,6 @@ impl WidthAxis {
             }) {
                 continue;
             }
-            let endpoints = [self.point_clearance(a), self.point_clearance(b)];
-            cuts.extend(endpoints.into_iter().flat_map(roots));
             let length = a.distance_to(b);
             let direction = if length == 0.0 {
                 Point::ZERO
@@ -537,35 +625,49 @@ impl WidthAxis {
                 (b - a) / length
             };
             let projection = self.projection(a, direction);
-            cuts.extend(roots(projection));
-            cuts.extend(roots([
-                projection[0] - length,
-                projection[1],
-                projection[2],
-            ]));
+            push_roots(&mut cuts, projection);
+            push_roots(
+                &mut cuts,
+                [projection[0] - length, projection[1], projection[2]],
+            );
+            if !local {
+                continue;
+            }
+            let endpoints = [self.point_clearance(a), self.point_clearance(b)];
+            push_roots(&mut cuts, endpoints[0]);
+            push_roots(&mut cuts, endpoints[1]);
             let distance = self.projection(a, perpendicular(direction));
-            let line = if self.squared_radius {
-                vec![[
-                    distance[0] * distance[0] - self.radius[0],
-                    2.0 * distance[0] * distance[1] - self.radius[1],
-                    distance[1] * distance[1] - self.radius[2],
-                ]]
+            let (line, line_len) = if self.squared_radius {
+                (
+                    [
+                        [
+                            distance[0] * distance[0] - self.radius[0],
+                            2.0 * distance[0] * distance[1] - self.radius[1],
+                            distance[1] * distance[1] - self.radius[2],
+                        ],
+                        [0.0; 3],
+                    ],
+                    1u8,
+                )
             } else {
                 // d²-r² = (d-r)(d+r); both factors are quadratic.
-                [-1.0, 1.0]
-                    .map(|sign| std::array::from_fn(|i| distance[i] + sign * self.radius[i]))
-                    .to_vec()
+                (
+                    [-1.0, 1.0]
+                        .map(|sign| std::array::from_fn(|i| distance[i] + sign * self.radius[i])),
+                    2u8,
+                )
             };
-            cuts.extend(line.iter().copied().flat_map(roots));
-            if local {
-                clearance.push(SegmentClearance {
-                    bounds: BBox::spanning(a, b),
-                    projection,
-                    length,
-                    endpoints,
-                    line,
-                });
+            for &p in &line[..line_len as usize] {
+                push_roots(&mut cuts, p);
             }
+            clearance.push(SegmentClearance {
+                bounds: seg_bbox,
+                projection,
+                length,
+                endpoints,
+                line,
+                line_len,
+            });
         }
         // Small residue boundaries reject centers cheaply. For large residues,
         // let a nearby wall reject the disk before paying for containment.
@@ -576,13 +678,21 @@ impl WidthAxis {
             // makes of it; rounding keeps such a point within `error` of the
             // edge's bounds.
             let inside = || {
-                region.winding(center) != 0
-                    || region
-                        .segments_meeting(BBox::from_point(center).expand(error))
-                        .any(|(a, b)| {
-                            dot(center - a, perpendicular(b - a)) == 0.0
-                                && dot(center - a, center - b) <= 0.0
-                        })
+                if region.winding(center) != 0 {
+                    return true;
+                }
+                let mut on_edge = false;
+                region.for_each_segment_meeting(BBox::from_point(center).expand(error), |id| {
+                    if !on_edge {
+                        let (a, b) = region.segments[id];
+                        if dot(center - a, perpendicular(b - a)) == 0.0
+                            && dot(center - a, center - b) <= 0.0
+                        {
+                            on_edge = true;
+                        }
+                    }
+                });
+                on_edge
             };
             if inside_first && !inside() {
                 return false;
@@ -599,8 +709,8 @@ impl WidthAxis {
                         < -error * (vectors[0].length() + vectors[1].length())
                     && nearby
                         .iter()
-                        .filter(|&&(a, b)| BBox::spanning(a, b).intersects(disk_bounds))
-                        .all(|&(a, b)| dist::point_segment(center, a, b).0 >= radius - error)
+                        .filter(|&&(_, _, sb)| sb.intersects(disk_bounds))
+                        .all(|&(a, b, _)| dist::point_segment(center, a, b).0 >= radius - error)
             } else {
                 // Tolerant point checks must never certify an open interval:
                 // its membership is constant only for these exact root predicates.
@@ -623,9 +733,11 @@ impl WidthAxis {
                 .push((-self.radius[1] / (2.0 * self.radius[2])).clamp(self.range.0, self.range.1));
         }
         if !self.squared_radius {
+            let (r, n) = roots(self.radius);
             candidates.extend(
-                roots(self.radius)
-                    .into_iter()
+                r[..n]
+                    .iter()
+                    .copied()
                     .filter(|t| (self.range.0..=self.range.1).contains(t)),
             );
         }
@@ -681,8 +793,7 @@ mod tests {
     }
 
     fn validate(axis: WidthAxis, region: &ContourSet, boundary: &PreparedRegion) -> Vec<WidthAxis> {
-        let index = ContactIndex::for_segments(&boundary.segments);
-        axis.in_region_with_contact_index(&region.prepare_query(), boundary, f64::INFINITY, &index)
+        axis.in_region_fast(&region.prepare_query(), boundary, f64::INFINITY)
     }
 
     #[test]
@@ -733,14 +844,12 @@ mod tests {
             .into_iter()
             .find(|a| a.contacts == [point, wall])
             .unwrap();
-        let index = ContactIndex::for_segments(&boundary.segments);
         // At cap=.75 the radius-only query still reaches the remote wall at
         // y=1.5; the contact-narrowed clearance box does not. Its projection
         // gives t=0, and the finite contact starts at t=1e-14. Neither root
         // may disappear, and no guarded hull endpoint may be added.
         for cap in [f64::INFINITY, 0.75] {
-            let axes =
-                axis.in_region_with_contact_index(&region.prepare_query(), &boundary, cap, &index);
+            let axes = axis.in_region_fast(&region.prepare_query(), &boundary, cap);
             assert_eq!(
                 axes.iter().map(|a| a.range).collect::<Vec<_>>(),
                 [(0.0, 0.0), (1e-14, 1e-14)],
@@ -844,16 +953,20 @@ mod tests {
     }
 
     #[test]
-    fn contact_index_treats_signed_zero_as_equal() {
-        // `Point` equality treats `-0.0 == 0.0`; the index must too, or a
-        // contact misses an incident segment while clearance still skips it.
+    fn contact_query_treats_signed_zero_as_equal() {
+        // `Point` equality treats `-0.0 == 0.0`; BVH point queries must too,
+        // or a contact misses an incident segment while clearance skips it.
         let segments = vec![
             (Point::new(-0.0, 0.0), Point::new(1.0, 0.0)),
             (Point::new(0.0, -0.0), Point::new(0.0, 1.0)),
         ];
-        let index = ContactIndex::for_segments(&segments);
-        assert_eq!(index.sharers(Point::new(0.0, 0.0)), &[0, 1]);
-        assert_eq!(index.sharers(Point::new(-0.0, -0.0)), &[0, 1]);
+        let boundary = PreparedRegion::from_segments(segments, 0.0);
+        for query in [Point::new(0.0, 0.0), Point::new(-0.0, -0.0)] {
+            let mut ids = Vec::new();
+            boundary.for_each_segment_meeting(BBox::from_point(query), |id| ids.push(id));
+            ids.sort_unstable();
+            assert_eq!(ids, vec![0, 1]);
+        }
     }
 
     #[test]

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use anyhow::Result;
 
-use super::{Document, FeaturePlacementGroup, FeatureSet};
+use super::{Document, Feature, FeaturePlacementGroup, FeatureSet};
 use crate::geom::{Affine2, BBox, Span};
 
 pub(super) fn append_span<T: Clone>(target: &mut Vec<T>, source: &[T], span: Span) -> Span {
@@ -22,6 +22,7 @@ pub(super) fn append_transformed_layer(
     layer_index: usize,
     transform: Affine2,
     source_instance: Option<u32>,
+    feature_filter: &dyn Fn(&Feature) -> bool,
 ) -> Result<BBox> {
     let layer = &source.layers[layer_index];
     let mut layer_bbox = BBox::empty();
@@ -44,6 +45,9 @@ pub(super) fn append_transformed_layer(
         });
 
         for feature in source_set.features.slice(&source.features) {
+            if feature.placement_group.is_none() && !feature_filter(feature) {
+                continue;
+            }
             let spec_refs =
                 append_span(&mut target.spec_refs, &source.spec_refs, feature.spec_refs);
             let target_placement_group = feature.placement_group.map(|source_group_id| {

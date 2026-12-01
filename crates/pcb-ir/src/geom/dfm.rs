@@ -1,11 +1,3 @@
-//! Geometry measurements shared by manufacturability checks.
-//!
-//! Every query here answers with a [`Distance`]: a signed length between
-//! two witness points, carrying the uncertainty of the flattened boundaries
-//! it was measured against. Deciding whether a distance violates a limit is
-//! the caller's policy, via [`Distance::certainly_below`].
-
-use crate::geom::{AccuracyError, GeometryAccuracy, Resolution};
 use std::collections::BTreeMap;
 
 use crate::geom::bbox::BBox;
@@ -14,17 +6,12 @@ use crate::geom::point::Point;
 use crate::geom::region::{
     ContourSet, PreparedRegion, TwoSidedResidualComponent, WidthAxis, gap_reach_mm,
 };
-use crate::geom::tol;
+use crate::geom::{AccuracyError, GeometryAccuracy, Resolution, tol};
 
 pub use crate::geom::dist::Distance;
 
-/// Absorbs floating-point unit conversion when a measurement sits exactly on
-/// its limit.
 pub const COMPARISON_EPSILON_MM: f64 = 1e-6;
 
-/// Candidate index over ring or shape bounds, on a grid of about sixty-four
-/// cells across. Every bounds is registered in each cell it covers, so a
-/// large enclosing ring stays queryable in a small region of interest.
 #[derive(Debug)]
 pub struct BBoxIndex {
     bounds: Vec<BBox>,
@@ -38,16 +25,15 @@ impl BBoxIndex {
         let grid = CellGrid::new(
             pitch,
             total,
-            bounds.iter().enumerate().flat_map(|(id, &bounds)| {
-                CellGrid::cells_of(bounds, pitch).map(move |cell| (id as u32, cell))
+            bounds.iter().enumerate().flat_map(|(id, &b)| {
+                CellGrid::cells_of(b, pitch).map(move |cell| (id as u32, cell))
             }),
         );
         Self { bounds, grid }
     }
 
-    /// The ids of the bounds meeting `bbox`, ascending.
     pub fn query(&self, bbox: BBox) -> Vec<usize> {
-        let mut ids = self.grid.rectangle(bbox).collect::<Vec<_>>();
+        let mut ids: Vec<_> = self.grid.rectangle(bbox).collect();
         ids.sort_unstable();
         ids.dedup();
         ids.into_iter()
@@ -57,10 +43,16 @@ impl BBoxIndex {
     }
 }
 
+pub fn unit_dir(delta: Point) -> Point {
+    let len = delta.length();
+    if len <= f64::EPSILON {
+        Point::new(1.0, 0.0)
+    } else {
+        delta / len
+    }
+}
+
 impl PreparedRegion {
-    /// Parameter intervals along a segment within `distance_mm` of the
-    /// indexed boundary. Unlike a nearest-point query, these certify the
-    /// complete covered extent, including gaps between disjoint boundaries.
     pub fn segment_boundary_intervals(
         &self,
         start: Point,
@@ -78,115 +70,67 @@ impl PreparedRegion {
         )
     }
 
-    /// The boundary point nearest `point` within `max_distance_mm`, chosen
-    /// canonically among equidistant candidates. A disk centered in a round
-    /// pad is equally near every facet of the flattened pad, and which facet
-    /// wins a bare minimum follows floating-point noise, moving the witness
-    /// around the pad between equivalent inputs. Among the candidates within
-    /// [`tol::EPSILON_MM`] of the minimum this takes the least point in
-    /// micrometre-quantized lexicographic order. The distance stays the minimum.
     pub fn canonical_nearest_within(&self, point: Point, max_distance_mm: f64) -> Option<Distance> {
         let nearest = self.nearest_within(point, max_distance_mm)?;
         let reach = nearest.mm + tol::EPSILON_MM;
-        let micrometres = |point: Point| {
-            [point.x, point.y].map(|coordinate| (coordinate * 1000.0).round() as i64)
-        };
+        let um = |p: Point| [(p.x * 1000.0).round() as i64, (p.y * 1000.0).round() as i64];
         let second = self
             .segments_meeting(BBox::from_point(point).expand(reach))
-            .map(|(start, end)| crate::geom::dist::point_segment(point, start, end))
-            .filter(|&(distance, _)| distance <= reach)
-            .map(|(_, boundary)| boundary)
-            .min_by(|left, right| {
-                micrometres(*left)
-                    .cmp(&micrometres(*right))
-                    .then_with(|| left.x.total_cmp(&right.x))
-                    .then_with(|| left.y.total_cmp(&right.y))
+            .map(|(a, b)| crate::geom::dist::point_segment(point, a, b))
+            .filter(|&(d, _)| d <= reach)
+            .map(|(_, p)| p)
+            .min_by(|a, b| {
+                um(*a)
+                    .cmp(&um(*b))
+                    .then_with(|| a.x.total_cmp(&b.x))
+                    .then_with(|| a.y.total_cmp(&b.y))
             })
             .unwrap_or(nearest.second);
         Some(Distance { second, ..nearest })
     }
 
-    /// The radial material enclosure of a circular cutout whose center lies
-    /// in the material, searched out to `max_enclosure_mm`.
-    ///
-    /// The largest disk centered at `center` inside the material has radius
-    /// `d(center, boundary)`, so the enclosure is that distance minus the
-    /// cutout radius: signed, negative by the depth the cutout breaches the
-    /// material. The witnesses are the cutout boundary and the material
-    /// boundary along a nearest direction; equally close directions need not
-    /// select the same witness. `None` means the enclosure exceeds
-    /// `max_enclosure_mm`.
     pub fn circular_enclosure(
         &self,
         center: Point,
         cutout_radius_mm: f64,
         max_enclosure_mm: f64,
     ) -> Option<Distance> {
-        let search = (cutout_radius_mm + max_enclosure_mm).max(0.0);
-        let nearest = self.nearest_within(center, search)?;
-        let direction = nearest.second - center;
-        let direction = if direction.length() <= f64::EPSILON {
-            Point::new(1.0, 0.0)
-        } else {
-            direction / direction.length()
-        };
+        let nearest =
+            self.nearest_within(center, (cutout_radius_mm + max_enclosure_mm).max(0.0))?;
+        let dir = unit_dir(nearest.second - center);
         Some(Distance::with_uncertainty(
             nearest.mm - cutout_radius_mm,
-            center + direction * cutout_radius_mm,
+            center + dir * cutout_radius_mm,
             nearest.second,
             self.uncertainty_mm,
         ))
     }
 }
 
-/// Set distance between two closed disks: `max(0, ‖c₁ − c₂‖ − r₁ − r₂)`,
-/// with the boundary witness points along the center line. Exact.
-pub fn disk_clearance(
-    first_center: Point,
-    first_radius_mm: f64,
-    second_center: Point,
-    second_radius_mm: f64,
-) -> Distance {
-    let delta = second_center - first_center;
-    let length = delta.length();
-    if length <= f64::EPSILON {
-        return Distance::exact(0.0, first_center, second_center);
+pub fn disk_clearance(c1: Point, r1: f64, c2: Point, r2: f64) -> Distance {
+    let delta = c2 - c1;
+    let len = delta.length();
+    if len <= f64::EPSILON {
+        return Distance::exact(0.0, c1, c2);
     }
-    let direction = delta / length;
-    Distance::exact(
-        (length - first_radius_mm - second_radius_mm).max(0.0),
-        first_center + direction * first_radius_mm,
-        second_center - direction * second_radius_mm,
-    )
+    let dir = delta / len;
+    Distance::exact((len - r1 - r2).max(0.0), c1 + dir * r1, c2 - dir * r2)
 }
 
-/// Shortest boundary-to-boundary clearance between two filled regions.
-///
-/// Overlapping, contained, or touching regions have zero clearance. Both
-/// boundaries count as flattened inputs. `None` means at least one input is
-/// empty: an empty set has no nearest point.
 pub fn region_clearance(first: &ContourSet, second: &ContourSet) -> Option<Distance> {
     if first.is_empty() || second.is_empty() {
         return None;
     }
-    // Nothing lies farther apart than the span of both bounds.
     let span = first.bbox.union(second.bbox);
-    let reach = span.width().hypot(span.height());
     region_clearance_within(
         first,
         &first.prepare_query(),
         second,
         &second.prepare_query(),
-        reach,
+        span.width().hypot(span.height()),
     )
 }
 
-/// Shortest clearance between two filled regions when it is no greater than
-/// `maximum_mm`.
-///
-/// Each boundary index must index its region. Overlapping, contained, or
-/// touching regions have zero clearance. `None` means at least one input is
-/// empty or the clearance is greater than `maximum_mm`.
 pub fn region_clearance_within(
     first: &ContourSet,
     first_boundary: &PreparedRegion,
@@ -194,79 +138,52 @@ pub fn region_clearance_within(
     second_boundary: &PreparedRegion,
     maximum_mm: f64,
 ) -> Option<Distance> {
-    // Bounds are no farther apart than what they hold.
     if first.is_empty()
         || second.is_empty()
         || first.bbox.distance_to(second.bbox) > maximum_mm + tol::EPSILON_MM
     {
         return None;
     }
-
-    // Preserve the source-order nearest witnesses. If the boundaries are
-    // separated, winding is constant along each ring; one point per ring
-    // can then exclude containment without querying every vertex.
     let nearest = first_boundary
         .segments_meeting(second.bbox.expand(maximum_mm + tol::EPSILON_MM))
-        .filter_map(|(first_start, first_end)| {
+        .filter_map(|(a, b)| {
             second_boundary
-                .segment_nearest_within(first_start, first_end, maximum_mm)
-                .map(|distance| distance.also_uncertain(first.uncertainty_mm))
+                .segment_nearest_within(a, b, maximum_mm)
+                .map(|d| d.also_uncertain(first.uncertainty_mm))
         })
-        .min_by(|left, right| left.mm.total_cmp(&right.mm));
+        .min_by(|a, b| a.mm.total_cmp(&b.mm));
     let guard =
         crate::geom::accuracy::numerical_error(first.bbox.union(second.bbox)) + tol::EPSILON_MM;
     if maximum_mm > guard
-        && nearest.is_none_or(|distance| distance.mm > guard)
+        && nearest.is_none_or(|d| d.mm > guard)
         && first
             .rings()
-            .all(|ring| !second_boundary.contains_regular_point(Point::new(ring[0][0], ring[0][1])))
+            .all(|r| !second_boundary.contains_regular_point(Point::new(r[0][0], r[0][1])))
         && second
             .rings()
-            .all(|ring| !first_boundary.contains_regular_point(Point::new(ring[0][0], ring[0][1])))
+            .all(|r| !first_boundary.contains_regular_point(Point::new(r[0][0], r[0][1])))
     {
         return nearest;
     }
-
-    // Every vertex starts one boundary edge, so a region's vertices inside
-    // the other's bounds are among the starts of its edges meeting them.
-    let starts = |(start, _): (Point, Point)| start;
+    let hit = |a: &PreparedRegion, b: &PreparedRegion, bb: BBox| {
+        a.segments_meeting(bb)
+            .map(|(s, _)| s)
+            .find(|&p| b.contains_regular_point(p))
+    };
     if first.bbox.intersects(second.bbox)
-        && let Some(point) = contained_vertex(
-            first_boundary.segments_meeting(second.bbox).map(starts),
-            second_boundary,
-        )
-        .or_else(|| {
-            contained_vertex(
-                second_boundary.segments_meeting(first.bbox).map(starts),
-                first_boundary,
-            )
-        })
+        && let Some(p) = hit(first_boundary, second_boundary, second.bbox)
+            .or_else(|| hit(second_boundary, first_boundary, first.bbox))
     {
         return Some(Distance::with_uncertainty(
             0.0,
-            point,
-            point,
+            p,
+            p,
             first.uncertainty_mm + second.uncertainty_mm,
         ));
     }
-
     nearest
 }
 
-/// The first of a subject's `vertices` strictly inside `container`, by the
-/// winding its boundary index counts along each vertex's own height.
-fn contained_vertex(
-    mut vertices: impl Iterator<Item = Point>,
-    container: &PreparedRegion,
-) -> Option<Point> {
-    // The sign of signed_distance is exactly the winding predicate, including
-    // negative zero on an inside boundary. No nearest-boundary witness is used.
-    vertices.find(|&vertex| container.contains_regular_point(vertex))
-}
-
-/// A connected local clearance failure. The paths are the participating
-/// boundary portions, not whole-subject bounds. `overlap` is actual shared
-/// material, and is empty for a gap or point/line contact.
 #[derive(Debug, Clone)]
 pub struct ClearanceSite {
     pub distance: Distance,
@@ -276,11 +193,6 @@ pub struct ClearanceSite {
     pub overlap: ContourSet,
 }
 
-/// All connected sub-minimum portions of linework against a filled image.
-/// Segment/capsule intersection gives the actual start and stop of each
-/// failing span in the flattened representation. The reach excludes the
-/// measurement uncertainty, so the highlighted spans are certainly below
-/// the limit, not the larger broad-phase search envelope.
 pub fn linework_clearance_sites(
     lines: &[(Point, Point)],
     material: &ContourSet,
@@ -293,56 +205,17 @@ pub fn linework_clearance_sites(
     if reach <= 0.0 || material.is_empty() {
         return Vec::new();
     }
-    let mut pending = Vec::with_capacity(lines.len());
-    let mut midpoints = Vec::new();
-    for &(start, end) in lines {
-        let edges = index.segment_ids_near(start, end, reach);
-        let near = merge_intervals(
-            edges
-                .into_iter()
-                .flat_map(|id| {
-                    let (a, b) = index.segments[id];
-                    segment_capsule_intervals(start, end, a, b, reach)
-                })
-                .collect(),
-        );
-        // A segment can run deep inside material, beyond every boundary
-        // capsule. Gaps between capsule intervals cannot cross a boundary,
-        // so one batched containment test per gap settles that entire span.
-        let gaps = interval_complement(&near);
-        let delta = end - start;
-        let midpoint_offset = midpoints.len();
-        midpoints.extend(gaps.iter().map(|&(a, b)| start + delta * ((a + b) / 2.0)));
-        pending.push((start, end, near, gaps, midpoint_offset));
-    }
-    // The boundary is already indexed. A height sweep over the whole image
-    // would scan every edge again for each distinct midpoint height.
-    let inside = midpoints
-        .iter()
-        .map(|&point| index.contains_regular_point(point))
-        .collect::<Vec<_>>();
     let mut spans = Vec::new();
-    for (start, end, near, gaps, midpoint_offset) in pending {
+    for &(start, end) in lines {
         let delta = end - start;
-        let intervals = merge_intervals(
-            near.into_iter()
-                .chain(
-                    gaps.into_iter()
-                        .zip(inside[midpoint_offset..].iter().copied())
-                        .filter_map(|(interval, inside)| inside.then_some(interval)),
-                )
-                .collect(),
-        );
-        for (a, b) in intervals {
-            let (a, b) = (start + delta * a, start + delta * b);
-            spans.push((a, b));
+        let near = index.segment_boundary_intervals(start, end, reach);
+        let inside_gaps = interval_complement(&near)
+            .into_iter()
+            .filter(|&(a, b)| index.contains_regular_point(start + delta * ((a + b) / 2.0)));
+        for (a, b) in merge_intervals(near.into_iter().chain(inside_gaps).collect()) {
+            spans.push((start + delta * a, start + delta * b));
         }
     }
-    let endpoints = spans.iter().flat_map(|&(a, b)| [a, b]).collect::<Vec<_>>();
-    let endpoint_inside = endpoints
-        .iter()
-        .map(|&point| index.contains_regular_point(point))
-        .collect::<Vec<_>>();
     connected_line_groups(&spans)
         .into_iter()
         .filter_map(|group| {
@@ -350,53 +223,45 @@ pub fn linework_clearance_sites(
             let mut first_paths = Vec::new();
             let mut second_intervals: BTreeMap<usize, Vec<(f64, f64)>> = BTreeMap::new();
             let mut bbox = BBox::empty();
-            for span_index in group {
-                let (start, end) = spans[span_index];
-                first_paths.push(vec![start, end]);
-                bbox.include_point(start);
-                bbox.include_point(end);
-                let distance = if endpoint_inside[2 * span_index] {
-                    Some(Distance::with_uncertainty(
-                        0.0,
-                        start,
-                        start,
-                        uncertainty_mm,
-                    ))
-                } else if endpoint_inside[2 * span_index + 1] {
-                    Some(Distance::with_uncertainty(0.0, end, end, uncertainty_mm))
+            for span_idx in group {
+                let (s, e) = spans[span_idx];
+                first_paths.push(vec![s, e]);
+                bbox.include_point(s);
+                bbox.include_point(e);
+                let d = if index.contains_regular_point(s) {
+                    Some(Distance::with_uncertainty(0.0, s, s, uncertainty_mm))
+                } else if index.contains_regular_point(e) {
+                    Some(Distance::with_uncertainty(0.0, e, e, uncertainty_mm))
                 } else {
                     index
-                        .segment_nearest_within(start, end, minimum_mm)
-                        .map(|distance| distance.also_uncertain(linework_uncertainty_mm))
+                        .segment_nearest_within(s, e, minimum_mm)
+                        .map(|d| d.also_uncertain(linework_uncertainty_mm))
                 };
-                if let Some(distance) = distance
-                    && nearest.is_none_or(|best| distance.mm < best.mm)
+                if let Some(d) = d
+                    && nearest.is_none_or(|b| d.mm < b.mm)
                 {
-                    nearest = Some(distance);
+                    nearest = Some(d);
                 }
-                for edge_id in index.segment_ids_near(start, end, reach) {
+                for edge_id in index.segment_ids_near(s, e, reach) {
                     let (a, b) = index.segments[edge_id];
                     second_intervals
                         .entry(edge_id)
                         .or_default()
-                        .extend(segment_capsule_intervals(a, b, start, end, reach));
+                        .extend(segment_capsule_intervals(a, b, s, e, reach));
                 }
             }
-            // A long source edge can be close to many consecutive reference
-            // spans. Preserve its exact union once, keyed by authoritative
-            // segment identity rather than rounded point coordinates.
-            let second_paths = second_intervals
+            let second_paths: Vec<_> = second_intervals
                 .into_iter()
                 .flat_map(|(edge_id, intervals)| {
-                    let (start, end) = index.segments[edge_id];
-                    let delta = end - start;
+                    let (s, e) = index.segments[edge_id];
+                    let delta = e - s;
                     merge_intervals(intervals)
                         .into_iter()
-                        .map(move |(low, high)| vec![start + delta * low, start + delta * high])
+                        .map(move |(lo, hi)| vec![s + delta * lo, s + delta * hi])
                 })
-                .collect::<Vec<_>>();
-            for point in second_paths.iter().flatten() {
-                bbox.include_point(*point);
+                .collect();
+            for p in second_paths.iter().flatten() {
+                bbox.include_point(*p);
             }
             let distance = nearest?;
             bbox.include_point(distance.first);
@@ -412,8 +277,6 @@ pub fn linework_clearance_sites(
         .collect()
 }
 
-/// Local sites between two filled regions. Intersection components supply
-/// explicit overlap geometry, including containment with no near boundary.
 pub fn region_clearance_sites(
     first: &ContourSet,
     second: &ContourSet,
@@ -428,7 +291,6 @@ pub fn region_clearance_sites(
     )
 }
 
-/// Local sites between two filled regions, reusing indexes of both.
 pub fn region_clearance_sites_with_index(
     first: &ContourSet,
     first_boundary: &PreparedRegion,
@@ -436,10 +298,9 @@ pub fn region_clearance_sites_with_index(
     second_boundary: &PreparedRegion,
     minimum_mm: f64,
 ) -> Result<Vec<ClearanceSite>, AccuracyError> {
-    // Edges beyond the limit of the second region's bounds cannot fail.
-    let lines = first_boundary
+    let lines: Vec<_> = first_boundary
         .segments_meeting(second.bbox.expand(minimum_mm + tol::EPSILON_MM))
-        .collect::<Vec<_>>();
+        .collect();
     let mut sites = linework_clearance_sites(
         &lines,
         second,
@@ -447,64 +308,48 @@ pub fn region_clearance_sites_with_index(
         minimum_mm,
         first.uncertainty_mm,
     );
-    // Only regions that meet can overlap; skip the boolean for the rest.
-    let overlaps = if region_clearance_within(
-        first,
-        first_boundary,
-        second,
-        second_boundary,
-        first.uncertainty_mm + second.uncertainty_mm,
-    )
-    .is_some()
-    {
-        first.intersection(second)?.connected_components()
-    } else {
-        Vec::new()
-    };
+    let unc = first.uncertainty_mm + second.uncertainty_mm;
+    let overlaps =
+        if region_clearance_within(first, first_boundary, second, second_boundary, unc).is_some() {
+            let local = second.clip_to_bbox(
+                first.bbox.expand(unc + 4.0 * tol::REGION_MM),
+                second_boundary,
+            );
+            first.intersection(&local)?.connected_components()
+        } else {
+            Vec::new()
+        };
     for overlap in overlaps {
-        let Some(point) = overlap
-            .rings
-            .first()
-            .and_then(|ring| ring.first())
-            .map(|&[x, y]| Point::new(x, y))
-        else {
+        let Some(&[x, y]) = overlap.rings.first().and_then(|r| r.first()) else {
             continue;
         };
+        let p = Point::new(x, y);
         let mut joined = ClearanceSite {
-            distance: Distance::with_uncertainty(
-                0.0,
-                point,
-                point,
-                first.uncertainty_mm + second.uncertainty_mm,
-            ),
+            distance: Distance::with_uncertainty(0.0, p, p, unc),
             bbox: overlap.bbox,
             first_paths: Vec::new(),
             second_paths: Vec::new(),
             overlap,
         };
-        let overlap_boundary = joined.overlap.prepare_query();
-        let mut position = 0;
-        while position < sites.len() {
-            let touches = sites[position].first_paths.iter().any(|path| {
-                path.windows(2).any(|pair| {
-                    !crate::geom::region::segment_inside_intervals(
-                        &joined.overlap,
-                        pair[0],
-                        pair[1],
-                    )
-                    .is_empty()
-                        || joined.overlap.contains_point(pair[0])
-                        || joined.overlap.contains_point(pair[1])
-                        || overlap_boundary
-                            .segment_nearest_within(pair[0], pair[1], tol::REGION_MM)
+        let ov_boundary = joined.overlap.prepare_query();
+        let mut i = 0;
+        while i < sites.len() {
+            let touches = sites[i].first_paths.iter().any(|path| {
+                path.windows(2).any(|w| {
+                    !crate::geom::region::segment_inside_intervals(&joined.overlap, w[0], w[1])
+                        .is_empty()
+                        || joined.overlap.contains_point(w[0])
+                        || joined.overlap.contains_point(w[1])
+                        || ov_boundary
+                            .segment_nearest_within(w[0], w[1], tol::REGION_MM)
                             .is_some()
                 })
             });
             if !touches {
-                position += 1;
+                i += 1;
                 continue;
             }
-            let site = sites.remove(position);
+            let site = sites.remove(i);
             joined.bbox = joined.bbox.union(site.bbox);
             joined.first_paths.extend(site.first_paths);
             joined.second_paths.extend(site.second_paths);
@@ -515,9 +360,6 @@ pub fn region_clearance_sites_with_index(
     Ok(sites)
 }
 
-/// Circular material in the same flattened representation as check images.
-/// Analytic diameter/radial measurements should continue to use the circle
-/// parameters; this region is for boolean evidence such as missing copper.
 pub fn circular_region(
     center: Point,
     radius_mm: f64,
@@ -526,131 +368,123 @@ pub fn circular_region(
     let Some(circle) = crate::geom::shapes::circle(2.0 * radius_mm) else {
         return Ok(ContourSet::empty(resolution));
     };
-    let circle = circle.transformed(crate::geom::Affine2::translation(center));
-    ContourSet::from_filled_contours(&[circle], resolution)
-}
-
-fn linear_interval(value: f64, slope: f64, minimum: f64, maximum: f64) -> Option<(f64, f64)> {
-    if slope.abs() <= f64::EPSILON {
-        return (value >= minimum && value <= maximum).then_some((0.0, 1.0));
-    }
-    let (a, b) = ((minimum - value) / slope, (maximum - value) / slope);
-    let interval = (a.min(b).max(0.0), a.max(b).min(1.0));
-    (interval.0 < interval.1).then_some(interval)
-}
-
-fn intersect_interval(first: (f64, f64), second: (f64, f64)) -> Option<(f64, f64)> {
-    let interval = (first.0.max(second.0), first.1.min(second.1));
-    (interval.0 < interval.1).then_some(interval)
-}
-
-fn segment_disk_interval(
-    start: Point,
-    end: Point,
-    center: Point,
-    radius: f64,
-) -> Option<(f64, f64)> {
-    let delta = end - start;
-    let relative = start - center;
-    let a = delta.x * delta.x + delta.y * delta.y;
-    let c = relative.x * relative.x + relative.y * relative.y - radius * radius;
-    if a <= f64::EPSILON {
-        return (c < 0.0).then_some((0.0, 1.0));
-    }
-    let b = 2.0 * (relative.x * delta.x + relative.y * delta.y);
-    let discriminant = b * b - 4.0 * a * c;
-    if discriminant <= 0.0 {
-        return None;
-    }
-    let root = discriminant.sqrt();
-    intersect_interval(
-        ((-b - root) / (2.0 * a), (-b + root) / (2.0 * a)),
-        (0.0, 1.0),
+    ContourSet::from_filled_contours(
+        &[circle.transformed(crate::geom::Affine2::translation(center))],
+        resolution,
     )
 }
 
-/// Parameters where a moving point is within `radius` of a closed segment.
-/// The capsule is an infinite strip clipped to the segment plus its end disks.
+fn linear_interval(val: f64, slope: f64, min: f64, max: f64) -> Option<(f64, f64)> {
+    if slope.abs() <= f64::EPSILON {
+        return (val >= min && val <= max).then_some((0.0, 1.0));
+    }
+    let (a, b) = ((min - val) / slope, (max - val) / slope);
+    let r = (a.min(b).max(0.0), a.max(b).min(1.0));
+    (r.0 < r.1).then_some(r)
+}
+
+fn segment_disk_interval(start: Point, end: Point, center: Point, r: f64) -> Option<(f64, f64)> {
+    let (d, rel) = (end - start, start - center);
+    let (a, c) = (d.x * d.x + d.y * d.y, rel.x * rel.x + rel.y * rel.y - r * r);
+    if a <= f64::EPSILON {
+        return (c < 0.0).then_some((0.0, 1.0));
+    }
+    let b = 2.0 * (rel.x * d.x + rel.y * d.y);
+    let disc = b * b - 4.0 * a * c;
+    if disc <= 0.0 {
+        return None;
+    }
+    let root = disc.sqrt();
+    let r = (
+        ((-b - root) / (2.0 * a)).max(0.0),
+        ((-b + root) / (2.0 * a)).min(1.0),
+    );
+    (r.0 < r.1).then_some(r)
+}
+
 fn segment_capsule_intervals(
     start: Point,
     end: Point,
     a: Point,
     b: Point,
-    radius: f64,
+    r: f64,
 ) -> Vec<(f64, f64)> {
-    let mut intervals = [
-        segment_disk_interval(start, end, a, radius),
-        segment_disk_interval(start, end, b, radius),
+    let mut ivs: Vec<_> = [
+        segment_disk_interval(start, end, a, r),
+        segment_disk_interval(start, end, b, r),
     ]
     .into_iter()
     .flatten()
-    .collect::<Vec<_>>();
+    .collect();
     let edge = b - a;
-    let length = edge.length();
-    if length > tol::EPSILON_MM {
-        let direction = edge / length;
-        let delta = end - start;
-        let relative = start - a;
-        let projection = relative.x * direction.x + relative.y * direction.y;
-        let along = delta.x * direction.x + delta.y * direction.y;
-        let perpendicular = relative.x * direction.y - relative.y * direction.x;
-        let across = delta.x * direction.y - delta.y * direction.x;
-        if let (Some(along), Some(across)) = (
-            linear_interval(projection, along, 0.0, length),
-            linear_interval(perpendicular, across, -radius, radius),
-        ) && let Some(interval) = intersect_interval(along, across)
+    let len = edge.length();
+    if len > tol::EPSILON_MM {
+        let (dir, d, rel) = (edge / len, end - start, start - a);
+        if let (Some(al), Some(ac)) = (
+            linear_interval(
+                rel.x * dir.x + rel.y * dir.y,
+                d.x * dir.x + d.y * dir.y,
+                0.0,
+                len,
+            ),
+            linear_interval(
+                rel.x * dir.y - rel.y * dir.x,
+                d.x * dir.y - d.y * dir.x,
+                -r,
+                r,
+            ),
+        ) {
+            let iv = (al.0.max(ac.0), al.1.min(ac.1));
+            if iv.0 < iv.1 {
+                ivs.push(iv);
+            }
+        }
+    }
+    merge_intervals(ivs)
+}
+
+fn merge_intervals(mut ivs: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
+    ivs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut out: Vec<(f64, f64)> = Vec::new();
+    for iv in ivs {
+        if let Some(last) = out.last_mut()
+            && iv.0 <= last.1 + f64::EPSILON
         {
-            intervals.push(interval);
+            last.1 = last.1.max(iv.1);
+        } else {
+            out.push(iv);
         }
     }
-    merge_intervals(intervals)
+    out
 }
 
-fn merge_intervals(mut intervals: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
-    intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut merged: Vec<(f64, f64)> = Vec::new();
-    for interval in intervals {
-        if let Some(last) = merged.last_mut()
-            && interval.0 <= last.1 + f64::EPSILON
-        {
-            last.1 = last.1.max(interval.1);
-            continue;
+fn interval_complement(ivs: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let (mut out, mut prev) = (Vec::new(), 0.0_f64);
+    for &(s, e) in ivs {
+        if s > prev {
+            out.push((prev, s));
         }
-        merged.push(interval);
+        prev = prev.max(e);
     }
-    merged
+    if prev < 1.0 {
+        out.push((prev, 1.0));
+    }
+    out
 }
 
-fn interval_complement(intervals: &[(f64, f64)]) -> Vec<(f64, f64)> {
-    let mut result = Vec::new();
-    let mut previous = 0.0;
-    for &(start, end) in intervals {
-        if start > previous {
-            result.push((previous, start));
-        }
-        previous = previous.max(end);
-    }
-    if previous < 1.0 {
-        result.push((previous, 1.0));
-    }
-    result
-}
-
-/// Lines grouped by shared endpoints, within the region tolerance, in the
-/// order of each group's first line.
 fn connected_line_groups(lines: &[(Point, Point)]) -> Vec<Vec<usize>> {
-    let endpoints = lines.iter().flat_map(|&(a, b)| [a, b]).collect::<Vec<_>>();
-    let bounds = endpoints.iter().fold(BBox::empty(), |bounds, &point| {
-        bounds.union(BBox::from_point(point))
-    });
+    let pts: Vec<_> = lines.iter().flat_map(|&(a, b)| [a, b]).collect();
+    let bounds = pts
+        .iter()
+        .fold(BBox::empty(), |b, &p| b.union(BBox::from_point(p)));
     let grid = CellGrid::new(
         1.0,
         bounds,
-        endpoints.iter().enumerate().flat_map(|(id, &point)| {
-            CellGrid::cells_of(BBox::from_point(point), 1.0).map(move |cell| (id as u32, cell))
+        pts.iter().enumerate().flat_map(|(id, &p)| {
+            CellGrid::cells_of(BBox::from_point(p), 1.0).map(move |c| (id as u32, c))
         }),
     );
-    let mut parents = (0..lines.len()).collect::<Vec<_>>();
+    let mut parents: Vec<_> = (0..lines.len()).collect();
     fn root(parents: &mut [usize], mut id: usize) -> usize {
         while parents[id] != id {
             parents[id] = parents[parents[id]];
@@ -658,9 +492,9 @@ fn connected_line_groups(lines: &[(Point, Point)]) -> Vec<Vec<usize>> {
         }
         id
     }
-    for (id, &point) in endpoints.iter().enumerate() {
-        for other in grid.rectangle(BBox::from_point(point).expand(tol::REGION_MM)) {
-            if point.distance_to(endpoints[other as usize]) <= tol::REGION_MM {
+    for (id, &p) in pts.iter().enumerate() {
+        for other in grid.rectangle(BBox::from_point(p).expand(tol::REGION_MM)) {
+            if p.distance_to(pts[other as usize]) <= tol::REGION_MM {
                 let (a, b) = (
                     root(&mut parents, id / 2),
                     root(&mut parents, other as usize / 2),
@@ -669,40 +503,26 @@ fn connected_line_groups(lines: &[(Point, Point)]) -> Vec<Vec<usize>> {
             }
         }
     }
-    let mut positions = vec![None; lines.len()];
+    let mut pos = vec![None; lines.len()];
     let mut groups: Vec<Vec<usize>> = Vec::new();
     for id in 0..lines.len() {
         let owner = root(&mut parents, id);
-        let position = *positions[owner].get_or_insert_with(|| {
+        let idx = *pos[owner].get_or_insert_with(|| {
             groups.push(Vec::new());
             groups.len() - 1
         });
-        groups[position].push(id);
+        groups[idx].push(id);
     }
     groups
 }
 
-/// One contiguous sub-minimum piece of material or clearance.
-///
-/// A feature narrower than the fabrication minimum disappears under a
-/// morphological opening (erode then dilate) with a disk of that width; a
-/// gap narrower than the minimum disappears under the closing. The
-/// difference between the region and its opening/closing is exactly the
-/// sub-minimum material ("slivers") and sub-minimum clearance, piece by
-/// piece.
 #[derive(Debug, Clone)]
 pub struct ThinPiece {
     pub bbox: BBox,
     pub area_mm2: f64,
-    /// Minimum separation of the two opposing source-boundary branches,
-    /// carrying the uncertainty of both prepared boundaries.
     pub width: Distance,
-    /// Guarded morphology residue; context, not an exact failure footprint.
     pub candidate: ContourSet,
-    /// The actual maximal disk that produced `width`, not a disk inferred
-    /// from the midpoint of its generally non-opposite tangencies.
     pub disk: WidthDisk,
-    /// Connected confirmed sub-minimum portions, each with its own minimum.
     pub sites: Vec<ThinSite>,
 }
 
@@ -717,19 +537,10 @@ pub struct WidthDisk {
 pub struct ThinSite {
     pub bbox: BBox,
     pub disk: WidthDisk,
-    /// Display polylines of the verified analytic medial-axis curves. A
-    /// zero-dimensional curve repeats its point so vertices and spans share
-    /// one representation; measurement does not use this flattening.
     pub axis: Vec<Vec<Point>>,
-    /// Source-boundary contact motion along the same analytic curves. A
-    /// vertex contact is a zero-length segment; these also retain isolated
-    /// disk tangencies so occurrence attribution can prove the construction.
     pub walls: Vec<(Point, Point)>,
 }
 
-/// Filled material certainly narrower than `min_width_mm`. Only two-sided
-/// residue is reported, so the bite an isolated convex arc sheds under the
-/// opening is not a thin feature. Largest piece first.
 pub fn thin_features(
     region: &ContourSet,
     min_width_mm: f64,
@@ -737,8 +548,6 @@ pub fn thin_features(
     thin_features_with_boundary(region, min_width_mm, None)
 }
 
-/// [`thin_features`] reusing an available boundary index. When supplied,
-/// `boundary` must index `region` at its current resolution and uncertainty.
 pub fn thin_features_with_boundary(
     region: &ContourSet,
     min_width_mm: f64,
@@ -746,7 +555,7 @@ pub fn thin_features_with_boundary(
 ) -> Result<Vec<ThinPiece>, AccuracyError> {
     Ok(pieces(
         region.disk_feature_violation_components(
-            (min_width_mm + (2.0 * region.budget().max_error_mm() + region.uncertainty_mm)) / 2.0,
+            gap_guard_radius_mm(min_width_mm, region.budget(), region.uncertainty_mm),
             min_width_mm - 2.0 * region.uncertainty_mm,
             min_width_mm,
             boundary,
@@ -755,10 +564,6 @@ pub fn thin_features_with_boundary(
     ))
 }
 
-/// Gaps in the material certainly narrower than `min_gap_mm`, including
-/// boundary notches. Only two-sided residue is reported, so the bite an
-/// isolated concave corner sheds under the closing is not clearance.
-/// Largest piece first.
 pub fn thin_gaps(region: &ContourSet, min_gap_mm: f64) -> Result<Vec<ThinPiece>, AccuracyError> {
     Ok(pieces(
         region.disk_gap_violation_components(
@@ -770,71 +575,53 @@ pub fn thin_gaps(region: &ContourSet, min_gap_mm: f64) -> Result<Vec<ThinPiece>,
     ))
 }
 
-/// The closing radius that keeps every gap under `min_gap_mm` a candidate
-/// across the approximation a region may carry.
-fn gap_guard_radius_mm(min_gap_mm: f64, budget: GeometryAccuracy, uncertainty_mm: f64) -> f64 {
-    (min_gap_mm + (2.0 * budget.max_error_mm() + uncertainty_mm)) / 2.0
+fn gap_guard_radius_mm(min_mm: f64, budget: GeometryAccuracy, uncertainty_mm: f64) -> f64 {
+    (min_mm + (2.0 * budget.max_error_mm() + uncertainty_mm)) / 2.0
 }
 
-/// How far from the bounds of a gap's walls [`thin_gaps`] reads a region
-/// prepared at `resolution`. Material farther than this from every wall of a
-/// reported piece changes neither that it is reported nor anything about it,
-/// so an image may leave out whatever lies beyond this of all it keeps.
 pub fn thin_gaps_reach_mm(min_gap_mm: f64, resolution: Resolution) -> f64 {
-    // A prepared region never carries more uncertainty than its budget.
-    let budget = resolution.accuracy;
+    let b = resolution.accuracy;
     gap_reach_mm(
-        gap_guard_radius_mm(min_gap_mm, budget, budget.max_error_mm()),
+        gap_guard_radius_mm(min_gap_mm, b, b.max_error_mm()),
         resolution.tolerance_mm,
     )
 }
 
-/// The narrowest local width of a filled region: the least separation of
-/// any two facing boundary branches. The whole filled region is a candidate,
-/// as it would be after an opening wide enough to erase it. `None` when no
-/// two branches face each other (an empty region, or a single point).
 pub fn min_width_disk(region: &ContourSet) -> Result<Option<WidthDisk>, AccuracyError> {
-    // No inscribed disk can be wider than the smaller bounding-box span.
-    // Leave room for both boundary uncertainties and the preparation budget
-    // so every measurable disk survives the strict radius clip.
-    let limit_mm = region.bbox.width().min(region.bbox.height())
+    let limit = region.bbox.width().min(region.bbox.height())
         + 2.0 * (region.uncertainty_mm + region.budget().max_error_mm());
-    let components = region.material_width_components(limit_mm)?;
-    Ok(components
+    Ok(region
+        .material_width_components(limit)?
         .iter()
-        .flat_map(|component| measured_axes(component, limit_mm))
-        .map(|(_, disk)| disk)
-        .min_by(|left, right| left.width.mm.total_cmp(&right.width.mm)))
+        .flat_map(|c| measured_axes(c, limit))
+        .map(|(_, d)| d)
+        .min_by(|a, b| a.width.mm.total_cmp(&b.width.mm)))
 }
 
-fn bits(point: Point) -> [u64; 2] {
-    [point.x.to_bits(), point.y.to_bits()]
+fn bits(p: Point) -> [u64; 2] {
+    [p.x.to_bits(), p.y.to_bits()]
 }
 
-/// Clip validated axes to radii measurably below `limit_mm` wide and
-/// measure their minimum disks.
 fn measured_axes(
-    component: &TwoSidedResidualComponent,
+    c: &TwoSidedResidualComponent,
     limit_mm: f64,
 ) -> impl Iterator<Item = (WidthAxis, WidthDisk)> + '_ {
-    let minimum_radius = component.boundary_uncertainty_mm.next_up();
-    let maximum_radius = ((limit_mm - 2.0 * component.boundary_uncertainty_mm) / 2.0).next_down();
-    let measurable = minimum_radius <= maximum_radius;
-    component
-        .axis
+    let min_r = c.boundary_uncertainty_mm.next_up();
+    let max_r = ((limit_mm - 2.0 * c.boundary_uncertainty_mm) / 2.0).next_down();
+    c.axis
         .iter()
-        .filter(move |_| measurable)
-        .flat_map(move |axis| axis.clipped_radius(minimum_radius, maximum_radius))
-        .map(move |axis| {
-            let (center, radius_mm, first, second) = axis.minimum();
+        .filter(move |_| min_r <= max_r)
+        .flat_map(move |a| a.clipped_radius(min_r, max_r))
+        .map(move |a| {
+            let (center, radius_mm, first, second) = a.minimum();
             let width = Distance::with_uncertainty(
                 2.0 * radius_mm,
                 first,
                 second,
-                2.0 * component.boundary_uncertainty_mm,
+                2.0 * c.boundary_uncertainty_mm,
             );
             (
-                axis,
+                a,
                 WidthDisk {
                     center,
                     radius_mm,
@@ -844,88 +631,79 @@ fn measured_axes(
         })
 }
 
-/// Measure the retained analytic bisectors and their opposing source contacts.
-/// Only widths below the requested minimum beyond their scalar boundary
-/// uncertainty are reportable. This does not recover topology lost in
-/// preparation.
 fn pieces(components: Vec<TwoSidedResidualComponent>, minimum_mm: f64) -> Vec<ThinPiece> {
-    let mut pieces = components
-        .into_iter()
-        .filter_map(|component| {
-            let narrow_axis = measured_axes(&component, minimum_mm)
-                .map(|(axis, disk)| {
-                    (
-                        axis.endpoints(),
-                        disk,
-                        axis.walls(),
-                        axis.polyline(component.region.budget().max_error_mm()),
-                    )
-                })
-                .collect::<Vec<_>>();
-            let lines = narrow_axis
-                .iter()
-                .map(|(line, _, _, _)| *line)
-                .collect::<Vec<_>>();
-            let sites = connected_line_groups(&lines)
-                .into_iter()
-                .map(|group| {
-                    let disk = group
-                        .iter()
-                        .map(|&index| narrow_axis[index].1)
-                        .min_by(|left, right| left.width.mm.total_cmp(&right.width.mm))
-                        .unwrap();
-                    let mut bbox = BBox::from_point(disk.center).expand(disk.radius_mm);
-                    let mut walls = group
-                        .iter()
-                        .flat_map(|&index| narrow_axis[index].2)
-                        .collect::<Vec<_>>();
-                    walls.extend([
-                        (disk.width.first, disk.width.first),
-                        (disk.width.second, disk.width.second),
-                    ]);
-                    // Axes through one corner share its contact, and a
-                    // bisector reached from both edges at a corner repeats.
-                    walls.sort_unstable_by_key(|&(start, end)| [bits(start), bits(end)]);
-                    walls.dedup();
-                    for &(start, end) in &walls {
-                        bbox.include_point(start);
-                        bbox.include_point(end);
-                    }
-                    let mut axis = group
-                        .into_iter()
-                        .map(|index| {
-                            let (start, end) = lines[index];
-                            bbox.include_point(start);
-                            bbox.include_point(end);
-                            narrow_axis[index].3.clone()
-                        })
-                        .collect::<Vec<_>>();
-                    axis.sort_unstable_by_key(|path| {
-                        path.iter().copied().map(bits).collect::<Vec<_>>()
-                    });
-                    axis.dedup();
-                    ThinSite {
-                        bbox,
-                        disk,
-                        axis,
-                        walls,
-                    }
-                })
-                .collect::<Vec<_>>();
-            let disk = sites
-                .iter()
-                .map(|site| site.disk)
-                .min_by(|left, right| left.width.mm.total_cmp(&right.width.mm))?;
-            Some(ThinPiece {
-                bbox: component.region.bbox,
-                area_mm2: component.region.area(),
-                width: disk.width,
-                disk,
-                sites,
-                candidate: component.region,
+    let measure = |c: TwoSidedResidualComponent| {
+        let narrow: Vec<_> = measured_axes(&c, minimum_mm)
+            .map(|(a, d)| {
+                (
+                    a.endpoints(),
+                    d,
+                    a.walls(),
+                    a.polyline(c.region.budget().max_error_mm()),
+                )
             })
+            .collect();
+        let lines: Vec<_> = narrow.iter().map(|(l, _, _, _)| *l).collect();
+        let sites: Vec<_> = connected_line_groups(&lines)
+            .into_iter()
+            .map(|group| {
+                let disk = group
+                    .iter()
+                    .map(|&i| narrow[i].1)
+                    .min_by(|a, b| a.width.mm.total_cmp(&b.width.mm))
+                    .unwrap();
+                let mut bbox = BBox::from_point(disk.center).expand(disk.radius_mm);
+                let mut walls: Vec<_> = group.iter().flat_map(|&i| narrow[i].2).collect();
+                walls.extend([
+                    (disk.width.first, disk.width.first),
+                    (disk.width.second, disk.width.second),
+                ]);
+                walls.sort_unstable_by_key(|&(s, e)| [bits(s), bits(e)]);
+                walls.dedup();
+                for &(s, e) in &walls {
+                    bbox.include_point(s);
+                    bbox.include_point(e);
+                }
+                let mut axis: Vec<_> = group
+                    .into_iter()
+                    .map(|i| {
+                        bbox.include_point(lines[i].0);
+                        bbox.include_point(lines[i].1);
+                        narrow[i].3.clone()
+                    })
+                    .collect();
+                axis.sort_unstable_by_key(|p| p.iter().copied().map(bits).collect::<Vec<_>>());
+                axis.dedup();
+                ThinSite {
+                    bbox,
+                    disk,
+                    axis,
+                    walls,
+                }
+            })
+            .collect();
+        let disk = sites
+            .iter()
+            .map(|s| s.disk)
+            .min_by(|a, b| a.width.mm.total_cmp(&b.width.mm))?;
+        Some(ThinPiece {
+            bbox: c.region.bbox,
+            area_mm2: c.region.area(),
+            width: disk.width,
+            disk,
+            sites,
+            candidate: c.region,
         })
-        .collect::<Vec<_>>();
+    };
+    #[cfg(not(target_family = "wasm"))]
+    let mut pieces: Vec<_> = if components.len() >= 16 {
+        use rayon::prelude::*;
+        components.into_par_iter().filter_map(measure).collect()
+    } else {
+        components.into_iter().filter_map(measure).collect()
+    };
+    #[cfg(target_family = "wasm")]
+    let mut pieces: Vec<_> = components.into_iter().filter_map(measure).collect();
     pieces.sort_by(|a, b| b.area_mm2.total_cmp(&a.area_mm2));
     pieces
 }

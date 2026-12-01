@@ -282,7 +282,7 @@ impl Design {
             .get(step as usize)
             .context("step id is outside the imported design")?;
         let alone = StepOccurrence::root(step, definition.kind);
-        self.materialize(layer, &[alone], Some(step), &|_| true)
+        self.materialize(layer, &[alone], Some(step), &|_| true, &|_| true)
     }
 
     pub fn feature_occurrences(
@@ -396,11 +396,20 @@ impl Design {
     }
 
     pub fn materialize_layer(&self, layer: LayerId, scope: ArtworkScope) -> Result<Document> {
+        self.materialize_layer_filtered(layer, scope, &|_| true)
+    }
+
+    pub(crate) fn materialize_layer_filtered(
+        &self,
+        layer: LayerId,
+        scope: ArtworkScope,
+        feature_filter: &dyn Fn(&Feature) -> bool,
+    ) -> Result<Document> {
         let occurrences = self.step_occurrences(scope)?;
         // A single-step view carries only that step's layout.
         let alone = matches!(scope, ArtworkScope::Board | ArtworkScope::ArrayLocal)
             .then(|| occurrences[0].step);
-        self.materialize(layer, &occurrences, alone, &|_| true)
+        self.materialize(layer, &occurrences, alone, &|_| true, feature_filter)
     }
 
     /// The Step occurrences `scope` materializes, each with the layout Step it
@@ -430,7 +439,7 @@ impl Design {
         held: &dyn Fn(LayoutOccurrenceId) -> bool,
     ) -> Result<Document> {
         let placed = self.placed_occurrences(scope, root)?;
-        self.materialize(layer, &placed, Some(placed[0].step), held)
+        self.materialize(layer, &placed, Some(placed[0].step), held, &|_| true)
     }
 
     /// Bounds of one layer in every Step occurrence that `root` places,
@@ -510,6 +519,7 @@ impl Design {
         occurrences: &[StepOccurrence],
         alone: Option<u32>,
         held: &dyn Fn(LayoutOccurrenceId) -> bool,
+        feature_filter: &dyn Fn(&Feature) -> bool,
     ) -> Result<Document> {
         let definition = self
             .layer_definition(layer)
@@ -551,6 +561,7 @@ impl Design {
                 step_layer.document_layer as usize,
                 occurrence.root_from_step,
                 occurrence.layout.source_instance(),
+                feature_filter,
             )?);
         }
         let spec_refs = target.push_spec_refs(&definition.spec_refs);

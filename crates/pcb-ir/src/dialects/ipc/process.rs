@@ -59,6 +59,7 @@ fn normalize(
     prune_unpainted_paths(doc);
     compose_feature_paths(doc);
     normalize_bounds(doc);
+    let had_voids = doc.features.iter().any(|f| f.clears_previous_in_set);
     resolve_set_voids(doc, resolution)?;
     if positive {
         subtract_layer_cutouts(doc, resolution)?;
@@ -66,7 +67,9 @@ fn normalize(
         tile_copper_balance(doc, resolution)?;
     }
     compact(doc);
-    normalize_bounds(doc);
+    if had_voids || positive {
+        normalize_bounds(doc);
+    }
     for contour in &doc.arena.contours {
         resolution.accuracy.check(contour.uncertainty_mm)?;
     }
@@ -105,7 +108,10 @@ pub fn prune_unpainted_paths(doc: &mut Document) {
 /// Recompute all cached bounds bottom-up.
 pub fn normalize_bounds(doc: &mut Document) {
     doc.arena.recompute_bounds();
+    normalize_doc_bounds(doc);
+}
 
+pub(crate) fn normalize_doc_bounds(doc: &mut Document) {
     for cutout_index in 0..doc.profile_cutouts.len() {
         let path = doc.profile_cutouts[cutout_index].path;
         doc.profile_cutouts[cutout_index].bbox = doc.arena.path(path).bbox;

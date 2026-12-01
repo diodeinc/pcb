@@ -1,48 +1,19 @@
-//! Minimum clearance from reference linework to copper.
-//!
-//! The reference is a set of segments `S = {s₁ … sₙ}` — a V-score tool
-//! centerline, or a board profile's outer and cutout rings — and the target
-//! is one layer's composed copper image `M` of the design's own Step, a
-//! regularized closed filled region. A V-score line is a reference for every
-//! Step it crosses: the one that draws it and each one placed under that,
-//! which meets it as [`Design::inherited_scores`]. The measured quantity is
-//! the Euclidean set distance
-//!
-//! ```text
-//! dist(S, M) = minᵢ inf { ‖x − y‖ : x ∈ sᵢ, y ∈ M },
-//! ```
-//!
-//! and the check requires `dist(S, M) ≥ L` per (reference item, layer).
-//!
-//! Because `M` is closed and filled, the distance decomposes exactly:
-//! `dist(S, M) = 0` iff some segment meets `M`, which happens iff a segment
-//! endpoint lies in `M` (winding number, batched per layer) or a segment
-//! crosses `∂M` (a segment with both endpoints outside a filled region
-//! intersects it iff it crosses its boundary). Otherwise `S` is disjoint
-//! from `M` and `dist(S, M) = dist(S, ∂M)`, the minimum segment-to-segment
-//! distance against the indexed boundary, searched only within `L` since
-//! farther boundaries cannot violate. A profile's rings are flattened
-//! curves and count toward the measurement's uncertainty; a score line is
-//! exact.
-
 use std::ops::Range;
 
-use pcb_ir::geom::dfm::{ClearanceSite, Distance, linework_clearance_sites};
-use pcb_ir::geom::region::PaintComposer;
-use pcb_ir::geom::region::ring_edges;
+use pcb_ir::geom::dfm::{
+    ClearanceSite, Distance, linework_clearance_sites, region_clearance, region_clearance_sites,
+};
+use pcb_ir::geom::region::{PaintComposer, ring_edges};
 use pcb_ir::geom::{BBox, ContourSet, Point, Polarity, PreparedRegion};
 
+use super::{Evaluation, Measured, MeasuredSite, layers, violates, without_own_lands};
 use crate::accessors::castellations;
-use crate::commands::dfm::design::{BoardOutline, CopperLayer, Design, HoleClass, Score};
+use crate::commands::dfm::design::{BoardOutline, Design, HoleClass, Score};
 use crate::commands::dfm::report::{
     Evidence, LayerRef, MeasurementKind, ReportPoint, SourceLocator, Subject,
 };
 use crate::commands::dfm::rules::{Conditions, Linework};
 
-use super::{Evaluation, Measured, MeasuredSite, layers, violates, without_own_lands};
-
-/// One reference item: a V-score centerline or a board outline, as a range
-/// of bare segments plus its report identity.
 struct LineworkItem {
     segments: Range<usize>,
     uncertainty_mm: f64,
@@ -50,8 +21,6 @@ struct LineworkItem {
     subject: Subject,
 }
 
-/// The reference items and their segments, flattened into one pool so the
-/// endpoint containment sweep runs once per layer.
 #[derive(Default)]
 struct LineworkPool {
     items: Vec<LineworkItem>,
@@ -59,13 +28,9 @@ struct LineworkPool {
 }
 
 impl LineworkPool {
-    fn push(
-        &mut self,
-        segments: Vec<(Point, Point)>,
-        item: impl FnOnce(Range<usize>) -> LineworkItem,
-    ) {
+    fn push(&mut self, segs: Vec<(Point, Point)>, item: impl FnOnce(Range<usize>) -> LineworkItem) {
         let start = self.segments.len();
-        self.segments.extend(segments);
+        self.segments.extend(segs);
         self.items.push(item(start..self.segments.len()));
     }
 
@@ -85,51 +50,43 @@ impl LineworkPool {
     }
 }
 
-/// The reference items, pooled by the placements of the design's Step they
-/// exist at: all of them (`None`) for what the Step draws itself, and those
-/// a line from above crosses the Step at.
 fn linework_pools(linework: Linework, design: &Design) -> Vec<(Option<Vec<u32>>, LineworkPool)> {
     let mut pools = vec![(None, LineworkPool::default())];
     match linework {
         Linework::VScore => {
-            for score in &design.scores {
-                pools[0].1.push_score(score);
+            for s in &design.scores {
+                pools[0].1.push_score(s);
             }
-            for (score, placements) in &design.inherited_scores {
+            for (s, placements) in &design.inherited_scores {
                 let at = Some(placements);
-                let pool = match pools.iter().position(|(known, _)| known.as_ref() == at) {
-                    Some(pool) => pool,
-                    None => {
+                let i = pools
+                    .iter()
+                    .position(|(k, _)| k.as_ref() == at)
+                    .unwrap_or_else(|| {
                         pools.push((at.cloned(), LineworkPool::default()));
                         pools.len() - 1
-                    }
-                };
-                pools[pool].1.push_score(score);
+                    });
+                pools[i].1.push_score(s);
             }
         }
         Linework::BoardEdge => {
-            for outline in design
-                .board_outlines
-                .iter()
-                .filter(|outline| outline.is_board())
-            {
+            for o in design.board_outlines.iter().filter(|o| o.is_board()) {
                 pools[0].1.push(
-                    outline.region.rings.iter().flat_map(ring_edges).collect(),
+                    o.region.rings.iter().flat_map(ring_edges).collect(),
                     |segments| LineworkItem {
                         segments,
-                        uncertainty_mm: outline.region.uncertainty_mm,
+                        uncertainty_mm: o.region.uncertainty_mm,
                         layer: None,
-                        subject: outline_subject(outline, "reference"),
+                        subject: outline_subject(o, "reference"),
                     },
                 );
             }
         }
     }
-    pools.retain(|(_, pool)| !pool.items.is_empty());
+    pools.retain(|(_, p)| !p.items.is_empty());
     pools
 }
 
-/// Every pool's evaluation, with the placements it holds at.
 pub(super) fn evaluate(
     limit_mm: f64,
     linework: Linework,
@@ -142,57 +99,40 @@ pub(super) fn evaluate(
     };
     linework_pools(linework, design)
         .into_iter()
-        .map(|(placements, pool)| {
-            Ok((
-                placements,
-                measure(limit_mm, &pool, conditions, design, &cuts)?,
-            ))
-        })
+        .map(|(ps, pool)| Ok((ps, measure(limit_mm, &pool, conditions, design, &cuts)?)))
         .collect()
 }
 
-/// Each copper layer's image without the lands of castellated holes, where
-/// the board has castellations: a plated half-hole's own land meets the
-/// edge by design. The lands are those the hole is linked to by identity,
-/// as [`Ownership`](super::Ownership) reads them; their traces, pours and
-/// every other copper on the layer are measured as before. `None` leaves a
-/// layer's image whole, as does a design whose holes or their lands could
-/// not be extracted: castellations are then measured like other copper.
 fn castellation_cuts(design: &Design) -> anyhow::Result<Vec<Option<(ContourSet, PreparedRegion)>>> {
-    let edges = design
+    let edges: Vec<_> = design
         .board_outlines
         .iter()
-        .filter(|outline| outline.is_board())
-        .collect::<Vec<_>>();
-    let castellated = design
+        .filter(|o| o.is_board())
+        .collect();
+    let castellated: Vec<_> = design
         .holes
         .iter()
         .enumerate()
-        .filter(|(_, hole)| {
-            hole.class == HoleClass::Pth
-                && hole.branch.is_none()
-                && edges.iter().any(|outline| {
-                    outline
-                        .boundary
-                        .signed_distance(hole.center)
-                        .is_some_and(|distance| {
-                            castellations::on_edge(distance.mm, hole.diameter_mm)
-                        })
+        .filter(|(_, h)| {
+            h.class == HoleClass::Pth
+                && h.branch.is_none()
+                && edges.iter().any(|o| {
+                    o.boundary
+                        .signed_distance(h.center)
+                        .is_some_and(|d| castellations::on_edge(d.mm, h.diameter_mm))
                 })
         })
-        .collect::<Vec<_>>();
+        .collect();
     let mut lands = vec![Vec::new(); design.copper_layers.len()];
     if castellated.len() >= castellations::MIN_CASTELLATED_HOLES {
-        for (hole_index, hole) in castellated {
-            // Without linked lands (their pool unbuilt), nothing is exempt.
-            for link in design.hole_lands.get(hole_index).into_iter().flatten() {
-                let land = &design.copper_layers[link.copper_index as usize].lands
-                    [link.land_index as usize];
-                if hole.padstack == Some(land.padstack)
-                    && hole.net.zip(land.net).is_none_or(|(own, land)| own == land)
-                    && land.image.is_some()
+        for (hi, h) in castellated {
+            for &(ci, li) in design.hole_lands.get(hi).into_iter().flatten() {
+                let l = &design.copper_layers[ci as usize].lands[li as usize];
+                if h.padstack == Some(l.padstack)
+                    && h.net.zip(l.net).is_none_or(|(a, b)| a == b)
+                    && l.image.is_some()
                 {
-                    lands[link.copper_index as usize].push(land);
+                    lands[ci as usize].push(l);
                 }
             }
         }
@@ -206,17 +146,9 @@ fn castellation_cuts(design: &Design) -> anyhow::Result<Vec<Option<(ContourSet, 
                 return Ok(None);
             }
             let mut image = PaintComposer::new(design.resolution);
-            for conductor in copper
-                .conductors
-                .iter()
-                .filter(|conductor| conductor.id.instance().is_none())
-            {
-                let own =
-                    without_own_lands(conductor, lands.iter().copied(), design.resolution, None)?;
-                image.push(
-                    Polarity::Dark,
-                    own.unwrap_or_else(|| conductor.image.clone()),
-                );
+            for c in copper.conductors.iter().filter(|c| c.id.instance.is_none()) {
+                let own = without_own_lands(c, lands.iter().copied(), design.resolution, None)?;
+                image.push(Polarity::Dark, own.unwrap_or_else(|| c.image.clone()));
             }
             let image = image.finish()?;
             let boundary = image.prepare_query();
@@ -232,69 +164,58 @@ fn measure(
     design: &Design,
     cuts: &[Option<(ContourSet, PreparedRegion)>],
 ) -> anyhow::Result<Evaluation> {
-    let copper_layers = &design.copper_layers;
-    let (items, segments) = (&pool.items, &pool.segments);
-    let endpoints = segments
-        .iter()
-        .flat_map(|&(start, end)| [start, end])
-        .collect::<Vec<_>>();
-
-    let mut measured = Vec::new();
-    for (copper_index, copper) in copper_layers
+    let (items, segs) = (&pool.items, &pool.segments);
+    let active: Vec<_> = design
+        .copper_layers
         .iter()
         .enumerate()
-        .filter(|(_, copper)| conditions.applies_to_layer(copper))
-    {
-        let (image, boundary) = match cuts.get(copper_index) {
-            Some(Some((image, boundary))) => (image, boundary),
+        .filter(|(_, c)| conditions.applies_to_layer(c))
+        .collect();
+    let mut measured = Vec::new();
+    for &(ci, copper) in &active {
+        let (image, boundary) = match cuts.get(ci) {
+            Some(Some((img, b))) => (img, b),
             _ => (&copper.image, &copper.boundary),
         };
-        let inside = endpoints
+        let inside: Vec<_> = segs
             .iter()
-            .map(|&point| boundary.winding(point) != 0)
-            .collect::<Vec<_>>();
+            .flat_map(|&(s, e)| [s, e])
+            .map(|p| boundary.winding(p) != 0)
+            .collect();
         for item in items {
             let Some(nearest) = item
                 .segments
                 .clone()
-                .filter_map(|segment_index| {
-                    let (start, end) = segments[segment_index];
-                    let (start_inside, end_inside) =
-                        (inside[2 * segment_index], inside[2 * segment_index + 1]);
-                    // A segment touching copper measures zero at the
-                    // contained endpoint; otherwise both ends are outside
-                    // and the boundary distance is the set distance.
-                    match (start_inside, end_inside) {
-                        (true, _) => Some(Distance::with_uncertainty(
-                            0.0,
-                            start,
-                            start,
-                            image.uncertainty_mm,
-                        )),
-                        (_, true) => Some(Distance::with_uncertainty(
-                            0.0,
-                            end,
-                            end,
-                            image.uncertainty_mm,
-                        )),
-                        _ => boundary.segment_nearest_within(start, end, limit_mm),
+                .filter_map(|si| {
+                    let (s, e) = segs[si];
+                    match (inside[2 * si], inside[2 * si + 1]) {
+                        (true, _) => {
+                            Some(Distance::with_uncertainty(0.0, s, s, image.uncertainty_mm))
+                        }
+                        (_, true) => {
+                            Some(Distance::with_uncertainty(0.0, e, e, image.uncertainty_mm))
+                        }
+                        _ => boundary.segment_nearest_within(s, e, limit_mm),
                     }
                 })
-                .min_by(|left, right| left.mm.total_cmp(&right.mm))
+                .min_by(|a, b| a.mm.total_cmp(&b.mm))
             else {
                 continue;
             };
             let distance = nearest.also_uncertain(item.uncertainty_mm);
             let site_layers = layers(item.layer.iter().chain([&copper.layer]));
             let sites = if violates(&distance, limit_mm) {
-                let geometry = linework_clearance_sites(
-                    &segments[item.segments.clone()],
-                    image,
-                    boundary,
+                report_sites(
+                    linework_clearance_sites(
+                        &segs[item.segments.clone()],
+                        image,
+                        boundary,
+                        limit_mm,
+                        item.uncertainty_mm,
+                    ),
+                    &site_layers,
                     limit_mm,
-                    item.uncertainty_mm,
-                );
-                report_sites(geometry, &site_layers, limit_mm)
+                )
             } else {
                 Vec::new()
             };
@@ -302,22 +223,25 @@ fn measure(
                 distance,
                 bbox: BBox::spanning(distance.first, distance.second),
                 layers: site_layers,
-                subjects: vec![item.subject.clone(), copper_subject(copper)],
+                subjects: vec![
+                    item.subject.clone(),
+                    Subject {
+                        role: "offender",
+                        kind: "copper_image",
+                        name: Some(copper.layer.name.clone()),
+                        ..Subject::default()
+                    },
+                ],
                 sites,
             });
         }
     }
     Ok(Evaluation {
-        checked: copper_layers
-            .iter()
-            .filter(|layer| conditions.applies_to_layer(layer))
-            .count()
-            * items.len(),
+        checked: active.len() * items.len(),
         measured,
     })
 }
 
-/// The report sites of a violating measurement's local clearance geometry.
 pub(super) fn report_sites(
     geometry: Vec<ClearanceSite>,
     layers: &[LayerRef],
@@ -325,106 +249,137 @@ pub(super) fn report_sites(
 ) -> Vec<MeasuredSite> {
     geometry
         .into_iter()
-        .map(|site| report_site(site, layers.to_vec(), limit_mm))
+        .map(|g| {
+            let mut ev: Vec<_> = [("first_boundary", &g.first_paths), ("second_boundary", &g.second_paths)]
+                .into_iter()
+                .filter(|(_, ps)| !ps.is_empty())
+                .map(|(role, ps)| Evidence::path(role, joined_boundary_paths(ps)))
+                .collect();
+            let mut bbox = g.bbox;
+            let band = joined_boundary_paths(&g.first_paths);
+            if band.iter().any(|p| p.len() >= 2) {
+                for p in band.iter().flatten() {
+                    bbox = bbox.union(BBox::from_point(Point::new(p.x, p.y)).expand(limit_mm));
+                }
+                ev.push(Evidence::stroke("required_clearance_band", band, 2.0 * limit_mm));
+            }
+            let overlaps = !g.overlap.is_empty();
+            if overlaps {
+                ev.push(Evidence::region("overlap_region", &g.overlap));
+            }
+            let mut site = MeasuredSite::new(
+                g.distance,
+                bbox,
+                layers.to_vec(),
+                ev,
+                if g.distance.mm == 0.0 {
+                    MeasurementKind::Overlap
+                } else {
+                    MeasurementKind::Clearance
+                },
+            );
+            site.note = Some(
+                if overlaps {
+                    "The filled regions overlap; their clearance is zero."
+                } else if g.distance.mm == 0.0 {
+                    "The subjects touch or intersect; their clearance is zero."
+                } else {
+                    "Highlighted boundary spans are below the limit after accounting for geometric uncertainty."
+                }
+                .to_owned(),
+            );
+            site
+        })
         .collect()
 }
 
-/// All clearance families share the same local path/constraint construction;
-/// the rule and inherited subjects give these boundaries their physical roles.
-fn report_site(geometry: ClearanceSite, layers: Vec<LayerRef>, limit_mm: f64) -> MeasuredSite {
-    let mut evidence = [
-        ("first_boundary", &geometry.first_paths),
-        ("second_boundary", &geometry.second_paths),
-    ]
-    .into_iter()
-    .filter(|(_, paths)| !paths.is_empty())
-    .map(|(role, paths)| Evidence::path(role, joined_boundary_paths(paths)))
-    .collect::<Vec<_>>();
-    // The band is everything within the limit of the first boundary.
-    let mut bbox = geometry.bbox;
-    let band = joined_boundary_paths(&geometry.first_paths);
-    if band.iter().any(|path| path.len() >= 2) {
-        for point in band.iter().flatten() {
-            bbox = bbox.union(BBox::from_point(Point::new(point.x, point.y)).expand(limit_mm));
-        }
-        evidence.push(Evidence::stroke(
-            "required_clearance_band",
-            band,
-            2.0 * limit_mm,
-        ));
-    }
-    let overlaps = !geometry.overlap.is_empty();
-    if overlaps {
-        evidence.push(Evidence::region("overlap_region", &geometry.overlap));
-    }
-    let mut site = MeasuredSite::new(
-        geometry.distance,
-        bbox,
-        layers,
-        evidence,
-        if geometry.distance.mm == 0.0 {
-            MeasurementKind::Overlap
-        } else {
-            MeasurementKind::Clearance
-        },
-    );
-    if overlaps {
-        site.note = Some("The filled regions overlap; their clearance is zero.".to_owned());
-    } else if geometry.distance.mm == 0.0 {
-        site.note = Some("The subjects touch or intersect; their clearance is zero.".to_owned());
-    } else {
-        site.note = Some("Highlighted boundary spans are below the limit after accounting for geometric uncertainty.".to_owned());
-    }
-    site
-}
-
-/// Consecutive open paths that share an exact endpoint describe the same
-/// directed segments as one polyline. Retain every vertex and discontinuity;
-/// only the duplicate junction coordinate and path container disappear.
 fn joined_boundary_paths(paths: &[Vec<Point>]) -> Vec<Vec<ReportPoint>> {
-    let mut joined: Vec<Vec<ReportPoint>> = Vec::new();
-    let mut previous_end = None;
+    let (mut joined, mut prev): (Vec<Vec<ReportPoint>>, Option<Point>) = (Vec::new(), None);
     for path in paths {
-        let continuation = !path.is_empty() && previous_end == path.first().copied();
-        if !continuation {
+        let cont = !path.is_empty() && prev == path.first().copied();
+        if !cont {
             joined.push(Vec::new());
         }
-        joined.last_mut().expect("a path was started").extend(
+        joined.last_mut().unwrap().extend(
             path.iter()
-                .skip(usize::from(continuation))
+                .skip(usize::from(cont))
                 .copied()
                 .map(ReportPoint::from),
         );
-        previous_end = path.last().copied();
+        prev = path.last().copied();
     }
     joined
 }
 
-fn copper_subject(copper: &CopperLayer) -> Subject {
+pub(super) fn outline_subject(outline: &BoardOutline, role: &'static str) -> Subject {
+    step_subject(&outline.name, "board_outline", role, None)
+}
+
+fn step_subject(
+    name: &str,
+    kind: &'static str,
+    role: &'static str,
+    instance_index: Option<u32>,
+) -> Subject {
+    let loc = SourceLocator {
+        step: Some(name.to_owned()),
+        instance_index,
+        ..SourceLocator::default()
+    };
     Subject {
-        role: "offender",
-        kind: "copper_image",
-        name: Some(copper.layer.name.clone()),
-        ..Subject::default()
+        source: Some(loc.clone()),
+        provenance: Some(loc),
+        ..Subject::named(role, kind, name)
     }
 }
 
-pub(super) fn outline_subject(outline: &BoardOutline, role: &'static str) -> Subject {
-    let locator = SourceLocator {
-        step: Some(outline.name.clone()),
-        layer: None,
-        set_index: None,
-        feature_index: None,
-        instance_index: None,
-    };
-    Subject {
-        role,
-        kind: "board_outline",
-        name: Some(outline.name.clone()),
-        source: Some(locator.clone()),
-        provenance: Some(locator),
-        ..Subject::default()
-    }
+pub(super) fn board_array_spacing(limit_mm: f64, design: &Design) -> anyhow::Result<Evaluation> {
+    let arrays = &design.board_arrays;
+    let pairs = arrays
+        .iter()
+        .enumerate()
+        .flat_map(|(i, a)| arrays[i + 1..].iter().map(move |b| (a, b)));
+    let measured = pairs
+        .clone()
+        .filter(|(a, b)| {
+            Distance::exact(
+                a.region.bbox.distance_to(b.region.bbox),
+                a.region.bbox.center(),
+                b.region.bbox.center(),
+            )
+            .certainly_below(limit_mm)
+        })
+        .map(|(a, b)| {
+            let distance = region_clearance(&a.region, &b.region).expect("non-empty board arrays");
+            let sub = |ar: &crate::commands::dfm::design::BoardArray, role| {
+                step_subject(
+                    &ar.name,
+                    "board_array_outline",
+                    role,
+                    Some(ar.instance_index),
+                )
+            };
+            Ok::<_, anyhow::Error>(Measured {
+                distance,
+                bbox: a.region.bbox.union(b.region.bbox),
+                layers: Vec::new(),
+                subjects: vec![sub(a, "first"), sub(b, "second")],
+                sites: if violates(&distance, limit_mm) {
+                    report_sites(
+                        region_clearance_sites(&a.region, &b.region, limit_mm)?,
+                        &[],
+                        limit_mm,
+                    )
+                } else {
+                    Vec::new()
+                },
+            })
+        })
+        .collect::<anyhow::Result<_>>()?;
+    Ok(Evaluation {
+        checked: pairs.count(),
+        measured,
+    })
 }
 
 #[cfg(test)]
@@ -450,7 +405,7 @@ mod tests {
             second_paths: vec![vec![Point::new(3.1, 2.0), Point::new(3.1, 4.0)]],
             overlap: pcb_ir::geom::ContourSet::empty(pcb_ir::geom::Resolution::default()),
         };
-        let site = report_site(geometry, Vec::new(), 0.2);
+        let site = report_sites(vec![geometry], &[], 0.2).pop().unwrap();
         let band = site
             .evidence
             .iter()

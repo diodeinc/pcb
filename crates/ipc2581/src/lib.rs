@@ -1200,4 +1200,23 @@ mod tests {
             assert!(Ipc2581::parse(&malformed).is_err());
         }
     }
+
+    #[test]
+    fn rejects_duplicate_and_misplaced_xml_declarations() {
+        let body = r#"<IPC-2581 revision="C" xmlns="http://webstds.ipc.org/2581"><Content roleRef="owner"><FunctionMode mode="FABRICATION"/></Content></IPC-2581>"#;
+        assert!(
+            Ipc2581::parse(&format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>{body}")).is_ok()
+        );
+        assert!(Ipc2581::parse(&format!("\u{feff}<?xml version=\"1.0\"?>{body}")).is_ok());
+        for bad in [
+            format!("<?xml version=\"1.0\"?><?xml version=\"1.0\"?>{body}"),
+            format!(" <?xml version=\"1.0\"?>{body}"),
+            format!("{body}<?xml version=\"1.0\"?>"),
+        ] {
+            assert!(
+                matches!(Ipc2581::parse(&bad), Err(Ipc2581Error::XmlParse(_))),
+                "{bad}"
+            );
+        }
+    }
 }
