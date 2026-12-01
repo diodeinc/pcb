@@ -80,8 +80,11 @@ install_local() {
 
   target_dir="$source_dir/target"
   profile="${PCB_LOCAL_PROFILE:-release}"
-  profile_dir="$profile"
-  [ "$profile" = "dev" ] && profile_dir="debug"
+  case "$profile" in
+    dev|test) profile_dir="debug" ;;
+    release|bench) profile_dir="release" ;;
+    *) profile_dir="$profile" ;;
+  esac
   cargo build --profile "$profile" -p pcb -p pcb-launcher -p pcbc --manifest-path "$source_dir/Cargo.toml" --target-dir "$target_dir"
 
   local_target_dir="$data_dir/toolchains/local/$target"
