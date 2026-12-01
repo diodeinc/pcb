@@ -20,19 +20,63 @@ pub fn import_design(ipc: &Ipc2581, resolution: Resolution) -> Result<Design> {
     let global_diagnostics = Span::new(0, geometry.diagnostics.len() as u32);
     let mut layer_diagnostics = HashMap::new();
     let mut step_layers = Vec::new();
+    geometry.arena.recompute_bounds();
     for (step, &step_id) in ecad.cad_data.steps.iter().zip(&step_ids) {
         context.enter_step(step);
-        for (layer_index, source_layer) in ecad.cad_data.layers.iter().enumerate() {
+        use rayon::prelude::*;
+        let extracted: Vec<_> = ecad
+            .cad_data
+            .layers
+            .iter()
+            .enumerate()
+            .collect::<Vec<_>>()
+            .into_par_iter()
+            .map(|(layer_index, source_layer)| {
+                let mut local = GeometryDocument::new();
+                let doc_layer = append_step_layer(
+                    &context,
+                    &mut local,
+                    step,
+                    &ecad.cad_data.layers,
+                    source_layer,
+                    ipc.resolve(source_layer.name),
+                )?;
+                local.arena.recompute_bounds();
+                Ok::<_, anyhow::Error>((layer_index, doc_layer.is_some(), local))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        geometry
+            .arena
+            .cmds
+            .reserve(extracted.iter().map(|(_, _, l)| l.arena.cmds.len()).sum());
+        geometry.arena.contours.reserve(
+            extracted
+                .iter()
+                .map(|(_, _, l)| l.arena.contours.len())
+                .sum(),
+        );
+        geometry
+            .arena
+            .paths
+            .reserve(extracted.iter().map(|(_, _, l)| l.arena.paths.len()).sum());
+        geometry
+            .features
+            .reserve(extracted.iter().map(|(_, _, l)| l.features.len()).sum());
+        geometry
+            .feature_sets
+            .reserve(extracted.iter().map(|(_, _, l)| l.feature_sets.len()).sum());
+        geometry
+            .pin_refs
+            .reserve(extracted.iter().map(|(_, _, l)| l.pin_refs.len()).sum());
+        geometry
+            .spec_refs
+            .reserve(extracted.iter().map(|(_, _, l)| l.spec_refs.len()).sum());
+
+        for (layer_index, has_layer, local) in extracted {
             let feature_start = geometry.features.len() as u32;
             let diagnostic_start = geometry.diagnostics.len() as u32;
-            let document_layer = append_step_layer(
-                &context,
-                &mut geometry,
-                step,
-                &ecad.cad_data.layers,
-                source_layer,
-                ipc.resolve(source_layer.name),
-            )?;
+            let document_layer = merge_layer_doc(&mut geometry, local, has_layer);
             let diagnostics = Span::new(
                 diagnostic_start,
                 geometry.diagnostics.len() as u32 - diagnostic_start,
@@ -61,7 +105,7 @@ pub fn import_design(ipc: &Ipc2581, resolution: Resolution) -> Result<Design> {
             });
         }
     }
-    crate::dialects::ipc::process::normalize_bounds(&mut geometry);
+    crate::dialects::ipc::process::normalize_doc_bounds(&mut geometry);
 
     let mut packages = Vec::new();
     let mut package_ids = HashMap::<Symbol, Vec<PackageDefinitionId>>::new();
@@ -177,6 +221,97 @@ pub fn import_design(ipc: &Ipc2581, resolution: Resolution) -> Result<Design> {
         layer_diagnostics,
         global_diagnostics,
     })
+}
+
+fn merge_layer_doc(
+    target: &mut GeometryDocument,
+    local: GeometryDocument,
+    has_layer: bool,
+) -> Option<u32> {
+    let shift = |s: Span, base: u32| {
+        if s.is_empty() {
+            Span::EMPTY
+        } else {
+            Span::new(s.start + base, s.count)
+        }
+    };
+    target.diagnostics.extend(local.diagnostics);
+    if !has_layer {
+        return None;
+    }
+    let (
+        layer_idx,
+        cmds_base,
+        contours_base,
+        paths_base,
+        placements_base,
+        groups_base,
+        pin_refs_base,
+        spec_refs_base,
+        sets_base,
+        features_base,
+    ) = (
+        target.layers.len() as u32,
+        target.arena.cmds.len() as u32,
+        target.arena.contours.len() as u32,
+        target.arena.paths.len() as u32,
+        target.feature_placements.len() as u32,
+        target.feature_placement_groups.len() as u32,
+        target.pin_refs.len() as u32,
+        target.spec_refs.len() as u32,
+        target.feature_sets.len() as u32,
+        target.features.len() as u32,
+    );
+    target.arena.cmds.extend(local.arena.cmds);
+    target
+        .arena
+        .contours
+        .extend(local.arena.contours.into_iter().map(|mut c| {
+            c.cmds = shift(c.cmds, cmds_base);
+            c
+        }));
+    target
+        .arena
+        .paths
+        .extend(local.arena.paths.into_iter().map(|mut p| {
+            p.contours = shift(p.contours, contours_base);
+            p
+        }));
+    target.feature_placements.extend(local.feature_placements);
+    target
+        .feature_placement_groups
+        .extend(local.feature_placement_groups.into_iter().map(|mut g| {
+            g.placements = shift(g.placements, placements_base);
+            g.features = shift(g.features, features_base);
+            g
+        }));
+    target.pin_refs.extend(local.pin_refs);
+    target.spec_refs.extend(local.spec_refs);
+    target
+        .feature_sets
+        .extend(local.feature_sets.into_iter().map(|mut s| {
+            s.layer = layer_idx;
+            s.spec_refs = shift(s.spec_refs, spec_refs_base);
+            s.features = shift(s.features, features_base);
+            s
+        }));
+    target
+        .features
+        .extend(local.features.into_iter().map(|mut f| {
+            f.spec_refs = shift(f.spec_refs, spec_refs_base);
+            f.set = f.set.map(|s| s + sets_base);
+            f.placement_group = f.placement_group.map(|g| g + groups_base);
+            f.paths = shift(f.paths, paths_base);
+            f.pin_refs = shift(f.pin_refs, pin_refs_base);
+            f
+        }));
+    target.layers.extend(local.layers.into_iter().map(|mut l| {
+        l.spec_refs = shift(l.spec_refs, spec_refs_base);
+        l.sets = shift(l.sets, sets_base);
+        l.features = shift(l.features, features_base);
+        l
+    }));
+    Some(layer_idx)
 }
 
 /// Every BOM reference designator by name, in BOM order.

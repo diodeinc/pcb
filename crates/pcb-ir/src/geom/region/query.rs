@@ -297,7 +297,7 @@ impl PreparedRegion {
 
     /// Whether some boundary segment lies within `distance_mm` of the query
     /// segment, without the slack [`Self::segment_nearest_within`] allows.
-    pub(crate) fn has_segment_within(&self, start: Point, end: Point, distance_mm: f64) -> bool {
+    pub fn has_segment_within(&self, start: Point, end: Point, distance_mm: f64) -> bool {
         self.find_segment(segment_bounds_near(start, end, distance_mm), |id| {
             let (a, b) = self.segments[id];
             dist::segments(start, end, a, b).0 <= distance_mm
@@ -460,117 +460,222 @@ impl PreparedRegion {
         self.segment_ids_where(&|candidate| candidate.intersects(bounds))
     }
 
+    /// Visit every segment id whose bounds meet `bounds` without allocating.
+    pub(crate) fn for_each_segment_meeting(&self, bounds: BBox, mut f: impl FnMut(usize)) {
+        if self.nodes.is_empty() {
+            return;
+        }
+        fn visit(region: &PreparedRegion, index: usize, bounds: BBox, f: &mut impl FnMut(usize)) {
+            let node = &region.nodes[index];
+            if !node.bounds.intersects(bounds) {
+                return;
+            }
+            match &node.kind {
+                NodeKind::Leaf(range) => {
+                    for &id in &region.order[range.clone()] {
+                        let (start, end) = region.segments[id];
+                        if BBox::spanning(start, end).intersects(bounds) {
+                            f(id);
+                        }
+                    }
+                }
+                NodeKind::Branch(left, right) => {
+                    visit(region, *left, bounds, f);
+                    visit(region, *right, bounds, f);
+                }
+            }
+        }
+        visit(self, 0, bounds, &mut f);
+    }
+
     /// Mark segments participating in an accepted local pair. Walk node pairs
     /// once instead of querying the root independently for every segment.
     pub(super) fn paired_segments(
         &self,
         reach: f64,
-        accept: impl Fn(usize, usize) -> bool,
+        diff_reach: f64,
+        edge_comp: &[u32],
+        edge_convex: &[u32],
+        accept: impl Fn(usize, usize) -> bool + Sync,
     ) -> Vec<bool> {
-        struct Search<'a, F> {
-            index: &'a PreparedRegion,
-            parents: Vec<usize>,
-            leaves: Vec<usize>,
-            remaining: Vec<usize>,
-            marked: Vec<bool>,
-            reach: f64,
-            accept: F,
-        }
-        impl<F: Fn(usize, usize) -> bool> Search<'_, F> {
-            fn mark(&mut self, segment: usize) {
-                if std::mem::replace(&mut self.marked[segment], true) {
-                    return;
-                }
-                let mut node = self.leaves[segment];
-                loop {
-                    self.remaining[node] -= 1;
-                    if node == 0 {
-                        break;
-                    }
-                    node = self.parents[node];
-                }
-            }
+        use std::sync::atomic::{AtomicBool, Ordering};
 
-            fn visit(&mut self, a: usize, b: usize) {
-                if self.remaining[a] == 0 && self.remaining[b] == 0 {
-                    return;
-                }
-                let (left, right) = (&self.index.nodes[a], &self.index.nodes[b]);
-                if !left.bounds.expand(self.reach).intersects(right.bounds)
-                    && !right.bounds.expand(self.reach).intersects(left.bounds)
-                {
-                    return;
-                }
-                match (&left.kind, &right.kind) {
-                    (NodeKind::Leaf(left), NodeKind::Leaf(right)) => {
-                        for first in left.clone() {
-                            let first = self.index.order[first];
-                            for second in right.clone() {
-                                let second = self.index.order[second];
-                                if (a == b && second <= first)
-                                    || (self.marked[first] && self.marked[second])
-                                {
-                                    continue;
-                                }
-                                if (self.accept)(first.min(second), first.max(second)) {
-                                    self.mark(first);
-                                    self.mark(second);
-                                }
+        const MIXED: u32 = u32::MAX;
+        if self.nodes.is_empty() {
+            return vec![false; self.segments.len()];
+        }
+        let fold_tag = |tags: &[u32]| -> Vec<u32> {
+            if tags.is_empty() {
+                return Vec::new();
+            }
+            let mut out = vec![MIXED; self.nodes.len()];
+            for id in (0..self.nodes.len()).rev() {
+                out[id] = match &self.nodes[id].kind {
+                    NodeKind::Leaf(range) => {
+                        let first = tags[self.order[range.start]];
+                        if first != MIXED
+                            && self.order[range.clone()].iter().all(|&e| tags[e] == first)
+                        {
+                            first
+                        } else {
+                            MIXED
+                        }
+                    }
+                    NodeKind::Branch(l, r) => {
+                        if out[*l] != MIXED && out[*l] == out[*r] {
+                            out[*l]
+                        } else {
+                            MIXED
+                        }
+                    }
+                };
+            }
+            out
+        };
+        let node_comp = fold_tag(edge_comp);
+        let node_convex = fold_tag(edge_convex);
+        let pair_reach = |a: usize, b: usize| -> Option<f64> {
+            let reduced = (!node_comp.is_empty()
+                && node_comp[a] != MIXED
+                && node_comp[b] != MIXED
+                && node_comp[a] != node_comp[b])
+                || (!node_convex.is_empty()
+                    && node_convex[a] != MIXED
+                    && node_convex[a] == node_convex[b]);
+            if reduced {
+                (diff_reach >= 0.0).then_some(diff_reach)
+            } else {
+                Some(reach)
+            }
+        };
+        let marked: Vec<AtomicBool> = (0..self.segments.len())
+            .map(|_| AtomicBool::new(false))
+            .collect();
+
+        fn visit_pair<F: Fn(usize, usize) -> bool + Sync>(
+            index: &PreparedRegion,
+            marked: &[AtomicBool],
+            pair_reach: &(impl Fn(usize, usize) -> Option<f64> + Sync),
+            accept: &F,
+            a: usize,
+            b: usize,
+        ) {
+            let Some(r) = pair_reach(a, b) else {
+                return;
+            };
+            let (left, right) = (&index.nodes[a], &index.nodes[b]);
+            if !left.bounds.expand(r).intersects(right.bounds) {
+                return;
+            }
+            match (&left.kind, &right.kind) {
+                (NodeKind::Leaf(left), NodeKind::Leaf(right)) => {
+                    let any_left = left
+                        .clone()
+                        .any(|i| !marked[index.order[i]].load(Ordering::Relaxed));
+                    let any_right = if a == b {
+                        any_left
+                    } else {
+                        right
+                            .clone()
+                            .any(|i| !marked[index.order[i]].load(Ordering::Relaxed))
+                    };
+                    if !any_left && !any_right {
+                        return;
+                    }
+                    for first in left.clone() {
+                        let first = index.order[first];
+                        let first_marked = marked[first].load(Ordering::Relaxed);
+                        if first_marked && !any_right {
+                            continue;
+                        }
+                        for second in right.clone() {
+                            let second = index.order[second];
+                            if (a == b && second <= first)
+                                || (first_marked && marked[second].load(Ordering::Relaxed))
+                            {
+                                continue;
+                            }
+                            if accept(first.min(second), first.max(second)) {
+                                marked[first].store(true, Ordering::Relaxed);
+                                marked[second].store(true, Ordering::Relaxed);
                             }
                         }
                     }
+                }
+                (NodeKind::Branch(l, r), _) if a == b => {
+                    let (l, r) = (*l, *r);
+                    visit_pair(index, marked, pair_reach, accept, l, l);
+                    visit_pair(index, marked, pair_reach, accept, r, r);
+                    visit_pair(index, marked, pair_reach, accept, l, r);
+                }
+                (NodeKind::Branch(l, r), _)
+                    if matches!(right.kind, NodeKind::Leaf(_))
+                        || left.bounds.width() * left.bounds.height()
+                            >= right.bounds.width() * right.bounds.height() =>
+                {
+                    let (l, r) = (*l, *r);
+                    visit_pair(index, marked, pair_reach, accept, l, b);
+                    visit_pair(index, marked, pair_reach, accept, r, b);
+                }
+                (_, NodeKind::Branch(l, r)) => {
+                    let (l, r) = (*l, *r);
+                    visit_pair(index, marked, pair_reach, accept, a, l);
+                    visit_pair(index, marked, pair_reach, accept, a, r);
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        let mut frontier = vec![(0usize, 0usize)];
+        for _ in 0..6 {
+            if frontier.len() >= 128 {
+                break;
+            }
+            let mut next = Vec::with_capacity(frontier.len() * 3);
+            let mut split_any = false;
+            for (a, b) in frontier {
+                let Some(r) = pair_reach(a, b) else {
+                    continue;
+                };
+                let (left, right) = (&self.nodes[a], &self.nodes[b]);
+                if !left.bounds.expand(r).intersects(right.bounds) {
+                    continue;
+                }
+                match (&left.kind, &right.kind) {
                     (NodeKind::Branch(l, r), _) if a == b => {
-                        let (l, r) = (*l, *r);
-                        self.visit(l, l);
-                        self.visit(r, r);
-                        self.visit(l, r);
+                        next.push((*l, *l));
+                        next.push((*r, *r));
+                        next.push((*l, *r));
+                        split_any = true;
                     }
                     (NodeKind::Branch(l, r), _)
                         if matches!(right.kind, NodeKind::Leaf(_))
                             || left.bounds.width() * left.bounds.height()
                                 >= right.bounds.width() * right.bounds.height() =>
                     {
-                        let (l, r) = (*l, *r);
-                        self.visit(l, b);
-                        self.visit(r, b);
+                        next.push((*l, b));
+                        next.push((*r, b));
+                        split_any = true;
                     }
                     (_, NodeKind::Branch(l, r)) => {
-                        let (l, r) = (*l, *r);
-                        self.visit(a, l);
-                        self.visit(a, r);
+                        next.push((a, *l));
+                        next.push((a, *r));
+                        split_any = true;
                     }
-                    _ => unreachable!(),
+                    _ => next.push((a, b)),
                 }
             }
-        }
-        let mut search = Search {
-            index: self,
-            parents: vec![0; self.nodes.len()],
-            leaves: vec![0; self.segments.len()],
-            remaining: vec![0; self.nodes.len()],
-            marked: vec![false; self.segments.len()],
-            reach,
-            accept,
-        };
-        for id in (0..self.nodes.len()).rev() {
-            match &self.nodes[id].kind {
-                NodeKind::Leaf(range) => {
-                    search.remaining[id] = range.len();
-                    for &segment in &self.order[range.clone()] {
-                        search.leaves[segment] = id;
-                    }
-                }
-                NodeKind::Branch(left, right) => {
-                    search.parents[*left] = id;
-                    search.parents[*right] = id;
-                    search.remaining[id] = search.remaining[*left] + search.remaining[*right];
-                }
+            frontier = next;
+            if !split_any {
+                break;
             }
         }
-        if !self.nodes.is_empty() {
-            search.visit(0, 0);
-        }
-        search.marked
+
+        use rayon::prelude::*;
+        frontier.into_par_iter().for_each(|(a, b)| {
+            visit_pair(self, &marked, &pair_reach, &accept, a, b);
+        });
+        marked.into_iter().map(AtomicBool::into_inner).collect()
     }
 
     /// Find any accepted segment under a conservative bounds predicate.

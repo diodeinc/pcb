@@ -2462,9 +2462,12 @@ name = "ipc2581"
 version = "0.3.3"
 dependencies = [
  "base64",
+ "fast-float2",
  "hex",
  "md-5",
+ "memchr",
  "pcb-intern",
+ "rayon",
  "thiserror",
  "uppsala",
  "zstd",

@@ -1,63 +1,120 @@
 use pcb_ir::geom::region::ContourSet;
 use pcb_ir::geom::{BBox, Point, dist};
-use serde::ser::SerializeStruct;
 use serde::{Serialize, Serializer};
 
-use super::pdk::{CopperWeight, Pdk, StackupBuild, StackupTemplate};
+use super::pdk::{
+    self, Pdk, ProfileDefaults, ProfileSupport, SourceReference, StackupBuild, StackupTemplate,
+};
 use super::rules::{LimitValue, Rule, RuleKind};
 
 pub const REPORT_SCHEMA_VERSION: u32 = 3;
 
-#[derive(Debug)]
-pub struct DfmReport {
-    pub schema_version: u32,
-    pub generated_at: String,
-    pub verdict: Verdict,
-    pub tool: ToolIdentity,
-    pub input: FileIdentity,
-    pub pdk: PdkIdentity,
-    pub layout_target: &'static str,
-    pub coordinate_system: CoordinateSystem,
-    /// The actual checked frame and its hierarchy, not a second layout model.
-    pub layout: LayoutContext,
-    pub summary: Summary,
-    pub rules: Vec<RuleResult>,
-    /// The PDK's stackup template the fab builds the board on, when it models
-    /// one for the board's build: the closest to its dielectric gaps.
-    pub stackup_template: Option<ReportStackupTemplate>,
-    /// The Steps the layout places, the layout root first. Each is checked
-    /// once, in its own coordinates, wherever and however often it is placed.
-    pub frames: Vec<Frame>,
-    pub findings: Vec<Finding>,
-    /// The checked material, for viewers to draw findings over. Built only
-    /// for the database, the one consumer that reads it.
-    pub scene: Option<Scene>,
+macro_rules! dto {
+    ($($(#[$m:meta])* pub struct $name:ident { $($(#[$fm:meta])* pub $f:ident : $t:ty),* $(,)? })+) => {
+        $(#[derive(Debug, Serialize)] $(#[$m])* pub struct $name { $($(#[$fm])* pub $f: $t),* })+
+    };
 }
 
-/// What a run prints: its identity, verdict and per-rule results.
-#[derive(Serialize)]
-pub struct ReportSummary<'a> {
-    pub schema_version: u32,
-    pub generated_at: &'a str,
-    pub verdict: &'a Verdict,
-    pub tool: &'a ToolIdentity,
-    pub input: &'a FileIdentity,
-    pub pdk: &'a PdkIdentity,
-    pub layout_target: &'static str,
-    pub summary: &'a Summary,
-    pub rules: &'a [RuleResult],
-    pub stackup_template: Option<&'a ReportStackupTemplate>,
+macro_rules! record {
+    ($($(#[$m:meta])* pub struct $name:ident { $($(#[$fm:meta])* pub $f:ident : $t:ty),* $(,)? })+) => {
+        $(#[derive(Debug)] $(#[$m])* pub struct $name { $($(#[$fm])* pub $f: $t),* })+
+    };
 }
 
-/// A stackup template with the build it belongs to. The fab orders the two
-/// together, so an order names this build, not one rounded separately.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct ReportStackupTemplate {
-    #[serde(flatten)]
-    pub template: StackupTemplate,
-    pub board_thickness_mm: f64,
-    pub outer_copper_oz: f64,
-    pub inner_copper_oz: f64,
+macro_rules! str_enum {
+    ($($(#[$m:meta])* pub enum $name:ident { $($var:ident),+ $(,)? })+) => {
+        $(#[derive(Debug, Serialize)] #[serde(rename_all = "snake_case")] $(#[$m])* pub enum $name { $($var),+ })+
+    };
+}
+
+dto! {
+    pub struct DfmReport {
+        pub schema_version: u32, pub generated_at: String, pub verdict: Verdict, pub tool: ToolIdentity,
+        pub input: FileIdentity, pub pdk: PdkIdentity, pub layout_target: &'static str,
+        #[serde(skip)] pub coordinate_system: CoordinateSystem, #[serde(skip)] pub layout: LayoutContext,
+        pub summary: Summary, pub rules: Vec<RuleResult>, pub stackup_template: Option<ReportStackupTemplate>,
+        #[serde(skip)] pub frames: Vec<Frame>, #[serde(skip)] pub findings: Vec<Finding>, #[serde(skip)] pub scene: Option<Scene>,
+    }
+    #[derive(Clone, PartialEq)] pub struct ReportStackupTemplate { #[serde(flatten)] pub template: StackupTemplate, pub board_thickness_mm: f64, pub outer_copper_oz: f64, pub inner_copper_oz: f64 }
+    pub struct ToolIdentity { pub name: &'static str, pub version: &'static str }
+    #[derive(Clone)] pub struct FileIdentity { pub path: String, pub sha256: String, pub size_bytes: u64 }
+    pub struct PdkIdentity {
+        #[serde(flatten)] pub pdk: pdk::PdkIdentity, pub profile: String, pub profile_name: String,
+        pub profile_description: Option<String>, pub profile_status: &'static str, pub performance_class: Option<u8>,
+        pub producibility_level: Option<&'static str>, pub technologies: Vec<&'static str>, pub coverage: Vec<String>,
+        pub profile_selection: ProfileSelection, pub support: ProfileSupport, pub defaults: ProfileDefaults,
+        pub profile_source: Option<PdkSourceReference>, pub path: String, pub sha256: String, pub source: String,
+    }
+    pub struct ProfileSelection { pub profile: String, pub mode: &'static str, pub rejected: Vec<RejectedProfile> }
+    pub struct RejectedProfile { pub profile: String, pub reasons: Vec<String> }
+    pub struct PdkSourceReference { pub id: String, #[serde(flatten)] pub source: SourceReference }
+    pub struct CoordinateSystem { pub unit: &'static str, pub axes: &'static str, pub origin: &'static str }
+    #[derive(Clone)] pub struct LayoutContext { pub kind: &'static str, pub selected_step: Option<String>, pub coordinate_frame: &'static str, pub bounding_box: Option<ReportBBox>, pub instances: Vec<LayoutOccurrence> }
+    #[derive(Clone)] pub struct Frame { pub step: String, pub placements: Vec<Placement> }
+    #[derive(Clone)] pub struct Placement { pub instance: Option<u32>, pub transform: [f64; 6] }
+    #[derive(Clone)] pub struct LayoutOccurrence { pub index: u32, pub parent_index: Option<u32>, pub step: String, pub kind: &'static str, pub purpose: &'static str, pub transform: [f64; 6], pub bounding_box: Option<ReportBBox>, pub repeat_index_x: u32, pub repeat_index_y: u32 }
+    #[derive(Clone)] pub struct ViewRecipe { pub kind: &'static str, pub title: &'static str, pub spatial: bool, pub features: Vec<&'static str> }
+    pub struct Summary { pub rules_configured: usize, pub rules_passed: usize, pub rules_warned: usize, pub rules_failed: usize, pub rules_not_applicable: usize, pub rules_incomplete: usize, pub findings: usize, pub errors: usize, pub warnings: usize, pub unresolved: usize }
+    pub struct RuleResult {
+        pub id: String, pub title: String, pub finding_title: String, pub severity: Severity, pub status: RuleStatus,
+        pub limit: RuleLimit, pub comparison: &'static str, pub subject: &'static str, pub quantity: &'static str,
+        pub method: &'static str, pub checked: usize, pub finding_count: usize, #[serde(skip)] pub unresolved: Vec<Unresolved>,
+        pub skip_reason: Option<String>, pub assumptions: Vec<String>, pub view: ViewRecipe, pub tier: &'static str,
+    }
+    pub struct RuleLimit { pub pdk_value: String, pub normalized_value: f64, pub normalized_unit: &'static str }
+    #[derive(Clone, Copy)] pub struct ReportBBox { pub min: ReportPoint, pub max: ReportPoint }
+    #[derive(Clone)] pub struct LayerRef { pub name: String, pub function: String, pub side: Option<&'static str> }
+    #[derive(Clone, Default)] pub struct Subject {
+        pub role: &'static str, pub kind: &'static str, pub name: Option<String>, pub reference_designator: Option<String>,
+        pub pin: Option<String>, pub net: Option<String>, pub padstack_ref: Option<String>,
+        pub source: Option<SourceLocator>, pub provenance: Option<SourceLocator>, pub drill_span: Option<DrillSpan>,
+        #[serde(skip)] pub anchor: Option<ReportPoint>,
+    }
+    #[derive(Clone)] pub struct DrillSpan { pub first_copper_index: u16, pub last_copper_index: u16, pub interpretation: &'static str, #[serde(skip)] pub partial_depth: Option<pdk::PartialDepth> }
+    #[derive(Clone, Default, PartialEq, Eq, Hash)] pub struct SourceLocator {
+        #[serde(skip_serializing_if = "Option::is_none")] pub step: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")] pub layer: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")] pub set_index: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")] pub feature_index: Option<u32>,
+        #[serde(skip_serializing_if = "Option::is_none")] pub instance_index: Option<u32>,
+    }
+    #[derive(Clone, Copy, PartialEq)] pub struct ReportPoint { #[serde(serialize_with = "nanometres")] pub x: f64, #[serde(serialize_with = "nanometres")] pub y: f64 }
+}
+
+record! {
+    pub struct Scene { pub bounds: ReportBBox, pub passes: Vec<ScenePass> }
+    pub struct ScenePass { pub label: String, pub feature: &'static str, pub layer: Option<String>, pub color: &'static str, pub shapes: Vec<(u32, Shape)> }
+    pub struct Unresolved { pub frame: u32, pub actual_mm: f64, pub uncertainty_mm: f64, pub point: ReportPoint, pub layers: Vec<String> }
+    pub struct Finding { pub id: String, pub rule_id: String, pub severity: Severity, pub message: String, pub measurement: Measurement, pub location: Location, pub layers: Vec<LayerRef>, pub subjects: Vec<Subject>, pub sites: Vec<Site>, pub frame: u32 }
+    #[derive(Clone)] pub struct Site { pub id: String, pub measurement: Measurement, pub measurement_kind: MeasurementKind, pub uncertainty_mm: f64, pub witnesses: Vec<Witness>, pub bounding_box: ReportBBox, pub layers: Vec<LayerRef>, pub subjects: Vec<Subject>, pub evidence: Vec<Evidence>, pub note: Option<String> }
+    #[derive(Default)] pub struct Location { pub point: Option<ReportPoint>, pub bounding_box: Option<ReportBBox> }
+    #[derive(Clone, Copy)] pub struct Witness { pub role: &'static str, pub point: ReportPoint }
+    #[derive(Clone, Default)] pub struct Shape { pub kind: &'static str, pub center: Option<ReportPoint>, pub diameter: Option<f64>, pub start: Option<ReportPoint>, pub end: Option<ReportPoint>, pub bounding_box: Option<ReportBBox>, pub paths: Vec<Vec<ReportPoint>>, pub width_mm: Option<f64> }
+    #[derive(Clone)] pub struct Evidence { pub role: &'static str, pub shape: Shape }
+}
+
+str_enum! {
+    pub enum Verdict { Pass, Fail }
+    #[derive(PartialEq, Eq)] pub enum RuleStatus { Pass, Warning, Fail, NotApplicable, Incomplete }
+    #[derive(Clone, Copy, PartialEq, Eq)] pub enum MeasurementKind { Diameter, AspectRatio, NominalWidth, InscribedWidth, Clearance, RadialEnclosure, Overlap, OutsideBoard, MissingCopper }
+    #[derive(Clone, Copy, PartialEq, Eq)] pub enum Severity { Error, Warning }
+}
+
+impl DfmReport {
+    pub fn summary_record(&self) -> &Self {
+        self
+    }
+}
+
+impl Subject {
+    pub(super) fn named(role: &'static str, kind: &'static str, name: impl Into<String>) -> Self {
+        Self {
+            role,
+            kind,
+            name: Some(name.into()),
+            ..Self::default()
+        }
+    }
 }
 
 impl ReportStackupTemplate {
@@ -71,72 +128,14 @@ impl ReportStackupTemplate {
     }
 }
 
-impl DfmReport {
-    pub fn summary_record(&self) -> ReportSummary<'_> {
-        ReportSummary {
-            schema_version: self.schema_version,
-            generated_at: &self.generated_at,
-            verdict: &self.verdict,
-            tool: &self.tool,
-            input: &self.input,
-            pdk: &self.pdk,
-            layout_target: self.layout_target,
-            summary: &self.summary,
-            rules: &self.rules,
-            stackup_template: self.stackup_template.as_ref(),
-        }
-    }
-}
-
-#[derive(Debug)]
-pub struct Scene {
-    /// Full checked layout extent in the report's millimeter, Y-up frame.
-    pub bounds: ReportBBox,
-    pub passes: Vec<ScenePass>,
-}
-
-/// One layer of material, drawn as its shapes. Each shape is in the frame
-/// of the Step that paints it and appears wherever that frame is placed.
-#[derive(Debug)]
-pub struct ScenePass {
-    pub label: String,
-    pub feature: &'static str,
-    pub layer: Option<String>,
-    pub color: &'static str,
-    pub shapes: Vec<(u32, Shape)>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Verdict {
-    Pass,
-    Fail,
-}
-
-#[derive(Debug, Serialize)]
-pub struct ToolIdentity {
-    pub name: &'static str,
-    pub version: &'static str,
-}
-
 impl ToolIdentity {
-    /// This tool, as reports name it.
     pub const PCB: Self = Self {
         name: "pcb",
         version: env!("CARGO_PKG_VERSION"),
     };
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct FileIdentity {
-    pub path: String,
-    pub sha256: String,
-    pub size_bytes: u64,
-}
-
 impl FileIdentity {
-    /// Identify the original input bytes, before decoding or decompression.
-    /// `path` is a caller-provided label and is never opened by this method.
     pub fn new(path: impl Into<String>, bytes: &[u8]) -> Self {
         Self {
             path: path.into(),
@@ -146,101 +145,21 @@ impl FileIdentity {
     }
 }
 
-#[derive(Debug, Serialize)]
-pub struct PdkIdentity {
-    pub id: String,
-    pub name: String,
-    pub revision: String,
-    pub manufacturer: Option<String>,
-    pub process: Option<String>,
-    pub profile: String,
-    pub profile_name: String,
-    pub profile_description: Option<String>,
-    pub profile_status: &'static str,
-    pub performance_class: Option<u8>,
-    pub producibility_level: Option<&'static str>,
-    pub technologies: Vec<&'static str>,
-    pub coverage: Vec<String>,
-    /// How the profile was chosen, and why earlier candidates were not.
-    pub profile_selection: ProfileSelection,
-    pub support: PdkProfileSupport,
-    pub defaults: PdkProfileDefaults,
-    pub profile_source: Option<PdkSourceReference>,
-    pub path: String,
-    pub sha256: String,
-    /// Exact resolved UTF-8 PDK TOML used by this check, without reserialization.
-    pub source: String,
-}
-
-#[derive(Debug, Serialize)]
-pub struct ProfileSelection {
-    pub profile: String,
-    /// `explicit` when the PDK name states the profile, otherwise `automatic`.
-    pub mode: &'static str,
-    /// Profiles considered before the selected one, whose support the
-    /// design does not meet.
-    pub rejected: Vec<RejectedProfile>,
-}
-
 impl ProfileSelection {
     pub(super) fn explicit(profile: &str) -> Self {
         Self {
-            profile: profile.to_owned(),
+            profile: profile.into(),
             mode: "explicit",
             rejected: Vec::new(),
         }
     }
-
     pub(super) fn automatic(profile: &str, rejected: Vec<RejectedProfile>) -> Self {
         Self {
-            profile: profile.to_owned(),
+            profile: profile.into(),
             mode: "automatic",
             rejected,
         }
     }
-}
-
-#[derive(Debug, Serialize)]
-pub struct RejectedProfile {
-    pub profile: String,
-    pub reasons: Vec<String>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct PdkProfileSupport {
-    pub copper_layers: Option<PdkCountRange>,
-    pub even_copper_layers: bool,
-    pub outer_copper_weight: Option<Vec<String>>,
-    pub inner_copper_weight: Option<Vec<String>>,
-    pub board_thickness: Option<String>,
-    pub surface_finish: Option<Vec<&'static str>>,
-    pub soldermask_color: Option<Vec<String>>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct PdkCountRange {
-    pub exact: Option<u32>,
-    pub minimum: Option<u32>,
-    pub maximum: Option<u32>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct PdkProfileDefaults {
-    pub material: Option<String>,
-    pub board_thickness: Option<String>,
-    pub outer_copper_weight: Option<String>,
-    pub inner_copper_weight: Option<String>,
-    pub soldermask_color: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct PdkSourceReference {
-    pub id: String,
-    pub title: String,
-    pub url: String,
-    pub revision: Option<String>,
-    pub accessed: Option<String>,
-    pub note: Option<String>,
 }
 
 impl PdkIdentity {
@@ -251,87 +170,28 @@ impl PdkIdentity {
         sha256: String,
         source: String,
     ) -> Self {
-        let (profile, definition) = pdk
+        let (profile, def) = pdk
             .selected_profile(Some(&profile_selection.profile))
             .expect("selected profile was validated while lowering rules");
-        let weights = |weights: &Option<Vec<CopperWeight>>| {
-            weights.as_ref().map(|weights| {
-                let weights = weights.iter().map(|weight| weight.original().to_owned());
-                weights.collect()
-            })
-        };
-        let support = &definition.support;
-        let profile_source = definition.source.as_ref().and_then(|id| {
-            pdk.sources.get(id).map(|source| PdkSourceReference {
-                id: id.clone(),
-                title: source.title.clone(),
-                url: source.url.clone(),
-                revision: source.revision.clone(),
-                accessed: source.accessed.clone(),
-                note: source.note.clone(),
-            })
-        });
         Self {
-            id: pdk.pdk.id.clone(),
-            name: pdk.pdk.name.clone(),
-            revision: pdk.pdk.revision.clone(),
-            manufacturer: pdk.pdk.manufacturer.clone(),
-            process: pdk.pdk.process.clone(),
+            pdk: pdk.pdk.clone(),
             profile: profile.to_owned(),
-            profile_name: definition.name.clone(),
-            profile_description: definition.description.clone(),
-            profile_status: definition.status.label(),
-            performance_class: definition.performance_class,
-            producibility_level: definition.producibility_level.map(|level| level.label()),
-            technologies: definition
-                .technologies
-                .iter()
-                .map(|technology| technology.label())
-                .collect(),
-            coverage: definition.coverage.clone(),
+            profile_name: def.name.clone(),
+            profile_description: def.description.clone(),
+            profile_status: def.status.label(),
+            performance_class: def.performance_class,
+            producibility_level: def.producibility_level.map(|l| l.label()),
+            technologies: def.technologies.iter().map(|t| t.label()).collect(),
+            coverage: def.coverage.clone(),
             profile_selection,
-            support: PdkProfileSupport {
-                copper_layers: support.copper_layers.as_ref().map(|range| PdkCountRange {
-                    exact: range.exact,
-                    minimum: range.minimum,
-                    maximum: range.maximum,
-                }),
-                even_copper_layers: support.even_copper_layers,
-                outer_copper_weight: weights(&support.outer_copper_weight),
-                inner_copper_weight: weights(&support.inner_copper_weight),
-                board_thickness: support
-                    .board_thickness
-                    .as_ref()
-                    .map(|limit| limit.describe()),
-                surface_finish: support
-                    .surface_finish
-                    .as_ref()
-                    .map(|finishes| finishes.iter().map(|finish| finish.label()).collect()),
-                soldermask_color: support
-                    .soldermask_color
-                    .as_ref()
-                    .map(|colors| colors.iter().map(|color| color.name().to_owned()).collect()),
-            },
-            defaults: PdkProfileDefaults {
-                material: definition.defaults.material.clone(),
-                board_thickness: definition
-                    .defaults
-                    .board_thickness
-                    .as_ref()
-                    .map(|value| value.original().to_owned()),
-                outer_copper_weight: definition
-                    .defaults
-                    .outer_copper_weight
-                    .as_ref()
-                    .map(|value| value.original().to_owned()),
-                inner_copper_weight: definition
-                    .defaults
-                    .inner_copper_weight
-                    .as_ref()
-                    .map(|value| value.original().to_owned()),
-                soldermask_color: definition.defaults.soldermask_color.clone(),
-            },
-            profile_source,
+            support: def.support.clone(),
+            defaults: def.defaults.clone(),
+            profile_source: def.source.as_ref().and_then(|id| {
+                pdk.sources.get(id).map(|src| PdkSourceReference {
+                    id: id.clone(),
+                    source: src.clone(),
+                })
+            }),
             path,
             sha256,
             source,
@@ -339,117 +199,9 @@ impl PdkIdentity {
     }
 }
 
-#[derive(Debug, Serialize)]
-pub struct CoordinateSystem {
-    pub unit: &'static str,
-    pub axes: &'static str,
-    pub origin: &'static str,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct LayoutContext {
-    pub kind: &'static str,
-    pub selected_step: Option<String>,
-    pub coordinate_frame: &'static str,
-    pub bounding_box: Option<ReportBBox>,
-    pub instances: Vec<LayoutOccurrence>,
-}
-
-/// One Step of the checked layout and everywhere the layout places it. A
-/// finding is measured once in the Step's own coordinates and occurs at every
-/// placement: a placement's transform carries it into the checked frame.
-#[derive(Debug, Clone, Serialize)]
-pub struct Frame {
-    pub step: String,
-    pub placements: Vec<Placement>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct Placement {
-    /// Index into `layout.instances`; `null` for the checked frame itself.
-    pub instance: Option<u32>,
-    /// Step-local to checked-frame affine matrix [a, b, c, d, tx, ty].
-    pub transform: [f64; 6],
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct LayoutOccurrence {
-    pub index: u32,
-    pub parent_index: Option<u32>,
-    pub step: String,
-    pub kind: &'static str,
-    pub purpose: &'static str,
-    /// Child-local to checked-root affine matrix [a, b, c, d, tx, ty].
-    pub transform: [f64; 6],
-    pub bounding_box: Option<ReportBBox>,
-    pub repeat_index_x: u32,
-    pub repeat_index_y: u32,
-}
-
-/// Explicit rule-to-view mapping. Features are semantic composed passes, never
-/// source primitive filters that could change the material being measured.
-#[derive(Debug, Clone, Serialize)]
-pub struct ViewRecipe {
-    pub kind: &'static str,
-    pub title: &'static str,
-    pub spatial: bool,
-    pub features: Vec<&'static str>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct Summary {
-    pub rules_configured: usize,
-    pub rules_passed: usize,
-    pub rules_warned: usize,
-    pub rules_failed: usize,
-    /// Rules with nothing to measure in this design.
-    pub rules_not_applicable: usize,
-    /// Rules that apply but could not be evaluated. One of error severity
-    /// fails the verdict: what was not measured is never reported as passing.
-    pub rules_incomplete: usize,
-    pub findings: usize,
-    pub errors: usize,
-    pub warnings: usize,
-    /// Measurements no rule could decide; see [`RuleResult::unresolved`].
-    pub unresolved: usize,
-}
-
-#[derive(Debug, Serialize)]
-pub struct RuleResult {
-    pub id: String,
-    pub title: String,
-    /// What every finding of this rule says is wrong.
-    pub finding_title: String,
-    pub severity: Severity,
-    pub status: RuleStatus,
-    pub limit: RuleLimit,
-    /// Whether values below or above the limit violate this rule.
-    pub comparison: &'static str,
-    /// What one `checked` unit is, e.g. `hole` or `copper_layer`.
-    pub subject: &'static str,
-    /// The quantity every finding of this rule measures.
-    pub quantity: &'static str,
-    /// How the quantity is measured.
-    pub method: &'static str,
-    /// Measurements evaluated against the limit.
-    pub checked: usize,
-    pub finding_count: usize,
-    /// Measurements below the limit by less than their own uncertainty. They
-    /// are not findings, since tessellation alone could account for the
-    /// shortfall, and they are not proof the limit is met either.
-    #[serde(skip)]
-    pub unresolved: Vec<Unresolved>,
-    /// Why a `not_applicable` or `incomplete` rule was not evaluated.
-    pub skip_reason: Option<String>,
-    /// Input assumptions actually used while evaluating this rule.
-    pub assumptions: Vec<String>,
-    pub view: ViewRecipe,
-    pub tier: &'static str,
-}
-
 impl RuleResult {
     pub(super) fn new(rule: &Rule) -> Self {
-        let semantics = rule.kind.semantics();
+        let sem = rule.kind.semantics();
         Self {
             id: rule.id.clone(),
             title: rule.title.clone(),
@@ -458,15 +210,15 @@ impl RuleResult {
             status: RuleStatus::Pass,
             limit: RuleLimit::from_rule(rule),
             comparison: rule.comparison.label(),
-            subject: semantics.subject,
-            quantity: semantics.quantity,
-            method: semantics.method,
+            subject: sem.subject,
+            quantity: sem.quantity,
+            method: sem.method,
             checked: 0,
             finding_count: 0,
             unresolved: Vec::new(),
             skip_reason: None,
             assumptions: Vec::new(),
-            view: rule.kind.view_recipe(),
+            view: sem.view,
             tier: if rule.severity == Severity::Warning {
                 "preferred"
             } else {
@@ -475,26 +227,17 @@ impl RuleResult {
         }
     }
 
-    /// Settle the rule's status from its violations, which carry the rule's
-    /// severity: a rule without any passes. It reports `finding_count` of
-    /// them; a preferred tier leaves out those its required tier reports. A
-    /// rule one Step's design could not certify stays incomplete, and still
-    /// counts what the others found.
     pub fn finish(&mut self, violations: usize, finding_count: usize) {
         self.finding_count = finding_count;
-        if !self.evaluated() {
-            return;
+        if self.evaluated() {
+            self.status = match (violations, self.severity) {
+                (0, _) => RuleStatus::Pass,
+                (_, Severity::Warning) => RuleStatus::Warning,
+                _ => RuleStatus::Fail,
+            };
         }
-        self.status = if violations == 0 {
-            RuleStatus::Pass
-        } else if self.severity == Severity::Warning {
-            RuleStatus::Warning
-        } else {
-            RuleStatus::Fail
-        };
     }
 
-    /// Whether findings were judged against the limit.
     pub fn evaluated(&self) -> bool {
         !matches!(
             self.status,
@@ -502,9 +245,8 @@ impl RuleResult {
         )
     }
 
-    /// Whether this rule leaves a required limit uncertified.
     pub fn blocks_verdict(&self) -> bool {
-        matches!(self.status, RuleStatus::Incomplete) && self.severity == Severity::Error
+        self.status == RuleStatus::Incomplete && self.severity == Severity::Error
     }
 
     pub fn leave_unevaluated(&mut self, status: RuleStatus, reason: impl Into<String>) {
@@ -513,125 +255,30 @@ impl RuleResult {
     }
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RuleStatus {
-    Pass,
-    Warning,
-    Fail,
-    /// The design holds nothing this rule measures.
-    NotApplicable,
-    /// The rule applies, but its subjects could not be measured.
-    Incomplete,
-}
-
-/// One measurement the limit falls inside the uncertainty band of.
-#[derive(Debug)]
-pub struct Unresolved {
-    /// Index into the report's `frames`, as for a finding.
-    pub frame: u32,
-    pub actual_mm: f64,
-    pub uncertainty_mm: f64,
-    pub point: ReportPoint,
-    pub layers: Vec<String>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct RuleLimit {
-    pub pdk_value: String,
-    pub normalized_value: f64,
-    pub normalized_unit: &'static str,
-}
-
 impl RuleLimit {
     fn from_rule(rule: &Rule) -> Self {
-        match &rule.limit {
-            LimitValue::Length(length) => Self {
-                pdk_value: length.original().to_owned(),
-                normalized_value: length.millimeters(),
-                normalized_unit: "mm",
-            },
-            LimitValue::Count(count) => Self {
-                pdk_value: count.to_string(),
-                normalized_value: f64::from(*count),
-                normalized_unit: if matches!(rule.kind, RuleKind::AssemblyDiagnostic(_)) {
+        let (pdk_value, normalized_value, normalized_unit) = match &rule.limit {
+            LimitValue::Length(l) => (l.original().to_owned(), l.millimeters(), "mm"),
+            LimitValue::Count(c) => (
+                c.to_string(),
+                f64::from(*c),
+                if matches!(rule.kind, RuleKind::AssemblyDiagnostic(_)) {
                     "diagnostics"
                 } else {
                     "layers"
                 },
-            },
-            LimitValue::Ratio(ratio) => Self {
-                pdk_value: ratio.value().to_string(),
-                normalized_value: ratio.value(),
-                normalized_unit: "ratio",
-            },
-            // At most zero properties outside the allowed values.
-            LimitValue::Allowed(allowed) => Self {
-                pdk_value: allowed.describe(),
-                normalized_value: 0.0,
-                normalized_unit: "nonconforming",
-            },
+            ),
+            LimitValue::Ratio(r) => (r.value().to_string(), r.value(), "ratio"),
+            LimitValue::Allowed(a) => (a.describe(), 0.0, "nonconforming"),
+        };
+        Self {
+            pdk_value,
+            normalized_value,
+            normalized_unit,
         }
     }
 }
 
-#[derive(Debug)]
-pub struct Finding {
-    pub id: String,
-    pub rule_id: String,
-    pub severity: Severity,
-    pub message: String,
-    pub measurement: Measurement,
-    pub location: Location,
-    pub layers: Vec<LayerRef>,
-    pub subjects: Vec<Subject>,
-    /// Check-owned connected regions/layers.
-    pub sites: Vec<Site>,
-    /// Index into the report's `frames`: the Step whose own coordinates every
-    /// point of this finding is in, and every place the layout repeats it.
-    pub frame: u32,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MeasurementKind {
-    Diameter,
-    AspectRatio,
-    NominalWidth,
-    InscribedWidth,
-    Clearance,
-    RadialEnclosure,
-    Overlap,
-    OutsideBoard,
-    MissingCopper,
-}
-
-#[derive(Debug, Clone)]
-pub struct Site {
-    pub id: String,
-    pub measurement: Measurement,
-    pub measurement_kind: MeasurementKind,
-    pub uncertainty_mm: f64,
-    pub witnesses: Vec<Witness>,
-    /// Check-owned region of interest in the checked frame. The viewer adds
-    /// camera padding; contextual source bounds may extend beyond this region.
-    pub bounding_box: ReportBBox,
-    pub layers: Vec<LayerRef>,
-    pub subjects: Vec<Subject>,
-    pub evidence: Vec<Evidence>,
-    /// Explains candidate geometry, assumed spans, or special measurement states.
-    pub note: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Severity {
-    Error,
-    Warning,
-}
-
-/// The one measurement that gates a finding. The quantity, method, unit, and
-/// comparison live on the finding's rule.
 #[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum Measurement {
@@ -662,11 +309,9 @@ impl Measurement {
         Self::Distance {
             actual_mm,
             required_mm,
-            // From the written values, so the margin agrees with them.
             margin_mm: to_nanometre(actual_mm) - to_nanometre(required_mm),
         }
     }
-
     pub fn minimum_count(actual_count: u32, required_count: u32) -> Self {
         Self::Count {
             actual_count,
@@ -674,7 +319,6 @@ impl Measurement {
             margin_count: i64::from(actual_count) - i64::from(required_count),
         }
     }
-
     pub fn maximum_count(actual_count: u32, required_count: u32) -> Self {
         Self::Count {
             actual_count,
@@ -682,7 +326,6 @@ impl Measurement {
             margin_count: i64::from(required_count) - i64::from(actual_count),
         }
     }
-
     pub fn maximum_ratio(
         actual_ratio: f64,
         maximum_ratio: f64,
@@ -699,26 +342,13 @@ impl Measurement {
             thickness_source,
         }
     }
-
     #[cfg(test)]
     pub fn actual_mm(&self) -> Option<f64> {
         match self {
             Self::Distance { actual_mm, .. } => Some(*actual_mm),
-            Self::Count { .. } | Self::Ratio { .. } => None,
+            _ => None,
         }
     }
-}
-
-#[derive(Debug, Default)]
-pub struct Location {
-    pub point: Option<ReportPoint>,
-    pub bounding_box: Option<ReportBBox>,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct Witness {
-    pub role: &'static str,
-    pub point: ReportPoint,
 }
 
 impl Witness {
@@ -730,43 +360,18 @@ impl Witness {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ReportPoint {
-    pub x: f64,
-    pub y: f64,
+pub(super) fn to_nanometre(mm: f64) -> f64 {
+    (mm * 1e6).round() / 1e6 + 0.0
 }
 
-/// Lengths are written to the nanometre; finer digits are floating-point noise.
-pub(super) fn to_nanometre(millimetres: f64) -> f64 {
-    (millimetres * 1e6).round() / 1e6 + 0.0
-}
-
-fn nanometres<S: Serializer>(millimetres: &f64, serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.serialize_f64(to_nanometre(*millimetres))
-}
-
-impl Serialize for ReportPoint {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut point = serializer.serialize_struct("ReportPoint", 2)?;
-        point.serialize_field("x", &to_nanometre(self.x))?;
-        point.serialize_field("y", &to_nanometre(self.y))?;
-        point.end()
-    }
+fn nanometres<S: Serializer>(mm: &f64, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_f64(to_nanometre(*mm))
 }
 
 impl From<Point> for ReportPoint {
-    fn from(point: Point) -> Self {
-        Self {
-            x: point.x,
-            y: point.y,
-        }
+    fn from(p: Point) -> Self {
+        Self { x: p.x, y: p.y }
     }
-}
-
-#[derive(Debug, Clone, Copy, Serialize)]
-pub struct ReportBBox {
-    pub min: ReportPoint,
-    pub max: ReportPoint,
 }
 
 impl ReportBBox {
@@ -779,183 +384,91 @@ impl ReportBBox {
 }
 
 impl From<BBox> for ReportBBox {
-    fn from(bbox: BBox) -> Self {
+    fn from(b: BBox) -> Self {
         Self {
-            min: bbox.min.into(),
-            max: bbox.max.into(),
+            min: b.min.into(),
+            max: b.max.into(),
         }
     }
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct LayerRef {
-    pub name: String,
-    pub function: String,
-    /// `top`, `inner`, or `bottom` where the file or stackup determines it.
-    pub side: Option<&'static str>,
-}
-
-#[derive(Debug, Clone, Default, Serialize)]
-pub struct Subject {
-    pub role: &'static str,
-    pub kind: &'static str,
-    pub name: Option<String>,
-    pub reference_designator: Option<String>,
-    pub pin: Option<String>,
-    pub net: Option<String>,
-    pub padstack_ref: Option<String>,
-    pub source: Option<SourceLocator>,
-    /// Definition-local source coordinates plus its physical occurrence. The
-    /// report stores this locator when present; `source`, the flattened
-    /// locator, still keys finding identity.
-    pub provenance: Option<SourceLocator>,
-    pub drill_span: Option<DrillSpan>,
-    /// Where the source places a drilled subject. Identity only: the report
-    /// already states it as evidence.
-    #[serde(skip)]
-    pub anchor: Option<ReportPoint>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct DrillSpan {
-    pub first_copper_index: u16,
-    pub last_copper_index: u16,
-    pub interpretation: &'static str,
-    #[serde(skip)]
-    pub partial_depth: Option<super::pdk::PartialDepth>,
 }
 
 impl DrillSpan {
-    pub(super) fn contains_copper(&self, copper_index: usize) -> bool {
-        (usize::from(self.first_copper_index)..=usize::from(self.last_copper_index))
-            .contains(&copper_index)
+    pub(super) fn contains_copper(&self, ci: usize) -> bool {
+        (usize::from(self.first_copper_index)..=usize::from(self.last_copper_index)).contains(&ci)
     }
-
-    /// Whether two drill spans coexist at some board depth. A span drills
-    /// the dielectric between its terminal layers, so spans that only meet at
-    /// a shared terminal layer — stacked or staggered microvias — share no
-    /// depth. A span confined to one copper layer has no dielectric interval
-    /// of its own and meets every span that reaches its layer; that keeps
-    /// every hole of a single-layer board interacting.
     pub(super) fn overlaps(&self, other: &Self) -> bool {
-        let first = self.first_copper_index.max(other.first_copper_index);
-        let last = self.last_copper_index.min(other.last_copper_index);
-        let single_layer = |span: &Self| span.first_copper_index == span.last_copper_index;
-        first < last || (first == last && (single_layer(self) || single_layer(other)))
+        let (lo, hi) = (
+            self.first_copper_index.max(other.first_copper_index),
+            self.last_copper_index.min(other.last_copper_index),
+        );
+        let single = |s: &Self| s.first_copper_index == s.last_copper_index;
+        lo < hi || (lo == hi && (single(self) || single(other)))
     }
-
-    /// Whether this is an end of the span, where the plating must land.
-    pub(super) fn terminates_on(&self, copper_index: usize) -> bool {
-        copper_index == usize::from(self.first_copper_index)
-            || copper_index == usize::from(self.last_copper_index)
+    pub(super) fn terminates_on(&self, ci: usize) -> bool {
+        ci == usize::from(self.first_copper_index) || ci == usize::from(self.last_copper_index)
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct SourceLocator {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub step: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub layer: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub set_index: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub feature_index: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub instance_index: Option<u32>,
-}
-
-/// A shape in its frame's millimetres, in exactly one form: a `circle`,
-/// `segment` or `bounds`; open `path`s; closed `region` rings, filled nonzero
-/// like the checked material; or a round-capped `stroke` of `width_mm` along
-/// paths. A region with a `width_mm` is stroked so too: a rounded pad is its
-/// inner rectangle drawn that way.
-#[derive(Debug, Clone, Default)]
-pub struct Shape {
-    pub kind: &'static str,
-    pub center: Option<ReportPoint>,
-    pub diameter: Option<f64>,
-    pub start: Option<ReportPoint>,
-    pub end: Option<ReportPoint>,
-    pub bounding_box: Option<ReportBBox>,
-    pub paths: Vec<Vec<ReportPoint>>,
-    pub width_mm: Option<f64>,
-}
-
-/// A shape a check shows, named for what it shows.
-#[derive(Debug, Clone)]
-pub struct Evidence {
-    pub role: &'static str,
-    pub shape: Shape,
 }
 
 impl Evidence {
-    pub fn circle(role: &'static str, center: Point, diameter: f64) -> Self {
+    pub fn circle(role: &'static str, c: Point, d: f64) -> Self {
         Self {
             role,
-            shape: Shape::circle(center, diameter),
+            shape: Shape::circle(c, d),
         }
     }
-
-    pub fn segment(role: &'static str, start: Point, end: Point) -> Self {
+    pub fn segment(role: &'static str, s: Point, e: Point) -> Self {
         Self {
             role,
-            shape: Shape::segment(start, end),
+            shape: Shape::segment(s, e),
         }
     }
-
-    pub fn bounds(role: &'static str, bounding_box: BBox) -> Self {
+    pub fn bounds(role: &'static str, b: BBox) -> Self {
         Self {
             role,
             shape: Shape {
                 kind: "bounds",
-                bounding_box: Some(bounding_box.into()),
+                bounding_box: Some(b.into()),
                 ..Shape::default()
             },
         }
     }
-
-    pub fn path(role: &'static str, paths: Vec<Vec<ReportPoint>>) -> Self {
+    pub fn path(role: &'static str, p: Vec<Vec<ReportPoint>>) -> Self {
         Self {
             role,
-            shape: Shape::path(paths),
+            shape: Shape::path(p),
         }
     }
-
-    pub fn region(role: &'static str, region: &ContourSet) -> Self {
+    pub fn region(role: &'static str, r: &ContourSet) -> Self {
         Self {
             role,
-            shape: Shape::region(region),
+            shape: Shape::region(r),
         }
     }
-
-    pub fn stroke(role: &'static str, paths: Vec<Vec<ReportPoint>>, width_mm: f64) -> Self {
+    pub fn stroke(role: &'static str, p: Vec<Vec<ReportPoint>>, w: f64) -> Self {
         Self {
             role,
-            shape: Shape::stroke(paths, width_mm),
+            shape: Shape::stroke(p, w),
         }
     }
 }
 
 impl Shape {
-    pub fn circle(center: Point, diameter: f64) -> Self {
+    pub fn circle(c: Point, d: f64) -> Self {
         Self {
             kind: "circle",
-            center: Some(center.into()),
-            diameter: Some(diameter),
+            center: Some(c.into()),
+            diameter: Some(d),
             ..Self::default()
         }
     }
-
-    pub fn segment(start: Point, end: Point) -> Self {
+    pub fn segment(s: Point, e: Point) -> Self {
         Self {
             kind: "segment",
-            start: Some(start.into()),
-            end: Some(end.into()),
+            start: Some(s.into()),
+            end: Some(e.into()),
             ..Self::default()
         }
     }
-
     pub fn path(paths: Vec<Vec<ReportPoint>>) -> Self {
         Self {
             kind: "path",
@@ -963,20 +476,6 @@ impl Shape {
             ..Self::default()
         }
     }
-
-    pub fn region(region: &ContourSet) -> Self {
-        Self {
-            kind: "region",
-            bounding_box: (!region.is_empty()).then(|| region.bbox.into()),
-            paths: region
-                .rings
-                .iter()
-                .map(|ring| ring.iter().map(|&[x, y]| ReportPoint { x, y }).collect())
-                .collect(),
-            ..Self::default()
-        }
-    }
-
     pub fn polygon(ring: Vec<ReportPoint>) -> Self {
         Self {
             kind: "region",
@@ -984,66 +483,65 @@ impl Shape {
             ..Self::default()
         }
     }
-
-    /// The closed polygon `ring`, its outline drawn round to `width_mm`.
-    pub fn rounded(ring: Vec<ReportPoint>, width_mm: f64) -> Self {
+    pub fn rounded(ring: Vec<ReportPoint>, w: f64) -> Self {
         Self {
-            width_mm: Some(width_mm),
+            width_mm: Some(w),
             ..Self::polygon(ring)
         }
     }
-
-    pub fn stroke(paths: Vec<Vec<ReportPoint>>, width_mm: f64) -> Self {
+    pub fn stroke(paths: Vec<Vec<ReportPoint>>, w: f64) -> Self {
         Self {
             kind: "stroke",
             paths,
-            width_mm: Some(width_mm),
+            width_mm: Some(w),
             ..Self::default()
         }
     }
-
-    /// Drop vertices within `SIMPLIFY_MM` of the simplified path.
+    pub fn region(r: &ContourSet) -> Self {
+        Self {
+            kind: "region",
+            bounding_box: (!r.is_empty()).then(|| r.bbox.into()),
+            paths: r
+                .rings
+                .iter()
+                .map(|ring| ring.iter().map(|&[x, y]| ReportPoint { x, y }).collect())
+                .collect(),
+            ..Self::default()
+        }
+    }
     pub(super) fn simplify(&mut self) {
         let closed = self.kind == "region";
-        for path in &mut self.paths {
-            *path = simplified(path, closed);
+        for p in &mut self.paths {
+            *p = simplified(p, closed);
         }
     }
 }
 
-const SIMPLIFY_MM: f64 = 1e-4;
-
-/// Douglas–Peucker. A ring is the path back to its first vertex; one that
-/// would collapse keeps every vertex.
 fn simplified(path: &[ReportPoint], closed: bool) -> Vec<ReportPoint> {
     if path.len() < 3 {
         return path.to_vec();
     }
-    let points = path
+    let pts: Vec<_> = path
         .iter()
         .chain(path.first().filter(|_| closed))
-        .map(|point| Point::new(point.x, point.y))
-        .collect::<Vec<_>>();
-    let mut keep = vec![false; points.len()];
-    let mut spans = vec![(0, points.len() - 1)];
-    while let Some((start, end)) = spans.pop() {
-        keep[start] = true;
-        keep[end] = true;
-        let deviation =
-            |index: usize| dist::point_segment(points[index], points[start], points[end]).0;
-        if let Some((index, distance)) = (start + 1..end)
-            .map(|index| (index, deviation(index)))
-            .max_by(|left, right| left.1.total_cmp(&right.1))
-            && distance > SIMPLIFY_MM
+        .map(|p| Point::new(p.x, p.y))
+        .collect();
+    let (mut keep, mut spans) = (vec![false; pts.len()], vec![(0, pts.len() - 1)]);
+    while let Some((s, e)) = spans.pop() {
+        (keep[s], keep[e]) = (true, true);
+        if let Some((i, d)) = (s + 1..e)
+            .map(|i| (i, dist::point_segment(pts[i], pts[s], pts[e]).0))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            && d > 1e-4
         {
-            spans.extend([(start, index), (index, end)]);
+            spans.extend([(s, i), (i, e)]);
         }
     }
-    let kept = path
+    let kept: Vec<_> = path
         .iter()
         .zip(keep)
-        .filter_map(|(point, keep)| keep.then_some(*point))
-        .collect::<Vec<_>>();
+        .filter_map(|(p, k)| k.then_some(*p))
+        .collect();
     if kept.len() < 3 && closed {
         path.to_vec()
     } else {

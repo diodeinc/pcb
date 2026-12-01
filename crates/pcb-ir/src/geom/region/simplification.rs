@@ -45,10 +45,20 @@ pub fn simplify_shapes(rings: Vec<Ring>, fill_rule: FillRule) -> Vec<Shape> {
 }
 
 fn regularize(rings: Vec<Ring>, rule: OverlayFillRule) -> Vec<Shape> {
-    bounds_connected_groups(rings.into_iter().map(|ring| (ring, ())).collect(), 0.0)
-        .into_iter()
-        .flat_map(|group| overlay(&untagged(group), &[], OverlayRule::Subject, rule))
-        .collect()
+    let groups = bounds_connected_groups(rings.into_iter().map(|r| (r, ())).collect(), 0.0);
+    let run = |g: Vec<(Ring, ())>| overlay(&untagged(g), &[], OverlayRule::Subject, rule);
+    if groups.len() >= 2 && groups.iter().flatten().map(|(r, _)| r.len()).sum::<usize>() >= 2048 {
+        use rayon::prelude::*;
+        groups
+            .into_par_iter()
+            .map(run)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .flatten()
+            .collect()
+    } else {
+        groups.into_iter().flat_map(run).collect()
+    }
 }
 
 pub(super) fn overlay(
@@ -57,6 +67,43 @@ pub(super) fn overlay(
     rule: OverlayRule,
     fill_rule: OverlayFillRule,
 ) -> Vec<Shape> {
+    // Fast path for a single strictly convex simple ring: it is already
+    // regularized on the integer lattice without building an overlay graph.
+    if rule == OverlayRule::Subject && clip.is_empty() && subject.len() == 1 {
+        let bbox = rings_bbox(subject);
+        let scale = lattice_per_mm(bbox);
+        let mut points: Vec<IntPoint<i64>> = subject[0]
+            .iter()
+            .map(|&[x, y]| IntPoint::new((x * scale).round() as i64, (y * scale).round() as i64))
+            .collect();
+        let margin = (ON_EDGE_MM + 2.0 * numerical_error(bbox)) * scale + 4.0;
+        if let Some(turn) = convex_turn(&points, margin) {
+            let keep = match fill_rule {
+                OverlayFillRule::Positive => turn > 0,
+                OverlayFillRule::Negative => turn < 0,
+                OverlayFillRule::NonZero | OverlayFillRule::EvenOdd => true,
+            };
+            if !keep {
+                return Vec::new();
+            }
+            if turn < 0 {
+                points.reverse();
+            }
+            let first = points
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, point)| (point.x, point.y))
+                .unwrap()
+                .0;
+            let start = (first + points.len() - 1) % points.len();
+            points.rotate_left(start);
+            let ring: Ring = points
+                .into_iter()
+                .map(|point| [point.x as f64 / scale, point.y as f64 / scale])
+                .collect();
+            return vec![vec![ring]];
+        }
+    }
     // This caches only the pure polygon operation, never a ContourSet or its
     // budget. Callers still inherit and validate their own accuracy history.
     let vertices = subject.iter().map(Vec::len).sum::<usize>();
@@ -685,15 +732,36 @@ pub(super) const ON_EDGE_MM: f64 = std::f64::consts::SQRT_2 * tol::SOURCE_GRID_M
 /// came from, and decides what that group contributes. An operation over a
 /// panel then costs what its local neighbourhoods cost, however the caller
 /// happened to batch it.
-pub(super) fn resolve_groups<T>(
+pub(super) fn resolve_groups<T: Send>(
     rings: Vec<(Ring, T)>,
     reach: f64,
-    resolve: impl FnMut(Vec<(Ring, T)>) -> Vec<Ring>,
+    resolve: impl Fn(Vec<(Ring, T)>) -> Vec<Ring> + Sync,
 ) -> Vec<Ring> {
-    bounds_connected_groups(rings, reach)
-        .into_iter()
-        .flat_map(resolve)
-        .collect()
+    resolve_groups_with(rings, reach, |g| (resolve(g), ()), (), |_, _| ()).0
+}
+
+pub(super) fn resolve_groups_with<T: Send, A: Send>(
+    rings: Vec<(Ring, T)>,
+    reach: f64,
+    resolve: impl Fn(Vec<(Ring, T)>) -> (Vec<Ring>, A) + Sync,
+    init: A,
+    combine: impl Fn(A, A) -> A,
+) -> (Vec<Ring>, A) {
+    let groups = bounds_connected_groups(rings, reach);
+    let results: Vec<_> = if groups.len() >= 2
+        && groups.iter().flatten().map(|(r, _)| r.len()).sum::<usize>() >= 2048
+    {
+        use rayon::prelude::*;
+        groups.into_par_iter().map(&resolve).collect()
+    } else {
+        groups.into_iter().map(resolve).collect()
+    };
+    let (mut out, mut acc) = (Vec::new(), init);
+    for (rings, a) in results {
+        out.extend(rings);
+        acc = combine(acc, a);
+    }
+    (out, acc)
 }
 
 pub(super) fn untagged<T>(group: Vec<(Ring, T)>) -> Vec<Ring> {

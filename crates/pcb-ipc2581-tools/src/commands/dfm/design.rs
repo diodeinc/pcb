@@ -1,131 +1,93 @@
-//! The checkable design: entity pools extracted from one IPC-2581 file for
-//! one layout target, in plain millimeters.
-//!
-//! A layout is a few Step definitions placed many times, so it is checked as
-//! one [`Design`] per Step: the Step with everything it places, in the Step's
-//! own frame. A measurement belongs to the lowest Step holding all of its
-//! subjects. Each Step therefore measures its own content once, however often
-//! the layout repeats it, and measures what it places only against its own
-//! content and across placements: of the copper and mask openings it places,
-//! its design holds only what a rule can reach from outside the placement.
-//! A V-score line is the exception that one subject makes of many placements:
-//! every Step under the one drawing it meets the line in its own frame. A
-//! lone board is the layout of one Step.
-//!
-//! Exactly the pools the configured rules read are extracted; the rest stay
-//! empty. Pools are flat vectors; copper follows physical stackup order
-//! when available, otherwise declaration order. Geometry indexes live with
-//! their source images; relations between pools (a hole's lands) are side
-//! tables indexed like their primary pool. Extraction fails closed without
-//! failing whole: a drilled feature whose plating, diameter, or outline the
-//! file does not state is never a quietly dropped subject — it blocks the
-//! rules that would have measured it, and every other rule still runs.
-
-use pcb_ir::geom::Resolution;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use anyhow::{Context, Result, bail};
 use ipc2581::Symbol;
 use ipc2581::types::LayerFunction;
-use pcb_ir::dialects::ipc::{
-    ArtworkScope, ArtworkTarget, Feature, FeatureBucket, FeatureDomain, FeatureKind, FeatureSpan,
-    LayoutPurpose, LayoutStepKind, PlatingKind, ProfileSet, SimpleShape,
-    lower_layer_to_artwork_with, profile_occurrences_for,
+use pcb_ir::dialects::assembly::{
+    ComponentDefinitionId, ComponentOccurrenceId, LayoutOccurrenceId, Population,
 };
+use pcb_ir::dialects::ipc::{
+    self, ArtworkScope, ArtworkTarget, Feature, FeatureBucket, FeatureDomain, FeatureKind,
+    FeatureOccurrenceId, FeatureSpan, LayerId, LayoutPurpose, LayoutStepKind, PlatingKind,
+    ProfileSet, SimpleShape, feature_occurrence_id, lower_layer_to_artwork_with,
+    profile_occurrences_for,
+};
+use pcb_ir::dialects::physical::{Association, LandId, PhysicalHole};
 use pcb_ir::dialects::{LayerRole, Side, artwork};
 use pcb_ir::geom::dfm::{
     BBoxIndex, Distance, WidthDisk, min_width_disk, region_clearance_within, thin_gaps_reach_mm,
 };
-use pcb_ir::geom::region::PaintComposer;
-use pcb_ir::geom::region::{ring_edges, ring_signed_area};
-use pcb_ir::geom::{Affine2, BBox, ContourSet, Point, Polarity, PreparedRegion, Span, tol};
-#[cfg(not(target_family = "wasm"))]
-use rayon::prelude::*;
+use pcb_ir::geom::region::{PaintComposer, ring_edges, ring_signed_area};
+use pcb_ir::geom::{
+    Affine2, BBox, ContourSet, Point, Polarity, PreparedRegion, Resolution, Span, tol,
+};
 
 use super::pdk::PartialDepth;
-use crate::layers;
-use pcb_ir::dialects::assembly::{
-    ComponentDefinitionId, ComponentOccurrenceId, LayoutOccurrenceId, Population,
-};
-use pcb_ir::dialects::ipc::{self, FeatureOccurrenceId, LayerId, feature_occurrence_id};
-use pcb_ir::dialects::physical::{Association, LandId, PhysicalHole};
-
 use super::report::{
     DrillSpan, Frame, LayerRef, LayoutContext, LayoutOccurrence, Placement, SourceLocator,
 };
 use super::rules::{self, Pools, Rule};
+use super::{par_into_map, par_join, par_map};
 use crate::assembly::{self, ComponentFacts};
+use crate::layers;
 
-/// Whether a drill center is in copper, and its radial copper enclosure.
 type AnnularEnclosure = (bool, Option<Distance>);
+pub(super) type Blocker = (Pools, String);
+pub(super) type HoleLand = (u32, u32);
+pub(super) type SpanThickness = (f64, &'static str);
 
-pub(super) struct Design<'a> {
-    pub imported: &'a ipc::Design,
-    pub scope: ArtworkScope,
-    /// The layout Step this design is the frame of.
-    pub step: u32,
-    /// Every occurrence of that Step in the scope. The first stands for all
-    /// of them: the pools hold what it places, named as the scope names it.
-    pub placements: Vec<LayoutOccurrenceId>,
-    /// The resolution every pool was prepared at; checks derive their own
-    /// constructions from it.
-    pub resolution: Resolution,
-    pub stackup: Option<PhysicalStackup>,
-    pub holes: Vec<Hole>,
-    pub slots: Vec<Slot>,
-    /// Widths of this Step's own slots, indexed like `slots`, prepared only
-    /// when a width rule requests them. Placed slots belong to their own Step.
-    pub slot_widths: Vec<Option<SlotWidth>>,
-    pub copper_layers: Vec<CopperLayer>,
-    /// Plated-hole containment and radial enclosure, independent of rule
-    /// tier. Cells are indexed by hole then copper layer and filled on demand.
-    pub annular_enclosures: OnceLock<Vec<OnceLock<AnnularEnclosure>>>,
-    /// Each hole's lands, one per copper layer it owns a land on, indexed
-    /// like `holes`.
-    pub hole_lands: Vec<Vec<HoleLand>>,
-    pub slot_lands: Vec<Vec<HoleLand>>,
-    /// The intentional lands of each NPTH, indexed like `holes`; see
-    /// [`intentional_npth_lands`].
-    pub npth_lands: Vec<Vec<HoleLand>>,
-    /// The Step's own blind and buried holes and slots. Those of an
-    /// unsupported span are left out of `holes` and `slots`.
-    pub partial_spans: Vec<(&'static str, DrillSpan)>,
-    pub mask_layers: Vec<MaskLayer>,
-    /// The V-score lines the Step draws.
-    pub scores: Vec<Score>,
-    /// The lines Steps above it draw, where they reach the Step's copper, in
-    /// the Step's frame, each with the placements it does so at, by index.
-    /// A line crosses every board along it, and each measures it once.
-    pub inherited_scores: Vec<(Score, Vec<u32>)>,
-    pub board_outlines: Vec<BoardOutline>,
-    pub board_arrays: Vec<BoardArray>,
-    pub components: Vec<AssemblyComponent>,
-    /// What extraction could not build. Every pool above is usable for a
-    /// rule that no blocker names.
-    pub blockers: Vec<Blocker>,
+macro_rules! rec {
+    ($($(#[$m:meta])* $vis:vis struct $name:ident $(<$lt:lifetime>)? { $($fvis:vis $f:ident : $t:ty),* $(,)? })+) => {
+        $($(#[$m])* $vis struct $name $(<$lt>)? { $($fvis $f: $t),* })+
+    };
 }
 
-/// Why a pool could not be built, and the pools it leaves unusable. A rule
-/// reading any of them is reported as not evaluated; every other rule runs.
-#[derive(Debug)]
-pub(super) struct Blocker {
-    pub pools: Pools,
-    pub reason: String,
+rec! {
+    pub(super) struct Design<'a> {
+        pub imported: &'a ipc::Design, pub scope: ArtworkScope, pub step: u32,
+        pub placements: Vec<LayoutOccurrenceId>, pub resolution: Resolution,
+        pub stackup: Option<PhysicalStackup>, pub holes: Vec<Hole>, pub slots: Vec<Slot>,
+        pub slot_widths: Vec<Option<SlotWidth>>, pub copper_layers: Vec<CopperLayer>,
+        pub annular_enclosures: OnceLock<Vec<OnceLock<AnnularEnclosure>>>,
+        pub thin_copper: super::checks::thin_regions::ThinCopperCache,
+        pub hole_lands: Vec<Vec<HoleLand>>, pub slot_lands: Vec<Vec<HoleLand>>, pub npth_lands: Vec<Vec<HoleLand>>,
+        pub partial_spans: Vec<(&'static str, DrillSpan)>, pub mask_layers: Vec<MaskLayer>,
+        pub scores: Vec<Score>, pub inherited_scores: Vec<(Score, Vec<u32>)>,
+        pub board_outlines: Vec<BoardOutline>, pub board_arrays: Vec<BoardArray>,
+        pub components: Vec<AssemblyComponent>, pub blockers: Vec<Blocker>,
+    }
+    pub(super) struct AssemblyComponent { pub facts: ComponentFacts, pub anchor: Point, pub terminated_placements: Vec<u32>, pub corrected_source_rotation: Option<f64> }
+    #[derive(Clone, Copy)] struct Source<'a> { imported: &'a ipc::Design, scope: ArtworkScope, root: LayoutOccurrenceId, resolution: Resolution, conductor_limit_mm: f64, web_context_mm: f64, supported_spans: [bool; 2] }
+    #[derive(Debug)] pub(super) struct PhysicalStackup { pub name: String, pub copper_layers: Vec<LayerRef>, pub copper_weights_oz: Vec<Option<f64>>, pub required: bool, overall_thickness_mm: Option<f64>, layers: Vec<(Symbol, String, Option<f64>, Option<u16>)> }
+    #[derive(Debug, Clone)] pub(super) struct DrillMeta { pub id: FeatureOccurrenceId, pub bbox: BBox, pub layer: LayerRef, pub drill_span: DrillSpan, pub provenance: SourceLocator, pub branch: Option<u32>, pub step: Option<Symbol>, pub padstack: Option<Symbol>, pub net: Option<Symbol>, pub source_set_index: u32, pub source_feature_index: u32 }
+    #[derive(Debug, Clone)] pub(super) struct Hole { pub class: HoleClass, pub center: Point, pub diameter_mm: f64, pub meta: DrillMeta }
+    #[derive(Debug, Clone)] pub(super) struct Slot { pub plating: PlatingKind, pub nominal_width_mm: Option<f64>, pub outline: ContourSet, pub meta: DrillMeta }
+    #[derive(Debug, Clone)] pub(super) struct SlotWidth { pub width: Distance, pub disk: WidthDisk }
+    #[derive(Debug, Clone)] pub(super) struct Land { pub id: LandId, pub bbox: BBox, pub center: Point, pub image: Option<ContourSet>, pub step: Option<Symbol>, pub padstack: Symbol, pub primitive_ref: Option<Symbol>, pub net: Option<Symbol>, pub reference_designator: Option<Symbol>, pub pin: Option<Symbol>, pub source_set_index: u32, pub source_feature_index: u32, pub provenance: SourceLocator }
+    #[derive(Debug)] pub(super) struct CopperLayer { pub layer: LayerRef, pub position: super::pdk::LayerPosition, pub copper_weight_oz: Option<f64>, pub image: ContourSet, pub boundary: PreparedRegion, pub scene_source: Option<ipc::Document>, pub conductors: Vec<CopperConductor>, pub conductors_near: BBoxIndex, pub net_shorts: Vec<NetShort>, pub piece_pairs: usize, pub lands: Vec<Land> }
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)] pub(super) struct ConductorId { pub step: Option<Symbol>, pub instance: Option<u32>, pub kind: ConductorKind }
+    #[derive(Debug)] pub(super) struct CopperConductor { pub id: ConductorId, pub branch: Option<u32>, pub image: ContourSet, pub boundary: OnceLock<Box<PreparedRegion>> }
+    #[derive(Debug, Clone)] pub(super) struct NetShort { pub nets: [ConductorId; 2], pub location: Point, pub description: String }
+    #[derive(Debug)] pub(super) struct MaskLayer { pub layer: LayerRef, pub image: ContourSet, pub owners: Vec<MaskOwner> }
+    #[derive(Debug)] pub(super) struct MaskOwner { pub step: Option<Symbol>, pub instance_index: Option<u32>, pub branch: Option<u32>, pub image: ContourSet }
+    #[derive(Debug, Clone)] pub(super) struct Score { pub start: Point, pub end: Point, pub layer: LayerRef, pub provenance: SourceLocator }
+    #[derive(Debug, Clone)] pub(super) struct BoardOutline { pub name: String, pub kind: LayoutStepKind, pub region: ContourSet, pub boundary: PreparedRegion, pub bbox: BBox }
+    #[derive(Debug, Clone)] pub(super) struct BoardArray { pub name: String, pub instance_index: u32, pub region: ContourSet }
+    struct Outside { bounds: Vec<(BBox, Option<u32>)>, near: BBoxIndex }
 }
 
-pub(super) struct AssemblyComponent {
-    pub facts: ComponentFacts,
-    pub anchor: Point,
-    pub terminated_placements: Vec<u32>,
-    /// The source `Xform` rotation the import corrected, if any.
-    pub corrected_source_rotation: Option<f64>,
+fn unwrap_pool<T: Default>(res: Option<Result<T>>, pools: Pools, blockers: &mut Vec<Blocker>) -> T {
+    match res {
+        Some(Ok(v)) => v,
+        Some(Err(e)) => {
+            blockers.push((pools, format!("{e:#}")));
+            T::default()
+        }
+        None => T::default(),
+    }
 }
 
-/// Build a pool only when a rule reads it. A pool that cannot be built stays
-/// empty and blocks exactly the rules that read it, never the whole run. A
-/// pool derived from blocked `inputs` is not attempted: every rule reading it
-/// reads those inputs too, so its failure would only restate theirs.
 fn pool<T: Default>(
     wanted: Pools,
     pools: Pools,
@@ -133,143 +95,87 @@ fn pool<T: Default>(
     blockers: &mut Vec<Blocker>,
     build: impl FnOnce() -> Result<T>,
 ) -> T {
-    let inputs_blocked = blockers
-        .iter()
-        .any(|blocker| blocker.pools.intersects(inputs));
-    if !wanted.intersects(pools) || inputs_blocked {
-        return T::default();
-    }
-    build().unwrap_or_else(|error| {
-        blockers.push(Blocker {
-            pools,
-            reason: format!("{error:#}"),
-        });
-        T::default()
-    })
-}
-
-/// Where every pool of one design comes from: the first placement of its
-/// Step, which the scope names like any other occurrence.
-#[derive(Clone, Copy)]
-struct Source<'a> {
-    imported: &'a ipc::Design,
-    scope: ArtworkScope,
-    root: LayoutOccurrenceId,
-    resolution: Resolution,
-    /// The largest limit of any rule measuring from a conductor to another
-    /// subject.
-    conductor_limit_mm: f64,
-    /// The farthest a soldermask web rule reads the image from a web's walls.
-    web_context_mm: f64,
-    /// Whether every rule set states it drills blind, and buried, spans.
-    supported_spans: [bool; 2],
+    let blocked = blockers.iter().any(|(p, _)| p.intersects(inputs));
+    unwrap_pool(
+        (wanted.intersects(pools) && !blocked).then(build),
+        pools,
+        blockers,
+    )
 }
 
 impl Source<'_> {
-    /// How far apart the feature bounds of two subjects can lie when their
-    /// images lie within `limit_mm`: an image stays within the accuracy
-    /// budget of the features that paint it.
-    fn bounds_reach_mm(&self, limit_mm: f64) -> f64 {
+    fn reach(&self, limit_mm: f64) -> f64 {
         limit_mm + 2.0 * self.resolution.accuracy.max_error_mm()
     }
-
-    fn conductor_reach_mm(&self) -> f64 {
-        self.bounds_reach_mm(self.conductor_limit_mm)
-    }
-
-    fn web_reach_mm(&self) -> f64 {
-        self.bounds_reach_mm(self.web_context_mm)
-    }
-
-    /// One layer of the Step and everything it places, in the Step's frame.
-    fn layer(&self, layer_index: usize) -> Result<ipc::Document> {
-        self.layer_of(layer_index, &|_| true)
-    }
-
-    /// One layer of the Step alone.
-    fn own_layer(&self, layer_index: usize) -> Result<ipc::Document> {
-        self.layer_of(layer_index, &|occurrence| occurrence == self.root)
-    }
-
     fn layer_of(
         &self,
-        layer_index: usize,
+        li: usize,
         held: &dyn Fn(LayoutOccurrenceId) -> bool,
     ) -> Result<ipc::Document> {
-        let layer = LayerId(layer_index as u32);
         self.imported
-            .materialize_occurrence_layer(layer, self.scope, self.root, held)
+            .materialize_occurrence_layer(LayerId(li as u32), self.scope, self.root, held)
     }
 
-    /// One layer of the Step and of the occurrences it places that hold
-    /// anything within `reach_mm` of something outside their placement: of
-    /// the Step's own features, of `others`, or of another placement. What
-    /// an occurrence left out holds lies beyond that reach of all of those.
     fn layer_within(
         &self,
-        layer_index: usize,
+        li: usize,
         reach_mm: f64,
         others: &[(BBox, Option<u32>)],
     ) -> Result<ipc::Document> {
-        let own = self.own_layer(layer_index)?;
-        let placed = self
+        let own = self.layer_of(li, &|occ| occ == self.root)?;
+        let placed: Vec<_> = self
             .imported
-            .occurrence_layer_bounds(LayerId(layer_index as u32), self.scope, self.root)?
+            .occurrence_layer_bounds(LayerId(li as u32), self.scope, self.root)?
             .into_iter()
-            .filter_map(|(occurrence, bounds)| match occurrence {
-                LayoutOccurrenceId::Instance(instance) if occurrence != self.root => {
-                    Some((occurrence, bounds, self.branch(Some(instance))))
+            .filter_map(|(occ, b)| match occ {
+                LayoutOccurrenceId::Instance(i) if occ != self.root => {
+                    Some((occ, b, self.branch(Some(i))))
                 }
                 _ => None,
             })
-            .collect::<Vec<_>>();
+            .collect();
         let outside = Outside::of(
-            (own.features.iter().map(|feature| (feature.bbox, None)))
+            own.features
+                .iter()
+                .map(|f| (f.bbox, None))
                 .chain(others.iter().copied())
-                .chain(placed.iter().map(|&(_, bounds, branch)| (bounds, branch))),
+                .chain(placed.iter().map(|&(_, b, br)| (b, br))),
         );
-        let held = placed
+        let held: HashSet<_> = placed
             .into_iter()
-            .filter(|&(_, bounds, branch)| outside.reaches(bounds, branch, reach_mm))
-            .map(|(occurrence, ..)| occurrence)
-            .collect::<HashSet<_>>();
+            .filter(|&(_, b, br)| outside.reaches(b, br, reach_mm))
+            .map(|(o, ..)| o)
+            .collect();
         if held.is_empty() {
-            return Ok(own);
+            Ok(own)
+        } else {
+            self.layer_of(li, &|occ| occ == self.root || held.contains(&occ))
         }
-        self.layer_of(layer_index, &|occurrence| {
-            occurrence == self.root || held.contains(&occurrence)
-        })
     }
 
-    /// The occurrence holding a feature, as the frame names it: `None` for
-    /// the Step's own content, the scope's instance for what it places.
     fn placed(&self, feature: &Feature) -> Option<u32> {
         let own = match self.root {
             LayoutOccurrenceId::Root => None,
-            LayoutOccurrenceId::Instance(instance) => Some(instance),
+            LayoutOccurrenceId::Instance(i) => Some(i),
         };
         feature
             .source_instance
             .filter(|_| feature.source_instance != own)
     }
 
-    /// The placement directly under the Step that holds `placed`.
     fn branch(&self, placed: Option<u32>) -> Option<u32> {
-        let instances = &self.imported.geometry.layout.instances;
-        std::iter::successors(placed, |&at| instances[at as usize].parent_instance)
+        let insts = &self.imported.geometry.layout.instances;
+        std::iter::successors(placed, |&at| insts[at as usize].parent_instance)
             .take_while(|&at| LayoutOccurrenceId::Instance(at) != self.root)
             .last()
     }
 }
 
-/// Whether a measurement between two subjects is this design's to make. One
-/// inside a single placement is made once, in that placement's own frame.
-pub(super) fn spans(first_branch: Option<u32>, second_branch: Option<u32>) -> bool {
-    first_branch.is_none() || first_branch != second_branch
+pub(super) fn spans(a: Option<u32>, b: Option<u32>) -> bool {
+    a.is_none() || a != b
 }
 
 impl<'a> Design<'a> {
-    /// One design per Step the scope places, the layout root first.
     pub fn frames(
         imported: &'a ipc::Design,
         scope: ArtworkScope,
@@ -279,172 +185,162 @@ impl<'a> Design<'a> {
         let wanted = rules::pools(rules, !imported.stackups.is_empty());
         let occurrences = imported.layout_occurrences(scope)?;
         let mut steps = Vec::<(u32, Vec<LayoutOccurrenceId>)>::new();
-        for &(step, occurrence) in &occurrences {
-            match steps.iter_mut().find(|(placed, _)| *placed == step) {
-                Some((_, placements)) => placements.push(occurrence),
-                None => steps.push((step, vec![occurrence])),
+        for &(step, occ) in &occurrences {
+            match steps.iter_mut().find(|(s, _)| *s == step) {
+                Some((_, ps)) => ps.push(occ),
+                None => steps.push((step, vec![occ])),
             }
         }
-        let conductor_limit_mm = rules
-            .iter()
-            .filter(|rule| {
-                matches!(
-                    rule.kind,
-                    rules::RuleKind::CopperClearance(_)
-                        | rules::RuleKind::HoleToCopperClearance(_)
-                        | rules::RuleKind::SlotToCopperClearance(_)
-                )
-            })
-            .map(|rule| rule.limit.length().millimeters())
-            .fold(0.0, f64::max);
+        let max_len = |pred: fn(&Rule) -> bool| {
+            rules
+                .iter()
+                .filter(|r| pred(r))
+                .map(|r| r.limit.length().millimeters())
+                .fold(0.0, f64::max)
+        };
+        let conductor_limit_mm = max_len(|r| {
+            matches!(
+                r.kind,
+                rules::RuleKind::CopperClearance(_)
+                    | rules::RuleKind::HoleToCopperClearance(_)
+                    | rules::RuleKind::SlotToCopperClearance(_)
+            )
+        });
         let web_context_mm = rules
             .iter()
-            .filter(|rule| rule.kind == rules::RuleKind::SoldermaskWeb)
-            .map(|rule| thin_gaps_reach_mm(rule.limit.length().millimeters(), resolution))
+            .filter(|r| r.kind == rules::RuleKind::SoldermaskWeb)
+            .map(|r| thin_gaps_reach_mm(r.limit.length().millimeters(), resolution))
             .fold(0.0, f64::max);
-        let supports = |depth| {
-            rules.iter().all(|rule| match &rule.limit {
-                rules::LimitValue::Allowed(rules::Allowed::DrillSpans(spans)) => {
-                    spans.contains(&depth)
-                }
-                _ => true,
-            })
-        };
-        let supported_spans = [PartialDepth::Blind, PartialDepth::Buried].map(supports);
-        let needs_terminations = wanted.intersects(Pools::COMPONENT_TERMINATIONS)
-            && imported.components.iter().any(|component| {
-                component_is_included(imported, component)
-                    && component.population == pcb_ir::dialects::assembly::Population::Populate
+        let reach_mm = max_len(|r| {
+            r.kind == rules::RuleKind::LineworkToCopperClearance(rules::Linework::VScore)
+        });
+        let supported_spans = [PartialDepth::Blind, PartialDepth::Buried].map(|d| {
+            rules.iter().all(|r| !matches!(&r.limit, rules::LimitValue::Allowed(rules::Allowed::DrillSpans(s)) if !s.contains(&d)))
+        });
+        let needs_terms = wanted.intersects(Pools::COMPONENT_TERMINATIONS)
+            && imported.components.iter().any(|c| {
+                component_is_included(imported, c)
+                    && c.population == Population::Populate
                     && matches!(
-                        component.source.mount_type,
+                        c.source.mount_type,
                         ipc2581::types::MountType::Smt | ipc2581::types::MountType::Thmt
                     )
             });
-        let terminations = if needs_terminations {
-            Some(
-                imported
-                    .physical_terminations(scope, resolution)
-                    .map(|terminations| {
-                        terminations
-                            .into_iter()
-                            .map(|termination| termination.component)
-                            .collect::<HashSet<_>>()
+        let (terminations, mut designs) = par_join(
+            || {
+                needs_terms.then(|| {
+                    imported
+                        .physical_terminations(scope, resolution)
+                        .map(|ts| ts.into_iter().map(|t| t.component).collect::<HashSet<_>>())
+                        .map_err(|e| format!("{e:#}"))
+                })
+            },
+            || {
+                steps
+                    .into_iter()
+                    .map(|(step, ps)| {
+                        let source = Source {
+                            imported,
+                            scope,
+                            root: ps[0],
+                            resolution,
+                            conductor_limit_mm,
+                            web_context_mm,
+                            supported_spans,
+                        };
+                        Self::extract(source, step, ps, wanted)
                     })
-                    .map_err(|error| format!("{error:#}")),
-            )
-        } else {
-            None
-        };
-        let mut designs = steps
-            .into_iter()
-            .map(|(step, placements)| {
-                let source = Source {
-                    imported,
-                    scope,
-                    root: placements[0],
-                    resolution,
-                    conductor_limit_mm,
-                    web_context_mm,
-                    supported_spans,
-                };
-                Self::extract(source, step, placements, wanted, terminations.as_ref())
-            })
-            .collect::<Vec<_>>();
-        // Only copper within a rule's limit of a line is ever measured to it.
-        let reach_mm = rules
-            .iter()
-            .filter(|rule| {
-                rule.kind == rules::RuleKind::LineworkToCopperClearance(rules::Linework::VScore)
-            })
-            .map(|rule| rule.limit.length().millimeters())
-            .fold(0.0, f64::max);
-        let inherited = designs
-            .iter()
-            .map(|design| design.scores_from_above(&designs, reach_mm))
-            .collect::<Vec<_>>();
-        for (design, inherited) in designs.iter_mut().zip(inherited) {
-            design.inherited_scores = inherited;
+                    .collect::<Vec<_>>()
+            },
+        );
+        for d in &mut designs {
+            if let Some(Err(r)) = &terminations {
+                d.blockers.push((Pools::COMPONENT_TERMINATIONS, r.clone()));
+            }
+            if wanted.intersects(Pools::COMPONENTS) {
+                let ts = terminations.as_ref().and_then(|r| r.as_ref().ok());
+                d.components = collect_assembly_components(imported, d.step, &d.placements, ts);
+            }
         }
-        // The designs of the Steps each design places directly, by index.
-        let placed = designs
+        let inherited: Vec<_> = designs
             .iter()
-            .map(|design| {
+            .map(|d| d.scores_from_above(&designs, reach_mm))
+            .collect();
+        for (d, scores) in designs.iter_mut().zip(inherited) {
+            d.inherited_scores = scores;
+        }
+        let placed: Vec<Vec<_>> = designs
+            .iter()
+            .map(|d| {
                 occurrences
                     .iter()
-                    .filter(|&&(_, occurrence)| {
-                        design.placed(occurrence).1 == Some(design.placements[0])
-                    })
-                    .filter_map(|&(step, _)| designs.iter().position(|held| held.step == step))
+                    .filter(|&&(_, occ)| d.placed(occ).1 == Some(d.placements[0]))
+                    .filter_map(|&(step, _)| designs.iter().position(|h| h.step == step))
                     .collect()
             })
-            .collect::<Vec<Vec<_>>>();
+            .collect();
         count_piece_pairs(&mut designs, &placed);
         Ok(designs)
     }
 
-    /// The scope's placement of an occurrence, and the occurrence placing it.
-    pub fn placed(&self, occurrence: LayoutOccurrenceId) -> (Affine2, Option<LayoutOccurrenceId>) {
-        match occurrence {
+    pub fn placed(&self, occ: LayoutOccurrenceId) -> (Affine2, Option<LayoutOccurrenceId>) {
+        match occ {
             LayoutOccurrenceId::Root => (Affine2::IDENTITY, None),
-            LayoutOccurrenceId::Instance(instance) => {
-                let instance = &self.imported.geometry.layout.instances[instance as usize];
-                let above = instance
+            LayoutOccurrenceId::Instance(i) => {
+                let inst = &self.imported.geometry.layout.instances[i as usize];
+                let parent = inst
                     .parent_instance
                     .map_or(LayoutOccurrenceId::Root, LayoutOccurrenceId::Instance);
-                (instance.transform, Some(above))
+                (inst.transform, Some(parent))
             }
         }
     }
 
-    /// The V-score lines that the Steps placing this one draw within
-    /// `reach_mm` of its copper. Lines of different placements that coincide
-    /// within the resolution's tolerance are one line at all of them.
     fn scores_from_above(&self, designs: &[Self], reach_mm: f64) -> Vec<(Score, Vec<u32>)> {
         let copper = self
             .copper_layers
             .iter()
-            .map(|layer| layer.image.bbox)
-            .fold(BBox::empty(), BBox::union);
+            .fold(BBox::empty(), |b, l| b.union(l.image.bbox));
         if copper.is_empty() {
             return Vec::new();
         }
         let window = ContourSet::rectangle(copper.expand(reach_mm), self.resolution);
         let layout = &self.imported.geometry.layout;
+        let tol = self.resolution.tolerance_mm;
         let mut inherited = Vec::<(Score, Vec<u32>)>::new();
         for (index, &placement) in self.placements.iter().enumerate() {
             let (scope_from_frame, above) = self.placed(placement);
             let Some(frame_from_scope) = scope_from_frame.inverse() else {
                 continue;
             };
-            for occurrence in std::iter::successors(above, |&above| self.placed(above).1) {
-                let step = match occurrence {
+            for occ in std::iter::successors(above, |&a| self.placed(a).1) {
+                let step = match occ {
                     LayoutOccurrenceId::Root => layout.root_step,
-                    LayoutOccurrenceId::Instance(instance) => {
-                        Some(layout.instances[instance as usize].child_step)
+                    LayoutOccurrenceId::Instance(i) => {
+                        Some(layout.instances[i as usize].child_step)
                     }
                 };
-                let frame_from_step = frame_from_scope.concat(self.placed(occurrence).0);
-                for score in designs
+                let xf = frame_from_scope.concat(self.placed(occ).0);
+                let scores = designs
                     .iter()
-                    .filter(|design| Some(design.step) == step)
-                    .flat_map(|design| &design.scores)
-                {
-                    for (start, end) in window.segment_spans(
-                        frame_from_step.transform_point(score.start),
-                        frame_from_step.transform_point(score.end),
-                    ) {
-                        let same = |known: &Score| {
-                            let meets = |first: Point, second: Point| {
-                                first.distance_to(second) <= self.resolution.tolerance_mm
-                            };
-                            known.layer.name == score.layer.name
-                                && ((meets(known.start, start) && meets(known.end, end))
-                                    || (meets(known.start, end) && meets(known.end, start)))
+                    .filter(|d| Some(d.step) == step)
+                    .flat_map(|d| &d.scores);
+                for score in scores {
+                    let (a, b) = (
+                        xf.transform_point(score.start),
+                        xf.transform_point(score.end),
+                    );
+                    for (start, end) in window.segment_spans(a, b) {
+                        let same = |k: &Score| {
+                            k.layer.name == score.layer.name
+                                && ((k.start.distance_to(start) <= tol
+                                    && k.end.distance_to(end) <= tol)
+                                    || (k.start.distance_to(end) <= tol
+                                        && k.end.distance_to(start) <= tol))
                         };
-                        match inherited.iter_mut().find(|(known, _)| same(known)) {
-                            Some((_, placements)) if placements.last() == Some(&(index as u32)) => {
-                            }
-                            Some((_, placements)) => placements.push(index as u32),
+                        match inherited.iter_mut().find(|(k, _)| same(k)) {
+                            Some((_, ps)) if ps.last() == Some(&(index as u32)) => {}
+                            Some((_, ps)) => ps.push(index as u32),
                             None => inherited.push((
                                 Score {
                                     start,
@@ -466,21 +362,10 @@ impl<'a> Design<'a> {
         step: u32,
         placements: Vec<LayoutOccurrenceId>,
         wanted: Pools,
-        terminations: Option<&Result<HashSet<ComponentOccurrenceId>, String>>,
     ) -> Self {
-        let Source {
-            imported,
-            scope,
-            resolution,
-            ..
-        } = source;
+        let (imported, scope, resolution) = (source.imported, source.scope, source.resolution);
+        let need = |p| wanted.intersects(p);
         let mut blockers = Vec::new();
-        if let Some(Err(reason)) = terminations {
-            blockers.push(Blocker {
-                pools: Pools::COMPONENT_TERMINATIONS,
-                reason: reason.clone(),
-            });
-        }
         let stackup = pool(wanted, Pools::STACKUP, Pools::NONE, &mut blockers, || {
             collect_physical_stackup(imported).map(Some)
         });
@@ -492,32 +377,31 @@ impl<'a> Design<'a> {
             || collect_drilled(source, stackup.as_ref()),
         );
         blockers.extend(unusable);
-        // Every drilled feature stays copper's context.
-        let drilled = (holes.iter().map(|hole| (hole.bbox, hole.branch)))
-            .chain(slots.iter().map(|slot| (slot.bbox, slot.branch)))
-            .collect::<Vec<_>>();
+        let drilled: Vec<_> = holes
+            .iter()
+            .map(|h| (h.bbox, h.branch))
+            .chain(slots.iter().map(|s| (s.bbox, s.branch)))
+            .collect();
         let supported = |span: &DrillSpan| {
             span.partial_depth
-                .is_none_or(|depth| source.supported_spans[depth as usize])
+                .is_none_or(|d| source.supported_spans[d as usize])
         };
-        let partial_spans = (holes
+        let partial_spans = holes
             .iter()
-            .map(|hole| ("hole", &hole.drill_span, hole.branch)))
-        .chain(
-            slots
-                .iter()
-                .map(|slot| ("slot", &slot.drill_span, slot.branch)),
-        )
-        .filter(|(_, span, branch)| branch.is_none() && span.partial_depth.is_some())
-        .map(|(feature, span, _)| (feature, span.clone()))
-        .collect();
-        let mut holes = (holes.into_iter())
-            .filter(|hole| supported(&hole.drill_span))
-            .collect::<Vec<_>>();
+            .map(|h| ("hole", &h.meta))
+            .chain(slots.iter().map(|s| ("slot", &s.meta)))
+            .filter(|(_, m)| m.branch.is_none() && m.drill_span.partial_depth.is_some())
+            .map(|(f, m)| (f, m.drill_span.clone()))
+            .collect();
+        let mut holes: Vec<_> = holes
+            .into_iter()
+            .filter(|h| supported(&h.drill_span))
+            .collect();
         reclass_leadless_holes(imported, &mut holes);
-        let slots = (slots.into_iter())
-            .filter(|slot| supported(&slot.drill_span))
-            .collect::<Vec<_>>();
+        let slots: Vec<_> = slots
+            .into_iter()
+            .filter(|s| supported(&s.drill_span))
+            .collect();
         let net_shorts = pool(
             wanted,
             Pools::NET_SHORTS,
@@ -525,149 +409,145 @@ impl<'a> Design<'a> {
             &mut blockers,
             || collect_net_shorts(source, step),
         );
-        let (copper_layers, unusable) =
-            pool(wanted, Pools::COPPER, Pools::NONE, &mut blockers, || {
-                collect_copper_layers(source, stackup.as_ref(), &drilled, &net_shorts)
-            });
+        let lands = Pools::HOLE_LANDS | Pools::SLOT_LANDS;
+        let slots_ok = !blockers.iter().any(|(p, _)| p.intersects(Pools::SLOTS));
+        let land_drilled: Vec<BBox> = holes
+            .iter()
+            .filter(|h| h.branch.is_none() && (h.class != HoleClass::Via || h.padstack.is_none()))
+            .map(|h| h.bbox)
+            .chain(
+                slots
+                    .iter()
+                    .filter(|s| s.branch.is_none() && s.padstack.is_none())
+                    .map(|s| s.bbox),
+            )
+            .collect();
+        let (
+            (copper_res, physical),
+            ((mask_res, scores_res), (outlines_res, arrays_res, slot_widths_res)),
+        ) = par_join(
+            || {
+                par_join(
+                    || {
+                        need(Pools::COPPER).then(|| {
+                            collect_copper_layers(
+                                source,
+                                stackup.as_ref(),
+                                &drilled,
+                                &land_drilled,
+                                &net_shorts,
+                            )
+                        })
+                    },
+                    || {
+                        need(lands).then(|| -> Result<HashMap<_, _>> {
+                            Ok(imported
+                                .physical_holes_of(scope, source.root, resolution)?
+                                .into_iter()
+                                .map(|h| (h.id.0, h))
+                                .collect())
+                        })
+                    },
+                )
+            },
+            || {
+                par_join(
+                    || {
+                        (
+                            need(Pools::MASKS).then(|| collect_mask_layers(source)),
+                            need(Pools::SCORES).then(|| collect_scores(source)),
+                        )
+                    },
+                    || {
+                        (
+                            need(Pools::BOARD_OUTLINES)
+                                .then(|| collect_board_outlines(source, step)),
+                            need(Pools::BOARD_ARRAYS).then(|| collect_board_arrays(source)),
+                            (need(Pools::SLOT_WIDTHS) && slots_ok)
+                                .then(|| collect_slot_widths(&slots)),
+                        )
+                    },
+                )
+            },
+        );
+        let (copper_layers, unusable) = unwrap_pool(copper_res, Pools::COPPER, &mut blockers);
         blockers.extend(unusable);
-        if wanted.intersects(Pools::CONDUCTOR_OWNERSHIP) {
+        if need(Pools::CONDUCTOR_OWNERSHIP) {
             blockers.extend(unattributed_copper(imported, &copper_layers));
         }
-        // The physical view of the Step's own drilled features, which join
-        // it by the occurrence identity the scope gives them.
-        let lands = Pools::HOLE_LANDS | Pools::SLOT_LANDS;
-        let physical = wanted.intersects(lands).then(|| {
-            Ok::<_, anyhow::Error>(
-                imported
-                    .physical_holes_of(scope, source.root, resolution)?
-                    .into_iter()
-                    .map(|hole| (hole.id.0, hole))
-                    .collect::<HashMap<_, _>>(),
-            )
-        });
         let land_indices = pool(wanted, lands, Pools::COPPER, &mut blockers, || {
-            if let Some(Err(error)) = &physical {
-                bail!("{error:#}");
+            if let Some(Err(e)) = &physical {
+                bail!("{e:#}");
             }
             Ok(copper_layers
                 .iter()
                 .enumerate()
-                .flat_map(|(copper_index, layer)| {
-                    layer
-                        .lands
+                .flat_map(|(ci, l)| {
+                    l.lands
                         .iter()
                         .enumerate()
-                        .map(move |(land_index, land)| {
-                            (
-                                land.id,
-                                HoleLand {
-                                    copper_index: copper_index as u32,
-                                    land_index: land_index as u32,
-                                },
-                            )
-                        })
+                        .map(move |(li, x)| (x.id, (ci as u32, li as u32)))
                 })
                 .collect::<HashMap<_, _>>())
         });
-        // Without the physical view the land pools are already blocked.
-        let link = |drilled: Vec<Option<FeatureOccurrenceId>>| match &physical {
-            Some(Ok(physical_holes)) => link_lands(drilled, &land_indices, physical_holes),
-            _ => Ok(Vec::new()),
+        let link = |p, inp, ids: Vec<_>, blockers: &mut Vec<Blocker>| {
+            pool(wanted, p, inp, blockers, || match &physical {
+                Some(Ok(ph)) => link_lands(ids, &land_indices, ph),
+                _ => Ok(Vec::new()),
+            })
         };
-        let components = pool(
-            wanted,
-            Pools::COMPONENTS,
-            Pools::NONE,
-            &mut blockers,
-            || {
-                Ok(collect_assembly_components(
-                    imported,
-                    step,
-                    &placements,
-                    terminations.and_then(|result| result.as_ref().ok()),
-                ))
-            },
-        );
-        let npth_lands = if wanted.intersects(Pools::HOLE_LANDS) {
+        let npth_lands = if need(Pools::HOLE_LANDS) {
             intentional_npth_lands(imported, &holes, &copper_layers)
         } else {
             vec![Vec::new(); holes.len()]
         };
+        let hole_ids = holes
+            .iter()
+            .map(|h| h.branch.is_none().then_some(h.id))
+            .collect();
+        let slot_ids = slots
+            .iter()
+            .map(|s| s.branch.is_none().then_some(s.id))
+            .collect();
+        let hole_lands = link(
+            Pools::HOLE_LANDS,
+            Pools::COPPER | Pools::HOLES,
+            hole_ids,
+            &mut blockers,
+        );
+        let slot_lands = link(
+            Pools::SLOT_LANDS,
+            Pools::COPPER | Pools::SLOTS,
+            slot_ids,
+            &mut blockers,
+        );
         Self {
             imported,
             scope,
             step,
             placements,
             resolution,
-            annular_enclosures: OnceLock::new(),
-            npth_lands,
-            partial_spans,
-            slot_widths: pool(
-                wanted,
-                Pools::SLOT_WIDTHS,
-                Pools::SLOTS,
-                &mut blockers,
-                || collect_slot_widths(&slots),
-            ),
-            hole_lands: pool(
-                wanted,
-                Pools::HOLE_LANDS,
-                Pools::COPPER | Pools::HOLES,
-                &mut blockers,
-                || {
-                    link(
-                        holes
-                            .iter()
-                            .map(|hole| hole.branch.is_none().then_some(hole.id))
-                            .collect(),
-                    )
-                },
-            ),
-            slot_lands: pool(
-                wanted,
-                Pools::SLOT_LANDS,
-                Pools::COPPER | Pools::SLOTS,
-                &mut blockers,
-                || {
-                    link(
-                        slots
-                            .iter()
-                            .map(|slot| slot.branch.is_none().then_some(slot.id))
-                            .collect(),
-                    )
-                },
-            ),
-            mask_layers: pool(wanted, Pools::MASKS, Pools::NONE, &mut blockers, || {
-                collect_mask_layers(source)
-            }),
-            scores: pool(wanted, Pools::SCORES, Pools::NONE, &mut blockers, || {
-                collect_scores(source)
-            }),
-            inherited_scores: Vec::new(),
-            board_outlines: pool(
-                wanted,
-                Pools::BOARD_OUTLINES,
-                Pools::NONE,
-                &mut blockers,
-                || collect_board_outlines(source, step),
-            ),
-            board_arrays: pool(
-                wanted,
-                Pools::BOARD_ARRAYS,
-                Pools::NONE,
-                &mut blockers,
-                || collect_board_arrays(source),
-            ),
-            components,
             stackup,
             holes,
             slots,
             copper_layers,
+            annular_enclosures: OnceLock::new(),
+            thin_copper: Default::default(),
+            slot_widths: unwrap_pool(slot_widths_res, Pools::SLOT_WIDTHS, &mut blockers),
+            mask_layers: unwrap_pool(mask_res, Pools::MASKS, &mut blockers),
+            scores: unwrap_pool(scores_res, Pools::SCORES, &mut blockers),
+            board_outlines: unwrap_pool(outlines_res, Pools::BOARD_OUTLINES, &mut blockers),
+            board_arrays: unwrap_pool(arrays_res, Pools::BOARD_ARRAYS, &mut blockers),
+            hole_lands,
+            slot_lands,
+            npth_lands,
+            partial_spans,
+            inherited_scores: Vec::new(),
+            components: Vec::new(),
             blockers,
         }
     }
 
-    /// The design of a fixture's board.
     #[cfg(test)]
     pub fn board(imported: &'a ipc::Design, rules: &[Rule], resolution: Resolution) -> Self {
         Self::frames(imported, ArtworkScope::Board, rules, resolution)
@@ -676,10 +556,9 @@ impl<'a> Design<'a> {
     }
 
     pub fn resolve(&self, symbol: Option<Symbol>) -> Option<String> {
-        symbol.map(|symbol| self.imported.resolve(symbol).to_owned())
+        symbol.map(|s| self.imported.resolve(s).to_owned())
     }
 
-    /// The Step at some of its placements, by index, as a report frame.
     pub fn report_frame(&self, placements: &[u32]) -> Frame {
         let layout = &self.imported.geometry.layout;
         Frame {
@@ -689,14 +568,14 @@ impl<'a> Design<'a> {
                 .to_owned(),
             placements: placements
                 .iter()
-                .map(|&index| {
-                    let occurrence = self.placements[index as usize];
+                .map(|&i| {
+                    let occ = self.placements[i as usize];
                     Placement {
-                        instance: match occurrence {
+                        instance: match occ {
                             LayoutOccurrenceId::Root => None,
-                            LayoutOccurrenceId::Instance(instance) => Some(instance),
+                            LayoutOccurrenceId::Instance(inst) => Some(inst),
                         },
-                        transform: matrix(self.placed(occurrence).0),
+                        transform: matrix(self.placed(occ).0),
                     }
                 })
                 .collect(),
@@ -708,67 +587,61 @@ impl<'a> Design<'a> {
         let graph = &layout.layout;
         let board = self.scope == ArtworkScope::Board;
         let selected = if board {
-            graph
-                .steps
-                .iter()
-                .find(|step| step.kind == LayoutStepKind::Board)
+            graph.steps.iter().find(|s| s.kind == LayoutStepKind::Board)
+        } else {
+            graph.root_step.and_then(|i| graph.steps.get(i as usize))
+        };
+        let pset = if board {
+            ProfileSet::BoardOutlines
+        } else {
+            ProfileSet::RootOnly
+        };
+        let bounds = profile_occurrences_for(layout, pset)
+            .into_iter()
+            .fold(BBox::empty(), |b, o| {
+                b.union(o.profile.bbox.transformed(o.transform))
+            });
+        let instances = if board {
+            Vec::new()
         } else {
             graph
-                .root_step
-                .and_then(|index| graph.steps.get(index as usize))
+                .instances
+                .iter()
+                .enumerate()
+                .map(|(i, inst)| {
+                    let step = &graph.steps[inst.child_step as usize];
+                    LayoutOccurrence {
+                        index: i as u32,
+                        parent_index: inst.parent_instance,
+                        step: self.imported.resolve(inst.source_step_ref).to_owned(),
+                        kind: step_kind(step.kind),
+                        purpose: match step.purpose {
+                            LayoutPurpose::Product => "product",
+                            LayoutPurpose::FabricationPanel => "fabrication_panel",
+                        },
+                        transform: matrix(inst.transform),
+                        bounding_box: (!inst.bbox.is_empty()).then(|| inst.bbox.into()),
+                        repeat_index_x: inst.repeat_index_x,
+                        repeat_index_y: inst.repeat_index_y,
+                    }
+                })
+                .collect()
         };
-        let bounds = profile_occurrences_for(
-            layout,
-            if board {
-                ProfileSet::BoardOutlines
-            } else {
-                ProfileSet::RootOnly
-            },
-        )
-        .into_iter()
-        .map(|occurrence| occurrence.profile.bbox.transformed(occurrence.transform))
-        .fold(BBox::empty(), BBox::union);
         LayoutContext {
-            kind: selected.map_or("unknown", |step| match (step.kind, step.purpose) {
+            kind: selected.map_or("unknown", |s| match (s.kind, s.purpose) {
                 (_, LayoutPurpose::FabricationPanel) => "fab_panel",
                 (LayoutStepKind::Board, _) => "board",
                 (LayoutStepKind::Panel, _) => "board_array",
                 (kind, _) => step_kind(kind),
             }),
-            selected_step: selected
-                .map(|step| self.imported.resolve(step.source_step_ref).to_owned()),
+            selected_step: selected.map(|s| self.imported.resolve(s.source_step_ref).to_owned()),
             coordinate_frame: if board {
                 "selected_board"
             } else {
                 "root_layout"
             },
             bounding_box: (!bounds.is_empty()).then(|| bounds.into()),
-            instances: if board {
-                Vec::new()
-            } else {
-                graph
-                    .instances
-                    .iter()
-                    .enumerate()
-                    .map(|(index, instance)| {
-                        let step = &graph.steps[instance.child_step as usize];
-                        LayoutOccurrence {
-                            index: index as u32,
-                            parent_index: instance.parent_instance,
-                            step: self.imported.resolve(instance.source_step_ref).to_owned(),
-                            kind: step_kind(step.kind),
-                            purpose: match step.purpose {
-                                LayoutPurpose::Product => "product",
-                                LayoutPurpose::FabricationPanel => "fabrication_panel",
-                            },
-                            transform: matrix(instance.transform),
-                            bounding_box: (!instance.bbox.is_empty()).then(|| instance.bbox.into()),
-                            repeat_index_x: instance.repeat_index_x,
-                            repeat_index_y: instance.repeat_index_y,
-                        }
-                    })
-                    .collect()
-            },
+            instances,
         }
     }
 }
@@ -779,66 +652,57 @@ fn collect_assembly_components(
     placements: &[LayoutOccurrenceId],
     terminations: Option<&HashSet<ComponentOccurrenceId>>,
 ) -> Vec<AssemblyComponent> {
-    imported
-        .components
-        .iter()
-        .enumerate()
-        .filter(|(_, component)| component.step == step)
-        .map(|(index, component)| {
-            let included = component_is_included(imported, component);
-            let component_id = ComponentDefinitionId(index as u32);
-            let terminated_placements = terminations
-                .into_iter()
-                .flat_map(|terminations| {
-                    placements
-                        .iter()
-                        .enumerate()
-                        .filter(move |&(_, &layout)| {
-                            terminations.contains(&ComponentOccurrenceId {
-                                component: component_id,
-                                layout,
-                            })
-                        })
-                        .map(|(index, _)| index as u32)
+    let mut out = Vec::new();
+    for (i, c) in imported.components.iter().enumerate() {
+        if c.step != step {
+            continue;
+        }
+        let cid = ComponentDefinitionId(i as u32);
+        let terminated_placements = match terminations {
+            Some(ts) => placements
+                .iter()
+                .enumerate()
+                .filter(|&(_, &layout)| {
+                    ts.contains(&ComponentOccurrenceId {
+                        component: cid,
+                        layout,
+                    })
                 })
-                .collect();
-            let reference_designator = component
-                .source
-                .ref_des
-                .map(|value| imported.resolve(value).to_owned());
-            AssemblyComponent {
-                facts: ComponentFacts {
-                    id: reference_designator
-                        .clone()
-                        .unwrap_or_else(|| format!("component:{step}:{}", component.source_index)),
-                    reference_designator,
-                    population: assembly::population(component.population),
-                    included,
-                    has_package: component.package.is_some(),
-                    solder_mounted: matches!(
-                        component.source.mount_type,
-                        ipc2581::types::MountType::Smt | ipc2581::types::MountType::Thmt
-                    ),
-                    has_terminations: false,
-                },
-                anchor: component
-                    .local_from_component
-                    .transform_point(Point::new(0.0, 0.0)),
-                terminated_placements,
-                corrected_source_rotation: component.corrected_source_rotation,
-            }
-        })
-        .collect()
+                .map(|(pi, _)| pi as u32)
+                .collect(),
+            None => Vec::new(),
+        };
+        let ref_des = c.source.ref_des.map(|v| imported.resolve(v).to_owned());
+        out.push(AssemblyComponent {
+            facts: ComponentFacts {
+                id: ref_des
+                    .clone()
+                    .unwrap_or_else(|| format!("component:{step}:{}", c.source_index)),
+                reference_designator: ref_des,
+                population: assembly::population(c.population),
+                included: component_is_included(imported, c),
+                has_package: c.package.is_some(),
+                solder_mounted: matches!(
+                    c.source.mount_type,
+                    ipc2581::types::MountType::Smt | ipc2581::types::MountType::Thmt
+                ),
+                has_terminations: false,
+            },
+            anchor: c.local_from_component.transform_point(Point::ZERO),
+            terminated_placements,
+            corrected_source_rotation: c.corrected_source_rotation,
+        });
+    }
+    out
 }
 
 fn component_is_included(imported: &ipc::Design, component: &ipc::ComponentDefinition) -> bool {
     !imported
         .preferred_bom_reference(component)
-        .and_then(|reference| imported.bom_item(reference))
+        .and_then(|r| imported.bom_item(r))
         .is_some_and(|item| item.category == Some(ipc2581::types::BomCategory::Document))
 }
 
-/// An affine transform as the report states one: `[a, b, c, d, tx, ty]`.
 fn matrix(t: Affine2) -> [f64; 6] {
     [t.m00, t.m10, t.m01, t.m11, t.m02, t.m12]
 }
@@ -854,122 +718,53 @@ fn step_kind(kind: LayoutStepKind) -> &'static str {
     }
 }
 
-#[derive(Debug)]
-pub(super) struct PhysicalStackup {
-    pub name: String,
-    pub copper_layers: Vec<LayerRef>,
-    /// The weight each copper layer states, in oz/ft², indexed like
-    /// `copper_layers`.
-    pub copper_weights_oz: Vec<Option<f64>>,
-    /// Whether the stackup is `SPECIFIED`, required as stated.
-    pub required: bool,
-    overall_thickness_mm: Option<f64>,
-    layers: Vec<PhysicalStackupLayer>,
-}
-
-#[derive(Debug)]
-struct PhysicalStackupLayer {
-    layer_ref: Symbol,
-    name: String,
-    thickness_mm: Option<f64>,
-    copper_index: Option<u16>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ThicknessSource {
-    IpcOverallThickness,
-    IpcStackupLayerThicknesses,
-    ProfileDefaultBoardThickness,
-}
-
-impl ThicknessSource {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::IpcOverallThickness => "ipc_2581_overall_thickness",
-            Self::IpcStackupLayerThicknesses => "ipc_2581_stackup_layer_thicknesses",
-            Self::ProfileDefaultBoardThickness => "profile_default_board_thickness",
-        }
-    }
-}
-
-#[derive(Debug)]
-pub(super) struct SpanThickness {
-    pub millimeters: f64,
-    pub source: ThicknessSource,
-}
-
 impl PhysicalStackup {
     pub fn span_thickness(&self, span: &DrillSpan) -> std::result::Result<SpanThickness, String> {
         match span.interpretation {
             "declared_through_board" => self.total_thickness(),
             "declared_layer_span" => {
-                let position = |copper_index: u16| {
-                    self.layers
-                        .iter()
-                        .position(|layer| layer.copper_index == Some(copper_index))
-                        .ok_or_else(|| {
-                            format!(
-                                "physical stackup has no copper layer at drill-span index {copper_index}"
-                            )
-                        })
-                };
-                let (first, last) = (
-                    position(span.first_copper_index)?,
-                    position(span.last_copper_index)?,
-                );
-                let (first, last) = (first.min(last), first.max(last));
-                // Depth is what the drill removes: a blind hole stops on its
-                // target land, a buried hole goes through both terminal layers.
+                let pos = |ci: u16| self.layers.iter().position(|l| l.3 == Some(ci))
+                    .ok_or_else(|| format!("physical stackup has no copper layer at drill-span index {ci}"));
+                let (a, b) = (pos(span.first_copper_index)?, pos(span.last_copper_index)?);
+                let (first, last) = (a.min(b), a.max(b));
                 let bottom = self.copper_layers.len().saturating_sub(1);
-                let (from_top, from_bottom) = (
-                    span.first_copper_index == 0,
-                    usize::from(span.last_copper_index) == bottom,
-                );
-                match (from_top, from_bottom) {
+                match (span.first_copper_index == 0, usize::from(span.last_copper_index) == bottom) {
                     (true, false) if first < last => self.layer_thicknesses(first, last - 1),
                     (false, true) if first < last => self.layer_thicknesses(first + 1, last),
                     _ => self.layer_thicknesses(first, last),
                 }
             }
-            _ => Err(
-                "drill span is not resolved in the physical stackup; board-thickness fallback is permitted only for a through hole"
-                    .to_owned(),
-            ),
+            _ => Err("drill span is not resolved in the physical stackup; board-thickness fallback is permitted only for a through hole".into()),
         }
     }
 
-    /// The finished board thickness: IPC `overallThickness`, or the sum of
-    /// every physical layer.
     pub fn total_thickness(&self) -> std::result::Result<SpanThickness, String> {
-        if let Some(thickness) = self.overall_thickness_mm
-            && thickness.is_finite()
-            && thickness > 0.0
+        if let Some(t) = self.overall_thickness_mm
+            && t.is_finite()
+            && t > 0.0
         {
-            return Ok(SpanThickness {
-                millimeters: thickness,
-                source: ThicknessSource::IpcOverallThickness,
-            });
+            return Ok((t, "ipc_2581_overall_thickness"));
         }
         self.layer_thicknesses(0, self.layers.len().saturating_sub(1))
     }
 
-    /// The summed thickness of the layers between each pair of adjacent
-    /// copper layers, top to bottom, labelled "upper–lower".
     pub fn dielectric_gaps(&self) -> std::result::Result<Vec<(String, f64)>, String> {
-        let copper = (0..self.layers.len())
-            .filter(|&index| self.layers[index].copper_index.is_some())
-            .collect::<Vec<_>>();
+        let copper: Vec<_> = (0..self.layers.len())
+            .filter(|&i| self.layers[i].3.is_some())
+            .collect();
         copper
             .windows(2)
-            .map(|pair| {
-                let (upper, lower) = (&self.layers[pair[0]].name, &self.layers[pair[1]].name);
-                if pair[1] == pair[0] + 1 {
+            .map(|p| {
+                let (u, l) = (&self.layers[p[0]].1, &self.layers[p[1]].1);
+                if p[1] == p[0] + 1 {
                     return Err(format!(
-                        "physical stackup states no dielectric between '{upper}' and '{lower}'"
+                        "physical stackup states no dielectric between '{u}' and '{l}'"
                     ));
                 }
-                let gap = self.layer_thicknesses(pair[0] + 1, pair[1] - 1)?;
-                Ok((format!("{upper}–{lower}"), gap.millimeters))
+                Ok((
+                    format!("{u}–{l}"),
+                    self.layer_thicknesses(p[0] + 1, p[1] - 1)?.0,
+                ))
             })
             .collect()
     }
@@ -980,208 +775,156 @@ impl PhysicalStackup {
         last: usize,
     ) -> std::result::Result<SpanThickness, String> {
         let mut total = 0.0;
-        for layer in &self.layers[first..=last] {
-            let thickness = layer.thickness_mm.ok_or_else(|| {
-                format!("physical stackup layer '{}' has no thickness", layer.name)
-            })?;
-            if !thickness.is_finite() || thickness < 0.0 {
+        for (_, name, th, _) in &self.layers[first..=last] {
+            let t =
+                th.ok_or_else(|| format!("physical stackup layer '{name}' has no thickness"))?;
+            if !t.is_finite() || t < 0.0 {
                 return Err(format!(
-                    "physical stackup layer '{}' has a negative or non-finite thickness",
-                    layer.name
+                    "physical stackup layer '{name}' has a negative or non-finite thickness"
                 ));
             }
-            total += thickness;
+            total += t;
         }
         if !(total.is_finite() && total > 0.0) {
-            return Err("physical drilled span has no positive finite thickness".to_owned());
+            return Err("physical drilled span has no positive finite thickness".into());
         }
-        Ok(SpanThickness {
-            millimeters: total,
-            source: ThicknessSource::IpcStackupLayerThicknesses,
-        })
+        Ok((total, "ipc_2581_stackup_layer_thicknesses"))
     }
 }
 
-/// The flexible technology a design's stackup names, and the flexible
-/// dielectric materials that name it: a board built on polyimide is a
-/// flexible one. It is flex when every dielectric material stated is
-/// flexible or bonding (adhesive, bond ply, coverlay), rigid-flex when a
-/// substrate material that is neither is stated too, and `None` when no
-/// dielectric is stated to be flexible.
 pub(super) fn flexible_technology(
     imported: &ipc::Design,
 ) -> Option<(super::pdk::Technology, Vec<String>)> {
+    use LayerFunction::*;
     let (mut flexible, mut rigid) = (Vec::new(), false);
-    for stackup in &imported.stackups {
-        for layer in &stackup.layers {
-            let dielectric = imported
-                .layer_definitions
-                .iter()
-                .find(|definition| definition.name == layer.layer_ref)
-                .is_some_and(|definition| {
-                    matches!(
-                        definition.layer_function,
-                        LayerFunction::DielBase
-                            | LayerFunction::DielCore
-                            | LayerFunction::DielPreg
-                            | LayerFunction::DielAdhv
-                            | LayerFunction::DielBondPly
-                            | LayerFunction::DielCoverlay
-                    )
-                });
-            let material = layer.material.or_else(|| {
-                layer
-                    .spec_ref
-                    .and_then(|spec| imported.specs.get(&spec))
-                    .and_then(|spec| spec.material)
-            });
-            let Some(material) = material.filter(|_| dielectric) else {
-                continue;
-            };
-            let material = imported.resolve(material);
-            let name = material.to_lowercase();
-            let bonding = ["adhesive", "bond", "coverlay", "cover lay", "acrylic"]
-                .iter()
-                .any(|word| name.contains(word))
-                || imported
-                    .layer_definitions
-                    .iter()
-                    .find(|definition| definition.name == layer.layer_ref)
-                    .is_some_and(|definition| {
-                        matches!(
-                            definition.layer_function,
-                            LayerFunction::DielAdhv
-                                | LayerFunction::DielBondPly
-                                | LayerFunction::DielCoverlay
-                        )
-                    });
-            if bonding {
-                continue;
+    for layer in imported.stackups.iter().flat_map(|s| &s.layers) {
+        let Some(func) = imported
+            .layer_definitions
+            .iter()
+            .find(|d| d.name == layer.layer_ref)
+            .map(|d| d.layer_function)
+            .filter(|f| matches!(f, DielBase | DielCore | DielPreg))
+        else {
+            continue;
+        };
+        let _ = func;
+        let mat = layer.material.or_else(|| {
+            layer
+                .spec_ref
+                .and_then(|s| imported.specs.get(&s))
+                .and_then(|s| s.material)
+        });
+        let Some(mat) = mat else {
+            continue;
+        };
+        let material = imported.resolve(mat);
+        let name = material.to_lowercase();
+        if ["adhesive", "bond", "coverlay", "cover lay", "acrylic"]
+            .iter()
+            .any(|w| name.contains(w))
+        {
+            continue;
+        }
+        if name.contains("polyimide") || name.contains("kapton") {
+            if !flexible.iter().any(|k| k == material) {
+                flexible.push(material.to_owned());
             }
-            if name.contains("polyimide") || name.contains("kapton") {
-                if !flexible.iter().any(|known| known == material) {
-                    flexible.push(material.to_owned());
-                }
-            } else {
-                rigid = true;
-            }
+        } else {
+            rigid = true;
         }
     }
-    let technology = if rigid {
+    let tech = if rigid {
         super::pdk::Technology::RigidFlex
     } else {
         super::pdk::Technology::Flex
     };
-    (!flexible.is_empty()).then_some((technology, flexible))
+    (!flexible.is_empty()).then_some((tech, flexible))
 }
 
 fn collect_physical_stackup(imported: &ipc::Design) -> Result<PhysicalStackup> {
     let stackup = match imported.stackups.as_slice() {
-        [stackup] => stackup,
+        [s] => s,
         [] => bail!("IPC-2581 file carries no physical stackup"),
-        stackups => bail!(
+        ss => bail!(
             "IPC-2581 file carries {} physical stackups; physical-stackup DFM requires exactly one",
-            stackups.len()
+            ss.len()
         ),
     };
-
+    let sname = imported.resolve(stackup.name);
     let mut copper_by_name = HashMap::new();
-    for layer in imported
+    for l in imported
         .layer_definitions
         .iter()
-        .filter(|layer| layers::is_copper(layer.layer_function))
+        .filter(|l| layers::is_copper(l.layer_function))
     {
-        if copper_by_name.insert(layer.name, layer).is_some() {
+        if copper_by_name.insert(l.name, l).is_some() {
             bail!(
                 "IPC-2581 file declares copper layer '{}' more than once",
-                imported.resolve(layer.name)
+                imported.resolve(l.name)
             );
         }
     }
     if copper_by_name.is_empty() {
         bail!("IPC-2581 file declares no copper layers");
     }
-
-    let mut seen = HashSet::new();
-    let mut ordered = Vec::new();
-    let mut physical_layers = Vec::new();
-    let mut copper_ordinal = 0u16;
-    let mut stackup_layers = stackup.layers.iter().collect::<Vec<_>>();
-    if stackup_layers
-        .iter()
-        .all(|layer| layer.layer_number.is_some())
-    {
-        stackup_layers.sort_by_key(|layer| layer.layer_number);
+    let mut sls: Vec<_> = stackup.layers.iter().collect();
+    if sls.iter().all(|l| l.layer_number.is_some()) {
+        sls.sort_by_key(|l| l.layer_number);
     }
-    for stackup_layer in stackup_layers {
-        let copper_index =
-            if let Some(layer) = copper_by_name.get(&stackup_layer.layer_ref).copied() {
-                if !seen.insert(layer.name) {
-                    bail!(
-                        "physical stackup '{}' contains copper layer '{}' more than once",
-                        imported.resolve(stackup.name),
-                        imported.resolve(layer.name)
-                    );
-                }
-                ordered.push(layer);
-                let index = copper_ordinal;
-                copper_ordinal = copper_ordinal
-                    .checked_add(1)
-                    .context("physical stackup has too many copper layers")?;
-                Some(index)
-            } else {
-                None
-            };
-        physical_layers.push(PhysicalStackupLayer {
-            layer_ref: stackup_layer.layer_ref,
-            name: imported.resolve(stackup_layer.layer_ref).to_owned(),
-            thickness_mm: stackup_layer.thickness,
-            copper_index,
-        });
+    let (mut seen, mut ordered, mut physical_layers, mut ordinal) =
+        (HashSet::new(), Vec::new(), Vec::new(), 0u16);
+    for sl in sls {
+        let copper_index = if let Some(&l) = copper_by_name.get(&sl.layer_ref) {
+            if !seen.insert(l.name) {
+                bail!(
+                    "physical stackup '{sname}' contains copper layer '{}' more than once",
+                    imported.resolve(l.name)
+                );
+            }
+            ordered.push(l);
+            let idx = ordinal;
+            ordinal = ordinal
+                .checked_add(1)
+                .context("physical stackup has too many copper layers")?;
+            Some(idx)
+        } else {
+            None
+        };
+        let lname = imported.resolve(sl.layer_ref).to_owned();
+        physical_layers.push((sl.layer_ref, lname, sl.thickness, copper_index));
     }
     if physical_layers.is_empty() {
-        bail!(
-            "physical stackup '{}' contains no layers",
-            imported.resolve(stackup.name)
-        );
+        bail!("physical stackup '{sname}' contains no layers");
     }
-
-    let mut missing = copper_by_name
+    let mut missing: Vec<_> = copper_by_name
         .keys()
-        .filter(|name| !seen.contains(name))
-        .map(|name| imported.resolve(*name))
-        .collect::<Vec<_>>();
+        .filter(|n| !seen.contains(*n))
+        .map(|n| imported.resolve(*n))
+        .collect();
     missing.sort_unstable();
     if !missing.is_empty() {
         bail!(
-            "physical stackup '{}' omits declared copper layer(s): {}",
-            imported.resolve(stackup.name),
+            "physical stackup '{sname}' omits declared copper layer(s): {}",
             missing.join(", ")
         );
     }
-
     let total = ordered.len();
     let copper_weights_oz = ordered
         .iter()
-        .map(|layer| copper_weight_oz(imported, layer.name))
+        .map(|l| copper_weight_oz(imported, l.name))
         .collect();
     let copper_layers = ordered
         .into_iter()
         .enumerate()
-        .map(|(ordinal, layer)| {
-            let side = side_label(layers::ir_side(layer.side))
-                .unwrap_or_else(|| stack_side(ordinal, total));
-            layer_ref(
-                imported.resolve(layer.name),
-                layer.layer_function,
-                Some(side),
-            )
+        .map(|(i, l)| {
+            let side = side_label(layers::ir_side(l.side)).unwrap_or_else(|| stack_side(i, total));
+            layer_ref(imported.resolve(l.name), l.layer_function, Some(side))
         })
         .collect();
     Ok(PhysicalStackup {
-        name: imported.resolve(stackup.name).to_owned(),
-        copper_layers,
+        name: sname.to_owned(),
         copper_weights_oz,
+        copper_layers,
         required: stackup.status == Some(ipc2581::types::StackupStatus::Specified),
         overall_thickness_mm: stackup.overall_thickness,
         layers: physical_layers,
@@ -1193,9 +936,6 @@ pub(super) enum HoleClass {
     Via,
     Pth,
     Npth,
-    /// An unplated hole its source declares a breakaway-tab perforation. It
-    /// is drilled across a routed edge to be broken off, so no rule that
-    /// measures an NPTH on its own selects it.
     MouseBite,
 }
 
@@ -1217,9 +957,6 @@ impl HoleClass {
         }
     }
 
-    /// The class a rule about what surrounds the hole selects it by: next to
-    /// copper or another hole a mouse bite is an unplated drill like any
-    /// other.
     pub fn against_neighbours(self) -> Self {
         match self {
             Self::MouseBite => Self::Npth,
@@ -1228,220 +965,56 @@ impl HoleClass {
     }
 }
 
-#[derive(Debug, Clone)]
-pub(super) struct Hole {
-    pub id: FeatureOccurrenceId,
-    pub class: HoleClass,
-    pub center: Point,
-    pub diameter_mm: f64,
-    pub bbox: BBox,
-    pub layer: LayerRef,
-    /// Inclusive indices in the same order as `Design::copper_layers`. A drill
-    /// layer that declares no span is through-board, as the importer reads it.
-    pub drill_span: DrillSpan,
-    pub provenance: SourceLocator,
-    /// The placement under the design's Step that holds the hole; `None` for
-    /// the Step's own.
-    pub branch: Option<u32>,
-    pub step: Option<Symbol>,
-    pub padstack: Option<Symbol>,
-    pub net: Option<Symbol>,
-    pub source_set_index: u32,
-    pub source_feature_index: u32,
+impl std::ops::Deref for Hole {
+    type Target = DrillMeta;
+    fn deref(&self) -> &DrillMeta {
+        &self.meta
+    }
 }
 
-/// One hole's land on one copper layer, by pool indices.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct HoleLand {
-    pub copper_index: u32,
-    pub land_index: u32,
+impl std::ops::Deref for Slot {
+    type Target = DrillMeta;
+    fn deref(&self) -> &DrillMeta {
+        &self.meta
+    }
 }
 
-/// A routed slot on a drill layer.
-#[derive(Debug, Clone)]
-pub(super) struct Slot {
-    pub id: FeatureOccurrenceId,
-    pub drill_span: DrillSpan,
-    pub plating: PlatingKind,
-    /// The primitive's stated width, when the source provides one.
-    pub nominal_width_mm: Option<f64>,
-    pub outline: ContourSet,
-    pub provenance: SourceLocator,
-    /// As for [`Hole::branch`].
-    pub branch: Option<u32>,
-    pub bbox: BBox,
-    pub layer: LayerRef,
-    pub step: Option<Symbol>,
-    pub padstack: Option<Symbol>,
-    pub net: Option<Symbol>,
-    pub source_set_index: u32,
-    pub source_feature_index: u32,
-}
-
-/// A slot's width, settled at extraction: the stated primitive width when the
-/// source gives one (exact, verified against the materialized outline),
-/// otherwise the outline's narrowest local width.
-#[derive(Debug, Clone)]
-pub(super) struct SlotWidth {
-    pub width: Distance,
-    pub disk: WidthDisk,
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct Land {
-    pub id: LandId,
-    pub bbox: BBox,
-    pub center: Point,
-    /// The land's source copper, before routing and clears, for a land
-    /// whose bounds meet one of the Step's own drilled holes.
-    pub image: Option<ContourSet>,
-    pub step: Option<Symbol>,
-    pub padstack: Symbol,
-    pub primitive_ref: Option<Symbol>,
-    pub net: Option<Symbol>,
-    pub reference_designator: Option<Symbol>,
-    pub pin: Option<Symbol>,
-    pub source_set_index: u32,
-    pub source_feature_index: u32,
-    pub provenance: SourceLocator,
-}
-
-#[derive(Debug)]
-pub(super) struct CopperLayer {
-    pub layer: LayerRef,
-    pub position: super::pdk::LayerPosition,
-    pub copper_weight_oz: Option<f64>,
-    /// The final composed copper of the Step itself. What is measured on one
-    /// image — its width, the ring it leaves a hole, its distance to a line —
-    /// is measured in the design of the Step that paints it.
-    pub image: ContourSet,
-    pub boundary: PreparedRegion,
-    /// Native curves already normalized while preparing this layer. A scene
-    /// draws only the Step itself, so layers carrying placed content cannot
-    /// share this document with it.
-    pub scene_source: Option<ipc::Document>,
-    /// The final copper of the Step's own conductors, and of those it places
-    /// that come within a rule's reach of anything outside their placement.
-    pub conductors: Vec<CopperConductor>,
-    pub conductors_near: BBoxIndex,
-    pub net_shorts: Vec<NetShort>,
-    /// How many pairs of connected conductor pieces the design decides: all
-    /// it places and its own, but for the pairs inside one placement.
-    pub piece_pairs: usize,
-    /// The Step's own source lands, including those fully removed from the
-    /// final copper image. Hole links still require these for annular-ring
-    /// subjects and provenance.
-    pub lands: Vec<Land>,
-}
-
-/// Electrical ownership of one final copper image. Net identity is scoped by
-/// its materialized Step occurrence so repeated boards do not accidentally
-/// share every same-named net. `instance` is `None` for the design's own Step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) enum ConductorId {
-    Net {
-        step: Option<Symbol>,
-        instance: Option<u32>,
-        net: Symbol,
-        /// Component copper at a declared tie stays separate from its net.
-        object: Option<FeatureOccurrenceId>,
-    },
-    Isolated {
-        step: Option<Symbol>,
-        instance: Option<u32>,
-        occurrence: FeatureOccurrenceId,
-    },
-    Auxiliary {
-        step: Option<Symbol>,
-        instance: Option<u32>,
-        source_set_index: u32,
-    },
-    /// An island of netless copper (see [`netless_islands`]), text or
-    /// functional. `occurrence` is its first source feature, which other
-    /// islands may share; `island` tells them apart. `net` is the one net
-    /// it touches, if any.
+pub(super) enum ConductorKind {
+    Net(Symbol, Option<FeatureOccurrenceId>),
+    Isolated(FeatureOccurrenceId),
+    Auxiliary(u32),
     Island {
-        step: Option<Symbol>,
-        instance: Option<u32>,
         occurrence: FeatureOccurrenceId,
         island: u32,
         net: Option<Symbol>,
         text: bool,
     },
-    Unattributed {
-        step: Option<Symbol>,
-        instance: Option<u32>,
-        occurrence: FeatureOccurrenceId,
-        source_set_index: u32,
-        source_feature_index: u32,
-    },
+    Unattributed(FeatureOccurrenceId, u32, u32),
 }
 
 impl ConductorId {
-    pub fn step(self) -> Option<Symbol> {
-        match self {
-            Self::Net { step, .. }
-            | Self::Isolated { step, .. }
-            | Self::Auxiliary { step, .. }
-            | Self::Island { step, .. }
-            | Self::Unattributed { step, .. } => step,
-        }
-    }
-
-    pub fn instance(self) -> Option<u32> {
-        match self {
-            Self::Net { instance, .. }
-            | Self::Isolated { instance, .. }
-            | Self::Auxiliary { instance, .. }
-            | Self::Island { instance, .. }
-            | Self::Unattributed { instance, .. } => instance,
-        }
-    }
-
     pub fn net(self) -> Option<Symbol> {
-        match self {
-            Self::Net { net, .. } => Some(net),
-            Self::Island { net, .. } => net,
-            Self::Isolated { .. } | Self::Auxiliary { .. } | Self::Unattributed { .. } => None,
+        match self.kind {
+            ConductorKind::Net(net, _) => Some(net),
+            ConductorKind::Island { net, .. } => net,
+            _ => None,
         }
     }
 
-    fn is_unattributed(self) -> bool {
-        matches!(self, Self::Unattributed { .. })
+    pub fn is_text(self) -> bool {
+        matches!(self.kind, ConductorKind::Island { text: true, .. })
     }
 
     pub fn electrical(self) -> Self {
-        match self {
-            Self::Net {
-                step,
-                instance,
-                net,
-                ..
-            }
-            | Self::Island {
-                step,
-                instance,
-                net: Some(net),
-                ..
-            } => Self::Net {
-                step,
-                instance,
-                net,
-                object: None,
+        match self.kind {
+            ConductorKind::Net(net, _) | ConductorKind::Island { net: Some(net), .. } => Self {
+                kind: ConductorKind::Net(net, None),
+                ..self
             },
             _ => self,
         }
     }
-}
-
-#[derive(Debug)]
-pub(super) struct CopperConductor {
-    pub id: ConductorId,
-    /// As for [`Hole::branch`].
-    pub branch: Option<u32>,
-    pub image: ContourSet,
-    // Keep conductors compact while sorting/scanning their identities and bounds.
-    pub boundary: OnceLock<Box<PreparedRegion>>,
 }
 
 impl CopperConductor {
@@ -1451,283 +1024,183 @@ impl CopperConductor {
     }
 }
 
-/// Prepare each conductor's boundary and index their bounds for nearby queries.
 pub(super) fn conductor_index(conductors: &[CopperConductor]) -> BBoxIndex {
-    for conductor in conductors {
-        conductor.boundary();
+    for c in conductors {
+        c.boundary();
     }
-    BBoxIndex::new(
-        conductors
-            .iter()
-            .map(|conductor| conductor.image.bbox)
-            .collect(),
-    )
+    BBoxIndex::new(conductors.iter().map(|c| c.image.bbox).collect())
 }
 
-/// Coordinate-rounding slack, independent of copper feature significance.
 pub(super) const NET_SHORT_LOCATION_TOLERANCE_MM: f64 = 0.000002;
 
-#[derive(Debug, Clone)]
-pub(super) struct NetShort {
-    pub nets: [ConductorId; 2],
-    pub location: Point,
-    pub description: String,
-}
-
-#[derive(Debug)]
-pub(super) struct MaskLayer {
-    pub layer: LayerRef,
-    /// The composed image of the Step's own mask openings, and of those it
-    /// places that can shape a web walled from outside their placement.
-    pub image: ContourSet,
-    /// Final openings grouped by their physical source occurrence. A web is
-    /// the complement of these images, so its two walls can have two owners.
-    pub owners: Vec<MaskOwner>,
-}
-
-#[derive(Debug)]
-pub(super) struct MaskOwner {
-    pub step: Option<Symbol>,
-    pub instance_index: Option<u32>,
-    /// As for [`Hole::branch`].
-    pub branch: Option<u32>,
-    pub image: ContourSet,
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct Score {
-    pub start: Point,
-    pub end: Point,
-    pub layer: LayerRef,
-    pub provenance: SourceLocator,
-}
-
-/// A physical profile of the design's own Step. A drilled feature is measured
-/// to the profile of the Step that owns it: a board's holes to the board
-/// edge, a rail's tooling holes to the edge of the array carrying the rail.
-#[derive(Debug, Clone)]
-pub(super) struct BoardOutline {
-    pub name: String,
-    pub kind: LayoutStepKind,
-    /// Finished board material: the filled outer profile minus every cutout.
-    pub region: ContourSet,
-    pub boundary: PreparedRegion,
-    pub bbox: BBox,
-}
-
 impl BoardOutline {
-    /// A product board's own edge, rather than a panel or array carrying it.
     pub fn is_board(&self) -> bool {
         self.kind == LayoutStepKind::Board
     }
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct BoardArray {
-    pub name: String,
-    pub instance_index: u32,
-    pub region: ContourSet,
 }
 
 fn collect_drilled(
     source: Source<'_>,
     stackup: Option<&PhysicalStackup>,
 ) -> Result<(Vec<Hole>, Vec<Slot>, Vec<Blocker>)> {
-    let Source {
-        imported,
-        resolution,
-        ..
-    } = source;
+    let (imported, resolution) = (source.imported, source.resolution);
     let copper_count = imported
         .layer_definitions
         .iter()
-        .filter(|layer| layers::is_copper(layer.layer_function))
+        .filter(|l| layers::is_copper(l.layer_function))
         .count();
     let whole_stack = (0, copper_count.max(1) as u16 - 1);
-    let mut holes = Vec::new();
-    let mut slots = Vec::new();
-    // A feature that cannot be classed or measured could belong to any rule
-    // of its family, so it blocks the family rather than the run.
-    let mut unusable = Vec::new();
-    for (layer_index, source_layer) in
-        imported
-            .layer_definitions
-            .iter()
-            .enumerate()
-            .filter(|(_, layer)| {
-                matches!(
-                    layer.layer_function,
-                    LayerFunction::Drill | LayerFunction::Rout
-                )
-            })
-    {
-        let layer_name = imported.resolve(source_layer.name);
-        let mut document = source
-            .layer(layer_index)
+    let (mut holes, mut slots, mut unusable) = (Vec::new(), Vec::new(), Vec::new());
+    for (li, src_layer) in imported.layer_definitions.iter().enumerate() {
+        if !matches!(
+            src_layer.layer_function,
+            LayerFunction::Drill | LayerFunction::Rout
+        ) {
+            continue;
+        }
+        let layer_name = imported.resolve(src_layer.name);
+        let mut doc = source
+            .layer_of(li, &|_| true)
             .with_context(|| format!("failed to extract drill layer '{layer_name}'"))?;
-        pcb_ir::dialects::ipc::process::expand_feature_placement_groups(&mut document);
-        for feature in document
-            .features
-            .iter()
-            .filter(|feature| feature.is_drill_like())
-        {
-            let placed = source.placed(feature);
-            // What a placed feature lacks already blocks its own Step's design.
+        pcb_ir::dialects::ipc::process::expand_feature_placement_groups(&mut doc);
+        for f in doc.features.iter().filter(|f| f.is_drill_like()) {
+            let placed = source.placed(f);
             let mut block = |pools, reason: String| {
                 if placed.is_none() {
-                    unusable.push(Blocker { pools, reason });
+                    unusable.push((pools, reason));
                 }
             };
-            match feature.kind {
-                FeatureKind::Hole => {
-                    let at = format!(
-                        "drilled hole on layer '{layer_name}' at ({:.6}, {:.6})",
-                        feature.center.x, feature.center.y
+            let make_meta = |bbox| -> Result<DrillMeta> {
+                Ok(DrillMeta {
+                    id: feature_occurrence_id(f)
+                        .context("materialized drilled feature has no occurrence identity")?,
+                    bbox,
+                    layer: layer_ref(layer_name, src_layer.layer_function, None),
+                    drill_span: drill_span(
+                        f.intent.span,
+                        &imported.layer_definitions,
+                        whole_stack,
+                        stackup,
+                    ),
+                    provenance: feature_provenance(source, layer_name, f),
+                    branch: source.branch(placed),
+                    step: f.source_step_ref,
+                    padstack: f.padstack_ref,
+                    net: f.net.or_else(|| doc.feature_set(f).and_then(|s| s.net)),
+                    source_set_index: f.source.set_index,
+                    source_feature_index: f.source.feature_index,
+                })
+            };
+            if f.kind == FeatureKind::Hole {
+                let at = format!(
+                    "drilled hole on layer '{layer_name}' at ({:.6}, {:.6})",
+                    f.center.x, f.center.y
+                );
+                let Some(d) = f
+                    .shape
+                    .and_then(SimpleShape::hole_size)
+                    .filter(|s| *s > 0.0 && s.is_finite())
+                else {
+                    block(
+                        Pools::HOLES,
+                        format!("{at} has no positive finite diameter"),
                     );
-                    let size = feature.shape.and_then(SimpleShape::hole_size);
-                    let Some(diameter_mm) = size.filter(|size| *size > 0.0 && size.is_finite())
-                    else {
-                        block(
-                            Pools::HOLES,
-                            format!("{at} has no positive finite diameter"),
-                        );
-                        continue;
-                    };
-                    let Some(class) = hole_class(feature) else {
-                        block(Pools::HOLES, format!("{at} has unknown plating"));
-                        continue;
-                    };
-                    // Every hole rule measures a disk of the stated diameter,
-                    // which a square hole's corners extend beyond.
-                    if matches!(feature.shape, Some(SimpleShape::Square { .. })) {
-                        block(
-                            Pools::HOLES,
-                            format!("{at} is square, not a circular drill"),
-                        );
-                        continue;
-                    }
-                    holes.push(Hole {
-                        id: feature_occurrence_id(feature)
-                            .context("materialized hole has no occurrence identity")?,
-                        class,
-                        center: feature.center,
-                        diameter_mm,
-                        bbox: BBox::from_point(feature.center).expand(diameter_mm / 2.0),
-                        layer: layer_ref(layer_name, source_layer.layer_function, None),
-                        drill_span: drill_span(
-                            feature.intent.span,
-                            &imported.layer_definitions,
-                            whole_stack,
-                            stackup,
-                        ),
-                        provenance: feature_provenance(source, layer_name, feature),
-                        branch: source.branch(placed),
-                        step: feature.source_step_ref,
-                        padstack: feature.padstack_ref,
-                        net: source_net(&document, feature),
-                        source_set_index: feature.source.set_index,
-                        source_feature_index: feature.source.feature_index,
-                    });
-                }
-                FeatureKind::Slot => {
-                    let contours = document.placed_feature_contours(feature);
-                    let outline = ContourSet::from_filled_contours(&contours, resolution)?;
-                    let at = format!(
-                        "routed slot on layer '{layer_name}' at ({:.6}, {:.6})",
-                        feature.bbox.center().x,
-                        feature.bbox.center().y
+                    continue;
+                };
+                let Some(class) = hole_class(f) else {
+                    block(Pools::HOLES, format!("{at} has unknown plating"));
+                    continue;
+                };
+                if matches!(f.shape, Some(SimpleShape::Square { .. })) {
+                    block(
+                        Pools::HOLES,
+                        format!("{at} is square, not a circular drill"),
                     );
-                    if !matches!(
-                        feature.intent.plating,
-                        PlatingKind::Plated | PlatingKind::NonPlated
-                    ) {
-                        block(Pools::SLOTS, format!("{at} has unknown plating"));
-                        continue;
-                    }
-                    if outline.is_empty() {
-                        block(Pools::SLOTS, format!("{at} has no filled outline"));
-                        continue;
-                    }
-                    slots.push(Slot {
-                        id: feature_occurrence_id(feature)
-                            .context("materialized slot has no occurrence identity")?,
-                        drill_span: drill_span(
-                            feature.intent.span,
-                            &imported.layer_definitions,
-                            whole_stack,
-                            stackup,
-                        ),
-                        plating: feature.intent.plating,
-                        nominal_width_mm: feature
-                            .shape
-                            .and_then(SimpleShape::slot_width)
-                            .filter(|width| *width > 0.0 && width.is_finite()),
-                        outline,
-                        provenance: feature_provenance(source, layer_name, feature),
-                        branch: source.branch(placed),
-                        bbox: feature.bbox,
-                        layer: layer_ref(layer_name, source_layer.layer_function, None),
-                        step: feature.source_step_ref,
-                        padstack: feature.padstack_ref,
-                        net: source_net(&document, feature),
-                        source_set_index: feature.source.set_index,
-                        source_feature_index: feature.source.feature_index,
-                    });
+                    continue;
                 }
-                _ => {}
+                holes.push(Hole {
+                    class,
+                    center: f.center,
+                    diameter_mm: d,
+                    meta: make_meta(BBox::from_point(f.center).expand(d / 2.0))?,
+                });
+            } else if f.kind == FeatureKind::Slot {
+                let outline =
+                    ContourSet::from_filled_contours(&doc.placed_feature_contours(f), resolution)?;
+                let c = f.bbox.center();
+                let at = format!(
+                    "routed slot on layer '{layer_name}' at ({:.6}, {:.6})",
+                    c.x, c.y
+                );
+                if !matches!(
+                    f.intent.plating,
+                    PlatingKind::Plated | PlatingKind::NonPlated
+                ) {
+                    block(Pools::SLOTS, format!("{at} has unknown plating"));
+                    continue;
+                }
+                if outline.is_empty() {
+                    block(Pools::SLOTS, format!("{at} has no filled outline"));
+                    continue;
+                }
+                let nominal_width_mm = f
+                    .shape
+                    .and_then(SimpleShape::slot_width)
+                    .filter(|w| *w > 0.0 && w.is_finite());
+                slots.push(Slot {
+                    plating: f.intent.plating,
+                    nominal_width_mm,
+                    outline,
+                    meta: make_meta(f.bbox)?,
+                });
             }
         }
     }
-    holes.sort_by(|left, right| {
-        left.bbox
-            .min
-            .x
-            .total_cmp(&right.bbox.min.x)
-            .then_with(|| left.center.x.total_cmp(&right.center.x))
-            .then_with(|| left.center.y.total_cmp(&right.center.y))
-            .then_with(|| left.diameter_mm.total_cmp(&right.diameter_mm))
+    let cmp4 = |a: [f64; 4], b: [f64; 4]| {
+        a.into_iter()
+            .zip(b)
+            .find_map(|(x, y)| match x.total_cmp(&y) {
+                std::cmp::Ordering::Equal => None,
+                ord => Some(ord),
+            })
+            .unwrap_or(std::cmp::Ordering::Equal)
+    };
+    holes.sort_by(|a, b| {
+        cmp4(
+            [a.bbox.min.x, a.center.x, a.center.y, a.diameter_mm],
+            [b.bbox.min.x, b.center.x, b.center.y, b.diameter_mm],
+        )
     });
-    slots.sort_by(|left, right| {
-        left.bbox
-            .min
-            .x
-            .total_cmp(&right.bbox.min.x)
-            .then_with(|| left.bbox.min.y.total_cmp(&right.bbox.min.y))
-            .then_with(|| left.bbox.max.x.total_cmp(&right.bbox.max.x))
-            .then_with(|| left.bbox.max.y.total_cmp(&right.bbox.max.y))
+    slots.sort_by(|a, b| {
+        cmp4(
+            [a.bbox.min.x, a.bbox.min.y, a.bbox.max.x, a.bbox.max.y],
+            [b.bbox.min.x, b.bbox.min.y, b.bbox.max.x, b.bbox.max.y],
+        )
     });
     Ok((holes, slots, unusable))
 }
 
 fn collect_slot_widths(slots: &[Slot]) -> Result<Vec<Option<SlotWidth>>> {
-    #[cfg(not(target_family = "wasm"))]
-    let slots = slots.par_iter();
-    #[cfg(target_family = "wasm")]
-    let slots = slots.iter();
-    slots
-        .map(|slot| {
-            if slot.branch.is_some() {
-                return Ok(None);
-            }
-            let at = format!(
-                "routed slot on layer '{}' at ({:.6}, {:.6})",
-                slot.layer.name,
-                slot.bbox.center().x,
-                slot.bbox.center().y,
-            );
-            let disk = min_width_disk(&slot.outline)
-                .with_context(|| at.clone())?
-                .with_context(|| format!("{at} has no measurable outline"))?;
-            let width = slot_width(slot.nominal_width_mm, disk.width).with_context(|| at)?;
-            Ok(Some(SlotWidth { width, disk }))
-        })
-        .collect()
+    par_map(slots, |slot| {
+        if slot.branch.is_some() {
+            return Ok(None);
+        }
+        let at = format!(
+            "routed slot on layer '{}' at ({:.6}, {:.6})",
+            slot.layer.name,
+            slot.bbox.center().x,
+            slot.bbox.center().y
+        );
+        let disk = min_width_disk(&slot.outline)
+            .with_context(|| at.clone())?
+            .with_context(|| format!("{at} has no measurable outline"))?;
+        let width = slot_width(slot.nominal_width_mm, disk.width).with_context(|| at)?;
+        Ok(Some(SlotWidth { width, disk }))
+    })
+    .into_iter()
+    .collect()
 }
 
-/// A slot's width: the stated primitive width when the source gives one,
-/// otherwise the outline's measured minimum width. A stated width is exact,
-/// and the outline must agree with it within the measurement's uncertainty;
-/// a file that states one width and draws another is inconsistent.
 fn slot_width(stated_mm: Option<f64>, measured: Distance) -> Result<Distance> {
     let Some(stated_mm) = stated_mm else {
         return Ok(measured);
@@ -1741,41 +1214,21 @@ fn slot_width(stated_mm: Option<f64>, measured: Distance) -> Result<Distance> {
     Ok(Distance::exact(stated_mm, measured.first, measured.second))
 }
 
-/// Resolve a drill span to an inclusive ordinal range over the copper
-/// stackup. Unknown, through-board, and unresolvable spans widen to `None`;
-/// so does a span that reaches no copper layer at all.
-fn copper_span(span: FeatureSpan, layers: &[ipc2581::types::Layer]) -> Option<(u16, u16)> {
-    let position = |name: Symbol| layers.iter().position(|layer| layer.name == name);
-    let (low, high) = match span {
-        FeatureSpan::Unknown | FeatureSpan::ThroughBoard => return None,
-        FeatureSpan::Layer(layer) => {
-            let index = position(layer)?;
-            (index, index)
-        }
+fn span_bounds<T: Ord + Copy>(
+    span: FeatureSpan,
+    lookup: impl Fn(Symbol) -> Option<T>,
+) -> Option<(T, T)> {
+    match span {
+        FeatureSpan::Layer(l) => lookup(l).map(|i| (i, i)),
         FeatureSpan::FromTo {
-            from: Some(from),
-            to: Some(to),
+            from: Some(a),
+            to: Some(b),
         } => {
-            let from = position(from)?;
-            let to = position(to)?;
-            (from.min(to), from.max(to))
+            let (a, b) = (lookup(a)?, lookup(b)?);
+            Some((a.min(b), a.max(b)))
         }
-        FeatureSpan::FromTo { .. } => return None,
-    };
-    let mut first = None;
-    let mut last = None;
-    let mut ordinal: u16 = 0;
-    for (index, layer) in layers.iter().enumerate() {
-        if !layers::is_copper(layer.layer_function) {
-            continue;
-        }
-        if (low..=high).contains(&index) {
-            first.get_or_insert(ordinal);
-            last = Some(ordinal);
-        }
-        ordinal += 1;
+        _ => None,
     }
-    Some((first?, last?))
 }
 
 fn drill_span(
@@ -1785,13 +1238,30 @@ fn drill_span(
     stackup: Option<&PhysicalStackup>,
 ) -> DrillSpan {
     let resolved = match stackup {
-        Some(stackup) => physical_copper_span(span, stackup),
-        None => copper_span(span, layers),
+        Some(s) => span_bounds(span, |name| {
+            s.layers.iter().find(|l| l.0 == name).and_then(|l| l.3)
+        }),
+        None => span_bounds(span, |name| layers.iter().position(|l| l.name == name)).and_then(
+            |(lo, hi)| {
+                let (mut first, mut last, mut ord) = (None, None, 0u16);
+                for (i, l) in layers.iter().enumerate() {
+                    if !layers::is_copper(l.layer_function) {
+                        continue;
+                    }
+                    if (lo..=hi).contains(&i) {
+                        first.get_or_insert(ord);
+                        last = Some(ord);
+                    }
+                    ord += 1;
+                }
+                Some((first?, last?))
+            },
+        ),
     };
     let (first_copper_index, last_copper_index) = resolved.unwrap_or(whole_stack);
-    let declared_through = matches!(span, FeatureSpan::ThroughBoard)
-        || resolved.is_some_and(|resolved| resolved == whole_stack);
-    let outer = |index: u16| index == whole_stack.0 || index == whole_stack.1;
+    let declared_through =
+        matches!(span, FeatureSpan::ThroughBoard) || resolved == Some(whole_stack);
+    let outer = |i: u16| i == whole_stack.0 || i == whole_stack.1;
     DrillSpan {
         first_copper_index,
         last_copper_index,
@@ -1811,49 +1281,21 @@ fn drill_span(
     }
 }
 
-fn physical_copper_span(span: FeatureSpan, stackup: &PhysicalStackup) -> Option<(u16, u16)> {
-    let copper_index = |name: Symbol| {
-        stackup
-            .layers
-            .iter()
-            .find(|layer| layer.layer_ref == name)
-            .and_then(|layer| layer.copper_index)
-    };
-    match span {
-        FeatureSpan::Layer(layer) => copper_index(layer).map(|index| (index, index)),
-        FeatureSpan::FromTo {
-            from: Some(from),
-            to: Some(to),
-        } => {
-            let from = copper_index(from)?;
-            let to = copper_index(to)?;
-            Some((from.min(to), from.max(to)))
-        }
-        FeatureSpan::Unknown | FeatureSpan::ThroughBoard | FeatureSpan::FromTo { .. } => None,
-    }
-}
-
-fn source_net(document: &ipc::Document, feature: &Feature) -> Option<Symbol> {
-    feature
-        .net
-        .or_else(|| document.feature_set(feature).and_then(|set| set.net))
-}
-
 fn feature_provenance(source: Source<'_>, layer: &str, feature: &Feature) -> SourceLocator {
     let imported = source.imported;
-    let occurrence = feature_occurrence_id(feature)
+    let occ = feature_occurrence_id(feature)
         .expect("materialized DFM feature must retain its occurrence identity");
-    let definition = imported
-        .feature_definition(occurrence.feature)
+    let def = imported
+        .feature_definition(occ.feature)
         .expect("materialized DFM feature must reference its imported definition")
         .source;
     SourceLocator {
         step: feature
             .source_step_ref
-            .map(|step| imported.resolve(step).to_owned()),
+            .map(|s| imported.resolve(s).to_owned()),
         layer: Some(layer.to_owned()),
-        set_index: Some(definition.set_index),
-        feature_index: Some(definition.feature_index),
+        set_index: Some(def.set_index),
+        feature_index: Some(def.feature_index),
         instance_index: source.placed(feature),
     }
 }
@@ -1868,238 +1310,181 @@ fn hole_class(feature: &Feature) -> Option<HoleClass> {
     }
 }
 
-/// A plated hole whose every land is a pad of a pin its package declares
-/// `SURFACE` holds no lead, so a via-sized one is a via. Larger leadless
-/// holes hold fasteners and stay PTHs.
 const LEADLESS_VIA_MAX_DRILL_MM: f64 = 0.5;
 
 fn reclass_leadless_holes(imported: &ipc::Design, holes: &mut [Hole]) {
-    let document = &imported.geometry;
-    let surface_pins = imported
+    let doc = &imported.geometry;
+    let surface_pins: HashSet<_> = imported
         .components
         .iter()
-        .filter_map(|component| {
-            let package = imported.package_definition(component.package?)?;
-            Some((part(imported, component)?, &package.source.pins))
+        .filter_map(|c| {
+            Some((
+                part(imported, c)?,
+                &imported.package_definition(c.package?)?.source.pins,
+            ))
         })
         .flat_map(|((step, part), pins)| {
             pins.iter()
-                .filter(|pin| pin.pin_type == ipc2581::types::PackagePinType::Surface)
-                .map(move |pin| (step, part, pin.number))
+                .filter(|p| p.pin_type == ipc2581::types::PackagePinType::Surface)
+                .map(move |p| (step, part, p.number))
         })
-        .collect::<HashSet<_>>();
-    // Each padstack's copper pads: their centres, and whether each is a
-    // surface pin's.
+        .collect();
     let mut pads = HashMap::<(Option<Symbol>, Symbol), Vec<(Point, bool)>>::new();
-    for feature in &document.features {
-        let Some(padstack) = feature.padstack_ref else {
+    for f in doc.features.iter().filter(|f| {
+        f.kind == FeatureKind::Padstack
+            && f.polarity == Polarity::Dark
+            && f.intent.domain == FeatureDomain::Copper
+    }) {
+        let Some(padstack) = f.padstack_ref else {
             continue;
         };
-        if feature.kind != FeatureKind::Padstack
-            || feature.polarity != Polarity::Dark
-            || feature.intent.domain != FeatureDomain::Copper
-        {
-            continue;
-        }
-        let surface = feature
+        let surface = f
             .pin_refs
-            .slice(&document.pin_refs)
+            .slice(&doc.pin_refs)
             .first()
-            .and_then(|pin| Some((feature.source_step_ref, pin.component_ref?, pin.pin)))
+            .and_then(|p| Some((f.source_step_ref, p.component_ref?, p.pin)))
             .is_some_and(|pin| surface_pins.contains(&pin));
-        pads.entry((feature.source_step_ref, padstack))
+        pads.entry((f.source_step_ref, padstack))
             .or_default()
-            .push((feature.center, surface));
+            .push((f.center, surface));
     }
-    for hole in holes.iter_mut().filter(|hole| {
-        hole.class == HoleClass::Pth
-            && hole.branch.is_none()
-            && hole.diameter_mm <= LEADLESS_VIA_MAX_DRILL_MM
+    for hole in holes.iter_mut().filter(|h| {
+        h.class == HoleClass::Pth
+            && h.branch.is_none()
+            && h.diameter_mm <= LEADLESS_VIA_MAX_DRILL_MM
     }) {
         let mut lands = hole
             .padstack
-            .and_then(|padstack| pads.get(&(hole.step, padstack)))
+            .and_then(|p| pads.get(&(hole.step, p)))
             .into_iter()
             .flatten()
-            .filter(|(center, _)| center.distance_to(hole.center) <= tol::REGION_MM)
+            .filter(|(c, _)| c.distance_to(hole.center) <= tol::REGION_MM)
             .peekable();
-        if lands.peek().is_some() && lands.all(|&(_, surface)| surface) {
+        if lands.peek().is_some() && lands.all(|&(_, s)| s) {
             hole.class = HoleClass::Via;
         }
     }
 }
 
-/// The conductor a copper feature belongs to.
-fn copper_conductor(
-    source: Source<'_>,
-    document: &ipc::Document,
-    feature: &Feature,
-) -> ConductorId {
-    let step = feature.source_step_ref;
-    let instance = source.placed(feature);
-    if let Some(net) = feature.net {
-        let component = component_copper(document, feature);
+fn copper_conductor(source: Source<'_>, document: &ipc::Document, f: &Feature) -> ConductorId {
+    let (step, instance) = (f.source_step_ref, source.placed(f));
+    let kind = if let Some(net) = f.net {
         let at_tie = instance.is_none()
-            && component.is_some()
+            && component_copper(document, f).is_some()
             && source
                 .imported
                 .steps
                 .iter()
-                .filter(|definition| Some(definition.name) == step)
-                .flat_map(|definition| &definition.net_shorts)
-                .any(|(layer, short)| {
-                    Some(*layer) == feature.source_layer_ref
-                        && short.nets.contains(&net)
-                        && feature
-                            .bbox
+                .filter(|d| Some(d.name) == step)
+                .flat_map(|d| &d.net_shorts)
+                .any(|(layer, s)| {
+                    Some(*layer) == f.source_layer_ref
+                        && s.nets.contains(&net)
+                        && f.bbox
                             .expand(
                                 source.resolution.accuracy.max_error_mm()
                                     + NET_SHORT_LOCATION_TOLERANCE_MM,
                             )
-                            .contains_point(Point::new(short.location.x, short.location.y))
+                            .contains_point(Point::new(s.location.x, s.location.y))
                 });
-        return ConductorId::Net {
-            step,
-            instance,
+        ConductorKind::Net(
             net,
-            object: at_tie.then(|| {
-                feature_occurrence_id(feature)
+            at_tie.then(|| {
+                feature_occurrence_id(f)
                     .expect("component copper must retain its occurrence identity")
             }),
-        };
-    }
-    if feature.kind == FeatureKind::Padstack {
-        return ConductorId::Isolated {
-            step,
-            instance,
-            occurrence: feature_occurrence_id(feature)
+        )
+    } else if f.kind == FeatureKind::Padstack {
+        ConductorKind::Isolated(
+            feature_occurrence_id(f)
                 .expect("materialized copper pad must retain its occurrence identity"),
-        };
-    }
-    if feature.is_fiducial()
-        || document
-            .feature_set(feature)
-            .is_some_and(|set| set.copper_balance)
-    {
-        return ConductorId::Auxiliary {
-            step,
-            instance,
-            source_set_index: feature.source.set_index,
-        };
-    }
-    ConductorId::Unattributed {
+        )
+    } else if f.is_fiducial() || document.feature_set(f).is_some_and(|s| s.copper_balance) {
+        ConductorKind::Auxiliary(f.source.set_index)
+    } else {
+        ConductorKind::Unattributed(
+            feature_occurrence_id(f)
+                .expect("materialized copper must retain its occurrence identity"),
+            f.source.set_index,
+            f.source.feature_index,
+        )
+    };
+    ConductorId {
         step,
         instance,
-        occurrence: feature_occurrence_id(feature)
-            .expect("materialized copper must retain its occurrence identity"),
-        source_set_index: feature.source.set_index,
-        source_feature_index: feature.source.feature_index,
+        kind,
     }
 }
 
-/// Standard IPC component membership, not a permission by itself.
 pub(super) fn component_copper(document: &ipc::Document, feature: &Feature) -> Option<Symbol> {
     if feature.kind == FeatureKind::Padstack {
         feature
             .pin_refs
             .slice(&document.pin_refs)
             .first()
-            .and_then(|pin| pin.component_ref)
+            .and_then(|p| p.component_ref)
     } else {
-        document
-            .feature_set(feature)
-            .and_then(|set| set.component_ref)
+        document.feature_set(feature).and_then(|s| s.component_ref)
     }
 }
 
-/// What a placed subject can meet outside its own placement: the Step's own
-/// subjects one by one, and every placement by the bounds of all it holds.
-struct Outside {
-    bounds: Vec<(BBox, Option<u32>)>,
-    near: BBoxIndex,
-}
-
 impl Outside {
-    /// From the bounds of every subject and the placement that holds it.
     fn of(subjects: impl Iterator<Item = (BBox, Option<u32>)>) -> Self {
-        let mut placements = HashMap::<u32, BBox>::new();
-        let mut bounds = Vec::new();
-        for (bbox, branch) in subjects.filter(|(bbox, _)| !bbox.is_empty()) {
+        let (mut placements, mut bounds) = (HashMap::<u32, BBox>::new(), Vec::new());
+        for (bbox, branch) in subjects.filter(|(b, _)| !b.is_empty()) {
             match branch {
-                Some(branch) => {
-                    let held = placements.entry(branch).or_insert(BBox::empty());
-                    *held = held.union(bbox);
+                Some(b) => {
+                    let h = placements.entry(b).or_insert(BBox::empty());
+                    *h = h.union(bbox);
                 }
                 None => bounds.push((bbox, None)),
             }
         }
-        bounds.extend(
-            placements
-                .into_iter()
-                .map(|(branch, held)| (held, Some(branch))),
-        );
+        bounds.extend(placements.into_iter().map(|(b, h)| (h, Some(b))));
         Self {
-            near: BBoxIndex::new(bounds.iter().map(|&(bbox, _)| bbox).collect()),
+            near: BBoxIndex::new(bounds.iter().map(|&(b, _)| b).collect()),
             bounds,
         }
     }
 
-    /// Whether anything outside the placement `branch` comes within
-    /// `reach_mm` of `bounds`.
     fn reaches(&self, bounds: BBox, branch: Option<u32>, reach_mm: f64) -> bool {
         self.near
             .query(bounds.expand(reach_mm))
             .into_iter()
-            .any(|subject| self.bounds[subject].1 != branch)
+            .any(|s| self.bounds[s].1 != branch)
     }
 }
 
-/// The placed conductors a design must hold: those that can enter one of its
-/// measurements.
-///
-/// A design measures a placed conductor only against a subject outside the
-/// conductor's placement, and only when their final images lie within the
-/// rule's limit of each other. An image stays within the accuracy budget of
-/// the features that paint it, since clears only remove copper, and a
-/// drilled feature is its own image. So two subjects within a limit have
-/// feature bounds within that limit and two budgets. A placed conductor
-/// whose features are farther than that from every feature of the Step
-/// itself and from the bounds of every other placement therefore enters no
-/// measurement here, and it changes no other conductor's image, which
-/// composition paints apart. Its own Step's design already holds it.
-///
-/// `document` is normalized for artwork: its features are the painted ones.
 fn carried_conductors(
     source: Source<'_>,
     document: &ipc::Document,
     drilled: &[(BBox, Option<u32>)],
 ) -> HashSet<ConductorId> {
     let mut conductors = HashMap::<ConductorId, BBox>::new();
-    let copper = document.features.iter().map(|feature| {
-        let id = copper_conductor(source, document, feature);
-        if id.instance().is_some() {
-            let bounds = conductors.entry(id).or_insert(BBox::empty());
-            *bounds = bounds.union(feature.bbox);
+    let copper = document.features.iter().map(|f| {
+        let id = copper_conductor(source, document, f);
+        if id.instance.is_some() {
+            let b = conductors.entry(id).or_insert(BBox::empty());
+            *b = b.union(f.bbox);
         }
-        (feature.bbox, source.branch(id.instance()))
+        (f.bbox, source.branch(id.instance))
     });
     let outside = Outside::of(copper.chain(drilled.iter().copied()));
-    let reach_mm = source.conductor_reach_mm();
+    let reach_mm = source.reach(source.conductor_limit_mm);
     conductors
         .into_iter()
-        .filter(|&(id, bounds)| outside.reaches(bounds, source.branch(id.instance()), reach_mm))
+        .filter(|&(id, b)| outside.reaches(b, source.branch(id.instance), reach_mm))
         .map(|(id, _)| id)
         .collect()
 }
 
-/// Lower normalized copper or soldermask with its source ownership intact.
 fn lower_attributed_artwork<Owner: Clone>(
     document: &ipc::Document,
     role: LayerRole,
     owner: &dyn Fn(&ipc::Document, &Feature) -> Owner,
 ) -> Result<artwork::Document<LayerFunction, Option<Owner>>> {
     pcb_ir::dialects::ipc::validate_artwork_ready(document)
-        .map_err(|error| anyhow::anyhow!("layer is not artwork-ready: {error}"))?;
+        .map_err(|e| anyhow::anyhow!("layer is not artwork-ready: {e}"))?;
     let layer = document
         .layers
         .first()
@@ -2117,7 +1502,7 @@ fn lower_attributed_artwork<Owner: Clone>(
         0,
         header,
         &ArtworkTarget::default(),
-        &|document, feature| Some(owner(document, feature)),
+        &|doc, feat| Some(owner(doc, feat)),
     ))
 }
 
@@ -2133,271 +1518,246 @@ fn conductor_order(
     u32,
     Option<FeatureOccurrenceId>,
 ) {
-    let (kind, net, set_index, feature_index, occurrence) = match id {
-        ConductorId::Net { net, object, .. } => (0, imported.resolve(net), 0, 0, object),
-        ConductorId::Isolated { occurrence, .. } => {
-            let source = imported
-                .feature_definition(occurrence.feature)
-                .expect("isolated pad must reference its imported definition")
-                .source;
-            (
-                1,
-                "",
-                source.set_index,
-                source.feature_index,
-                Some(occurrence),
-            )
-        }
-        ConductorId::Auxiliary {
-            source_set_index, ..
-        } => (2, "", source_set_index, 0, None),
-        ConductorId::Island { occurrence, .. } => {
-            let source = imported
-                .feature_definition(occurrence.feature)
-                .expect("an island must reference its imported definition")
-                .source;
-            (
-                3,
-                "",
-                source.set_index,
-                source.feature_index,
-                Some(occurrence),
-            )
-        }
-        ConductorId::Unattributed {
-            source_set_index,
-            source_feature_index,
-            ..
-        } => (4, "", source_set_index, source_feature_index, None),
+    let def = |occ: FeatureOccurrenceId| {
+        imported
+            .feature_definition(occ.feature)
+            .expect("conductor must reference its imported definition")
+            .source
     };
-    let step = id.step().map_or("", |step| imported.resolve(step));
+    let (kind, net, si, fi, occ) = match id.kind {
+        ConductorKind::Net(net, obj) => (0, imported.resolve(net), 0, 0, obj),
+        ConductorKind::Isolated(occ) => {
+            let s = def(occ);
+            (1, "", s.set_index, s.feature_index, Some(occ))
+        }
+        ConductorKind::Auxiliary(si) => (2, "", si, 0, None),
+        ConductorKind::Island { occurrence, .. } => {
+            let s = def(occurrence);
+            (3, "", s.set_index, s.feature_index, Some(occurrence))
+        }
+        ConductorKind::Unattributed(_, si, fi) => (4, "", si, fi, None),
+    };
     (
         kind,
-        step,
-        id.instance(),
+        id.step.map_or("", |s| imported.resolve(s)),
+        id.instance,
         net,
-        set_index,
-        feature_index,
-        occurrence,
+        si,
+        fi,
+        occ,
     )
+}
+
+fn collect_copper_layer(
+    source: Source<'_>,
+    (ordinal, total): (usize, usize),
+    li: usize,
+    layer: &ipc2581::types::Layer,
+    drilled: &[(BBox, Option<u32>)],
+    land_drilled: &[BBox],
+    net_shorts: &HashMap<Symbol, Vec<NetShort>>,
+) -> Result<(CopperLayer, Vec<Blocker>)> {
+    let imported = source.imported;
+    let name = imported.resolve(layer.name);
+    let mut doc = source
+        .layer_within(li, source.reach(source.conductor_limit_mm), drilled)
+        .with_context(|| format!("failed to extract IPC-2581 copper layer '{name}'"))?;
+    pcb_ir::dialects::ipc::process::expand_feature_placement_groups(&mut doc);
+    let own_drilled = BBoxIndex::new(land_drilled.to_vec());
+    let mut lands = Vec::new();
+    for f in &doc.features {
+        if f.kind != FeatureKind::Padstack
+            || f.polarity != Polarity::Dark
+            || f.intent.domain != FeatureDomain::Copper
+            || source.placed(f).is_some()
+        {
+            continue;
+        }
+        let Some(padstack) = f.padstack_ref else {
+            continue;
+        };
+        let pin_ref = f.pin_refs.slice(&doc.pin_refs).first();
+        let image = (!own_drilled.query(f.bbox).is_empty())
+            .then(|| {
+                ContourSet::from_painted_paths(
+                    &doc.arena,
+                    f.paths.slice(&doc.arena.paths),
+                    source.resolution,
+                )
+            })
+            .transpose()?;
+        lands.push(Land {
+            id: LandId(
+                feature_occurrence_id(f).context("materialized land has no occurrence identity")?,
+            ),
+            bbox: f.bbox,
+            center: f.center,
+            image,
+            step: f.source_step_ref,
+            padstack,
+            primitive_ref: f.primitive_ref.and_then(|p| p.id()),
+            net: f.net,
+            reference_designator: pin_ref.and_then(|p| p.component_ref),
+            pin: pin_ref.map(|p| p.pin),
+            source_set_index: f.source.set_index,
+            source_feature_index: f.source.feature_index,
+            provenance: feature_provenance(source, name, f),
+        });
+    }
+    pcb_ir::dialects::ipc::process::normalize_for_artwork(&mut doc, source.resolution)?;
+    let carried = carried_conductors(source, &doc, drilled);
+    let net_shorts = net_shorts.get(&layer.name).cloned().unwrap_or_default();
+    let artwork = lower_attributed_artwork(&doc, LayerRole::Copper, &|d, f| {
+        copper_conductor(source, d, f)
+    })?;
+    let (mut images, diags) = artwork::compose_owner_regions(
+        &artwork,
+        |o| o.filter(|id| id.instance.is_none() || carried.contains(id)),
+        source.resolution,
+    )?;
+    let blockers = if !net_shorts.is_empty() && !diags.is_empty() {
+        vec![(
+            Pools::CONDUCTOR_OWNERSHIP,
+            format!("NetShort copper artwork has unresolved geometry: {diags:?}"),
+        )]
+    } else {
+        Vec::new()
+    };
+    let owners = images.pop().context("missing copper image")?;
+    let conductors: Vec<_> = owners
+        .into_iter()
+        .map(|(id, image)| CopperConductor {
+            id,
+            branch: source.branch(id.instance),
+            image,
+            boundary: OnceLock::new(),
+        })
+        .collect();
+    par_map(&conductors, |c| {
+        if c.id.instance.is_none() {
+            c.boundary();
+        }
+    });
+    let own_imgs = conductors
+        .iter()
+        .filter(|c| c.id.instance.is_none())
+        .map(|c| (&c.image, c.boundary()));
+    let (image, boundary) = ContourSet::union_partitioned(source.resolution, own_imgs)?;
+    let mut conductors = copper_islands(source, conductors, drilled)?;
+    conductors.sort_by_key(|c| conductor_order(imported, c.id));
+    let side = side_label(layers::ir_side(layer.side)).unwrap_or(stack_side(ordinal, total));
+    let layer = CopperLayer {
+        layer: layer_ref(name, layer.layer_function, Some(side)),
+        position: if side == "inner" {
+            super::pdk::LayerPosition::Inner
+        } else {
+            super::pdk::LayerPosition::Outer
+        },
+        copper_weight_oz: copper_weight_oz(imported, layer.name),
+        image,
+        boundary,
+        scene_source: doc
+            .features
+            .iter()
+            .all(|f| source.placed(f).is_none())
+            .then_some(doc),
+        conductors_near: conductor_index(&conductors),
+        conductors,
+        net_shorts,
+        piece_pairs: 0,
+        lands,
+    };
+    Ok((layer, blockers))
 }
 
 fn collect_copper_layers(
     source: Source<'_>,
     stackup: Option<&PhysicalStackup>,
     drilled: &[(BBox, Option<u32>)],
+    land_drilled: &[BBox],
     net_shorts: &HashMap<Symbol, Vec<NetShort>>,
 ) -> Result<(Vec<CopperLayer>, Vec<Blocker>)> {
     let imported = source.imported;
-    let mut copper_layers = imported
+    let mut copper_layers: Vec<_> = imported
         .layer_definitions
         .iter()
         .enumerate()
-        .filter(|(_, layer)| layers::is_copper(layer.layer_function))
-        .collect::<Vec<_>>();
+        .filter(|(_, l)| layers::is_copper(l.layer_function))
+        .collect();
     if let Some(stackup) = stackup {
-        copper_layers.sort_by_key(|(_, layer)| {
+        copper_layers.sort_by_key(|(_, l)| {
             stackup
                 .copper_layers
                 .iter()
-                .position(|physical| physical.name == imported.resolve(layer.name))
+                .position(|p| p.name == imported.resolve(l.name))
                 .expect("validated stackup includes every copper layer")
         });
     }
     let total = copper_layers.len();
-    #[cfg(not(target_family = "wasm"))]
-    let copper_layers = copper_layers.into_par_iter();
-    #[cfg(target_family = "wasm")]
-    let copper_layers = copper_layers.into_iter();
-    let (copper_layers, blockers): (Vec<_>, Vec<_>) = copper_layers
-        .enumerate()
-        .map(|(ordinal, (layer_index, layer))| {
-            let name = imported.resolve(layer.name);
-            let mut document = source
-                .layer_within(layer_index, source.conductor_reach_mm(), drilled)
-                .with_context(|| format!("failed to extract IPC-2581 copper layer '{name}'"))?;
-            pcb_ir::dialects::ipc::process::expand_feature_placement_groups(&mut document);
-            let own_drilled = BBoxIndex::new(
-                drilled
-                    .iter()
-                    .filter(|(_, branch)| branch.is_none())
-                    .map(|(bbox, _)| *bbox)
-                    .collect(),
-            );
-            let mut lands = Vec::new();
-            for feature in document.features.iter().filter(|feature| {
-                feature.kind == FeatureKind::Padstack
-                    && feature.polarity == Polarity::Dark
-                    && feature.intent.domain == FeatureDomain::Copper
-                    && source.placed(feature).is_none()
-            }) {
-                let Some(padstack) = feature.padstack_ref else {
-                    continue;
-                };
-                let pin_ref = feature.pin_refs.slice(&document.pin_refs).first();
-                lands.push(Land {
-                    id: LandId(
-                        feature_occurrence_id(feature)
-                            .context("materialized land has no occurrence identity")?,
-                    ),
-                    bbox: feature.bbox,
-                    center: feature.center,
-                    image: (!own_drilled.query(feature.bbox).is_empty())
-                        .then(|| {
-                            ContourSet::from_painted_paths(
-                                &document.arena,
-                                feature.paths.slice(&document.arena.paths),
-                                source.resolution,
-                            )
-                        })
-                        .transpose()?,
-                    step: feature.source_step_ref,
-                    padstack,
-                    primitive_ref: feature.primitive_ref.and_then(|primitive| primitive.id()),
-                    net: feature.net,
-                    reference_designator: pin_ref.and_then(|pin| pin.component_ref),
-                    pin: pin_ref.map(|pin| pin.pin),
-                    source_set_index: feature.source.set_index,
-                    source_feature_index: feature.source.feature_index,
-                    provenance: feature_provenance(source, name, feature),
-                });
-            }
-            pcb_ir::dialects::ipc::process::normalize_for_artwork(
-                &mut document,
-                source.resolution,
-            )?;
-            let carried = carried_conductors(source, &document, drilled);
-            let net_shorts = net_shorts.get(&layer.name).cloned().unwrap_or_default();
-            let artwork =
-                lower_attributed_artwork(&document, LayerRole::Copper, &|document, feature| {
-                    copper_conductor(source, document, feature)
-                })?;
-            let held = |owner: &Option<ConductorId>| {
-                owner.filter(|id| id.instance().is_none() || carried.contains(id))
-            };
-            let (mut images, diagnostics) =
-                artwork::compose_owner_regions(&artwork, held, source.resolution)?;
-            let blockers = if !net_shorts.is_empty() && !diagnostics.is_empty() {
-                vec![Blocker {
-                    pools: Pools::CONDUCTOR_OWNERSHIP,
-                    reason: format!(
-                        "NetShort copper artwork has unresolved geometry: {diagnostics:?}"
-                    ),
-                }]
-            } else {
-                Vec::new()
-            };
-            let owners = images.pop().context("missing copper image")?;
-            let conductors = owners
-                .into_iter()
-                .map(|(id, image)| CopperConductor {
-                    id,
-                    branch: source.branch(id.instance()),
-                    image,
-                    boundary: OnceLock::new(),
-                })
-                .collect::<Vec<_>>();
-            let (image, boundary) = ContourSet::union_partitioned(
-                source.resolution,
-                conductors
-                    .iter()
-                    .filter(|c| c.id.instance().is_none())
-                    .map(|c| (&c.image, c.boundary())),
-            )?;
-            let mut conductors = copper_islands(source, conductors, drilled)?;
-            conductors.sort_by_key(|conductor| conductor_order(imported, conductor.id));
-            // The file's side attribute is authoritative; the stackup
-            // position is the fallback for files that omit it.
-            let side =
-                side_label(layers::ir_side(layer.side)).unwrap_or(stack_side(ordinal, total));
-            Ok((
-                CopperLayer {
-                    layer: layer_ref(name, layer.layer_function, Some(side)),
-                    position: if side == "inner" {
-                        super::pdk::LayerPosition::Inner
-                    } else {
-                        super::pdk::LayerPosition::Outer
-                    },
-                    copper_weight_oz: copper_weight_oz(imported, layer.name),
-                    image,
-                    boundary,
-                    scene_source: document
-                        .features
-                        .iter()
-                        .all(|feature| source.placed(feature).is_none())
-                        .then_some(document),
-                    conductors_near: conductor_index(&conductors),
-                    conductors,
-                    net_shorts,
-                    piece_pairs: 0,
-                    lands,
-                },
-                blockers,
-            ))
-        })
-        .collect::<Result<Vec<_>>>()?
-        .into_iter()
-        .unzip();
-    Ok((copper_layers, blockers.into_iter().flatten().collect()))
+    let (layers, blockers): (Vec<_>, Vec<_>) = par_into_map(
+        copper_layers.into_iter().enumerate().collect(),
+        |(ord, (li, l))| {
+            collect_copper_layer(
+                source,
+                (ord, total),
+                li,
+                l,
+                drilled,
+                land_drilled,
+                net_shorts,
+            )
+        },
+    )
+    .into_iter()
+    .collect::<Result<Vec<_>>>()?
+    .into_iter()
+    .unzip();
+    Ok((layers, blockers.into_iter().flatten().collect()))
 }
 
-/// Unpopulated parts with no net on any of their copper, by Step. Their
-/// copper connects nothing, so it is artwork, declared as plainly as text.
 fn artwork_parts(imported: &ipc::Design) -> HashSet<(Option<Symbol>, Symbol)> {
-    let document = &imported.geometry;
-    let netted = document
+    let doc = &imported.geometry;
+    let netted: HashSet<_> = doc
         .features
         .iter()
-        .filter(|feature| feature.net.is_some() && feature.intent.domain == FeatureDomain::Copper)
-        .filter_map(|feature| {
-            Some((
-                feature.source_step_ref,
-                component_copper(document, feature)?,
-            ))
-        })
-        .collect::<HashSet<_>>();
+        .filter(|f| f.net.is_some() && f.intent.domain == FeatureDomain::Copper)
+        .filter_map(|f| Some((f.source_step_ref, component_copper(doc, f)?)))
+        .collect();
     imported
         .components
         .iter()
-        .filter(|component| component.population == Population::DoNotPopulate)
-        .filter_map(|component| part(imported, component))
-        .filter(|part| !netted.contains(part))
+        .filter(|c| c.population == Population::DoNotPopulate)
+        .filter_map(|c| part(imported, c))
+        .filter(|p| !netted.contains(p))
         .collect()
 }
 
-/// A component's Step and designator, as copper features name it.
-fn part(
-    imported: &ipc::Design,
-    component: &ipc::ComponentDefinition,
-) -> Option<(Option<Symbol>, Symbol)> {
-    let step = imported.geometry.layout.steps[component.step as usize].source_step_ref;
-    Some((Some(step), component.source.ref_des?))
+fn part(imported: &ipc::Design, c: &ipc::ComponentDefinition) -> Option<(Option<Symbol>, Symbol)> {
+    Some((
+        Some(imported.geometry.layout.steps[c.step as usize].source_step_ref),
+        c.source.ref_des?,
+    ))
 }
 
-/// Whether the source declares netless copper to be text: `TEXT` usage, or
-/// copper of an [`artwork_parts`] part. A bare graphic states no intent.
 fn declared_text(
     imported: &ipc::Design,
     artwork: &HashSet<(Option<Symbol>, Symbol)>,
     id: ConductorId,
 ) -> bool {
-    let (ConductorId::Unattributed { occurrence, .. } | ConductorId::Isolated { occurrence, .. }) =
-        id
-    else {
+    let (ConductorKind::Unattributed(occ, ..) | ConductorKind::Isolated(occ)) = id.kind else {
         return false;
     };
-    let Some(feature) = imported.feature_definition(occurrence.feature) else {
+    let Some(f) = imported.feature_definition(occ.feature) else {
         return false;
     };
     imported
         .geometry
-        .feature_set(feature)
-        .is_some_and(|set| set.geometry_usage == Some(ipc2581::types::GeometryUsage::Text))
-        || component_copper(&imported.geometry, feature)
-            .is_some_and(|part| artwork.contains(&(feature.source_step_ref, part)))
+        .feature_set(f)
+        .is_some_and(|s| s.geometry_usage == Some(ipc2581::types::GeometryUsage::Text))
+        || component_copper(&imported.geometry, f)
+            .is_some_and(|p| artwork.contains(&(f.source_step_ref, p)))
 }
 
-/// Text islands first, then functional ones from the remaining netless copper.
 fn copper_islands(
     source: Source<'_>,
     conductors: Vec<CopperConductor>,
@@ -2407,18 +1767,11 @@ fn copper_islands(
     let conductors = netless_islands(source, conductors, drilled, true, |id| {
         declared_text(source.imported, &artwork, id)
     })?;
-    netless_islands(
-        source,
-        conductors,
-        drilled,
-        false,
-        ConductorId::is_unattributed,
-    )
+    netless_islands(source, conductors, drilled, false, |id| {
+        matches!(id.kind, ConductorKind::Unattributed(..))
+    })
 }
 
-/// Make each island of the Step's own netless copper that `select` picks,
-/// touching no drill and at most one net, one [`ConductorId::Island`]
-/// conductor, which joins the net it touches.
 fn netless_islands(
     source: Source<'_>,
     conductors: Vec<CopperConductor>,
@@ -2428,57 +1781,52 @@ fn netless_islands(
 ) -> Result<Vec<CopperConductor>> {
     let (netless, mut others): (Vec<_>, Vec<_>) = conductors
         .into_iter()
-        .partition(|conductor| conductor.id.instance().is_none() && select(conductor.id));
+        .partition(|c| c.id.instance.is_none() && select(c.id));
     if netless.is_empty() {
         return Ok(others);
     }
     let mut union = PaintComposer::new(source.resolution);
-    for conductor in &netless {
-        union.push(Polarity::Dark, conductor.image.clone());
+    for c in &netless {
+        union.push(Polarity::Dark, c.image.clone());
     }
-    let union = union.finish()?;
+    let islands = union.finish()?.connected_components();
     let near = conductor_index(&others);
-    let drills = BBoxIndex::new(drilled.iter().map(|(bbox, _)| *bbox).collect());
-    let mut members = Vec::new();
-    let islands = union.connected_components();
+    let drills = BBoxIndex::new(drilled.iter().map(|(b, _)| *b).collect());
+    let mut members = Vec::with_capacity(islands.len());
     for island in &islands {
         let boundary = island.prepare_query();
-        let touches = |image: &ContourSet, image_boundary: &PreparedRegion| {
-            region_clearance_within(island, &boundary, image, image_boundary, tol::REGION_MM)
-                .is_some_and(|distance| {
-                    distance.mm <= island.uncertainty_mm + image.uncertainty_mm + tol::REGION_MM
-                })
-        };
-        let drilled = drills.query(island.bbox).into_iter().any(|index| {
-            island
-                .intersection(&ContourSet::rectangle(drilled[index].0, source.resolution))
-                .is_ok_and(|inside| !inside.is_empty())
+        let has_drill = drills.query(island.bbox).into_iter().any(|i| {
+            let rect = ContourSet::rectangle(drilled[i].0, source.resolution);
+            island.intersection(&rect).is_ok_and(|x| !x.is_empty())
         });
         let mut touched = Vec::new();
-        for index in near.query(island.bbox.expand(tol::REGION_MM)) {
-            let id = others[index].id.electrical();
-            if !touched.contains(&id) && touches(&others[index].image, others[index].boundary()) {
+        for i in near.query(island.bbox.expand(tol::REGION_MM)) {
+            let o = &others[i];
+            let id = o.id.electrical();
+            if touched.contains(&id) {
+                continue;
+            }
+            let max_d = island.uncertainty_mm + o.image.uncertainty_mm + tol::REGION_MM;
+            if region_clearance_within(island, &boundary, &o.image, o.boundary(), tol::REGION_MM)
+                .is_some_and(|d| d.mm <= max_d)
+            {
                 touched.push(id);
             }
         }
         let mut owned = Vec::new();
-        for (index, conductor) in netless.iter().enumerate() {
-            if conductor.image.bbox.intersects(island.bbox)
-                && !island.intersection(&conductor.image)?.is_empty()
-            {
-                owned.push(index);
+        for (i, c) in netless.iter().enumerate() {
+            if c.image.bbox.intersects(island.bbox) && !island.intersection(&c.image)?.is_empty() {
+                owned.push(i);
             }
         }
-        // The net the island joins: `Some(None)` for none, `None` when it
-        // cannot be an island.
-        let net = match (drilled, &touched[..]) {
+        let net = match (has_drill, &touched[..]) {
             (false, []) => Some(None),
             (
                 false,
                 [
-                    ConductorId::Net {
+                    ConductorId {
                         instance: None,
-                        net,
+                        kind: ConductorKind::Net(net, _),
                         ..
                     },
                 ],
@@ -2487,55 +1835,49 @@ fn netless_islands(
         };
         members.push((net, owned));
     }
-    // A feature joins islands only if every island it shares, transitively,
-    // is one.
-    let mut blocked = members
-        .iter()
-        .map(|(net, _)| net.is_none())
-        .collect::<Vec<_>>();
+    let mut blocked: Vec<_> = members.iter().map(|(net, _)| net.is_none()).collect();
     let mut tainted = vec![false; netless.len()];
-    loop {
+    while {
         let mut changed = false;
-        for ((_, owned), blocked) in members.iter().zip(&mut blocked) {
-            if *blocked {
-                for &index in owned {
-                    changed |= !std::mem::replace(&mut tainted[index], true);
+        for ((_, owned), b) in members.iter().zip(&mut blocked) {
+            if *b {
+                for &i in owned {
+                    changed |= !std::mem::replace(&mut tainted[i], true);
                 }
-            } else if owned.iter().any(|&index| tainted[index]) {
-                *blocked = true;
+            } else if owned.iter().any(|&i| tainted[i]) {
+                *b = true;
                 changed = true;
             }
         }
-        if !changed {
-            break;
-        }
-    }
-    let mut claimed = vec![false; netless.len()];
-    let mut merged = Vec::new();
+        changed
+    } {}
+    let (mut claimed, mut merged) = (vec![false; netless.len()], Vec::new());
     for (((net, owned), island), blocked) in members.into_iter().zip(islands).zip(blocked) {
         let Some(net) = net.filter(|_| !blocked && !owned.is_empty()) else {
             continue;
         };
         let occurrence = owned
             .iter()
-            .filter_map(|&index| match netless[index].id {
-                ConductorId::Unattributed { occurrence, .. }
-                | ConductorId::Isolated { occurrence, .. } => Some(occurrence),
+            .filter_map(|&i| match netless[i].id.kind {
+                ConductorKind::Unattributed(occ, ..) | ConductorKind::Isolated(occ) => Some(occ),
                 _ => None,
             })
             .min()
             .expect("netless copper is unattributed or isolated");
-        for &index in &owned {
-            claimed[index] = true;
+        for &i in &owned {
+            claimed[i] = true;
         }
+        let kind = ConductorKind::Island {
+            occurrence,
+            island: merged.len() as u32,
+            net,
+            text,
+        };
         merged.push(CopperConductor {
-            id: ConductorId::Island {
-                step: netless[owned[0]].id.step(),
+            id: ConductorId {
+                step: netless[owned[0]].id.step,
                 instance: None,
-                occurrence,
-                island: merged.len() as u32,
-                net,
-                text,
+                kind,
             },
             branch: None,
             image: island,
@@ -2546,42 +1888,37 @@ fn netless_islands(
         netless
             .into_iter()
             .zip(claimed)
-            .filter(|(_, claimed)| !claimed)
-            .map(|(conductor, _)| conductor),
+            .filter_map(|(c, cl)| (!cl).then_some(c)),
     );
     others.extend(merged);
     Ok(others)
 }
 
-/// Declarations are evaluated once in their own Step frame. Parent frames
-/// already exclude comparisons internal to one placed branch, so a tie
-/// never grants permission to another occurrence's same-named nets.
 fn collect_net_shorts(source: Source<'_>, step: u32) -> Result<HashMap<Symbol, Vec<NetShort>>> {
-    let name = source.imported.geometry.layout.steps[step as usize].source_step_ref;
-    let definition = source
-        .imported
+    let imported = source.imported;
+    let name = imported.geometry.layout.steps[step as usize].source_step_ref;
+    let def = imported
         .steps
         .iter()
-        .find(|step| step.name == name)
+        .find(|s| s.name == name)
         .context("missing NetShort Step definition")?;
     let mut shorts = HashMap::<_, Vec<_>>::new();
-    for (containing_layer, short) in &definition.net_shorts {
+    for (containing_layer, short) in &def.net_shorts {
         let description = format!(
             "NetShort{} for nets [{}] at ({}, {}) in Step '{}' on layer '{}'",
-            short.id.map_or_else(String::new, |id| format!(
-                " '{}'",
-                source.imported.resolve(id)
-            )),
+            short
+                .id
+                .map_or_else(String::new, |id| format!(" '{}'", imported.resolve(id))),
             short
                 .nets
                 .iter()
-                .map(|net| source.imported.resolve(*net))
+                .map(|n| imported.resolve(*n))
                 .collect::<Vec<_>>()
                 .join(", "),
             short.location.x,
             short.location.y,
-            source.imported.resolve(name),
-            source.imported.resolve(*containing_layer),
+            imported.resolve(name),
+            imported.resolve(*containing_layer),
         );
         let [first, second] = short.nets.as_slice() else {
             bail!("{description}: expected two NetRefs");
@@ -2589,20 +1926,16 @@ fn collect_net_shorts(source: Source<'_>, step: u32) -> Result<HashMap<Symbol, V
         if first == second || short.layers.as_slice() != [*containing_layer] {
             bail!("{description}: expected distinct nets and the containing copper layer only");
         }
-        source
-            .imported
+        imported
             .layer_definitions
             .iter()
-            .find(|layer| {
-                layer.name == *containing_layer && layers::is_copper(layer.layer_function)
-            })
+            .find(|l| l.name == *containing_layer && layers::is_copper(l.layer_function))
             .with_context(|| format!("{description}: missing or non-copper layer"))?;
         shorts.entry(*containing_layer).or_default().push(NetShort {
-            nets: [first, second].map(|net| ConductorId::Net {
+            nets: [first, second].map(|&net| ConductorId {
                 step: Some(name),
                 instance: None,
-                net: *net,
-                object: None,
+                kind: ConductorKind::Net(net, None),
             }),
             location: Point::new(short.location.x, short.location.y),
             description,
@@ -2611,114 +1944,77 @@ fn collect_net_shorts(source: Source<'_>, step: u32) -> Result<HashMap<Symbol, V
     Ok(shorts)
 }
 
-/// Count the pairs of connected conductor pieces each design decides on each
-/// copper layer. A regular region has one outer ring for each piece. A
-/// placement decides the pairs inside it in its own Step's design, which is
-/// also where its conductors are all composed and their pieces counted.
 fn count_piece_pairs(designs: &mut [Design<'_>], placed: &[Vec<usize>]) {
     type Pieces = (u64, u64);
-    let add = |(count, squares): Pieces, (more, more_squares): Pieces| {
-        (count + more, squares + more_squares)
-    };
-    let pairs = |(count, squares): Pieces| (count * count - squares) / 2;
-    // Each design's own pieces on each layer, and the sum of their squares
-    // over its conductors: pieces of one conductor are no pair.
-    let own = designs
+    let add = |(c, sq): Pieces, (mc, msq): Pieces| (c + mc, sq + msq);
+    let pairs = |(c, sq): Pieces| (c * c - sq) / 2;
+    let own: Vec<Vec<Pieces>> = designs
         .iter()
-        .map(|design| {
-            (design.copper_layers.iter())
+        .map(|d| {
+            d.copper_layers
+                .iter()
                 .map(|layer| {
                     let mut counts = HashMap::<ConductorId, u64>::new();
-                    for conductor in layer
-                        .conductors
-                        .iter()
-                        .filter(|conductor| conductor.branch.is_none())
-                    {
-                        *counts.entry(conductor.id.electrical()).or_default() += conductor
-                            .image
-                            .rings
-                            .iter()
-                            .filter(|ring| ring_signed_area(ring) > 0.0)
-                            .count()
-                            as u64;
+                    for c in layer.conductors.iter().filter(|c| c.branch.is_none()) {
+                        *counts.entry(c.id.electrical()).or_default() +=
+                            c.image
+                                .rings
+                                .iter()
+                                .filter(|r| ring_signed_area(r) > 0.0)
+                                .count() as u64;
                     }
                     counts
                         .into_values()
-                        .fold((0, 0), |pieces, count| add(pieces, (count, count * count)))
+                        .fold((0, 0), |acc, n| add(acc, (n, n * n)))
                 })
-                .collect::<Vec<Pieces>>()
+                .collect()
         })
-        .collect::<Vec<_>>();
-    fn held(design: usize, layer: usize, own: &[Vec<(u64, u64)>], placed: &[Vec<usize>]) -> Pieces {
-        let pieces = own[design].get(layer).copied().unwrap_or_default();
-        placed[design]
-            .iter()
-            .fold(pieces, |(count, squares), &step| {
-                let (more, more_squares) = held(step, layer, own, placed);
-                (count + more, squares + more_squares)
-            })
+        .collect();
+    fn held(design: usize, layer: usize, own: &[Vec<Pieces>], placed: &[Vec<usize>]) -> Pieces {
+        placed[design].iter().fold(
+            own[design].get(layer).copied().unwrap_or_default(),
+            |(c, sq), &s| {
+                let (mc, msq) = held(s, layer, own, placed);
+                (c + mc, sq + msq)
+            },
+        )
     }
-    for (index, design) in designs.iter_mut().enumerate() {
-        for (layer_index, layer) in design.copper_layers.iter_mut().enumerate() {
-            let placements = placed[index]
+    for (i, design) in designs.iter_mut().enumerate() {
+        for (li, layer) in design.copper_layers.iter_mut().enumerate() {
+            let ps: Vec<_> = placed[i]
                 .iter()
-                .map(|&step| held(step, layer_index, &own, placed))
-                .collect::<Vec<_>>();
-            let all = placements
-                .iter()
-                .copied()
-                .fold(own[index][layer_index], add);
-            let inside = placements.iter().copied().map(pairs).sum::<u64>();
-            layer.piece_pairs = (pairs(all) - inside) as usize;
+                .map(|&s| held(s, li, &own, placed))
+                .collect();
+            layer.piece_pairs = (pairs(ps.iter().copied().fold(own[i][li], add))
+                - ps.into_iter().map(pairs).sum::<u64>()) as usize;
         }
     }
 }
 
-/// Copper clearance is between electrical owners, so functional copper the
-/// file attributes to no net leaves that rule uncertifiable. Other copper
-/// rules measure the composed image and are unaffected. What a placed Step
-/// leaves unattributed already blocks its own design.
 fn unattributed_copper(imported: &ipc::Design, layers: &[CopperLayer]) -> Vec<Blocker> {
-    layers
-        .iter()
-        .filter_map(|layer| {
-            let id = layer
-                .conductors
-                .iter()
-                .map(|conductor| conductor.id)
-                .find(|id| id.is_unattributed() && id.instance().is_none())?;
-            let ConductorId::Unattributed { occurrence, source_set_index, source_feature_index, .. } = id else {
-                unreachable!()
-            };
-            let component = imported.feature_definition(occurrence.feature)
-                .and_then(|feature| imported.geometry.feature_set(feature))
-                .and_then(|set| set.component_ref)
-                .map(|name| format!(", component '{}'", imported.resolve(name)))
-                .unwrap_or_default();
-            Some(Blocker {
-                pools: Pools::CONDUCTOR_OWNERSHIP,
-                reason: format!(
-                    "copper layer '{}' has final functional copper without net attribution in Step '{}', Set {source_set_index}, feature {source_feature_index}{component}; NetShort declares contact, not ownership of netless copper",
-                    layer.layer.name,
-                    id.step()
-                        .map(|step| imported.resolve(step))
-                        .unwrap_or("<root>"),
-                ),
-            })
-        })
-        .collect()
+    layers.iter().filter_map(|layer| {
+        let id = layer.conductors.iter().map(|c| c.id).find(|id| id.instance.is_none() && matches!(id.kind, ConductorKind::Unattributed(..)))?;
+        let ConductorKind::Unattributed(occ, si, fi) = id.kind else { unreachable!() };
+        let comp = imported.feature_definition(occ.feature).and_then(|f| imported.geometry.feature_set(f)).and_then(|s| s.component_ref)
+            .map(|n| format!(", component '{}'", imported.resolve(n))).unwrap_or_default();
+        let step = id.step.map_or("<root>", |s| imported.resolve(s));
+        Some((Pools::CONDUCTOR_OWNERSHIP, format!(
+            "copper layer '{}' has final functional copper without net attribution in Step '{step}', Set {si}, feature {fi}{comp}; NetShort declares contact, not ownership of netless copper",
+            layer.layer.name,
+        )))
+    }).collect()
 }
 
 fn copper_weight_oz(imported: &ipc::Design, layer: Symbol) -> Option<f64> {
-    let stackup_layer = imported
+    let sl = imported
         .stackups
         .iter()
-        .flat_map(|stackup| &stackup.layers)
-        .find(|candidate| candidate.layer_ref == layer)?;
-    let spec = stackup_layer
-        .spec_ref
-        .and_then(|spec| imported.specs.get(&spec));
-    crate::accessors::stated_copper_oz(spec, stackup_layer.thickness)
+        .flat_map(|s| &s.layers)
+        .find(|c| c.layer_ref == layer)?;
+    crate::accessors::stated_copper_oz(
+        sl.spec_ref.and_then(|s| imported.specs.get(&s)),
+        sl.thickness,
+    )
 }
 
 fn side_label(side: Side) -> Option<&'static str> {
@@ -2740,324 +2036,260 @@ fn stack_side(ordinal: usize, total: usize) -> &'static str {
     }
 }
 
-/// Whether a mask feature opens the mask, rather than closing what others open.
-fn opens_mask(feature: &Feature) -> bool {
-    feature.polarity == Polarity::Dark
-        && !feature.clears_previous_in_set
-        && feature.bucket != FeatureBucket::Cutout
+fn opens_mask(f: &Feature) -> bool {
+    f.polarity == Polarity::Dark && !f.clears_previous_in_set && f.bucket != FeatureBucket::Cutout
 }
 
-/// The bounds of the placed mask openings a design must hold: those that can
-/// shape a web it reports.
-///
-/// A design reports a web only when its walls span placements, so each wall
-/// is an opening within the web limit of an opening outside its placement,
-/// and their feature bounds lie within the limit and two accuracy budgets of
-/// each other. The piece reported with such a web is one connected residue,
-/// whose walls chain from opening to opening within the limit, and the
-/// closing reads the image no farther than `web_reach_mm` from the bounds of
-/// those walls. So the design holds the placed openings within that reach of
-/// anything outside their placement, and then every opening within it of one
-/// it holds: what it leaves out lies beyond the reach of everything it
-/// keeps, and the image is whole wherever a reported piece is read. A web
-/// left out is walled by one placement alone, whose own Step's design
-/// reports it.
 fn webbed_openings(source: Source<'_>, document: &ipc::Document) -> BBoxIndex {
-    let openings = document
+    let openings: Vec<_> = document
         .features
         .iter()
-        .filter(|feature| opens_mask(feature) && !feature.bbox.is_empty())
-        .map(|feature| (feature.bbox, source.branch(source.placed(feature))))
-        .collect::<Vec<_>>();
+        .filter(|f| opens_mask(f) && !f.bbox.is_empty())
+        .map(|f| (f.bbox, source.branch(source.placed(f))))
+        .collect();
     let outside = Outside::of(openings.iter().copied());
     let mut placements = HashMap::<u32, Vec<BBox>>::new();
     for (bbox, branch) in openings {
-        if let Some(branch) = branch {
-            placements.entry(branch).or_default().push(bbox);
+        if let Some(b) = branch {
+            placements.entry(b).or_default().push(bbox);
         }
     }
-    let reach_mm = source.web_reach_mm();
+    let reach_mm = source.reach(source.web_context_mm);
     let webbed = placements.into_iter().flat_map(|(branch, openings)| {
         let near = BBoxIndex::new(openings.clone());
         let mut held = vec![false; openings.len()];
-        // From every opening that reaches outside the placement, along each
-        // chain of openings within reach of one another.
-        let mut frontier = (0..openings.len())
-            .filter(|&opening| outside.reaches(openings[opening], Some(branch), reach_mm))
-            .collect::<Vec<_>>();
-        while let Some(opening) = frontier.pop() {
-            if !std::mem::replace(&mut held[opening], true) {
-                let chained = near.query(openings[opening].expand(reach_mm));
-                frontier.extend(chained.into_iter().filter(|&other| !held[other]));
+        let mut frontier: Vec<_> = (0..openings.len())
+            .filter(|&i| outside.reaches(openings[i], Some(branch), reach_mm))
+            .collect();
+        while let Some(i) = frontier.pop() {
+            if !std::mem::replace(&mut held[i], true) {
+                frontier.extend(
+                    near.query(openings[i].expand(reach_mm))
+                        .into_iter()
+                        .filter(|&o| !held[o]),
+                );
             }
         }
         openings
             .into_iter()
             .zip(held)
-            .filter_map(|(bounds, held)| held.then_some(bounds))
+            .filter_map(|(b, h)| h.then_some(b))
     });
     BBoxIndex::new(webbed.collect())
 }
 
+fn collect_mask_layer(
+    source: Source<'_>,
+    li: usize,
+    layer: &ipc2581::types::Layer,
+) -> Result<MaskLayer> {
+    let (imported, res) = (source.imported, source.resolution);
+    let name = imported.resolve(layer.name);
+    let mut doc = source
+        .layer_within(li, source.reach(source.web_context_mm), &[])
+        .with_context(|| format!("failed to extract soldermask layer '{name}'"))?;
+    let webbed = webbed_openings(source, &doc);
+    pcb_ir::dialects::ipc::process::retain_features(&mut doc, |f| {
+        source.placed(f).is_none() || !opens_mask(f) || !webbed.query(f.bbox).is_empty()
+    });
+    let owner_of = |f: &Feature| (f.source_step_ref, source.placed(f));
+    let mut dark = doc
+        .features
+        .iter()
+        .filter(|f| f.polarity == Polarity::Dark)
+        .map(owner_of);
+    let first = dark.next();
+    let separate = (!dark.all(|o| Some(o) == first))
+        .then(|| {
+            doc.clone()
+                .into_layer_image(0, LayerRole::Soldermask, Side::None, res)
+        })
+        .transpose()?;
+    pcb_ir::dialects::ipc::process::expand_feature_placement_groups(&mut doc);
+    pcb_ir::dialects::ipc::process::normalize_for_artwork(&mut doc, res)?;
+    let artwork = lower_attributed_artwork(&doc, LayerRole::Soldermask, &|_, f| owner_of(f))?;
+    let owners = artwork::compose_owner_regions(&artwork, |o| *o, res)?
+        .0
+        .pop()
+        .context("missing soldermask image")?;
+    let image = separate.unwrap_or_else(|| {
+        owners
+            .first()
+            .map_or_else(|| ContourSet::empty(res), |(_, img)| img.clone())
+    });
+    Ok(MaskLayer {
+        layer: layer_ref(
+            name,
+            layer.layer_function,
+            side_label(layers::ir_side(layer.side)),
+        ),
+        image,
+        owners: owners
+            .into_iter()
+            .map(|((step, instance_index), image)| MaskOwner {
+                step,
+                instance_index,
+                branch: source.branch(instance_index),
+                image,
+            })
+            .collect(),
+    })
+}
+
 fn collect_mask_layers(source: Source<'_>) -> Result<Vec<MaskLayer>> {
-    let Source {
-        imported,
-        resolution,
-        ..
-    } = source;
-    let layers = imported
+    let layers: Vec<_> = source
+        .imported
         .layer_definitions
         .iter()
         .enumerate()
-        .filter(|(_, layer)| layer.layer_function == LayerFunction::Soldermask)
-        .collect::<Vec<_>>();
-    #[cfg(not(target_family = "wasm"))]
-    let layers = layers.into_par_iter();
-    #[cfg(target_family = "wasm")]
-    let layers = layers.into_iter();
-    layers
-        .map(|(layer_index, layer)| {
-            let name = imported.resolve(layer.name);
-            let mut document = source
-                .layer_within(layer_index, source.web_reach_mm(), &[])
-                .with_context(|| format!("failed to extract soldermask layer '{name}'"))?;
-            let webbed = webbed_openings(source, &document);
-            pcb_ir::dialects::ipc::process::retain_features(&mut document, |feature| {
-                source.placed(feature).is_none()
-                    || !opens_mask(feature)
-                    || !webbed.query(feature.bbox).is_empty()
-            });
-            let owner_of = |feature: &Feature| (feature.source_step_ref, source.placed(feature));
-            let mut painted_owners = document
-                .features
-                .iter()
-                .filter(|feature| feature.polarity == Polarity::Dark)
-                .map(owner_of);
-            let first_owner = painted_owners.next();
-            let single_owner = painted_owners.all(|owner| Some(owner) == first_owner);
-            // For one source owner, its composed openings ARE the complete
-            // image. Multiple owners still compose together separately:
-            // individually insignificant pieces can join into a significant
-            // opening, so unioning their already-filtered images is unsound.
-            let separate_image = (!single_owner)
-                .then(|| {
-                    document.clone().into_layer_image(
-                        0,
-                        LayerRole::Soldermask,
-                        pcb_ir::dialects::Side::None,
-                        resolution,
-                    )
-                })
-                .transpose()?;
-            pcb_ir::dialects::ipc::process::expand_feature_placement_groups(&mut document);
-            pcb_ir::dialects::ipc::process::normalize_for_artwork(&mut document, resolution)?;
-            let artwork =
-                lower_attributed_artwork(&document, LayerRole::Soldermask, &|_, feature| {
-                    owner_of(feature)
-                })?;
-            let owners = artwork::compose_owner_regions(&artwork, |owner| *owner, resolution)?
-                .0
-                .pop()
-                .context("missing soldermask image")?;
-            let image = separate_image.unwrap_or_else(|| {
-                owners
-                    .first()
-                    .map_or_else(|| ContourSet::empty(resolution), |(_, image)| image.clone())
-            });
-            Ok(MaskLayer {
-                layer: layer_ref(
-                    name,
-                    layer.layer_function,
-                    side_label(layers::ir_side(layer.side)),
-                ),
-                image,
-                owners: owners
-                    .into_iter()
-                    .map(|((step, instance_index), rings)| MaskOwner {
-                        step,
-                        instance_index,
-                        branch: source.branch(instance_index),
-                        image: rings,
-                    })
-                    .collect(),
-            })
-        })
+        .filter(|(_, l)| l.layer_function == LayerFunction::Soldermask)
+        .collect();
+    par_into_map(layers, |(li, l)| collect_mask_layer(source, li, l))
+        .into_iter()
         .collect()
 }
 
-/// Join DFM pool indices through the canonical physical relationships. An
-/// ambiguous or conflicting relationship fails closed; DFM never chooses the
-/// nearest candidate. Only the Step's own drilled features are linked, to its
-/// own lands: what it places is linked in that Step's own design.
 fn link_lands(
     drilled: Vec<Option<FeatureOccurrenceId>>,
     land_indices: &HashMap<LandId, HoleLand>,
     physical_holes: &HashMap<FeatureOccurrenceId, PhysicalHole>,
 ) -> Result<Vec<Vec<HoleLand>>> {
-    drilled
-        .into_iter()
-        .map(|own| {
-            let Some(id) = own else {
-                return Ok(Vec::new());
-            };
-            let physical_hole = physical_holes
-                .get(&id)
-                .context("DFM hole is missing from the canonical physical view")?;
-            let mut links = Vec::new();
-            for relationship in &physical_hole.lands {
-                match &relationship.land {
-                    Association::Resolved(land) if land.0.layout == id.layout => links.push(
-                        *land_indices.get(land).context(
-                            "resolved physical land is missing from the DFM copper pool",
-                        )?,
-                    ),
-                    Association::Resolved(_) | Association::Unresolved => {}
-                    Association::Ambiguous(candidates) => bail!(
-                        "drilled feature has an ambiguous physical-land association ({} candidates)",
-                        candidates.len()
-                    ),
-                    Association::Conflicting(candidates) => bail!(
-                        "drilled feature has conflicting physical-land evidence ({} candidates)",
-                        candidates.len()
-                    ),
-                }
+    drilled.into_iter().map(|own| {
+        let Some(id) = own else { return Ok(Vec::new()); };
+        let ph = physical_holes.get(&id).context("DFM hole is missing from the canonical physical view")?;
+        let mut links = Vec::new();
+        for rel in &ph.lands {
+            match &rel.land {
+                Association::Resolved(land) if land.0.layout == id.layout => links.push(*land_indices.get(land).context("resolved physical land is missing from the DFM copper pool")?),
+                Association::Resolved(_) | Association::Unresolved => {}
+                Association::Ambiguous(c) => bail!("drilled feature has an ambiguous physical-land association ({} candidates)", c.len()),
+                Association::Conflicting(c) => bail!("drilled feature has conflicting physical-land evidence ({} candidates)", c.len()),
             }
-            Ok(links)
-        })
-        .collect()
+        }
+        Ok(links)
+    }).collect()
 }
 
-/// The lands each of the Step's own NPTHs is drilled through by design,
-/// indexed like `holes`. The hole's component is the one whose padstack
-/// instance drills it; several, or none, leave it without a land. A hole no
-/// padstack drills takes only a component pad anchored on its centre. A land
-/// is a pad of that component that holds the drill ([`holds_disk`]).
 fn intentional_npth_lands(
     imported: &ipc::Design,
     holes: &[Hole],
     copper_layers: &[CopperLayer],
 ) -> Vec<Vec<HoleLand>> {
-    let document = &imported.geometry;
-    let mut instances = HashMap::<(Option<Symbol>, Symbol), Vec<(Point, Symbol)>>::new();
-    let npth = holes
+    let doc = &imported.geometry;
+    let npth: HashSet<_> = holes
         .iter()
-        .filter(|hole| hole.class == HoleClass::Npth && hole.branch.is_none())
-        .filter_map(|hole| Some((hole.step, hole.padstack?)))
-        .collect::<HashSet<_>>();
-    for feature in &document.features {
-        let Some(padstack) = feature.padstack_ref else {
+        .filter(|h| h.class == HoleClass::Npth && h.branch.is_none())
+        .filter_map(|h| Some((h.step, h.padstack?)))
+        .collect();
+    let mut instances = HashMap::<(Option<Symbol>, Symbol), Vec<(Point, Symbol)>>::new();
+    for f in &doc.features {
+        let Some(ps) = (f.kind == FeatureKind::Padstack)
+            .then_some(f.padstack_ref)
+            .flatten()
+            .filter(|&p| npth.contains(&(f.source_step_ref, p)))
+        else {
             continue;
         };
-        if feature.kind != FeatureKind::Padstack
-            || !npth.contains(&(feature.source_step_ref, padstack))
-        {
-            continue;
-        }
-        for pin in feature.pin_refs.slice(&document.pin_refs) {
-            if let Some(component) = pin.component_ref {
+        for pin in f.pin_refs.slice(&doc.pin_refs) {
+            if let Some(comp) = pin.component_ref {
                 instances
-                    .entry((feature.source_step_ref, padstack))
+                    .entry((f.source_step_ref, ps))
                     .or_default()
-                    .push((feature.center, component));
+                    .push((f.center, comp));
             }
         }
     }
-    holes
-        .iter()
-        .map(|hole| {
-            if hole.class != HoleClass::Npth || hole.branch.is_some() {
-                return Vec::new();
+    let mut out = Vec::with_capacity(holes.len());
+    for hole in holes {
+        let mut found = Vec::new();
+        if hole.class != HoleClass::Npth || hole.branch.is_some() {
+            out.push(found);
+            continue;
+        }
+        let mut comps: Vec<_> = hole
+            .padstack
+            .and_then(|p| instances.get(&(hole.step, p)))
+            .into_iter()
+            .flatten()
+            .filter(|(c, _)| c.distance_to(hole.center) <= tol::REGION_MM)
+            .map(|&(_, comp)| comp)
+            .collect();
+        comps.sort_unstable_by_key(|c| imported.resolve(*c));
+        comps.dedup();
+        let owner = match (hole.padstack, &comps[..]) {
+            (Some(_), [comp]) => Some(*comp),
+            (Some(_), _) => {
+                out.push(found);
+                continue;
             }
-            let mut components = hole
-                .padstack
-                .and_then(|padstack| instances.get(&(hole.step, padstack)))
-                .into_iter()
-                .flatten()
-                .filter(|(center, _)| center.distance_to(hole.center) <= tol::REGION_MM)
-                .map(|&(_, component)| component)
-                .collect::<Vec<_>>();
-            components.sort_unstable_by_key(|component| imported.resolve(*component));
-            components.dedup();
-            let owner = match (hole.padstack, &components[..]) {
-                (Some(_), [component]) => Some(*component),
-                (Some(_), _) => return Vec::new(),
-                (None, _) => None,
-            };
-            let radius_mm = hole.diameter_mm / 2.0;
-            copper_layers
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| hole.drill_span.contains_copper(*index))
-                .flat_map(|(copper_index, layer)| {
-                    layer
-                        .lands
-                        .iter()
-                        .enumerate()
-                        .filter(move |(_, land)| {
-                            land.step == hole.step
-                                && match owner {
-                                    Some(component) => land.reference_designator == Some(component),
-                                    None => {
-                                        land.reference_designator.is_some()
-                                            && land.center.distance_to(hole.center)
-                                                <= tol::REGION_MM
-                                    }
-                                }
-                                && land
-                                    .image
-                                    .as_ref()
-                                    .is_some_and(|image| holds_disk(image, hole.center, radius_mm))
-                        })
-                        .map(move |(land_index, _)| HoleLand {
-                            copper_index: copper_index as u32,
-                            land_index: land_index as u32,
-                        })
-                })
-                .collect()
-        })
-        .collect()
+            (None, _) => None,
+        };
+        let r = hole.diameter_mm / 2.0;
+        for (ci, layer) in copper_layers.iter().enumerate() {
+            if !hole.drill_span.contains_copper(ci) {
+                continue;
+            }
+            for (li, land) in layer.lands.iter().enumerate() {
+                let owns = match owner {
+                    Some(c) => land.reference_designator == Some(c),
+                    None => {
+                        land.reference_designator.is_some()
+                            && land.center.distance_to(hole.center) <= tol::REGION_MM
+                    }
+                };
+                if land.step == hole.step
+                    && owns
+                    && land
+                        .image
+                        .as_ref()
+                        .is_some_and(|img| holds_disk(img, hole.center, r))
+                {
+                    found.push((ci as u32, li as u32));
+                }
+            }
+        }
+        out.push(found);
+    }
+    out
 }
 
-/// The filled outline of `image`: its outer rings, with every opening
-/// inside them closed.
 pub(super) fn filled_outline(image: &ContourSet) -> ContourSet {
-    let outer = image
-        .rings
-        .iter()
-        .filter(|ring| ring_signed_area(ring) > 0.0)
-        .cloned()
-        .collect::<Vec<_>>();
-    ContourSet::from_regularized(outer, image.resolution, image.uncertainty_mm)
+    ContourSet::from_regularized(
+        image
+            .rings
+            .iter()
+            .filter(|r| ring_signed_area(r) > 0.0)
+            .cloned()
+            .collect(),
+        image.resolution,
+        image.uncertainty_mm,
+    )
 }
 
-/// Whether `image` is a land of the disk: its filled outline holds the whole
-/// disk, and every opening the disk reaches has all its edges within it. A
-/// bore wider than the drill leaves a clearance, not a land.
 fn holds_disk(image: &ContourSet, center: Point, radius_mm: f64) -> bool {
     let filled = filled_outline(image);
-    let reaches = |(start, end): (Point, Point)| {
-        pcb_ir::geom::dist::point_segment(center, start, end).0 <= radius_mm + tol::REGION_MM
-    };
-    let bores_inside_drill = image
+    let bores_ok = image
         .rings
         .iter()
-        .filter(|ring| ring_signed_area(ring) < 0.0)
+        .filter(|r| ring_signed_area(r) < 0.0)
         .all(|ring| {
-            if ring_edges(ring).all(reaches) {
+            if ring_edges(ring).all(|(a, b)| {
+                pcb_ir::geom::dist::point_segment(center, a, b).0 <= radius_mm + tol::REGION_MM
+            }) {
                 return true;
             }
-            let opening = ContourSet::from_regularized(
+            let op = ContourSet::from_regularized(
                 vec![ring.iter().rev().copied().collect()],
                 image.resolution,
                 image.uncertainty_mm,
             );
-            !opening.contains_point(center)
-                && opening
+            !op.contains_point(center)
+                && op
                     .prepare_query()
                     .nearest_within(center, radius_mm + tol::REGION_MM)
                     .is_none()
         });
-    bores_inside_drill
+    bores_ok
         && filled.contains_point(center)
         && filled
             .prepare_query()
@@ -3065,153 +2297,107 @@ fn holds_disk(image: &ContourSet, center: Point, radius_mm: f64) -> bool {
             .is_none()
 }
 
-/// The V-score lines the Step draws itself.
 fn collect_scores(source: Source<'_>) -> Result<Vec<Score>> {
     let imported = source.imported;
     let mut scores = Vec::new();
-    for (layer_index, layer) in
-        imported
-            .layer_definitions
-            .iter()
-            .enumerate()
-            .filter(|(_, layer)| {
-                matches!(
-                    layer.layer_function,
-                    LayerFunction::VCut | LayerFunction::Score
-                )
-            })
+    for (li, layer) in imported
+        .layer_definitions
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| matches!(l.layer_function, LayerFunction::VCut | LayerFunction::Score))
     {
-        let document = source.own_layer(layer_index)?;
+        let doc = source.layer_of(li, &|occ| occ == source.root)?;
+        let name = imported.resolve(layer.name);
         scores.extend(
-            pcb_ir::dialects::ipc::relief::vscore_feature_lines_for(&document)
+            pcb_ir::dialects::ipc::relief::vscore_feature_lines_for(&doc)
                 .into_iter()
-                .map(|(feature_index, line)| Score {
+                .map(|(fi, line)| Score {
                     start: line.start,
                     end: line.end,
-                    layer: layer_ref(imported.resolve(layer.name), layer.layer_function, None),
-                    provenance: feature_provenance(
-                        source,
-                        imported.resolve(layer.name),
-                        &document.features[feature_index],
-                    ),
+                    layer: layer_ref(name, layer.layer_function, None),
+                    provenance: feature_provenance(source, name, &doc.features[fi]),
                 }),
         );
     }
     Ok(scores)
 }
 
-/// The Step's own profiles. What it places keeps its profiles to itself: a
-/// drilled feature and an edge are each measured in their own Step's design.
-fn collect_board_outlines(source: Source<'_>, step: u32) -> anyhow::Result<Vec<BoardOutline>> {
-    let Source {
-        imported,
-        resolution,
-        ..
-    } = source;
+fn collect_board_outlines(source: Source<'_>, step: u32) -> Result<Vec<BoardOutline>> {
+    let (imported, resolution) = (source.imported, source.resolution);
     let layout = &imported.geometry;
-    let definition = &layout.layout.steps[step as usize];
-    Ok(definition
-        .profiles
-        .slice(&layout.profiles)
-        .iter()
-        .map(|profile| {
-            let mut native_outline =
-                layout.transformed_path_contours(profile.outer_path, Affine2::IDENTITY);
-            let outer_count = native_outline.len();
-            for cutout in profile.cutouts.slice(&layout.profile_cutouts) {
-                native_outline
-                    .extend(layout.transformed_path_contours(cutout.path, Affine2::IDENTITY));
-            }
-            let outer =
-                ContourSet::from_filled_contours(&native_outline[..outer_count], resolution)?;
-            let cutouts =
-                ContourSet::from_filled_contours(&native_outline[outer_count..], resolution)?;
-            let region = outer.difference(&cutouts)?;
-            if region.is_empty() {
-                return Ok(None);
-            }
-            let bbox = region.bbox;
-            let boundary = region.prepare_query();
-            Ok::<_, anyhow::Error>(Some(BoardOutline {
-                name: imported.resolve(definition.source_step_ref).to_owned(),
-                kind: definition.kind,
+    let def = &layout.layout.steps[step as usize];
+    let mut out = Vec::new();
+    for profile in def.profiles.slice(&layout.profiles) {
+        let mut native = layout.transformed_path_contours(profile.outer_path, Affine2::IDENTITY);
+        let outer_count = native.len();
+        for cutout in profile.cutouts.slice(&layout.profile_cutouts) {
+            native.extend(layout.transformed_path_contours(cutout.path, Affine2::IDENTITY));
+        }
+        let region =
+            ContourSet::from_filled_contours(&native[..outer_count], resolution)?.difference(
+                &ContourSet::from_filled_contours(&native[outer_count..], resolution)?,
+            )?;
+        if !region.is_empty() {
+            out.push(BoardOutline {
+                name: imported.resolve(def.source_step_ref).to_owned(),
+                kind: def.kind,
+                bbox: region.bbox,
+                boundary: region.prepare_query(),
                 region,
-                boundary,
-                bbox,
-            }))
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?
-        .into_iter()
-        .flatten()
-        .collect())
+            });
+        }
+    }
+    Ok(out)
 }
 
-/// The board arrays the Step places directly.
-fn collect_board_arrays(source: Source<'_>) -> anyhow::Result<Vec<BoardArray>> {
-    let Source {
-        imported,
-        resolution,
-        ..
-    } = source;
+fn collect_board_arrays(source: Source<'_>) -> Result<Vec<BoardArray>> {
+    let (imported, resolution) = (source.imported, source.resolution);
     let layout = &imported.geometry;
     let own = match source.root {
         LayoutOccurrenceId::Root => None,
-        LayoutOccurrenceId::Instance(instance) => Some(instance),
+        LayoutOccurrenceId::Instance(i) => Some(i),
     };
     let frame_from_scope = own
-        .map(|instance| layout.layout.instances[instance as usize].transform)
+        .map(|i| layout.layout.instances[i as usize].transform)
         .unwrap_or(Affine2::IDENTITY)
         .inverse()
         .context("layout occurrence has a singular placement")?;
-    // A panel-kind child that wraps exactly one board is per-board packaging
-    // (a cell in a larger grid), not a sibling array to keep spacing from; a
-    // one-board array still nests its own panel-kind cell.
-    let wraps_single_board = |instance_index: usize| {
-        let mut children = layout
+    let mut arrays = Vec::new();
+    for (idx, inst) in layout.layout.instances.iter().enumerate() {
+        let step = &layout.layout.steps[inst.child_step as usize];
+        let mut ch = layout
             .layout
             .instances
             .iter()
-            .filter(|child| child.parent_instance == Some(instance_index as u32));
-        match (children.next(), children.next()) {
-            (Some(only), None) => {
-                layout.layout.steps[only.child_step as usize].kind == LayoutStepKind::Board
-            }
-            _ => false,
+            .filter(|c| c.parent_instance == Some(idx as u32));
+        let wraps_single = matches!((ch.next(), ch.next()), (Some(only), None) if layout.layout.steps[only.child_step as usize].kind == LayoutStepKind::Board);
+        if inst.parent_instance != own || step.kind != LayoutStepKind::Panel || wraps_single {
+            continue;
         }
-    };
-    Ok(layout
-        .layout
-        .instances
-        .iter()
-        .enumerate()
-        .filter(|(instance_index, instance)| {
-            instance.parent_instance == own
-                && layout.layout.steps[instance.child_step as usize].kind == LayoutStepKind::Panel
-                && !wraps_single_board(*instance_index)
-        })
-        .map(|(instance_index, instance)| {
-            let step = &layout.layout.steps[instance.child_step as usize];
-            let placement = frame_from_scope.concat(instance.transform);
-            let contours = step
-                .profiles
-                .slice(&layout.profiles)
-                .iter()
-                .flat_map(|profile| layout.transformed_path_contours(profile.outer_path, placement))
-                .collect::<Vec<_>>();
-            let region = ContourSet::from_filled_contours(&contours, resolution)?;
-            Ok::<_, anyhow::Error>((!region.is_empty()).then(|| BoardArray {
+        let placement = frame_from_scope.concat(inst.transform);
+        let contours: Vec<_> = step
+            .profiles
+            .slice(&layout.profiles)
+            .iter()
+            .flat_map(|p| layout.transformed_path_contours(p.outer_path, placement))
+            .collect();
+        let region = ContourSet::from_filled_contours(&contours, resolution)?;
+        if !region.is_empty() {
+            arrays.push(BoardArray {
                 name: imported.resolve(step.source_step_ref).to_owned(),
-                instance_index: instance_index as u32,
+                instance_index: idx as u32,
                 region,
-            }))
-        })
-        .collect::<anyhow::Result<Vec<_>>>()?
-        .into_iter()
-        .flatten()
-        .collect())
+            });
+        }
+    }
+    Ok(arrays)
 }
 
-fn layer_ref(name: &str, function: LayerFunction, side: Option<&'static str>) -> LayerRef {
+pub(super) fn layer_ref(
+    name: &str,
+    function: LayerFunction,
+    side: Option<&'static str>,
+) -> LayerRef {
     LayerRef {
         name: name.to_owned(),
         function: function.as_str().to_owned(),

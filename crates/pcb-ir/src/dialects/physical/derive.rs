@@ -72,7 +72,18 @@ impl Design {
         resolution: Resolution,
     ) -> Result<Vec<PhysicalTermination>> {
         let components = self.component_index(scope)?;
-        let lands = self.derive_physical_lands(scope, &components, false, &|_| true, resolution)?;
+        let lands = self.derive_physical_lands_filtered(
+            scope,
+            &components,
+            false,
+            false,
+            &|_| true,
+            None,
+            &|feature| {
+                is_land(feature) && feature.padstack_ref.is_some() && !feature.pin_refs.is_empty()
+            },
+            resolution,
+        )?;
         Ok(self.derive_physical_terminations(&lands))
     }
 
@@ -110,11 +121,26 @@ impl Design {
             .context("layout occurrence is outside the materialized scope")?
             .board;
         let components = self.component_index(scope)?;
-        let lands = self.derive_physical_lands(
+        let hole_boxes = BBoxIndex::new(
+            self.drilled_features(scope)?
+                .into_iter()
+                .filter(|(_, hole, _)| hole.id.layout == occurrence)
+                .map(|(_, hole, feature)| {
+                    feature
+                        .bbox
+                        .transformed(hole.root_from_local)
+                        .expand(tol::REGION_MM * 4.0)
+                })
+                .collect(),
+        );
+        let lands = self.derive_physical_lands_filtered(
             scope,
             &components,
             true,
+            true,
             &|land| land.board == board,
+            Some(&hole_boxes),
+            &is_land,
             resolution,
         )?;
         self.derive_physical_holes(
@@ -384,29 +410,61 @@ impl Design {
         scope: ArtworkScope,
         components: &ComponentIndex,
         source_geometry: bool,
-        include: &dyn Fn(&FeatureOccurrence) -> bool,
+        include: &(dyn Fn(&FeatureOccurrence) -> bool + Sync),
         resolution: Resolution,
     ) -> Result<Vec<PhysicalLand>> {
-        let mut lands = Vec::new();
-        for (layer_index, layer) in self.layer_definitions.iter().enumerate() {
-            if !is_copper(layer.layer_function) {
-                continue;
-            }
+        self.derive_physical_lands_filtered(
+            scope,
+            components,
+            source_geometry,
+            true,
+            include,
+            None,
+            &is_land,
+            resolution,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn derive_physical_lands_filtered(
+        &self,
+        scope: ArtworkScope,
+        components: &ComponentIndex,
+        source_geometry: bool,
+        need_images: bool,
+        include: &(dyn Fn(&FeatureOccurrence) -> bool + Sync),
+        image_filter: Option<&BBoxIndex>,
+        feature_filter: &(dyn Fn(&Feature) -> bool + Sync),
+        resolution: Resolution,
+    ) -> Result<Vec<PhysicalLand>> {
+        let copper_layers = self
+            .layer_definitions
+            .iter()
+            .enumerate()
+            .filter(|(_, layer)| is_copper(layer.layer_function))
+            .collect::<Vec<_>>();
+        let per_layer = |(layer_index, layer): (usize, &ipc2581::types::Layer)| {
             let layer_id = LayerId(layer_index as u32);
             let side = side_for_layer(layer.side);
-            // Associations need source lands even when composition removes
-            // their entire copper image. Share identity extraction below.
             let images = if source_geometry {
                 self.feature_occurrences(layer_id, scope)?
                     .into_iter()
                     .map(|occurrence| (occurrence, None))
                     .collect::<Vec<_>>()
             } else {
-                self.attributed_feature_images(layer_id, scope, is_land, resolution)?
-                    .into_iter()
-                    .map(|(occurrence, image)| (occurrence, Some(image)))
-                    .collect()
+                self.attributed_feature_images_with(
+                    layer_id,
+                    scope,
+                    feature_filter,
+                    need_images,
+                    resolution,
+                )?
+                .into_iter()
+                .map(|(occurrence, image)| (occurrence, Some(image)))
+                .collect()
             };
+            let mut layer_lands = Vec::new();
+            let mut pad_cache: HashMap<(Symbol, [u64; 6]), (Point, ContourSet)> = HashMap::new();
             for (occurrence, image) in images {
                 let source = occurrence.id;
                 let feature = self
@@ -417,12 +475,66 @@ impl Design {
                 }
                 let evidence = self.feature_evidence(source);
                 let at = occurrence.root_from_local.transform_point(feature.center);
-                lands.push(PhysicalLand {
+                let image = match image {
+                    Some(img) => img,
+                    None if image_filter.is_some_and(|idx| {
+                        idx.query(feature.bbox.transformed(occurrence.root_from_local))
+                            .is_empty()
+                    }) =>
+                    {
+                        ContourSet::empty(resolution)
+                    }
+                    None => {
+                        let cache_key = feature
+                            .primitive_ref
+                            .and_then(|p| match p {
+                                crate::dialects::ipc::PrimitiveRef::Standard(s) => Some(s),
+                                _ => None,
+                            })
+                            .filter(|_| {
+                                feature.paths.count == 1
+                                    && matches!(
+                                        self.geometry.arena.paths[feature.paths.start as usize]
+                                            .paint,
+                                        crate::geom::Paint::Fill {
+                                            rule: crate::geom::FillRule::NonZero
+                                        }
+                                    )
+                            })
+                            .map(|sym| {
+                                let tf = occurrence.root_from_local.concat(feature.transform);
+                                (
+                                    sym,
+                                    [
+                                        tf.m00,
+                                        tf.m01,
+                                        tf.m10,
+                                        tf.m11,
+                                        feature.bbox.width(),
+                                        feature.bbox.height(),
+                                    ]
+                                    .map(f64::to_bits),
+                                )
+                            });
+                        if let Some(key) = cache_key {
+                            if let Some((origin, cached)) = pad_cache.get(&key) {
+                                cached.translated(at - *origin)?
+                            } else {
+                                let built = self.feature_region(occurrence, resolution)?;
+                                pad_cache.insert(key, (at, built.clone()));
+                                built
+                            }
+                        } else {
+                            self.feature_region(occurrence, resolution)?
+                        }
+                    }
+                };
+                layer_lands.push(PhysicalLand {
                     id: LandId(source),
                     layer: layer_id,
                     side,
                     at,
-                    image: image.map_or_else(|| self.feature_region(occurrence, resolution), Ok)?,
+                    image,
                     board: occurrence.board,
                     component: component_association(source, &evidence, components),
                     component_refs: evidence.component_refs.clone(),
@@ -432,7 +544,16 @@ impl Design {
                     net: feature.net,
                 });
             }
-        }
+            Ok::<_, anyhow::Error>(layer_lands)
+        };
+        use rayon::prelude::*;
+        let mut lands: Vec<PhysicalLand> = copper_layers
+            .into_par_iter()
+            .map(per_layer)
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .flatten()
+            .collect();
         lands.sort_by_key(|land| (land.layer, land.id));
         Ok(lands)
     }
@@ -767,67 +888,79 @@ impl Design {
             .into_iter()
             .map(|(layer, lands)| (layer, LandIndex::new(lands)))
             .collect::<BTreeMap<_, _>>();
-        let mut holes = Vec::new();
-        for (layer_id, occurrence, feature) in self.drilled_features(scope)? {
-            if !include(&occurrence) {
-                continue;
-            }
-            let image = self.feature_region(occurrence, resolution)?;
-            let evidence = self.feature_evidence(occurrence.id);
-            let mut layer_lands = Vec::new();
-            for (&copper_layer, candidates) in &lands_by_layer {
-                if !feature_spans_layer(
-                    feature.intent.span,
-                    self.layer_definitions[copper_layer.0 as usize].name,
-                    &layer_order,
-                ) {
-                    continue;
+        let drilled: Vec<_> = self
+            .drilled_features(scope)?
+            .into_iter()
+            .filter(|(_, occurrence, _)| include(occurrence))
+            .collect();
+        let build_hole =
+            |(layer_id, occurrence, feature): (LayerId, FeatureOccurrence, &Feature)| {
+                let image = self.feature_region(occurrence, resolution)?;
+                let evidence = self.feature_evidence(occurrence.id);
+                let mut layer_lands = Vec::new();
+                for (&copper_layer, candidates) in &lands_by_layer {
+                    if !feature_spans_layer(
+                        feature.intent.span,
+                        self.layer_definitions[copper_layer.0 as usize].name,
+                        &layer_order,
+                    ) {
+                        continue;
+                    }
+                    let land = associate_lands(
+                        &image,
+                        occurrence.board,
+                        Side::None,
+                        &evidence,
+                        candidates,
+                    )?;
+                    // An opening through several lands of one pad is drilled
+                    // through each. Lands of different pads stay ambiguous.
+                    let lands = match land {
+                        Association::Ambiguous(lands) if candidates.one_pad(&lands) => {
+                            lands.into_iter().map(Association::Resolved).collect()
+                        }
+                        land => vec![land],
+                    };
+                    layer_lands.extend(lands.into_iter().map(|land| LayerLandAssociation {
+                        layer: copper_layer,
+                        land,
+                    }));
                 }
-                let land =
-                    associate_lands(&image, occurrence.board, Side::None, &evidence, candidates)?;
-                // An opening through several lands of one pad is drilled
-                // through each. Lands of different pads stay ambiguous.
-                let lands = match land {
-                    Association::Ambiguous(lands) if candidates.one_pad(&lands) => {
-                        lands.into_iter().map(Association::Resolved).collect()
-                    }
-                    land => vec![land],
-                };
-                layer_lands.extend(lands.into_iter().map(|land| LayerLandAssociation {
-                    layer: copper_layer,
-                    land,
-                }));
-            }
-            holes.push(PhysicalHole {
-                id: HoleId(occurrence.id),
-                layer: layer_id,
-                source_name: feature.source_name,
-                kind: match (feature.kind, feature.shape) {
-                    (FeatureKind::Hole, Some(SimpleShape::Square { .. })) => {
-                        PhysicalHoleKind::Square
-                    }
-                    (FeatureKind::Hole, _) => PhysicalHoleKind::Round,
-                    (FeatureKind::Slot, _) => PhysicalHoleKind::Slot,
-                    _ => unreachable!("physical opening is a hole or slot"),
-                },
-                at: occurrence.root_from_local.transform_point(feature.center),
-                finished_diameter: feature.shape.and_then(SimpleShape::hole_size),
-                assembly_side: feature.intent.side,
-                image,
-                board: occurrence.board,
-                plating: feature.intent.plating,
-                padstack: feature.padstack_ref,
-                net: feature.net,
-                span: feature.intent.span,
-                spec_refs: self
-                    .feature_spec_refs(&self.layer_definitions[layer_id.0 as usize], feature),
-                termination: Association::Unresolved,
-                termination_basis: None,
-                pad: Association::Unresolved,
-                protection: Vec::new(),
-                lands: layer_lands,
-            });
-        }
+                Ok::<_, anyhow::Error>(PhysicalHole {
+                    id: HoleId(occurrence.id),
+                    layer: layer_id,
+                    source_name: feature.source_name,
+                    kind: match (feature.kind, feature.shape) {
+                        (FeatureKind::Hole, Some(SimpleShape::Square { .. })) => {
+                            PhysicalHoleKind::Square
+                        }
+                        (FeatureKind::Hole, _) => PhysicalHoleKind::Round,
+                        (FeatureKind::Slot, _) => PhysicalHoleKind::Slot,
+                        _ => unreachable!("physical opening is a hole or slot"),
+                    },
+                    at: occurrence.root_from_local.transform_point(feature.center),
+                    finished_diameter: feature.shape.and_then(SimpleShape::hole_size),
+                    assembly_side: feature.intent.side,
+                    image,
+                    board: occurrence.board,
+                    plating: feature.intent.plating,
+                    padstack: feature.padstack_ref,
+                    net: feature.net,
+                    span: feature.intent.span,
+                    spec_refs: self
+                        .feature_spec_refs(&self.layer_definitions[layer_id.0 as usize], feature),
+                    termination: Association::Unresolved,
+                    termination_basis: None,
+                    pad: Association::Unresolved,
+                    protection: Vec::new(),
+                    lands: layer_lands,
+                })
+            };
+        use rayon::prelude::*;
+        let mut holes: Vec<PhysicalHole> = drilled
+            .into_par_iter()
+            .map(build_hole)
+            .collect::<Result<Vec<_>>>()?;
         holes.sort_by_key(|hole| (hole.layer, hole.id));
         Ok(holes)
     }
@@ -994,6 +1127,17 @@ impl Design {
         include: impl Fn(&Feature) -> bool,
         resolution: Resolution,
     ) -> Result<Vec<(FeatureOccurrence, ContourSet)>> {
+        self.attributed_feature_images_with(layer, scope, include, true, resolution)
+    }
+
+    fn attributed_feature_images_with(
+        &self,
+        layer: LayerId,
+        scope: ArtworkScope,
+        include: impl Fn(&Feature) -> bool,
+        need_images: bool,
+        resolution: Resolution,
+    ) -> Result<Vec<(FeatureOccurrence, ContourSet)>> {
         let definition = self
             .layer_definition(layer)
             .context("layer id is outside the imported design")?;
@@ -1002,8 +1146,23 @@ impl Design {
             .into_iter()
             .map(|occurrence| (occurrence.id, occurrence))
             .collect::<std::collections::HashMap<_, _>>();
-        let mut document = self.materialize_layer(layer, scope)?;
+        if !occurrences
+            .keys()
+            .any(|id| self.feature_definition(id.feature).is_some_and(&include))
+        {
+            return Ok(Vec::new());
+        }
+        let keep = |feature: &Feature| {
+            feature.polarity == Polarity::Clear
+                || feature.clears_previous_in_set
+                || feature.bucket == crate::dialects::ipc::FeatureBucket::Cutout
+                || feature_occurrence_id(feature)
+                    .and_then(|id| self.feature_definition(id.feature))
+                    .is_some_and(&include)
+        };
+        let mut document = self.materialize_layer_filtered(layer, scope, &keep)?;
         crate::dialects::ipc::process::expand_feature_placement_groups(&mut document);
+        crate::dialects::ipc::process::retain_features(&mut document, &keep);
         crate::dialects::ipc::process::normalize_for_artwork(&mut document, resolution)?;
         crate::dialects::ipc::validate_artwork_ready(&document).map_err(anyhow::Error::msg)?;
         let header = artwork::Layer {
@@ -1026,16 +1185,17 @@ impl Design {
                 )
             },
         );
-        let (mut layers, _) = artwork::compose_owner_regions(
-            &artwork,
-            |owner| {
-                let owner = (*owner)?;
-                self.feature_definition(owner.feature)
-                    .filter(|feature| include(feature))
-                    .map(|_| owner)
-            },
-            resolution,
-        )?;
+        let owner_fn = |owner: &Option<FeatureOccurrenceId>| {
+            let owner = (*owner)?;
+            self.feature_definition(owner.feature)
+                .filter(|feature| include(feature))
+                .map(|_| owner)
+        };
+        let (mut layers, _) = if need_images {
+            artwork::compose_owner_regions(&artwork, owner_fn, resolution)?
+        } else {
+            artwork::compose_owner_presence(&artwork, owner_fn, resolution)?
+        };
         let owners = layers
             .pop()
             .context("attributed physical composition produced no layer")?;
@@ -1361,6 +1521,18 @@ impl<'a> LandIndex<'a> {
     }
 }
 
+fn region_contains_disk(region: &ContourSet, center: Point, radius: f64) -> bool {
+    region.bbox().contains_point(center)
+        && region.contains_point(center)
+        && region.rings().all(|ring| {
+            (0..ring.len()).all(|i| {
+                let ([x0, y0], [x1, y1]) = (ring[i], ring[(i + 1) % ring.len()]);
+                crate::geom::dist::point_segment(center, Point::new(x0, y0), Point::new(x1, y1)).0
+                    > radius
+            })
+        })
+}
+
 fn associate_lands(
     image: &ContourSet,
     board: Option<LayoutOccurrenceId>,
@@ -1384,9 +1556,32 @@ fn associate_lands(
                     .any(|reference| evidence.component_refs.contains(reference)))
     };
     let mut overlapping = Vec::new();
+    let probe = image.bbox().center();
+    let probe_inside_image = region_contains_disk(image, probe, tol::REGION_MM);
     for id in index.bounds.query(image.bbox()) {
         let land = index.lands[id];
-        if claims(land) && land.image.intersection(image)?.area() > tol::REGION_MM.powi(2) {
+        if !claims(land) {
+            continue;
+        }
+        // If a disk of radius `tol::REGION_MM` around `probe` lies inside both
+        // regions and their combined budget is satisfied, their intersection
+        // has area >= pi * tol^2 > tol^2 without running a polygon boolean overlay.
+        let fast_budget_ok = land.image.resolution == image.resolution
+            && land
+                .image
+                .budget()
+                .check(
+                    land.image.uncertainty_mm.max(image.uncertainty_mm)
+                        + crate::geom::accuracy::numerical_error(
+                            land.image.bbox().union(image.bbox()),
+                        ),
+                )
+                .is_ok();
+        if (fast_budget_ok
+            && probe_inside_image
+            && region_contains_disk(&land.image, probe, tol::REGION_MM))
+            || land.image.intersection(image)?.area() > tol::REGION_MM.powi(2)
+        {
             overlapping.push(land.id);
         }
     }

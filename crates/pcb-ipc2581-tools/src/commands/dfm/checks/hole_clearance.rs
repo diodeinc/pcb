@@ -1,316 +1,298 @@
-//! Minimum clearance from a circular drilled hole to unrelated final copper.
-//!
-//! For a drill disk `D(c, r)` and one attributed final copper image `M`, the
-//! clearance is `dist(D, M) = max(0, dist(c, M) - r)`. The drill is analytic;
-//! only the composed copper boundary contributes geometric uncertainty. Via
-//! and PTH checks exclude copper proven to belong to the hole's scoped net or
-//! a physically associated land, and copper a local NetShort lets meet it,
-//! without merging the tied nets. NPTH checks exclude only, layer by layer,
-//! the geometry of the lands the hole is drilled through by design
-//! ([`Design::npth_lands`]), which the annular-ring rule judges instead. The
-//! rest of that land's net is measured. Measurements are made only on copper layers in
-//! the declared drill span.
+use std::borrow::Cow;
 
-use std::collections::VecDeque;
-
-use pcb_ir::geom::dfm::{Distance, circular_region, region_clearance_sites_with_index};
-use pcb_ir::geom::{BBox, ContourSet, Point, PreparedRegion};
-
-use crate::commands::dfm::design::{ConductorId, CopperLayer, Design, HoleClass, spans};
-use crate::commands::dfm::report::{Evidence, MeasurementKind};
-use crate::commands::dfm::rules::Conditions;
+use pcb_ir::geom::dfm::{
+    Distance, circular_region, region_clearance_sites_with_index, region_clearance_within,
+};
+use pcb_ir::geom::{BBox, ContourSet, Point, PreparedRegion, tol};
 
 use super::copper_clearance::{TiePermissions, conductor_subject};
 use super::{
     Drilled, Evaluation, Measured, MeasuredSite, Ownership, hole_subject, layers,
-    linework_clearance, spanned_layers, violates, without_own_lands,
+    linework_clearance, slot_matches, slot_subject, spanned_layers, violates, without_own_lands,
 };
+use crate::commands::dfm::design::{
+    ConductorId, CopperLayer, Design, Hole, HoleClass, Slot, spans,
+};
+use crate::commands::dfm::par_map;
+use crate::commands::dfm::pdk::SlotPlating;
+use crate::commands::dfm::report::{Evidence, MeasurementKind};
+use crate::commands::dfm::rules::Conditions;
 
-/// Preparation shared by adjacent NPTH tiers in one rule-engine run. Keys
-/// identify the immutable design, hole and layer, not just their geometry.
-/// Retain at most 1,000,000 vertices and 16 entries, never hole×conductor results
-/// for a whole design. An oversized result lives only until the next query.
-#[derive(Default)]
-pub(super) struct Preparation {
-    entries: VecDeque<LandRemainders>,
-    vertices: usize,
-    uncached: Vec<(ConductorId, ContourSet, PreparedRegion)>,
+enum Target<'a> {
+    Hole(usize, &'a Hole, HoleClass),
+    Slot(usize, &'a Slot),
 }
 
-struct LandRemainders {
-    key: [usize; 3],
-    window: BBox,
-    vertices: usize,
-    conductors: Vec<(ConductorId, ContourSet, PreparedRegion)>,
-}
-
-impl Preparation {
-    fn remainders(
-        &mut self,
-        key: [usize; 3],
-        copper: &CopperLayer,
-        design: &Design,
-        window: BBox,
-    ) -> anyhow::Result<&[(ConductorId, ContourSet, PreparedRegion)]> {
-        self.uncached.clear();
-        if !design.npth_lands[key[1]]
-            .iter()
-            .any(|link| link.copper_index as usize == key[2])
-        {
-            return Ok(&[]);
-        }
-        if let Some(slot) = self.entries.iter().position(|entry| entry.key == key) {
-            let entry = self.entries.remove(slot).unwrap();
-            if entry.window.contains_point(window.min) && entry.window.contains_point(window.max) {
-                self.entries.push_back(entry);
-                return Ok(&self.entries.back().unwrap().conductors);
-            }
-            self.vertices -= entry.vertices;
-        }
-        let conductors = npth_land_remainders(key[1], key[2], copper, design, window)?;
-        // Count empty conductor records too, bounding metadata independently
-        // of whether removing a land left any boundary behind.
-        let vertices = conductors
-            .iter()
-            .map(|(_, image, _)| 1 + image.rings().map(<[_]>::len).sum::<usize>())
-            .sum::<usize>();
-        if vertices > 1_000_000 {
-            self.uncached = conductors;
-            return Ok(&self.uncached);
-        }
-        while self.vertices + vertices > 1_000_000 || self.entries.len() == 16 {
-            self.vertices -= self.entries.pop_front().unwrap().vertices;
-        }
-        self.vertices += vertices;
-        self.entries.push_back(LandRemainders {
-            key,
-            window,
-            vertices,
-            conductors,
-        });
-        Ok(&self.entries.back().unwrap().conductors)
-    }
-}
-
-pub(super) fn evaluate(
+pub(super) fn evaluate_holes(
     limit_mm: f64,
     class: HoleClass,
     conditions: &Conditions,
     design: &Design,
-    preparation: &mut Preparation,
-    design_index: usize,
 ) -> anyhow::Result<Evaluation> {
-    let mut checked = 0;
-    let mut measured = Vec::new();
-    // A nonplated hole has no net for a tie to name.
-    let ties = match class {
-        HoleClass::Npth | HoleClass::MouseBite => Vec::new(),
-        HoleClass::Via | HoleClass::Pth => design
-            .copper_layers
-            .iter()
-            .map(|layer| TiePermissions::of(design, layer))
-            .collect::<anyhow::Result<Vec<_>>>()?,
-    };
-
-    // A placed hole is measured here too, against what its own Step's design
-    // does not hold: this Step's copper and that of the other placements.
-    for (hole_index, hole) in design
+    let items: Vec<_> = design
         .holes
         .iter()
         .enumerate()
-        .filter(|(_, hole)| hole.class.against_neighbours() == class)
-    {
-        let radius_mm = hole.diameter_mm / 2.0;
-        let owner = Ownership::of(
-            design,
-            hole.net,
-            hole.padstack,
-            hole.step,
-            hole.provenance.instance_index,
-            &design.hole_lands[hole_index],
-            Drilled::Disk {
-                center: hole.center,
-                radius_mm,
-            },
-        )?;
-        for (copper_index, copper) in spanned_layers(design, &hole.drill_span, conditions) {
-            checked += usize::from(hole.branch.is_none());
-            // An NPTH's own mounting land is not an offender; the rest of
-            // that land's conductor is measured without it.
-            // Only rings reaching the keepout can affect its measurements or
-            // overlap sites. Keep an uncertainty/tolerance guard and retain
-            // whole rings, so this introduces no artificial clipping edges.
-            let window = hole.bbox.expand(
-                limit_mm
-                    + 2.0 * design.resolution.accuracy.max_error_mm()
-                    + design
-                        .resolution
-                        .tolerance_mm
-                        .max(pcb_ir::geom::tol::EPSILON_MM),
-            );
-            let land_remainders = match class {
-                HoleClass::Npth | HoleClass::MouseBite => preparation.remainders(
-                    [design_index, hole_index, copper_index],
-                    copper,
-                    design,
-                    window,
-                )?,
-                HoleClass::Via | HoleClass::Pth => &[],
-            };
-            // Only a conductor whose bounds reach the keepout can enter it.
-            let nearest = copper
-                .conductors_near
-                .query(hole.bbox.expand(limit_mm))
-                .into_iter()
-                .map(|index| {
-                    let conductor = &copper.conductors[index];
-                    match land_remainders.iter().find(|(id, ..)| *id == conductor.id) {
-                        Some((_, image, boundary)) => (conductor, image, boundary),
-                        None => (conductor, &conductor.image, conductor.boundary()),
-                    }
-                })
-                .filter(|(conductor, ..)| spans(hole.branch, conductor.branch))
-                .filter(|(conductor, ..)| class == HoleClass::Npth || !owner.owns(conductor.id))
-                .filter_map(|(conductor, image, boundary)| {
-                    disk_to_copper_clearance(hole.center, radius_mm, image, boundary, limit_mm)
-                        .map(|distance| (conductor, image, boundary, distance))
-                })
-                .map(|(conductor, image, boundary, distance)| {
-                    let tied = match ties.get(copper_index) {
-                        Some(ties) => owner.tied(ties, copper, conductor.id, distance.second)?,
-                        None => false,
-                    };
-                    Ok((!tied).then_some((conductor, image, boundary, distance)))
-                })
-                .collect::<anyhow::Result<Vec<_>>>()?
-                .into_iter()
-                .flatten()
-                .min_by(|(.., left), (.., right)| left.mm.total_cmp(&right.mm));
+        .filter(|(_, h)| h.class.against_neighbours() == class)
+        .map(|(i, h)| Target::Hole(i, h, class))
+        .collect();
+    evaluate_targets(
+        &items,
+        matches!(class, HoleClass::Via | HoleClass::Pth),
+        class != HoleClass::Npth,
+        limit_mm,
+        conditions,
+        design,
+    )
+}
 
-            let Some((offender, offender_image, boundary, distance)) = nearest else {
-                continue;
+pub(super) fn evaluate_slots(
+    limit_mm: f64,
+    plating: SlotPlating,
+    conditions: &Conditions,
+    design: &Design,
+) -> anyhow::Result<Evaluation> {
+    let items: Vec<_> = design
+        .slots
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| slot_matches(s.plating, plating))
+        .map(|(i, s)| Target::Slot(i, s))
+        .collect();
+    let plated = plating == SlotPlating::Plated;
+    evaluate_targets(&items, plated, plated, limit_mm, conditions, design)
+}
+
+fn evaluate_targets(
+    items: &[Target<'_>],
+    plated: bool,
+    check_own: bool,
+    limit_mm: f64,
+    conditions: &Conditions,
+    design: &Design,
+) -> anyhow::Result<Evaluation> {
+    let ties = if plated {
+        design
+            .copper_layers
+            .iter()
+            .map(|l| TiePermissions::of(design, l))
+            .collect::<anyhow::Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
+    let margin = limit_mm
+        + 2.0 * design.resolution.accuracy.max_error_mm()
+        + design.resolution.tolerance_mm.max(tol::EPSILON_MM);
+    let per = par_map(items, |target| {
+        let (meta, links, drilled, subject, qbox, sb) = match *target {
+            Target::Hole(i, h, _) => (
+                &h.meta,
+                &design.hole_lands[i][..],
+                Drilled::Disk {
+                    center: h.center,
+                    radius_mm: h.diameter_mm / 2.0,
+                },
+                hole_subject(design, h, "hole"),
+                h.bbox.expand(limit_mm),
+                None,
+            ),
+            Target::Slot(i, s) => (
+                &s.meta,
+                &design.slot_lands[i][..],
+                Drilled::Outline(&s.outline),
+                slot_subject(design, s, "slot"),
+                s.outline.bbox.expand(limit_mm + tol::EPSILON_MM),
+                Some(s.outline.prepare_query()),
+            ),
+        };
+        let owner = Ownership::of(design, meta, links, drilled)?;
+        let (mut checked, mut measured) = (0, Vec::new());
+        for (ci, copper) in spanned_layers(design, &meta.drill_span, conditions) {
+            checked += usize::from(meta.branch.is_none());
+            let rems = match *target {
+                Target::Hole(hi, h, HoleClass::Npth | HoleClass::MouseBite) => {
+                    npth_land_remainders(hi, ci, copper, design, h.bbox.expand(margin))?
+                }
+                _ => Vec::new(),
             };
-            let finding_layers = layers([&hole.layer, &copper.layer]);
-            let subjects = vec![
-                hole_subject(design, hole, "hole"),
-                conductor_subject(design, offender.id, "offender", &copper.layer.name),
-            ];
-            let drilled = Evidence::circle("drilled_hole", hole.center, hole.diameter_mm);
-            let keepout = Evidence::circle(
-                "required_copper_keepout",
-                hole.center,
-                hole.diameter_mm + 2.0 * limit_mm,
-            );
-            let mut sites = Vec::new();
-            if violates(&distance, limit_mm) {
-                let drill = circular_region(hole.center, radius_mm, design.resolution)?;
-                sites = linework_clearance::report_sites(
-                    region_clearance_sites_with_index(
-                        &drill,
-                        &drill.prepare_query(),
-                        offender_image,
-                        boundary,
-                        limit_mm,
-                    )?,
-                    &finding_layers,
-                    limit_mm,
-                );
-                for site in &mut sites {
-                    site.evidence.extend([drilled.clone(), keepout.clone()]);
+            let mut nearest = None;
+            for idx in copper.conductors_near.query(qbox) {
+                let c = &copper.conductors[idx];
+                if !spans(meta.branch, c.branch) || (check_own && owner.owns(c.id)) {
+                    continue;
                 }
-                // The flattened drill can clear what the analytic disk does not.
-                if !sites.iter().any(|site| violates(&site.distance, limit_mm)) {
-                    let mut site = MeasuredSite::new(
-                        distance,
-                        BBox::spanning(distance.first, distance.second)
-                            .union(hole.bbox.expand(limit_mm)),
-                        finding_layers.clone(),
-                        vec![drilled, keepout],
-                        if distance.mm == 0.0 {
-                            MeasurementKind::Overlap
-                        } else {
-                            MeasurementKind::Clearance
-                        },
-                    );
-                    site.note = Some(
-                        "The analytic drill clearance is below the configured limit.".to_owned(),
-                    );
-                    sites.push(site);
+                let (img, b) = rems
+                    .iter()
+                    .find(|(id, ..)| *id == c.id)
+                    .map_or((&c.image, c.boundary()), |(_, i, b)| (i, b));
+                let Some(d) = (match *target {
+                    Target::Hole(_, h, _) => {
+                        disk_to_copper_clearance(h.center, h.diameter_mm / 2.0, img, b, limit_mm)
+                    }
+                    Target::Slot(_, s) => {
+                        region_clearance_within(&s.outline, sb.as_ref().unwrap(), img, b, limit_mm)
+                    }
+                }) else {
+                    continue;
+                };
+                if nearest
+                    .as_ref()
+                    .is_some_and(|(.., best): &(_, _, _, Distance)| d.mm >= best.mm)
+                {
+                    continue;
                 }
-                for site in &mut sites {
-                    site.subjects = subjects.clone();
+                if !ties
+                    .get(ci)
+                    .map(|t| owner.tied(t, copper, c.id, d.second))
+                    .transpose()?
+                    .unwrap_or(false)
+                {
+                    nearest = Some((c, img, b, d));
                 }
             }
-            let mut bbox = hole.bbox.expand(limit_mm);
-            bbox.include_point(distance.second);
+            let Some((off, img, b, d)) = nearest else {
+                continue;
+            };
+            let fl = layers([&meta.layer, &copper.layer]);
+            let subjects = vec![
+                subject.clone(),
+                conductor_subject(design, off.id, "offender", &copper.layer.name),
+            ];
+            let mut sites = Vec::new();
+            if violates(&d, limit_mm) {
+                let (ev, region, rb): (
+                    [Evidence; 2],
+                    Cow<'_, ContourSet>,
+                    Option<&PreparedRegion>,
+                ) = match *target {
+                    Target::Hole(_, h, _) => (
+                        [
+                            Evidence::circle("drilled_hole", h.center, h.diameter_mm),
+                            Evidence::circle(
+                                "required_copper_keepout",
+                                h.center,
+                                h.diameter_mm + 2.0 * limit_mm,
+                            ),
+                        ],
+                        Cow::Owned(circular_region(
+                            h.center,
+                            h.diameter_mm / 2.0,
+                            design.resolution,
+                        )?),
+                        None,
+                    ),
+                    Target::Slot(_, s) => (
+                        [
+                            Evidence::region("routed_slot", &s.outline),
+                            Evidence::bounds("offending_copper", off.image.bbox),
+                        ],
+                        Cow::Borrowed(&s.outline),
+                        sb.as_ref(),
+                    ),
+                };
+                let owned_b;
+                let db = match rb {
+                    Some(b) => b,
+                    None => {
+                        owned_b = region.prepare_query();
+                        &owned_b
+                    }
+                };
+                sites = linework_clearance::report_sites(
+                    region_clearance_sites_with_index(&region, db, img, b, limit_mm)?,
+                    &fl,
+                    limit_mm,
+                );
+                for s in &mut sites {
+                    s.subjects = subjects.clone();
+                    s.evidence.extend(ev.iter().cloned());
+                }
+                if let Target::Hole(_, h, _) = *target
+                    && !sites.iter().any(|s| violates(&s.distance, limit_mm))
+                {
+                    let kind = if d.mm == 0.0 {
+                        MeasurementKind::Overlap
+                    } else {
+                        MeasurementKind::Clearance
+                    };
+                    let mut site = MeasuredSite::new(
+                        d,
+                        BBox::spanning(d.first, d.second).union(h.bbox.expand(limit_mm)),
+                        fl.clone(),
+                        ev.to_vec(),
+                        kind,
+                    );
+                    site.subjects = subjects.clone();
+                    site.note =
+                        Some("The analytic drill clearance is below the configured limit.".into());
+                    sites.push(site);
+                }
+            }
+            let bbox = match *target {
+                Target::Hole(_, h, _) => h.bbox.expand(limit_mm).union(BBox::from_point(d.second)),
+                Target::Slot(_, s) => s.bbox.union(BBox::from_point(d.second)),
+            };
             measured.push(Measured {
-                distance,
+                distance: d,
                 bbox,
-                layers: finding_layers,
+                layers: fl,
                 subjects,
                 sites,
             });
         }
-    }
-
-    Ok(Evaluation { checked, measured })
+        Ok::<_, anyhow::Error>((checked, measured))
+    })
+    .into_iter()
+    .collect::<anyhow::Result<Vec<_>>>()?;
+    Ok(Evaluation {
+        checked: per.iter().map(|(c, _)| *c).sum(),
+        measured: per.into_iter().flat_map(|(_, m)| m).collect(),
+    })
 }
 
-/// The conductors on `copper` that hold an intentional land of the
-/// nonplated hole ([`Design::npth_lands`]), each without that land. Only the
-/// land's geometry is exempt, never its net.
 fn npth_land_remainders(
-    hole_index: usize,
-    copper_index: usize,
+    hi: usize,
+    ci: usize,
     copper: &CopperLayer,
     design: &Design,
     window: BBox,
 ) -> anyhow::Result<Vec<(ConductorId, ContourSet, PreparedRegion)>> {
-    let lands = design.npth_lands[hole_index]
+    let lands: Vec<_> = design.npth_lands[hi]
         .iter()
-        .filter(|link| link.copper_index as usize == copper_index)
-        .map(|link| &copper.lands[link.land_index as usize])
-        .collect::<Vec<_>>();
+        .filter(|&&(lci, _)| lci as usize == ci)
+        .map(|&(_, li)| &copper.lands[li as usize])
+        .collect();
     if lands.is_empty() {
         return Ok(Vec::new());
     }
     copper
         .conductors
         .iter()
-        .filter_map(|conductor| {
-            let image = without_own_lands(
-                conductor,
-                lands.iter().copied(),
-                design.resolution,
-                Some(window),
-            );
-            image.transpose().map(|image| {
-                let image = image?;
-                let boundary = image.prepare_query();
-                Ok((conductor.id, image, boundary))
-            })
+        .filter_map(|c| {
+            without_own_lands(c, lands.iter().copied(), design.resolution, Some(window))
+                .transpose()
+                .map(|img| {
+                    let img = img?;
+                    let b = img.prepare_query();
+                    Ok((c.id, img, b))
+                })
         })
         .collect()
 }
 
 fn disk_to_copper_clearance(
     center: Point,
-    radius_mm: f64,
-    copper: &pcb_ir::geom::ContourSet,
-    boundary: &pcb_ir::geom::PreparedRegion,
+    r: f64,
+    copper: &ContourSet,
+    boundary: &PreparedRegion,
     limit_mm: f64,
 ) -> Option<Distance> {
-    // Match ContourSet's closed, tolerance-inclusive containment, but reuse
-    // the conductor's boundary hierarchy instead of scanning every edge for
-    // every hole. Keep its exact bounds gate, including near an outer edge.
-    // Only boundary proximity within the tolerance matters for containment;
-    // do not compute an unrestricted nearest distance just to test the sign.
-    let epsilon = copper.tolerance().max(pcb_ir::geom::tol::EPSILON_MM);
+    let eps = copper.tolerance().max(tol::EPSILON_MM);
     if copper.bbox.contains_point(center)
         && (boundary.contains_regular_point(center)
             || boundary
-                .nearest_within(center, epsilon)
-                .is_some_and(|distance| distance.mm <= epsilon))
+                .nearest_within(center, eps)
+                .is_some_and(|d| d.mm <= eps))
     {
         return Some(Distance::with_uncertainty(
             0.0,
@@ -319,16 +301,8 @@ fn disk_to_copper_clearance(
             copper.uncertainty_mm,
         ));
     }
-    let nearest = boundary.canonical_nearest_within(center, radius_mm + limit_mm)?;
-    let direction = nearest.second - center;
-    let direction = if direction.length() <= f64::EPSILON {
-        Point::new(1.0, 0.0)
-    } else {
-        direction / direction.length()
-    };
-    if nearest.mm <= radius_mm {
-        // The copper boundary lies inside the drill disk, so this point is
-        // shared by both closed regions even when neither center is contained.
+    let nearest = boundary.canonical_nearest_within(center, r + limit_mm)?;
+    if nearest.mm <= r {
         return Some(Distance::with_uncertainty(
             0.0,
             nearest.second,
@@ -336,9 +310,10 @@ fn disk_to_copper_clearance(
             nearest.uncertainty_mm,
         ));
     }
+    let dir = pcb_ir::geom::dfm::unit_dir(nearest.second - center);
     Some(Distance::with_uncertainty(
-        nearest.mm - radius_mm,
-        center + direction * radius_mm,
+        nearest.mm - r,
+        center + dir * r,
         nearest.second,
         nearest.uncertainty_mm,
     ))
@@ -1099,5 +1074,339 @@ limit = { minimum = "0.45 mm" }"#,
             results.rules[0].skip_reason.as_deref(),
             Some("rule conditions do not apply to this stackup")
         );
+    }
+}
+
+#[cfg(test)]
+mod slot_tests {
+    use crate::LayoutTarget;
+    use crate::commands::dfm::fixtures;
+    use crate::commands::dfm::{self, report};
+
+    fn pdk(plating: &str) -> String {
+        // The fixtures' slots stop short of the full stack, on purpose.
+        fixtures::pdk(&format!(
+            r#"[profiles.test.support]
+drill_spans = ["blind", "buried"]
+[[rules.copper.slot_clearance]]
+id = "slot-clearance"
+select = {{ plating = "{plating}" }}
+limit = {{ minimum = "0.20 mm" }}"#
+        ))
+    }
+
+    // Declaration order deliberately differs from physical copper order.
+    fn board(plating: &str, slot_set: &str, copper: &str) -> String {
+        format!(
+            r#"<IPC-2581 revision="C" xmlns="http://webstds.ipc.org/2581">
+<Content roleRef="owner"><FunctionMode mode="FABRICATION"/><StepRef name="board"/>
+<LayerRef name="L0"/><LayerRef name="L1"/><LayerRef name="L2"/><LayerRef name="ROUT"/>
+<DictionaryStandard units="MILLIMETER"><EntryStandard id="land"><Oval width="2.4" height="1"/></EntryStandard></DictionaryStandard>
+</Content><Ecad><CadHeader units="MILLIMETER"/><CadData>
+<Layer name="L0" layerFunction="CONDUCTOR" side="TOP" polarity="POSITIVE"/>
+<Layer name="L2" layerFunction="CONDUCTOR" side="BOTTOM" polarity="POSITIVE"/>
+<Layer name="L1" layerFunction="CONDUCTOR" side="INTERNAL" polarity="POSITIVE"/>
+<Layer name="ROUT" layerFunction="ROUT" side="ALL" polarity="POSITIVE"><Span fromLayer="L0" toLayer="L1"/></Layer>
+<Stackup name="primary" overallThickness="1.6" tolPlus="0" tolMinus="0" whereMeasured="METAL" stackupStatus="PROPOSED">
+<StackupGroup name="group" thickness="1.6" tolPlus="0" tolMinus="0">
+<StackupLayer layerOrGroupRef="L0" thickness="0.035" tolPlus="0" tolMinus="0" sequence="0"/>
+<StackupLayer layerOrGroupRef="L1" thickness="0.035" tolPlus="0" tolMinus="0" sequence="1"/>
+<StackupLayer layerOrGroupRef="L2" thickness="0.035" tolPlus="0" tolMinus="0" sequence="2"/>
+</StackupGroup></Stackup>
+<Step name="board" type="BOARD"><Datum x="0" y="0"/><Profile><Polygon><PolyBegin x="-50" y="-50"/><PolyStepSegment x="50" y="-50"/><PolyStepSegment x="50" y="50"/><PolyStepSegment x="-50" y="50"/><PolyStepSegment x="-50" y="-50"/></Polygon></Profile>
+<PadStackDef name="land-stack"><PadstackPadDef layerRef="L0" padUse="REGULAR"><Location x="0" y="0"/><StandardPrimitiveRef id="land"/></PadstackPadDef></PadStackDef>
+{copper}
+<LayerFeature layerRef="ROUT"><Set {slot_set}>
+<SlotCavity name="S1" platingStatus="{plating}"><Location x="0" y="0"/><Oval width="2" height="0.6"/></SlotCavity>
+</Set></LayerFeature></Step></CadData></Ecad></IPC-2581>"#
+        )
+    }
+
+    fn check(xml: &str, pdk: &str) -> report::DfmReport {
+        fixtures::report(xml, pdk, LayoutTarget::Board)
+    }
+
+    fn copper(net: &str) -> String {
+        format!(
+            r#"<LayerFeature layerRef="L0"><Set {net}><Features><Contour><Polygon>
+<PolyBegin x="1.1" y="-0.5"/><PolyStepSegment x="2" y="-0.5"/>
+<PolyStepSegment x="2" y="0.5"/><PolyStepSegment x="1.1" y="0.5"/><PolyStepSegment x="1.1" y="-0.5"/>
+</Polygon></Contour></Features></Set></LayerFeature>"#
+        )
+    }
+
+    #[test]
+    fn width_report_states_the_physical_span_with_shuffled_layers() {
+        let source = pdk("plated")
+            .replace("rules.copper.slot_clearance", "rules.drilling.slot_width")
+            .replace("0.20 mm", "0.80 mm");
+        let result = check(&board("PLATED", "", ""), &source);
+        let finding = &result.findings[0];
+        assert!((finding.measurement.actual_mm().unwrap() - 0.6).abs() < 1e-8);
+        let span = finding.subjects[0].drill_span.as_ref().unwrap();
+        assert_eq!((span.first_copper_index, span.last_copper_index), (0, 1));
+    }
+
+    #[test]
+    fn standard_slot_copper_checks_require_npth_minimum_and_warn_above_it() {
+        let standard = dfm::builtin_pdks()
+            .iter()
+            .find(|pdk| pdk.name == "standard")
+            .unwrap();
+        for (plating, gap) in [("PLATED", 0.1), ("NONPLATED", 0.1), ("NONPLATED", 0.3)] {
+            let copper = copper("net=\"N2\"").replace("1.1", &(1.0 + gap).to_string());
+            let xml = board(plating, "net=\"N1\"", &copper)
+                .replace(r#"toLayer="L1""#, r#"toLayer="L2""#)
+                .replace("height=\"0.6\"", "height=\"1\"")
+                .replace(
+                    "<Datum x=\"0\" y=\"0\"/>",
+                    r#"<Datum x="0" y="0"/><Profile><Polygon>
+<PolyBegin x="-10" y="-10"/><PolyStepSegment x="10" y="-10"/>
+<PolyStepSegment x="10" y="10"/><PolyStepSegment x="-10" y="10"/>
+<PolyStepSegment x="-10" y="-10"/></Polygon></Profile>"#,
+                );
+            let result = check(&xml, standard.source);
+            let fails = plating == "NONPLATED" && gap < 0.2;
+            assert_eq!(matches!(result.verdict, report::Verdict::Fail), fails);
+            assert_eq!(result.summary.errors, usize::from(fails));
+            let finding = result
+                .findings
+                .iter()
+                .find(|finding| finding.rule_id.contains("slot_clearance"))
+                .unwrap();
+            assert_eq!(
+                finding.severity,
+                if fails {
+                    report::Severity::Error
+                } else {
+                    report::Severity::Warning
+                }
+            );
+            assert!((finding.measurement.actual_mm().unwrap() - gap).abs() < 1e-8);
+            assert_eq!(finding.subjects[0].kind, "routed_slot");
+
+            let enclosure = result
+                .findings
+                .iter()
+                .find(|finding| finding.rule_id.contains("plated_slot_enclosure"));
+            if plating == "PLATED" {
+                let enclosure = enclosure.unwrap();
+                assert_eq!(enclosure.severity, report::Severity::Warning);
+                assert_eq!(enclosure.measurement.actual_mm(), Some(0.0));
+            } else {
+                assert!(enclosure.is_none(), "nonplated slots need no copper land");
+            }
+
+            let missing = xml.replace(
+                "<Span fromLayer=\"L0\" toLayer=\"L2\"/>",
+                "<Span fromLayer=\"L0\"/>",
+            );
+            let unresolved = check(&missing, standard.source);
+            let slot_rule = unresolved
+                .rules
+                .iter()
+                .find(|rule| {
+                    rule.id
+                        .contains(&format!(".{}_slot_clearance", plating.to_lowercase()))
+                })
+                .unwrap();
+            assert!(matches!(slot_rule.status, report::RuleStatus::Incomplete));
+            assert!(
+                slot_rule
+                    .skip_reason
+                    .as_deref()
+                    .unwrap()
+                    .contains("no resolvable drill span")
+            );
+        }
+    }
+
+    #[test]
+    fn plated_ownership_and_nonplated_clearance_use_the_slot_ends_not_its_width() {
+        for (plating, selector, net, fails) in [
+            ("PLATED", "plated", "net=\"N1\"", false),
+            ("PLATED", "plated", "net=\"N2\"", true),
+            ("PLATED", "plated", "", true),
+            ("NONPLATED", "nonplated", "net=\"N1\"", true),
+        ] {
+            let result = check(&board(plating, "net=\"N1\"", &copper(net)), &pdk(selector));
+            assert_eq!(result.rules[0].checked, 2);
+            assert_eq!(result.findings.len(), usize::from(fails), "{result:#?}");
+            if fails {
+                let finding = &result.findings[0];
+                assert!((finding.measurement.actual_mm().unwrap() - 0.1).abs() < 1e-8);
+                assert_eq!(
+                    finding.subjects[0]
+                        .drill_span
+                        .as_ref()
+                        .unwrap()
+                        .last_copper_index,
+                    1
+                );
+                assert!(!finding.sites.is_empty());
+                assert!(
+                    result
+                        .scene
+                        .as_ref()
+                        .unwrap()
+                        .passes
+                        .iter()
+                        .any(|pass| pass.feature == "drills"
+                            && pass.layer.as_deref() == Some("ROUT"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_proven_physical_land_is_exempt_not_other_netless_copper() {
+        let land = r#"<LayerFeature layerRef="L0"><Set><Pad padstackDefRef="land-stack"><Location x="0" y="0"/><StandardPrimitiveRef id="land"/></Pad></Set></LayerFeature>"#;
+        let own = check(
+            &board("PLATED", "geometry=\"land-stack\"", land),
+            &pdk("plated"),
+        );
+        assert!(own.findings.is_empty());
+        // Unnamed, the land that wholly holds the slot is still its own; moved
+        // 0.5 mm, the 2.4 mm land no longer holds the 2 mm slot.
+        let held = check(&board("PLATED", "", land), &pdk("plated"));
+        assert!(held.findings.is_empty());
+        let moved = land.replace(r#"<Location x="0" y="0"/>"#, r#"<Location x="0.5" y="0"/>"#);
+        for (identity, copper_land) in [
+            ("", moved),
+            (
+                "geometry=\"land-stack\" net=\"N1\"",
+                land.replace("<Set>", "<Set net=\"N2\">"),
+            ),
+        ] {
+            let unproven = check(&board("PLATED", identity, &copper_land), &pdk("plated"));
+            assert_eq!(
+                unproven.findings.len(),
+                1,
+                "overlap or conflicting net is not ownership"
+            );
+        }
+        // Two lands of one pad own an unnamed slot only when together they
+        // hold it, 0.6 mm either side but not 1.5 mm, and are not two nets.
+        let pin = land.replace("</Pad>", r#"<PinRef componentRef="J1" pin="1"/></Pad>"#);
+        for (offset, nets, findings) in [
+            ("0.6", ["", ""], 0),
+            ("1.5", ["", ""], 1),
+            ("0.6", [" net=\"N1\"", " net=\"N2\""], 1),
+        ] {
+            let at = |x: &str, net: &str| {
+                pin.replace("<Set>", &format!("<Set{net}>")).replace(
+                    r#"<Location x="0""#,
+                    &format!(r#"<Location x="{x}{offset}""#),
+                )
+            };
+            let joined = format!(
+                r#"<Package name="P" type="OTHER"/><Component refDes="J1" packageRef="P" part="P" layerRef="L0" mountType="SMT"><Location x="0" y="0"/></Component>{}{}"#,
+                at("-", nets[0]),
+                at("", nets[1])
+            );
+            let report = check(&board("PLATED", "", &joined), &pdk("plated"));
+            assert!(report.rules[0].skip_reason.is_none(), "{report:#?}");
+            assert_eq!(report.findings.len(), findings, "{offset} {nets:?}");
+        }
+        let foreign = check(
+            &board(
+                "PLATED",
+                "geometry=\"land-stack\"",
+                &format!("{land}{}", copper("")),
+            ),
+            &pdk("plated"),
+        );
+        assert_eq!(foreign.findings.len(), 1);
+        assert_eq!(foreign.findings[0].subjects[1].kind, "unattributed_copper");
+        let nonplated = check(
+            &board("NONPLATED", "geometry=\"land-stack\"", land),
+            &pdk("nonplated"),
+        );
+        assert_eq!(nonplated.findings[0].measurement.actual_mm(), Some(0.0));
+    }
+
+    #[test]
+    fn a_mirrored_repeat_is_measured_once_and_a_missing_span_fails_closed() {
+        let source = pdk("plated");
+        let outside = board(
+            "PLATED",
+            "net=\"N1\"",
+            &copper("net=\"N2\"").replace("layerRef=\"L0\"", "layerRef=\"L2\""),
+        );
+        assert!(check(&outside, &source).findings.is_empty());
+        let inside = outside.replace("layerRef=\"L2\"", "layerRef=\"L1\"");
+        let panel = inside.replace("<StepRef name=\"board\"/>", "<StepRef name=\"panel\"/>")
+            .replace("</CadData>", r#"<Step name="panel" type="PALLET"><Profile><Polygon><PolyBegin x="-50" y="-50"/><PolyStepSegment x="100" y="-50"/><PolyStepSegment x="100" y="100"/><PolyStepSegment x="-50" y="100"/><PolyStepSegment x="-50" y="-50"/></Polygon></Profile><StepRepeat stepRef="board" x="10" y="20" nx="2" ny="1" dx="20" dy="0" mirror="true"/></Step></CadData>"#);
+        let repeated = fixtures::report(&panel, &source, LayoutTarget::BoardArray);
+        assert_eq!(repeated.rules[0].checked, 4);
+        let [finding] = repeated.findings.as_slice() else {
+            panic!("the board is measured once: {:?}", repeated.findings);
+        };
+        assert!((finding.measurement.actual_mm().unwrap() - 0.1).abs() < 1e-8);
+        let placements = &repeated.frames[finding.frame as usize].placements;
+        assert_eq!(placements.len(), 2);
+        assert!(
+            placements.iter().all(|placement| {
+                let [a, b, c, d, ..] = placement.transform;
+                a * d - b * c < 0.0
+            }),
+            "it occurs at both mirrored placements"
+        );
+        let missing = inside.replace(
+            "<Span fromLayer=\"L0\" toLayer=\"L1\"/>",
+            "<Span fromLayer=\"L0\"/>",
+        );
+        let unresolved = check(&missing, &source);
+        assert!(matches!(unresolved.verdict, report::Verdict::Fail));
+        assert!(unresolved.findings.is_empty());
+        assert!(
+            unresolved.rules[0]
+                .skip_reason
+                .as_deref()
+                .unwrap()
+                .contains("no resolvable drill span")
+        );
+        let inactive = source.replace("limit = { minimum = \"0.20 mm\" }", "cases = [{ id = \"two\", when = { copper_layers = { exact = 2 } }, limit = { minimum = \"0.20 mm\" } }]");
+        assert!(matches!(
+            check(&missing, &inactive).rules[0].status,
+            report::RuleStatus::NotApplicable
+        ));
+    }
+
+    /// KiCad 10.0.8's export of a USB Micro-B footprint, which names no
+    /// padstack on a slot's `Set`. Each outer shield slot is drilled through
+    /// two F.Cu lands of pin SH: its own oval pad and the SMD pad over it.
+    #[test]
+    fn a_slot_through_several_lands_is_measured_only_when_they_are_one_pad() {
+        // Git may check the fixture out with CRLF on Windows.
+        let one_pad = &include_str!("../fixtures/usb_micro_b.xml").replace("\r\n", "\n");
+        // The SMD lands renumbered as pin 5: each slot now joins two pads.
+        let smd = "<StandardPrimitiveRef id=\"ROUNDRECT_5\"/>\n              <PinRef componentRef=\"J18\" pin=\"";
+        let two_pads = one_pad.replace(&format!("{smd}SH"), &format!("{smd}5"));
+        assert_ne!(*one_pad, two_pads);
+        fn blocked(report: &report::DfmReport) -> Vec<&str> {
+            let rules = report.rules.iter();
+            rules
+                .filter(|rule| matches!(rule.status, report::RuleStatus::Incomplete))
+                .filter_map(|rule| rule.skip_reason.as_deref())
+                .collect()
+        }
+        for pdk in dfm::builtin_pdks() {
+            let report = check(one_pad, pdk.source);
+            assert!(
+                matches!(report.verdict, report::Verdict::Pass),
+                "{}",
+                pdk.name
+            );
+            assert_eq!(blocked(&report), [""; 0], "{}", pdk.name);
+            let report = check(&two_pads, pdk.source);
+            assert!(
+                blocked(&report)
+                    .iter()
+                    .any(|reason| reason.contains("ambiguous physical-land")),
+                "{}",
+                pdk.name
+            );
+        }
     }
 }

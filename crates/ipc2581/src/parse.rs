@@ -34,23 +34,52 @@ fn single_feature_offset(locations: &[Point], xform: Option<Xform>) -> Point {
 pub(crate) fn parse(doc: &Dom) -> Result<Ipc2581> {
     let parser = Parser {
         doc,
-        interner: Interner::new(),
+        interner: InternerStore::Owned(Interner::new()),
         ecad_units: None,
         specs: HashMap::new(),
     };
     parser.parse_document()
 }
 
-struct Parser<'a> {
+enum InternerStore<'a, 'b> {
+    Owned(Interner),
+    #[cfg_attr(target_family = "wasm", allow(dead_code))]
+    Shared(&'b std::sync::Mutex<Interner>, HashMap<&'a str, Symbol>),
+}
+
+impl<'a> InternerStore<'a, '_> {
+    fn intern(&mut self, s: &'a str) -> Symbol {
+        match self {
+            Self::Owned(interner) => interner.intern(s),
+            Self::Shared(mutex, local) => *local
+                .entry(s)
+                .or_insert_with(|| mutex.lock().unwrap().intern(s)),
+        }
+    }
+    fn resolve(&self, sym: Symbol) -> &str {
+        let Self::Owned(interner) = self else {
+            unreachable!()
+        };
+        interner.resolve(sym)
+    }
+    fn into_owned(self) -> Interner {
+        let Self::Owned(interner) = self else {
+            unreachable!()
+        };
+        interner
+    }
+}
+
+struct Parser<'a, 'b> {
     doc: &'a Dom<'a>,
-    interner: Interner,
+    interner: InternerStore<'a, 'b>,
     /// `CadHeader` units, which the dimensions of the Ecad section are in.
     ecad_units: Option<Units>,
     /// `CadHeader` specs, for the stackup layers that reference them.
     specs: HashMap<Symbol, Spec>,
 }
 
-impl<'a> Parser<'a> {
+impl<'a, 'b> Parser<'a, 'b> {
     fn name(&self, node: &Node) -> &'a str {
         self.doc.name(*node)
     }
@@ -116,7 +145,7 @@ impl<'a> Parser<'a> {
             self.parse_content(&content_node.ok_or(Ipc2581Error::MissingElement("Content"))?)?;
 
         Ok(Ipc2581 {
-            interner: self.interner,
+            interner: self.interner.into_owned(),
             revision,
             content,
             logistic_header,
@@ -614,8 +643,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_poly(&mut self, node: &Node, units: Units, missing: &'static str) -> Result<Poly> {
-        // Nearly every child is a point, so their count sizes the table once.
-        let mut points = Vec::with_capacity(self.element_children(node).count());
+        let mut points = Vec::with_capacity(8);
         let mut curves = Vec::new();
         let mut begin = None;
         let mut xform = None;
@@ -624,10 +652,10 @@ impl<'a> Parser<'a> {
         points.push(ORIGIN);
         for child in self.element_children(node) {
             match self.name(&child) {
-                "PolyBegin" => begin = Some(self.point(&child, "x", "y", "PolyBegin", units)?),
                 "PolyStepSegment" => {
                     points.push(self.point(&child, "x", "y", "PolyStepSegment", units)?)
                 }
+                "PolyBegin" => begin = Some(self.point(&child, "x", "y", "PolyBegin", units)?),
                 "PolyStepCurve" => {
                     curves.push(PolyCurve {
                         point: points.len() as u32,
@@ -656,9 +684,22 @@ impl<'a> Parser<'a> {
         element: &'static str,
         units: Units,
     ) -> Result<Point> {
+        let (xv, yv) = self.doc.attr_pair(*node, x, y);
+        let parse_coord = |raw: Option<&str>, attr: &'static str| -> Result<f64> {
+            let raw = raw.ok_or(Ipc2581Error::MissingAttribute { element, attr })?;
+            let value: f64 = fast_float2::parse(raw.trim()).map_err(|_| {
+                Ipc2581Error::InvalidAttribute(format!("Invalid float for {attr}: {raw}"))
+            })?;
+            if !value.is_finite() {
+                return Err(Ipc2581Error::InvalidAttribute(format!(
+                    "Invalid float for {attr}: {raw}"
+                )));
+            }
+            Ok(crate::units::to_mm(value, units))
+        };
         Ok(Point {
-            x: self.mm(node, x, element, units)?,
-            y: self.mm(node, y, element, units)?,
+            x: parse_coord(xv, x)?,
+            y: parse_coord(yv, y)?,
         })
     }
 
@@ -1352,6 +1393,7 @@ impl<'a> Parser<'a> {
             phy_net_groups: Vec::new(),
             layer_features: Vec::new(),
         };
+        let mut layer_feature_nodes = Vec::new();
         for child in self.element_children(node) {
             match self.name(&child) {
                 "Datum" => step.datum = Some(self.parse_datum(&child)?),
@@ -1364,9 +1406,38 @@ impl<'a> Parser<'a> {
                 "PhyNetGroup" => step.phy_net_groups.push(PhyNetGroup {
                     name: self.required_attr(&child, "name", "PhyNetGroup")?,
                 }),
-                "LayerFeature" => step.layer_features.push(self.parse_layer_feature(&child)?),
+                "LayerFeature" => layer_feature_nodes.push(child),
                 _ => {}
             }
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if layer_feature_nodes.len() >= 2 && matches!(self.interner, InternerStore::Owned(_)) {
+            use rayon::prelude::*;
+            let owned = std::mem::replace(
+                &mut self.interner,
+                InternerStore::Owned(Interner::with_capacity(0)),
+            )
+            .into_owned();
+            let mutex = std::sync::Mutex::new(owned);
+            let (doc, ecad_units) = (self.doc, self.ecad_units);
+            let parsed: Result<Vec<LayerFeature>> = layer_feature_nodes
+                .into_par_iter()
+                .map(|child| {
+                    Parser {
+                        doc,
+                        interner: InternerStore::Shared(&mutex, HashMap::with_capacity(128)),
+                        ecad_units,
+                        specs: HashMap::new(),
+                    }
+                    .parse_layer_feature(&child)
+                })
+                .collect();
+            self.interner = InternerStore::Owned(mutex.into_inner().unwrap());
+            step.layer_features = parsed?;
+            return Ok(step);
+        }
+        for child in layer_feature_nodes {
+            step.layer_features.push(self.parse_layer_feature(&child)?);
         }
         Ok(step)
     }
@@ -2594,10 +2665,7 @@ enum Sign {
 fn parse_f64(value: &str, attr: &str, sign: Sign, units: Option<Units>) -> Result<f64> {
     let invalid =
         |why: &str| Ipc2581Error::InvalidAttribute(format!("Value for {attr} {why}: {value}"));
-    let parsed = value
-        .trim()
-        .parse::<f64>()
-        .map_err(|_| invalid("is not a number"))?;
+    let parsed: f64 = fast_float2::parse(value.trim()).map_err(|_| invalid("is not a number"))?;
     if matches!(sign, Sign::NonNegative) && !(0.0..=3.4e38).contains(&parsed) {
         return Err(invalid("is outside the IPC-2581C non-negative range"));
     }

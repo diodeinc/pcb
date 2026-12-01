@@ -1,19 +1,11 @@
-//! Configured PDK capabilities lowered to rules the engine evaluates.
-//!
-//! A rule is pure data: an identity, a limit, a severity, and a [`RuleKind`]
-//! naming which measurement the engine runs. Rule ids are the PDK capability
-//! paths, so a report consumer can find every limit's source line in the PDK
-//! verbatim; a capability's preferred tier lowers to a warning-level rule
-//! under `<capability>.preferred`, with or without a binding minimum.
-
 use anyhow::Result;
 
 use super::design::HoleClass;
 use super::pdk::{
-    AssemblyDiagnostic, BOARD_OUTLINE_RULE_ID, Case, CopperWeight, DrilledHoleKind, HoleKind,
-    LayerPosition, Length, LengthCase, LengthLimit, PartialDepth, Pdk, PlatedHoleKind, Profile,
-    ProfileStatus, Ratio, RatioLimit, RuleConditions, RuleMetadata, SelectingRule, SizeLimit,
-    SlotPlating, SoldermaskColor, StackupBuild, SurfaceFinish, ThicknessLimit,
+    AssemblyDiagnostic, BOARD_OUTLINE_RULE_ID, CopperWeight, DrilledHoleKind, HoleKind,
+    LayerPosition, Length, LengthLimit, PartialDepth, Pdk, PlatedHoleKind, Profile, ProfileStatus,
+    Ratio, RatioLimit, RuleConditions, RuleEntry, SizeLimit, SlotPlating, SoldermaskColor,
+    StackupBuild, SurfaceFinish, ThicknessLimit,
 };
 use super::report::{Severity, ViewRecipe};
 use crate::accessors::nominal_copper_weight;
@@ -21,7 +13,6 @@ use crate::accessors::nominal_copper_weight;
 #[derive(Debug, Clone)]
 pub(super) struct Rule {
     pub id: String,
-    /// The PDK rule this was lowered from. Its cases and tiers share it.
     pub authored_id: String,
     pub title: String,
     pub severity: Severity,
@@ -53,35 +44,26 @@ impl Conditions {
         if self.minimum_copper_layers.is_none() && self.maximum_copper_layers.is_none() {
             return true;
         }
-        let Some(stackup) = design.stackup.as_ref() else {
-            return false;
-        };
-        let count = stackup.copper_layers.len() as u32;
-        self.minimum_copper_layers
-            .is_none_or(|minimum| count >= minimum)
-            && self
-                .maximum_copper_layers
-                .is_none_or(|maximum| count <= maximum)
+        design.stackup.as_ref().is_some_and(|s| {
+            let n = s.copper_layers.len() as u32;
+            self.minimum_copper_layers.is_none_or(|m| n >= m)
+                && self.maximum_copper_layers.is_none_or(|m| n <= m)
+        })
     }
 
     pub fn applies_to_layer(&self, layer: &super::design::CopperLayer) -> bool {
-        if self
-            .layer
-            .is_some_and(|position| position != layer.position)
-        {
+        if self.layer.is_some_and(|p| p != layer.position) {
             return false;
         }
-        let Some(required_oz) = self.copper_weight_oz else {
+        let Some(req) = self.copper_weight_oz else {
             return true;
         };
-        let actual_oz = layer.copper_weight_oz.or(match layer.position {
+        let oz = layer.copper_weight_oz.or(match layer.position {
             LayerPosition::Outer => self.assumed_outer_copper_weight_oz,
             LayerPosition::Inner => self.assumed_inner_copper_weight_oz,
         });
-        // A stated thickness only approximates the standard weight it names.
-        actual_oz.is_some_and(|actual| {
-            nominal_copper_weight(actual, layer.position == LayerPosition::Outer)
-                == Some(required_oz)
+        oz.is_some_and(|w| {
+            nominal_copper_weight(w, layer.position == LayerPosition::Outer) == Some(req)
         })
     }
 }
@@ -106,12 +88,9 @@ pub(super) enum LimitValue {
     Length(Length),
     Count(u32),
     Ratio(Ratio),
-    /// The values a board property may take; the rule permits no
-    /// nonconforming property.
     Allowed(Allowed),
 }
 
-/// What a board-property rule allows.
 #[derive(Debug, Clone)]
 pub(super) enum Allowed {
     CopperWeights(Vec<CopperWeight>),
@@ -119,44 +98,34 @@ pub(super) enum Allowed {
     Finishes(Vec<SurfaceFinish>),
     Colors(Vec<SoldermaskColor>),
     Size(SizeLimit),
-    /// Dielectric gaps within a tolerance of some template for the build.
     StackupTemplates {
         tolerance: Length,
         builds: Vec<StackupBuild>,
-        /// The board-thickness limits and where each applies: a build is
-        /// the board's only when its nominal thickness admits the board.
         thickness: Vec<(Conditions, ThicknessLimit)>,
     },
     DrillSpans(Vec<PartialDepth>),
     EvenCopperLayers,
 }
 
+fn join<'a>(it: impl IntoIterator<Item = &'a str>) -> String {
+    it.into_iter().collect::<Vec<_>>().join(", ")
+}
+
 impl Allowed {
-    /// The limit as the PDK states it.
     pub fn describe(&self) -> String {
         match self {
-            Self::CopperWeights(weights) => {
-                let weights = weights.iter().map(CopperWeight::original);
-                weights.collect::<Vec<_>>().join(", ")
-            }
-            Self::Thickness(limit) => limit.describe(),
-            Self::Finishes(finishes) => {
-                let finishes = finishes.iter().map(|finish| finish.label());
-                finishes.collect::<Vec<_>>().join(", ")
-            }
-            Self::Colors(colors) => {
-                let colors = colors.iter().map(SoldermaskColor::name);
-                colors.collect::<Vec<_>>().join(", ")
-            }
-            Self::Size(limit) => limit.describe(),
+            Self::CopperWeights(w) => join(w.iter().map(CopperWeight::original)),
+            Self::Thickness(l) => l.describe(),
+            Self::Finishes(f) => join(f.iter().map(|v| v.label())),
+            Self::Colors(c) => join(c.iter().map(SoldermaskColor::name)),
+            Self::Size(l) => l.describe(),
             Self::StackupTemplates { tolerance, .. } => format!(
                 "each dielectric gap within ± {} of a stackup template for the build",
                 tolerance.original()
             ),
-            Self::DrillSpans(spans) => std::iter::once("through")
-                .chain(spans.iter().map(|span| span.label()))
-                .collect::<Vec<_>>()
-                .join(", "),
+            Self::DrillSpans(s) => {
+                join(std::iter::once("through").chain(s.iter().map(|d| d.label())))
+            }
             Self::EvenCopperLayers => "an even copper layer count".to_owned(),
         }
     }
@@ -164,105 +133,57 @@ impl Allowed {
 
 impl LimitValue {
     pub fn length(&self) -> &Length {
-        match self {
-            Self::Length(length) => length,
-            Self::Count(_) | Self::Ratio(_) | Self::Allowed(_) => {
-                unreachable!("a non-length-valued rule has no length limit")
-            }
-        }
+        let Self::Length(v) = self else {
+            unreachable!()
+        };
+        v
     }
-
     pub fn count(&self) -> u32 {
-        match self {
-            Self::Count(count) => *count,
-            Self::Length(_) | Self::Ratio(_) | Self::Allowed(_) => {
-                unreachable!("a non-count-valued rule has no count limit")
-            }
-        }
+        let Self::Count(v) = self else { unreachable!() };
+        *v
     }
-
     pub fn ratio(&self) -> f64 {
-        match self {
-            Self::Ratio(ratio) => ratio.value(),
-            Self::Length(_) | Self::Count(_) | Self::Allowed(_) => {
-                unreachable!("a non-ratio-valued rule has no ratio limit")
-            }
-        }
+        let Self::Ratio(v) = self else { unreachable!() };
+        v.value()
     }
-
     pub fn allowed(&self) -> &Allowed {
-        match self {
-            Self::Allowed(allowed) => allowed,
-            Self::Length(_) | Self::Count(_) | Self::Ratio(_) => {
-                unreachable!("a numeric rule has no allowed values")
-            }
-        }
+        let Self::Allowed(v) = self else {
+            unreachable!()
+        };
+        v
     }
 }
 
-/// The measurement semantics of a rule: a size, a clearance, an enclosure,
-/// or a morphological residue over one of the design's entity pools.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RuleKind {
-    /// Predicate: an included assembly component has complete source data.
     AssemblyDiagnostic(AssemblyDiagnostic),
-    /// Count: conductive layers in the one physical stackup.
     CopperLayerCount,
-    /// Property: the physical stackup has an even number of conductive layers.
     CopperLayerParity,
-    /// Size: each hole's drilled diameter meets the limit.
     HoleDiameter(HoleClass),
-    /// Ratio: drilled physical span thickness divided by finished hole diameter.
     HoleAspectRatio(HoleClass),
-    /// Size: each routed slot's width meets the limit.
     SlotWidth(SlotPlating),
-    /// Clearance: holes with overlapping spans keep edge-to-edge distance.
     HolePairClearance(HoleClass, HoleClass),
-    /// Clearance: each circular hole stays inside and clear of its board profile.
     HoleToBoardEdgeClearance(HoleClass),
-    /// Clearance: each routed slot stays inside and clear of its board profile.
     SlotToBoardEdgeClearance(SlotPlating),
-    /// Enclosure: radial copper around each hole on the layers it lands on.
     AnnularRing(HoleClass),
-    /// Enclosure: nominal copper around the full materialized plated slot.
     PlatedSlotEnclosure,
-    /// Clearance: a circular drill stays clear of unrelated final copper.
     HoleToCopperClearance(HoleClass),
-    /// Clearance: a materialized slot stays clear of unrelated final copper.
     SlotToCopperClearance(SlotPlating),
-    /// Clearance: reference linework stays clear of each copper image.
     LineworkToCopperClearance(Linework),
-    /// Clearance: sibling board-array outlines keep their spacing.
     BoardArrayPairClearance,
-    /// Width: final composed copper material narrower than the limit.
     CopperFeatureWidth(CopperUse),
-    /// Clearance: final copper owned by distinct electrical conductors.
     CopperClearance(CopperUse),
-    /// Residue: final soldermask material between openings narrower than the limit.
     SoldermaskWeb,
-    /// Property: the standard weight of each copper layer at one position.
     CopperWeight(LayerPosition),
-    /// Property: the finished board thickness the physical stackup states.
     BoardThickness,
-    /// Property: the stackup's copper-to-copper dielectric gaps match one of
-    /// the fab's stackup templates for its build.
     DielectricGaps,
-    /// Property: the surface finish the stackup specifies.
     SurfaceFinish,
-    /// Property: the colour of each soldermask layer.
     SoldermaskColor,
-    /// Property: the extents of the checked layout's profile.
     BoardSize,
-    /// Property: the checked layout has a profile to fabricate. Every PDK
-    /// runs it.
     BoardOutline,
-    /// Property: each blind or buried span is one the profile lists.
     DrillSpans,
 }
 
-/// What a copper width or clearance rule measures: functional copper, or
-/// declared text and artwork, which change how the board reads, not what it
-/// conducts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CopperUse {
     Functional,
@@ -275,10 +196,6 @@ pub(super) enum Linework {
     BoardEdge,
 }
 
-/// Everything the engine and report know about a rule kind, in one table:
-/// what one `checked` unit is, the measured quantity and method, how a
-/// finding is titled and phrased, the roles of its two witness points, and
-/// the pools it reads.
 pub(super) struct Semantics {
     pub subject: &'static str,
     pub quantity: &'static str,
@@ -287,11 +204,9 @@ pub(super) struct Semantics {
     pub quantity_label: String,
     pub witness_roles: Option<[&'static str; 2]>,
     pub pools: Pools,
+    pub view: ViewRecipe,
 }
 
-/// The entity pools a rule reads, as a set. Extraction builds exactly the
-/// union over the configured rules, so a rule set pays only for what it
-/// measures.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Pools(u32);
 
@@ -299,8 +214,6 @@ impl Pools {
     pub const NONE: Self = Self(0);
     pub const STACKUP: Self = Self(1 << 0);
     pub const HOLES: Self = Self(1 << 1);
-    pub const SLOTS: Self = Self(1 << 13);
-    pub const SLOT_WIDTHS: Self = Self(1 << 16);
     pub const COPPER: Self = Self(1 << 2);
     pub const CONDUCTOR_OWNERSHIP: Self = Self(1 << 3);
     pub const HOLE_LANDS: Self = Self(1 << 6);
@@ -310,10 +223,11 @@ impl Pools {
     pub const SCORES: Self = Self(1 << 10);
     pub const BOARD_OUTLINES: Self = Self(1 << 11);
     pub const BOARD_ARRAYS: Self = Self(1 << 12);
+    pub const SLOTS: Self = Self(1 << 13);
     pub const COMPONENTS: Self = Self(1 << 14);
     pub const COMPONENT_TERMINATIONS: Self = Self(1 << 15);
+    pub const SLOT_WIDTHS: Self = Self(1 << 16);
     pub const NET_SHORTS: Self = Self(1 << 17);
-
     pub fn intersects(self, other: Self) -> bool {
         self.0 & other.0 != 0
     }
@@ -321,427 +235,89 @@ impl Pools {
 
 impl std::ops::BitOr for Pools {
     type Output = Self;
-
     fn bitor(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
 }
 
 impl RuleKind {
-    pub fn view_recipe(self) -> ViewRecipe {
+    pub fn semantics(self) -> Semantics {
+        use Pools as P;
         const DRILLS: &[&str] = &["drills", "board_outlines"];
         const COPPER: &[&str] = &["copper", "board_outlines"];
-        const COPPER_AND_DRILLS: &[&str] = &["copper", "drills", "board_outlines"];
-        let (kind, title, features): (_, _, &[_]) = match self {
-            Self::AssemblyDiagnostic(_) => ("assembly_readiness", "Assembly readiness", &[]),
-            Self::CopperLayerCount | Self::CopperLayerParity => {
-                ("copper_layer_count", "Copper layer count", &["stackup"])
-            }
-            Self::HoleDiameter(_) => ("hole_diameter", "Hole diameter", DRILLS),
-            Self::HoleAspectRatio(_) => ("hole_aspect_ratio", "Plated-hole aspect ratio", DRILLS),
-            Self::SlotWidth(_) => ("slot_width", "Slot width", DRILLS),
-            Self::HolePairClearance(_, _) => ("hole_clearance", "Hole-to-hole clearance", DRILLS),
-            Self::HoleToBoardEdgeClearance(_) => (
-                "hole_to_board_edge_clearance",
-                "Hole-to-board-edge clearance",
-                DRILLS,
-            ),
-            Self::SlotToBoardEdgeClearance(_) => (
-                "slot_to_board_edge_clearance",
-                "Slot-to-board-edge clearance",
-                DRILLS,
-            ),
-            Self::PlatedSlotEnclosure => (
-                "plated_slot_enclosure",
-                "Plated-slot copper enclosure",
-                COPPER_AND_DRILLS,
-            ),
-            Self::AnnularRing(_) => ("annular_ring", "Annular ring", COPPER_AND_DRILLS),
-            Self::HoleToCopperClearance(_) => (
-                "hole_to_copper_clearance",
-                "Hole-to-copper clearance",
-                COPPER_AND_DRILLS,
-            ),
-            Self::SlotToCopperClearance(_) => (
-                "slot_to_copper_clearance",
-                "Slot-to-copper clearance",
-                COPPER_AND_DRILLS,
-            ),
-            Self::LineworkToCopperClearance(Linework::BoardEdge) => {
-                ("board_edge_clearance", "Board-edge clearance", COPPER)
-            }
-            Self::LineworkToCopperClearance(Linework::VScore) => (
-                "vscore_clearance",
-                "V-score clearance",
-                &["copper", "scores", "board_outlines"],
-            ),
-            Self::BoardArrayPairClearance => {
-                ("array_spacing", "Array spacing", &["array_outlines"])
-            }
-            Self::CopperFeatureWidth(_) => ("copper_width", "Copper width", COPPER),
-            Self::CopperClearance(_) => ("copper_clearance", "Copper clearance", COPPER),
-            Self::SoldermaskWeb => (
-                "soldermask_web",
-                "Soldermask web",
-                &["mask_openings", "board_outlines"],
-            ),
-            Self::CopperWeight(_) => ("copper_weight", "Copper weight", &["stackup"]),
-            Self::BoardThickness => ("board_thickness", "Board thickness", &["stackup"]),
-            Self::DielectricGaps => ("dielectric_gaps", "Dielectric gaps", &["stackup"]),
-            Self::SurfaceFinish => ("surface_finish", "Surface finish", &[]),
-            Self::SoldermaskColor => ("soldermask_color", "Soldermask color", &[]),
-            Self::BoardSize => ("board_size", "Board size", &[]),
-            Self::BoardOutline => ("board_outline", "Board outline", &[]),
-            Self::DrillSpans => ("drill_spans", "Drill spans", DRILLS),
-        };
-        ViewRecipe {
-            kind,
-            title,
-            spatial: !matches!(
-                self,
-                Self::CopperLayerCount
-                    | Self::CopperLayerParity
-                    | Self::AssemblyDiagnostic(_)
-                    | Self::CopperWeight(_)
-                    | Self::BoardThickness
-                    | Self::DielectricGaps
-                    | Self::SurfaceFinish
-                    | Self::SoldermaskColor
-                    | Self::BoardSize
-                    | Self::BoardOutline
-                    | Self::DrillSpans
-            ),
-            features: features.to_vec(),
+        const COPPER_DRILLS: &[&str] = &["copper", "drills", "board_outlines"];
+        const STACKUP: &[&str] = &["stackup"];
+        let spatial = !matches!(
+            self,
+            Self::CopperLayerCount
+                | Self::CopperLayerParity
+                | Self::AssemblyDiagnostic(_)
+                | Self::CopperWeight(_)
+                | Self::BoardThickness
+                | Self::DielectricGaps
+                | Self::SurfaceFinish
+                | Self::SoldermaskColor
+                | Self::BoardSize
+                | Self::BoardOutline
+                | Self::DrillSpans
+        );
+        macro_rules! sem {
+            ($($p:pat => [$vk:expr, $vt:expr, $vf:expr; $sub:expr, $qty:expr, $m:expr; $ft:expr, $ql:expr; $w:expr; $pl:expr]),+ $(,)?) => {
+                match self {
+                    $($p => Semantics {
+                        subject: $sub, quantity: $qty, method: $m,
+                        finding_title: $ft.into(), quantity_label: $ql.into(),
+                        witness_roles: $w, pools: $pl,
+                        view: ViewRecipe { kind: $vk, title: $vt, spatial, features: ($vf as &[&str]).to_vec() },
+                    }),+
+                }
+            };
         }
-    }
-
-    pub fn semantics(self) -> Semantics {
-        match self {
-            Self::AssemblyDiagnostic(diagnostic) => Semantics {
-                subject: "component",
-                quantity: "assembly_diagnostic_count",
-                method: "assembly_component_diagnostics",
-                finding_title: assembly_title(diagnostic).to_owned(),
-                quantity_label: "assembly diagnostic count".to_owned(),
-                witness_roles: None,
-                pools: Pools::COMPONENTS
-                    | if diagnostic == AssemblyDiagnostic::MissingPhysicalTerminations {
-                        Pools::COMPONENT_TERMINATIONS
-                    } else {
-                        Pools::NONE
-                    },
-            },
-            Self::CopperLayerCount => Semantics {
-                subject: "stackup",
-                quantity: "copper_layer_count",
-                method: "physical_stackup_conductive_layer_count",
-                finding_title: "Copper layer count is outside the supported range".to_owned(),
-                quantity_label: "copper layer count".to_owned(),
-                witness_roles: None,
-                pools: Pools::STACKUP,
-            },
-            Self::CopperLayerParity => Semantics {
-                subject: "stackup",
-                quantity: "copper_layer_count",
-                method: "physical_stackup_conductive_layer_count_parity",
-                finding_title: "Copper layer count is odd".to_owned(),
-                quantity_label: "copper layer count".to_owned(),
-                witness_roles: None,
-                pools: Pools::STACKUP,
-            },
-            Self::HoleDiameter(class) => Semantics {
-                subject: "hole",
-                quantity: "hole_diameter",
-                method: "ipc_hole_diameter",
-                finding_title: format!("{} hole is below minimum diameter", class.label()),
-                quantity_label: format!("{} hole diameter", class.label()),
-                witness_roles: Some(["hole_boundary", "hole_boundary"]),
-                pools: Pools::HOLES,
-            },
-            Self::HoleAspectRatio(class) => Semantics {
-                subject: "hole",
-                quantity: "plated_hole_aspect_ratio",
-                method: "physical_drilled_span_thickness_over_finished_hole_diameter",
-                finding_title: format!("{} hole exceeds maximum aspect ratio", class.label()),
-                quantity_label: format!("{} hole aspect ratio", class.label()),
-                witness_roles: None,
-                pools: Pools::STACKUP | Pools::HOLES,
-            },
-            Self::SlotWidth(plating) => Semantics {
-                subject: "slot",
-                quantity: "slot_width",
-                method: "ipc_slot_width_or_outline_medial_axis_width",
-                finding_title: format!("{} slot is below minimum width", slot_label(plating)),
-                quantity_label: format!("{} routed slot width", slot_label(plating)),
-                witness_roles: Some(["first_slot_boundary", "second_slot_boundary"]),
-                pools: Pools::SLOTS | Pools::SLOT_WIDTHS,
-            },
-            Self::HolePairClearance(first, second) => Semantics {
-                subject: "hole",
-                quantity: "hole_edge_to_hole_edge_clearance",
-                method: "circle_edge_distance",
-                finding_title: format!(
-                    "{}-to-{} hole clearance is below minimum",
-                    first.label(),
-                    second.label()
-                ),
-                quantity_label: format!(
-                    "{}-to-{} hole edge-to-edge clearance",
-                    first.label(),
-                    second.label()
-                ),
-                witness_roles: Some(["first_hole_boundary", "second_hole_boundary"]),
-                pools: Pools::HOLES,
-            },
-            Self::HoleToBoardEdgeClearance(class) => Semantics {
-                subject: "hole",
-                quantity: "hole_edge_to_board_edge_clearance",
-                method: "circle_to_enclosing_physical_profile_boundary",
-                finding_title: format!("{} hole is too close to the board edge", class.label()),
-                quantity_label: format!("{} hole-to-board-edge clearance", class.label()),
-                witness_roles: Some(["hole_boundary", "board_outline"]),
-                pools: Pools::HOLES | Pools::BOARD_OUTLINES,
-            },
-            Self::SlotToBoardEdgeClearance(plating) => Semantics {
-                subject: "slot",
-                quantity: "slot_edge_to_board_edge_clearance",
-                method: "materialized_slot_to_enclosing_physical_profile_boundary",
-                finding_title: format!(
-                    "{} slot is too close to the board edge",
-                    slot_label(plating)
-                ),
-                quantity_label: format!(
-                    "{} routed-slot-to-board-edge clearance",
-                    slot_label(plating)
-                ),
-                witness_roles: Some(["slot_boundary", "board_outline"]),
-                pools: Pools::SLOTS | Pools::BOARD_OUTLINES,
-            },
-            Self::PlatedSlotEnclosure => Semantics {
-                subject: "slot_layer_pair",
-                quantity: "plated_slot_copper_enclosure",
-                method: "materialized_slot_to_cavity_filled_copper_boundary",
-                finding_title: "Plated-slot copper enclosure is below minimum".to_owned(),
-                quantity_label: "plated-slot copper enclosure".to_owned(),
-                witness_roles: Some(["slot_boundary", "copper_boundary"]),
-                pools: Pools::STACKUP
-                    | Pools::SLOTS
-                    | Pools::COPPER
-                    | Pools::SLOT_LANDS
-                    | Pools::RESOLVED_DRILL_SPANS,
-            },
-            Self::AnnularRing(class) => Semantics {
-                subject: "hole_layer_pair",
-                quantity: "annular_ring",
-                method: "maximal_centered_disk_minus_hole_radius",
-                finding_title: format!("{} annular ring is below minimum", class.label()),
-                quantity_label: format!("{} annular ring", class.label()),
-                witness_roles: Some(["hole_boundary", "copper_boundary"]),
-                pools: Pools::HOLES | Pools::COPPER | Pools::HOLE_LANDS,
-            },
-            Self::HoleToCopperClearance(class) => Semantics {
-                subject: "hole_layer_pair",
-                quantity: "hole_edge_to_unrelated_copper_clearance",
-                method: "analytic_circle_to_attributed_composed_copper_distance",
-                finding_title: format!(
-                    "{} hole clearance to unrelated copper is below minimum",
-                    class.label()
-                ),
-                quantity_label: format!(
-                    "{} hole edge-to-unrelated-copper clearance",
-                    class.label()
-                ),
-                witness_roles: Some(["drilled_hole", "offending_copper"]),
-                pools: Pools::HOLES
-                    | Pools::COPPER
-                    | Pools::NET_SHORTS
-                    | Pools::HOLE_LANDS
-                    | Pools::RESOLVED_DRILL_SPANS,
-            },
-            Self::SlotToCopperClearance(plating) => Semantics {
-                subject: "slot_layer_pair",
-                quantity: "slot_edge_to_unrelated_copper_clearance",
-                method: "materialized_slot_to_attributed_composed_copper_distance",
-                finding_title: format!(
-                    "{} slot clearance to unrelated copper is below minimum",
-                    slot_label(plating)
-                ),
-                quantity_label: format!(
-                    "{} slot edge-to-unrelated-copper clearance",
-                    slot_label(plating)
-                ),
-                witness_roles: Some(["routed_slot", "offending_copper"]),
-                pools: Pools::STACKUP
-                    | Pools::SLOTS
-                    | Pools::COPPER
-                    | Pools::NET_SHORTS
-                    | Pools::SLOT_LANDS
-                    | Pools::RESOLVED_DRILL_SPANS,
-            },
-            Self::LineworkToCopperClearance(Linework::VScore) => Semantics {
-                subject: "score_layer_pair",
-                quantity: "vscore_centerline_to_copper_clearance",
-                method: "segment_to_filled_region_boundary",
-                finding_title: "V-score centerline is too close to copper".to_owned(),
-                quantity_label: "V-score centerline-to-copper clearance".to_owned(),
-                witness_roles: Some(["vscore_centerline", "copper_boundary"]),
-                pools: Pools::SCORES | Pools::COPPER,
-            },
-            Self::LineworkToCopperClearance(Linework::BoardEdge) => Semantics {
-                subject: "outline_layer_pair",
-                quantity: "board_edge_to_copper_clearance",
-                method: "segment_to_filled_region_boundary",
-                finding_title: "Board edge is too close to copper".to_owned(),
-                quantity_label: "board-edge-to-copper clearance".to_owned(),
-                witness_roles: Some(["board_outline", "copper_boundary"]),
-                pools: Pools::BOARD_OUTLINES | Pools::COPPER,
-            },
-            Self::BoardArrayPairClearance => Semantics {
-                subject: "array_pair",
-                quantity: "board_array_outline_spacing",
-                method: "filled_profile_boundary_distance",
-                finding_title: "Board arrays are too close together".to_owned(),
-                quantity_label: "board-array outline spacing".to_owned(),
-                witness_roles: Some(["first_board_array", "second_board_array"]),
-                pools: Pools::BOARD_ARRAYS,
-            },
-            Self::CopperFeatureWidth(copper) => Semantics {
-                subject: "copper_layer",
-                quantity: "copper_feature_width",
-                method: "opening_candidate_then_medial_axis_width",
-                finding_title: match copper {
-                    CopperUse::Functional => "Copper feature is below minimum width",
-                    CopperUse::Text => "Copper text detail is below minimum width",
-                }
-                .to_owned(),
-                quantity_label: "copper feature width".to_owned(),
-                witness_roles: Some(["first_boundary", "second_boundary"]),
-                pools: Pools::COPPER,
-            },
-            Self::CopperClearance(copper) => Semantics {
-                subject: "conductor_pair",
-                quantity: "copper_to_copper_clearance",
-                method: "distinct_conductor_boundary_distance",
-                finding_title: match copper {
-                    CopperUse::Functional => "Copper spacing is below minimum",
-                    CopperUse::Text => "Copper text spacing is below minimum",
-                }
-                .to_owned(),
-                quantity_label: "copper-to-copper clearance".to_owned(),
-                witness_roles: Some(["first_conductor", "second_conductor"]),
-                // Islands touching a drill join no net.
-                pools: Pools::COPPER
-                    | Pools::CONDUCTOR_OWNERSHIP
-                    | Pools::NET_SHORTS
-                    | Pools::HOLES
-                    | Pools::SLOTS,
-            },
-            Self::SoldermaskWeb => Semantics {
-                subject: "soldermask_layer",
-                quantity: "soldermask_web_width",
-                method: "closing_candidate_then_medial_axis_width",
-                finding_title: "Soldermask web is below minimum".to_owned(),
-                quantity_label: "soldermask web width".to_owned(),
-                witness_roles: Some(["first_boundary", "second_boundary"]),
-                pools: Pools::MASKS,
-            },
-            Self::CopperWeight(position) => Semantics {
-                subject: "copper_layer",
-                quantity: "copper_weight",
-                method: "physical_stackup_standard_copper_weight",
-                finding_title: format!(
-                    "Copper weight is not supported on an {} layer",
-                    position_label(position)
-                ),
-                quantity_label: format!("{} copper weight", position_label(position)),
-                witness_roles: None,
-                pools: Pools::STACKUP,
-            },
-            Self::BoardThickness => Semantics {
-                subject: "stackup",
-                quantity: "finished_board_thickness",
-                method: "physical_stackup_thickness_against_nominal_tolerance",
-                finding_title: "Board thickness is not a supported finished thickness".to_owned(),
-                quantity_label: "finished board thickness".to_owned(),
-                witness_roles: None,
-                pools: Pools::STACKUP,
-            },
-            Self::DielectricGaps => Semantics {
-                subject: "stackup",
-                quantity: "dielectric_gaps",
-                method: "physical_stackup_dielectric_gaps_against_stackup_templates",
-                finding_title: "Stackup matches no stackup template for its build".to_owned(),
-                quantity_label: "copper-to-copper dielectric gaps".to_owned(),
-                witness_roles: None,
-                pools: Pools::STACKUP,
-            },
-            Self::SurfaceFinish => Semantics {
-                subject: "board",
-                quantity: "surface_finish",
-                method: "ipc_2581_surface_finish_spec",
-                finding_title: "Surface finish is not supported".to_owned(),
-                quantity_label: "surface finish".to_owned(),
-                witness_roles: None,
-                pools: Pools::NONE,
-            },
-            Self::SoldermaskColor => Semantics {
-                subject: "soldermask_layer",
-                quantity: "soldermask_color",
-                method: "ipc_2581_soldermask_spec_color",
-                finding_title: "Soldermask color is not supported".to_owned(),
-                quantity_label: "soldermask color".to_owned(),
-                witness_roles: None,
-                pools: Pools::NONE,
-            },
-            Self::BoardSize => Semantics {
-                subject: "board",
-                quantity: "board_extents",
-                method: "layout_profile_bounding_box",
-                finding_title: "Board size is outside the supported range".to_owned(),
-                quantity_label: "board extents".to_owned(),
-                witness_roles: None,
-                pools: Pools::NONE,
-            },
-            Self::BoardOutline => Semantics {
-                subject: "board",
-                quantity: "missing_board_outline_count",
-                method: "layout_profile_presence",
-                finding_title: "Board has no outline".to_owned(),
-                quantity_label: "missing board outline count".to_owned(),
-                witness_roles: None,
-                pools: Pools::NONE,
-            },
-            Self::DrillSpans => Semantics {
-                subject: "hole",
-                quantity: "unsupported_drill_span_count",
-                method: "declared_drill_span_against_profile_support",
-                finding_title: "Drill span the profile does not state it drills".to_owned(),
-                quantity_label: "blind or buried hole and slot count".to_owned(),
-                witness_roles: None,
-                pools: Pools::HOLES | Pools::SLOTS,
-            },
+        sem! {
+            Self::AssemblyDiagnostic(d) => ["assembly_readiness", "Assembly readiness", &[]; "component", "assembly_diagnostic_count", "assembly_component_diagnostics"; assembly_title(d), "assembly diagnostic count"; None; P::COMPONENTS | if d == AssemblyDiagnostic::MissingPhysicalTerminations { P::COMPONENT_TERMINATIONS } else { P::NONE }],
+            Self::CopperLayerCount => ["copper_layer_count", "Copper layer count", STACKUP; "stackup", "copper_layer_count", "physical_stackup_conductive_layer_count"; "Copper layer count is outside the supported range", "copper layer count"; None; P::STACKUP],
+            Self::CopperLayerParity => ["copper_layer_count", "Copper layer count", STACKUP; "stackup", "copper_layer_count", "physical_stackup_conductive_layer_count_parity"; "Copper layer count is odd", "copper layer count"; None; P::STACKUP],
+            Self::HoleDiameter(c) => ["hole_diameter", "Hole diameter", DRILLS; "hole", "hole_diameter", "ipc_hole_diameter"; format!("{} hole is below minimum diameter", c.label()), format!("{} hole diameter", c.label()); Some(["hole_boundary", "hole_boundary"]); P::HOLES],
+            Self::HoleAspectRatio(c) => ["hole_aspect_ratio", "Plated-hole aspect ratio", DRILLS; "hole", "plated_hole_aspect_ratio", "physical_drilled_span_thickness_over_finished_hole_diameter"; format!("{} hole exceeds maximum aspect ratio", c.label()), format!("{} hole aspect ratio", c.label()); None; P::STACKUP | P::HOLES],
+            Self::SlotWidth(p) => ["slot_width", "Slot width", DRILLS; "slot", "slot_width", "ipc_slot_width_or_outline_medial_axis_width"; format!("{} slot is below minimum width", slot_label(p)), format!("{} routed slot width", slot_label(p)); Some(["first_slot_boundary", "second_slot_boundary"]); P::SLOTS | P::SLOT_WIDTHS],
+            Self::HolePairClearance(a, b) => ["hole_clearance", "Hole-to-hole clearance", DRILLS; "hole", "hole_edge_to_hole_edge_clearance", "circle_edge_distance"; format!("{}-to-{} hole clearance is below minimum", a.label(), b.label()), format!("{}-to-{} hole edge-to-edge clearance", a.label(), b.label()); Some(["first_hole_boundary", "second_hole_boundary"]); P::HOLES],
+            Self::HoleToBoardEdgeClearance(c) => ["hole_to_board_edge_clearance", "Hole-to-board-edge clearance", DRILLS; "hole", "hole_edge_to_board_edge_clearance", "circle_to_enclosing_physical_profile_boundary"; format!("{} hole is too close to the board edge", c.label()), format!("{} hole-to-board-edge clearance", c.label()); Some(["hole_boundary", "board_outline"]); P::HOLES | P::BOARD_OUTLINES],
+            Self::SlotToBoardEdgeClearance(p) => ["slot_to_board_edge_clearance", "Slot-to-board-edge clearance", DRILLS; "slot", "slot_edge_to_board_edge_clearance", "materialized_slot_to_enclosing_physical_profile_boundary"; format!("{} slot is too close to the board edge", slot_label(p)), format!("{} routed-slot-to-board-edge clearance", slot_label(p)); Some(["slot_boundary", "board_outline"]); P::SLOTS | P::BOARD_OUTLINES],
+            Self::PlatedSlotEnclosure => ["plated_slot_enclosure", "Plated-slot copper enclosure", COPPER_DRILLS; "slot_layer_pair", "plated_slot_copper_enclosure", "materialized_slot_to_cavity_filled_copper_boundary"; "Plated-slot copper enclosure is below minimum", "plated-slot copper enclosure"; Some(["slot_boundary", "copper_boundary"]); P::STACKUP | P::SLOTS | P::COPPER | P::SLOT_LANDS | P::RESOLVED_DRILL_SPANS],
+            Self::AnnularRing(c) => ["annular_ring", "Annular ring", COPPER_DRILLS; "hole_layer_pair", "annular_ring", "maximal_centered_disk_minus_hole_radius"; format!("{} annular ring is below minimum", c.label()), format!("{} annular ring", c.label()); Some(["hole_boundary", "copper_boundary"]); P::HOLES | P::COPPER | P::HOLE_LANDS],
+            Self::HoleToCopperClearance(c) => ["hole_to_copper_clearance", "Hole-to-copper clearance", COPPER_DRILLS; "hole_layer_pair", "hole_edge_to_unrelated_copper_clearance", "analytic_circle_to_attributed_composed_copper_distance"; format!("{} hole clearance to unrelated copper is below minimum", c.label()), format!("{} hole edge-to-unrelated-copper clearance", c.label()); Some(["drilled_hole", "offending_copper"]); P::HOLES | P::COPPER | P::NET_SHORTS | P::HOLE_LANDS | P::RESOLVED_DRILL_SPANS],
+            Self::SlotToCopperClearance(p) => ["slot_to_copper_clearance", "Slot-to-copper clearance", COPPER_DRILLS; "slot_layer_pair", "slot_edge_to_unrelated_copper_clearance", "materialized_slot_to_attributed_composed_copper_distance"; format!("{} slot clearance to unrelated copper is below minimum", slot_label(p)), format!("{} slot edge-to-unrelated-copper clearance", slot_label(p)); Some(["routed_slot", "offending_copper"]); P::STACKUP | P::SLOTS | P::COPPER | P::NET_SHORTS | P::SLOT_LANDS | P::RESOLVED_DRILL_SPANS],
+            Self::LineworkToCopperClearance(Linework::VScore) => ["vscore_clearance", "V-score clearance", &["copper", "scores", "board_outlines"]; "score_layer_pair", "vscore_centerline_to_copper_clearance", "segment_to_filled_region_boundary"; "V-score centerline is too close to copper", "V-score centerline-to-copper clearance"; Some(["vscore_centerline", "copper_boundary"]); P::SCORES | P::COPPER],
+            Self::LineworkToCopperClearance(Linework::BoardEdge) => ["board_edge_clearance", "Board-edge clearance", COPPER; "outline_layer_pair", "board_edge_to_copper_clearance", "segment_to_filled_region_boundary"; "Board edge is too close to copper", "board-edge-to-copper clearance"; Some(["board_outline", "copper_boundary"]); P::BOARD_OUTLINES | P::COPPER],
+            Self::BoardArrayPairClearance => ["array_spacing", "Array spacing", &["array_outlines"]; "array_pair", "board_array_outline_spacing", "filled_profile_boundary_distance"; "Board arrays are too close together", "board-array outline spacing"; Some(["first_board_array", "second_board_array"]); P::BOARD_ARRAYS],
+            Self::CopperFeatureWidth(cu) => ["copper_width", "Copper width", COPPER; "copper_layer", "copper_feature_width", "opening_candidate_then_medial_axis_width"; match cu { CopperUse::Functional => "Copper feature is below minimum width", CopperUse::Text => "Copper text detail is below minimum width" }, "copper feature width"; Some(["first_boundary", "second_boundary"]); P::COPPER],
+            Self::CopperClearance(cu) => ["copper_clearance", "Copper clearance", COPPER; "conductor_pair", "copper_to_copper_clearance", "distinct_conductor_boundary_distance"; match cu { CopperUse::Functional => "Copper spacing is below minimum", CopperUse::Text => "Copper text spacing is below minimum" }, "copper-to-copper clearance"; Some(["first_conductor", "second_conductor"]); P::COPPER | P::CONDUCTOR_OWNERSHIP | P::NET_SHORTS | P::HOLES | P::SLOTS],
+            Self::SoldermaskWeb => ["soldermask_web", "Soldermask web", &["mask_openings", "board_outlines"]; "soldermask_layer", "soldermask_web_width", "closing_candidate_then_medial_axis_width"; "Soldermask web is below minimum", "soldermask web width"; Some(["first_boundary", "second_boundary"]); P::MASKS],
+            Self::CopperWeight(p) => ["copper_weight", "Copper weight", STACKUP; "copper_layer", "copper_weight", "physical_stackup_standard_copper_weight"; format!("Copper weight is not supported on an {} layer", position_label(p)), format!("{} copper weight", position_label(p)); None; P::STACKUP],
+            Self::BoardThickness => ["board_thickness", "Board thickness", STACKUP; "stackup", "finished_board_thickness", "physical_stackup_thickness_against_nominal_tolerance"; "Board thickness is not a supported finished thickness", "finished board thickness"; None; P::STACKUP],
+            Self::DielectricGaps => ["dielectric_gaps", "Dielectric gaps", STACKUP; "stackup", "dielectric_gaps", "physical_stackup_dielectric_gaps_against_stackup_templates"; "Stackup matches no stackup template for its build", "copper-to-copper dielectric gaps"; None; P::STACKUP],
+            Self::SurfaceFinish => ["surface_finish", "Surface finish", &[]; "board", "surface_finish", "ipc_2581_surface_finish_spec"; "Surface finish is not supported", "surface finish"; None; P::NONE],
+            Self::SoldermaskColor => ["soldermask_color", "Soldermask color", &[]; "soldermask_layer", "soldermask_color", "ipc_2581_soldermask_spec_color"; "Soldermask color is not supported", "soldermask color"; None; P::NONE],
+            Self::BoardSize => ["board_size", "Board size", &[]; "board", "board_extents", "layout_profile_bounding_box"; "Board size is outside the supported range", "board extents"; None; P::NONE],
+            Self::BoardOutline => ["board_outline", "Board outline", &[]; "board", "missing_board_outline_count", "layout_profile_presence"; "Board has no outline", "missing board outline count"; None; P::NONE],
+            Self::DrillSpans => ["drill_spans", "Drill spans", DRILLS; "hole", "unsupported_drill_span_count", "declared_drill_span_against_profile_support"; "Drill span the profile does not state it drills", "blind or buried hole and slot count"; None; P::HOLES | P::SLOTS],
         }
     }
 }
 
 impl Rule {
-    /// What each of this rule's findings is called; a layer count fails on
-    /// the side of its limit.
     pub fn finding_title(&self) -> String {
         match (self.kind, self.comparison) {
             (RuleKind::CopperLayerCount, Comparison::Minimum) => {
-                "Copper layer count is below the minimum".to_owned()
+                "Copper layer count is below the minimum".into()
             }
             (RuleKind::CopperLayerCount, Comparison::Maximum) => {
-                "Copper layer count exceeds the maximum".to_owned()
+                "Copper layer count exceeds the maximum".into()
             }
             (kind, _) => kind.semantics().finding_title,
         }
     }
 
-    /// Every pool this rule depends on. Drill-span checks must use the
-    /// declared physical order whenever the file carries a stackup, even
-    /// though they measure no thickness; so must stackup-conditioned cases.
     pub fn pools(&self, has_stackup: bool) -> Pools {
         let spans = matches!(
             self.kind,
@@ -750,40 +326,35 @@ impl Rule {
                 | RuleKind::HolePairClearance(_, _)
                 | RuleKind::DrillSpans
         );
-        let pools = self.kind.semantics().pools;
+        let p = self.kind.semantics().pools;
         if self.conditions.requires_stackup() || (spans && has_stackup) {
-            pools | Pools::STACKUP
+            p | Pools::STACKUP
         } else {
-            pools
+            p
         }
     }
 }
 
-/// Every pool the rules read: those they depend on, and those board-edge
-/// clearance reads when it can, for the castellations an edge cuts. Without
-/// holes or their lands it measures castellation lands like other copper,
-/// so they are not a dependency that could leave it incomplete.
 pub(super) fn pools(rules: &[Rule], has_stackup: bool) -> Pools {
-    rules
-        .iter()
-        .map(|rule| match rule.kind {
-            RuleKind::LineworkToCopperClearance(Linework::BoardEdge) => {
-                rule.pools(has_stackup) | Pools::HOLES | Pools::HOLE_LANDS
-            }
-            _ => rule.pools(has_stackup),
-        })
-        .fold(Pools::NONE, |union, pools| union | pools)
+    rules.iter().fold(Pools::NONE, |u, r| {
+        let p = r.pools(has_stackup);
+        u | if r.kind == RuleKind::LineworkToCopperClearance(Linework::BoardEdge) {
+            p | Pools::HOLES | Pools::HOLE_LANDS
+        } else {
+            p
+        }
+    })
 }
 
-pub(super) fn position_label(position: LayerPosition) -> &'static str {
-    match position {
+pub(super) fn position_label(p: LayerPosition) -> &'static str {
+    match p {
         LayerPosition::Outer => "outer",
         LayerPosition::Inner => "inner",
     }
 }
 
-fn assembly_title(diagnostic: AssemblyDiagnostic) -> &'static str {
-    match diagnostic {
+fn assembly_title(d: AssemblyDiagnostic) -> &'static str {
+    match d {
         AssemblyDiagnostic::MissingPopulation => "Components have explicit population states",
         AssemblyDiagnostic::ConflictingPopulation => "Components have consistent population states",
         AssemblyDiagnostic::MissingReferenceDesignator => "Components have reference designators",
@@ -797,579 +368,406 @@ fn assembly_title(diagnostic: AssemblyDiagnostic) -> &'static str {
     }
 }
 
-/// Lower the selected profile's support envelope and typed rules. Rules with
-/// no `profiles` selector apply to every executable profile in the kit.
-/// Required limits are errors; preferred limits become warning rules.
 pub(super) fn lower(pdk: &Pdk, selected_profile: Option<&str>) -> Result<Vec<Rule>> {
+    use {Allowed as A, RuleKind as K};
     pdk.validate_rule_references()?;
-    let (profile_name, profile) = pdk.selected_profile(selected_profile)?;
-    if profile.status == ProfileStatus::MetadataOnly {
-        anyhow::bail!(
-            "PDK profile '{profile_name}' is metadata-only; executable numeric rules are required before it can run DFM checks"
-        );
-    }
-
-    let mut rules = Vec::new();
-    rules.extend(
-        pdk.rules
-            .assembly
-            .diagnostic
-            .iter()
-            .filter(|rule| rule.metadata.applies_to(profile_name))
-            .map(|rule| Rule {
-                id: rule.metadata.id.clone(),
-                authored_id: rule.metadata.id.clone(),
-                title: assembly_title(rule.select.diagnostic).to_owned(),
-                // A corrected rotation is known; the rest is missing data.
-                severity: if rule.select.diagnostic == AssemblyDiagnostic::NonstandardBottomRotation
-                {
-                    Severity::Warning
-                } else {
-                    Severity::Error
-                },
-                comparison: Comparison::Maximum,
-                limit: LimitValue::Count(0),
-                kind: RuleKind::AssemblyDiagnostic(rule.select.diagnostic),
-                conditions: Conditions::default(),
-            }),
+    let (pname, profile) = pdk.selected_profile(selected_profile)?;
+    anyhow::ensure!(
+        profile.status != ProfileStatus::MetadataOnly,
+        "PDK profile '{pname}' is metadata-only; executable numeric rules are required before it can run DFM checks"
     );
+    let mut rules: Vec<_> = pdk
+        .rules
+        .assembly
+        .diagnostic
+        .iter()
+        .filter(|r| r.metadata.applies_to(pname))
+        .map(|r| {
+            let d = r.select.diagnostic;
+            let sev = if d == AssemblyDiagnostic::NonstandardBottomRotation {
+                Severity::Warning
+            } else {
+                Severity::Error
+            };
+            Rule {
+                severity: sev,
+                ..builtin_rule(
+                    &r.metadata.id,
+                    assembly_title(d),
+                    LimitValue::Count(0),
+                    K::AssemblyDiagnostic(d),
+                )
+            }
+        })
+        .collect();
     rules.extend(support(profile));
 
-    // Every selecting family lowers alike; what a rule selects names its
-    // kind and its title.
-    fn selecting<Select>(
-        family: &[SelectingRule<Select>],
-        selected: (&str, &Profile),
-        describe: impl Fn(&Select) -> (String, RuleKind),
-    ) -> Vec<Rule> {
-        let lower = |rule: &SelectingRule<Select>| {
-            let (title, kind) = describe(&rule.select);
-            let (limit, cases) = (rule.limit.as_ref(), &rule.cases);
-            lower_length_rule(&rule.metadata, limit, cases, selected, title, kind)
-        };
-        family.iter().flat_map(lower).collect()
-    }
-    let (drilling, copper, selected) = (
+    let sel = (pname, profile);
+    let (dr, cu, st, bd) = (
         &pdk.rules.drilling,
         &pdk.rules.copper,
-        (profile_name, profile),
+        &pdk.rules.stackup,
+        &pdk.rules.board,
     );
-    rules.extend(selecting(&drilling.hole_diameter, selected, |select| {
-        let class = drilled_hole_class(select.hole);
-        (
-            format!("Minimum {} hole diameter", class.label()),
-            RuleKind::HoleDiameter(class),
-        )
-    }));
-    for rule in &drilling.hole_aspect_ratio {
-        let class = plated_hole_class(rule.select.hole);
-        let (metadata, cases) = (&rule.metadata, &rule.cases);
-        rules.extend(lower_rule(
-            metadata,
-            rule.limit.as_ref(),
-            cases,
-            profile_name,
-            |id, limit: &RatioLimit, when| {
-                vec![Rule {
-                    id: id.to_owned(),
-                    authored_id: metadata.id.clone(),
-                    title: format!("Maximum {} hole aspect ratio", class.label()),
-                    severity: Severity::Error,
-                    comparison: Comparison::Maximum,
-                    limit: LimitValue::Ratio(limit.maximum.clone()),
-                    kind: RuleKind::HoleAspectRatio(class),
-                    conditions: conditions(when, profile),
-                }]
-            },
+    macro_rules! slen {
+        ($($f:expr => |$s:ident| ($t:expr, $k:expr);)+) => {$(
+            for r in $f {
+                let $s = &r.select;
+                rules.extend(lower_length(r, sel, format!("Minimum {}", $t), $k));
+            }
+        )+};
+    }
+    macro_rules! prop {
+        ($($f:expr => ($t:expr, $k:expr, $a:expr);)+) => {$(
+            for r in $f {
+                rules.extend(lower_one(r, sel, $t, $k, |l| LimitValue::Allowed(($a)(l))));
+            }
+        )+};
+    }
+    let (hc, dhc, sl) = (hole_class, drilled_hole_class, slot_label);
+    slen! {
+        &dr.hole_diameter => |s| (format!("{} hole diameter", dhc(s.hole).label()), K::HoleDiameter(dhc(s.hole)));
+    }
+    for r in &dr.hole_aspect_ratio {
+        let c = match r.select.hole {
+            PlatedHoleKind::Via => HoleClass::Via,
+            PlatedHoleKind::Pth => HoleClass::Pth,
+        };
+        let t = format!("Maximum {} hole aspect ratio", c.label());
+        rules.extend(lower_one(
+            r,
+            sel,
+            &t,
+            K::HoleAspectRatio(c),
+            |l: &RatioLimit| LimitValue::Ratio(l.maximum.clone()),
         ));
     }
-    rules.extend(selecting(&drilling.slot_width, selected, |select| {
+    slen! {
+        &dr.slot_width => |s| (format!("{} routed slot width", sl(s.plating)), K::SlotWidth(s.plating));
+        &dr.hole_to_hole_clearance => |s| (format!("{}-to-{} hole clearance", hc(s.first_hole).label(), hc(s.second_hole).label()), K::HolePairClearance(hc(s.first_hole), hc(s.second_hole)));
+        &dr.hole_to_board_edge_clearance => |s| (format!("{} hole-to-board-edge clearance", hc(s.hole).label()), K::HoleToBoardEdgeClearance(hc(s.hole)));
+        &dr.slot_to_board_edge_clearance => |s| (format!("{} routed-slot-to-board-edge clearance", sl(s.plating)), K::SlotToBoardEdgeClearance(s.plating));
+        &cu.annular_ring => |s| (format!("{} annular ring", hc(s.hole).label()), K::AnnularRing(hc(s.hole)));
+        &cu.hole_clearance => |s| (format!("{} hole-to-copper clearance", hc(s.hole).label()), K::HoleToCopperClearance(hc(s.hole)));
+        &cu.slot_clearance => |s| (format!("{} slot-to-copper clearance", sl(s.plating)), K::SlotToCopperClearance(s.plating));
+    }
+    for (rs, title, kind) in [
         (
-            format!("Minimum {} routed slot width", slot_label(select.plating)),
-            RuleKind::SlotWidth(select.plating),
-        )
-    }));
-    rules.extend(selecting(
-        &drilling.hole_to_hole_clearance,
-        selected,
-        |select| {
-            let (first, second) = (
-                hole_class(select.first_hole),
-                hole_class(select.second_hole),
-            );
-            (
-                format!(
-                    "Minimum {}-to-{} hole clearance",
-                    first.label(),
-                    second.label()
-                ),
-                RuleKind::HolePairClearance(first, second),
-            )
-        },
-    ));
-    rules.extend(selecting(
-        &drilling.hole_to_board_edge_clearance,
-        selected,
-        |select| {
-            let class = hole_class(select.hole);
-            (
-                format!("Minimum {} hole-to-board-edge clearance", class.label()),
-                RuleKind::HoleToBoardEdgeClearance(class),
-            )
-        },
-    ));
-    rules.extend(selecting(
-        &drilling.slot_to_board_edge_clearance,
-        selected,
-        |select| {
-            (
-                format!(
-                    "Minimum {} routed-slot-to-board-edge clearance",
-                    slot_label(select.plating)
-                ),
-                RuleKind::SlotToBoardEdgeClearance(select.plating),
-            )
-        },
-    ));
-    rules.extend(selecting(&copper.annular_ring, selected, |select| {
-        let class = hole_class(select.hole);
-        (
-            format!("Minimum {} annular ring", class.label()),
-            RuleKind::AnnularRing(class),
-        )
-    }));
-    rules.extend(selecting(&copper.hole_clearance, selected, |select| {
-        let class = hole_class(select.hole);
-        (
-            format!("Minimum {} hole-to-copper clearance", class.label()),
-            RuleKind::HoleToCopperClearance(class),
-        )
-    }));
-    rules.extend(selecting(&copper.slot_clearance, selected, |select| {
-        (
-            format!(
-                "Minimum {} slot-to-copper clearance",
-                slot_label(select.plating)
-            ),
-            RuleKind::SlotToCopperClearance(select.plating),
-        )
-    }));
-    for (ruleset, title, kind) in [
-        (
-            &pdk.rules.copper.plated_slot_enclosure,
-            "Minimum plated-slot copper enclosure",
-            RuleKind::PlatedSlotEnclosure,
+            &cu.plated_slot_enclosure,
+            "plated-slot copper enclosure",
+            K::PlatedSlotEnclosure,
         ),
         (
-            &pdk.rules.copper.board_edge_clearance,
-            "Minimum board-edge-to-copper clearance",
-            RuleKind::LineworkToCopperClearance(Linework::BoardEdge),
+            &cu.board_edge_clearance,
+            "board-edge-to-copper clearance",
+            K::LineworkToCopperClearance(Linework::BoardEdge),
         ),
         (
-            &pdk.rules.copper.vscore_clearance,
-            "Minimum V-score centerline-to-copper clearance",
-            RuleKind::LineworkToCopperClearance(Linework::VScore),
+            &cu.vscore_clearance,
+            "V-score centerline-to-copper clearance",
+            K::LineworkToCopperClearance(Linework::VScore),
         ),
         (
             &pdk.rules.soldermask.web,
-            "Minimum soldermask web",
-            RuleKind::SoldermaskWeb,
+            "soldermask web",
+            K::SoldermaskWeb,
         ),
         (
             &pdk.rules.panelization.board_spacing,
-            "Minimum spacing between board-array outlines",
-            RuleKind::BoardArrayPairClearance,
+            "spacing between board-array outlines",
+            K::BoardArrayPairClearance,
         ),
     ] {
-        for rule in ruleset {
-            let (limit, cases, title) = (rule.limit.as_ref(), &rule.cases, title.to_owned());
-            rules.extend(lower_length_rule(
-                &rule.metadata,
-                limit,
-                cases,
-                selected,
-                title,
-                kind,
-            ));
+        for r in rs {
+            rules.extend(lower_length(r, sel, format!("Minimum {title}"), kind));
         }
     }
-
-    // Each width or clearance tier has a warning companion for text, whose
-    // id keeps `.preferred` last so preferred repeats still drop.
-    for (ruleset, title, kind) in [
+    for (rs, title, kind) in [
         (
-            &pdk.rules.copper.feature_width,
+            &cu.feature_width,
             "Minimum copper feature width",
-            RuleKind::CopperFeatureWidth as fn(CopperUse) -> RuleKind,
+            K::CopperFeatureWidth as fn(_) -> K,
         ),
         (
-            &pdk.rules.copper.clearance,
+            &cu.clearance,
             "Minimum copper-to-copper clearance",
-            RuleKind::CopperClearance,
+            K::CopperClearance,
         ),
     ] {
-        for rule in ruleset {
-            let lowered = lower_length_rule(
-                &rule.metadata,
-                rule.limit.as_ref(),
-                &rule.cases,
-                selected,
-                title.to_owned(),
-                kind(CopperUse::Functional),
-            );
-            for rule in lowered {
+        for r in rs {
+            for rule in lower_length(r, sel, title.into(), kind(CopperUse::Functional)) {
+                let id = required_tier(&rule.id).map_or_else(
+                    || format!("{}.text", rule.id),
+                    |q| format!("{q}.text.preferred"),
+                );
                 let text = Rule {
-                    id: match required_tier(&rule.id) {
-                        Some(required) => format!("{required}.text.preferred"),
-                        None => format!("{}.text", rule.id),
-                    },
+                    id,
                     title: format!("{} (text)", rule.title),
                     severity: Severity::Warning,
                     kind: kind(CopperUse::Text),
                     ..rule.clone()
                 };
-                rules.push(rule);
-                rules.push(text);
+                rules.extend([rule, text]);
             }
         }
     }
-
-    let (stackup, board) = (&pdk.rules.stackup, &pdk.rules.board);
-    for rule in &stackup.board_thickness {
-        rules.extend(lower_property(
-            (&rule.metadata, rule.limit.as_ref(), &rule.cases),
-            selected,
-            "Standard finished board thickness",
-            RuleKind::BoardThickness,
-            |limit| Allowed::Thickness(limit.clone()),
-        ));
+    prop! {
+        &st.board_thickness => ("Standard finished board thickness", K::BoardThickness, |l: &ThicknessLimit| A::Thickness(l.clone()));
     }
-    for rule in &stackup.copper_weight {
-        let position = rule.select.position;
-        rules.extend(lower_property(
-            (&rule.metadata, rule.limit.as_ref(), &rule.cases),
-            selected,
-            &format!("Allowed {} copper weight", position_label(position)),
-            RuleKind::CopperWeight(position),
-            |limit| Allowed::CopperWeights(limit.allowed.clone()),
-        ));
+    for r in &st.copper_weight {
+        let p = r.select.position;
+        let t = format!("Allowed {} copper weight", position_label(p));
+        rules.extend(lower_one(r, sel, &t, K::CopperWeight(p), |l| {
+            LimitValue::Allowed(A::CopperWeights(l.allowed.clone()))
+        }));
     }
-    let thickness = rules
+    let thickness: Vec<_> = rules
         .iter()
-        .filter_map(|rule| match &rule.limit {
-            LimitValue::Allowed(Allowed::Thickness(limit)) => {
-                Some((rule.conditions.clone(), limit.clone()))
-            }
+        .filter_map(|r| match &r.limit {
+            LimitValue::Allowed(A::Thickness(l)) => Some((r.conditions.clone(), l.clone())),
             _ => None,
         })
-        .collect::<Vec<_>>();
-    for rule in &stackup.dielectric_gaps {
-        rules.extend(lower_property(
-            (&rule.metadata, rule.limit.as_ref(), &rule.cases),
-            selected,
-            "Stackup template dielectric gaps",
-            RuleKind::DielectricGaps,
-            |limit| Allowed::StackupTemplates {
-                tolerance: limit.tolerance.clone(),
-                builds: pdk.stackup_builds.clone(),
-                thickness: thickness.clone(),
-            },
-        ));
-    }
-    for rule in &board.surface_finish {
-        rules.extend(lower_property(
-            (&rule.metadata, rule.limit.as_ref(), &rule.cases),
-            selected,
-            "Allowed surface finish",
-            RuleKind::SurfaceFinish,
-            |limit| Allowed::Finishes(limit.allowed.clone()),
-        ));
-    }
-    for rule in &board.soldermask_color {
-        rules.extend(lower_property(
-            (&rule.metadata, rule.limit.as_ref(), &rule.cases),
-            selected,
-            "Allowed soldermask color",
-            RuleKind::SoldermaskColor,
-            |limit| Allowed::Colors(limit.allowed.clone()),
-        ));
-    }
-    for rule in &board.size {
-        rules.extend(lower_property(
-            (&rule.metadata, rule.limit.as_ref(), &rule.cases),
-            selected,
-            "Board size",
-            RuleKind::BoardSize,
-            |limit| Allowed::Size(limit.clone()),
-        ));
+        .collect();
+    prop! {
+        &st.dielectric_gaps => ("Stackup template dielectric gaps", K::DielectricGaps, |l: &super::pdk::DielectricGapLimit| A::StackupTemplates { tolerance: l.tolerance.clone(), builds: pdk.stackup_builds.clone(), thickness: thickness.clone() });
+        &bd.surface_finish => ("Allowed surface finish", K::SurfaceFinish, |l: &super::pdk::AllowedLimit<SurfaceFinish>| A::Finishes(l.allowed.clone()));
+        &bd.soldermask_color => ("Allowed soldermask color", K::SoldermaskColor, |l: &super::pdk::AllowedLimit<SoldermaskColor>| A::Colors(l.allowed.clone()));
+        &bd.size => ("Board size", K::BoardSize, |l: &SizeLimit| A::Size(l.clone()));
     }
     Ok(rules)
 }
 
-/// The check every PDK runs: a layout without an outline is no board to
-/// fabricate.
-pub(super) fn board_outline() -> Rule {
+fn builtin_rule(id: &str, title: &str, limit: LimitValue, kind: RuleKind) -> Rule {
     Rule {
-        id: BOARD_OUTLINE_RULE_ID.to_owned(),
-        authored_id: BOARD_OUTLINE_RULE_ID.to_owned(),
-        title: "Board outline".to_owned(),
+        id: id.into(),
+        authored_id: id.into(),
+        title: title.into(),
         severity: Severity::Error,
         comparison: Comparison::Maximum,
-        limit: LimitValue::Count(0),
-        kind: RuleKind::BoardOutline,
+        limit,
+        kind,
         conditions: Conditions::default(),
     }
 }
 
-/// The drill-span rule every profile runs. Unlike the support bounds, an
-/// unlisted blind or buried span is never assumed supported.
-pub(super) fn drill_spans(profile: &Profile) -> Rule {
-    Rule {
-        id: DRILL_SPANS_RULE_ID.to_owned(),
-        authored_id: DRILL_SPANS_RULE_ID.to_owned(),
-        title: "Profile drill spans".to_owned(),
-        severity: Severity::Error,
-        comparison: Comparison::Maximum,
-        limit: LimitValue::Allowed(Allowed::DrillSpans(profile.support.drill_spans.clone())),
-        kind: RuleKind::DrillSpans,
-        conditions: Conditions::default(),
-    }
+pub(super) fn board_outline() -> Rule {
+    builtin_rule(
+        BOARD_OUTLINE_RULE_ID,
+        "Board outline",
+        LimitValue::Count(0),
+        RuleKind::BoardOutline,
+    )
 }
 
 pub(super) const DRILL_SPANS_RULE_ID: &str = "profile.support.drill_spans";
 
-/// A profile's support envelope as reserved `profile.support.*` rules: the
-/// rules that decide whether a design qualifies for the profile.
-pub(super) fn support(profile: &Profile) -> Vec<Rule> {
-    let support = &profile.support;
-    let rule = |id: &str, title: &str, comparison, limit, kind| Rule {
-        id: id.to_owned(),
-        authored_id: id
-            .trim_end_matches(".minimum")
-            .trim_end_matches(".maximum")
-            .to_owned(),
-        title: title.to_owned(),
-        severity: Severity::Error,
-        comparison,
-        limit,
-        kind,
-        conditions: conditions(&RuleConditions::default(), profile),
-    };
-    let layers = support.copper_layers.as_ref();
-    let allowed = |id, title, limit: Option<Allowed>, kind| {
-        limit.map(|limit| {
-            rule(
-                id,
-                title,
-                Comparison::Maximum,
-                LimitValue::Allowed(limit),
-                kind,
-            )
-        })
-    };
-    [
-        layers.and_then(|range| range.minimum()).map(|limit| {
-            rule(
-                "profile.support.copper_layers.minimum",
-                "Profile minimum copper layer count",
-                Comparison::Minimum,
-                LimitValue::Count(limit),
-                RuleKind::CopperLayerCount,
-            )
-        }),
-        layers.and_then(|range| range.maximum()).map(|limit| {
-            rule(
-                "profile.support.copper_layers.maximum",
-                "Profile maximum copper layer count",
-                Comparison::Maximum,
-                LimitValue::Count(limit),
-                RuleKind::CopperLayerCount,
-            )
-        }),
-        allowed(
-            "profile.support.even_copper_layers",
-            "Profile even copper layer count",
-            support
-                .even_copper_layers
-                .then_some(Allowed::EvenCopperLayers),
-            RuleKind::CopperLayerParity,
-        ),
-        allowed(
-            "profile.support.outer_copper_weight",
-            "Profile outer copper weight",
-            support
-                .outer_copper_weight
-                .clone()
-                .map(Allowed::CopperWeights),
-            RuleKind::CopperWeight(LayerPosition::Outer),
-        ),
-        allowed(
-            "profile.support.inner_copper_weight",
-            "Profile inner copper weight",
-            support
-                .inner_copper_weight
-                .clone()
-                .map(Allowed::CopperWeights),
-            RuleKind::CopperWeight(LayerPosition::Inner),
-        ),
-        allowed(
-            "profile.support.board_thickness",
-            "Profile finished board thickness",
-            support.board_thickness.clone().map(Allowed::Thickness),
-            RuleKind::BoardThickness,
-        ),
-        allowed(
-            "profile.support.surface_finish",
-            "Profile surface finish",
-            support.surface_finish.clone().map(Allowed::Finishes),
-            RuleKind::SurfaceFinish,
-        ),
-        allowed(
-            "profile.support.soldermask_color",
-            "Profile soldermask color",
-            support.soldermask_color.clone().map(Allowed::Colors),
-            RuleKind::SoldermaskColor,
-        ),
-    ]
-    .into_iter()
-    .flatten()
-    .collect()
+pub(super) fn drill_spans(profile: &Profile) -> Rule {
+    let lim = LimitValue::Allowed(Allowed::DrillSpans(profile.support.drill_spans.clone()));
+    builtin_rule(
+        DRILL_SPANS_RULE_ID,
+        "Profile drill spans",
+        lim,
+        RuleKind::DrillSpans,
+    )
 }
 
-/// The rules of one authored rule in a profile it applies to: those of its
-/// one limit, or of each named case under `<id>.<case>`.
-fn lower_rule<Limit>(
-    metadata: &RuleMetadata,
-    limit: Option<&Limit>,
-    cases: &[Case<Limit>],
-    profile_name: &str,
-    lower: impl Fn(&str, &Limit, &RuleConditions) -> Vec<Rule>,
+pub(super) fn support(profile: &Profile) -> Vec<Rule> {
+    use {Allowed as A, Comparison as C, LimitValue as L, RuleKind as K};
+    let s = &profile.support;
+    let cond = conditions(&RuleConditions::default(), profile);
+    let mut out = Vec::new();
+    let mut add = |key: &str, title: &str, comparison, limit, kind| {
+        let id = format!("profile.support.{key}");
+        let authored_id = id
+            .trim_end_matches(".minimum")
+            .trim_end_matches(".maximum")
+            .into();
+        out.push(Rule {
+            id,
+            authored_id,
+            title: format!("Profile {title}"),
+            severity: Severity::Error,
+            comparison,
+            limit,
+            kind,
+            conditions: cond.clone(),
+        });
+    };
+    if let Some(r) = &s.copper_layers {
+        if let Some(m) = r.minimum() {
+            add(
+                "copper_layers.minimum",
+                "minimum copper layer count",
+                C::Minimum,
+                L::Count(m),
+                K::CopperLayerCount,
+            );
+        }
+        if let Some(m) = r.maximum() {
+            add(
+                "copper_layers.maximum",
+                "maximum copper layer count",
+                C::Maximum,
+                L::Count(m),
+                K::CopperLayerCount,
+            );
+        }
+    }
+    let mut opt = |key, title, lim: Option<A>, kind| {
+        if let Some(lim) = lim {
+            add(key, title, C::Maximum, L::Allowed(lim), kind);
+        }
+    };
+    opt(
+        "even_copper_layers",
+        "even copper layer count",
+        s.even_copper_layers.then_some(A::EvenCopperLayers),
+        K::CopperLayerParity,
+    );
+    opt(
+        "outer_copper_weight",
+        "outer copper weight",
+        s.outer_copper_weight.clone().map(A::CopperWeights),
+        K::CopperWeight(LayerPosition::Outer),
+    );
+    opt(
+        "inner_copper_weight",
+        "inner copper weight",
+        s.inner_copper_weight.clone().map(A::CopperWeights),
+        K::CopperWeight(LayerPosition::Inner),
+    );
+    opt(
+        "board_thickness",
+        "finished board thickness",
+        s.board_thickness.clone().map(A::Thickness),
+        K::BoardThickness,
+    );
+    opt(
+        "surface_finish",
+        "surface finish",
+        s.surface_finish.clone().map(A::Finishes),
+        K::SurfaceFinish,
+    );
+    opt(
+        "soldermask_color",
+        "soldermask color",
+        s.soldermask_color.clone().map(A::Colors),
+        K::SoldermaskColor,
+    );
+    out
+}
+
+fn lower_entry<E: RuleEntry>(
+    entry: &E,
+    pname: &str,
+    lower: impl Fn(&str, &str, &E::Limit, &RuleConditions) -> Vec<Rule>,
 ) -> Vec<Rule> {
-    if !metadata.applies_to(profile_name) {
+    let (meta, limit, cases) = entry.parts();
+    if !meta.applies_to(pname) {
         return Vec::new();
     }
     match limit {
-        Some(limit) => lower(&metadata.id, limit, &RuleConditions::default()),
+        Some(l) => lower(&meta.id, &meta.id, l, &RuleConditions::default()),
         None => cases
             .iter()
-            .flat_map(|case| {
-                let id = format!("{}.{}", metadata.id, case.id);
-                lower(&id, &case.limit, &case.when)
+            .flat_map(|c| {
+                lower(
+                    &format!("{}.{}", meta.id, c.id),
+                    &meta.id,
+                    &c.limit,
+                    &c.when,
+                )
             })
             .collect(),
     }
 }
 
-fn lower_length_rule(
-    metadata: &RuleMetadata,
-    limit: Option<&LengthLimit>,
-    cases: &[LengthCase],
-    (profile_name, profile): (&str, &Profile),
+fn lower_length<E: RuleEntry<Limit = LengthLimit>>(
+    entry: &E,
+    (pname, profile): (&str, &Profile),
     title: String,
     kind: RuleKind,
 ) -> Vec<Rule> {
-    lower_rule(metadata, limit, cases, profile_name, |id, limit, when| {
-        lower_limit(&metadata.id, id, limit, when, profile, title.clone(), kind)
+    lower_entry(entry, pname, |id, authored, lim, when| {
+        let cond = conditions(when, profile);
+        let tier = |suf: &str, t: String, sev, l: &Length| Rule {
+            id: format!("{id}{suf}"),
+            authored_id: authored.into(),
+            title: t,
+            severity: sev,
+            comparison: Comparison::Minimum,
+            limit: LimitValue::Length(l.clone()),
+            kind,
+            conditions: cond.clone(),
+        };
+        lim.minimum
+            .as_ref()
+            .map(|m| tier("", title.clone(), Severity::Error, m))
+            .into_iter()
+            .chain(lim.preferred.as_ref().map(|p| {
+                tier(
+                    ".preferred",
+                    format!("{title} (preferred)"),
+                    Severity::Warning,
+                    p,
+                )
+            }))
+            .collect()
     })
 }
 
-/// A board-property rule: one error-severity rule per limit or case, which
-/// permits no property outside what it allows.
-fn lower_property<Limit>(
-    (metadata, limit, cases): (&RuleMetadata, Option<&Limit>, &[Case<Limit>]),
-    (profile_name, profile): (&str, &Profile),
+fn lower_one<E: RuleEntry>(
+    entry: &E,
+    (pname, profile): (&str, &Profile),
     title: &str,
     kind: RuleKind,
-    allowed: impl Fn(&Limit) -> Allowed,
+    val: impl Fn(&E::Limit) -> LimitValue,
 ) -> Vec<Rule> {
-    lower_rule(metadata, limit, cases, profile_name, |id, limit, when| {
+    lower_entry(entry, pname, |id, authored, lim, when| {
         vec![Rule {
-            id: id.to_owned(),
-            authored_id: metadata.id.clone(),
-            title: title.to_owned(),
+            id: id.into(),
+            authored_id: authored.into(),
+            title: title.into(),
             severity: Severity::Error,
             comparison: Comparison::Maximum,
-            limit: LimitValue::Allowed(allowed(limit)),
+            limit: val(lim),
             kind,
             conditions: conditions(when, profile),
         }]
     })
 }
 
-/// The required tier whose stricter `.preferred` tier `id` names.
 pub(super) fn required_tier(id: &str) -> Option<&str> {
     id.strip_suffix(".preferred")
 }
 
-fn lower_limit(
-    authored_id: &str,
-    id: &str,
-    limit: &LengthLimit,
-    when: &RuleConditions,
-    profile: &Profile,
-    title: String,
-    kind: RuleKind,
-) -> Vec<Rule> {
-    let conditions = conditions(when, profile);
-    let required = limit.minimum.as_ref().map(|minimum| Rule {
-        id: id.to_owned(),
-        authored_id: authored_id.to_owned(),
-        title: title.clone(),
-        severity: Severity::Error,
-        comparison: Comparison::Minimum,
-        limit: LimitValue::Length(minimum.clone()),
-        kind,
-        conditions: conditions.clone(),
-    });
-    required
-        .into_iter()
-        .chain(limit.preferred.as_ref().map(|preferred| Rule {
-            id: format!("{id}.preferred"),
-            authored_id: authored_id.to_owned(),
-            title: format!("{title} (preferred)"),
-            severity: Severity::Warning,
-            comparison: Comparison::Minimum,
-            limit: LimitValue::Length(preferred.clone()),
-            kind,
-            conditions,
-        }))
-        .collect()
-}
-
 fn conditions(rule: &RuleConditions, profile: &Profile) -> Conditions {
-    let copper_layers = rule.copper_layers.as_ref();
-    let copper = rule.copper.as_ref();
+    let (cl, cu, d) = (
+        rule.copper_layers.as_ref(),
+        rule.copper.as_ref(),
+        &profile.defaults,
+    );
     Conditions {
-        minimum_copper_layers: copper_layers.and_then(|range| range.minimum()),
-        maximum_copper_layers: copper_layers.and_then(|range| range.maximum()),
-        layer: copper.map(|condition| condition.position),
-        copper_weight_oz: copper
-            .and_then(|condition| condition.weight.as_ref())
-            .map(CopperWeight::ounces),
-        assumed_board_thickness: profile.defaults.board_thickness.clone(),
-        assumed_outer_copper_weight_oz: profile
-            .defaults
-            .outer_copper_weight
-            .as_ref()
-            .map(CopperWeight::ounces),
-        assumed_inner_copper_weight_oz: profile
-            .defaults
-            .inner_copper_weight
-            .as_ref()
-            .map(CopperWeight::ounces),
+        minimum_copper_layers: cl.and_then(super::pdk::CountRange::minimum),
+        maximum_copper_layers: cl.and_then(super::pdk::CountRange::maximum),
+        layer: cu.map(|c| c.position),
+        copper_weight_oz: cu.and_then(|c| c.weight.as_ref()).map(CopperWeight::ounces),
+        assumed_board_thickness: d.board_thickness.clone(),
+        assumed_outer_copper_weight_oz: d.outer_copper_weight.as_ref().map(CopperWeight::ounces),
+        assumed_inner_copper_weight_oz: d.inner_copper_weight.as_ref().map(CopperWeight::ounces),
     }
 }
 
-fn hole_class(kind: HoleKind) -> HoleClass {
-    match kind {
+fn hole_class(k: HoleKind) -> HoleClass {
+    match k {
         HoleKind::Via => HoleClass::Via,
         HoleKind::Pth => HoleClass::Pth,
         HoleKind::Npth => HoleClass::Npth,
     }
 }
 
-fn drilled_hole_class(kind: DrilledHoleKind) -> HoleClass {
-    match kind {
+fn drilled_hole_class(k: DrilledHoleKind) -> HoleClass {
+    match k {
         DrilledHoleKind::Via => HoleClass::Via,
         DrilledHoleKind::Pth => HoleClass::Pth,
         DrilledHoleKind::Npth => HoleClass::Npth,
@@ -1377,15 +775,8 @@ fn drilled_hole_class(kind: DrilledHoleKind) -> HoleClass {
     }
 }
 
-fn plated_hole_class(kind: PlatedHoleKind) -> HoleClass {
-    match kind {
-        PlatedHoleKind::Via => HoleClass::Via,
-        PlatedHoleKind::Pth => HoleClass::Pth,
-    }
-}
-
-pub(super) fn slot_label(plating: SlotPlating) -> &'static str {
-    match plating {
+pub(super) fn slot_label(p: SlotPlating) -> &'static str {
+    match p {
         SlotPlating::Plated => "plated",
         SlotPlating::Nonplated => "non-plated",
     }

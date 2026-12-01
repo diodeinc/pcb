@@ -1,28 +1,18 @@
-//! Minimum clearance between electrically distinct final copper conductors.
-//!
-//! Copper ownership is resolved while ordered artwork is composed. Each
-//! owner therefore carries exactly the material that survives polarity,
-//! clear features, and final cutouts. Clearance compares connected regions
-//! belonging to different owners; self-notches and disconnected islands of
-//! one owner are deliberately outside this quantity. Touching, overlapping,
-//! or contained distinct-owner regions measure zero.
-
-#[cfg(not(target_family = "wasm"))]
-use rayon::prelude::*;
+use std::collections::HashSet;
+use std::sync::OnceLock;
 
 use pcb_ir::dialects::ipc::FeatureKind;
 use pcb_ir::geom::BBox;
 use pcb_ir::geom::dfm::{region_clearance_sites_with_index, region_clearance_within};
-use std::borrow::Cow;
-use std::collections::HashSet;
-
-use crate::commands::dfm::design::{
-    ConductorId, CopperLayer, Design, NET_SHORT_LOCATION_TOLERANCE_MM, component_copper, spans,
-};
-use crate::commands::dfm::report::{SourceLocator, Subject};
-use crate::commands::dfm::rules::{Conditions, CopperUse};
 
 use super::{Evaluation, Measured, linework_clearance, violates};
+use crate::commands::dfm::design::{
+    ConductorId, ConductorKind, CopperLayer, Design, NET_SHORT_LOCATION_TOLERANCE_MM,
+    component_copper, spans,
+};
+use crate::commands::dfm::par_into_map;
+use crate::commands::dfm::report::{SourceLocator, Subject};
+use crate::commands::dfm::rules::{Conditions, CopperUse};
 
 struct Piece {
     conductor_index: usize,
@@ -36,139 +26,108 @@ pub(super) fn evaluate(
     conditions: &Conditions,
     design: &Design,
 ) -> anyhow::Result<Evaluation> {
-    // The text rule judges pairs of text islands; the functional rule the rest.
-    let text = |id: ConductorId| matches!(id, ConductorId::Island { text: true, .. });
     let measure = |layer: &CopperLayer| {
-        let conductors = &layer.conductors;
-        if copper == CopperUse::Text
-            && conductors
-                .iter()
-                .filter(|conductor| text(conductor.id))
-                .count()
-                < 2
-        {
+        let cs = &layer.conductors;
+        if copper == CopperUse::Text && cs.iter().filter(|c| c.id.is_text()).count() < 2 {
             return Ok(Vec::new());
         }
         let ties = TiePermissions::of(design, layer)?;
-        let permitted = |first: ConductorId, second: ConductorId| {
-            (text(first) && text(second)) != (copper == CopperUse::Text)
-                || first.electrical() == second.electrical()
-                || ties.graphic_meets(first, second)
-                || ties.graphic_meets(second, first)
-                || ties.pad_pairs.contains(&(first, second))
-                || ties.pad_pairs.contains(&(second, first))
+        let permitted = |a: ConductorId, b: ConductorId| {
+            (a.is_text() && b.is_text()) != (copper == CopperUse::Text)
+                || a.electrical() == b.electrical()
+                || ties.graphic_meets(a, b)
+                || ties.graphic_meets(b, a)
+                || ties.pad_pairs.contains(&(a, b))
+                || ties.pad_pairs.contains(&(b, a))
         };
-        // A conductor whose bounds come within the limit of no other's is
-        // proven clear whole; only the rest are taken apart into pieces.
-        let mut by_x = (0..conductors.len()).collect::<Vec<_>>();
-        by_x.sort_by(|&left, &right| {
-            let bounds = |index: usize| conductors[index].image.bbox;
-            bounds(left).min.x.total_cmp(&bounds(right).min.x)
-        });
-        let mut near = vec![false; conductors.len()];
-        for (position, &left_index) in by_x.iter().enumerate() {
-            let left = &conductors[left_index];
-            for &right_index in by_x[position + 1..].iter().take_while(|&&right_index| {
-                conductors[right_index].image.bbox.min.x - left.image.bbox.max.x < limit_mm
-            }) {
-                let right = &conductors[right_index];
-                if spans(left.branch, right.branch)
-                    && left.image.bbox.distance_to(right.image.bbox) < limit_mm
+        let mut by_x: Vec<_> = (0..cs.len()).collect();
+        by_x.sort_by(|&a, &b| cs[a].image.bbox.min.x.total_cmp(&cs[b].image.bbox.min.x));
+        let mut near = vec![false; cs.len()];
+        for (pos, &li) in by_x.iter().enumerate() {
+            let l = &cs[li];
+            for &ri in by_x[pos + 1..]
+                .iter()
+                .take_while(|&&ri| cs[ri].image.bbox.min.x - l.image.bbox.max.x < limit_mm)
+            {
+                let r = &cs[ri];
+                if !permitted(l.id, r.id)
+                    && spans(l.branch, r.branch)
+                    && l.image.bbox.distance_to(r.image.bbox) < limit_mm
                 {
-                    near[left_index] = true;
-                    near[right_index] = true;
+                    near[li] = true;
+                    near[ri] = true;
                 }
             }
         }
-        let components = conductors
-            .iter()
-            .zip(near)
-            .map(|(conductor, near)| match near {
-                true => conductor.image.connected_components(),
-                false => Vec::new(),
-            })
-            .collect::<Vec<_>>();
-        let mut pieces = components
-            .into_iter()
-            .enumerate()
-            .flat_map(|(conductor_index, components)| {
-                let whole = components.len() == 1;
-                components.into_iter().map(move |region| Piece {
-                    conductor_index,
-                    region,
-                    whole,
-                })
-            })
-            .collect::<Vec<_>>();
-        pieces.sort_by(|left, right| {
-            left.region
+        let mut pieces: Vec<_> = par_into_map(
+            cs.iter()
+                .zip(near)
+                .enumerate()
+                .filter_map(|(ci, (c, n))| n.then_some((ci, c)))
+                .collect(),
+            |(ci, c)| {
+                let comps = c.image.connected_components();
+                let whole = comps.len() == 1;
+                comps
+                    .into_iter()
+                    .map(move |region| Piece {
+                        conductor_index: ci,
+                        region,
+                        whole,
+                    })
+                    .collect::<Vec<_>>()
+            },
+        )
+        .into_iter()
+        .flatten()
+        .collect();
+        pieces.sort_by(|a, b| {
+            a.region
                 .bbox
                 .min
                 .x
-                .total_cmp(&right.region.bbox.min.x)
-                .then_with(|| left.region.bbox.min.y.total_cmp(&right.region.bbox.min.y))
+                .total_cmp(&b.region.bbox.min.x)
+                .then_with(|| a.region.bbox.min.y.total_cmp(&b.region.bbox.min.y))
         });
-
-        let boundaries = pieces
-            .iter()
-            .map(|piece| {
-                if piece.whole {
-                    Cow::Borrowed(conductors[piece.conductor_index].boundary())
-                } else {
-                    Cow::Owned(piece.region.prepare_query())
-                }
-            })
-            .collect::<Vec<_>>();
-        // The pairs the bounds cannot separate, in sweep order along x.
-        let pairs = pieces
+        let lazy_bounds: Vec<OnceLock<pcb_ir::geom::PreparedRegion>> =
+            (0..pieces.len()).map(|_| OnceLock::new()).collect();
+        let boundary_of = |i: usize| -> &pcb_ir::geom::PreparedRegion {
+            let p = &pieces[i];
+            if p.whole {
+                cs[p.conductor_index].boundary()
+            } else {
+                lazy_bounds[i].get_or_init(|| p.region.prepare_query())
+            }
+        };
+        let pairs: Vec<_> = pieces
             .iter()
             .enumerate()
-            .flat_map(|(left_index, left)| {
-                pieces[left_index + 1..]
+            .flat_map(|(li, l)| {
+                pieces[li + 1..]
                     .iter()
                     .enumerate()
-                    .take_while(move |(_, right)| {
-                        right.region.bbox.min.x - left.region.bbox.max.x < limit_mm
+                    .take_while(move |(_, r)| r.region.bbox.min.x - l.region.bbox.max.x < limit_mm)
+                    .filter(move |(_, r)| {
+                        let (lc, rc) = (&cs[l.conductor_index], &cs[r.conductor_index]);
+                        !permitted(lc.id, rc.id)
+                            && spans(lc.branch, rc.branch)
+                            && l.region.bbox.distance_to(r.region.bbox) < limit_mm
                     })
-                    .filter(move |(_, right)| {
-                        !permitted(
-                            conductors[left.conductor_index].id,
-                            conductors[right.conductor_index].id,
-                        ) && spans(
-                            conductors[left.conductor_index].branch,
-                            conductors[right.conductor_index].branch,
-                        ) && left.region.bbox.distance_to(right.region.bbox) < limit_mm
-                    })
-                    .map(move |(offset, _)| (left_index, left_index + 1 + offset))
+                    .map(move |(off, _)| (li, li + 1 + off))
             })
-            .collect::<Vec<_>>();
-
-        let measure_pair = |(left_index, right_index): (usize, usize)| {
-            let (left, right) = (&pieces[left_index], &pieces[right_index]);
-            let right_boundary = &boundaries[right_index];
-            let Some(distance) = region_clearance_within(
-                &left.region,
-                &boundaries[left_index],
-                &right.region,
-                right_boundary,
-                limit_mm,
-            ) else {
+            .collect();
+        par_into_map(pairs, |(li, ri)| {
+            let (l, r) = (&pieces[li], &pieces[ri]);
+            let (lb, rb) = (boundary_of(li), boundary_of(ri));
+            let Some(distance) = region_clearance_within(&l.region, lb, &r.region, rb, limit_mm)
+            else {
                 return Ok(None);
             };
-
-            let left_id = conductors[left.conductor_index].id;
-            let right_id = conductors[right.conductor_index].id;
-            let enters_pad = |target, incoming: ConductorId, point| {
-                ties.enters_pad(
-                    layer,
-                    target,
-                    |entry| entry.electrical() == incoming.electrical(),
-                    point,
-                )
+            let (lid, rid) = (cs[l.conductor_index].id, cs[r.conductor_index].id);
+            let enters = |t, inc: ConductorId, pt| {
+                ties.enters_pad(layer, t, |e| e.electrical() == inc.electrical(), pt)
             };
-            if enters_pad(left_id, right_id, distance.first)
-                || enters_pad(right_id, left_id, distance.second)
-            {
+            if enters(lid, rid, distance.first) || enters(rid, lid, distance.second) {
                 return Ok(None);
             }
             Ok::<_, anyhow::Error>(Some(Measured {
@@ -176,17 +135,12 @@ pub(super) fn evaluate(
                 bbox: BBox::spanning(distance.first, distance.second),
                 layers: vec![layer.layer.clone()],
                 subjects: vec![
-                    conductor_subject(design, left_id, "first_conductor", &layer.layer.name),
-                    conductor_subject(design, right_id, "second_conductor", &layer.layer.name),
+                    conductor_subject(design, lid, "first_conductor", &layer.layer.name),
+                    conductor_subject(design, rid, "second_conductor", &layer.layer.name),
                 ],
                 sites: if violates(&distance, limit_mm) {
-                    let sites = region_clearance_sites_with_index(
-                        &left.region,
-                        &boundaries[left_index],
-                        &right.region,
-                        right_boundary,
-                        limit_mm,
-                    )?;
+                    let sites =
+                        region_clearance_sites_with_index(&l.region, lb, &r.region, rb, limit_mm)?;
                     linework_clearance::report_sites(
                         sites,
                         std::slice::from_ref(&layer.layer),
@@ -196,106 +150,73 @@ pub(super) fn evaluate(
                     Vec::new()
                 },
             }))
-        };
-        #[cfg(not(target_family = "wasm"))]
-        let pairs = pairs.into_par_iter();
-        #[cfg(target_family = "wasm")]
-        let pairs = pairs.into_iter();
-        pairs.map(measure_pair).collect::<anyhow::Result<Vec<_>>>()
+        })
+        .into_iter()
+        .collect::<anyhow::Result<Vec<_>>>()
     };
-
-    // Layers are independent, and so are the pairs on one.
-    #[cfg(not(target_family = "wasm"))]
-    let layers = design.copper_layers.par_iter();
-    #[cfg(target_family = "wasm")]
-    let layers = design.copper_layers.iter();
-    let measured = layers
-        .filter(|layer| conditions.applies_to_layer(layer))
-        .map(measure)
+    let active: Vec<_> = design
+        .copper_layers
+        .iter()
+        .filter(|l| conditions.applies_to_layer(l))
+        .collect();
+    let checked = active.iter().map(|l| l.piece_pairs).sum();
+    let measured = par_into_map(active, measure)
+        .into_iter()
         .collect::<anyhow::Result<Vec<_>>>()?
         .into_iter()
         .flatten()
         .flatten()
         .collect();
-    Ok(Evaluation {
-        // Every pair of connected pieces of two conductors is decided, those
-        // inside one placement in that placement's own design.
-        checked: design
-            .copper_layers
-            .iter()
-            .filter(|layer| conditions.applies_to_layer(layer))
-            .map(|layer| layer.piece_pairs)
-            .sum(),
-        measured,
-    })
+    Ok(Evaluation { checked, measured })
 }
 
-/// What one layer's NetShort declarations permit. Like KiCad, a tied graphic
-/// may meet the group's other net, and a pad-only tie permits just the pad
-/// pair; the nets themselves are never merged.
 pub(super) struct TiePermissions {
-    /// A tied graphic's conductor and the partner pad it is tied to, whose
-    /// net the graphic may meet.
     graphics: HashSet<(ConductorId, ConductorId)>,
     pad_pairs: HashSet<(ConductorId, ConductorId)>,
 }
 
 impl TiePermissions {
     pub(super) fn of(design: &Design, layer: &CopperLayer) -> anyhow::Result<Self> {
-        let conductors = &layer.conductors;
-        let mut graphics = HashSet::new();
-        let mut pad_pairs = HashSet::new();
+        let (mut graphics, mut pad_pairs) = (HashSet::new(), HashSet::new());
         for short in &layer.net_shorts {
             let objects = short.nets.map(|net| {
-                conductors
+                layer
+                    .conductors
                     .iter()
-                    .filter_map(|conductor| {
-                        let ConductorId::Net {
-                            object: Some(object),
-                            ..
-                        } = conductor.id
-                        else {
+                    .filter_map(|c| {
+                        let ConductorKind::Net(_, Some(obj)) = c.id.kind else {
                             return None;
                         };
-                        if conductor.id.electrical() != net {
-                            return None;
-                        }
-                        let distance = conductor
-                            .image
-                            .prepare_query()
-                            .signed_distance(short.location)?;
-                        if distance.mm
-                            > conductor.image.uncertainty_mm + NET_SHORT_LOCATION_TOLERANCE_MM
+                        if c.id.electrical() != net
+                            || c.image.prepare_query().signed_distance(short.location)?.mm
+                                > c.image.uncertainty_mm + NET_SHORT_LOCATION_TOLERANCE_MM
                         {
                             return None;
                         }
-                        let feature = design.imported.feature_definition(object.feature)?;
+                        let feat = design.imported.feature_definition(obj.feature)?;
                         Some((
-                            conductor.id,
-                            component_copper(&design.imported.geometry, feature)?,
-                            feature.kind,
+                            c.id,
+                            component_copper(&design.imported.geometry, feat)?,
+                            feat.kind,
                         ))
                     })
                     .collect::<Vec<_>>()
             });
             let mut matched = false;
-            for &(first, component, first_kind) in &objects[0] {
-                for &(second, other_component, second_kind) in &objects[1] {
-                    if component != other_component {
+            for &(a, ca, ka) in &objects[0] {
+                for &(b, cb, kb) in &objects[1] {
+                    if ca != cb {
                         continue;
                     }
-                    match (
-                        first_kind == FeatureKind::Padstack,
-                        second_kind == FeatureKind::Padstack,
-                    ) {
+                    match (ka == FeatureKind::Padstack, kb == FeatureKind::Padstack) {
                         (false, true) => {
-                            graphics.insert((first, second));
+                            graphics.insert((a, b));
                         }
                         (true, false) => {
-                            graphics.insert((second, first));
+                            graphics.insert((b, a));
                         }
                         (true, true) => {
-                            pad_pairs.insert((first, second));
+                            pad_pairs.insert((a, b));
                         }
                         (false, false) => continue,
                     }
@@ -314,23 +235,18 @@ impl TiePermissions {
         })
     }
 
-    /// Whether `graphic` is a tied graphic that may meet `net`'s copper.
     pub(super) fn graphic_meets(&self, graphic: ConductorId, net: ConductorId) -> bool {
         self.graphic_pads(graphic)
-            .any(|pad| pad.electrical() == net.electrical())
+            .any(|p| p.electrical() == net.electrical())
     }
 
-    /// The pads the tied graphic `graphic` is tied to.
     pub(super) fn graphic_pads(&self, graphic: ConductorId) -> impl Iterator<Item = ConductorId> {
         self.graphics
             .iter()
-            .filter(move |(tied, _)| *tied == graphic)
-            .map(|&(_, pad)| pad)
+            .filter(move |(t, _)| *t == graphic)
+            .map(|&(_, p)| p)
     }
 
-    /// Whether copper meeting the tied pad `target` at `point` enters it
-    /// through its partner pad, one that `entry` accepts. This is a
-    /// pad-position exception, not permission for the incoming net.
     pub(super) fn enters_pad(
         &self,
         layer: &CopperLayer,
@@ -338,11 +254,11 @@ impl TiePermissions {
         entry: impl Fn(ConductorId) -> bool,
         point: pcb_ir::geom::Point,
     ) -> bool {
-        self.pad_pairs.iter().any(|&(first, second)| {
-            let partner = if first == target {
-                second
-            } else if second == target {
-                first
+        self.pad_pairs.iter().any(|&(a, b)| {
+            let partner = if a == target {
+                b
+            } else if b == target {
+                a
             } else {
                 return false;
             };
@@ -350,17 +266,11 @@ impl TiePermissions {
                 && layer
                     .conductors
                     .iter()
-                    .find(|conductor| conductor.id == partner)
-                    .and_then(|conductor| {
-                        conductor
-                            .image
-                            .prepare_query()
-                            .signed_distance(point)
-                            .map(|distance| {
-                                distance.mm
-                                    <= conductor.image.uncertainty_mm
-                                        + NET_SHORT_LOCATION_TOLERANCE_MM
-                            })
+                    .find(|c| c.id == partner)
+                    .and_then(|c| {
+                        c.image.prepare_query().signed_distance(point).map(|d| {
+                            d.mm <= c.image.uncertainty_mm + NET_SHORT_LOCATION_TOLERANCE_MM
+                        })
                     })
                     .unwrap_or(false)
         })
@@ -373,97 +283,62 @@ pub(super) fn conductor_subject(
     role: &'static str,
     layer: &str,
 ) -> Subject {
-    let (kind, name, set_index, feature_index) = match id {
-        ConductorId::Net {
-            object: Some(object),
-            ..
-        } => {
-            let source = design
-                .imported
-                .feature_definition(object.feature)
-                .expect("net-tie object must reference its imported definition")
-                .source;
-            (
-                "electrical_net",
-                None,
-                Some(source.set_index),
-                Some(source.feature_index),
-            )
-        }
-        ConductorId::Net { .. } => ("electrical_net", None, None, None),
-        ConductorId::Isolated { occurrence, .. } => {
-            let source = design
-                .imported
-                .feature_definition(occurrence.feature)
-                .expect("isolated pad must reference its imported definition")
-                .source;
-            (
-                "auxiliary_copper",
-                Some("isolated pad".to_owned()),
-                Some(source.set_index),
-                Some(source.feature_index),
-            )
-        }
-        ConductorId::Auxiliary {
-            source_set_index, ..
-        } => (
+    let def_src = |feat| {
+        let s = design
+            .imported
+            .feature_definition(feat)
+            .expect("conductor definition")
+            .source;
+        (Some(s.set_index), Some(s.feature_index))
+    };
+    let (kind, name, (set_index, feature_index)) = match id.kind {
+        ConductorKind::Net(_, Some(o)) => ("electrical_net", None, def_src(o.feature)),
+        ConductorKind::Net(_, None) => ("electrical_net", None, (None, None)),
+        ConductorKind::Isolated(occ) => (
             "auxiliary_copper",
-            Some("auxiliary copper".to_owned()),
-            Some(source_set_index),
-            None,
+            Some("isolated pad"),
+            def_src(occ.feature),
         ),
-        ConductorId::Island {
+        ConductorKind::Auxiliary(si) => (
+            "auxiliary_copper",
+            Some("auxiliary copper"),
+            (Some(si), None),
+        ),
+        ConductorKind::Island {
             occurrence, text, ..
-        } => {
-            let source = design
-                .imported
-                .feature_definition(occurrence.feature)
-                .expect("an island must reference its imported definition")
-                .source;
-            let (role, kind) = match text {
-                true => ("copper_text", "netless text"),
-                false => (
-                    "unattributed_copper",
-                    "functional copper without net attribution",
-                ),
-            };
-            (
-                role,
-                Some(kind.to_owned()),
-                Some(source.set_index),
-                Some(source.feature_index),
-            )
-        }
-        ConductorId::Unattributed {
-            source_set_index,
-            source_feature_index,
-            ..
         } => (
-            "unattributed_copper",
-            Some("functional copper without net attribution".to_owned()),
-            Some(source_set_index),
-            Some(source_feature_index),
+            if text {
+                "copper_text"
+            } else {
+                "unattributed_copper"
+            },
+            Some(if text {
+                "netless text"
+            } else {
+                "functional copper without net attribution"
+            }),
+            def_src(occurrence.feature),
         ),
+        ConductorKind::Unattributed(_, si, fi) => (
+            "unattributed_copper",
+            Some("functional copper without net attribution"),
+            (Some(si), Some(fi)),
+        ),
+    };
+    let loc = SourceLocator {
+        step: design.resolve(id.step),
+        layer: Some(layer.to_owned()),
+        set_index,
+        feature_index,
+        instance_index: id.instance,
     };
     Subject {
         role,
         kind,
-        name,
+        name: name.map(str::to_owned),
         net: design.resolve(id.net()),
-        source: Some(SourceLocator {
-            step: design.resolve(id.step()),
-            layer: Some(layer.to_owned()),
-            set_index,
-            feature_index,
-            instance_index: id.instance(),
-        }),
-        provenance: matches!(id, ConductorId::Net { .. }).then(|| SourceLocator {
-            step: design.resolve(id.step()),
-            layer: Some(layer.to_owned()),
-            set_index,
-            feature_index,
-            instance_index: id.instance(),
-        }),
+        provenance: matches!(id.kind, ConductorKind::Net(..)).then(|| loc.clone()),
+        source: Some(loc),
         ..Subject::default()
     }
 }
@@ -1448,7 +1323,7 @@ limit = { minimum = "0.15 mm" }
             .unwrap();
         let ties = &layer.net_shorts;
         assert_eq!(ties.len(), 1);
-        assert_eq!(ties[0].nets[0].instance(), None);
+        assert_eq!(ties[0].nets[0].instance, None);
         for design in &designs {
             assert!(
                 super::evaluate(

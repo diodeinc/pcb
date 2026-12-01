@@ -1,25 +1,14 @@
-//! Minimum clearance from drilled features to their physical board edge.
-//!
-//! A hole is an analytic closed disk and a routed slot is its materialized
-//! filled outline. Each feature is paired only with a profile of the Step that
-//! owns it. The profile region is its outer boundary
-//! minus every cutout. For a feature fully inside that region, the measured
-//! quantity is the Euclidean distance between the feature boundary and the
-//! profile boundary. A feature that crosses or lies outside its board region
-//! has zero clearance.
-
 use pcb_ir::geom::dfm::{Distance, circular_region};
 use pcb_ir::geom::region::ring_edges;
 use pcb_ir::geom::{AccuracyError, BBox, ContourSet, Point};
-
-use crate::commands::dfm::design::{BoardOutline, Design, Hole, HoleClass, Slot};
-use crate::commands::dfm::pdk::SlotPlating;
-use crate::commands::dfm::report::{Evidence, LayerRef, MeasurementKind, Subject};
 
 use super::{
     Evaluation, Measured, MeasuredSite, hole_subject, holes_of_class, linework_clearance,
     slot_subject, slots_of_plating,
 };
+use crate::commands::dfm::design::{BoardOutline, Design, Hole, HoleClass, Slot};
+use crate::commands::dfm::pdk::SlotPlating;
+use crate::commands::dfm::report::{Evidence, LayerRef, MeasurementKind, Subject};
 
 pub(super) fn evaluate_holes(
     limit_mm: f64,
@@ -27,39 +16,37 @@ pub(super) fn evaluate_holes(
     design: &Design,
 ) -> anyhow::Result<Evaluation> {
     let holes = holes_of_class(design, class);
-    let measured = holes
-        .iter()
-        .filter_map(|&(_, hole)| {
-            let outline = enclosing_outline(&design.board_outlines, hole.center);
-            let (distance, outside) = hole_clearance(hole, outline, limit_mm)?;
-            let drilled = Evidence::circle("drilled_hole", hole.center, hole.diameter_mm);
-            let required = Evidence::circle(
+    let mut out = Vec::new();
+    for &(_, h) in &holes {
+        let outline = enclosing_outline(&design.board_outlines, h.center);
+        let Some((d, outside)) = hole_clearance(h, outline, limit_mm) else {
+            continue;
+        };
+        let ev = vec![
+            Evidence::circle("drilled_hole", h.center, h.diameter_mm),
+            Evidence::circle(
                 "required_board_edge_clearance",
-                hole.center,
-                hole.diameter_mm + 2.0 * limit_mm,
-            );
-            let feature = Drilled {
-                subject: hole_subject(design, hole, "offender"),
-                bbox: hole.bbox,
-                layer: &hole.layer,
-                evidence: vec![drilled, required],
-            };
-            Some(measured(
-                feature,
-                outline,
-                distance,
-                outside,
-                limit_mm,
-                |board| {
-                    circular_region(hole.center, hole.diameter_mm / 2.0, design.resolution)?
-                        .difference(board)
-                },
-            ))
-        })
-        .collect::<anyhow::Result<_>>()?;
+                h.center,
+                h.diameter_mm + 2.0 * limit_mm,
+            ),
+        ];
+        out.push(measured(
+            hole_subject(design, h, "offender"),
+            h.bbox,
+            &h.layer,
+            ev,
+            outline,
+            d,
+            outside,
+            limit_mm,
+            |board| {
+                circular_region(h.center, h.diameter_mm / 2.0, design.resolution)?.difference(board)
+            },
+        )?);
+    }
     Ok(Evaluation {
         checked: holes.len(),
-        measured,
+        measured: out,
     })
 }
 
@@ -68,204 +55,166 @@ pub(super) fn evaluate_slots(
     plating: SlotPlating,
     design: &Design,
 ) -> anyhow::Result<Evaluation> {
-    let slots = slots_of_plating(design, plating).collect::<Vec<_>>();
-    let measured = slots
-        .iter()
-        .map(|&(_, slot)| {
-            let outline = enclosing_outline(&design.board_outlines, slot.bbox.center());
-            let Some((distance, outside)) = slot_clearance(slot, outline, limit_mm)? else {
-                return Ok(None);
-            };
-            let required = slot.outline.disk_dilate(limit_mm)?;
-            let feature = Drilled {
-                subject: slot_subject(design, slot, "offender"),
-                bbox: slot.bbox,
-                layer: &slot.layer,
-                evidence: vec![
-                    slot_evidence(slot),
-                    Evidence::region("required_board_edge_clearance", &required),
-                ],
-            };
-            measured(feature, outline, distance, outside, limit_mm, |board| {
-                slot.outline.difference(board)
-            })
-            .map(Some)
-        })
-        .filter_map(Result::transpose)
-        .collect::<anyhow::Result<_>>()?;
+    let slots: Vec<_> = slots_of_plating(design, plating).collect();
+    let mut out = Vec::new();
+    for &(_, s) in &slots {
+        let outline = enclosing_outline(&design.board_outlines, s.bbox.center());
+        let Some((d, outside)) = slot_clearance(s, outline, limit_mm)? else {
+            continue;
+        };
+        let ev = vec![
+            slot_evidence(s),
+            Evidence::region(
+                "required_board_edge_clearance",
+                &s.outline.disk_dilate(limit_mm)?,
+            ),
+        ];
+        out.push(measured(
+            slot_subject(design, s, "offender"),
+            s.bbox,
+            &s.layer,
+            ev,
+            outline,
+            d,
+            outside,
+            limit_mm,
+            |board| s.outline.difference(board),
+        )?);
+    }
     Ok(Evaluation {
         checked: slots.len(),
-        measured,
+        measured: out,
     })
 }
 
-/// The Step's own profile a feature belongs to. Containment breaks ties
-/// between multiple physical profiles in one Step; bounds distance gives an
-/// outside feature a deterministic related profile.
-fn enclosing_outline(outlines: &[BoardOutline], point: Point) -> Option<&BoardOutline> {
-    outlines.iter().min_by(|left, right| {
-        let left_outside = !left.region.contains_point(point);
-        let right_outside = !right.region.contains_point(point);
-        left_outside
-            .cmp(&right_outside)
-            .then_with(|| {
-                left.bbox
-                    .distance_to(BBox::from_point(point))
-                    .total_cmp(&right.bbox.distance_to(BBox::from_point(point)))
-            })
-            .then_with(|| left.region.area().total_cmp(&right.region.area()))
+fn enclosing_outline(outlines: &[BoardOutline], p: Point) -> Option<&BoardOutline> {
+    let pb = BBox::from_point(p);
+    outlines.iter().min_by(|a, b| {
+        (!a.region.contains_point(p))
+            .cmp(&!b.region.contains_point(p))
+            .then_with(|| a.bbox.distance_to(pb).total_cmp(&b.bbox.distance_to(pb)))
+            .then_with(|| a.region.area().total_cmp(&b.region.area()))
     })
 }
 
-/// `None` proves the hole clears the limit. A returned distance is either a
-/// sub-limit inner clearance or the required zero for an outside/crossing hole.
+fn broad_search(a: BBox, b: BBox) -> f64 {
+    let u = a.union(b);
+    u.width().hypot(u.height()).max(1.0)
+}
+
 fn hole_clearance(
-    hole: &Hole,
+    h: &Hole,
     outline: Option<&BoardOutline>,
     limit_mm: f64,
 ) -> Option<(Distance, bool)> {
     let Some(outline) = outline else {
-        return Some((Distance::exact(0.0, hole.center, hole.center), true));
+        return Some((Distance::exact(0.0, h.center, h.center), true));
     };
-    if !outline.region.contains_point(hole.center) {
-        return Some((
-            zero_hole_clearance(hole, outline, broad_search(hole.bbox, outline.bbox)),
-            true,
-        ));
-    }
-    let distance =
-        outline
+    if !outline.region.contains_point(h.center) {
+        let d = match outline
             .boundary
-            .circular_enclosure(hole.center, hole.diameter_mm / 2.0, limit_mm)?;
-    if distance.mm <= 0.0 {
-        Some((
-            Distance {
-                mm: 0.0,
-                ..distance
-            },
-            true,
-        ))
-    } else {
-        Some((distance, false))
+            .canonical_nearest_within(h.center, broad_search(h.bbox, outline.bbox))
+        {
+            None => Distance::exact(0.0, h.center, h.center),
+            Some(n) => {
+                let dir = pcb_ir::geom::dfm::unit_dir(n.second - h.center);
+                Distance::with_uncertainty(
+                    0.0,
+                    h.center + dir * (h.diameter_mm / 2.0),
+                    n.second,
+                    n.uncertainty_mm,
+                )
+            }
+        };
+        return Some((d, true));
     }
-}
-
-fn zero_hole_clearance(hole: &Hole, outline: &BoardOutline, search_mm: f64) -> Distance {
-    let Some(nearest) = outline
+    let d = outline
         .boundary
-        .canonical_nearest_within(hole.center, search_mm)
-    else {
-        return Distance::exact(0.0, hole.center, hole.center);
-    };
-    let radial = nearest.second - hole.center;
-    let direction = if radial.length() <= f64::EPSILON {
-        Point::new(1.0, 0.0)
+        .circular_enclosure(h.center, h.diameter_mm / 2.0, limit_mm)?;
+    Some(if d.mm <= 0.0 {
+        (Distance { mm: 0.0, ..d }, true)
     } else {
-        radial / radial.length()
-    };
-    Distance::with_uncertainty(
-        0.0,
-        hole.center + direction * (hole.diameter_mm / 2.0),
-        nearest.second,
-        nearest.uncertainty_mm,
-    )
+        (d, false)
+    })
 }
 
 fn slot_clearance(
-    slot: &Slot,
+    s: &Slot,
     outline: Option<&BoardOutline>,
     limit_mm: f64,
 ) -> anyhow::Result<Option<(Distance, bool)>> {
     let Some(outline) = outline else {
-        let point = slot.bbox.center();
-        return Ok(Some((Distance::exact(0.0, point, point), true)));
+        let p = s.bbox.center();
+        return Ok(Some((Distance::exact(0.0, p, p), true)));
     };
-    let outside = !slot.outline.difference(&outline.region)?.is_empty();
-    let search_mm = if outside {
-        broad_search(slot.bbox, outline.bbox)
+    let outside = !s.outline.difference(&outline.region)?.is_empty();
+    let search = if outside {
+        broad_search(s.bbox, outline.bbox)
     } else {
         limit_mm
     };
-    let distance = slot
+    let Some(d) = s
         .outline
         .rings
         .iter()
         .flat_map(ring_edges)
-        .filter_map(|(start, end)| {
-            outline
-                .boundary
-                .segment_nearest_within(start, end, search_mm)
-        })
-        .min_by(|left, right| left.mm.total_cmp(&right.mm))
-        .map(|distance| distance.also_uncertain(slot.outline.uncertainty_mm));
-    let Some(distance) = distance else {
+        .filter_map(|(a, b)| outline.boundary.segment_nearest_within(a, b, search))
+        .min_by(|a, b| a.mm.total_cmp(&b.mm))
+        .map(|d| d.also_uncertain(s.outline.uncertainty_mm))
+    else {
         return Ok(None);
     };
     Ok(Some(if outside {
-        (
-            Distance {
-                mm: 0.0,
-                ..distance
-            },
-            true,
-        )
+        (Distance { mm: 0.0, ..d }, true)
     } else {
-        (distance, false)
+        (d, false)
     }))
 }
 
-fn broad_search(feature: BBox, outline: BBox) -> f64 {
-    let bounds = feature.union(outline);
-    bounds.width().hypot(bounds.height()).max(1.0)
-}
-
-/// What a drilled feature brings to its measurement: its site evidence,
-/// where the clearance it requires follows it.
-struct Drilled<'a> {
+#[allow(clippy::too_many_arguments)]
+fn measured(
     subject: Subject,
     bbox: BBox,
-    layer: &'a LayerRef,
-    evidence: Vec<Evidence>,
-}
-
-fn measured(
-    feature: Drilled,
+    layer: &LayerRef,
+    mut ev: Vec<Evidence>,
     outline: Option<&BoardOutline>,
     distance: Distance,
     outside: bool,
     limit_mm: f64,
     outside_of: impl FnOnce(&ContourSet) -> Result<ContourSet, AccuracyError>,
 ) -> anyhow::Result<Measured> {
-    let mut site_evidence = feature.evidence;
-    let mut subjects = vec![feature.subject];
-    if let Some(outline) = outline {
-        subjects.push(linework_clearance::outline_subject(outline, "reference"));
-        site_evidence.push(Evidence::region("board_profile", &outline.region));
+    let mut subjects = vec![subject];
+    if let Some(o) = outline {
+        subjects.push(linework_clearance::outline_subject(o, "reference"));
+        ev.push(Evidence::region("board_profile", &o.region));
         if outside {
-            let outside_region = outside_of(&outline.region)?;
-            if !outside_region.is_empty() {
-                site_evidence.push(Evidence::region("outside_board_material", &outside_region));
+            let out = outside_of(&o.region)?;
+            if !out.is_empty() {
+                ev.push(Evidence::region("outside_board_material", &out));
             }
         }
     }
-    let mut site = MeasuredSite::new(
-        distance,
-        local_bounds(feature.bbox, distance, limit_mm),
-        vec![feature.layer.clone()],
-        site_evidence,
-        if outside {
-            MeasurementKind::OutsideBoard
-        } else {
-            MeasurementKind::Clearance
-        },
-    );
+    let kind = if outside {
+        MeasurementKind::OutsideBoard
+    } else {
+        MeasurementKind::Clearance
+    };
+    let site_bbox = bbox
+        .union(BBox::spanning(distance.first, distance.second))
+        .expand(limit_mm);
+    let mut site = MeasuredSite::new(distance, site_bbox, vec![layer.clone()], ev, kind);
     if outside {
-        site.note = Some(outside_note(outline.is_some()));
+        let msg = if outline.is_some() {
+            "The drilled feature crosses or lies outside its physical board profile; its clearance is zero."
+        } else {
+            "The drilled feature has no physical board profile in its Step occurrence; its clearance is zero."
+        };
+        site.note = Some(msg.to_owned());
     }
     Ok(Measured {
         distance,
-        bbox: feature.bbox,
-        layers: vec![feature.layer.clone()],
+        bbox,
+        layers: vec![layer.clone()],
         subjects,
         sites: vec![site],
     })
@@ -273,21 +222,6 @@ fn measured(
 
 pub(super) fn slot_evidence(slot: &Slot) -> Evidence {
     Evidence::region("routed_slot", &slot.outline)
-}
-
-fn local_bounds(feature: BBox, distance: Distance, limit_mm: f64) -> BBox {
-    feature
-        .union(BBox::spanning(distance.first, distance.second))
-        .expand(limit_mm)
-}
-
-fn outside_note(has_profile: bool) -> String {
-    if has_profile {
-        "The drilled feature crosses or lies outside its physical board profile; its clearance is zero."
-    } else {
-        "The drilled feature has no physical board profile in its Step occurrence; its clearance is zero."
-    }
-    .to_owned()
 }
 
 #[cfg(test)]

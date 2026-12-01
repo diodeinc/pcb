@@ -664,59 +664,16 @@ fn place_primitives<'a, LayerMeta, ObjectMeta>(
     }
 }
 
-/// Images of placed primitives. A shared primitive is prepared once per
-/// orientation at the origin and translated to each placement, which is
-/// exact for polygons: a panel of one board images that board once.
-struct PrimitiveImages {
-    resolution: Resolution,
-    prepared: HashMap<(Primitive, [u64; 4]), region::ContourSet>,
-}
-
-impl PrimitiveImages {
-    fn image<LayerMeta, ObjectMeta>(
-        &mut self,
-        doc: &Document<LayerMeta, ObjectMeta>,
-        placed: &Placed<'_, ObjectMeta>,
-    ) -> Result<region::ContourSet, AccuracyError> {
-        let Affine2 {
-            m00,
-            m01,
-            m02,
-            m10,
-            m11,
-            m12,
-        } = placed.transform;
-        if !placed.shared {
-            return prepare(doc, placed.primitive, placed.transform, self.resolution);
-        }
-        let orientation = Affine2 {
-            m02: 0.0,
-            m12: 0.0,
-            ..placed.transform
-        };
-        let key = (placed.primitive, [m00, m01, m10, m11].map(f64::to_bits));
-        let prepared = match self.prepared.entry(key) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(prepare(
-                doc,
-                placed.primitive,
-                orientation,
-                self.resolution,
-            )?),
-        };
-        prepared.translated(Point::new(m02, m12))
-    }
-}
-
-fn prepare<LayerMeta, ObjectMeta>(
-    doc: &Document<LayerMeta, ObjectMeta>,
+fn prepare(
+    apertures: &[Aperture],
+    arena: &PathArena,
     primitive: Primitive,
     transform: Affine2,
     resolution: Resolution,
 ) -> Result<region::ContourSet, AccuracyError> {
     match primitive {
         Primitive::Flash(aperture) => {
-            let aperture = &doc.apertures[aperture as usize];
+            let aperture = &apertures[aperture as usize];
             let contours = aperture
                 .contours()
                 .into_iter()
@@ -727,8 +684,8 @@ fn prepare<LayerMeta, ObjectMeta>(
         // Strokes outline in the path's own frame, so a placement that is
         // not a similarity images the stroke it actually transforms.
         Primitive::Path(path) => region::ContourSet::from_placed_painted_paths(
-            &doc.arena,
-            [(doc.arena.path(path), transform)],
+            arena,
+            [(arena.path(path), transform)],
             resolution,
         ),
     }
@@ -742,64 +699,211 @@ fn prepare<LayerMeta, ObjectMeta>(
 /// before them. This is where artwork is prepared: the returned regions
 /// carry the cost of strokes, flattening and paint folds, and every region
 /// derived from them inherits the budget.
-pub fn compose_owner_regions<LayerMeta, ObjectMeta, Owner: Clone + Eq + Hash>(
+pub fn compose_owner_regions<LayerMeta, ObjectMeta, Owner: Clone + Eq + Hash + Send>(
     doc: &Document<LayerMeta, ObjectMeta>,
     owner: impl Fn(&ObjectMeta) -> Option<Owner>,
     resolution: Resolution,
 ) -> Result<(OwnerRegionLayers<Owner>, Vec<Diagnostic>), AccuracyError> {
-    let mut diagnostics = doc.diagnostics.clone();
-    let mut images = PrimitiveImages {
-        resolution: resolution.strict(),
-        prepared: HashMap::new(),
-    };
+    compose_owner_regions_with(doc, owner, resolution, true)
+}
 
+/// Like [`compose_owner_regions`], but returns empty placeholder regions for
+/// non-cleared owners whose image is non-empty, avoiding per-instance
+/// translation and `PaintComposer` overhead when callers only need presence.
+pub fn compose_owner_presence<LayerMeta, ObjectMeta, Owner: Clone + Eq + Hash + Send>(
+    doc: &Document<LayerMeta, ObjectMeta>,
+    owner: impl Fn(&ObjectMeta) -> Option<Owner>,
+    resolution: Resolution,
+) -> Result<(OwnerRegionLayers<Owner>, Vec<Diagnostic>), AccuracyError> {
+    compose_owner_regions_with(doc, owner, resolution, false)
+}
+
+fn shared_key(primitive: Primitive, tf: Affine2) -> (Primitive, [u64; 4]) {
+    (
+        primitive,
+        [tf.m00, tf.m01, tf.m10, tf.m11].map(f64::to_bits),
+    )
+}
+
+fn compose_owner_regions_with<LayerMeta, ObjectMeta, Owner: Clone + Eq + Hash + Send>(
+    doc: &Document<LayerMeta, ObjectMeta>,
+    owner: impl Fn(&ObjectMeta) -> Option<Owner>,
+    resolution: Resolution,
+    need_images: bool,
+) -> Result<(OwnerRegionLayers<Owner>, Vec<Diagnostic>), AccuracyError> {
+    use rayon::prelude::*;
+    let mut diagnostics = doc.diagnostics.clone();
+    let strict_resolution = resolution.strict();
+    let mut prepared_shared: HashMap<(Primitive, [u64; 4]), region::ContourSet> = HashMap::new();
     let mut layers = Vec::with_capacity(doc.layers.len());
     for layer in &doc.layers {
         let placed = placed_layer(doc, layer, &mut diagnostics);
-
-        // First-paint order keeps attributed output deterministic.
+        let item_bbox = |item: &Placed<'_, ObjectMeta>| match item.primitive {
+            Primitive::Flash(ap) => doc.apertures[ap as usize]
+                .bbox()
+                .transformed(item.transform),
+            Primitive::Path(p) => doc.arena.path(p).bbox.transformed(item.transform),
+        };
         let mut owner_indices: HashMap<Owner, usize> = HashMap::new();
         let mut states: Vec<(Owner, region::PaintComposer, BBox)> = Vec::new();
-        for placed in &placed {
-            let selected = match placed.polarity {
-                Polarity::Dark => match owner(placed.meta) {
-                    Some(owner) => Some(owner),
-                    None => continue,
-                },
-                Polarity::Clear => None,
+        let (mut dark_bboxes, mut dark_meta, mut raw_items) = (Vec::new(), Vec::new(), Vec::new());
+        for (idx, item) in placed.iter().enumerate() {
+            match item.polarity {
+                Polarity::Dark => {
+                    let Some(o) = owner(item.meta) else {
+                        continue;
+                    };
+                    let bb = item_bbox(item);
+                    let oi = *owner_indices.entry(o.clone()).or_insert_with(|| {
+                        states.push((o, region::PaintComposer::new(resolution), BBox::empty()));
+                        states.len() - 1
+                    });
+                    dark_bboxes.push(bb);
+                    dark_meta.push((idx, oi));
+                    raw_items.push((Some(oi), idx, bb));
+                }
+                Polarity::Clear if !dark_bboxes.is_empty() => {
+                    raw_items.push((None, idx, item_bbox(item)));
+                }
+                Polarity::Clear => {}
+            }
+        }
+        let dark_index = (!dark_bboxes.is_empty() && raw_items.iter().any(|(o, _, _)| o.is_none()))
+            .then(|| crate::geom::dfm::BBoxIndex::new(dark_bboxes));
+
+        enum ActiveOp {
+            Dark(usize),
+            Clear(Vec<usize>),
+        }
+        let mut active = Vec::with_capacity(raw_items.len());
+        let (mut new_shared, mut seen_shared, mut unshared) =
+            (Vec::new(), std::collections::HashSet::new(), Vec::new());
+        let mut owner_cleared = vec![false; states.len()];
+        for (selected, idx, bb) in raw_items {
+            let op = match selected {
+                Some(oi) => ActiveOp::Dark(oi),
+                None => {
+                    let mut targets: Vec<usize> = dark_index
+                        .as_ref()
+                        .unwrap()
+                        .query(bb)
+                        .into_iter()
+                        .filter_map(|di| (dark_meta[di].0 < idx).then_some(dark_meta[di].1))
+                        .collect();
+                    if targets.is_empty() {
+                        continue;
+                    }
+                    targets.sort_unstable();
+                    targets.dedup();
+                    for &oi in &targets {
+                        owner_cleared[oi] = true;
+                    }
+                    ActiveOp::Clear(targets)
+                }
             };
-            let image = images.image(doc, placed)?;
+            let item = &placed[idx];
+            if item.shared {
+                let key = shared_key(item.primitive, item.transform);
+                if !prepared_shared.contains_key(&key) && seen_shared.insert(key) {
+                    new_shared.push((
+                        key,
+                        Affine2 {
+                            m02: 0.0,
+                            m12: 0.0,
+                            ..item.transform
+                        },
+                    ));
+                }
+            } else {
+                unshared.push((active.len(), item.primitive, item.transform));
+            }
+            active.push((op, idx));
+        }
+
+        let (apertures, arena) = (&doc.apertures, &doc.arena);
+        let built_shared: Vec<_> = new_shared
+            .into_par_iter()
+            .map(|(k, orient)| {
+                Ok((
+                    k,
+                    prepare(apertures, arena, k.0, orient, strict_resolution)?,
+                ))
+            })
+            .collect::<Result<_, AccuracyError>>()?;
+        let built_unshared: Vec<_> = unshared
+            .into_par_iter()
+            .map(|(pos, prim, tf)| {
+                Ok((pos, prepare(apertures, arena, prim, tf, strict_resolution)?))
+            })
+            .collect::<Result<_, AccuracyError>>()?;
+        prepared_shared.extend(built_shared);
+        let mut unshared_map: Vec<Option<region::ContourSet>> =
+            (0..active.len()).map(|_| None).collect();
+        for (pos, cs) in built_unshared {
+            unshared_map[pos] = Some(cs);
+        }
+
+        let mut owner_present = vec![false; states.len()];
+        for (pos, (op, idx)) in active.into_iter().enumerate() {
+            let item = &placed[idx];
+            if !need_images
+                && let ActiveOp::Dark(index) = op
+                && !owner_cleared[index]
+            {
+                let non_empty = if item.shared {
+                    !prepared_shared[&shared_key(item.primitive, item.transform)].is_empty()
+                } else {
+                    !unshared_map[pos].take().unwrap().is_empty()
+                };
+                owner_present[index] |= non_empty;
+                continue;
+            }
+            let image = if item.shared {
+                let key = shared_key(item.primitive, item.transform);
+                prepared_shared[&key]
+                    .translated(Point::new(item.transform.m02, item.transform.m12))?
+            } else {
+                unshared_map[pos].take().unwrap()
+            };
             if image.is_empty() {
                 continue;
             }
-            match selected {
-                Some(owner) => {
-                    let index = *owner_indices.entry(owner.clone()).or_insert_with(|| {
-                        states.push((owner, region::PaintComposer::new(resolution), BBox::empty()));
-                        states.len() - 1
-                    });
+            match op {
+                ActiveOp::Dark(index) => {
                     let (_, composer, bbox) = &mut states[index];
                     *bbox = bbox.union(image.bbox);
                     composer.push(Polarity::Dark, image);
                 }
-                None => {
-                    for (_, composer, _) in states
-                        .iter_mut()
-                        .filter(|(_, _, bbox)| bbox.intersects(image.bbox))
-                    {
-                        composer.push(Polarity::Clear, image.clone());
+                ActiveOp::Clear(targets) => {
+                    let hits: Vec<usize> = targets
+                        .into_iter()
+                        .filter(|&i| states[i].2.intersects(image.bbox))
+                        .collect();
+                    if let Some((&last, rest)) = hits.split_last() {
+                        for &i in rest {
+                            states[i].1.push(Polarity::Clear, image.clone());
+                        }
+                        states[last].1.push(Polarity::Clear, image);
                     }
                 }
             }
         }
 
-        let mut owners = Vec::with_capacity(states.len());
-        for (owner, composer, _) in states {
-            let image = composer.finish()?;
-            if !image.is_empty() {
-                owners.push((owner, image));
-            }
-        }
+        let owners: Vec<_> = states
+            .into_par_iter()
+            .enumerate()
+            .map(|(index, (owner, composer, _))| {
+                if !need_images && !owner_cleared[index] {
+                    return Ok(owner_present[index]
+                        .then(|| (owner, region::ContourSet::empty(resolution))));
+                }
+                let image = composer.finish()?;
+                Ok((!image.is_empty()).then_some((owner, image)))
+            })
+            .collect::<Result<Vec<_>, AccuracyError>>()?
+            .into_iter()
+            .flatten()
+            .collect();
         layers.push(owners);
     }
     Ok((layers, diagnostics))
