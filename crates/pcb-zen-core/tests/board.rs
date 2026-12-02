@@ -9,7 +9,7 @@ fn board_path_and_legacy_calls_register_the_same_project() {
     ] {
         for schematic in [false, true] {
             let source = format!(
-                "load(\"@stdlib/board_config.zen\", \"Board\")\nBoard({args}, schematic={})",
+                "load(\"@stdlib/board_config.zen\", \"Board\", \"Project\")\ncheck(Project != None, \"Project re-export\")\nBoard({args}, schematic={})",
                 if schematic { "True" } else { "False" }
             );
             let result = common::eval_zen(vec![("test.zen".into(), source)]);

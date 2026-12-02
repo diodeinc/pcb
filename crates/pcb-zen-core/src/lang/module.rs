@@ -358,16 +358,6 @@ pub(crate) fn record_parameter_metadata<'v>(
 }
 
 pub(crate) fn io_declaration_site(eval: &Evaluator<'_, '_, '_>) -> DeclarationSite {
-    if eval.call_stack_count() <= 2
-        && let Some(loc) = eval.call_stack_top_location()
-        && !is_io_wrapper_path(loc.file.filename())
-    {
-        return DeclarationSite {
-            path: loc.file.filename().to_string(),
-            span: Some(loc.resolve_span()),
-            call_stack: CallStack::default(),
-        };
-    }
     let mut call_stack = eval.call_stack();
     call_stack.frames.retain(|f| {
         f.location

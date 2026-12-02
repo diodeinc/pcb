@@ -5,102 +5,111 @@ Analog = builtin.net_type("Analog")
 Pwm = builtin.net_type("Pwm")
 Gpio = builtin.net_type("Gpio")
 
-# Keep shared net/diffpair templates inside tuples so Starlark does not invoke
-# export_as() on them (which would mark them was_bound and break template unregistration).
-_T = (Net(), Net(impedance=Impedance(40)), Net(impedance=Impedance(50)))
-
 DiffPair = interface(
-    P=_T[0],
-    N=_T[0],
+    P=Net(),
+    N=Net(),
     impedance=field(Impedance | None, default=None),
 )
 
-_D = (
-    DiffPair(impedance=Impedance(80)),
-    DiffPair(impedance=Impedance(85)),
-    DiffPair(impedance=Impedance(90)),
-    DiffPair(impedance=Impedance(100)),
-)
+
+def _net(z=None):
+    return Net(impedance=Impedance(z)) if z else Net()
 
 
-def _nets(names, tpl=_T[0]):
-    return {k: tpl for k in names}
+def _dp(z):
+    return DiffPair(impedance=Impedance(z))
 
 
-def _bus(prefix, n, tpl=_T[0]):
-    return {prefix + str(i): tpl for i in range(n)}
+def _nets(names, z=None):
+    return {k: _net(z) for k in names}
+
+
+def _bus(prefix, n, z=None):
+    return {prefix + str(i): _net(z) for i in range(n)}
+
+
+def _dps(names, z):
+    return {k: _dp(z) for k in names}
+
+
+def _dvp(n):
+    return _nets(["XCLK", "PCLK", "HREF", "VSYNC"]) | _bus("D", n)
 
 
 def _pcie_lanes(n):
     d = {}
     for i in range(n):
-        d["TX" + str(i)] = _D[1]
-        d["RX" + str(i)] = _D[1]
-    d["REFCLK"] = _D[1]
-    d["RESET_N"] = _T[0]
-    d["WAKE_N"] = _T[0]
-    d["CLK_REQ_N"] = _T[0]
+        d["TX" + str(i)] = _dp(85)
+        d["RX" + str(i)] = _dp(85)
+    d["REFCLK"] = _dp(85)
+    d["RESET_N"] = Net()
+    d["WAKE_N"] = Net()
+    d["CLK_REQ_N"] = Net()
     return d
 
 
-Can = interface(CAN_H=_T[0], CAN_L=_T[0])
-CanTtl = interface(TX=_T[0], RX=_T[0])
-Csi = interface(CLK=_D[3], D0=_D[3], D1=_D[3], D2=_D[3], D3=_D[3])
+def _sdram(dq, dqm):
+    return (
+        _bus("A", 13)
+        | _nets(["BA0", "BA1"])
+        | _bus("DQ", dq)
+        | _nets(["CLK", "CKE", "CS_N", "RAS_N", "CAS_N", "WE_N"])
+        | _bus("DQM", dqm)
+    )
 
-_DVP_HDR = _nets(["XCLK", "PCLK", "HREF", "VSYNC"])
-Dvp8 = interface(**(_DVP_HDR | _bus("D", 8)))
-Dvp10 = interface(**(_DVP_HDR | _bus("D", 10)))
-Dvp12 = interface(**(_DVP_HDR | _bus("D", 12)))
-Dvp16 = interface(**(_DVP_HDR | _bus("D", 16)))
 
-DisplayPort = interface(AUX=_D[3], ML0=_D[3], ML1=_D[3], ML2=_D[3], ML3=_D[3], HPD=_T[0])
-Dsi = interface(CLK=_D[3], D0=_D[3], D1=_D[3], D2=_D[3], D3=_D[3])
-Edp = interface(AUX=_D[3], TX0=_D[3], TX1=_D[3], TX2=_D[3], TX3=_D[3])
-Emmc = interface(**({"CLK": _T[2], "CMD": _T[2]} | _bus("DAT", 8, _T[2]) | {"DS": _T[2], "RST_N": _T[0]}))
+Can = interface(CAN_H=Net(), CAN_L=Net())
+CanTtl = interface(TX=Net(), RX=Net())
+Csi = interface(**_dps(["CLK", "D0", "D1", "D2", "D3"], 100))
 
-Ethernet = interface(TX=_D[3], RX=_D[3])
-Ethernet_Phy = interface(TR0=_D[3], TR1=_D[3], TR2=_D[3], TR3=_D[3])
-Ethernet_1000BaseT = interface(BI_DA=_D[3], BI_DB=_D[3], BI_DC=_D[3], BI_DD=_D[3])
-Hdmi = interface(CLK=_D[3], D0=_D[3], D1=_D[3], D2=_D[3], CEC=_T[0], SCL=_T[0], SDA=_T[0], HPD=_T[0])
+Dvp8 = interface(**_dvp(8))
+Dvp10 = interface(**_dvp(10))
+Dvp12 = interface(**_dvp(12))
+Dvp16 = interface(**_dvp(16))
 
-I2c = interface(SDA=_T[0], SCL=_T[0])
-I2s = interface(BCLK=_T[0], LRCLK=_T[0], SDATA=_T[0], MCLK=_T[0])
-I2sBidirectional = interface(BCLK=_T[0], LRCLK=_T[0], SDATA_IN=_T[0], SDATA_OUT=_T[0], MCLK=_T[0])
-I3c = interface(SDA=_T[0], SCL=_T[0])
-Jtag = interface(TDI=_T[0], TDO=_T[0], TCK=_T[0], TMS=_T[0], TRST=_T[0])
+DisplayPort = interface(**(_dps(["AUX", "ML0", "ML1", "ML2", "ML3"], 100) | {"HPD": Net()}))
+Dsi = interface(**_dps(["CLK", "D0", "D1", "D2", "D3"], 100))
+Edp = interface(**_dps(["AUX", "TX0", "TX1", "TX2", "TX3"], 100))
+Emmc = interface(**(_nets(["CLK", "CMD"], 50) | _bus("DAT", 8, 50) | {"DS": _net(50), "RST_N": Net()}))
+
+Ethernet = interface(**_dps(["TX", "RX"], 100))
+Ethernet_Phy = interface(**_dps(["TR0", "TR1", "TR2", "TR3"], 100))
+Ethernet_1000BaseT = interface(**_dps(["BI_DA", "BI_DB", "BI_DC", "BI_DD"], 100))
+Hdmi = interface(**(_dps(["CLK", "D0", "D1", "D2"], 100) | _nets(["CEC", "SCL", "SDA", "HPD"])))
+
+I2c = interface(SDA=Net(), SCL=Net())
+I2s = interface(**_nets(["BCLK", "LRCLK", "SDATA", "MCLK"]))
+I2sBidirectional = interface(**_nets(["BCLK", "LRCLK", "SDATA_IN", "SDATA_OUT", "MCLK"]))
+I3c = interface(SDA=Net(), SCL=Net())
+Jtag = interface(**_nets(["TDI", "TDO", "TCK", "TMS", "TRST"]))
 
 Lcd = interface(**(_nets(["VSYNC", "HSYNC", "DE", "CLK"]) | _bus("R", 8) | _bus("G", 8) | _bus("B", 8)))
-Lvds = interface(CLK=_D[3], DATA0=_D[3], DATA1=_D[3], DATA2=_D[3])
-Mdio = interface(MDC=_T[0], MDIO=_T[0])
-Mdi = interface(A=_D[3], B=_D[3], C=_D[3], D=_D[3])
+Lvds = interface(**_dps(["CLK", "DATA0", "DATA1", "DATA2"], 100))
+Mdio = interface(MDC=Net(), MDIO=Net())
+Mdi = interface(**_dps(["A", "B", "C", "D"], 100))
 Mii = interface(
     **(_bus("TXD", 4) | _nets(["TX_EN", "TX_CLK"]) | _bus("RXD", 4) | _nets(["RX_DV", "RX_CLK", "RX_ER", "COL", "CRS"]))
 )
-Mipi = interface(CLK=_D[3], DATA0=_D[3], DATA1=_D[3], DATA2=_D[3], DATA3=_D[3])
-OneWire = interface(DQ=_T[0])
-Opamp = interface(IN_P=_T[0], IN_N=_T[0], OUT=_T[0])
-OscPair = interface(XIN=_T[0], XOUT=_T[0])
+Mipi = interface(**_dps(["CLK", "DATA0", "DATA1", "DATA2", "DATA3"], 100))
+OneWire = interface(DQ=Net())
+Opamp = interface(IN_P=Net(), IN_N=Net(), OUT=Net())
+OscPair = interface(XIN=Net(), XOUT=Net())
 
-Pcie = interface(TX=_D[1], RX=_D[1], REFCLK=_D[1], PERST=_T[0], WAKE=_T[0])
-PcieGen3x1Lane = interface(TX=_D[1], RX=_D[1], REFCLK=_D[1], RESET_N=_T[0], WAKE_N=_T[0], CLK_REQ_N=_T[0])
+Pcie = interface(**(_dps(["TX", "RX", "REFCLK"], 85) | _nets(["PERST", "WAKE"])))
+PcieGen3x1Lane = interface(**(_dps(["TX", "RX", "REFCLK"], 85) | _nets(["RESET_N", "WAKE_N", "CLK_REQ_N"])))
 PcieGen3x2Lane = interface(**_pcie_lanes(2))
-PcieGen4x1Lane = interface(TX=_D[1], RX=_D[1], REFCLK=_D[1], RESET_N=_T[0], WAKE_N=_T[0], CLK_REQ_N=_T[0])
+PcieGen4x1Lane = interface(**(_dps(["TX", "RX", "REFCLK"], 85) | _nets(["RESET_N", "WAKE_N", "CLK_REQ_N"])))
 PcieGen4x2Lane = interface(**_pcie_lanes(2))
 PcieGen4x4Lane = interface(**_pcie_lanes(4))
 PcieGen4x8Lane = interface(**_pcie_lanes(8))
 PcieGen4x16Lane = interface(**_pcie_lanes(16))
 
-QLink = interface(CLK=_D[3], L0=_D[3], L1=_D[3], L2=_D[3], L3=_D[3], L4=_D[3])
-Qspi = interface(**({"CS": _T[2], "CLK": _T[2]} | _bus("IO", 4, _T[2])))
+QLink = interface(**_dps(["CLK", "L0", "L1", "L2", "L3", "L4"], 100))
+Qspi = interface(**(_nets(["CS", "CLK"], 50) | _bus("IO", 4, 50)))
 Rgmii = interface(
-    **(
-        _bus("TXD", 4, _T[2])
-        | {"TX_CTL": _T[2], "TXC": _T[2]}
-        | _bus("RXD", 4, _T[2])
-        | {"RX_CTL": _T[2], "RXC": _T[2]}
-    )
+    **(_bus("TXD", 4, 50) | _nets(["TX_CTL", "TXC"], 50) | _bus("RXD", 4, 50) | _nets(["RX_CTL", "RXC"], 50))
 )
-Rmii = interface(TXD0=_T[0], TXD1=_T[0], TX_EN=_T[0], RXD0=_T[0], RXD1=_T[0], CRS_DV=_T[0], RX_ER=_T[0], REF_CLK=_T[0])
+Rmii = interface(**_nets(["TXD0", "TXD1", "TX_EN", "RXD0", "RXD1", "CRS_DV", "RX_ER", "REF_CLK"]))
 Rs232 = interface(
     TX=Net("TX"),
     RX=Net("RX"),
@@ -111,33 +120,32 @@ Rs232 = interface(
     DCD=Net("DCD"),
     RI=Net("RI"),
 )
-Rs422 = interface(TX=_D[3], RX=_D[3], RTS=_D[3], CTS=_D[3])
+Rs422 = interface(**_dps(["TX", "RX", "RTS", "CTS"], 100))
 Rs485 = Rs422
-Sata = interface(TX=_D[3], RX=_D[3])
-Sdio = interface(**({"CLK": _T[2], "CMD": _T[2]} | _bus("DAT", 4, _T[2])))
-Sdmmc = interface(**({"CLK": _T[2], "CMD": _T[2]} | _bus("DAT", 8, _T[2])))
+Sata = interface(**_dps(["TX", "RX"], 100))
+Sdio = interface(**(_nets(["CLK", "CMD"], 50) | _bus("DAT", 4, 50)))
+Sdmmc = interface(**(_nets(["CLK", "CMD"], 50) | _bus("DAT", 8, 50)))
 
 Lpddr4Channel = interface(
     **(
-        _bus("CA", 6, _T[1])
-        | _bus("DQ", 16, _T[1])
-        | {"CK": _D[0]}
-        | _nets(["CKE0", "CS0", "DMI0", "DMI1"], _T[1])
-        | {"DQS0": _D[0], "DQS1": _D[0], "ODT_CA": _T[1]}
+        _bus("CA", 6, 40)
+        | _bus("DQ", 16, 40)
+        | {"CK": _dp(80)}
+        | _nets(["CKE0", "CS0", "DMI0", "DMI1"], 40)
+        | _dps(["DQS0", "DQS1"], 80)
+        | {"ODT_CA": _net(40)}
     )
 )
 
-_SDRAM_ADDR = _bus("A", 13) | {"BA0": _T[0], "BA1": _T[0]}
-_SDRAM_CTRL = _nets(["CLK", "CKE", "CS_N", "RAS_N", "CAS_N", "WE_N"])
-Sdram16 = interface(**(_SDRAM_ADDR | _bus("DQ", 16) | _SDRAM_CTRL | _bus("DQM", 2)))
-Sdram32 = interface(**(_SDRAM_ADDR | _bus("DQ", 32) | _SDRAM_CTRL | _bus("DQM", 4)))
+Sdram16 = interface(**_sdram(16, 2))
+Sdram32 = interface(**_sdram(32, 4))
 
 SmBus = I2c
-Spi = interface(CS=_T[0], MISO=_T[0], MOSI=_T[0], CLK=_T[0])
-Spmi = interface(CLK=_T[2], DATA=_T[2])
-Swd = interface(SWDIO=_T[0], SWCLK=_T[0])
-Uart = interface(TX=_T[0], RX=_T[0])
-Usart = interface(TX=_T[0], RX=_T[0], CK=_T[0], RTS=_T[0], CTS=_T[0])
+Spi = interface(**_nets(["CS", "MISO", "MOSI", "CLK"]))
+Spmi = interface(**_nets(["CLK", "DATA"], 50))
+Swd = interface(SWDIO=Net(), SWCLK=Net())
+Uart = interface(TX=Net(), RX=Net())
+Usart = interface(**_nets(["TX", "RX", "CK", "RTS", "CTS"]))
 
 
 def UartPair(name_a: str, name_b: str) -> (Uart, Uart):
@@ -159,20 +167,10 @@ def UsartPair(name_a: str, name_b: str) -> (Usart, Usart):
     return (usart_a, usart_b)
 
 
-Ufs = interface(REFCLK=_T[0], RESET_N=_T[0], L0_RX=_D[3], L0_TX=_D[3], L1_RX=_D[3], L1_TX=_D[3])
-Usb2 = interface(D=_D[2])
-Usb3 = interface(D=_D[2], SSTX=_D[2], SSRX=_D[2])
-UsbTypeC = interface(
-    D=_D[2],
-    SSTX0=_D[2],
-    SSRX0=_D[2],
-    SSTX1=_D[2],
-    SSRX1=_D[2],
-    SBU1=_T[0],
-    SBU2=_T[0],
-    CC1=_T[0],
-    CC2=_T[0],
-)
+Ufs = interface(**(_nets(["REFCLK", "RESET_N"]) | _dps(["L0_RX", "L0_TX", "L1_RX", "L1_TX"], 100)))
+Usb2 = interface(D=_dp(90))
+Usb3 = interface(**_dps(["D", "SSTX", "SSRX"], 90))
+UsbTypeC = interface(**(_dps(["D", "SSTX0", "SSRX0", "SSTX1", "SSRX1"], 90) | _nets(["SBU1", "SBU2", "CC1", "CC2"])))
 
 
 def Usb2TypeC(usb2: Usb2, CC1: Net, CC2: Net) -> UsbTypeC:

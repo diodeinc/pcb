@@ -506,3 +506,66 @@ snapshot_netlist_eval!(net_property_conflict_warns, {
         )
     "#
 });
+
+#[test]
+fn diff_pair_and_nested_interfaces_keep_distinct_nets() {
+    let result = eval_zen(vec![(
+        "test.zen".to_string(),
+        r#"
+load("@stdlib/interfaces.zen", "DiffPair", "Usb2", "Usb3")
+
+dp = DiffPair("DP")
+usb2 = Usb2("USB")
+usb3 = Usb3("U3")
+
+shared = Net("SHARED")
+Aliased = interface(D=DiffPair(P=shared, N=shared))
+aliased = Aliased("AL")
+
+Component(
+    name = "U1",
+    footprint = File("@kicad-footprints/Resistor_SMD.pretty/R_0402_1005Metric.kicad_mod"),
+    pin_defs = {"1": "1", "2": "2", "3": "3", "4": "4", "5": "5", "6": "6", "7": "7", "8": "8"},
+    pins = {
+        "1": dp.P,
+        "2": dp.N,
+        "3": usb2.D.P,
+        "4": usb2.D.N,
+        "5": usb3.SSTX.P,
+        "6": usb3.SSRX.P,
+        "7": aliased.D.P,
+        "8": aliased.D.N,
+    },
+    skip_bom = True,
+)
+"#
+        .to_string(),
+    )]);
+
+    assert!(
+        !result.diagnostics.has_errors(),
+        "did not expect errors, got: {:?}",
+        result.diagnostics
+    );
+
+    let schematic = result
+        .output
+        .expect("expected eval output")
+        .to_schematic_with_diagnostics()
+        .output
+        .expect("expected schematic output");
+
+    let distinct: std::collections::HashSet<_> = [
+        "DP_P",
+        "DP_N",
+        "USB_D_P",
+        "USB_D_N",
+        "U3_SSTX_P",
+        "U3_SSRX_P",
+    ]
+    .iter()
+    .map(|name| schematic.nets[*name].id)
+    .collect();
+    assert_eq!(distinct.len(), 6);
+    assert_eq!(schematic.nets["AL_D_SHARED"].ports.len(), 2);
+}

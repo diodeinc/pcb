@@ -1,4 +1,5 @@
 load("board.zen", "Board", "IMPEDANCE_SPECS", "STACKUP_SPECS")
+load("properties.zen", "Project")
 load("units.zen", "Impedance")
 
 CopperWeight = enum("0.5oz", "1oz", "2oz")

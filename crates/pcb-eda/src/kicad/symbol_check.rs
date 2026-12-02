@@ -914,7 +914,10 @@ fn check_atom(
     blocking_only: bool,
     report: &mut impl FnMut(&Rule, Span, String, Option<Edit>),
 ) {
-    if !blocking_only && atom.is_number() && !matches!(node.kind, pcb_sexpr::SexprKind::Int(_)) {
+    if !blocking_only
+        && atom.is_number()
+        && !(matches!(node.kind, pcb_sexpr::SexprKind::Int(_)) && node.raw_atom.is_none())
+    {
         let written = raw(node);
         if !is_plain_decimal(&written) {
             let fix = plain_decimal(&written).map(|plain| def.edit(node.span, plain));
@@ -1751,6 +1754,14 @@ mod tests {
             ),
             (
                 &[("(length 2.54)", "(length 2.54e0)")],
+                "symbol.number.format",
+            ),
+            (
+                &[("(at -5.08 0 0)", "(at -5.08 -0 0)")],
+                "symbol.number.format",
+            ),
+            (
+                &[("(at -5.08 0 0)", "(at -5.08 0 +0)")],
                 "symbol.number.format",
             ),
             (

@@ -98,7 +98,7 @@ impl BuildEvalState {
         let mut diagnostics = eval_result.diagnostics;
 
         let (eval_output, schematic) = if let Some(eval_output) = eval_result.output {
-            let mode = if full_schematic {
+            let mode = if full_schematic || has_linked_schematic {
                 pcb_zen_core::convert::SchematicBuildMode::Full
             } else {
                 pcb_zen_core::convert::SchematicBuildMode::Compact
@@ -467,12 +467,6 @@ pub fn execute(args: BuildArgs) -> Result<()> {
         let mut res = eval_state.eval_and_analyze(p, config_inputs.clone(), args.netlist);
         {
             let _span = info_span!("processing_passes").entered();
-            if args.diagnostics.is_none() && args.warn.is_empty() {
-                res.diagnostics.diagnostics.retain(|d| {
-                    !matches!(d.severity, starlark::errors::EvalSeverity::Advice)
-                        || !d.innermost().fix.is_empty()
-                });
-            }
             let passes = create_diagnostics_processing_passes(&args.suppress, &args.warn);
             res.diagnostics.apply_passes(&passes);
         }

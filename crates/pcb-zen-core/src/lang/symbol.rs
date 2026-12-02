@@ -72,7 +72,6 @@ struct SymbolData {
     source_format_version: Option<i32>,
     raw_sexp_ast: Option<Arc<pcb_sexpr::Sexpr>>,
     raw_sexp_formatted: OnceLock<Option<String>>,
-    is_multi_unit: bool,
     properties: SmallMap<String, String>,
     in_bom: bool,
     internal_connectivity: pcb_sch::InternalConnectivity,
@@ -91,7 +90,6 @@ impl Default for SymbolData {
             source_format_version: None,
             raw_sexp_ast: None,
             raw_sexp_formatted: OnceLock::new(),
-            is_multi_unit: false,
             properties: SmallMap::new(),
             in_bom: true,
             internal_connectivity: pcb_sch::InternalConnectivity::default(),
@@ -450,10 +448,6 @@ impl<'v> SymbolValue {
             })
             .as_deref()
     }
-
-    pub fn is_multi_unit(&self) -> bool {
-        self.data.is_multi_unit
-    }
     pub fn source_format_version(&self) -> Option<i32> {
         self.data.source_format_version
     }
@@ -521,7 +515,6 @@ impl<'v> SymbolValue {
             })
             .collect();
 
-        let is_multi_unit = symbol.raw_sexp.as_deref().is_some_and(is_multi_unit_sexp);
         Self::from_data(SymbolData {
             name: Some(symbol.name),
             pad_to_signal,
@@ -529,7 +522,6 @@ impl<'v> SymbolValue {
             source_uri,
             source_format_version,
             raw_sexp_ast: symbol.raw_sexp,
-            is_multi_unit,
             properties,
             in_bom: symbol.in_bom,
             internal_connectivity: pcb_sch::InternalConnectivity::new(
@@ -539,26 +531,6 @@ impl<'v> SymbolValue {
             ..Default::default()
         })
     }
-}
-
-fn is_multi_unit_sexp(sexp: &pcb_sexpr::Sexpr) -> bool {
-    let Some(items) = sexp.as_list() else {
-        return false;
-    };
-    items.iter().skip(1).any(|child| {
-        let Some(list) = child.as_list() else {
-            return false;
-        };
-        list.first().and_then(|s| s.as_sym()) == Some("symbol")
-            && list.get(1).and_then(|s| s.as_atom()).is_some_and(|name| {
-                let mut parts = name.rsplitn(3, '_');
-                let _style = parts.next();
-                parts
-                    .next()
-                    .and_then(|u| u.parse::<u32>().ok())
-                    .is_none_or(|unit| unit > 1)
-            })
-    })
 }
 
 pub(crate) fn symbol_pins_from_pad_map(pad_to_signal: &SmallMap<String, String>) -> Vec<SymbolPin> {
@@ -705,25 +677,23 @@ fn collect_split_library_sources(
             symbol_path.display()
         )
     })?;
-    if contents.contains("extends") {
-        let library = KicadSymbolLibrary::from_string(contents.clone()).map_err(|e| {
+    let library = KicadSymbolLibrary::from_string(contents.clone()).map_err(|e| {
+        sym_err!(
+            "Failed to parse symbol library {}: {e}",
+            symbol_path.display()
+        )
+    })?;
+    let symbol = library
+        .get_symbol_lazy(symbol_name)
+        .map_err(|e| sym_err!("Failed to parse symbol '{symbol_name}': {e}"))?
+        .ok_or_else(|| {
             sym_err!(
-                "Failed to parse symbol library {}: {e}",
+                "Symbol '{symbol_name}' not found in library '{}'",
                 symbol_path.display()
             )
         })?;
-        let symbol = library
-            .get_symbol_lazy(symbol_name)
-            .map_err(|e| sym_err!("Failed to parse symbol '{symbol_name}': {e}"))?
-            .ok_or_else(|| {
-                sym_err!(
-                    "Symbol '{symbol_name}' not found in library '{}'",
-                    symbol_path.display()
-                )
-            })?;
-        if let Some(parent_name) = symbol.extends() {
-            collect_split_library_sources(dir, parent_name, file_provider, seen, sources)?;
-        }
+    if let Some(parent_name) = symbol.extends() {
+        collect_split_library_sources(dir, parent_name, file_provider, seen, sources)?;
     }
     sources.push((symbol_path, contents));
     Ok(())
@@ -736,10 +706,8 @@ fn split_library(
 ) -> starlark::Result<(Arc<KicadSymbolLibrary>, Vec<PathBuf>)> {
     let symbol_path = dir.join(format!("{symbol_name}.kicad_sym"));
     if let Ok(library) = get_or_load_library(&symbol_path, file_provider)
-        && library
-            .sources()
-            .first()
-            .is_some_and(|s| !s.contains("extends"))
+        && let Ok(Some(symbol)) = library.get_symbol_lazy(symbol_name)
+        && symbol.extends().is_none()
     {
         return Ok((library, vec![symbol_path]));
     }

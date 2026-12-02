@@ -1,11 +1,5 @@
 load("properties.zen", "Project")
-
-_Z = (
-    builtin.Mass
-    * builtin.Length
-    * builtin.Length
-    / (builtin.Current * builtin.Current * builtin.Time * builtin.Time * builtin.Time)
-)
+load("units.zen", "Impedance")
 
 _COPPER_WEIGHTS = ("0.5oz", "1oz", "2oz")
 _COPPER_FINISHES = ("HASL", "HASL Lead-free", "ENIG", "HAL SnPb", "HAL lead-free", "OSP")
@@ -161,7 +155,7 @@ def _default_board_config(layers, oz, finish, solder_mask_color, track_widths, v
                     "clearance": 0.2,
                     "track_width": w50,
                     "color": "#0000C2FF",
-                    "single_ended_impedance": _Z(50),
+                    "single_ended_impedance": Impedance(50),
                 },
                 {
                     "name": "85Ohm Diff",
@@ -170,7 +164,7 @@ def _default_board_config(layers, oz, finish, solder_mask_color, track_widths, v
                     "diff_pair_width": w85,
                     "diff_pair_gap": g85,
                     "color": "#C200C2FF",
-                    "differential_pair_impedance": _Z(85),
+                    "differential_pair_impedance": Impedance(85),
                 },
                 {
                     "name": "90Ohm Diff",
@@ -179,7 +173,7 @@ def _default_board_config(layers, oz, finish, solder_mask_color, track_widths, v
                     "diff_pair_width": w90,
                     "diff_pair_gap": g90,
                     "color": "#00C200FF",
-                    "differential_pair_impedance": _Z(90),
+                    "differential_pair_impedance": Impedance(90),
                 },
                 {
                     "name": "100Ohm Diff",
@@ -188,7 +182,7 @@ def _default_board_config(layers, oz, finish, solder_mask_color, track_widths, v
                     "diff_pair_width": w100,
                     "diff_pair_gap": g100,
                     "color": "#C2C200FF",
-                    "differential_pair_impedance": _Z(100),
+                    "differential_pair_impedance": Impedance(100),
                 },
             ]
         )

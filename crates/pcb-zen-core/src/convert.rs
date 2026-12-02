@@ -766,26 +766,20 @@ fn convert_module_standalone<'v>(
     });
 
     let mut inst = Instance::module(ModuleRef::new(module.source_path(), "<root>"));
-    if mode == SchematicBuildMode::Full || path.is_root() {
-        for (k, v) in module.properties().iter() {
-            inst.add_attribute(k.clone(), to_attribute_value(*v));
-        }
-        let is_dnp = module.properties().get("dnp").is_some_and(|v| {
-            v.unpack_str()
-                .map(|s| s.eq_ignore_ascii_case("true") || s == "1")
-                .unwrap_or_else(|| v.unpack_bool().unwrap_or(false))
-        });
-        if is_dnp {
-            inst.add_attribute(crate::attrs::DNP.to_string(), AttributeValue::Boolean(true));
-        }
+    for (k, v) in module.properties().iter() {
+        inst.add_attribute(k.clone(), to_attribute_value(*v));
+    }
+    let is_dnp = module.properties().get("dnp").is_some_and(|v| {
+        v.unpack_str()
+            .map(|s| s.eq_ignore_ascii_case("true") || s == "1")
+            .unwrap_or_else(|| v.unpack_bool().unwrap_or(false))
+    });
+    if is_dnp {
+        inst.add_attribute(crate::attrs::DNP.to_string(), AttributeValue::Boolean(true));
     }
 
     let sig = module.signature();
-    let include_sig = match mode {
-        SchematicBuildMode::Full => !sig.is_empty(),
-        SchematicBuildMode::Compact => !sig.is_empty() && path.is_root(),
-    };
-    if include_sig {
+    if !sig.is_empty() {
         let parameters = sig
             .iter()
             .map(|p| ParameterInfo {
@@ -865,7 +859,10 @@ fn convert_component_standalone<'v>(
 
     let full = mode == SchematicBuildMode::Full;
     for (k, v) in [
+        (crate::attrs::FOOTPRINT, Some(component.footprint())),
         (crate::attrs::PREFIX, Some(component.prefix())),
+        (crate::attrs::MPN, component.mpn()),
+        (crate::attrs::MANUFACTURER, component.manufacturer()),
         (
             crate::attrs::BOM_MPN,
             component
@@ -875,22 +872,11 @@ fn convert_component_standalone<'v>(
                 .flatten(),
         ),
         (crate::attrs::TYPE, component.ctype()),
+        (crate::attrs::DATASHEET, component.datasheet()),
+        (crate::attrs::DESCRIPTION, component.description()),
     ] {
         if let Some(v) = v {
             comp_inst.add_attribute(k, AttributeValue::String(v.to_owned()));
-        }
-    }
-    if full {
-        for (k, v) in [
-            (crate::attrs::FOOTPRINT, Some(component.footprint())),
-            (crate::attrs::MPN, component.mpn()),
-            (crate::attrs::MANUFACTURER, component.manufacturer()),
-            (crate::attrs::DATASHEET, component.datasheet()),
-            (crate::attrs::DESCRIPTION, component.description()),
-        ] {
-            if let Some(v) = v {
-                comp_inst.add_attribute(k, AttributeValue::String(v.to_owned()));
-            }
         }
     }
     if let Some(part) = component.part() {
@@ -900,25 +886,21 @@ fn convert_component_standalone<'v>(
         );
     }
     for (k, v) in component.properties().iter() {
-        if k != crate::attrs::PART
-            && (full || matches!(k.as_str(), "connector_type" | "Connector_type"))
-        {
+        if k != crate::attrs::PART {
             comp_inst.add_attribute(k.clone(), to_attribute_value(*v));
         }
     }
     for (k, flag) in [
         (crate::attrs::DNP, component.dnp()),
         (crate::attrs::SKIP_BOM, component.skip_bom()),
-        (crate::attrs::SKIP_POS, full && component.skip_pos()),
+        (crate::attrs::SKIP_POS, component.skip_pos()),
     ] {
         if flag {
             comp_inst.add_attribute(k.to_string(), AttributeValue::Boolean(true));
         }
     }
 
-    if mode == SchematicBuildMode::Full
-        && let Some(model_val) = component.spice_model()
-    {
+    if full && let Some(model_val) = component.spice_model() {
         let model = model_val
             .downcast_ref::<SpiceModelValue<'_>>()
             .ok_or_else(|| {
@@ -959,13 +941,6 @@ fn convert_component_standalone<'v>(
                     AttributeValue::Number(ver as f64),
                 );
             }
-        } else if symbol.is_multi_unit()
-            && let Some(raw) = symbol.raw_sexp()
-        {
-            comp_inst.add_attribute(
-                crate::attrs::SYMBOL_VALUE.to_string(),
-                AttributeValue::String(raw.to_string()),
-            );
         }
 
         let connections = component.connections();
