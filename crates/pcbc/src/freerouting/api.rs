@@ -94,7 +94,7 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(20);
 
 impl FreeroutingApiClient {
     pub fn new(base_url: String) -> Result<Self> {
-        let client = Client::builder()
+        let client = pcb_diode_api::http_client_builder()
             .timeout(DEFAULT_TIMEOUT)
             .no_proxy()
             .build()

@@ -23,3 +23,9 @@ pub use sandbox::{
     SandboxLockGuard, SandboxLockOptions,
 };
 pub use scan::{ScanArgs, execute as execute_scan};
+
+/// Build a blocking HTTP client with `ring` installed as the default `rustls` crypto provider.
+pub fn http_client_builder() -> reqwest::blocking::ClientBuilder {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    reqwest::blocking::Client::builder()
+}

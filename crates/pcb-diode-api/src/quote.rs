@@ -4,7 +4,6 @@
 
 use anyhow::{Context, Result};
 use reqwest::StatusCode;
-use reqwest::blocking::Client;
 use serde::Serialize;
 use std::time::Duration;
 
@@ -40,7 +39,7 @@ fn send_quote(
     request: &QuoteRequest,
 ) -> Result<serde_json::Value> {
     let url = format!("{}/api/quotes", ctx.api_base_url().trim_end_matches('/'));
-    let client = Client::builder()
+    let client = crate::http_client_builder()
         .user_agent(format!("diode-pcb/{}", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(QUOTE_TIMEOUT_SECS))
         .build()?;

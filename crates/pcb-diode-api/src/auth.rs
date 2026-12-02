@@ -206,7 +206,7 @@ struct OAuthRefreshResponse {
 }
 
 fn oauth_client() -> Result<Client> {
-    Ok(Client::builder()
+    Ok(crate::http_client_builder()
         .user_agent(concat!("diode-pcb/", env!("CARGO_PKG_VERSION")))
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::none())

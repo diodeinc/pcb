@@ -129,7 +129,7 @@ fn api_error(context: &str, response: reqwest::blocking::Response) -> anyhow::Er
 }
 
 pub(crate) fn build_scan_client() -> Result<Client> {
-    Client::builder()
+    crate::http_client_builder()
         .timeout(std::time::Duration::from_secs(180))
         .build()
         .map_err(Into::into)

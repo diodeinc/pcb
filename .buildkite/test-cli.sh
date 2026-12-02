@@ -32,6 +32,7 @@ cp -R "$repo/test-workspaces/with-pcb-toml" "$scratch/workspace"
 
 cd "$scratch"
 pcb +local --help > /dev/null
+pcb +local fmt --check "$repo/lib/std"
 pcb +local build examples
 pcb +local build "$toolchain/lib/std" -S bom
 

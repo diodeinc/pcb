@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use common::kicad_builder::KicadBuilder;
 use pcb_kicad_sch::{

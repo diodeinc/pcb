@@ -1,4 +1,4 @@
-mod common;
+use crate::common;
 
 use pcb_kicad_sch::{SchItem, SymbolSlotKey, analysis::SchematicIssue};
 

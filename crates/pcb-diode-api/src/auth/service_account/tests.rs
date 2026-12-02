@@ -148,7 +148,7 @@ fn mismatched_endpoint_and_malformed_credentials_fail_without_exposing_secrets()
 
 #[test]
 fn credential_ids_and_oauth_basic_encoding() {
-    let client = reqwest::blocking::Client::new();
+    let client = crate::http_client_builder().build().unwrap();
     for (id, secret, encoded) in [
         (CLIENT_ID, SECRET, format!("{CLIENT_ID}:{SECRET}")),
         (

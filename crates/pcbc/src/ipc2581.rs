@@ -1,9 +1,15 @@
 use anyhow::Context as _;
 use clap::{Args, Subcommand, ValueEnum};
 use pcb_ir::geom::Resolution;
+use pcb_sch::bom::{
+    Alternative as SchAlternative, Bom, BomEntry, Capacitor, GenericComponent, Resistor,
+    trim_description,
+};
 use std::io::Read as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use pcb_ipc2581_tools::accessors::{CharacteristicsData, IpcAccessor};
+use pcb_ipc2581_tools::commands::bom::{emit_jlc_bom_csv, extract_bom_lines};
 use pcb_ipc2581_tools::{
     BoardSide, LayoutTarget, OutputFormat, RenderFormat, UnitFormat, ViewMode, commands,
     manufacturing, utils,
@@ -55,7 +61,7 @@ enum Commands {
         #[arg(value_hint = clap::ValueHint::FilePath)]
         file: PathBuf,
         #[arg(short, long, default_value = "text")]
-        format: commands::bom::BomFormat,
+        format: BomFormat,
         /// Run in offline mode without fetching part availability
         #[arg(long)]
         offline: bool,
@@ -530,7 +536,7 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
             file,
             format,
             offline,
-        } => commands::bom::execute(&file, format, offline),
+        } => bom(&file, format, offline),
         Commands::Interposer {
             input,
             output,
@@ -874,6 +880,98 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum BomFormat {
+    Text,
+    Json,
+    /// JLCPCB CSV from the IPC BOM, without availability requests.
+    Jlc,
+}
+
+fn build_generic_component(data: &CharacteristicsData) -> Option<GenericComponent> {
+    fn parse<T: std::str::FromStr>(s: &Option<String>) -> Option<T> {
+        s.as_ref()?.parse().ok()
+    }
+    match data.component_type.as_deref()? {
+        "resistor" => Some(GenericComponent::Resistor(Resistor {
+            resistance: parse(&data.resistance)?,
+            voltage: parse(&data.voltage),
+            power: None,
+        })),
+        "capacitor" => Some(GenericComponent::Capacitor(Capacitor {
+            capacitance: parse(&data.capacitance)?,
+            dielectric: parse(&data.dielectric),
+            esr: parse(&data.esr),
+            voltage: parse(&data.voltage),
+        })),
+        _ => None,
+    }
+}
+
+fn bom(file: &Path, format: BomFormat, offline: bool) -> anyhow::Result<()> {
+    let content = utils::file::load_ipc_file(file)?;
+    let ipc = pcb_ipc2581_tools::ipc2581::Ipc2581::parse(&content)?;
+    let accessor = IpcAccessor::new(&ipc);
+    if matches!(format, BomFormat::Jlc) {
+        let csv = emit_jlc_bom_csv(&accessor);
+        pcb_ui::write_stdout(|writer| writer.write_all(csv.as_bytes()))?;
+        return Ok(());
+    }
+    let mut bom = extract_bom_from_ipc(&accessor);
+    if !offline {
+        use pcb_ui::prelude::*;
+        let file_name = file.file_name().unwrap_or_default().to_string_lossy();
+        let spinner = Spinner::builder(format!("{file_name}: Fetching availability")).start();
+        let ctx = pcb_diode_api::WorkspaceContext::from_path(file);
+        let token = pcb_diode_api::auth::get_api_token_with_context(&ctx)
+            .context("Not authenticated. Run `pcb auth login` to authenticate.")?;
+        // A BOM without sourcing data must not pass for a successful lookup.
+        pcb_diode_api::match_bom_with_context(&ctx, token.as_deref(), None, &mut bom).context(
+            "Failed to fetch availability data (use --offline for a BOM without sourcing data)",
+        )?;
+        spinner.finish();
+    }
+    pcb_ui::write_stdout(|writer| match format {
+        BomFormat::Json => write!(writer, "{}", bom.ungrouped_json()),
+        BomFormat::Text => bom.write_table(writer),
+        BomFormat::Jlc => unreachable!("JLC output is handled before availability lookup"),
+    })?;
+    Ok(())
+}
+
+fn extract_bom_from_ipc(accessor: &IpcAccessor) -> Bom {
+    let mut entries = std::collections::HashMap::new();
+    let mut designators = std::collections::HashMap::new();
+    for line in extract_bom_lines(accessor) {
+        let generic_data = build_generic_component(&line.characteristics);
+        entries.insert(
+            line.path.clone(),
+            BomEntry {
+                mpn: line.mpn,
+                alternatives: line
+                    .characteristics
+                    .alternatives
+                    .into_iter()
+                    .map(|alt| SchAlternative {
+                        mpn: alt.mpn,
+                        manufacturer: alt.manufacturer,
+                    })
+                    .collect(),
+                manufacturer: line.manufacturer,
+                package: line.characteristics.package,
+                value: line.characteristics.value,
+                description: trim_description(line.description),
+                generic_data,
+                dnp: line.dnp,
+                skip_bom: false,
+                properties: line.characteristics.properties,
+            },
+        );
+        designators.insert(line.path, line.designator);
+    }
+    Bom::new(entries, designators)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -903,6 +1001,25 @@ mod tests {
         ] {
             assert!(crate::Cli::try_parse_from(base.into_iter().chain(args)).is_err());
         }
+    }
+
+    #[test]
+    fn ipc_bom_keeps_dnp_alternatives_and_generic_data() {
+        let ipc = pcb_ipc2581_tools::ipc2581::Ipc2581::parse(include_str!(
+            "../../pcb-ipc2581-tools/src/commands/testdata/portable_bom.xml"
+        ))
+        .unwrap();
+        let bom = extract_bom_from_ipc(&IpcAccessor::new(&ipc));
+        assert!(bom.entries["ipc::R10"].dnp);
+        assert_eq!(bom.entries["ipc::R2"].alternatives[1].mpn, "TEXTUAL");
+        assert_eq!(
+            bom.entries["ipc::R2"].description.as_deref(),
+            Some("resistor description")
+        );
+        assert!(matches!(
+            bom.entries["ipc::R2"].generic_data,
+            Some(GenericComponent::Resistor(_))
+        ));
     }
 
     #[test]
