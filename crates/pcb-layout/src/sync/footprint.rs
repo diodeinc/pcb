@@ -18,7 +18,7 @@ use super::board::{
     FORMAT_VERSION, Footprint, child, child_list, child_numbers, child_text, format_version,
     number, tag,
 };
-use super::geometry::{arc_centre, heading, middle, resized, rotate};
+use super::geometry::{heading, resized, rotate};
 use super::hierplace::{Rect, merge};
 use super::saved::{FOOTPRINT_ORDER, PAD_ORDER, as_saved, before, double_text};
 use super::view::{Flags, FootprintView};
@@ -1233,17 +1233,9 @@ impl Placer<'_> {
             "fp_arc" | "gr_arc" | "arc" if back => {
                 // Mirroring reverses an arc's direction, so its ends swap.
                 let (start, end) = (child(list, "start"), child(list, "end"));
-                let middle = match kind {
-                    "arc" => None,
-                    _ => self.flipped_middle(list, angle),
-                };
                 let parts: Result<Vec<String>> = list
                     .iter()
                     .map(|part| match (tag(part), start, end) {
-                        (Some("mid"), ..) if middle.is_some() => {
-                            let (x, y) = middle.unwrap_or_default();
-                            Ok(format!("(mid {} {})", mm(x), mm(y)))
-                        }
                         (Some("start"), _, Some(end)) => {
                             Ok(self.emit(end, angle)?.replacen("(end", "(start", 1))
                         }
@@ -1261,29 +1253,6 @@ impl Placer<'_> {
             }
             _ => self.list(list, angle)?,
         })
-    }
-
-    /// The middle of an arc of a footprint on the back, as the footprint
-    /// stores it. KiCad keeps an arc as its ends and the centre it found when
-    /// it read the arc, and once the arc is mirrored finds the middle again
-    /// from those, which is not always where the library has it.
-    fn flipped_middle(&self, list: &[Node<'_>], angle: Angle) -> Option<(i64, i64)> {
-        let point = |name: &str| {
-            let xy = child_numbers(list, name);
-            Some((nm(*xy.first()?), nm(*xy.get(1)?)))
-        };
-        let (start, mid, end) = (point("start")?, point("mid")?, point("end")?);
-        // What a pad is drawn with turns with the pad.
-        let turn = match angle {
-            Angle::Pad => 0.0,
-            _ => self.pose.rotation,
-        };
-        let on_board = |(x, y): (i64, i64)| rotate((x, -y), turn);
-        let centre = on_board(arc_centre(start, mid, end));
-        Some(rotate(
-            middle(centre, on_board(end), on_board(start)),
-            -turn,
-        ))
     }
 
     /// A graphic with its UUID, and where KiCad sorts it.
@@ -2269,11 +2238,11 @@ mod tests {
         assert!(!slanted.contains("(radius"), "{slanted}");
     }
 
-    /// KiCad keeps an arc as its ends and its centre. On the back it finds
-    /// the middle again from those, which here is 22 nm from where the
-    /// library has it: an arc of `RaspberryPi_Pico_Common_SMD`.
+    /// Mirroring swaps the ends of an arc and keeps its middle. KiCad finds
+    /// the middle again from the ends and a centre, here 22 nm away; it
+    /// saves this one as it is. An arc of `RaspberryPi_Pico_Common_SMD`.
     #[test]
-    fn an_arc_on_the_back_has_the_middle_kicad_finds() {
+    fn an_arc_on_the_back_is_the_library_arc_mirrored() {
         let body = r#"(fp_arc (start -10.579676 -25.19) (mid -10.357938 -25.493944) (end -10 -25.61) (stroke (width 0.12) (type solid)) (layer "F.SilkS") (uuid "a"))"#;
         let front = placed_at(body, 0.0, 0.0, 90.0, false).unwrap();
         assert_has(
@@ -2283,7 +2252,7 @@ mod tests {
         let back = placed_at(body, 0.0, 0.0, 0.0, true).unwrap();
         assert_has(
             &back,
-            &["(start -10 25.61) (mid -10.357916 25.49396) (end -10.579676 25.19)"],
+            &["(start -10 25.61) (mid -10.357938 25.493944) (end -10.579676 25.19)"],
         );
     }
 
