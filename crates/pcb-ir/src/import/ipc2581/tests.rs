@@ -2215,6 +2215,8 @@ fn a_slot_images_on_its_own_layer_and_the_copper_its_span_reaches() {
             [],
         )),
         plating_status: PlatingStatus::NonPlated,
+        plus_tol: 0.0,
+        minus_tol: 0.0,
         z_axis_dim,
         xform: None,
         x: 0.0,
