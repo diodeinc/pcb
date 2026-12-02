@@ -24,6 +24,7 @@ mod nets;
 mod plan;
 mod render;
 mod saved;
+mod shape;
 mod view;
 
 use anyhow::{Context, Result};
