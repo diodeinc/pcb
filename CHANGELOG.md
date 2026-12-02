@@ -19,6 +19,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 - `pcb ipc interposer --probe-non-ict-footprints` probes `ict` test points on other footprints; each is warned about either way.
 - `pcb ipc interposer --ipc` states the Switchyard stack-dowel hole and slot tolerance.
 - TestPoint `ict="analog"` marks an analog-only contact.
+- `pcb ipc interposer --upper-shroud`, `--lower-relief` and `--fixture-bom` write the Switchyard bench fixture's printed upper shroud, lower-shroud relief map and hardware BOM.
 
 ### Changed
 
