@@ -8,6 +8,10 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+### Added
+
+- `pcb ipc2581 fab-drawing` notes hole and slot sizes the design holds to a tolerance of their own.
+
 ## [0.4.117] - 2026-12-18
 
 ## [0.4.116] - 2026-12-17
