@@ -18,6 +18,7 @@
 mod board;
 mod footprint;
 mod fragment;
+mod geometry;
 mod hierplace;
 mod nets;
 mod plan;

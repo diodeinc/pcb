@@ -15,8 +15,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use super::board::{
-    Board, FORMAT_VERSION, Footprint, KICAD_9, child, child_numbers, child_text, duplicates,
-    format_version, number, tag,
+    Board, FORMAT_VERSION, Footprint, KICAD_9, child, child_list, child_numbers, child_text,
+    duplicates, format_version, number, tag,
 };
 use super::footprint::{Frame, Pose, bounds, child_uuid, item_bbox, mm, nm};
 use super::hierplace::{Rect, merge};
@@ -71,7 +71,7 @@ fn children<'a, 'n>(list: &'a [Node<'n>], name: &'a str) -> impl Iterator<Item =
 /// the text of a box is not cut out of it.
 fn from_kicad_9(text: &str) -> Result<String> {
     let arena = Arena::new();
-    let root = arena.parse(text).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let root = arena.parse(text)?;
     let items = root.as_list().unwrap_or_default();
     let names: BTreeMap<i64, &str> = children(items, "net")
         .filter_map(|net| {
@@ -79,7 +79,7 @@ fn from_kicad_9(text: &str) -> Result<String> {
             Some((net.get(1)?.as_int()?, net.get(2)?.as_atom()?))
         })
         .collect();
-    let layers = child(items, "layers").and_then(|layers| layers.as_list());
+    let layers = child_list(items, "layers");
     let layers = layers.unwrap_or_default().iter();
     let layers: Vec<&str> = layers
         .filter_map(|layer| layer.as_list()?.get(1)?.as_atom())

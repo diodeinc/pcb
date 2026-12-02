@@ -52,8 +52,6 @@ pub struct Property<'a> {
 pub struct Pad<'a> {
     pub number: &'a str,
     pub items: &'a [Node<'a>],
-    pub net: Option<&'a Node<'a>>,
-    pub pintype: Option<&'a Node<'a>>,
 }
 
 pub struct Group<'a> {
@@ -73,6 +71,11 @@ pub fn child<'a>(items: &'a [Node<'a>], name: &str) -> Option<&'a Node<'a>> {
     items.iter().find(|item| tag(item) == Some(name))
 }
 
+/// What the first child list `(name ...)` of `items` holds, its name first.
+pub fn child_list<'a>(items: &'a [Node<'a>], name: &str) -> Option<&'a [Node<'a>]> {
+    child(items, name)?.as_list()
+}
+
 /// The first argument of the child list `(name arg ...)`, as text.
 pub fn child_text<'a>(items: &'a [Node<'a>], name: &str) -> Option<&'a str> {
     child(items, name)?.as_list()?.get(1)?.as_atom()
@@ -84,8 +87,7 @@ pub fn number(node: &Node<'_>) -> Option<f64> {
 
 /// The numbers of the child list `(name 1 2 ...)`.
 pub fn child_numbers(items: &[Node<'_>], name: &str) -> Vec<f64> {
-    child(items, name)
-        .and_then(|node| node.as_list())
+    child_list(items, name)
         .map(|list| list[1..].iter().filter_map(number).collect())
         .unwrap_or_default()
 }
@@ -237,8 +239,6 @@ fn footprint<'a>(node: &'a Node<'a>, items: &'a [Node<'a>]) -> Footprint<'a> {
             Some("pad") => footprint.pads.push(Pad {
                 number: list.get(1).and_then(Node::as_atom).unwrap_or(""),
                 items: list,
-                net: child(list, "net"),
-                pintype: child(list, "pintype"),
             }),
             _ => {}
         }
@@ -260,19 +260,11 @@ impl<'a> Footprint<'a> {
 
 impl<'a> Pad<'a> {
     pub fn net_name(&self) -> Option<&'a str> {
-        self.net?
-            .as_list()?
-            .get(1)?
-            .as_atom()
-            .filter(|net| !net.is_empty())
+        child_text(self.items, "net").filter(|net| !net.is_empty())
     }
 
     pub fn pintype_name(&self) -> Option<&'a str> {
-        self.pintype?
-            .as_list()?
-            .get(1)?
-            .as_atom()
-            .filter(|t| !t.is_empty())
+        child_text(self.items, "pintype").filter(|t| !t.is_empty())
     }
 }
 
@@ -354,14 +346,10 @@ impl<'a> Order<'a> {
             nets.entry(name).or_insert(rank);
         }
 
-        let setup = child(items, "setup")
-            .and_then(|setup| setup.as_list())
-            .unwrap_or_default();
-        let tenting = child(setup, "tenting").and_then(|tenting| tenting.as_list());
+        let setup = child_list(items, "setup").unwrap_or_default();
+        let tenting = child_list(setup, "tenting");
         let tented = |side: &str| tenting.is_none_or(|t| child_text(t, side) == Some("yes"));
-        let layers = child(items, "layers")
-            .and_then(|layers| layers.as_list())
-            .unwrap_or_default();
+        let layers = child_list(items, "layers").unwrap_or_default();
         let names = layers
             .iter()
             .filter_map(|layer| layer.as_list()?.get(1)?.as_atom());
@@ -386,7 +374,7 @@ impl<'a> Order<'a> {
     fn layers(&self, node: &Node<'_>) -> Vec<u32> {
         let list = node.as_list().unwrap_or_default();
         let named = |name: &str| -> Vec<u32> {
-            let layers = child(list, name).and_then(|layers| layers.as_list());
+            let layers = child_list(list, name);
             let layers = layers.map(|layers| layers[1..].iter().filter_map(Node::as_atom));
             layers.into_iter().flatten().map(layer_id).collect()
         };
@@ -413,7 +401,7 @@ impl<'a> Order<'a> {
                 copper.iter().chain(masks).copied().collect()
             }
             Some("group") => {
-                let members = child(list, "members").and_then(|members| members.as_list());
+                let members = child_list(list, "members");
                 let members = members.map(|members| members[1..].iter().filter_map(Node::as_atom));
                 let nodes = members
                     .into_iter()
@@ -489,11 +477,11 @@ impl<'a> Order<'a> {
 /// width, angle, line spacing, alignment and style, then by position, then by
 /// what they say.
 fn text_order(list: &[Node<'_>]) -> (String, Vec<i64>, String) {
-    let effects = child(list, "effects").and_then(|effects| effects.as_list());
+    let effects = child_list(list, "effects");
     let effects = effects.unwrap_or_default();
-    let font = child(effects, "font").and_then(|font| font.as_list());
+    let font = child_list(effects, "font");
     let font = font.unwrap_or_default();
-    let justify = child(effects, "justify").and_then(|justify| justify.as_list());
+    let justify = child_list(effects, "justify");
     let justify: Vec<&str> = justify
         .unwrap_or_default()
         .iter()
@@ -563,7 +551,7 @@ fn shape_order(shape: &str, list: &[Node<'_>]) -> Option<Vec<i64>> {
         "poly" => {
             // An outline is corners and arcs, and KiCad compares the points
             // it draws them with, so a corner is not a point of an arc.
-            let pts = child(list, "pts").and_then(|pts| pts.as_list());
+            let pts = child_list(list, "pts");
             let parts = pts.unwrap_or_default()[1..].iter();
             let parts = parts.filter_map(|part| match tag(part)? {
                 "xy" => Some([vec![0], numbers(part)].concat()),
@@ -580,7 +568,7 @@ fn shape_order(shape: &str, list: &[Node<'_>]) -> Option<Vec<i64>> {
         }
         "curve" => {
             // A curve's points are its start, its two controls and its end.
-            let pts = child(list, "pts").and_then(|pts| pts.as_list());
+            let pts = child_list(list, "pts");
             let pts = pts.unwrap_or_default().iter();
             let pts: Vec<i64> = pts
                 .filter(|xy| tag(xy) == Some("xy"))
@@ -591,9 +579,7 @@ fn shape_order(shape: &str, list: &[Node<'_>]) -> Option<Vec<i64>> {
         }
         _ => return None,
     };
-    let stroke = child(list, "stroke")
-        .and_then(|stroke| stroke.as_list())
-        .unwrap_or_default();
+    let stroke = child_list(list, "stroke").unwrap_or_default();
     let width = child_numbers(stroke, "width").first().copied();
     let style = match child_text(stroke, "type") {
         Some("solid") => 1,

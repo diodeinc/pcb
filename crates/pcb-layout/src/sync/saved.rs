@@ -18,13 +18,14 @@ use pcb_sexpr::kicad::footprint::embedded_file_checksum;
 use pcb_sexpr::{Arena, Node};
 use std::collections::BTreeSet;
 
-use super::board::{FORMAT_VERSION, child, child_numbers, child_text, number, tag};
-use super::footprint::{ATTR_ORDER, FIXED_LAYERS, angle_text, layer_id, mm, nm, rotate};
+use super::board::{FORMAT_VERSION, child, child_list, child_numbers, child_text, number, tag};
+use super::footprint::{ATTR_ORDER, FIXED_LAYERS, angle_text, layer_id, mm, nm};
+use super::geometry::{middle, reversed, turned};
 
 /// A footprint file as KiCad 10 saves it once it has loaded it.
 pub fn as_saved(text: &str) -> Result<String> {
     let arena = Arena::new();
-    let root = arena.parse(text).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let root = arena.parse(text)?;
     let items = root.as_list().context("footprint is not a list")?;
     if !matches!(tag(root), Some("footprint" | "module")) {
         bail!("not a KiCad footprint: expected (footprint ...)");
@@ -61,7 +62,7 @@ mod since {
 /// The children of a footprint in the order KiCad 10 writes them. `fp_`
 /// stands for everything drawn, and `ki_fp_filters` for the property of
 /// that name.
-const ORDER: &[&str] = &[
+pub(super) const FOOTPRINT_ORDER: &[&str] = &[
     "layer",
     "descr",
     "tags",
@@ -92,7 +93,7 @@ const ORDER: &[&str] = &[
 ];
 
 /// The children of a pad in the order KiCad 10 writes them.
-const PAD_ORDER: &[&str] = &[
+pub(super) const PAD_ORDER: &[&str] = &[
     "at",
     "size",
     "rect_delta",
@@ -263,6 +264,12 @@ fn yes(list: &[Node<'_>]) -> bool {
 fn ordered(mut parts: Vec<(&str, String)>, order: &[&str]) -> Vec<String> {
     parts.sort_by_key(|(tag, _)| order.iter().position(|name| name == tag));
     parts.into_iter().map(|(_, text)| text).collect()
+}
+
+/// The tags that `order` has before `name`.
+pub(super) fn before<'a>(order: &'a [&'a str], name: &str) -> &'a [&'a str] {
+    let end = order.iter().position(|tag| *tag == name);
+    &order[..end.unwrap_or(order.len())]
 }
 
 /// A text of a footprint: a field, or a text drawn on a layer.
@@ -521,7 +528,7 @@ impl File<'_> {
                         .collect();
                     out.push((kind, format!("(embedded_files {})", files?.join(" "))));
                 }
-                _ if ORDER.contains(&kind) => out.push((kind, self.emit(item))),
+                _ if FOOTPRINT_ORDER.contains(&kind) => out.push((kind, self.emit(item))),
                 _ => bail!("KiCad 10 does not read a `{kind}` in a footprint"),
             }
         }
@@ -574,7 +581,7 @@ impl File<'_> {
         Ok(format!(
             "(footprint {} (version {FORMAT_VERSION}) (generator \"pcbnew\") {})",
             self.quoted(name),
-            ordered(out, ORDER).join(" ")
+            ordered(out, FOOTPRINT_ORDER).join(" ")
         ))
     }
 
@@ -738,7 +745,7 @@ impl File<'_> {
             Ok((nm(*x), nm(*y)))
         };
 
-        let stroke = child(list, "stroke").and_then(|stroke| stroke.as_list());
+        let stroke = child_list(list, "stroke");
         let stroke = stroke.unwrap_or_default();
         let width = if stroke.is_empty() { list } else { stroke };
         let mut width = child_numbers(width, "width")
@@ -1249,62 +1256,6 @@ fn overbar(old: &str) -> String {
     new
 }
 
-/// The angle of the direction `(x, y)` in degrees, as KiCad has it.
-pub(super) fn heading((x, y): (i64, i64)) -> f64 {
-    match (x, y) {
-        (0, 0) => 0.0,
-        (x, 0) => {
-            if x >= 0 {
-                0.0
-            } else {
-                -180.0
-            }
-        }
-        (0, y) => {
-            if y >= 0 {
-                90.0
-            } else {
-                -90.0
-            }
-        }
-        (x, y) if x == y => {
-            if x >= 0 {
-                45.0
-            } else {
-                -135.0
-            }
-        }
-        (x, y) if x == -y => {
-            if x >= 0 {
-                -45.0
-            } else {
-                135.0
-            }
-        }
-        (x, y) => (y as f64).atan2(x as f64) / (std::f64::consts::PI / 180.0),
-    }
-}
-
-/// `point` turned by `degrees` about `centre`.
-fn turned(point: (i64, i64), centre: (i64, i64), degrees: f64) -> (i64, i64) {
-    let (x, y) = rotate((point.0 - centre.0, point.1 - centre.1), degrees);
-    (x + centre.0, y + centre.1)
-}
-
-/// The middle of the arc about `centre` from `start` to `end`, the way
-/// KiCad turns from one to the other.
-pub(super) fn middle(centre: (i64, i64), start: (i64, i64), end: (i64, i64)) -> (i64, i64) {
-    let from = heading((start.0 - centre.0, start.1 - centre.1));
-    let mut to = heading((end.0 - centre.0, end.1 - centre.1));
-    if to == from {
-        to = from + 360.0;
-    }
-    while to < from {
-        to += 360.0;
-    }
-    turned(start, centre, -(to - from) / 2.0)
-}
-
 /// The start, middle and end of an arc that a file from before KiCad 6
 /// gives by its `centre`, its `start` and the `angle` it turns by.
 fn old_arc(centre: (i64, i64), start: (i64, i64), angle: f64) -> [(i64, i64); 3] {
@@ -1322,27 +1273,6 @@ fn old_arc(centre: (i64, i64), start: (i64, i64), angle: f64) -> [(i64, i64); 3]
         (start, end)
     };
     [start, middle(centre, start, end), end]
-}
-
-/// Whether KiCad swaps the ends of the arc from `start` through `mid` to
-/// `end` when it loads it, because the arc turns the other way.
-fn reversed(start: (i64, i64), mid: (i64, i64), end: (i64, i64)) -> bool {
-    let [(ax, ay), (bx, by), (cx, cy)] = [start, mid, end].map(|(x, y)| (x as f64, y as f64));
-    let d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by));
-    if d == 0.0 {
-        return false;
-    }
-    let (a2, b2, c2) = (ax * ax + ay * ay, bx * bx + by * by, cx * cx + cy * cy);
-    let centre = (
-        ((a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d).round() as i64,
-        ((a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d).round() as i64,
-    );
-    let squared = |a: (i64, i64), b: (i64, i64)| {
-        let (dx, dy) = ((a.0 - b.0) as f64, (a.1 - b.1) as f64);
-        dx * dx + dy * dy
-    };
-    let turning = middle(centre, start, end);
-    squared(turning, mid) > squared(turning, centre)
 }
 
 /// The pairs of layers KiCad names with one wildcard, in the order it

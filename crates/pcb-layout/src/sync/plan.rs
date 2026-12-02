@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 
-use super::board::{Alignment, Board, Footprint, align, child, extract};
+use super::board::{Alignment, Board, Footprint, align, child_list, extract};
 use super::footprint::{
     Donor, EmbeddedFile, Frame, LibFootprint, Library, Models, Pose, Spot, attr_flags, bbox,
     embedded_file, embedded_names, footprint_uuid, group_uuid, instantiate, outline_bbox,
@@ -37,7 +37,6 @@ pub enum Op {
     },
     AddFootprint {
         path: String,
-        uuid: String,
         pose: Pose,
         placed: Placed,
         text: String,
@@ -442,7 +441,7 @@ pub fn plan(
     let mut ops = Vec::new();
     let mut diagnostics = Vec::new();
     // The layers the board has, which a new footprint's zones keep to.
-    let board_layers = child(board.items, "layers").and_then(|layers| layers.as_list());
+    let board_layers = child_list(board.items, "layers");
     let board_layers: BTreeSet<&str> = board_layers
         .unwrap_or_default()
         .iter()
@@ -585,7 +584,6 @@ pub fn plan(
             .with_context(|| format!("footprint {} for {path}", wanted.fpid))?;
         ops.push(Op::AddFootprint {
             path: path.to_string(),
-            uuid,
             pose,
             placed,
             text,
@@ -609,7 +607,7 @@ pub fn plan(
             }
         }
     }
-    let board_files = child(board.items, "embedded_files").and_then(|files| files.as_list());
+    let board_files = child_list(board.items, "embedded_files");
     let board_files: BTreeMap<String, EmbeddedFile> = board_files
         .unwrap_or_default()
         .iter()

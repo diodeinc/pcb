@@ -5,6 +5,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::view::parent;
+
 /// `(x, y, width, height)` in nanometres.
 pub type Rect = (i64, i64, i64, i64);
 
@@ -94,10 +96,6 @@ pub fn pack(
         }
     }
     result
-}
-
-fn parent(path: &str) -> Option<&str> {
-    path.rsplit_once('.').map(|(parent, _)| parent)
 }
 
 /// Top-left bounding-box positions for what is added to a board.

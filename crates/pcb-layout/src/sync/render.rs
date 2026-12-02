@@ -10,8 +10,8 @@ use pcb_sexpr::formatter::{FormatMode, prettify, quote_string};
 use pcb_sexpr::{Arena, Node, Span};
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::board::{Board, Footprint, Order, child, child_text, tag};
-use super::footprint::{attr_anchor, attr_text, net_anchor, net_text, new_field, pintype_text};
+use super::board::{Board, Footprint, Order, Pad, child, child_list, child_text, tag};
+use super::footprint::{attr_anchor, attr_text, new_field, pad_anchor, quoted};
 use super::plan::{Op, Plan};
 
 /// The top-level lists KiCad writes after everything sync adds.
@@ -36,17 +36,37 @@ fn replace(node: &Node<'_>, text: String) -> Edit {
     }
 }
 
+/// The edit that makes `existing` read `text`, which goes at `after` when
+/// there is none of it yet.
+fn set(
+    existing: Option<&Node<'_>>,
+    text: Option<String>,
+    after: impl FnOnce() -> usize,
+) -> Option<Edit> {
+    match (existing, text) {
+        (Some(node), Some(text)) => Some(replace(node, text)),
+        (Some(node), None) => Some(delete(node)),
+        (None, Some(text)) => Some(insert(after(), text)),
+        (None, None) => None,
+    }
+}
+
+/// The edit that gives a pad the child `(name "value")`, or takes it away.
+fn set_child(pad: &Pad<'_>, name: &str, value: Option<&str>) -> Option<Edit> {
+    let after = || pad.items[pad_anchor(pad.items, name)].span().end;
+    set(
+        child(pad.items, name),
+        value.map(|value| quoted(name, value)),
+        after,
+    )
+}
+
 /// Edits that add `new` top-level items to the board `root`, each before the
 /// first item that KiCad saves after it.
 fn inserts(root: &Node<'_>, new: &[&str]) -> Result<Vec<Edit>> {
     let arena = Arena::new();
-    let parse = |text| {
-        arena
-            .parse(text)
-            .copied()
-            .map_err(|e| anyhow::anyhow!("{e}"))
-    };
-    let nodes: Vec<Node<'_>> = new.iter().copied().map(parse).collect::<Result<_>>()?;
+    let parse = |text| arena.parse(text).copied();
+    let nodes: Vec<Node<'_>> = new.iter().copied().map(parse).collect::<Result<_, _>>()?;
     let items = root.as_list().unwrap_or_default();
     let order = Order::new(items, &nodes);
     let existing: Vec<_> = items[1..]
@@ -109,8 +129,7 @@ pub fn render(src: &str, board: &Board<'_>, plan: &Plan) -> Result<String> {
                 rest.extend(copy.items.iter().cloned());
             }
             Op::EmbedFile { name, text, .. } => {
-                let held = child(board.items, "embedded_files")
-                    .and_then(|files| files.as_list())
+                let held = child_list(board.items, "embedded_files")
                     .unwrap_or_default()
                     .iter()
                     .find(|file| file.as_list().and_then(|f| child_text(f, "name")) == Some(name));
@@ -147,48 +166,21 @@ pub fn render(src: &str, board: &Board<'_>, plan: &Plan) -> Result<String> {
             }
             Op::SetFlags { path, new, .. } => {
                 let footprint = managed(path)?;
-                edits.push(match (footprint.attr, attr_text(footprint.attr, *new)) {
-                    (Some(attr), Some(text)) => replace(attr, text),
-                    (Some(attr), None) => delete(attr),
-                    (None, Some(text)) => {
-                        let after = &footprint.items[attr_anchor(footprint.items)];
-                        insert(after.span().end, text)
-                    }
-                    (None, None) => continue,
-                });
+                let after = || footprint.items[attr_anchor(footprint.items)].span().end;
+                edits.extend(set(footprint.attr, attr_text(footprint.attr, *new), after));
             }
             Op::SetPadNet { path, pad, new, .. } => {
                 for placed in managed(path)?.pads.iter().filter(|p| p.number == pad) {
-                    if placed.net_name() == new.as_deref() {
-                        continue;
+                    if placed.net_name() != new.as_deref() {
+                        edits.extend(set_child(placed, "net", new.as_deref()));
                     }
-                    edits.push(match (placed.net, new) {
-                        (Some(net), Some(new)) => replace(net, net_text(new)),
-                        (Some(net), None) => delete(net),
-                        (None, Some(new)) => insert(
-                            placed.items[net_anchor(placed.items)].span().end,
-                            net_text(new),
-                        ),
-                        (None, None) => continue,
-                    });
                 }
             }
             Op::SetPadPinType { path, pad, new, .. } => {
                 for placed in managed(path)?.pads.iter().filter(|p| p.number == pad) {
-                    if placed.pintype_name() == new.as_deref() {
-                        continue;
+                    if placed.pintype_name() != new.as_deref() {
+                        edits.extend(set_child(placed, "pintype", new.as_deref()));
                     }
-                    edits.push(match (placed.pintype, new) {
-                        (Some(pintype), Some(new)) => replace(pintype, pintype_text(new)),
-                        (Some(pintype), None) => delete(pintype),
-                        (None, Some(new)) => {
-                            let after = child(placed.items, "pinfunction")
-                                .or(placed.net)
-                                .unwrap_or(&placed.items[net_anchor(placed.items)]);
-                            insert(after.span().end, pintype_text(new))
-                        }
-                        (None, None) => continue,
-                    });
                 }
             }
             Op::SetGroupMembers {
@@ -227,7 +219,7 @@ pub fn render(src: &str, board: &Board<'_>, plan: &Plan) -> Result<String> {
     // layers of its members.
     if !rest.is_empty() {
         let arena = Arena::new();
-        let root = arena.parse(&text).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let root = arena.parse(&text)?;
         let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
         text = apply(&text, inserts(root, &rest)?);
     }

@@ -15,10 +15,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use super::board::{
-    FORMAT_VERSION, Footprint, child, child_numbers, child_text, format_version, number, tag,
+    FORMAT_VERSION, Footprint, child, child_list, child_numbers, child_text, format_version,
+    number, tag,
 };
+use super::geometry::{arc_centre, heading, middle, resized, rotate};
 use super::hierplace::{Rect, merge};
-use super::saved::{as_saved, double_text, heading, middle};
+use super::saved::{FOOTPRINT_ORDER, PAD_ORDER, as_saved, before, double_text};
 use super::view::{Flags, FootprintView};
 
 /// A library footprint in the KiCad 10 format.
@@ -79,12 +81,12 @@ pub fn models(sources: &BTreeMap<&str, &Path>) -> Result<Models> {
 impl LibFootprint {
     pub fn parse(text: String) -> Result<Self> {
         let arena = Arena::new();
-        let root = arena.parse(&text).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let root = arena.parse(&text)?;
         let items = root.as_list().context("footprint is not a list")?;
         if tag(root) != Some("footprint") || format_version(&text) != Some(FORMAT_VERSION) {
             bail!("not a footprint in KiCad format {FORMAT_VERSION}");
         }
-        let files = child(items, "embedded_files").and_then(|files| files.as_list());
+        let files = child_list(items, "embedded_files");
         let files = files
             .unwrap_or_default()
             .iter()
@@ -141,7 +143,7 @@ pub fn embedded_file(src: &str, file: &Node<'_>) -> Option<(String, EmbeddedFile
 /// The names of the files a placed footprint lists in its own
 /// `(embedded_files ...)`. The board holds their payloads.
 pub fn embedded_names<'a>(footprint: &'a [Node<'a>]) -> BTreeSet<&'a str> {
-    let files = child(footprint, "embedded_files").and_then(|files| files.as_list());
+    let files = child_list(footprint, "embedded_files");
     files
         .unwrap_or_default()
         .iter()
@@ -172,36 +174,6 @@ pub struct Pose {
     pub y: i64,
     pub rotation: f64,
     pub back: bool,
-}
-
-/// A point in nanometres turned by `degrees`, as KiCad turns it: positive is
-/// anticlockwise on screen, and the result is rounded to a nanometre.
-pub(super) fn rotate((x, y): (i64, i64), degrees: f64) -> (i64, i64) {
-    let mut degrees = degrees;
-    while degrees < 0.0 {
-        degrees += 360.0;
-    }
-    while degrees >= 360.0 {
-        degrees -= 360.0;
-    }
-    // KiCad has the sines of the eight directions exactly.
-    let half = std::f64::consts::FRAC_1_SQRT_2;
-    let (sin, cos) = match degrees {
-        0.0 => (0.0, 1.0),
-        45.0 => (half, half),
-        90.0 => (1.0, 0.0),
-        135.0 => (half, -half),
-        180.0 => (0.0, -1.0),
-        225.0 => (-half, -half),
-        270.0 => (-1.0, 0.0),
-        315.0 => (-half, half),
-        _ => (degrees * (std::f64::consts::PI / 180.0)).sin_cos(),
-    };
-    let (x, y) = (x as f64, y as f64);
-    (
-        (y * sin + x * cos).round() as i64,
-        (y * cos - x * sin).round() as i64,
-    )
 }
 
 impl Pose {
@@ -242,103 +214,6 @@ impl Pose {
     fn is_cardinal(&self) -> bool {
         self.rotation.rem_euclid(90.0) == 0.0
     }
-}
-
-/// A vector made `length` long, as KiCad does it: each side from the whole
-/// length, rounded to a nanometre.
-fn resized((x, y): (i64, i64), length: i64) -> (i64, i64) {
-    if (x, y) == (0, 0) {
-        return (0, 0);
-    }
-    let (wide, tall) = if x.abs() == y.abs() {
-        let side = length.abs() as f64 * std::f64::consts::FRAC_1_SQRT_2;
-        (side, side)
-    } else {
-        let square = |n: i64| i128::from(n) * i128::from(n);
-        let whole = square(x) + square(y);
-        let share = |side: i64| ((square(length) * square(side) + whole / 2) / whole) as f64;
-        (share(x).sqrt(), share(y).sqrt())
-    };
-    let side = |length: f64, negative: bool| {
-        let length = length.round() as i64;
-        if negative { -length } else { length }
-    };
-    (
-        side(wide, x < 0) * length.signum(),
-        side(tall, y < 0) * length.signum(),
-    )
-}
-
-/// The centre of the arc through three points, as KiCad finds it: it takes
-/// a centre on a round ten or hundred nanometres when its estimate of the
-/// error allows that.
-fn arc_centre(start: (i64, i64), mid: (i64, i64), end: (i64, i64)) -> (i64, i64) {
-    let f = |(x, y): (i64, i64)| (x as f64, y as f64);
-    let (a, m, e) = (f(start), f(mid), f(end));
-    let rounded = |(x, y): (f64, f64)| (x.round() as i64, y.round() as i64);
-    let halfway = |p: (f64, f64), q: (f64, f64)| ((p.0 + q.0) / 2.0, (p.1 + q.1) / 2.0);
-    let spread = |v: [f64; 3]| {
-        v.iter().copied().fold(f64::MIN, f64::max) - v.iter().copied().fold(f64::MAX, f64::min)
-    };
-    if spread([a.0, m.0, e.0]) < 5.0 && spread([a.1, m.1, e.1]) < 5.0 {
-        return rounded(((a.0 + m.0 + e.0) / 3.0, (a.1 + m.1 + e.1) / 3.0));
-    }
-    let (mut dx1, dy1, mut dx2, dy2) = (m.0 - a.0, m.1 - a.1, e.0 - m.0, e.1 - m.1);
-    if (dx1 == 0.0 && dy2 == 0.0) || (dy1 == 0.0 && dx2 == 0.0) {
-        return rounded(halfway(a, e));
-    }
-    if dx1 == 0.0 {
-        dx1 = f64::EPSILON;
-    }
-    if dx2 == 0.0 {
-        dx2 = -f64::EPSILON;
-    }
-    let (mut slope1, mut slope2) = (dy1 / dx1, dy2 / dx2);
-    // The error of each term, from half a nanometre in each coordinate.
-    let error1 = slope1 * (0.5 / dy1).hypot(0.5 / dx1);
-    let error2 = slope2 * (0.5 / dy2).hypot(0.5 / dx2);
-    if slope1 == slope2 {
-        if a == e {
-            return rounded(halfway(a, m));
-        }
-        slope1 += f64::EPSILON;
-        slope2 -= f64::EPSILON;
-    }
-    if slope1 == 0.0 {
-        slope1 = 1e-10;
-    }
-    if slope2 == 0.0 {
-        slope2 = 1e-10;
-    }
-    let sq = |v: f64| v * v;
-    let half = std::f64::consts::FRAC_1_SQRT_2;
-    let (rel1, rel2) = (error1 / slope1, error2 / slope2);
-    let term1 = slope1 * slope2 * (a.1 - e.1);
-    let term1_error = term1 * (sq(rel1) + sq(rel2) + sq(half / (a.1 - e.1))).sqrt();
-    let term2 = slope2 * (a.0 + m.0);
-    let term2_error = term2 * (sq(rel2) + sq(half / (a.0 + m.0))).sqrt();
-    let term3 = slope1 * (m.0 + e.0);
-    let term3_error = term3 * (sq(rel1) + sq(half / (m.0 + e.0))).sqrt();
-    let below = 2.0 * (slope2 - slope1);
-    let below_error = 2.0 * (sq(error2) + sq(error1)).sqrt();
-    let above = term1 + term2 - term3;
-    let above_error = (sq(term1_error) + sq(term2_error) + sq(term3_error)).sqrt();
-    let x = above / below;
-    let x_error = x * (sq(above_error / above) + sq(below_error / below)).sqrt();
-    let across = (a.0 + m.0) / 2.0 - x;
-    let across_error = (1.0 / 8.0 + sq(x_error)).sqrt();
-    let first = across / slope1;
-    let first_error = first * (sq(across_error / across) + sq(rel1)).sqrt();
-    let y = first + (a.1 + m.1) / 2.0;
-    let y_error = (sq(first_error) + 1.0 / 8.0).sqrt();
-    let round_to = |v: f64, step: f64| ((v + step / 2.0) / step).floor() * step;
-    for step in [100.0, 10.0] {
-        let (round_x, round_y) = (round_to(x, step), round_to(y, step));
-        if (round_x - x).abs() < x_error && (round_y - y).abs() < y_error {
-            return rounded((round_x, round_y));
-        }
-    }
-    rounded((x, y))
 }
 
 pub fn nm(mm: f64) -> i64 {
@@ -428,7 +303,7 @@ pub fn item_bbox(
             let (dx, dy) = rotate((nm(px), nm(py)), turn);
             on_board(x + dx as f64 / 1e6, y + dy as f64 / 1e6)
         };
-        let shapes = child(list, "primitives").and_then(|shapes| shapes.as_list());
+        let shapes = child_list(list, "primitives");
         let shapes = shapes.unwrap_or_default().iter().filter_map(|shape| {
             let kind = tag(shape)?.strip_prefix("gr_")?;
             shape_bbox(shape.as_list()?, kind, &around_pad)
@@ -585,7 +460,7 @@ const FIELD_THICKNESS: &str = "0.15";
 /// library can leave it out; a board that KiCad saved never does.
 fn with_thickness(property: &str) -> Result<String> {
     let arena = Arena::new();
-    let root = arena.parse(property).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let root = arena.parse(property)?;
     let effects = child(root.as_list().unwrap_or_default(), "effects");
     let font = effects.and_then(|effects| child(effects.as_list()?, "font")?.as_list());
     let Some(font) = font.filter(|font| child(font, "thickness").is_none()) else {
@@ -651,65 +526,36 @@ pub fn attr_flags(attr: Option<&Node<'_>>) -> Flags {
     }
 }
 
-/// The footprint children KiCad writes before `(attr ...)`.
-const BEFORE_ATTR: &[&str] = &[
-    "layer",
-    "uuid",
-    "at",
-    "descr",
-    "tags",
-    "property",
-    "component_classes",
-    "path",
-    "sheetname",
-    "sheetfile",
-    "units",
-    "solder_mask_margin",
-    "solder_paste_margin",
-    "solder_paste_margin_ratio",
-    "clearance",
-    "zone_connect",
-];
+/// What a footprint has on a board and not in a library. KiCad writes
+/// them before `(attr ...)`.
+const PLACED: &[&str] = &["uuid", "at", "path", "sheetname", "sheetfile"];
+
+/// Whether KiCad writes a footprint's `(kind ...)` before its `(attr ...)`.
+fn before_attr(kind: &str) -> bool {
+    PLACED.contains(&kind) || before(FOOTPRINT_ORDER, "attr").contains(&kind)
+}
 
 /// The index of the footprint child after which `(attr ...)` goes.
 pub fn attr_anchor(footprint: &[Node<'_>]) -> usize {
-    footprint
+    let last = footprint
         .iter()
-        .rposition(|item| tag(item).is_none_or(|t| BEFORE_ATTR.contains(&t)))
-        .unwrap_or(0)
+        .rposition(|item| tag(item).is_none_or(before_attr));
+    last.unwrap_or(0)
 }
 
-/// The pad children KiCad writes before `(net ...)`.
-const BEFORE_NET: &[&str] = &[
-    "at",
-    "size",
-    "rect_delta",
-    "drill",
-    "backdrill",
-    "tertiary_drill",
-    "property",
-    "layers",
-    "remove_unused_layers",
-    "keep_end_layers",
-    "zone_layer_connections",
-    "roundrect_rratio",
-    "chamfer_ratio",
-    "chamfer",
-];
-
-/// The index of the pad child after which `(net ...)` goes.
-pub fn net_anchor(pad: &[Node<'_>]) -> usize {
-    pad.iter()
-        .rposition(|item| tag(item).is_none_or(|t| BEFORE_NET.contains(&t)))
-        .unwrap_or(0)
+/// The index of the pad child after which a `(name ...)` that the pad lacks
+/// goes: the last that KiCad writes before it.
+pub fn pad_anchor(pad: &[Node<'_>], name: &str) -> usize {
+    let before = before(PAD_ORDER, name);
+    let last = pad
+        .iter()
+        .rposition(|item| tag(item).is_none_or(|t| before.contains(&t)));
+    last.unwrap_or(0)
 }
 
-pub fn net_text(net: &str) -> String {
-    format!("(net {})", quote_string(net))
-}
-
-pub fn pintype_text(pintype: &str) -> String {
-    format!("(pintype {})", quote_string(pintype))
+/// `(name "value")`.
+pub fn quoted(name: &str, value: &str) -> String {
+    format!("({name} {})", quote_string(value))
 }
 
 /// The footprints a symbol accepts, which KiCad keeps on a footprint as a
@@ -752,7 +598,7 @@ pub fn instantiate(
     } = spot;
     let src = library.text.as_str();
     let arena = Arena::new();
-    let root = arena.parse(src).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let root = arena.parse(src)?;
     let items = root.as_list().context("footprint is not a list")?;
     let placer = Placer {
         src,
@@ -832,9 +678,7 @@ pub fn instantiate(
     }
     /// A pad's type and copper layers, then its size.
     fn likeness<'a>(pad: &'a [Node<'a>]) -> ((Option<&'a str>, Vec<&'a str>), Vec<i64>) {
-        let layers = child(pad, "layers")
-            .and_then(|layers| layers.as_list())
-            .unwrap_or_default();
+        let layers = child_list(pad, "layers").unwrap_or_default();
         let copper = layers
             .iter()
             .filter_map(Node::as_atom)
@@ -912,7 +756,7 @@ pub fn instantiate(
         if let Some(layers) = parts.iter().position(|part| tag(part) == Some("layers")) {
             parts[layers..].sort_by_key(|part| tag(part) != Some("property"));
         }
-        let anchor = net_anchor(&parts);
+        let anchor = pad_anchor(&parts, "net");
         let mut text = String::from("(");
         for (index, part) in parts.iter().enumerate() {
             if !matches!(tag(part), Some("uuid" | "net" | "pintype")) {
@@ -922,14 +766,14 @@ pub fn instantiate(
             if index == anchor
                 && let Some(net) = view.pads.get(pad.number).filter(|_| !pad.number.is_empty())
             {
-                text.push_str(&net_text(&net.net));
+                text.push_str(&quoted("net", &net.net));
                 if net.no_connect {
-                    text.push_str(&pintype_text("no_connect"));
+                    text.push_str(&quoted("pintype", "no_connect"));
                 }
             }
         }
         text.push_str(&format!("(uuid \"{}\"))", pad.uuid));
-        let layers = child(pad.list, "layers").and_then(|layers| layers.as_list());
+        let layers = child_list(pad.list, "layers");
         let mut layers: Vec<u32> = layers
             .unwrap_or_default()
             .iter()
@@ -1088,7 +932,7 @@ pub fn instantiate(
             }
             _ => flush(&mut out, &mut header),
         }
-        if !BEFORE_ATTR.contains(&kind) {
+        if !before_attr(kind) {
             out.extend(attr.take());
         }
         match kind {
@@ -1148,7 +992,7 @@ type ZoneKey = (i64, Vec<u32>, usize, Vec<(i64, i64)>, String);
 
 fn zone_key(text: &str, uuid: String) -> Result<ZoneKey> {
     let arena = Arena::new();
-    let root = arena.parse(text).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let root = arena.parse(text)?;
     let items = root.as_list().unwrap_or_default();
     let priority = child_numbers(items, "priority").first().copied();
     let mut layers: Vec<u32> = items
@@ -1230,7 +1074,7 @@ fn library_uuid<'a>(item: &Node<'a>) -> Option<&'a str> {
 
 /// The UUIDs of what a group holds.
 fn members<'a>(group: &'a [Node<'a>]) -> Vec<&'a str> {
-    let members = child(group, "members").and_then(|members| members.as_list());
+    let members = child_list(group, "members");
     let members = members.unwrap_or_default().iter().skip(1);
     members.filter_map(Node::as_atom).collect()
 }
@@ -1295,8 +1139,7 @@ impl Placer<'_> {
     /// A text's `(effects ...)` with its `mirror` justification toggled.
     fn mirrored(&self, effects: &Node<'_>) -> Result<String> {
         let list = effects.as_list().unwrap_or_default();
-        let mut justify: Vec<&str> = child(list, "justify")
-            .and_then(|justify| justify.as_list())
+        let mut justify: Vec<&str> = child_list(list, "justify")
             .map(|justify| justify[1..].iter().filter_map(Node::as_sym).collect())
             .unwrap_or_default();
         match justify.iter().position(|part| *part == "mirror") {
@@ -1511,9 +1354,7 @@ impl Placer<'_> {
             }
             "fp_circle" => (0, 3, ends("center", "end")),
             "fp_poly" => {
-                let pts = child(list, "pts")
-                    .and_then(|pts| pts.as_list())
-                    .unwrap_or_default();
+                let pts = child_list(list, "pts").unwrap_or_default();
                 let points = pts
                     .iter()
                     .filter(|xy| tag(xy) == Some("xy"))
@@ -1677,7 +1518,7 @@ impl Placer<'_> {
             "orthogonal" => 9,
             _ => bail!("a footprint with a {form} dimension cannot be placed"),
         };
-        let pts = child(list, "pts").and_then(|pts| pts.as_list());
+        let pts = child_list(list, "pts");
         let pts: Vec<(i64, i64)> = pts
             .unwrap_or_default()
             .iter()
@@ -1749,7 +1590,7 @@ impl Placer<'_> {
             _ => None,
         });
 
-        let style = child(list, "style").and_then(|style| style.as_list());
+        let style = child_list(list, "style");
         let style = style.unwrap_or_default();
         let mode = child_numbers(style, "text_position_mode").first().copied();
         let follows = child(style, "keep_text_aligned")
@@ -1759,7 +1600,7 @@ impl Placer<'_> {
             angle if angle > 90.0 && angle <= 270.0 => angle - 180.0,
             angle => angle,
         };
-        let text = child(list, "gr_text").and_then(|text| text.as_list());
+        let text = child_list(list, "gr_text");
         let mut written = None;
         if let Some(text) = text {
             let at = child_numbers(text, "at");
@@ -2018,7 +1859,7 @@ fn property_name<'a>(node: &Node<'a>) -> Option<&'a str> {
 /// `(property "name" "old" ...)` with its value replaced.
 fn with_value(property: &str, value: &str) -> Result<String> {
     let arena = Arena::new();
-    let root = arena.parse(property).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let root = arena.parse(property)?;
     let span = root
         .as_list()
         .and_then(|list| list.get(2))
@@ -2037,7 +1878,7 @@ fn with_value(property: &str, value: &str) -> Result<String> {
 /// everything else. With `hide`, also hidden.
 fn with_child(text: &str, id: &str, hide: bool) -> Result<String> {
     let arena = Arena::new();
-    let root = arena.parse(text).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let root = arena.parse(text)?;
     let list = root.as_list().context("not a list")?;
     let zone = tag(root) == Some("zone");
     let mut out = String::from("(");
@@ -2212,7 +2053,7 @@ mod tests {
         let pad = r#"(pad "1" smd roundrect (at 0 0) (size 1 1) (layers "F.Cu") (roundrect_rratio 0) (chamfer_ratio 0.45) (chamfer bottom_left) (uuid "u"))"#;
         let arena = Arena::new();
         let pad = arena.parse(pad).unwrap().as_list().unwrap();
-        assert_eq!(tag(&pad[net_anchor(pad)]), Some("chamfer"));
+        assert_eq!(tag(&pad[pad_anchor(pad, "net")]), Some("chamfer"));
     }
 
     /// KiCad saves a footprint's zones in the order of their corners on the

@@ -20,7 +20,8 @@ use pcb_sexpr::Node;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::board::{child, child_numbers, child_text, number, tag};
-use super::footprint::{nm, rotate};
+use super::footprint::nm;
+use super::geometry::rotate;
 
 type Point = (f64, f64);
 
