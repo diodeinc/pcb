@@ -15,6 +15,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 - `pcb ipc2581 odb` exports the vias filled, plugged or capped, with their IPC-4761 type, backdrills, vias in pads, and the impedance targets of controlled-impedance traces.
 - `pcb odb render` renders an ODB++ product model to PNG or SVG: the top or bottom of the board with its solder mask, surface finish, legend and drilled holes, or one layer's artwork with `--layer`. Nested steps such as panels render in place. Texts draw with the job's font, or the ODB++ standard font when the job's font file is empty; resized pads and lines drawn with any symbol render too. Barcodes are skipped with a warning.
 - `pcb ipc2581 step` exports the board of an IPC-2581 file as a STEP assembly, without its KiCad project: the body cut by the holes through it, the outer copper, the solder mask and legend in the colours of the file's stackup, and each fitted part with the STEP models `pcb release` embeds in the file.
+- `pcb ipc2581 fab-drawing` notes hole and slot sizes the design holds to a tolerance of their own.
 
 ### Fixed
 
