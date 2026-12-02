@@ -6,7 +6,7 @@ use pcb_sch::physical::PcbTypeIdDomain;
 use starlark::{
     collections::SmallMap,
     environment::GlobalsBuilder,
-    eval::{Arguments, Evaluator, ParametersSpec, ParametersSpecParam},
+    eval::{Arguments, Evaluator},
     starlark_complex_value, starlark_module,
     values::{
         Freeze, Heap, NoSerialize, ProvidesStaticType, StarlarkValue, Trace, Value, ValueTyped,
@@ -315,7 +315,6 @@ pub struct InterfaceFactory<'v> {
     interface_type_data: OnceLock<Arc<InterfaceTypeData>>,
     fields: SmallMap<String, Value<'v>>,
     post_init_fn: Option<Value<'v>>,
-    param_spec: ParametersSpec<Value<'v>>,
 }
 
 starlark_complex_value!(pub InterfaceFactory);
@@ -330,21 +329,40 @@ impl<'v> StarlarkValue<'v> for InterfaceFactory<'v> {
         let mut provided_values = SmallMap::with_capacity(this.fields.len());
         let mut instance_name_opt: Option<String> = None;
 
-        this.param_spec.parser(args, eval, |param_parser, _extra| {
-            if let Some(name_val) = param_parser.next_opt::<Value<'v>>()? {
-                let name_str = name_val.unpack_str().ok_or_else(|| {
+        let mut pos = args.positions(eval.heap())?;
+        if let Some(name_val) = pos.next() {
+            if pos.next().is_some() {
+                return Err(starlark::Error::new_other(anyhow::anyhow!(
+                    "Function `InterfaceInstance` expects at most 1 positional argument"
+                )));
+            }
+            let name_str = name_val.unpack_str().ok_or_else(|| {
+                starlark::Error::new_other(anyhow::anyhow!("Interface name must be a string"))
+            })?;
+            validate_identifier_name(name_str, "Interface name")?;
+            instance_name_opt = Some(name_str.to_owned());
+        }
+        for (k, v) in args.names_map()? {
+            let key = k.as_str();
+            if key == "name" {
+                if instance_name_opt.is_some() {
+                    return Err(starlark::Error::new_other(anyhow::anyhow!(
+                        "Function `InterfaceInstance` received duplicate parameter `name`"
+                    )));
+                }
+                let name_str = v.unpack_str().ok_or_else(|| {
                     starlark::Error::new_other(anyhow::anyhow!("Interface name must be a string"))
                 })?;
                 validate_identifier_name(name_str, "Interface name")?;
                 instance_name_opt = Some(name_str.to_owned());
+            } else if this.fields.contains_key(key) {
+                provided_values.insert(key.to_owned(), v);
+            } else {
+                return Err(starlark::Error::new_other(anyhow::anyhow!(
+                    "Function `InterfaceInstance` received unexpected parameter `{key}`"
+                )));
             }
-            for (fld_name, _) in this.fields.iter() {
-                if let Some(v) = param_parser.next_opt()? {
-                    provided_values.insert(fld_name.clone(), v);
-                }
-            }
-            Ok(())
-        })?;
+        }
 
         let prefix = instance_name_opt
             .as_deref()
@@ -507,8 +525,10 @@ pub(crate) fn interface_globals(builder: &mut GlobalsBuilder) {
         #[starlark(kwargs)] kwargs: StarlarkDict<'v>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> anyhow::Result<Value<'v>> {
-        let mut fields = SmallMap::new();
+        let mut fields = SmallMap::with_capacity(kwargs.len());
         let mut post_init_fn = None;
+        let ctx = eval.context_value();
+        let mut has_nets = ctx.is_some_and(|c| !c.module().introduced_nets().is_empty());
 
         for (name_val, v) in kwargs.entries() {
             let name = name_val
@@ -524,8 +544,9 @@ pub(crate) fn interface_globals(builder: &mut GlobalsBuilder) {
                     if matches!(type_str, "NetType" | "Net" | "InterfaceValue" | "field")
                         || v.downcast_ref::<InterfaceFactory<'v>>().is_some()
                     {
-                        if let Some(ctx) = eval.context_value() {
+                        if has_nets && let Some(ctx) = ctx {
                             unregister_template_owned_nets(v, ctx);
+                            has_nets = !ctx.module().introduced_nets().is_empty();
                         }
                         fields.insert(name.to_owned(), v);
                     } else {
@@ -536,18 +557,6 @@ pub(crate) fn interface_globals(builder: &mut GlobalsBuilder) {
                 }
             }
         }
-
-        let param_spec = ParametersSpec::new_parts(
-            "InterfaceInstance",
-            std::iter::empty::<(&str, ParametersSpecParam<_>)>(),
-            [("name", ParametersSpecParam::Optional)],
-            false,
-            fields
-                .keys()
-                .filter(|k| k.as_str() != "name")
-                .map(|k| (k.as_str(), ParametersSpecParam::Optional)),
-            false,
-        );
 
         let call_site = eval.call_stack_top_location().map(|loc| {
             (
@@ -568,7 +577,6 @@ pub(crate) fn interface_globals(builder: &mut GlobalsBuilder) {
                 interface_type_data: OnceLock::new(),
                 fields,
                 post_init_fn,
-                param_spec,
             })
             .to_value())
     }

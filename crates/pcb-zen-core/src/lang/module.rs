@@ -205,7 +205,36 @@ impl<'v> StarlarkValue<'v> for Position {}
 
 pub type PositionMap = SmallMap<String, Position>;
 
+#[derive(Default)]
+pub struct LazyPositions {
+    raw: Option<String>,
+    parsed: std::sync::OnceLock<PositionMap>,
+}
+
+impl LazyPositions {
+    pub fn from_source(content: &str) -> Self {
+        Self {
+            raw: content.contains("# pcb:sch").then(|| content.to_owned()),
+            parsed: std::sync::OnceLock::new(),
+        }
+    }
+
+    pub fn from_map(map: PositionMap) -> Self {
+        let parsed = std::sync::OnceLock::new();
+        let _ = parsed.set(map);
+        Self { raw: None, parsed }
+    }
+
+    pub fn get(&self) -> &PositionMap {
+        self.parsed
+            .get_or_init(|| self.raw.as_deref().map(parse_positions).unwrap_or_default())
+    }
+}
+
 pub fn parse_positions(content: &str) -> PositionMap {
+    if !content.contains("# pcb:sch") {
+        return PositionMap::new();
+    }
     pcb_sch::position::parse_position_comments(content)
         .0
         .into_iter()
@@ -366,7 +395,7 @@ pub struct ModuleValue<'v> {
     #[freeze(identity)]
     #[trace(unsafe_ignore)]
     #[allocative(skip)]
-    positions: Arc<PositionMap>,
+    positions: Arc<LazyPositions>,
     moved_directives: SmallMap<String, (String, bool)>,
     children: Vec<Value<'v>>,
     component_modifiers: Vec<Value<'v>>,
@@ -559,7 +588,7 @@ impl<'v> fmt::Debug for ModuleValue<'v> {
 }
 
 impl<'v> ModuleValue<'v> {
-    pub fn new(path: ModulePath, source_path: &Path, positions: Arc<PositionMap>) -> Self {
+    pub fn new(path: ModulePath, source_path: &Path, positions: Arc<LazyPositions>) -> Self {
         Self {
             path,
             source_path: source_path.to_string_lossy().into_owned(),
@@ -587,7 +616,7 @@ impl<'v> ModuleValue<'v> {
         &self.source_path
     }
     pub fn positions(&self) -> &PositionMap {
-        &self.positions
+        self.positions.get()
     }
     pub fn path(&self) -> &ModulePath {
         &self.path

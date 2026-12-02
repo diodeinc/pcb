@@ -59,6 +59,13 @@ pub fn collect_zen_files(paths: &[impl AsRef<Path>]) -> Result<Vec<PathBuf>> {
     let Some((first, rest)) = walk_paths.split_first() else {
         return Ok(vec![]);
     };
+    if rest.is_empty() && first.is_file() {
+        return Ok(if file_extensions::is_starlark_file(first.extension()) {
+            vec![first.clone()]
+        } else {
+            Vec::new()
+        });
+    }
 
     let mut builder = WalkBuilder::new(first);
     for path in rest {

@@ -1,0 +1,22 @@
+load("units.zen", "Impedance", "Voltage")
+
+Net = builtin.net_type(
+    "Net",
+    symbol=Symbol,
+    voltage=field(Voltage | None, default=None),
+    impedance=field(Impedance | None, default=None),
+)
+
+Power = builtin.net_type(
+    "Power",
+    symbol=field(Symbol, default=Symbol("kicad-symbols/power.kicad_symdir/VCC.kicad_sym")),
+    voltage=field(Voltage | None, default=None),
+)
+
+Ground = builtin.net_type(
+    "Ground",
+    symbol=field(Symbol, default=Symbol("kicad-symbols/power.kicad_symdir/GND.kicad_sym")),
+    voltage=field(Voltage, default=Voltage("0V")),
+)
+
+NotConnected = builtin.not_connected

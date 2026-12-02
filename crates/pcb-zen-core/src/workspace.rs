@@ -247,11 +247,10 @@ pub fn with_readers<R: Send>(f: impl FnOnce() -> R + Send) -> R {
 
 fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync + Send) -> Vec<R> {
     #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
-    {
+    if items.len() >= 128 {
         use rayon::prelude::*;
-        items.par_iter().map(f).collect()
+        return items.par_iter().map(f).collect();
     }
-    #[cfg(not(all(feature = "native", not(target_arch = "wasm32"))))]
     items.iter().map(f).collect()
 }
 
@@ -263,8 +262,12 @@ fn discover_package_dirs<F: FileProvider>(
 ) -> Vec<(PathBuf, PathBuf)> {
     let mut result = Vec::new();
     let mut level = vec![root.to_path_buf()];
+    let has_excludes = !exclude_set.is_empty();
 
     for depth in 0..=WORKSPACE_DISCOVERY_MAX_DEPTH {
+        if level.is_empty() {
+            break;
+        }
         let listings = par_map(&level, |dir| file_provider.list_directory_entries(dir));
         let mut next_level = Vec::new();
 
@@ -291,6 +294,9 @@ fn discover_package_dirs<F: FileProvider>(
                 result.push((dir.clone(), rel_path.to_path_buf()));
             }
 
+            if depth == WORKSPACE_DISCOVERY_MAX_DEPTH {
+                continue;
+            }
             next_level.extend(
                 entries
                     .into_iter()
@@ -302,9 +308,10 @@ fn discover_package_dirs<F: FileProvider>(
                                 .file_name()
                                 .and_then(|n| n.to_str())
                                 .is_some_and(|n| WORKSPACE_DISCOVERY_EXCLUDE_DIRS.contains(&n))
-                            && e.path
-                                .strip_prefix(root)
-                                .is_ok_and(|rel| !exclude_set.is_match(rel_path_string(rel)))
+                            && (!has_excludes
+                                || e.path
+                                    .strip_prefix(root)
+                                    .is_ok_and(|rel| !exclude_set.is_match(rel_path_string(rel))))
                     })
                     .map(|e| e.path),
             );
@@ -369,13 +376,9 @@ pub fn get_workspace_info<F: FileProvider>(
 
     if has_root_toml && config.as_ref().is_some_and(PcbToml::is_workspace) {
         let exclude_set = build_glob_set(&workspace_config.exclude)?;
-        let (dirs, manifests) = with_readers(|| {
-            let dirs =
-                discover_package_dirs(file_provider, &workspace_root, &exclude_set, &mut errors);
-            let manifests = par_map(&dirs, |(dir, _)| {
-                PcbToml::from_file(file_provider, &dir.join("pcb.toml"))
-            });
-            (dirs, manifests)
+        let dirs = discover_package_dirs(file_provider, &workspace_root, &exclude_set, &mut errors);
+        let manifests = par_map(&dirs, |(dir, _)| {
+            PcbToml::from_file(file_provider, &dir.join("pcb.toml"))
         });
 
         for ((dir, rel_path), manifest) in dirs.into_iter().zip(manifests) {

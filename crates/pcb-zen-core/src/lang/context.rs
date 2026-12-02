@@ -16,7 +16,7 @@ use starlark::{
     },
 };
 
-use super::module::{ModuleLoader, ModuleValue, PositionMap, parse_positions};
+use super::module::{LazyPositions, ModuleLoader, ModuleValue};
 use super::net::NetId;
 use crate::lang::eval::EvalContext;
 
@@ -123,13 +123,13 @@ impl<'v> ContextValue<'v> {
             .source_path()
             .expect("source_path not set on Context");
         let positions = if let Some(contents) = context.config().contents.as_deref() {
-            parse_positions(contents)
+            LazyPositions::from_source(contents)
         } else {
             context
                 .file_provider()
                 .read_file(source_path)
                 .ok()
-                .map(|content| parse_positions(&content))
+                .map(|content| LazyPositions::from_source(&content))
                 .unwrap_or_default()
         };
         Self::from_context_with_positions(context, Arc::new(positions))
@@ -137,7 +137,7 @@ impl<'v> ContextValue<'v> {
 
     pub(crate) fn from_context_with_positions(
         context: &EvalContext,
-        positions: Arc<PositionMap>,
+        positions: Arc<LazyPositions>,
     ) -> Self {
         let source_path = context
             .source_path()

@@ -103,40 +103,75 @@ pub fn all_pad_numbers(source: &str) -> BTreeSet<String> {
 }
 
 fn scan_pad_numbers(source: &str, non_plated: bool) -> BTreeSet<String> {
+    let bytes = source.as_bytes();
+    let mut out = BTreeSet::new();
     let mut depth = 0usize;
-    crate::scan::parens(source)
-        .filter_map(|(offset, opening)| {
-            if !opening {
+    let mut pos = 0usize;
+    while let Some(rel) = memchr::memchr3(b'(', b')', b'"', &bytes[pos..]) {
+        let at = pos + rel;
+        match bytes[at] {
+            b'"' => {
+                pos = at + 1;
+                loop {
+                    let Some(r) = memchr::memchr2(b'"', b'\\', &bytes[pos..]) else {
+                        return out;
+                    };
+                    pos += r;
+                    if bytes[pos] == b'"' {
+                        pos += 1;
+                        break;
+                    }
+                    pos += 2;
+                    if pos >= bytes.len() {
+                        return out;
+                    }
+                }
+            }
+            b')' => {
                 depth = depth.saturating_sub(1);
-                return None;
+                pos = at + 1;
             }
-            depth += 1;
-            let pad = source[offset + 1..].strip_prefix("pad")?;
-            let pad = pad.strip_prefix(|c: char| c.is_ascii_whitespace())?;
-            if depth != 2 {
-                return None;
+            _ => {
+                depth += 1;
+                pos = at + 1;
+                if depth == 2
+                    && let Some(pad) = source[pos..].strip_prefix("pad")
+                    && let Some(pad) = pad.strip_prefix(|c: char| c.is_ascii_whitespace())
+                    && let Some((number, rest)) = first_atom(pad)
+                    && let Some((kind, _)) = first_atom(rest)
+                    && (non_plated || kind != "np_thru_hole")
+                    && !out.contains(number.as_ref())
+                {
+                    out.insert(number.into_owned());
+                }
             }
-            let (number, rest) = first_atom(pad)?;
-            let (kind, _) = first_atom(rest)?;
-            (non_plated || kind != "np_thru_hole").then_some(number)
-        })
-        .collect()
+        }
+    }
+    out
 }
 
 /// The atom that `text` starts with, unquoted and unescaped, and what follows it.
-fn first_atom(text: &str) -> Option<(String, &str)> {
+fn first_atom(text: &str) -> Option<(std::borrow::Cow<'_, str>, &str)> {
     let text = text.trim_start();
     let Some(quoted) = text.strip_prefix('"') else {
         let end = text
             .find(|c: char| c.is_ascii_whitespace() || matches!(c, '(' | ')'))
             .unwrap_or(text.len());
-        return Some((text[..end].to_string(), &text[end..]));
+        return Some((std::borrow::Cow::Borrowed(&text[..end]), &text[end..]));
     };
-    let mut atom = String::new();
-    let mut chars = quoted.chars();
+    let bytes = quoted.as_bytes();
+    let first = memchr::memchr2(b'"', b'\\', bytes)?;
+    if bytes[first] == b'"' {
+        return Some((
+            std::borrow::Cow::Borrowed(&quoted[..first]),
+            &quoted[first + 1..],
+        ));
+    }
+    let mut atom = String::from(&quoted[..first]);
+    let mut chars = quoted[first..].chars();
     loop {
         match chars.next()? {
-            '"' => return Some((atom, chars.as_str())),
+            '"' => return Some((std::borrow::Cow::Owned(atom), chars.as_str())),
             '\\' => atom.push(chars.next()?),
             c => atom.push(c),
         }

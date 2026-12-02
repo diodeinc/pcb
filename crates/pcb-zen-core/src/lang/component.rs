@@ -822,8 +822,7 @@ fn resolve_component_footprint(
     {
         let footprint_path = format!("@stdlib/kicad-footprints/{lib}.pretty/{fp}.kicad_mod");
         let candidate = eval_ctx
-            .get_config()
-            .resolve_path(&footprint_path, current_file)
+            .resolve_path_cached(&footprint_path, current_file)
             .map_err(|e| {
                 err(format!(
                     "Failed to resolve bundled KiCad footprint '{footprint_path}': {e}"

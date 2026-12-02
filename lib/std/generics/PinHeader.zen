@@ -46,8 +46,8 @@ Example usage:
 """
 
 load("../io.zen", "io")
-load("../interfaces.zen", "Net")
-load("../utils.zen", "format_value")
+load("../nets.zen", "Net")
+load("_tables.zen", "format_value")
 
 Mount = enum("THT", "SMD")
 Pitch = enum("1.27mm", "2.54mm")

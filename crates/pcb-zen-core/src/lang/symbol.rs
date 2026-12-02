@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::{Arc, LazyLock, OnceLock, RwLock};
 
 use allocative::Allocative;
 use anyhow::anyhow;
@@ -70,7 +70,8 @@ struct SymbolData {
     pins: Vec<SymbolPin>,
     source_uri: Option<String>,
     source_format_version: Option<i32>,
-    raw_sexp: Option<String>,
+    raw_sexp_ast: Option<Arc<pcb_sexpr::Sexpr>>,
+    raw_sexp_formatted: OnceLock<Option<String>>,
     properties: SmallMap<String, String>,
     in_bom: bool,
     internal_connectivity: pcb_sch::InternalConnectivity,
@@ -87,7 +88,8 @@ impl Default for SymbolData {
             pins: Vec::new(),
             source_uri: None,
             source_format_version: None,
-            raw_sexp: None,
+            raw_sexp_ast: None,
+            raw_sexp_formatted: OnceLock::new(),
             properties: SmallMap::new(),
             in_bom: true,
             internal_connectivity: pcb_sch::InternalConnectivity::default(),
@@ -285,11 +287,12 @@ impl<'v> SymbolValue {
             .ok_or_else(|| sym_err!("No source path available"))?;
         let resolved_path =
             resolve_symbol_library_path(&library_path, eval_ctx, Path::new(&current_file))?;
+        let canonical_path = eval_ctx.canonical_path(&resolved_path);
 
         let slot = eval_ctx
             .caches()
             .symbol_cache
-            .slot((resolved_path.clone(), name.clone()));
+            .slot((canonical_path, name.clone()));
         let result = slot.get_or_init(|| {
             Self::load_library_symbol(&resolved_path, name, eval_ctx).map_err(|e| e.to_string())
         });
@@ -326,9 +329,6 @@ impl<'v> SymbolValue {
                     source_path.display()
                 )
             })?;
-        let sexpr = symbol.raw_sexp.as_ref().map(|s| {
-            pcb_sexpr::formatter::format_tree(s, pcb_sexpr::formatter::FormatMode::Normal)
-        });
         let properties = symbol
             .properties
             .iter()
@@ -336,10 +336,9 @@ impl<'v> SymbolValue {
             .collect();
 
         Ok(SymbolValue::from_eda_symbol(
-            &symbol,
+            symbol,
             Some(source_uri),
             source_format_version,
-            sexpr,
             properties,
         ))
     }
@@ -440,7 +439,14 @@ impl<'v> SymbolValue {
         self.data.source_uri.as_deref()
     }
     pub fn raw_sexp(&self) -> Option<&str> {
-        self.data.raw_sexp.as_deref()
+        self.data
+            .raw_sexp_formatted
+            .get_or_init(|| {
+                self.data.raw_sexp_ast.as_ref().map(|s| {
+                    pcb_sexpr::formatter::format_tree(s, pcb_sexpr::formatter::FormatMode::Normal)
+                })
+            })
+            .as_deref()
     }
     pub fn source_format_version(&self) -> Option<i32> {
         self.data.source_format_version
@@ -476,10 +482,9 @@ impl<'v> SymbolValue {
     }
 
     fn from_eda_symbol(
-        symbol: &pcb_eda::Symbol,
+        symbol: pcb_eda::Symbol,
         source_uri: Option<String>,
         source_format_version: Option<i32>,
-        raw_sexp: Option<String>,
         properties: SmallMap<String, String>,
     ) -> Self {
         let mut pad_to_signal: SmallMap<String, String> = SmallMap::new();
@@ -511,17 +516,17 @@ impl<'v> SymbolValue {
             .collect();
 
         Self::from_data(SymbolData {
-            name: Some(symbol.name.clone()),
+            name: Some(symbol.name),
             pad_to_signal,
             pins,
             source_uri,
             source_format_version,
-            raw_sexp,
+            raw_sexp_ast: symbol.raw_sexp,
             properties,
             in_bom: symbol.in_bom,
             internal_connectivity: pcb_sch::InternalConnectivity::new(
                 symbol.internal_connectivity.duplicate_numbers_are_jumpers,
-                symbol.internal_connectivity.groups.iter().cloned(),
+                symbol.internal_connectivity.groups,
             ),
             ..Default::default()
         })
@@ -600,7 +605,7 @@ fn parse_library_symbol(
 
 /// Get a library from cache, or load it lazily (scanning names and byte ranges only).
 #[instrument(name = "load_library", skip(file_provider), fields(path = %path.display()))]
-fn get_or_load_library(
+pub(crate) fn get_or_load_library(
     path: &Path,
     file_provider: &dyn FileProvider,
 ) -> starlark::Result<Arc<KicadSymbolLibrary>> {
@@ -644,8 +649,7 @@ fn resolve_symbol_library_path(
                 .strip_suffix(".kicad_sym")
                 .and_then(|stem| {
                     eval_ctx
-                        .get_config()
-                        .resolve_path(&format!("{stem}.kicad_symdir"), current_file)
+                        .resolve_path_cached(&format!("{stem}.kicad_symdir"), current_file)
                         .ok()
                 })
                 .filter(|p| {
@@ -699,13 +703,20 @@ fn split_library(
     dir: &Path,
     symbol_name: &str,
     file_provider: &dyn FileProvider,
-) -> starlark::Result<(KicadSymbolLibrary, Vec<PathBuf>)> {
+) -> starlark::Result<(Arc<KicadSymbolLibrary>, Vec<PathBuf>)> {
+    let symbol_path = dir.join(format!("{symbol_name}.kicad_sym"));
+    if let Ok(library) = get_or_load_library(&symbol_path, file_provider)
+        && let Ok(Some(symbol)) = library.get_symbol_lazy(symbol_name)
+        && symbol.extends().is_none()
+    {
+        return Ok((library, vec![symbol_path]));
+    }
     let (mut sources, mut seen) = (Vec::new(), HashSet::new());
     collect_split_library_sources(dir, symbol_name, file_provider, &mut seen, &mut sources)?;
     let (paths, contents): (Vec<_>, Vec<_>) = sources.into_iter().unzip();
     let library = KicadSymbolLibrary::from_sources(contents)
         .map_err(|e| sym_err!("Failed to parse symbol library {}: {e}", dir.display()))?;
-    Ok((library, paths))
+    Ok((Arc::new(library), paths))
 }
 
 /// The library that symbol `name` in file `path` was loaded from, with its backing source files.
@@ -718,8 +729,7 @@ pub(crate) fn loaded_symbol_library(
         .parent()
         .filter(|d| d.extension().is_some_and(|e| e == "kicad_symdir"))
     {
-        let (library, paths) = split_library(dir, name, file_provider)?;
-        Ok((Arc::new(library), paths))
+        split_library(dir, name, file_provider)
     } else {
         Ok((
             get_or_load_library(path, file_provider)?,
@@ -733,17 +743,21 @@ fn load_split_library_symbol(
     requested_name: Option<String>,
     file_provider: &dyn FileProvider,
 ) -> starlark::Result<(pcb_eda::Symbol, PathBuf, Option<i32>)> {
-    let mut entries = file_provider
-        .list_directory(dir)
-        .map_err(|e| sym_err!("Failed to list symbol library '{}': {e}", dir.display()))?;
-    entries.sort();
-    let available: Vec<String> = entries
-        .into_iter()
-        .filter(|e| e.extension().and_then(|x| x.to_str()) == Some("kicad_sym"))
-        .filter_map(|e| e.file_stem()?.to_str().map(str::to_owned))
-        .collect();
-
-    let symbol_name = select_symbol_name(dir, requested_name, &available)?;
+    let symbol_name = match requested_name {
+        Some(name) if file_provider.exists(&dir.join(format!("{name}.kicad_sym"))) => name,
+        other => {
+            let mut entries = file_provider
+                .list_directory(dir)
+                .map_err(|e| sym_err!("Failed to list symbol library '{}': {e}", dir.display()))?;
+            entries.sort();
+            let available: Vec<String> = entries
+                .into_iter()
+                .filter(|e| e.extension().and_then(|x| x.to_str()) == Some("kicad_sym"))
+                .filter_map(|e| e.file_stem()?.to_str().map(str::to_owned))
+                .collect();
+            select_symbol_name(dir, other, &available)?
+        }
+    };
     let (library, _) = split_library(dir, &symbol_name, file_provider)?;
     let symbol = parse_library_symbol(&library, &symbol_name, Some(dir))?;
     Ok((
@@ -796,10 +810,9 @@ mod tests {
         properties.insert("Reference".to_string(), "U".to_string());
 
         let symbol_value = SymbolValue::from_eda_symbol(
-            &symbol,
+            symbol,
             Some("package://demo/AlternatePinDemo.kicad_sym".to_string()),
             Some(20211014),
-            Some("(symbol \"AlternatePinDemo\")".to_string()),
             properties,
         );
 
@@ -846,7 +859,7 @@ mod tests {
         )
         .expect("symbol should parse");
 
-        let symbol_value = SymbolValue::from_eda_symbol(&symbol, None, None, None, SmallMap::new());
+        let symbol_value = SymbolValue::from_eda_symbol(symbol, None, None, SmallMap::new());
 
         assert_eq!(
             symbol_value.pad_to_signal().get("1").map(String::as_str),
@@ -880,7 +893,7 @@ mod tests {
         )
         .expect("symbol should parse");
 
-        let symbol_value = SymbolValue::from_eda_symbol(&symbol, None, None, None, SmallMap::new());
+        let symbol_value = SymbolValue::from_eda_symbol(symbol, None, None, SmallMap::new());
 
         assert_eq!(
             symbol_value.explicit_jumper_signal_groups(),

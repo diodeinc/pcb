@@ -169,8 +169,7 @@ pub(crate) fn resolve_spice_subcircuit(
     name: &str,
 ) -> starlark::Result<(String, SubCircuit)> {
     let resolved_path = eval_ctx
-        .get_config()
-        .resolve_path(path, resolve_from)
+        .resolve_path_cached(path, resolve_from)
         .map_err(|e| Error::new_other(anyhow!("Failed to resolve spice model path: {e}")))?;
 
     let cache_key = (resolved_path, name.to_string());

@@ -21,8 +21,8 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
 use starlark::environment::FrozenModule;
+use starlark::errors::EvalSeverity;
 use starlark::values::{Value, dict::StarlarkDict, list::StarlarkList};
-use starlark::{codemap::ResolvedSpan, errors::EvalSeverity};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
@@ -42,15 +42,10 @@ struct ConvertedCompModel {
     arg_str: String,
 }
 
-struct ConvertedPortNet {
-    net_id: NetId,
-    port_ref: InstanceRef,
-    kind: String,
-    original_name_is_none: bool,
-    local_name: String,
-    declaration_path: Option<String>,
-    declaration_span: Option<ResolvedSpan>,
-    properties: Vec<(String, AttributeValue)>,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SchematicBuildMode {
+    Full,
+    Compact,
 }
 
 struct ConvertedModule {
@@ -58,7 +53,7 @@ struct ConvertedModule {
     parent_link: Option<(InstanceRef, String)>,
     instances: Vec<(InstanceRef, Instance)>,
     introduced_nets: Vec<(NetId, Option<String>, String)>,
-    port_nets: Vec<ConvertedPortNet>,
+    port_refs: Vec<InstanceRef>,
     comp_models: Vec<ConvertedCompModel>,
 }
 
@@ -181,6 +176,7 @@ impl<'v> ModuleConverter<'v> {
     pub(crate) fn build(
         mut self,
         modules: &'v BTreeMap<ModulePath, FrozenModule>,
+        mode: SchematicBuildMode,
     ) -> WithDiagnostics<Schematic> {
         let module_tree: BTreeMap<ModulePath, &'v ModuleValue<'v>> = modules
             .iter()
@@ -195,7 +191,7 @@ impl<'v> ModuleConverter<'v> {
 
         let entries: Vec<(&ModulePath, &FrozenModule)> = modules.iter().collect();
         let convert_one = |(path, fm): &(&ModulePath, &FrozenModule)| {
-            convert_module_standalone(path, &frozen_context(fm).module, &root_modref)
+            convert_module_standalone(path, &frozen_context(fm).module, &root_modref, mode)
         };
         #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
         let converted: anyhow::Result<Vec<_>> = if entries.len() >= 8 {
@@ -223,7 +219,9 @@ impl<'v> ModuleConverter<'v> {
             .reserve(converted.iter().map(|c| c.instances.len()).sum());
         self.module_instances.reserve(converted.len());
 
+        let include_symbol_values = mode == SchematicBuildMode::Full;
         for (cm, (_, fm)) in converted.into_iter().zip(entries.iter()) {
+            let module = &frozen_context(fm).module;
             for (net_id, scoped_name, kind) in cm.introduced_nets {
                 let info = self.net_to_info.entry(net_id).or_default();
                 if let Some(scoped_name) = scoped_name {
@@ -237,8 +235,21 @@ impl<'v> ModuleConverter<'v> {
                 }
                 info.kind.get_or_insert(kind);
             }
-            for port_net in cm.port_nets {
-                self.apply_port_net(port_net);
+            let mut port_refs = cm.port_refs.into_iter();
+            for component in module.components() {
+                if let Some(symbol) = component.symbol().downcast_ref::<SymbolValue>() {
+                    let connections = component.connections();
+                    for (signal_name, _) in symbol.signal_to_pads() {
+                        if let Some(net_val) = connections.get(signal_name) {
+                            let net = net_val.downcast_ref::<NetValue<'_>>().unwrap();
+                            self.apply_port_net(
+                                net,
+                                port_refs.next().unwrap(),
+                                include_symbol_values,
+                            );
+                        }
+                    }
+                }
             }
             self.comp_models.extend(cm.comp_models);
             for (inst_ref, inst) in cm.instances {
@@ -249,8 +260,7 @@ impl<'v> ModuleConverter<'v> {
             {
                 parent_inst.add_child(child_name, cm.instance_ref.clone());
             }
-            self.module_instances
-                .push((cm.instance_ref, &frozen_context(fm).module));
+            self.module_instances.push((cm.instance_ref, module));
         }
 
         let mut unused_io_diags = Diagnostics::default();
@@ -305,7 +315,7 @@ impl<'v> ModuleConverter<'v> {
             );
         }
 
-        self.schematic.assign_reference_designators();
+        self.schematic.assign_reference_designators_in_place();
 
         let (mut diagnostics, mut filtered_moved_paths) =
             self.validate_and_filter_moved_directives();
@@ -327,7 +337,9 @@ impl<'v> ModuleConverter<'v> {
         }
 
         self.schematic.moved_paths = filtered_moved_paths;
-        self.post_process_all_positions();
+        if mode == SchematicBuildMode::Full {
+            self.post_process_all_positions();
+        }
         WithDiagnostics {
             output: Some(self.schematic),
             diagnostics,
@@ -446,17 +458,15 @@ impl<'v> ModuleConverter<'v> {
         module_tree: &BTreeMap<ModulePath, &'v ModuleValue<'v>>,
         diagnostics: &mut Diagnostics,
     ) {
-        let mut net_modules: HashMap<NetId, HashSet<&[String]>> =
-            HashMap::with_capacity(self.net_to_info.len());
+        let mut net_modules: HashSet<(NetId, &[String])> =
+            HashSet::with_capacity(self.net_to_info.len() * 2);
         for (&net_id, info) in &self.net_to_info {
-            let mut prefixes = HashSet::new();
             for port in &info.ports {
                 let mut len = port.instance_path.len();
-                while prefixes.insert(&port.instance_path[..len]) && len > 0 {
+                while net_modules.insert((net_id, &port.instance_path[..len])) && len > 0 {
                     len -= 1;
                 }
             }
-            net_modules.insert(net_id, prefixes);
         }
 
         for (path, module) in module_tree {
@@ -465,13 +475,8 @@ impl<'v> ModuleConverter<'v> {
                 let Some(actual) = param.actual_value else {
                     continue;
                 };
-                let mut net_ids = HashSet::new();
-                collect_net_ids_into(actual, &mut net_ids);
-                if net_ids.is_empty()
-                    || net_ids
-                        .iter()
-                        .any(|id| net_modules.get(id).is_some_and(|p| p.contains(segs)))
-                {
+                let (has_net, used) = check_net_ids_used(actual, segs, &net_modules);
+                if !has_net || used {
                     continue;
                 }
                 let body = if path.is_root() {
@@ -504,24 +509,31 @@ impl<'v> ModuleConverter<'v> {
         }
     }
 
-    fn apply_port_net(&mut self, port_net: ConvertedPortNet) {
-        let net_info = self.net_to_info.entry(port_net.net_id).or_default();
-        net_info.ports.push(port_net.port_ref.clone());
-        net_info.kind.get_or_insert(port_net.kind);
+    fn apply_port_net(
+        &mut self,
+        net: &NetValue<'_>,
+        port_ref: InstanceRef,
+        include_symbol_values: bool,
+    ) {
+        let net_info = self.net_to_info.entry(net.id()).or_default();
+        net_info
+            .kind
+            .get_or_insert_with(|| net.net_kind_name().to_string());
 
+        net_info.ports.push(port_ref.clone());
         if net_info.kind.as_deref() == Some("NotConnected")
-            && port_net.original_name_is_none
+            && net.original_name_opt().is_none()
             && net_info.ports.len() == 1
         {
-            net_info.name = stable_single_port_not_connected_scoped_name(&port_net.port_ref);
+            net_info.name = stable_single_port_not_connected_scoped_name(&port_ref);
         }
-        if net_info.name.is_none() && !port_net.local_name.is_empty() {
-            let mod_len = port_net.port_ref.instance_path.len().saturating_sub(2);
-            let segs = &port_net.port_ref.instance_path[..mod_len];
+        if net_info.name.is_none() && !net.name().is_empty() {
+            let mod_len = port_ref.instance_path.len().saturating_sub(2);
+            let segs = &port_ref.instance_path[..mod_len];
             net_info.name = Some(if segs.is_empty() {
-                port_net.local_name.clone()
+                net.name().to_string()
             } else {
-                format!("{}.{}", segs.join("."), port_net.local_name)
+                format!("{}.{}", segs.join("."), net.name())
             });
         }
 
@@ -529,27 +541,35 @@ impl<'v> ModuleConverter<'v> {
             AttributeValue::String(s) => s.clone(),
             other => format!("{other:?}"),
         };
-        for (key, attr_value) in port_net.properties {
+        for (key, val) in net.properties().iter() {
             let checked = matches!(key.as_str(), "impedance" | "differential_impedance");
-            match net_info.properties.get(&key) {
+            if !include_symbol_values && !checked {
+                continue;
+            }
+            match net_info.properties.get(key.as_str()) {
                 None => {
-                    net_info.properties.insert(key, attr_value);
+                    net_info
+                        .properties
+                        .insert(key.clone(), to_attribute_value(*val));
                 }
-                Some(existing) if checked && *existing != attr_value => {
-                    self.net_property_conflicts.push(
-                        Diagnostic::categorized(
-                            port_net.declaration_path.as_deref().unwrap_or_default(),
-                            &format!(
-                                "Net '{}' has conflicting values for '{key}': keeping {}, ignoring {}",
-                                net_info.name.as_deref().unwrap_or(&port_net.local_name),
-                                render(existing),
-                                render(&attr_value),
-                            ),
-                            "net.property_conflict",
-                            EvalSeverity::Warning,
-                        )
-                        .with_span(port_net.declaration_span),
-                    );
+                Some(existing) if checked => {
+                    let attr_value = to_attribute_value(*val);
+                    if *existing != attr_value {
+                        self.net_property_conflicts.push(
+                            Diagnostic::categorized(
+                                net.declaration_path().unwrap_or_default(),
+                                &format!(
+                                    "Net '{}' has conflicting values for '{key}': keeping {}, ignoring {}",
+                                    net_info.name.as_deref().unwrap_or(net.name()),
+                                    render(existing),
+                                    render(&attr_value),
+                                ),
+                                "net.property_conflict",
+                                EvalSeverity::Warning,
+                            )
+                            .with_span(net.declaration_span()),
+                        );
+                    }
                 }
                 Some(_) => {}
             }
@@ -735,6 +755,7 @@ fn convert_module_standalone<'v>(
     path: &ModulePath,
     module: &'v ModuleValue<'v>,
     root_modref: &ModuleRef,
+    mode: SchematicBuildMode,
 ) -> anyhow::Result<ConvertedModule> {
     let instance_ref = InstanceRef::new(root_modref.clone(), path.segments.clone());
     let parent_link = path.parent().map(|p| {
@@ -799,15 +820,16 @@ fn convert_module_standalone<'v>(
 
     let components = module.components();
     let mut instances = Vec::with_capacity(1 + components.size_hint().0 * 4);
-    let mut port_nets = Vec::new();
+    let mut port_refs = Vec::new();
     let mut comp_models = Vec::new();
     for component in components {
         let child_ref = instance_ref.append(component.name().to_string());
         convert_component_standalone(
             component,
             &child_ref,
+            mode,
             &mut instances,
-            &mut port_nets,
+            &mut port_refs,
             &mut comp_models,
         )?;
         inst.add_child(component.name().to_string(), child_ref);
@@ -819,7 +841,7 @@ fn convert_module_standalone<'v>(
         parent_link,
         instances,
         introduced_nets,
-        port_nets,
+        port_refs,
         comp_models,
     })
 }
@@ -827,13 +849,15 @@ fn convert_module_standalone<'v>(
 fn convert_component_standalone<'v>(
     component: &'v FrozenComponentValue<'v>,
     instance_ref: &InstanceRef,
+    mode: SchematicBuildMode,
     instances: &mut Vec<(InstanceRef, Instance)>,
-    port_nets: &mut Vec<ConvertedPortNet>,
+    port_refs: &mut Vec<InstanceRef>,
     comp_models: &mut Vec<ConvertedCompModel>,
 ) -> anyhow::Result<()> {
     let comp_type_ref = ModuleRef::new(component.source_path(), component.name());
     let mut comp_inst = Instance::component(comp_type_ref.clone());
 
+    let full = mode == SchematicBuildMode::Full;
     for (k, v) in [
         (crate::attrs::FOOTPRINT, Some(component.footprint())),
         (crate::attrs::PREFIX, Some(component.prefix())),
@@ -876,7 +900,7 @@ fn convert_component_standalone<'v>(
         }
     }
 
-    if let Some(model_val) = component.spice_model() {
+    if full && let Some(model_val) = component.spice_model() {
         let model = model_val
             .downcast_ref::<SpiceModelValue<'_>>()
             .ok_or_else(|| {
@@ -900,25 +924,38 @@ fn convert_component_standalone<'v>(
     }
 
     if let Some(symbol) = component.symbol().downcast_ref::<SymbolValue>() {
-        comp_inst.internal_connectivity = symbol.internal_connectivity().clone();
-        for (k, v) in [
-            (crate::attrs::SYMBOL_NAME, symbol.name()),
-            (crate::attrs::SYMBOL_PATH, symbol.source_uri()),
-            (crate::attrs::SYMBOL_VALUE, symbol.raw_sexp()),
-        ] {
-            if let Some(v) = v {
-                comp_inst.add_attribute(k.to_string(), AttributeValue::String(v.to_string()));
+        if full {
+            comp_inst.internal_connectivity = symbol.internal_connectivity().clone();
+            for (k, v) in [
+                (crate::attrs::SYMBOL_NAME, symbol.name()),
+                (crate::attrs::SYMBOL_PATH, symbol.source_uri()),
+                (crate::attrs::SYMBOL_VALUE, symbol.raw_sexp()),
+            ] {
+                if let Some(v) = v {
+                    comp_inst.add_attribute(k.to_string(), AttributeValue::String(v.to_string()));
+                }
             }
-        }
-        if let Some(ver) = symbol.source_format_version() {
-            comp_inst.add_attribute(
-                pcb_sch::ATTR_SYMBOL_FORMAT_VERSION.to_string(),
-                AttributeValue::Number(ver as f64),
-            );
+            if let Some(ver) = symbol.source_format_version() {
+                comp_inst.add_attribute(
+                    pcb_sch::ATTR_SYMBOL_FORMAT_VERSION.to_string(),
+                    AttributeValue::Number(ver as f64),
+                );
+            }
         }
 
         let connections = component.connections();
         for (signal_name, pads) in symbol.signal_to_pads() {
+            let connected = if let Some(net_val) = connections.get(signal_name) {
+                net_val.downcast_ref::<NetValue<'_>>().ok_or_else(|| {
+                    anyhow::anyhow!("Expected net value for pin '{signal_name}', found '{net_val}'")
+                })?;
+                true
+            } else {
+                false
+            };
+            if !full && !connected {
+                continue;
+            }
             let pin_inst_ref = instance_ref.append(signal_name.clone());
             let mut pin_inst = Instance::port(comp_type_ref.clone());
             pin_inst.add_attribute(
@@ -926,26 +963,11 @@ fn convert_component_standalone<'v>(
                 AttributeValue::Array(pads.iter().cloned().map(AttributeValue::String).collect()),
             );
             instances.push((pin_inst_ref.clone(), pin_inst));
-            comp_inst.add_child(signal_name.clone(), pin_inst_ref.clone());
-
-            if let Some(net_val) = connections.get(signal_name) {
-                let net = net_val.downcast_ref::<NetValue<'_>>().ok_or_else(|| {
-                    anyhow::anyhow!("Expected net value for pin '{signal_name}', found '{net_val}'")
-                })?;
-                port_nets.push(ConvertedPortNet {
-                    net_id: net.id(),
-                    port_ref: pin_inst_ref,
-                    kind: net.net_kind_name().to_string(),
-                    original_name_is_none: net.original_name_opt().is_none(),
-                    local_name: net.name().to_string(),
-                    declaration_path: net.declaration_path().map(str::to_owned),
-                    declaration_span: net.declaration_span(),
-                    properties: net
-                        .properties()
-                        .iter()
-                        .map(|(k, v)| (k.clone(), to_attribute_value(*v)))
-                        .collect(),
-                });
+            if full {
+                comp_inst.add_child(signal_name.clone(), pin_inst_ref.clone());
+            }
+            if connected {
+                port_refs.push(pin_inst_ref);
             }
         }
     }
@@ -1017,14 +1039,26 @@ fn stable_single_port_not_connected_scoped_name(port: &InstanceRef) -> Option<St
     Some(scoped_path(&prefix, &local))
 }
 
-fn collect_net_ids_into(value: Value, net_ids: &mut HashSet<NetId>) {
+fn check_net_ids_used(
+    value: Value,
+    segs: &[String],
+    net_modules: &HashSet<(NetId, &[String])>,
+) -> (bool, bool) {
     if let Some(net) = value.downcast_ref::<NetValue<'_>>() {
-        net_ids.insert(net.id());
-    } else if let Some(iface) = value.downcast_ref::<InterfaceValue<'_>>() {
-        for field in iface.fields().values() {
-            collect_net_ids_into(*field, net_ids);
-        }
+        return (true, net_modules.contains(&(net.id(), segs)));
     }
+    if let Some(iface) = value.downcast_ref::<InterfaceValue<'_>>() {
+        let mut has_any = false;
+        for field in iface.fields().values() {
+            let (h, u) = check_net_ids_used(*field, segs, net_modules);
+            if u {
+                return (true, true);
+            }
+            has_any |= h;
+        }
+        return (has_any, false);
+    }
+    (false, false)
 }
 
 fn to_attribute_value(v: Value<'_>) -> AttributeValue {

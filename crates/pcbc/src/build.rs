@@ -67,51 +67,95 @@ impl BuildEvalState {
         &self,
         zen_path: &Path,
         inputs: SmallMap<String, JsonValue>,
+        full_schematic: bool,
     ) -> BuildResult {
-        let eval_result = self.eval(zen_path, inputs);
+        let source_path = self
+            .file_provider
+            .canonicalize(zen_path)
+            .expect("failed to canonicalise input path");
+        let mut ctx = EvalContext::from_caches_and_config(
+            self.caches.clone(),
+            EvalContextConfig::new(self.file_provider.clone(), self.resolution.clone()),
+        )
+        .set_source_path(source_path);
+        ctx.set_json_inputs(inputs);
+        let in_rayon = rayon::current_thread_index().is_some();
+        let (eval_result, spawned_preload) = ctx.eval_with_root_hook(|root_output| {
+            (!in_rayon)
+                .then(|| resolve_root_schematic_project_path(root_output))
+                .flatten()
+                .map(|path| {
+                    std::thread::spawn(move || pcbc::kicad_schematic::KicadProject::load(&path))
+                })
+        });
+        let pending_linked = spawned_preload.flatten();
+        let has_linked_schematic = pending_linked.is_some()
+            || eval_result
+                .output
+                .as_ref()
+                .and_then(resolve_root_schematic_project_path)
+                .is_some();
         let mut diagnostics = eval_result.diagnostics;
 
         let (eval_output, schematic) = if let Some(eval_output) = eval_result.output {
-            {
-                let _span = info_span!("electrical_checks").entered();
-                for index in 0..eval_output.collect_electrical_checks().len() {
-                    diagnostics
-                        .diagnostics
-                        .push(starlark::environment::Module::with_temp_heap(|module| {
-                            let (check, def_mod) =
-                                eval_output.collect_electrical_checks_at(module.heap())[index];
-                            let mut eval = starlark::eval::Evaluator::new(&module);
-                            let mv = module.heap().alloc(def_mod.clone()).to_value();
-                            pcb_zen_core::lang::electrical_check::execute_electrical_check(
-                                &mut eval, check, mv,
-                            )
-                        }));
-                }
-            }
-
-            let linked_path = resolve_root_schematic_project_path(&eval_output);
-            let (symbol_diags, ((sch_res, erc_diags), preloaded)) = rayon::join(
-                || eval_output.check_symbols(self.file_provider.as_ref()),
+            let mode = if full_schematic || has_linked_schematic {
+                pcb_zen_core::convert::SchematicBuildMode::Full
+            } else {
+                pcb_zen_core::convert::SchematicBuildMode::Compact
+            };
+            let ((check_diags, symbol_diags), (sch_res, erc_diags)) = rayon::join(
                 || {
                     rayon::join(
                         || {
-                            let _span = info_span!("to_schematic").entered();
-                            let res = eval_output.to_schematic_with_diagnostics();
-                            let erc = res
-                                .output
-                                .as_ref()
-                                .map(|s| pcb_zen_core::run_schematic_erc(&eval_output, s));
-                            (res, erc)
+                            let _span = info_span!("electrical_checks").entered();
+                            starlark::environment::Module::with_temp_heap(|module| {
+                                let checks =
+                                    eval_output.collect_electrical_checks_at(module.heap());
+                                let mut out = Vec::with_capacity(checks.len());
+                                if !checks.is_empty() {
+                                    let mut eval = starlark::eval::Evaluator::new(&module);
+                                    for (check, def_mod) in checks {
+                                        let mv = module.heap().alloc(def_mod.clone()).to_value();
+                                        out.push(
+                                            pcb_zen_core::lang::electrical_check::execute_electrical_check(
+                                                &mut eval, check, mv,
+                                            ),
+                                        );
+                                    }
+                                }
+                                out
+                            })
                         },
                         || {
-                            linked_path
-                                .as_deref()
-                                .map(pcbc::kicad_schematic::KicadProject::load)
+                            eval_output.check_symbols_with_caches(
+                                self.file_provider.as_ref(),
+                                &self.caches,
+                            )
                         },
                     )
                 },
+                || {
+                    let res = {
+                        let _span = info_span!("to_schematic").entered();
+                        eval_output.to_schematic_with_mode(mode)
+                    };
+                    let erc = res
+                        .output
+                        .as_ref()
+                        .map(|schematic| pcb_zen_core::run_schematic_erc(&eval_output, schematic));
+                    (res, erc)
+                },
             );
 
+            let linked_diags = if has_linked_schematic && let Some(schematic) = &sch_res.output {
+                let preloaded = pending_linked.and_then(|h| h.join().ok());
+                let _span = info_span!("linked_schematic_diagnostics").entered();
+                pcbc::kicad_schematic::linked_schematic_diagnostics(schematic, zen_path, preloaded)
+            } else {
+                Vec::new()
+            };
+
+            diagnostics.diagnostics.extend(check_diags);
             diagnostics.diagnostics.extend(symbol_diags);
             diagnostics
                 .diagnostics
@@ -119,13 +163,7 @@ impl BuildEvalState {
             for diag in erc_diags.into_iter().flat_map(|e| e.diagnostics) {
                 diagnostics.push_unique(diag);
             }
-            if let Some(schematic) = &sch_res.output {
-                diagnostics.diagnostics.extend(
-                    pcbc::kicad_schematic::linked_schematic_diagnostics(
-                        schematic, zen_path, preloaded,
-                    ),
-                );
-            }
+            diagnostics.diagnostics.extend(linked_diags);
             (Some(eval_output), sch_res.output)
         } else {
             (None, None)
@@ -152,7 +190,7 @@ impl BuildEvalState {
         debug!("Compiling Zener file: {}", zen_path.display());
         let spinner = Spinner::builder(format!("{file_name}: Building")).start();
 
-        let mut res = self.eval_and_analyze(zen_path, inputs);
+        let mut res = self.eval_and_analyze(zen_path, inputs, true);
         if res.diagnostics.diagnostics.is_empty() && res.schematic.is_none() {
             spinner.set_message(format!("{file_name}: No output generated"));
         }
@@ -426,9 +464,12 @@ pub fn execute(args: BuildArgs) -> Result<()> {
     let single_file = zen_files.len() <= 1;
 
     let run_one = |p: &PathBuf| {
-        let mut res = eval_state.eval_and_analyze(p, config_inputs.clone());
-        let passes = create_diagnostics_processing_passes(&args.suppress, &args.warn);
-        res.diagnostics.apply_passes(&passes);
+        let mut res = eval_state.eval_and_analyze(p, config_inputs.clone(), args.netlist);
+        {
+            let _span = info_span!("processing_passes").entered();
+            let passes = create_diagnostics_processing_passes(&args.suppress, &args.warn);
+            res.diagnostics.apply_passes(&passes);
+        }
         if diagnostics_status(&res.diagnostics, deny_warnings).1 {
             res.schematic = None;
         }
@@ -461,52 +502,59 @@ pub fn execute(args: BuildArgs) -> Result<()> {
         (diagnostics, output)
     };
 
-    for batch in zen_files.chunks(32) {
-        let batch_results: Vec<_> = if single_file {
-            batch.iter().map(run_one).collect()
-        } else {
-            batch.par_iter().map(run_one).collect()
-        };
-        for (zen_path, (mut diagnostics, output)) in batch.iter().zip(batch_results) {
-            let file_name = zen_path.file_name().unwrap().to_string_lossy();
-            finalize_diagnostics(
-                &file_name,
-                &mut diagnostics,
-                &render,
-                deny_warnings,
-                &mut has_errors,
-                &mut has_warnings,
-            );
-            fixable.extend(
-                diagnostics
-                    .iter()
-                    .filter(|d| !d.suppressed)
-                    .map(|d| d.innermost())
-                    .filter(|d| !d.fix.is_empty())
-                    .map(|d| (d.path.clone(), d.span)),
-            );
-            if args.diagnostics.is_some() {
-                let source_file = zen_path
-                    .strip_prefix(&workspace_root)
-                    .unwrap_or(zen_path)
-                    .display()
-                    .to_string();
-                let entries =
-                    pcb_zen_core::DiagnosticsReport::from_diagnostics(&diagnostics, &source_file)
-                        .files
-                        .remove(&source_file)
-                        .unwrap_or_default();
-                diagnostics_report.insert(source_file, entries);
+    let results: Vec<_> = if single_file {
+        zen_files.iter().map(run_one).collect()
+    } else {
+        // Schedule shallowest files (top-level boards) first so long builds overlap with leaf files,
+        // while preserving exact original ordering for output and diagnostics.
+        let mut order: Vec<usize> = (0..zen_files.len()).collect();
+        order.sort_by_key(|&i| zen_files[i].components().count());
+        let mut indexed: Vec<_> = order
+            .into_par_iter()
+            .map(|i| (i, run_one(&zen_files[i])))
+            .collect();
+        indexed.sort_by_key(|(i, _)| *i);
+        indexed.into_iter().map(|(_, r)| r).collect()
+    };
+    for (zen_path, (mut diagnostics, output)) in zen_files.iter().zip(results) {
+        let file_name = zen_path.file_name().unwrap().to_string_lossy();
+        finalize_diagnostics(
+            &file_name,
+            &mut diagnostics,
+            &render,
+            deny_warnings,
+            &mut has_errors,
+            &mut has_warnings,
+        );
+        fixable.extend(
+            diagnostics
+                .iter()
+                .filter(|d| !d.suppressed)
+                .map(|d| d.innermost())
+                .filter(|d| !d.fix.is_empty())
+                .map(|d| (d.path.clone(), d.span)),
+        );
+        if args.diagnostics.is_some() {
+            let source_file = zen_path
+                .strip_prefix(&workspace_root)
+                .unwrap_or(zen_path)
+                .display()
+                .to_string();
+            let entries =
+                pcb_zen_core::DiagnosticsReport::from_diagnostics(&diagnostics, &source_file)
+                    .files
+                    .remove(&source_file)
+                    .unwrap_or_default();
+            diagnostics_report.insert(source_file, entries);
+        }
+        match output {
+            Some(TargetOutput::Netlist(Ok(json))) => println!("{json}"),
+            Some(TargetOutput::Netlist(Err(e))) => {
+                eprintln!("Error serializing netlist to JSON: {e}");
+                has_errors = true;
             }
-            match output {
-                Some(TargetOutput::Netlist(Ok(json))) => println!("{json}"),
-                Some(TargetOutput::Netlist(Err(e))) => {
-                    eprintln!("Error serializing netlist to JSON: {e}");
-                    has_errors = true;
-                }
-                Some(TargetOutput::Components(count)) => print_component_count(&file_name, count),
-                None => {}
-            }
+            Some(TargetOutput::Components(count)) => print_component_count(&file_name, count),
+            None => {}
         }
     }
     if single_file {

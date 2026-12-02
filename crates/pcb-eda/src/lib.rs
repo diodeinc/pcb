@@ -10,6 +10,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::Arc;
 
 #[derive(Debug, Default, Clone, Serialize)]
 pub struct Symbol {
@@ -27,7 +28,7 @@ pub struct Symbol {
     pub description: Option<String>,
     pub properties: HashMap<String, String>,
     #[serde(skip)]
-    pub raw_sexp: Option<Sexpr>,
+    pub raw_sexp: Option<Arc<Sexpr>>,
 }
 
 /// KiCad jumper metadata parsed from a symbol, preserved as written in the file.
@@ -134,7 +135,7 @@ impl Symbol {
     }
 
     pub fn raw_sexp(&self) -> Option<&Sexpr> {
-        self.raw_sexp.as_ref()
+        self.raw_sexp.as_deref()
     }
 
     /// Pins deduplicated by pin number, first occurrence wins.

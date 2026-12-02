@@ -4,7 +4,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use pcb_eda::kicad::symbol_check::{
-    FootprintPads, Severity, SymbolIssue, check_symbol, fix, unloadable,
+    FootprintPads, Severity, SymbolIssue, check_library, check_symbol, check_symbol_blocking, fix,
+    unloadable_with,
 };
 use pcb_eda::kicad::symbol_library::KicadSymbolLibrary;
 use starlark::{codemap::CodeMap, errors::EvalSeverity};
@@ -123,6 +124,7 @@ pub(crate) fn check_symbols<'v>(
     module_tree: &BTreeMap<ModulePath, &'v ModuleValue<'v>>,
     resolution: &ResolutionResult,
     file_provider: &dyn FileProvider,
+    caches: Option<&super::eval::EvalCaches>,
 ) -> Vec<Diagnostic> {
     let entries: Vec<_> = symbols(module_tree, resolution).collect();
     if entries.is_empty() {
@@ -159,7 +161,26 @@ pub(crate) fn check_symbols<'v>(
         let Some(library) = Library::load(&path, name, file_provider) else {
             return (path, Vec::new(), None);
         };
-        let faults = unloadable(&library.library);
+        if workspace && library.library.symbol_names().len() == 1 {
+            if let Some(fault) = check_library(&library.library) {
+                return (path, vec![library.diagnostic(&fault, true)], None);
+            }
+            return (path, Vec::new(), Some(library));
+        }
+        let faults = unloadable_with(&library.library, |names| {
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            if names.len() > 4 {
+                use rayon::prelude::*;
+                return names
+                    .par_iter()
+                    .flat_map_iter(|n| check_symbol_blocking(&library.library, n))
+                    .collect();
+            }
+            names
+                .iter()
+                .flat_map(|n| check_symbol_blocking(&library.library, n))
+                .collect()
+        });
         let diags: Vec<_> = faults
             .iter()
             .map(|issue| library.diagnostic(issue, workspace))
@@ -167,10 +188,17 @@ pub(crate) fn check_symbols<'v>(
         (path, diags, faults.is_empty().then_some(library))
     };
     let parse_fp = |fp_path: PathBuf| {
+        if let Some(cached) = caches.and_then(|c| c.footprint_pads_cache.get(&fp_path)) {
+            return (fp_path, cached);
+        }
         let numbers = file_provider
             .read_file(&fp_path)
             .ok()
             .map(|text| pcb_sexpr::kicad::footprint::pad_numbers(&text));
+        if let Some(c) = caches {
+            c.footprint_pads_cache
+                .insert(fp_path.clone(), numbers.clone());
+        }
         (fp_path, numbers)
     };
 
@@ -210,6 +238,14 @@ pub(crate) fn check_symbols<'v>(
         .collect();
 
     let sym_issues = par_into_map(unique_sym_checks, |(path, name, fp)| {
+        let cache_key = (
+            path.to_path_buf(),
+            name.to_owned(),
+            fp.map(Path::to_path_buf),
+        );
+        if let Some(hit) = caches.and_then(|c| c.symbol_check_cache.get(&cache_key)) {
+            return hit;
+        }
         let library = libraries[path].as_ref().unwrap();
         let footprint_pads = fp.and_then(|footprint| {
             Some(FootprintPads {
@@ -217,7 +253,11 @@ pub(crate) fn check_symbols<'v>(
                 numbers: pads.get(footprint)?.as_ref()?,
             })
         });
-        check_symbol(&library.library, name, footprint_pads)
+        let issues = check_symbol(&library.library, name, footprint_pads);
+        if let Some(c) = caches {
+            c.symbol_check_cache.insert(cache_key, issues.clone());
+        }
+        issues
     });
 
     let mut reported: HashMap<(String, usize, String), usize> = HashMap::new();
@@ -227,9 +267,10 @@ pub(crate) fn check_symbols<'v>(
             continue;
         };
         let library = libraries[path].as_ref().unwrap();
-        for issue in issues {
+        let has_blocking = issues.iter().any(SymbolIssue::blocks_kicad);
+        for issue in issues.iter().filter(|i| !has_blocking || i.blocks_kicad()) {
             let mut diagnostic = library.diagnostic(issue, true);
-            if let Some(span) = component.declaration_span() {
+            if !has_blocking && let Some(span) = component.declaration_span() {
                 let src_path = component.source_path();
                 diagnostic.suppressed = sources
                     .entry(PathBuf::from(src_path))

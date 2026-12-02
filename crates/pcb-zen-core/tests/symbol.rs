@@ -285,10 +285,17 @@ fn symbol_library_falls_back_to_kicad_symdir() {
         r##"(kicad_symbol_lib
             (symbol "VCC"
                 (property "Reference" "#PWR" (at 0 0 0))
-                (symbol "VCC_1_1")
+                (symbol "VCC_1_1"
+                    (pin power_in line (at 0 0 90) (length 0) (name "VCC") (number "1"))
+                )
             )
         )"##
         .to_string(),
+    );
+    files.insert(
+        "power.kicad_symdir/VCC_ALIAS.kicad_sym".to_string(),
+        "(kicad_symbol_lib\n\t(symbol \"VCC_ALIAS\"\n\t\t(extends\n\t\t\t\"VCC\")\n\t)\n)"
+            .to_string(),
     );
     files.insert(
         "power.kicad_symdir/GND.kicad_sym".to_string(),
@@ -307,8 +314,16 @@ fn symbol_library_falls_back_to_kicad_symdir() {
     files.insert(
         "/test.zen".to_string(),
         r#"
+            Net = builtin.net_type("Net")
             vcc = Symbol("power.kicad_sym:VCC")
+            vcc_alias = Symbol("power.kicad_sym:VCC_ALIAS")
             gnd = Symbol("power.kicad_sym:GND")
+            Component(
+                name="P1",
+                symbol=vcc_alias,
+                footprint="Test:FP",
+                pins={"VCC": Net("VCC")},
+            )
             print(vcc)
             print(gnd)
         "#

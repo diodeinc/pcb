@@ -3612,7 +3612,6 @@ version = "0.4.107"
 dependencies = [
  "anyhow",
  "pcb-sexpr",
- "regex",
  "serde",
  "serde_json",
  "tempfile",

@@ -1,0 +1,375 @@
+load("../io.zen", "io")
+load("../nets.zen", "Net")
+load(
+    "../units.zen",
+    "Capacitance",
+    "Current",
+    "Frequency",
+    "Impedance",
+    "Inductance",
+    "Power",
+    "Resistance",
+    "Temperature",
+    "Voltage",
+)
+
+CAPACITOR_VOLTAGE_RATINGS = [6.3, 10.0, 16.0, 25.0, 50.0, 100.0, 200.0, 250.0, 500.0, 1000.0]
+
+
+def capacitor_voltage_rating(voltage):
+    """Round voltage up to a common capacitor voltage rating."""
+    required = voltage.with_value(voltage.max)
+    for rating in CAPACITOR_VOLTAGE_RATINGS:
+        if required.value <= rating:
+            return voltage.with_value(rating)
+    return required
+
+
+def format_value(*args):
+    strings = []
+    for arg in args:
+        if type(arg) == "enum":
+            strings.append(str(arg.value))
+        elif type(arg) == "list":
+            strings.append(", ".join([str(item) for item in arg]))
+        elif arg != None:
+            strings.append(str(arg))
+    return " ".join(strings)
+
+
+SMD_MOUNT = enum("SMD")
+SMD = SMD_MOUNT("SMD")
+
+R_PACKAGE = enum("0201", "0402", "0603", "0805", "1206", "1210", "2010", "2512")
+R_DEFAULT_PACKAGE = R_PACKAGE("0603")
+
+_METRIC = {
+    "01005": "01005_0402",
+    "0201": "0201_0603",
+    "0402": "0402_1005",
+    "0603": "0603_1608",
+    "0805": "0805_2012",
+    "1206": "1206_3216",
+    "1210": "1210_3225",
+    "1812": "1812_4532",
+    "1825": "1825_4564",
+    "2010": "2010_5025",
+    "2220": "2220_5750",
+    "2225": "2225_5664",
+    "2512": "2512_6332",
+    "3640": "3640_9110",
+}
+
+
+def _fp_map(pkg_enum, dir_name, prefix):
+    return {
+        p: "../kicad-footprints/" + dir_name + ".pretty/" + prefix + "_" + _METRIC[p.value] + "Metric.kicad_mod"
+        for p in pkg_enum.values()
+    }
+
+
+def _zip_dict(keys, vals):
+    return {keys[i]: vals[i] for i in range(len(keys))}
+
+
+_R_KEYS = ("0201", "0402", "0603", "0805", "1206", "1210", "2010", "2512")
+R_FOOTPRINTS = _fp_map(R_PACKAGE, "Resistor_SMD", "R")
+R_ESL = _zip_dict(_R_KEYS, ("150p", "300p", "500p", "700p", "1n", "1n", "1.5n", "2n"))
+R_CP = _zip_dict(_R_KEYS, ("20f", "40f", "50f", "80f", "100f", "120f", "150f", "200f"))
+
+_C_KEYS = ("01005", "0201", "0402", "0603", "0805", "1206", "1210", "1812", "1825", "2220", "2225", "3640")
+C_PACKAGE = enum(*_C_KEYS)
+C_DEFAULT_PACKAGE = C_PACKAGE("0603")
+C_DIELECTRIC = enum("C0G", "NP0", "X5R", "X7R", "X7S", "X7T", "Y5V", "Z5U")
+C_FOOTPRINTS = _fp_map(C_PACKAGE, "Capacitor_SMD", "C")
+C_ESL = _zip_dict(_C_KEYS, ("80p", "150p", "350p", "500p", "700p", "1n", "1n", "1.5n", "1.5n", "2n", "2n", "2.5n"))
+C_ESR = _zip_dict(_C_KEYS, ("50m", "30m", "10m", "5m", "3m", "2m", "2m", "1.5m", "1.5m", "1m", "1m", "1m"))
+
+LED_PACKAGE = enum("0201", "0402", "0603", "0805", "1206", "1210", "2010", "2512", "1812")
+_LED_INFO = {
+    "red": ("Red", "Red", "1e-16"),
+    "green": ("Green", "Green", "1e-18"),
+    "blue": ("Blue", "Blue", "1e-20"),
+    "yellow": ("Yellow", "Yellow", "1e-17"),
+    "yellow-green": ("Green", "YellowGreen", "5e-18"),
+    "white": ("White", "White", "1e-20"),
+    "amber": ("Amber", "Amber", "5e-18"),
+    "orange": ("Orange", "Orange", "1e-17"),
+    "pink": ("Pink", "Pink", "1e-19"),
+    "uv": ("UV", "UV", "1e-21"),
+    "other": ("", "Other", "1e-17"),
+}
+LED_COLOR = enum(*_LED_INFO.keys())
+LED_FOOTPRINTS = _fp_map(LED_PACKAGE, "LED_SMD", "LED")
+
+DIODE_FOOTPRINTS = {
+    k: "../kicad-footprints/Diode_SMD.pretty/D_" + v + ".kicad_mod"
+    for k, v in {
+        "DO-219AB": "SMF",
+        "DO-214AC": "SMA",
+        "DO-214AA": "SMB",
+        "DO-214AB": "SMC",
+        "SOD-123FL": "SOD-123F",
+        "SOD-123": "SOD-123",
+        "SOD-323": "SOD-323",
+        "SOD-523": "SOD-523",
+        "SOD-882": "SOD-882",
+    }.items()
+}
+
+L_FOOTPRINTS = _fp_map(R_PACKAGE, "Inductor_SMD", "L")
+L_RDC = _zip_dict(_R_KEYS, ("2", "800m", "300m", "150m", "80m", "60m", "40m", "30m"))
+L_CP_STEPS = ((1e-8, "100f"), (1e-7, "300f"), (1e-6, "1p"), (1e-5, "3p"), (1e-4, "10p"), (1e-3, "30p"))
+
+FB_DEFAULT_IMPEDANCE = Impedance("220Ohm")
+FB_DEFAULT_FREQUENCY = Frequency("100MHz")
+
+
+def _part_cfg():
+    mpn = config("mpn", str, optional=True, help="Manufacturer Part Number")
+    manufacturer = config("manufacturer", str, optional=True, help="Manufacturer")
+    return builtin.Part(mpn=mpn, manufacturer=manufacturer) if mpn and manufacturer else None
+
+
+def _opt_props(base, **extra):
+    for k, v in extra.items():
+        if v:
+            base[k] = v
+    return base
+
+
+def _dev_sym(name):
+    return Symbol("../kicad-symbols/Device.kicad_symdir/" + name + ".kicad_sym")
+
+
+def inductor_cp(value):
+    for limit, cp_val in L_CP_STEPS:
+        if value.value <= limit:
+            return cp_val
+    return "100p"
+
+
+def fb_spice_args(impedance, frequency, dcr):
+    rdc = dcr or "300m"
+    if impedance <= 0 or frequency <= 0:
+        return {"RDC": rdc, "L": "0", "RAC": impedance, "CP": "0"}
+    omega = 6.28318530717958 * frequency
+    return {"RDC": rdc, "L": impedance / omega, "RAC": impedance, "CP": 1.0 / (omega * impedance)}
+
+
+def make_resistor():
+    package = config("package", R_PACKAGE, default=R_DEFAULT_PACKAGE)
+    value = config("value", Resistance)
+    part = _part_cfg()
+    config("mount", SMD_MOUNT, default=SMD, optional=True, help="Mounting type")
+    voltage = config("voltage", Voltage, optional=True, help="Maximum operating voltage")
+    power = config("power", Power, optional=True, help="Maximum power dissipation")
+    esl = config("esl", Inductance, optional=True, help="Parasitic series inductance (default: 0.5nH)")
+    cp = config("cp", Capacitance, optional=True, help="Parasitic parallel capacitance (default: 0.05pF)")
+    use_us_symbol = config("use_us_symbol", bool, default=False, optional=True, help="Use US symbol")
+    skip_bom = config("skip_bom", bool, default=False, help="Skip the BOM generation")
+
+    properties = _opt_props(
+        {"value": format_value(value, voltage, power), "package": package, "resistance": value},
+        voltage=voltage,
+        power=power,
+    )
+    P1 = io("P1", Net)
+    P2 = io("P2", Net)
+    if package not in R_FOOTPRINTS:
+        error("Invalid package: " + str(package))
+
+    Component(
+        name="R",
+        part=part,
+        symbol=_dev_sym("R_Small_US" if use_us_symbol else "R_Small"),
+        footprint=File(R_FOOTPRINTS[package]),
+        prefix="R",
+        pins={"1": P1, "2": P2},
+        spice_model=SpiceModel(
+            "spice/Resistor.lib",
+            "R",
+            nets=[P1, P2],
+            args={
+                "RVAL": value,
+                "ESL": esl or R_ESL.get(package.value, "500p"),
+                "CP": cp or R_CP.get(package.value, "50f"),
+            },
+        ),
+        properties=properties,
+        type="resistor",
+        skip_bom=skip_bom,
+    )
+
+
+def make_capacitor():
+    package = config("package", C_PACKAGE, default=C_DEFAULT_PACKAGE)
+    value = config("value", Capacitance)
+    part = _part_cfg()
+    mount = config("mount", SMD_MOUNT, default=SMD, optional=True, help="Mounting type")
+    voltage = config("voltage", Voltage, optional=True, help="Maximum operating voltage")
+    dielectric = config("dielectric", C_DIELECTRIC, optional=True, help="Dielectric material type")
+    esr = config("esr", Resistance, optional=True, help="Equivalent series resistance")
+    esl = config("esl", Inductance, optional=True, help="Equivalent series inductance")
+    config("t_max", Temperature, optional=True, help="Maximum operating temperature")
+    config("t_min", Temperature, optional=True, help="Minimum operating temperature")
+    skip_bom = config("skip_bom", bool, default=False, help="Skip the BOM generation")
+
+    P1 = io("P1", Net)
+    P2 = io("P2", Net)
+    net_voltage_diff = P1.voltage.diff(P2.voltage) if P1.voltage and P2.voltage else None
+    default_voltage = capacitor_voltage_rating(Voltage(net_voltage_diff * 1.5)) if net_voltage_diff != None else None
+    if voltage and net_voltage_diff != None and voltage < net_voltage_diff:
+        warn(
+            f"Capacitor voltage rating ({voltage}) should be >= net voltage difference ({net_voltage_diff})",
+            kind="capacitor.voltage_rating",
+        )
+
+    effective_voltage = voltage if voltage else default_voltage
+    properties = _opt_props(
+        {"value": format_value(value, effective_voltage, dielectric, esr), "package": package, "capacitance": value},
+        voltage=effective_voltage,
+        dielectric=dielectric,
+        esr=esr,
+    )
+    if mount != SMD or package not in C_FOOTPRINTS:
+        error("Invalid footprint: " + str(mount) + " " + str(package))
+
+    Component(
+        name="C",
+        part=part,
+        prefix="C",
+        symbol=_dev_sym("C_Small"),
+        footprint=File(C_FOOTPRINTS[package]),
+        properties=properties,
+        type="capacitor",
+        pins={"1": P1, "2": P2},
+        spice_model=SpiceModel(
+            "spice/Capacitor.lib",
+            "C",
+            nets=[P1, P2],
+            args={
+                "CVAL": value,
+                "ESR": esr or C_ESR.get(package.value, "50m"),
+                "ESL": esl or C_ESL.get(package.value, "500p"),
+            },
+        ),
+        skip_bom=skip_bom,
+    )
+
+
+def make_led():
+    package = config("package", LED_PACKAGE)
+    color = config("color", LED_COLOR)
+    part = _part_cfg()
+    config("mount", SMD_MOUNT, default=SMD, optional=True, help="Mounting type")
+    forward_voltage = config("forward_voltage", Voltage, optional=True, help="Forward voltage drop")
+    forward_current = config("forward_current", Current, optional=True, help="Typical forward current")
+
+    properties = _opt_props(
+        {"value": format_value("LED", color.value.upper(), forward_voltage), "package": package, "color": color},
+        forward_voltage=forward_voltage,
+        forward_current=forward_current,
+    )
+    A = io("A", Net)
+    K = io("K", Net)
+    if package not in LED_FOOTPRINTS:
+        error("Invalid package: " + str(package))
+
+    sym_sfx, subckt_sfx, led_is = _LED_INFO[color.value]
+    Component(
+        name="LED",
+        part=part,
+        symbol=Symbol(
+            library="../kicad-symbols/Device.kicad_symdir/LED_Small_Filled.kicad_sym",
+            name="LED_Small_Filled_" + sym_sfx if sym_sfx else "LED_Small_Filled",
+        ),
+        footprint=File(LED_FOOTPRINTS[package]),
+        prefix="D",
+        spice_model=SpiceModel(
+            "spice/Led.lib",
+            "LED_" + subckt_sfx,
+            nets=[A, K],
+            args={"IS": led_is, "N": "2.0", "RS": "1", "CJO": "10p"},
+        ),
+        pins={"K": K, "A": A},
+        properties=properties,
+        type="led",
+    )
+
+
+def make_inductor():
+    package = config("package", R_PACKAGE)
+    value = config("value", Inductance)
+    part = _part_cfg()
+    config("mount", SMD_MOUNT, default=SMD, optional=True, help="Mounting type")
+    current = config("current", Current, optional=True, help="Maximum rated current")
+    dcr = config("dcr", Resistance, optional=True, help="DC resistance")
+
+    properties = _opt_props(
+        {"value": format_value(value, current), "package": package, "inductance": value},
+        current=current,
+        dcr=dcr,
+    )
+    P1 = io("P1", Net)
+    P2 = io("P2", Net)
+    if package not in L_FOOTPRINTS:
+        error("Invalid package: " + str(package))
+
+    Component(
+        name="L",
+        part=part,
+        symbol=_dev_sym("L_Small"),
+        footprint=File(L_FOOTPRINTS[package]),
+        prefix="L",
+        pins={"1": P1, "2": P2},
+        spice_model=SpiceModel(
+            "spice/Inductor.lib",
+            "L",
+            nets=[P1, P2],
+            args={"LVAL": value, "RDC": dcr or L_RDC.get(package.value, "300m"), "CP": inductor_cp(value)},
+        ),
+        properties=properties,
+        type="inductor",
+    )
+
+
+def make_ferrite_bead():
+    package = config("package", R_PACKAGE)
+    dcr = config("dcr", Resistance, optional=True, help="DC resistance")
+    impedance = config(
+        "value", Impedance, default=FB_DEFAULT_IMPEDANCE, optional=True, help="Impedance at rated frequency"
+    )
+    frequency = config(
+        "frequency", Frequency, default=FB_DEFAULT_FREQUENCY, optional=True, help="Rated frequency for impedance spec"
+    )
+    part = _part_cfg()
+    config("mount", SMD_MOUNT, default=SMD, optional=True, help="Mounting type")
+    current = config("current", Current, optional=True, help="Maximum rated current")
+    if not impedance:
+        error("FerriteBead requires 'value' to be specified")
+
+    properties = _opt_props(
+        {"value": format_value(impedance, current, frequency), "package": package, "impedance": impedance},
+        dcr=dcr,
+        frequency=frequency,
+        current=current,
+    )
+    P1 = io("P1", Net)
+    P2 = io("P2", Net)
+    if package not in R_FOOTPRINTS:
+        error("Invalid package: " + str(package))
+
+    Component(
+        name="FB",
+        part=part,
+        symbol=_dev_sym("FerriteBead_Small"),
+        footprint=File(R_FOOTPRINTS[package]),
+        prefix="FB",
+        pins={"1": P1, "2": P2},
+        spice_model=SpiceModel(
+            "spice/FerriteBead.lib", "FB", nets=[P1, P2], args=fb_spice_args(impedance, frequency, dcr)
+        ),
+        properties=properties,
+        type="ferrite_bead",
+    )
