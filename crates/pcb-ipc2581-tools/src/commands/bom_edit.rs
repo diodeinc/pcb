@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use ipc2581::types::MoistureSensitivity;
 use serde::Deserialize;
 use uuid::Uuid;
 
@@ -14,6 +15,14 @@ const SUPPLIER_PART_NUMBER: &str = "SelectedSupplierPartNumber";
 const PART_IDENTITY_DEFINITION_SOURCE: &str = "urn:diode:ipc2581:part-identity:v1";
 const EXTERNAL_PART_IDENTIFIER: &str = "ExternalPartIdentifier";
 const MANUFACTURER_PART_NUMBER_ALIAS: &str = "ManufacturerPartNumberAlias";
+const DIGIKEY_DEFINITION_SOURCE: &str = "urn:diode:ipc2581:digikey:v1";
+
+#[derive(Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DigiKeyAttributes {
+    characteristics: Vec<(String, String)>,
+    moisture_sensitivity: Option<String>,
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -30,6 +39,7 @@ struct Selection {
     external_part_identifier: Option<String>,
     #[serde(default)]
     mpn_aliases: Vec<String>,
+    digi_key: Option<DigiKeyAttributes>,
 }
 
 impl Selection {
@@ -43,6 +53,7 @@ impl Selection {
             && self.external_part_library_mpn == other.external_part_library_mpn
             && self.external_part_identifier == other.external_part_identifier
             && self.mpn_aliases == other.mpn_aliases
+            && self.digi_key == other.digi_key
     }
 }
 
@@ -54,11 +65,12 @@ struct ResolvedSelection<'a> {
 }
 
 #[derive(Debug)]
-struct BomHydration {
+struct BomHydration<'a> {
     oem_design_number: String,
     supplier: Option<(String, String)>,
     external_part_identifier: Option<String>,
     mpn_aliases: Vec<String>,
+    digi_key: Option<&'a DigiKeyAttributes>,
 }
 
 #[derive(Debug, Default)]
@@ -460,12 +472,12 @@ fn create_vmpn(
     }
 }
 
-fn apply_selection(
+fn apply_selection<'a>(
     avl: &mut ipc2581::types::Avl,
     interner: &mut ipc2581::Interner,
     enterprise_registry: &mut EnterpriseRegistry,
-    resolved: &ResolvedSelection<'_>,
-) -> Result<BomHydration> {
+    resolved: &ResolvedSelection<'a>,
+) -> Result<BomHydration<'a>> {
     let selection = resolved.selection;
     let manufacturer_enterprise_id = enterprise_registry
         .get_or_create_manufacturer_id(selection.manufacturer_id, &selection.manufacturer)?;
@@ -536,12 +548,25 @@ fn apply_selection(
         .external_part_library_mpn
         .as_deref()
         .map(|value| interner.intern(value));
+    if let Some(msl) = selection
+        .digi_key
+        .as_ref()
+        .and_then(|attributes| attributes.moisture_sensitivity.as_deref())
+    {
+        let floor_life = MoistureSensitivity::from_ipc(msl)?;
+        for mpn in &mut selected_vmpn.mpns {
+            if interner.resolve(mpn.name) == selection.mpn {
+                mpn.moisture_sensitivity = Some(floor_life);
+            }
+        }
+    }
 
     Ok(BomHydration {
         oem_design_number: resolved.oem_design_number.clone(),
         supplier,
         external_part_identifier: selection.external_part_identifier.clone(),
         mpn_aliases: selection.mpn_aliases.clone(),
+        digi_key: selection.digi_key.as_ref(),
     })
 }
 
@@ -550,7 +575,7 @@ fn write_avl(
     avl: ipc2581::types::Avl,
     interner: &ipc2581::Interner,
     enterprise_registry: &EnterpriseRegistry,
-    bom_hydrations: &[BomHydration],
+    bom_hydrations: &[BomHydration<'_>],
     output: &Path,
     history_comment: &str,
 ) -> Result<()> {
@@ -691,7 +716,7 @@ fn enterprise_edits(
 
 fn bom_hydration_edits(
     doc: &ipc2581::edit::Doc,
-    bom_hydrations: &[BomHydration],
+    bom_hydrations: &[BomHydration<'_>],
 ) -> Result<Vec<ipc2581::edit::Edit>> {
     let mut edits = Vec::new();
     // One pass over the document: a lookup per hydration rescans every element.
@@ -741,7 +766,9 @@ fn bom_hydration_edits(
                     doc.attr(textual, "textualCharacteristicName"),
                     Some(EXTERNAL_PART_IDENTIFIER | MANUFACTURER_PART_NUMBER_ALIAS)
                 );
-            if is_diode_offer || is_diode_part_identity {
+            let is_digikey =
+                doc.attr(textual, "definitionSource") == Some(DIGIKEY_DEFINITION_SOURCE);
+            if is_diode_offer || is_diode_part_identity || is_digikey {
                 edits.push(doc.delete(textual));
             }
         }
@@ -786,6 +813,21 @@ fn bom_hydration_edits(
                         ("definitionSource", PART_IDENTITY_DEFINITION_SOURCE),
                         ("textualCharacteristicName", MANUFACTURER_PART_NUMBER_ALIAS),
                         ("textualCharacteristicValue", alias.as_str()),
+                    ],
+                );
+            }
+            edits.push(doc.append_inside(characteristics, writer.into_string()));
+        }
+
+        if let Some(attributes) = hydration.digi_key {
+            let mut writer = ipc2581::XmlWriter::new();
+            for (name, value) in &attributes.characteristics {
+                writer.empty_element(
+                    "Textual",
+                    &[
+                        ("definitionSource", DIGIKEY_DEFINITION_SOURCE),
+                        ("textualCharacteristicName", name.as_str()),
+                        ("textualCharacteristicValue", value.as_str()),
                     ],
                 );
             }
@@ -849,6 +891,7 @@ mod tests {
             external_part_library_mpn: None,
             external_part_identifier: None,
             mpn_aliases: Vec::new(),
+            digi_key: None,
         }
     }
 
@@ -996,6 +1039,25 @@ mod tests {
         assert_eq!(doc.attr(selected_vmpn, "evplVendor"), Some("Cofactr & Co"));
         assert_eq!(doc.attr(selected_vmpn, "evplMpn"), Some("COFACTR-MPN<&\""));
         assert_eq!(doc.attr(selected_vmpn, "chosen"), Some("true"));
+        assert_eq!(
+            doc.attr(
+                doc.child(selected_vmpn, "AvlMpn").unwrap(),
+                "moistureSensitivity"
+            ),
+            Some("168_HOURS")
+        );
+        let digikey_textuals: Vec<_> = doc
+            .find_all("Textual")
+            .into_iter()
+            .filter(|&node| doc.attr(node, "definitionSource") == Some(DIGIKEY_DEFINITION_SOURCE))
+            .map(|node| {
+                (
+                    doc.attr(node, "textualCharacteristicName").unwrap(),
+                    doc.attr(node, "textualCharacteristicValue").unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(digikey_textuals, [("SelectedPackaging", "Tape & Reel")]);
         let existing_avl_item =
             unique_node_by_attr(&doc, "AvlItem", "OEMDesignNumber", "EXISTING_PART").unwrap();
         assert_eq!(
@@ -1162,7 +1224,7 @@ mod tests {
         std::fs::write(
             &selections,
             r#"[
-  {"path":"Power.R1","manufacturerId":"550E8400E29B41D4A716446655440000","manufacturer":"New & <Manufacturer>","mpn":"MPN<&\"","distributor":"Digi-Key & Partners","distributorPartId":"SKU<&\"","externalPartLibrary":"Cofactr & Co","externalPartLibraryMpn":"COFACTR-MPN<&\"","externalPartIdentifier":"cofactr:CPID<&\"","mpnAliases":["MPN-ALIAS<&\"","Second-Alias"]},
+  {"path":"Power.R1","manufacturerId":"550E8400E29B41D4A716446655440000","manufacturer":"New & <Manufacturer>","mpn":"MPN<&\"","distributor":"Digi-Key & Partners","distributorPartId":"SKU<&\"","externalPartLibrary":"Cofactr & Co","externalPartLibraryMpn":"COFACTR-MPN<&\"","externalPartIdentifier":"cofactr:CPID<&\"","mpnAliases":["MPN-ALIAS<&\"","Second-Alias"],"digiKey":{"characteristics":[["SelectedPackaging","Tape & Reel"]],"moistureSensitivity":"168_HOURS"}},
   {"path":"Power.C1","manufacturerId":"AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE","manufacturer":"New Manufacturer","mpn":"NEW-MPN","distributor":"New Distributor","distributorPartId":"NEW-SKU"}
 ]"#,
         )
@@ -1199,6 +1261,9 @@ mod tests {
             .unwrap();
         assert_eq!(cleared_doc.attr(selected_vmpn, "evplVendor"), None);
         assert_eq!(cleared_doc.attr(selected_vmpn, "evplMpn"), None);
+        assert!(cleared_doc.find_all("Textual").into_iter().all(|node| {
+            cleared_doc.attr(node, "definitionSource") != Some(DIGIKEY_DEFINITION_SOURCE)
+        }));
         let identity_textuals = cleared_doc
             .find_all("Textual")
             .into_iter()
