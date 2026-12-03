@@ -110,6 +110,12 @@ struct RimTile {
     /// The wall strokes `union` was built from, as width, start and end.
     strokes: Option<Vec<(i64, Point, Point)>>,
     union: Option<ContourSet>,
+    /// Slivers whole inside the window, which only its strokes decide.
+    local_slivers: usize,
+    /// A point and the extent of each thin open part reaching the window's
+    /// edge: its void depends on strokes beyond the window, so it grows
+    /// again on every refresh.
+    seeds: Vec<(Point, BBox)>,
     slivers: Vec<Vec<[f64; 2]>>,
 }
 
@@ -128,8 +134,16 @@ impl RimTile {
             .filter(|edge| edge.bbox(0.5 * edge.width_mm()).intersects(self.window))
             .map(|edge| (edge.width_um, edge.start, edge.end))
             .collect::<Vec<_>>();
+        let judge = Judge {
+            core: self.core,
+            usable,
+            pitch,
+            min_void_inradius,
+            resolution,
+        };
         if self.strokes.as_ref() == Some(&strokes) {
-            return Ok(());
+            self.slivers.truncate(self.local_slivers);
+            return self.judge_seeds(rim_edges, &judge);
         }
         let mut by_width: BTreeMap<i64, Vec<(Point, Point)>> = BTreeMap::new();
         for &(width_um, start, end) in &strokes {
@@ -145,6 +159,8 @@ impl RimTile {
         }
         self.strokes = Some(strokes);
         self.slivers.clear();
+        self.seeds.clear();
+        self.local_slivers = 0;
         self.union = None;
         if outlines.is_empty() {
             return Ok(());
@@ -152,13 +168,6 @@ impl RimTile {
         // Stroke outlines all wind counter-clockwise and the band's holes
         // against its outer rings, so filling nonzero unites them in one pass.
         let union = ContourSet::from_contours(&outlines, FillRule::NonZero, resolution.strict())?;
-        let judge = Judge {
-            core: self.core,
-            usable,
-            pitch,
-            min_void_inradius,
-            resolution,
-        };
         // Holes inside the window are whole there.
         for ring in union.rings() {
             if ring_signed_area(ring) < 0.0
@@ -199,17 +208,30 @@ impl RimTile {
             if !single.disk_erode(min_void_inradius)?.is_empty() {
                 continue;
             }
-            let Some(seed) = interior_point(piece) else {
-                continue;
-            };
-            if let Some(whole) = self.grow_hole(seed, piece_bbox, rim_edges, resolution)?
+            if let Some(seed) = interior_point(piece) {
+                self.seeds.push((seed, piece_bbox));
+            }
+        }
+        self.local_slivers = self.slivers.len();
+        self.judge_seeds(rim_edges, &judge)?;
+        self.union = Some(union);
+        Ok(())
+    }
+
+    /// Grow each seed's void and keep those that are slivers.
+    fn judge_seeds(
+        &mut self,
+        rim_edges: &[ClippedEdge],
+        judge: &Judge<'_>,
+    ) -> Result<(), AccuracyError> {
+        for (seed, reach) in self.seeds.clone() {
+            if let Some(whole) = self.grow_hole(seed, reach, rim_edges, judge.resolution)?
                 && !self.slivers.contains(&whole)
                 && judge.is_sliver(&whole)?
             {
                 self.slivers.push(whole);
             }
         }
-        self.union = Some(union);
         Ok(())
     }
 
@@ -868,6 +890,8 @@ impl<'a> WebBuilder<'a> {
                 band: band.clone(),
                 strokes: None,
                 union: None,
+                local_slivers: 0,
+                seeds: Vec::new(),
                 slivers: Vec::new(),
             })
             .collect())
@@ -2014,7 +2038,8 @@ mod tests {
 
     /// A narrow channel longer than a tile's margin, crossing the seam
     /// between two tiles, leaves both windows; it is still found, once, by
-    /// the tile whose core holds its centre.
+    /// the tile whose core holds its centre, and lost again once a wall
+    /// beyond that tile's window opens it.
     #[test]
     fn sliver_crossing_a_tile_seam_is_found_once() {
         let usable = rect(0.0, 0.0, 24.0, 12.0);
@@ -2038,7 +2063,7 @@ mod tests {
         let walls = (0..4)
             .map(|i| wall(corners[i], corners[(i + 1) % 4]))
             .collect::<Vec<_>>();
-        let slivers = [(0.0, 12.0), (12.0, 24.0)].map(|(x0, x1)| {
+        let tiles = [(0.0, 12.0), (12.0, 24.0)].map(|(x0, x1)| {
             let core = BBox::new(Point::new(x0, 0.0), Point::new(x1, 12.0));
             let mut tile = RimTile {
                 core,
@@ -2047,6 +2072,8 @@ mod tests {
                 band: std::sync::Arc::new(None),
                 strokes: None,
                 union: None,
+                local_slivers: 0,
+                seeds: Vec::new(),
                 slivers: Vec::new(),
             };
             tile.refresh(
@@ -2057,12 +2084,30 @@ mod tests {
                 usable.resolution,
             )
             .unwrap();
-            tile.slivers
+            tile
         });
-        assert_eq!(slivers[0].len(), 1, "left tile: {:?}", slivers[0]);
-        assert!(slivers[1].is_empty(), "right tile: {:?}", slivers[1]);
-        let bbox = ring_bbox(&slivers[0][0]);
+        let [mut left, right] = tiles;
+        assert_eq!(left.slivers.len(), 1, "left tile: {:?}", left.slivers);
+        assert!(right.slivers.is_empty(), "right tile: {:?}", right.slivers);
+        let bbox = ring_bbox(&left.slivers[0]);
         assert!(bbox.min.x < 7.5 && bbox.max.x > 15.5, "{bbox:?}");
+
+        // The closing wall at x = 16 lies beyond the left window.
+        let opened = walls
+            .iter()
+            .copied()
+            .filter(|wall| wall.start.x != 16.0 || wall.end.x != 16.0)
+            .collect::<Vec<_>>();
+        assert_eq!(opened.len(), 3);
+        left.refresh(
+            &opened,
+            &usable,
+            V1.pitch_mm,
+            V1.minimum_partial_void_inradius_mm(),
+            usable.resolution,
+        )
+        .unwrap();
+        assert!(left.slivers.is_empty(), "stale: {:?}", left.slivers);
     }
 
     /// The closed-form copper of a walled cell matches the measured union of
