@@ -1109,8 +1109,9 @@ impl<'a> WebBuilder<'a> {
         // clipped end near the rim close, or fail to close, a thin cusp
         // against it at a contact too fine for the united rim to resolve:
         // strokes overlapping by less than both caps' chord sag still part
-        // there. Caps touching at lattice corners, where a wall as wide as a
-        // cell edge is missing between them, are the lattice's own and stay.
+        // there. Caps meeting under the rim leave no pocket, and caps
+        // touching at lattice corners, where a wall as wide as a cell edge
+        // is missing between them, are the lattice's own; both stay.
         const TOUCH_MM: f64 = 0.003;
         let max_overlap = 2.0 * STROKE_ACCURACY.max_error_mm();
         let near_rim = 2.0 * self.profile.minimum_partial_void_inradius_mm();
@@ -1149,6 +1150,7 @@ impl<'a> WebBuilder<'a> {
                         if gap < TOUCH_MM
                             && gap > -max_overlap
                             && (clipped_end(a) || clipped_end(c))
+                            && !rim_line.covers(contact)
                             && rim_line.near(contact, near_rim)
                         {
                             wedges.push(vec![[contact.x, contact.y]]);
