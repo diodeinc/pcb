@@ -2,6 +2,7 @@
 //! classification, per-site activation radii, and the rounded-hex template.
 
 use crate::geom::{AccuracyError, Resolution};
+use rayon::prelude::*;
 use std::f64::consts::PI;
 
 use super::{
@@ -134,7 +135,9 @@ impl LatticeCandidates {
             minimum_disk_centers(radius, profile)
         })?
         .intersection(&candidates.disk_center_region)?;
+        // Levels clip independently, so they clip side by side.
         candidates.edge_area_by_level_mm2 = (0..profile.void_area_levels)
+            .into_par_iter()
             .map(|level| {
                 let radius = profile.void_area_level(level).sqrt();
                 Ok(clipped_partial_voids(
@@ -146,7 +149,9 @@ impl LatticeCandidates {
                 )?
                 .area())
             })
-            .collect::<Result<_, AccuracyError>>()?;
+            .collect::<Vec<Result<_, AccuracyError>>>()
+            .into_iter()
+            .collect::<Result<_, _>>()?;
         Ok(candidates)
     }
 
@@ -208,9 +213,10 @@ fn minimum_partial_candidates(
         let trials = uniform_candidates(centers, radius);
         accepted_candidate_mask(disk_center_region, &trials, depths_mm, profile)
     };
-    let mut bounds = accepted_at(min_radius)?
+    let (at_min, at_max) = rayon::join(|| accepted_at(min_radius), || accepted_at(max_radius));
+    let mut bounds = at_min?
         .into_iter()
-        .zip(accepted_at(max_radius)?)
+        .zip(at_max?)
         .map(|(at_min, at_max)| match (at_min, at_max) {
             (true, _) => Some((min_radius, min_radius)),
             (false, true) => Some((min_radius, max_radius)),

@@ -1041,23 +1041,31 @@ fn validate_spatial_request(
             layer.stack_weight_mm2.is_finite(),
             "stack weights must be finite",
         )?;
-        // Containment through the density domain implies containment by the
-        // panel region, so the safe region and fixed copper need no separate
-        // panel-region check.
         if !certified.iter().any(|(domain, safe_region)| {
             domain.rings == layer.density_domain.rings
                 && safe_region.rings == layer.safe_region.rings
         }) {
-            ensure(
-                contains(request.panel_region, layer.density_domain)?,
-                "density domain must be contained by the panel region",
-            )?;
-            ensure(
-                contains(layer.density_domain, layer.safe_region)?,
-                "safe region must be contained by the density domain",
-            )?;
             certified.push((layer.density_domain, layer.safe_region));
         }
+    }
+    // Containment through the density domain implies containment by the
+    // panel region, so the safe region and fixed copper need no separate
+    // panel-region check. Each distinct pair checks on its own thread; the
+    // first failure in layer order is the one reported.
+    for checks in map_layers(&certified, |(domain, safe_region)| {
+        (
+            contains(request.panel_region, domain),
+            contains(domain, safe_region),
+        )
+    }) {
+        ensure(
+            checks.0?,
+            "density domain must be contained by the panel region",
+        )?;
+        ensure(
+            checks.1?,
+            "safe region must be contained by the density domain",
+        )?;
     }
     // What is left weighs each layer's whole fixed copper against its own
     // regions, which no other layer shares, so the layers check side by side.
