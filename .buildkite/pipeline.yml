@@ -234,12 +234,8 @@ steps:
       # Ruff and ty are native tools pinned by flake.lock; uv owns the test environment.
       uv sync --locked --no-default-groups --group test
       ty check
-      ruff check crates/pcb-layout/src/scripts
-      ruff format --check crates/pcb-layout/src/scripts
 
-      # Pure Python coverage; native pcbnew tests remain in the KiCad-equipped jobs.
-      uv run --no-sync pytest bin/tests crates/pcb-layout/src/scripts/lens/tests \
-        --junitxml=target/pytest/junit.xml
+      uv run --no-sync pytest bin/tests --junitxml=target/pytest/junit.xml
     artifact_paths: target/pytest/junit.xml
 
   - label: ":python: Python checks"

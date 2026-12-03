@@ -4,115 +4,136 @@
 controls circuit metadata and hierarchy. The KiCad file retains user-authored
 placement, routing, zones, and graphics.
 
+Sync edits the text of the `.kicad_pcb` file, in the KiCad 10 format. It does
+not use KiCad's Python API, and a sync of a KiCad 10 board with library
+footprints and module layouts from KiCad 9 or 10 does not run KiCad at all.
+It runs `kicad-cli`, on a temporary copy, in four cases:
+
+- A sync places or replaces a library footprint that it cannot read as KiCad
+  10 saves it: one that neither KiCad 9 or 10 nor their footprint generator
+  wrote, or one from KiCad 9 that has a zone. One run saves all of them.
+- A new instance of a module takes its layout from a board that an older
+  KiCad than 9 saved, or from a KiCad 9 board with an item whose KiCad 10
+  form sync does not know. One save upgrades each such layout.
+- The board itself was saved by an older KiCad. One save upgrades it.
+- The board's text names a font that the board does not embed yet. One save
+  embeds it. A font that KiCad did not find stays a warning and is not tried
+  again.
+
+`sync::footprint::as_saved` holds what KiCad 10 corrects when it loads a
+footprint file and what it writes differently from KiCad 9, and
+`sync::fragment::from_kicad_9` the same for the nets, tracks, vias and zones
+of a module layout.
+
 ## Synchronization model
 
-The synchronizer separates each board into two data sets:
+The board file holds two kinds of data:
 
-- **View** contains source-controlled data derived from the netlist, including
-  references, values, footprints, group membership, nets, and connections.
-- **Complement** contains destination-controlled data extracted from the KiCad
-  board, including placement, orientation, layers, locks, routing, zones, and
-  graphics.
-
-Synchronization derives a new view, adapts the existing complement to its
-structure, and joins them:
+- The **view** is everything the netlist owns: which footprints and groups
+  exist, and each footprint's footprint ID, reference, value, fields, DNP and
+  BOM flags, and pad nets. `sync::view::get` derives it from the schematic.
+- The **complement** is everything else, which belongs to the designer:
+  placement, orientation, side, locks, text presentation, routing, zones, and
+  graphics. It stays in the file and is never rewritten.
 
 ```text
-sync(source, destination) =
-    join(get(source), adapt(get(source), extract(destination)))
+schematic --get--> View --+
+                          +--plan--> [Op] --render--> board text
+board text --extract--> Board --+
 ```
 
-This model enforces four invariants:
+`plan` is a pure function from the view and the parsed board to a list of
+operations. `render` turns each operation into an edit of the span of the node
+it changes, or an insertion where KiCad would save a new item. Everything else
+passes through byte for byte. This gives the invariants:
 
-1. The synchronized metadata matches the current netlist.
-2. Existing user placement and routing remain unchanged when their entities
-   still exist.
-3. Running synchronization twice produces the same result as running it once.
-4. The resulting entities match the new netlist exactly.
+1. After a sync, the board matches the netlist.
+2. Placement and routing of entities that still exist are unchanged.
+3. A board that is in sync has an empty plan and is not written.
+4. The same inputs produce the same bytes, on every machine.
+5. A sync that cannot finish fails while planning, before the board is written.
+6. KiCad saves a synced board back unchanged.
+
+`generate_layout_in` reads the board once, applies `moved()` renames, implicit
+net renames, the sync, and the board configuration (title block, stackup, design
+rules) to the text in memory, and writes the file once, atomically.
 
 ## Identity and authority
 
 | Entity | Identity | Netlist controls | KiCad controls |
 |---|---|---|---|
-| Footprint | Hierarchical path and footprint ID | Reference, value, footprint ID, DNP state, fields | Position, orientation, layer, lock state, footprint and pad UUIDs |
-| Group | Hierarchical path | Name and membership | Existing routing and graphics |
-| Net | Name | Name and pad connections | Existing routed items associated with the name |
+| Footprint | Hierarchical path | Footprint ID, reference, value, DNP state, fields, pad nets | Position, orientation, layer, lock state, UUIDs, text presentation |
+| Group | Hierarchical path | Name and membership of footprints and child groups | Routing and graphics in the group |
+| Net | Name | Name and pad connections | Routed items on the net |
 
-A footprint ID change is a removal followed by an addition. The new footprint
-is created in the placement of the footprint it replaces and takes over its
-UUID and the UUIDs of its pads, matched by pad number, so KiCad DRC exclusions
-keep referring to the same items.
+A footprint whose footprint ID changes is replaced in place. The new footprint
+takes the placement, lock, fields, and UUID of the old one, and its pads take
+the UUIDs of the old pads with the same number, nearest first, so KiCad DRC
+exclusions keep referring to the same items.
 
-By default, a footprint with the same hierarchical path and footprint ID keeps
-its existing KiCad geometry. Run `pcb layout <FILE> --sync-footprints` to reload
-all managed footprints from their source libraries through the same
-replacement, preserving board placement, routing, and UUIDs. All replacements
-are loaded before lens mutations begin, so a missing source footprint cannot
-leave a partially refreshed board.
+A footprint with an unchanged footprint ID keeps its board copy. Run
+`pcb layout <FILE> --sync-footprints` to replace every managed footprint that
+differs from its library definition.
 
-## Synchronization process
+A board stores one embedded file, such as a 3D model, per file name. New and
+replaced footprints bring their library's files. Sync refuses a replacement that
+would change a file another footprint on the board keeps using.
 
-The synchronizer applies a changeset in this order:
+New UUIDs are derived from hierarchical paths, so they do not depend on when or
+where the sync runs.
 
-1. Remove obsolete groups and footprints.
-2. Create new footprints and groups.
-3. Update source-controlled footprint metadata.
-4. Rebuild group membership.
-5. Assign pads to nets.
-6. Place new entities.
-7. Copy routing and graphics from reusable layout fragments.
+## Operations
 
-The log records the extracted state, planned changeset, and applied operations.
-Use those records to diagnose lost identity, ignored fragments, or unexpected
-placement.
+`layout.log` lists the operations of the last sync, one per line:
 
-## Layout fragments
+| Operation | Meaning |
+|---|---|
+| `GR_REMOVE`, `FP_REMOVE` | A group or footprint the netlist no longer has |
+| `FP_REPLACE` | A footprint replaced by its library definition |
+| `FP_ADD` | A new footprint, with its pose and how it was placed |
+| `LAYOUT_COPY` | Routing, zones, and graphics copied from a module layout |
+| `FILE_EMBED` | An embedded file added to or replaced on the board |
+| `GR_ADD`, `GR_MEMBERS` | A new group, or a change of membership |
+| `FP_SET`, `FP_FLAGS` | A field or flag of a footprint that stays |
+| `PAD_NET`, `PAD_PINTYPE` | The net or pin type of a pad |
 
-A newly added group with `layout_path` can load placement, routing, zones, and
-graphics from a reusable KiCad fragment only when all its direct member
-footprints are newly added in that sync, not replacements inheriting placement.
-Existing groups and repairs of missing group wrappers do not reapply fragments.
-Among eligible groups, the highest successfully loaded fragment in each hierarchy
-branch is authoritative. Descendant fragments in that branch are ignored and
-produce a warning.
+## Module layouts
 
-For an authoritative fragment, synchronization:
+A new group whose module has a layout of its own (`layout_path`) starts from
+that layout when all its direct member footprints are new in this sync. Existing
+groups and repairs of a missing group wrapper never reapply a layout, because
+that would move footprints the designer has placed. When nested modules both
+qualify, the outermost wins.
 
-1. Applies positions for footprints present in the fragment.
-2. Packs descendant footprints missing from the fragment near its bounds.
-3. Treats the complete subtree as one rigid block during parent placement.
-4. Copies the fragment routing with the same translation applied to the block.
-5. Maps fragment net names to board net names through pad connectivity.
+For such a group, sync:
 
-Missing fragments and other non-`ValueError` load failures warn and fall back to
-normal hierarchical placement. `ValueError` failures, such as unknown package
-URIs or multiple fragment project files, stop synchronization.
+1. Places each footprint the module layout has where the layout has it.
+2. Packs footprints the layout lacks beside it.
+3. Treats the whole group as one rigid block during placement.
+4. Copies tracks, vias, zones, and graphics with the same translation.
+5. Maps the layout's nets to board nets through pad connectivity, and drops the
+   net of an item whose net the board does not have.
+6. Raises the priority of copied zones by one.
+
+A module without a layout on disk is placed like any other group.
 
 ## Hierarchical placement
 
-New footprints and non-fragment groups are packed from the leaves toward the
-root. The algorithm sorts items by area, evaluates placements beside previously
-placed items, and selects a compact deterministic arrangement. Spacing increases
-with hierarchy depth and is capped at 10 mm.
-
-The placement implementation in `src/scripts/lens/hierplace.py` is independent
-of KiCad. KiCad extraction and mutation are isolated in `kicad_adapter.py`.
+New footprints and groups are packed from the leaves toward the root
+(`sync/hierplace.rs`). The algorithm sorts items by area, evaluates placements
+beside previously placed items, and selects a compact deterministic arrangement
+next to what is already on the board. Spacing increases with hierarchy depth and
+is capped at 10 mm.
 
 ## Verification
-
-Run the Python tests after changing lens behavior:
-
-```bash
-uv run pytest crates/pcb-layout/src/scripts/lens/tests/ -v
-```
-
-Run the Rust integration tests after changing layout generation or the Rust and
-Python boundary. These tests require KiCad:
 
 ```bash
 cargo test -p pcb-layout
 ```
 
-Snapshot changes affect final board state or synchronization logs. Review them
-with `cargo insta review`; do not accept them without examining the underlying
+The integration tests need `kicad-cli` from KiCad 10. They check, among other
+things, that KiCad saves every synced fixture board back byte for byte.
+
+Snapshot changes affect final board state or the operation log. Review them with
+`cargo insta review`; do not accept them without examining the underlying
 behavior change.

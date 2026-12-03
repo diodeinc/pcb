@@ -1,0 +1,38 @@
+---
+source: crates/pcb-layout/tests/layout_generation.rs
+expression: summary(& board)
+---
+footprint R3 path=M2.R1.R fpid=stdlib_kicad-footprints_Resistor_SMD:R_0603_1608Metric value=1k at=(147 99.55) layer="F.Cu" attr=(smd) pads=[1=BOARD_ONE 2=BOARD_TWO]
+footprint R1 path=M1.R1.R fpid=stdlib_kicad-footprints_Resistor_SMD:R_0603_1608Metric value=1k at=(147 105.05) layer="F.Cu" attr=(smd) pads=[1=BOARD_ONE 2=BOARD_TWO]
+footprint R4 path=M2.R2.R fpid=stdlib_kicad-footprints_Resistor_SMD:R_0603_1608Metric value=1k at=(150 99.55) layer="B.Cu" attr=(smd) pads=[1=BOARD_ONE 2=BOARD_TWO]
+footprint R2 path=M1.R2.R fpid=stdlib_kicad-footprints_Resistor_SMD:R_0603_1608Metric value=1k at=(150 105.05) layer="B.Cu" attr=(smd) pads=[1=BOARD_ONE 2=BOARD_TWO]
+segment net="BOARD_ONE" layer="F.Cu" (146.6 103.55) -> (147.6 103.55)
+segment net="BOARD_ONE" layer="F.Cu" (146.175 99.55) -> (146.175 98.475)
+segment net="BOARD_ONE" layer="F.Cu" (146.175 98.475) -> (146.6 98.05)
+segment net="BOARD_ONE" layer="F.Cu" (146.175 105.05) -> (146.175 103.975)
+segment net="BOARD_ONE" layer="F.Cu" (146.6 98.05) -> (147.6 98.05)
+segment net="BOARD_ONE" layer="F.Cu" (146.175 103.975) -> (146.6 103.55)
+via net="BOARD_ONE" layers="F.Cu" "B.Cu" (147.6 103.55)
+via net="BOARD_ONE" layers="F.Cu" "B.Cu" (147.6 98.05)
+segment net="BOARD_ONE" layer="B.Cu" (149.175 98.525) -> (148.7 98.05)
+segment net="BOARD_ONE" layer="B.Cu" (148.7 98.05) -> (147.6 98.05)
+segment net="BOARD_ONE" layer="B.Cu" (149.175 105.05) -> (149.175 104.025)
+segment net="BOARD_ONE" layer="B.Cu" (148.7 103.55) -> (147.6 103.55)
+segment net="BOARD_ONE" layer="B.Cu" (149.175 104.025) -> (148.7 103.55)
+segment net="BOARD_ONE" layer="B.Cu" (149.175 99.55) -> (149.175 98.525)
+segment net="BOARD_TWO" layer="F.Cu" (147.825 106.075) -> (148.2 106.45)
+segment net="BOARD_TWO" layer="F.Cu" (148.2 100.95) -> (149.4 100.95)
+segment net="BOARD_TWO" layer="F.Cu" (147.825 99.55) -> (147.825 100.575)
+segment net="BOARD_TWO" layer="F.Cu" (147.825 100.575) -> (148.2 100.95)
+segment net="BOARD_TWO" layer="F.Cu" (148.2 106.45) -> (149.4 106.45)
+segment net="BOARD_TWO" layer="F.Cu" (147.825 105.05) -> (147.825 106.075)
+via net="BOARD_TWO" layers="F.Cu" "B.Cu" (149.4 100.95)
+via net="BOARD_TWO" layers="F.Cu" "B.Cu" (149.4 106.45)
+segment net="BOARD_TWO" layer="B.Cu" (150.825 100.525) -> (150.4 100.95)
+segment net="BOARD_TWO" layer="B.Cu" (150.4 106.45) -> (149.4 106.45)
+segment net="BOARD_TWO" layer="B.Cu" (150.825 99.55) -> (150.825 100.525)
+segment net="BOARD_TWO" layer="B.Cu" (150.825 106.025) -> (150.4 106.45)
+segment net="BOARD_TWO" layer="B.Cu" (150.4 100.95) -> (149.4 100.95)
+segment net="BOARD_TWO" layer="B.Cu" (150.825 105.05) -> (150.825 106.025)
+group M1 members=[R1 R2 segment segment segment segment segment segment segment segment segment segment segment segment via via]
+group M2 members=[R3 R4 segment segment segment segment segment segment segment segment segment segment segment segment via via]

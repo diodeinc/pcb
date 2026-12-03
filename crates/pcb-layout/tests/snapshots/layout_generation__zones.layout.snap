@@ -1,0 +1,8 @@
+---
+source: crates/pcb-layout/tests/layout_generation.rs
+expression: summary(& board)
+---
+footprint R2 path=MyModule.R2.R fpid=stdlib_kicad-footprints_Resistor_SMD:R_0603_1608Metric value=1k at=(150 105.2475) layer="F.Cu" attr=(smd) pads=[1=BOARD_ONE 2=BOARD_TWO]
+footprint R1 path=MyModule.R1.R fpid=stdlib_kicad-footprints_Resistor_SMD:R_0603_1608Metric value=1k at=(147 105.2475) layer="F.Cu" attr=(smd) pads=[1=BOARD_ONE 2=BOARD_TWO]
+zone net="BOARD_ONE" layer="F.Cu" priority=1
+group MyModule members=[R1 R2 zone]

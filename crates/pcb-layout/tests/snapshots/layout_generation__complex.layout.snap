@@ -1,0 +1,96 @@
+---
+source: crates/pcb-layout/tests/layout_generation.rs
+expression: summary(& board)
+---
+footprint R2 path=M1.S1.R2.R fpid=stdlib_kicad-footprints_Resistor_SMD:R_0603_1608Metric value=1k at=(146.7856 104.3318) layer="F.Cu" attr=(smd) pads=[1=BOARD_P1 2=BOARD_P2]
+footprint R5 path=M2.S1.R1.R fpid=stdlib_kicad-footprints_Resistor_SMD:R_0603_1608Metric value=1k at=(146.7856 96.7418) layer="F.Cu" attr=(smd) pads=[1=BOARD_P3 2=BOARD_P4]
+footprint R6 path=M2.S1.R2.R fpid=stdlib_kicad-footprints_Resistor_SMD:R_0603_1608Metric value=1k at=(146.7856 95.2318) layer="F.Cu" attr=(smd) pads=[1=BOARD_P3 2=BOARD_P4]
+footprint R1 path=M1.S1.R1.R fpid=stdlib_kicad-footprints_Resistor_SMD:R_0603_1608Metric value=1k at=(146.7856 105.8418) layer="F.Cu" attr=(smd) pads=[1=BOARD_P1 2=BOARD_P2]
+footprint R4 path=M1.S2.R2.R fpid=stdlib_kicad-footprints_Resistor_SMD:R_0603_1608Metric value=1k at=(150.646401 104.357199 180) layer="B.Cu" attr=(smd) pads=[1=BOARD_P1 2=BOARD_P2]
+footprint R7 path=M2.S2.R1.R fpid=stdlib_kicad-footprints_Resistor_SMD:R_0603_1608Metric value=1k at=(150.6464 96.7672 180) layer="B.Cu" attr=(smd) pads=[1=BOARD_P3 2=BOARD_P4]
+footprint R8 path=M2.S2.R2.R fpid=stdlib_kicad-footprints_Resistor_SMD:R_0603_1608Metric value=1k at=(150.646401 95.257199 180) layer="B.Cu" attr=(smd) pads=[1=BOARD_P3 2=BOARD_P4]
+footprint R3 path=M1.S2.R1.R fpid=stdlib_kicad-footprints_Resistor_SMD:R_0603_1608Metric value=1k at=(150.6464 105.8672 180) layer="B.Cu" attr=(smd) pads=[1=BOARD_P1 2=BOARD_P2]
+gr_poly layer="F.SilkS"
+gr_poly layer="F.SilkS"
+gr_curve layer="F.SilkS"
+gr_curve layer="F.SilkS"
+gr_curve layer="F.SilkS"
+gr_curve layer="F.SilkS"
+gr_circle layer="F.SilkS"
+gr_rect layer="F.SilkS"
+gr_circle layer="F.SilkS"
+gr_circle layer="F.SilkS"
+gr_rect layer="F.SilkS"
+gr_circle layer="F.SilkS"
+gr_arc layer="F.SilkS"
+gr_circle layer="F.SilkS"
+gr_arc layer="F.SilkS"
+gr_circle layer="F.SilkS"
+gr_text layer="F.SilkS"
+gr_text layer="F.SilkS"
+gr_text layer="B.SilkS"
+gr_text layer="B.SilkS"
+segment net="BOARD_P1" layer="F.Cu" (145.9606 106.8456) -> (146.645 107.53)
+segment net="BOARD_P1" layer="F.Cu" (146.645 107.53) -> (148.645 107.53)
+segment net="BOARD_P1" layer="F.Cu" (145.9606 105.8418) -> (145.9606 106.8456)
+segment net="BOARD_P1" layer="F.Cu" (145.9606 103.3144) -> (146.245 103.03)
+segment net="BOARD_P1" layer="F.Cu" (145.9606 104.3318) -> (145.9606 103.3144)
+segment net="BOARD_P1" layer="F.Cu" (146.645 102.63) -> (148.745 102.63)
+segment net="BOARD_P1" layer="F.Cu" (145.9606 104.3318) -> (145.9606 105.8418)
+segment net="BOARD_P1" layer="F.Cu" (146.245 103.03) -> (146.645 102.63)
+via net="BOARD_P1" layers="F.Cu" "B.Cu" (148.745 102.63)
+via net="BOARD_P1" layers="F.Cu" "B.Cu" (148.645 107.53)
+segment net="BOARD_P1" layer="B.Cu" (150.845 102.63) -> (151.471401 103.256401)
+segment net="BOARD_P1" layer="B.Cu" (148.645 107.53) -> (150.845 107.53)
+segment net="BOARD_P1" layer="B.Cu" (151.471401 103.256401) -> (151.471401 104.357199)
+segment net="BOARD_P1" layer="B.Cu" (148.745 102.63) -> (150.845 102.63)
+segment net="BOARD_P1" layer="B.Cu" (151.4714 106.9036) -> (151.4714 105.8672)
+segment net="BOARD_P1" layer="B.Cu" (150.845 107.53) -> (151.4714 106.9036)
+segment net="BOARD_P2" layer="F.Cu" (148.6332 105.8418) -> (148.645 105.83)
+segment net="BOARD_P2" layer="F.Cu" (148.7432 104.3318) -> (148.745 104.33)
+segment net="BOARD_P2" layer="F.Cu" (147.6106 105.8418) -> (148.6332 105.8418)
+segment net="BOARD_P2" layer="F.Cu" (147.6106 104.3318) -> (148.7432 104.3318)
+via net="BOARD_P2" layers="F.Cu" "B.Cu" (148.645 105.83)
+via net="BOARD_P2" layers="F.Cu" "B.Cu" (148.745 104.33)
+segment net="BOARD_P2" layer="B.Cu" (149.7842 105.83) -> (149.8214 105.8672)
+segment net="BOARD_P2" layer="B.Cu" (148.645 105.83) -> (149.7842 105.83)
+segment net="BOARD_P2" layer="B.Cu" (148.745 104.33) -> (149.794202 104.33)
+segment net="BOARD_P2" layer="B.Cu" (149.821401 104.357199) -> (149.8214 105.8672)
+segment net="BOARD_P2" layer="B.Cu" (149.794202 104.33) -> (149.821401 104.357199)
+segment net="BOARD_P3" layer="F.Cu" (146.245 93.93) -> (146.645 93.53)
+segment net="BOARD_P3" layer="F.Cu" (145.9606 95.2318) -> (145.9606 96.7418)
+segment net="BOARD_P3" layer="F.Cu" (145.9606 97.7456) -> (146.645 98.43)
+segment net="BOARD_P3" layer="F.Cu" (146.645 93.53) -> (148.745 93.53)
+segment net="BOARD_P3" layer="F.Cu" (145.9606 95.2318) -> (145.9606 94.2144)
+segment net="BOARD_P3" layer="F.Cu" (146.645 98.43) -> (148.645 98.43)
+segment net="BOARD_P3" layer="F.Cu" (145.9606 94.2144) -> (146.245 93.93)
+segment net="BOARD_P3" layer="F.Cu" (145.9606 96.7418) -> (145.9606 97.7456)
+via net="BOARD_P3" layers="F.Cu" "B.Cu" (148.745 93.53)
+via net="BOARD_P3" layers="F.Cu" "B.Cu" (148.645 98.43)
+segment net="BOARD_P3" layer="B.Cu" (148.645 98.43) -> (150.845 98.43)
+segment net="BOARD_P3" layer="B.Cu" (150.845 93.53) -> (151.471401 94.156401)
+segment net="BOARD_P3" layer="B.Cu" (150.845 98.43) -> (151.4714 97.8036)
+segment net="BOARD_P3" layer="B.Cu" (151.4714 97.8036) -> (151.4714 96.7672)
+segment net="BOARD_P3" layer="B.Cu" (148.745 93.53) -> (150.845 93.53)
+segment net="BOARD_P3" layer="B.Cu" (151.471401 94.156401) -> (151.471401 95.257199)
+segment net="BOARD_P4" layer="F.Cu" (147.6106 95.2318) -> (148.7432 95.2318)
+segment net="BOARD_P4" layer="F.Cu" (148.7432 95.2318) -> (148.745 95.23)
+segment net="BOARD_P4" layer="F.Cu" (147.6106 96.7418) -> (148.6332 96.7418)
+segment net="BOARD_P4" layer="F.Cu" (148.6332 96.7418) -> (148.645 96.73)
+via net="BOARD_P4" layers="F.Cu" "B.Cu" (148.745 95.23)
+via net="BOARD_P4" layers="F.Cu" "B.Cu" (148.645 96.73)
+segment net="BOARD_P4" layer="B.Cu" (148.745 95.23) -> (149.794202 95.23)
+segment net="BOARD_P4" layer="B.Cu" (149.794202 95.23) -> (149.821401 95.257199)
+segment net="BOARD_P4" layer="B.Cu" (148.645 96.73) -> (149.7842 96.73)
+segment net="BOARD_P4" layer="B.Cu" (149.821401 95.257199) -> (149.8214 96.7672)
+segment net="BOARD_P4" layer="B.Cu" (149.7842 96.73) -> (149.8214 96.7672)
+zone net="BOARD_P3" layer="F.Cu" priority=1
+zone net="BOARD_P1" layer="F.Cu" priority=1
+zone net="BOARD_P2" layer="B.Cu" priority=2
+zone net="BOARD_P4" layer="B.Cu" priority=2
+group M1.S1 members=[R1 R2]
+group M2.S1 members=[R5 R6]
+group M1 members=[gr_arc gr_circle gr_circle gr_circle gr_curve gr_curve gr_poly gr_rect gr_text gr_text group:M1.S1 group:M1.S2 segment segment segment segment segment segment segment segment segment segment segment segment segment segment segment segment segment segment segment segment segment segment segment via via via via zone zone]
+group M2 members=[gr_arc gr_circle gr_circle gr_circle gr_curve gr_curve gr_poly gr_rect gr_text gr_text group:M2.S1 group:M2.S2 segment segment segment segment segment segment segment segment segment segment segment segment segment segment segment segment segment segment segment segment segment segment segment via via via via zone zone]
+group M2.S2 members=[R7 R8]
+group M1.S2 members=[R3 R4]

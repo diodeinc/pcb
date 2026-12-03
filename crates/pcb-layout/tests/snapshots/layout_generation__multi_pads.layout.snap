@@ -1,0 +1,6 @@
+---
+source: crates/pcb-layout/tests/layout_generation.rs
+expression: summary(& board)
+---
+footprint U2 path=C1 fpid=workspace_Package_DFN_QFN:QFN-16-1EP_3x3mm_P0.5mm_EP1.7x1.7mm_ThermalVias value=Symbol at=(151.75 105) layer="F.Cu" attr=(exclude_from_bom) pads=[1=A 5=B 9=OUT 13=IN 17=B]
+footprint U1 path=C0 fpid=workspace_Package_DFN_QFN:QFN-16-1EP_3x3mm_P0.5mm_EP1.7x1.7mm_ThermalVias value=Symbol at=(148.5 105) layer="F.Cu" attr=(exclude_from_bom) pads=[1=A 5=B 9=OUT 13=IN 17=B]

@@ -25,10 +25,9 @@ log = { workspace = true }
 tempfile = { workspace = true }
 serde_json = { workspace = true }
 rust_decimal = { workspace = true }
-serde = { workspace = true }
 starlark = { workspace = true }
-include_dir = "0.7.4"
 same-file = { workspace = true }
+pathdiff = { workspace = true }
 
 [dev-dependencies]
 assert_fs = { workspace = true }
