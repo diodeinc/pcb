@@ -271,6 +271,18 @@ fn parse_front_back<'a>(p: &mut Parser<'a>) -> Result<[Option<bool>; 2], Error> 
     Ok(out)
 }
 
+/// One 3D model attached to a footprint, with its KiCad placement transform.
+#[derive(Debug, Clone)]
+pub struct FootprintModel<'a> {
+    pub footprint_index: usize,
+    pub reference: Cow<'a, str>,
+    pub path: Cow<'a, str>,
+    pub hidden: bool,
+    pub offset_mm: [f64; 3],
+    pub rotate_deg: [f64; 3],
+    pub scale: [f64; 3],
+}
+
 pub(crate) struct ModelRef<'a> {
     pub(crate) name: &'a str,
     pub(crate) hidden: bool,
@@ -529,6 +541,26 @@ impl<'a> Board<'a> {
     /// [`OutlinePolicy::Synthesize`](crate::OutlinePolicy::Synthesize).
     pub fn parse(src: &'a [u8]) -> Result<Self, Error> {
         Self::parse_with(src, true, true)
+    }
+
+    /// Every 3D model declared by every footprint on the board, in footprint
+    /// and model declaration order.
+    pub fn footprint_models(&self) -> impl Iterator<Item = FootprintModel<'_>> + '_ {
+        self.footprints
+            .iter()
+            .enumerate()
+            .flat_map(move |(footprint_index, fp)| {
+                let range = fp.models.start as usize..fp.models.end as usize;
+                self.models[range].iter().map(move |model| FootprintModel {
+                    footprint_index,
+                    reference: unescape(fp.reference),
+                    path: model.path(),
+                    hidden: model.hidden,
+                    offset_mm: model.offset.to_array(),
+                    rotate_deg: model.rotate.to_array(),
+                    scale: model.scale.to_array(),
+                })
+            })
     }
 
     /// Parse a board; with `copper` false, pad copper, tracks and zone

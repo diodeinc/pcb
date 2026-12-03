@@ -28,6 +28,9 @@ pub struct DfmArgs {
     /// Disable network access (offline mode) - only use vendored dependencies
     #[arg(long = "offline")]
     pub offline: bool,
+    /// Skip embedding component 3D STEP models in the exported IPC-2581 file
+    #[arg(long)]
+    pub no_models: bool,
 }
 
 pub fn execute(args: DfmArgs) -> Result<()> {
@@ -51,15 +54,16 @@ pub fn execute(args: DfmArgs) -> Result<()> {
 }
 
 fn export_layout(args: &DfmArgs) -> Result<(tempfile::TempDir, PathBuf)> {
+    let embed_models = !args.no_models;
     match args.file.extension().and_then(|e| e.to_str()) {
-        Some("kicad_pcb") => return export_ipc(&args.file),
+        Some("kicad_pcb") => return export_ipc(&args.file, embed_models),
         Some("kicad_pro") => {
             anyhow::ensure!(
                 args.file.is_file(),
                 "Project file not found: {}",
                 args.file.display()
             );
-            return export_ipc(&args.file.with_extension("kicad_pcb"));
+            return export_ipc(&args.file.with_extension("kicad_pcb"), embed_models);
         }
         _ => {}
     }
@@ -70,7 +74,7 @@ fn export_layout(args: &DfmArgs) -> Result<(tempfile::TempDir, PathBuf)> {
         no_sync: true,
         ..Default::default()
     })?;
-    export_ipc(&saved_layout(&args.file, &design.schematic)?)
+    export_ipc(&saved_layout(&args.file, &design.schematic)?, embed_models)
 }
 
 pub(crate) fn saved_layout(zen: &Path, schematic: &pcb_sch::Schematic) -> Result<PathBuf> {
@@ -85,7 +89,10 @@ pub(crate) fn saved_layout(zen: &Path, schematic: &pcb_sch::Schematic) -> Result
         .with_context(|| format!("{} does not declare a layout", zen.display()))
 }
 
-pub(crate) fn export_ipc(pcb_file: &Path) -> Result<(tempfile::TempDir, PathBuf)> {
+pub(crate) fn export_ipc(
+    pcb_file: &Path,
+    embed_models: bool,
+) -> Result<(tempfile::TempDir, PathBuf)> {
     anyhow::ensure!(
         pcb_file.is_file(),
         "Layout file not found: {}",
@@ -93,6 +100,6 @@ pub(crate) fn export_ipc(pcb_file: &Path) -> Result<(tempfile::TempDir, PathBuf)
     );
     let tmp = tempfile::tempdir().context("failed to create temporary DFM directory")?;
     let ipc = tmp.path().join("ipc2581.xml");
-    crate::release::export_ipc2581(pcb_file, &ipc)?;
+    crate::release::export_ipc2581(pcb_file, &ipc, embed_models)?;
     Ok((tmp, ipc))
 }

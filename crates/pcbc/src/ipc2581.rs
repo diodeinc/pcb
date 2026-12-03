@@ -34,27 +34,7 @@ enum Commands {
         units: UnitFormat,
     },
     /// Emit the deterministic PCBA assembly report as JSON
-    #[command(group = clap::ArgGroup::new("source").required(true))]
-    Assembly {
-        /// IPC-2581 XML file to inspect
-        #[arg(value_hint = clap::ValueHint::FilePath, group = "source")]
-        file: Option<PathBuf>,
-        /// Start from an earlier assembly report instead (`-` reads stdin);
-        /// only reports of the current schema version are accepted
-        #[arg(
-            long,
-            value_name = "FILE|-",
-            group = "source",
-            conflicts_with = "scope",
-            value_hint = clap::ValueHint::FilePath
-        )]
-        report: Option<PathBuf>,
-        /// Counting scope: one canonical board or the complete board array
-        #[arg(long, default_value = "board-array")]
-        scope: LayoutTarget,
-        #[command(flatten)]
-        population: PopulationArgs,
-    },
+    Assembly(AssemblyArgs),
     /// Generate Bill of Materials (BOM)
     Bom {
         /// IPC-2581 XML file to inspect
@@ -67,26 +47,11 @@ enum Commands {
         offline: bool,
     },
     /// Generate the test-fixture interposer board for a board-array panel
-    Interposer {
-        /// Board-array IPC-2581 XML file (`board-array create` output)
-        #[arg(value_hint = clap::ValueHint::FilePath)]
-        input: PathBuf,
-        /// Output `.kicad_pcb` path; a sibling `.kicad_pro` is written too
-        #[arg(short, long, value_hint = clap::ValueHint::FilePath)]
-        output: PathBuf,
-        /// Also write the fixture map (tested boards + contact→land bindings) as JSON
-        #[arg(long, value_hint = clap::ValueHint::FilePath)]
-        fixture_map: Option<PathBuf>,
-        /// Copper layers, 2 or 4; 4 adds two inner GND planes
-        #[arg(long, default_value = "2")]
-        layers: pcb_interposer::Layers,
-        /// Auto-route the interposer with FreeRouting (requires Java 25+)
-        #[arg(long)]
-        route: bool,
-        /// Also export the finished board as manufacturing IPC-2581 XML
-        #[arg(long, value_hint = clap::ValueHint::FilePath)]
-        ipc: Option<PathBuf>,
-    },
+    Interposer(InterposerArgs),
+    /// Embed component 3D STEP models from a KiCad board into an IPC-2581 XML file
+    EmbedModels(EmbedModelsArgs),
+    /// Extract embedded 3D STEP models and component placement manifest from an IPC-2581 XML file
+    ExtractModels(ExtractModelsArgs),
     /// List ICT fixture contacts (components with an `Ict` BOM characteristic)
     Ict {
         /// IPC-2581 XML file to export from
@@ -175,27 +140,7 @@ enum Commands {
         output: PathBuf,
     },
     /// Render the finished board, top and bottom side by side, or one side, or one IPC-2581 layer
-    Render {
-        /// IPC-2581 XML file to render from
-        #[arg(value_hint = clap::ValueHint::FilePath)]
-        file: PathBuf,
-        /// Render this layer's processed geometry instead, for example F.Cu
-        #[arg(short, long, conflicts_with = "side")]
-        layer: Option<String>,
-        /// Render only this side of the finished board: copper under the mask, the finish in its
-        /// openings and the legend, with everything beneath the outer copper left out.
-        #[arg(long)]
-        side: Option<BoardSide>,
-        /// Output file path. If omitted, auto renders to the terminal when possible.
-        #[arg(short, long, value_hint = clap::ValueHint::FilePath)]
-        output: Option<PathBuf>,
-        /// Render format. Auto infers SVG/PNG from the output extension or uses terminal graphics.
-        #[arg(short, long, default_value = "auto")]
-        format: RenderFormat,
-        /// What to render: the canonical board, or the file's root step with every repeat materialized.
-        #[arg(long, default_value = "board-array")]
-        layout_target: LayoutTarget,
-    },
+    Render(RenderArgs),
     /// Draw the fabrication drawing a bare-board shop builds to, as a PDF
     ///
     /// A4 sheets: the board's dimensioned outline with its specification,
@@ -206,23 +151,7 @@ enum Commands {
     /// its own: of one board, and for an array file of the whole array too.
     /// Lettered in TX-02 where it is installed (or found in `PCB_FONT_DIR`),
     /// and in the bundled face elsewhere.
-    FabDrawing {
-        /// IPC-2581 XML file to draw
-        #[arg(value_hint = clap::ValueHint::FilePath)]
-        file: PathBuf,
-        /// What to draw: the board alone, or the array the file lays it out in.
-        #[arg(long, default_value = "board-array")]
-        layout_target: LayoutTarget,
-        /// Title, where the board's own name is not wanted
-        #[arg(long)]
-        title: Option<String>,
-        /// Revision. Defaults to the design's BOM revision.
-        #[arg(long)]
-        revision: Option<String>,
-        /// Output PDF file path
-        #[arg(short, long, value_hint = clap::ValueHint::FilePath)]
-        output: PathBuf,
-    },
+    FabDrawing(FabDrawingArgs),
     /// Check IPC-2581 geometry against a fabrication process design kit
     Dfm {
         #[command(subcommand)]
@@ -238,23 +167,141 @@ enum Commands {
         report: Option<PathBuf>,
     },
     /// Export IPC-2581 fabrication layers as manufacturing files
-    Gerber {
-        /// IPC-2581 XML file to export from
-        #[arg(value_hint = clap::ValueHint::FilePath)]
-        file: PathBuf,
-        /// What to export: the canonical board, or the file's root step with every repeat materialized.
-        #[arg(long, default_value = "board-array")]
-        layout_target: LayoutTarget,
-        /// Output directory, or a .zip file for an archived manufacturing package
-        #[arg(short, long, value_hint = clap::ValueHint::AnyPath)]
-        output: PathBuf,
-        /// Include assembly/fabrication drawings, glue, courtyard, and document layers
-        #[arg(long)]
-        include_auxiliary_layers: bool,
-        /// Write V-score relief debug SVGs to this directory.
-        #[arg(long, hide = true, value_hint = clap::ValueHint::DirPath)]
-        debug_reliefs: Option<PathBuf>,
-    },
+    Gerber(GerberArgs),
+}
+
+#[derive(Args)]
+#[command(group = clap::ArgGroup::new("source").required(true))]
+struct AssemblyArgs {
+    /// IPC-2581 XML file to inspect
+    #[arg(value_hint = clap::ValueHint::FilePath, group = "source")]
+    file: Option<PathBuf>,
+    /// Start from an earlier assembly report instead (`-` reads stdin);
+    /// only reports of the current schema version are accepted
+    #[arg(
+        long,
+        value_name = "FILE|-",
+        group = "source",
+        conflicts_with = "scope",
+        value_hint = clap::ValueHint::FilePath
+    )]
+    report: Option<PathBuf>,
+    /// Counting scope: one canonical board or the complete board array
+    #[arg(long, default_value = "board-array")]
+    scope: LayoutTarget,
+    #[command(flatten)]
+    population: PopulationArgs,
+}
+
+#[derive(Args)]
+struct InterposerArgs {
+    /// Board-array IPC-2581 XML file (`board-array create` output)
+    #[arg(value_hint = clap::ValueHint::FilePath)]
+    input: PathBuf,
+    /// Output `.kicad_pcb` path; a sibling `.kicad_pro` is written too
+    #[arg(short, long, value_hint = clap::ValueHint::FilePath)]
+    output: PathBuf,
+    /// Also write the fixture map (tested boards + contact→land bindings) as JSON
+    #[arg(long, value_hint = clap::ValueHint::FilePath)]
+    fixture_map: Option<PathBuf>,
+    /// Copper layers, 2 or 4; 4 adds two inner GND planes
+    #[arg(long, default_value = "2")]
+    layers: pcb_interposer::Layers,
+    /// Auto-route the interposer with FreeRouting (requires Java 25+)
+    #[arg(long)]
+    route: bool,
+    /// Also export the finished board as manufacturing IPC-2581 XML
+    #[arg(long, value_hint = clap::ValueHint::FilePath)]
+    ipc: Option<PathBuf>,
+    /// Skip embedding component 3D STEP models when exporting IPC-2581
+    #[arg(long, requires = "ipc")]
+    no_models: bool,
+}
+
+#[derive(Args)]
+struct EmbedModelsArgs {
+    /// IPC-2581 XML file to embed models into
+    #[arg(value_hint = clap::ValueHint::FilePath)]
+    file: PathBuf,
+    /// KiCad `.kicad_pcb` board file carrying footprint model references and embedded files
+    #[arg(value_hint = clap::ValueHint::FilePath)]
+    board: PathBuf,
+    /// Output IPC-2581 XML file (or '-' for stdout)
+    #[arg(short, long, value_hint = clap::ValueHint::AnyPath)]
+    output: PathBuf,
+    #[command(flatten)]
+    models: pcb_step::cli::ModelResolverArgs,
+}
+
+#[derive(Args)]
+struct ExtractModelsArgs {
+    /// IPC-2581 XML file containing embedded STEP models
+    #[arg(value_hint = clap::ValueHint::FilePath)]
+    file: PathBuf,
+    /// Output directory where `<sha256>.step` files and `manifest.json` are written
+    #[arg(short, long, value_hint = clap::ValueHint::DirPath)]
+    output: PathBuf,
+}
+
+#[derive(Args)]
+struct RenderArgs {
+    /// IPC-2581 XML file to render from
+    #[arg(value_hint = clap::ValueHint::FilePath)]
+    file: PathBuf,
+    /// Render this layer's processed geometry instead, for example F.Cu
+    #[arg(short, long, conflicts_with = "side")]
+    layer: Option<String>,
+    /// Render only this side of the finished board: copper under the mask, the finish in its
+    /// openings and the legend, with everything beneath the outer copper left out.
+    #[arg(long)]
+    side: Option<BoardSide>,
+    /// Output file path. If omitted, auto renders to the terminal when possible.
+    #[arg(short, long, value_hint = clap::ValueHint::FilePath)]
+    output: Option<PathBuf>,
+    /// Render format. Auto infers SVG/PNG from the output extension or uses terminal graphics.
+    #[arg(short, long, default_value = "auto")]
+    format: RenderFormat,
+    /// What to render: the canonical board, or the file's root step with every repeat materialized.
+    #[arg(long, default_value = "board-array")]
+    layout_target: LayoutTarget,
+}
+
+#[derive(Args)]
+struct FabDrawingArgs {
+    /// IPC-2581 XML file to draw
+    #[arg(value_hint = clap::ValueHint::FilePath)]
+    file: PathBuf,
+    /// What to draw: the board alone, or the array the file lays it out in.
+    #[arg(long, default_value = "board-array")]
+    layout_target: LayoutTarget,
+    /// Title, where the board's own name is not wanted
+    #[arg(long)]
+    title: Option<String>,
+    /// Revision. Defaults to the design's BOM revision.
+    #[arg(long)]
+    revision: Option<String>,
+    /// Output PDF file path
+    #[arg(short, long, value_hint = clap::ValueHint::FilePath)]
+    output: PathBuf,
+}
+
+#[derive(Args)]
+struct GerberArgs {
+    /// IPC-2581 XML file to export from
+    #[arg(value_hint = clap::ValueHint::FilePath)]
+    file: PathBuf,
+    /// What to export: the canonical board, or the file's root step with every repeat materialized.
+    #[arg(long, default_value = "board-array")]
+    layout_target: LayoutTarget,
+    /// Output directory, or a .zip file for an archived manufacturing package
+    #[arg(short, long, value_hint = clap::ValueHint::AnyPath)]
+    output: PathBuf,
+    /// Include assembly/fabrication drawings, glue, courtyard, and document layers
+    #[arg(long)]
+    include_auxiliary_layers: bool,
+    /// Write V-score relief debug SVGs to this directory.
+    #[arg(long, hide = true, value_hint = clap::ValueHint::DirPath)]
+    debug_reliefs: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -491,12 +538,12 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
             format,
             units,
         } => commands::info::execute(&file, format, units, resolution),
-        Commands::Assembly {
+        Commands::Assembly(AssemblyArgs {
             file,
             report,
             scope,
             population,
-        } => {
+        }) => {
             let mut report = match (file, report) {
                 (Some(file), _) => {
                     let ipc = pcb_ipc2581_tools::ipc2581::Ipc2581::parse(
@@ -537,14 +584,15 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
             format,
             offline,
         } => bom(&file, format, offline),
-        Commands::Interposer {
+        Commands::Interposer(InterposerArgs {
             input,
             output,
             fixture_map,
             layers,
             route,
             ipc,
-        } => {
+            no_models,
+        }) => {
             let (pcb, pro) = pcb_interposer::generate(&input, layers)?;
             std::fs::write(&output, pcb).with_context(|| format!("write {}", output.display()))?;
             let pro_path = output.with_extension("kicad_pro");
@@ -576,24 +624,20 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
                 routed?;
             }
             if let Some(ipc_path) = ipc {
-                pcb_kicad::KiCadCliBuilder::new()
-                    .command("pcb")
-                    .subcommand("export")
-                    .subcommand("ipc2581")
-                    .arg("--output")
-                    .arg(ipc_path.to_string_lossy())
-                    .arg("--bom-col-int-id")
-                    .arg("Path")
-                    .arg("--bom-col-mfg-pn")
-                    .arg("Mpn")
-                    .arg("--bom-col-mfg")
-                    .arg("Manufacturer")
-                    .arg(output.to_string_lossy())
-                    .run()
+                crate::release::export_ipc2581(&output, &ipc_path, !no_models)
                     .context("export interposer IPC-2581")?;
                 println!("✓ Wrote IPC-2581 {}", ipc_path.display());
             }
             Ok(())
+        }
+        Commands::EmbedModels(EmbedModelsArgs {
+            file,
+            board,
+            output,
+            models,
+        }) => commands::embed_models::execute(&file, &board, &output, &models.build(&board)?),
+        Commands::ExtractModels(ExtractModelsArgs { file, output }) => {
+            commands::embed_models::execute_extract(&file, &output)
         }
         Commands::Ict { file, output, side } => commands::ict::execute(
             &file,
@@ -792,14 +836,14 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
             },
             resolution,
         ),
-        Commands::Render {
+        Commands::Render(RenderArgs {
             file,
             layer,
             side,
             output,
             format,
             layout_target,
-        } => commands::render::execute(
+        }) => commands::render::execute(
             &file,
             &commands::render::RenderCommandOptions {
                 subject: layer.map_or_else(
@@ -815,13 +859,13 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
             },
             resolution,
         ),
-        Commands::FabDrawing {
+        Commands::FabDrawing(FabDrawingArgs {
             file,
             layout_target,
             title,
             revision,
             output,
-        } => commands::fab_drawing::execute(
+        }) => commands::fab_drawing::execute(
             &file,
             &commands::fab_drawing::FabDrawingCommandOptions {
                 output,
@@ -853,13 +897,13 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
         Commands::Warp { file, report } => {
             commands::warp::execute(&file, report.as_deref(), resolution)
         }
-        Commands::Gerber {
+        Commands::Gerber(GerberArgs {
             file,
             layout_target,
             output,
             include_auxiliary_layers,
             debug_reliefs,
-        } => {
+        }) => {
             let package = manufacturing::export_manufacturing_package(
                 &file,
                 &output,
@@ -1096,5 +1140,55 @@ mod tests {
         assert_eq!(report["manufacturing_ready"], false);
         assert!(!report["intervals"].as_array().unwrap().is_empty());
         assert!(report["placement"]["tab_count"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn no_models_opt_out_and_embed_models_subcommand_parse() {
+        for args in [
+            vec!["pcb", "publish", "--no-models"],
+            vec!["pcb", "dfm", "board.zen", "--no-models"],
+            vec!["pcb", "quote", "board.zen", "--no-models"],
+            vec![
+                "pcb",
+                "ipc",
+                "interposer",
+                "panel.xml",
+                "-o",
+                "out.kicad_pcb",
+                "--ipc",
+                "out.xml",
+                "--no-models",
+            ],
+            vec![
+                "pcb",
+                "ipc",
+                "embed-models",
+                "in.xml",
+                "board.kicad_pcb",
+                "-o",
+                "out.xml",
+                "--project-models",
+                "--model-dir",
+                "/tmp",
+                "--model-var",
+                "KICAD9_3DMODEL_DIR=/tmp",
+            ],
+            vec!["pcb", "ipc", "extract-models", "in.xml", "-o", "models_out"],
+        ] {
+            assert!(crate::Cli::try_parse_from(args.clone()).is_ok(), "{args:?}");
+        }
+        // --no-models on interposer requires --ipc.
+        assert!(
+            crate::Cli::try_parse_from([
+                "pcb",
+                "ipc",
+                "interposer",
+                "panel.xml",
+                "-o",
+                "out.kicad_pcb",
+                "--no-models",
+            ])
+            .is_err()
+        );
     }
 }

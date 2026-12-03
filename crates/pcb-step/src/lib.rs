@@ -36,7 +36,7 @@ use crate::geom::{Transform, Vec2};
 use crate::scene::{LayerKind, Scene, Shape};
 use crate::step::{Part, Root, Writer};
 
-pub use board::Board;
+pub use board::{Board, FootprintModel};
 pub use coverage::{Coverage, ModelCoverage, Status};
 pub use image::{
     BoardImage, ImageKind, ImageOptions, LayerImage, LayerRole, NetId, PhysicalLayer, Side,
@@ -200,17 +200,31 @@ impl Board<'_> {
         resolver: &ModelResolver,
         reference: &str,
     ) -> Result<LoadedModel, ModelError> {
+        self.load_model_with_zstd(resolver, reference)
+            .map(|(loaded, _)| loaded)
+    }
+
+    /// Load a model like [`Board::load_model`], also returning its verified
+    /// Zstandard stream when the board already embedded it as one.
+    pub fn load_model_with_zstd(
+        &self,
+        resolver: &ModelResolver,
+        reference: &str,
+    ) -> Result<(LoadedModel, Option<Vec<u8>>), ModelError> {
         let embedded = reference.strip_prefix("kicad-embed://");
         let name = embedded.unwrap_or(reference);
         let Some(data) = self.embedded_step(name) else {
             return match embedded {
                 Some(_) => Err(ModelError::Absent("not embedded in the board".to_owned())),
-                None => resolver.load(reference),
+                None => resolver.load(reference).map(|loaded| (loaded, None)),
             };
         };
         let format = ModelFormat::of_path(name).ok_or_else(models::unsupported_format)?;
-        let bytes = decode_embedded(data).map_err(|e| ModelError::Failed(e.to_string()))?;
-        Ok(LoadedModel { bytes, format })
+        let zstd = base64_decode(data).map_err(|e| ModelError::Failed(e.to_string()))?;
+        let bytes = pcb_sexpr::kicad::embedded::decode_zstd_stream(&zstd)
+            .map_err(|e| ModelError::Failed(Error::Zstd(e).to_string()))?;
+        let reusable = zstd.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]).then_some(zstd);
+        Ok((LoadedModel { bytes, format }, reusable))
     }
 }
 
