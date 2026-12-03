@@ -1915,3 +1915,199 @@ fn manifest_exposes_authored_stackup_footprint_metadata_and_scene_bounds() {
         1e-3,
     );
 }
+
+#[test]
+fn copper_graphics_preserve_assigned_net_ids() {
+    let text = format!(
+        r#"(kicad_pcb (version 20241229) (generator "pcbnew")
+  (general (thickness 1.6) (legacy_teardrops no))
+  (layers
+    (0 "F.Cu" signal)
+    (2 "B.Cu" signal)
+    (37 "F.SilkS" user)
+    (44 "Edge.Cuts" user))
+  (setup
+    (stackup
+      (layer "F.Cu" (type "copper") (thickness 0.035))
+      (layer "dielectric 1" (type "core") (thickness 1.53))
+      (layer "B.Cu" (type "copper") (thickness 0.035)))
+    (aux_axis_origin 0 0)
+    (grid_origin 0 0))
+  (net 0 "")
+  (net 1 "SIG_A")
+  (net 2 "SIG_B")
+  (net 3 "SIG_C")
+  (net 4 "FP_NET")
+  {OUTLINE}
+  (gr_poly (pts (xy 2 2) (xy 6 2) (xy 6 5) (xy 2 5)) (stroke (width 0) (type default)) (fill yes) (layer "F.Cu") (net 1))
+  (segment (start 3 3.5) (end 5 3.5) (width 0.5) (layer "F.Cu") (net 1))
+  (gr_line (start 2 8) (end 8 8) (stroke (width 1.0) (type default)) (layer "F.Cu") (net 2))
+  (gr_poly (pts (xy 2 11) (xy 5 11) (xy 5 13) (xy 2 13)) (stroke (width 0) (type default)) (fill yes) (layer "F.Cu") (net "SIG_C"))
+  (gr_poly (pts (xy 2 15) (xy 4 15) (xy 4 17) (xy 2 17)) (stroke (width 0) (type default)) (fill yes) (layer "F.Cu"))
+  (gr_line (start 10 2) (end 14 2) (stroke (width 0.2) (type default)) (layer "F.SilkS") (net 99 "SILK_ONLY"))
+  (footprint "Lib:Antenna" (layer "F.Cu") (at 20 10 90)
+    (property "Reference" "ANT1" (at 0 0) (layer "F.SilkS"))
+    (fp_poly (pts (xy 0 0) (xy 3 0) (xy 3 3) (xy 0 3)) (stroke (width 0) (type default)) (fill yes) (layer "F.Cu") (net 4 "FP_NET")))
+)"#
+    );
+
+    let run = export(&text, &visual()).unwrap();
+    let nets: Vec<&str> = run.stats["pcb"]["board"]["nets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(
+        !nets.contains(&"SILK_ONLY"),
+        "non-copper graphic should not add net to board.nets: {nets:?}"
+    );
+    let net_id = |name: &str| -> String {
+        let idx = nets
+            .iter()
+            .position(|&n| n == name)
+            .unwrap_or_else(|| panic!("missing net {name} in {nets:?}"));
+        (idx + 1).to_string()
+    };
+    let sig_a = net_id("SIG_A");
+    let sig_b = net_id("SIG_B");
+    let sig_c = net_id("SIG_C");
+    let fp_net = net_id("FP_NET");
+
+    let f_cu = run.stats["things"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["kind"] == "board")
+        .unwrap()["primitives"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["extras"]["layer"] == "copper" && p["extras"]["copperLayerName"] == "F.Cu")
+        .expect("missing F.Cu copper primitive");
+
+    let area_mm2 = |id: &str| -> f64 {
+        f_cu["netArea"]
+            .get(id)
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+            * 1e6
+    };
+
+    // Outer F.Cu copper emits only the top face (bottom sits on the board body) plus 0.035 mm sidewalls.
+    // SIG_A gr_poly (4x3 = 12 mm^2) completely contains the SIG_A segment: union stays 12 mm^2.
+    near(area_mm2(&sig_a), 12.0, 0.25);
+    // SIG_B gr_line (length 6, width 1 -> stadium 6 + pi/4 ≈ 6.785 mm^2).
+    near(area_mm2(&sig_b), 6.0 + std::f64::consts::FRAC_PI_4, 0.25);
+    // SIG_C KiCad-10 string net gr_poly (3x2 = 6 mm^2).
+    near(area_mm2(&sig_c), 6.0, 0.25);
+    // FP_NET footprint fp_poly (3x3 = 9 mm^2).
+    near(area_mm2(&fp_net), 9.0, 0.25);
+    // Only the unassigned 2x2 = 4 mm^2 gr_poly carries _NET_ID = 0.
+    near(area_mm2("0"), 4.0, 0.25);
+}
+
+#[test]
+fn custom_and_trapezoid_pad_bounds_cover_full_copper() {
+    let text = format!(
+        r#"(kicad_pcb (version 20241229) (generator "pcbnew")
+  (general (thickness 1.6) (legacy_teardrops no))
+  (layers
+    (0 "F.Cu" signal)
+    (2 "B.Cu" signal)
+    (44 "Edge.Cuts" user))
+  (setup
+    (stackup
+      (layer "F.Cu" (type "copper") (thickness 0.035))
+      (layer "dielectric 1" (type "core") (thickness 1.53))
+      (layer "B.Cu" (type "copper") (thickness 0.035)))
+    (aux_axis_origin 0 0)
+    (grid_origin 0 0))
+  {OUTLINE}
+  (footprint "Lib:CustomArc" (layer "F.Cu") (at 15 10 90)
+    (property "Reference" "U_CUSTOM" (at 0 0) (layer "F.SilkS"))
+    (attr smd)
+    (pad "1" smd custom (at 0 0 90) (size 0.2 0.2) (layers "F.Cu")
+      (options (clearance outline) (anchor rect))
+      (primitives
+        (gr_rect (start -1 -1) (end 1 1) (width 0) (fill yes))
+        (gr_poly (pts (xy -3 -1) (xy -1 -1) (xy -1 1) (xy -3 1)) (width 0) (fill yes))
+        (gr_line (start 0 0) (end 4.330127 -2.5) (width 0.4))
+        (gr_arc (start 4.330127 -2.5) (mid 2.5 4.330127) (end -2.5 4.330127) (width 0.4))))
+    (model "missing.step"))
+  (footprint "Lib:RotOffsetCustom" (layer "F.Cu") (at 6 15)
+    (property "Reference" "U_ROT_PAD" (at 0 0) (layer "F.SilkS"))
+    (attr smd)
+    (pad "1" smd custom (at 0 0 90) (size 0.2 0.2) (offset 1.0 0.0) (layers "F.Cu")
+      (options (clearance outline) (anchor circle))
+      (primitives
+        (gr_line (start 0 0) (end 2 0) (width 0.4)))))
+  (footprint "Lib:Trapezoid" (layer "F.Cu") (at 24 15)
+    (property "Reference" "U_TRAP" (at 0 0) (layer "F.SilkS"))
+    (attr smd)
+    (pad "1" smd trapezoid (at 0 0) (size 1.0 1.0) (rect_delta 0.0 2.0) (layers "F.Cu")))
+)"#
+    );
+
+    let run = export(&text, &with(visual(), |o| o.proxies = ProxyMode::Missing)).unwrap();
+    let fps = run.stats["pcb"]["footprints"].as_array().unwrap();
+    let fp = |r: &str| fps.iter().find(|f| f["reference"] == r).unwrap();
+
+    // U_CUSTOM: footprint at KiCad (15, 10) rotated 90° -> scene (15, -10) + 90° CCW.
+    // Pad local extent: x in [-3.0, 5.2], y in [-2.7, 5.2] (including +x/+y arc cardinal extrema).
+    // Scene extent: x in [12.3, 20.2], y in [-13.0, -4.8].
+    let u_custom = fp("U_CUSTOM");
+    let cb = &u_custom["footprintBounds"];
+    near(cb["min"][0].as_f64().unwrap(), 12.3, 0.02);
+    near(cb["max"][0].as_f64().unwrap(), 20.2, 0.02);
+    near(cb["min"][1].as_f64().unwrap(), -13.0, 0.02);
+    near(cb["max"][1].as_f64().unwrap(), -4.8, 0.02);
+    // Proxy box derives from the same footprint extent.
+    near(
+        u_custom["componentBounds"]["min"][0].as_f64().unwrap(),
+        12.3,
+        0.02,
+    );
+    near(
+        u_custom["componentBounds"]["max"][0].as_f64().unwrap(),
+        20.2,
+        0.02,
+    );
+    near(
+        u_custom["componentBounds"]["min"][1].as_f64().unwrap(),
+        -13.0,
+        0.02,
+    );
+    near(
+        u_custom["componentBounds"]["max"][1].as_f64().unwrap(),
+        -4.8,
+        0.02,
+    );
+
+    // U_ROT_PAD: footprint at (6, 15), pad rotated 90° with offset (1, 0) and line (0,0)-(2,0) width 0.4.
+    // Board KiCad x in [5.8, 6.2], y in [11.8, 14.2] -> scene x in [5.8, 6.2], y in [-14.2, -11.8].
+    let u_rot = fp("U_ROT_PAD");
+    let rb = &u_rot["footprintBounds"];
+    near(rb["min"][0].as_f64().unwrap(), 5.8, 0.02);
+    near(rb["max"][0].as_f64().unwrap(), 6.2, 0.02);
+    near(rb["min"][1].as_f64().unwrap(), -14.2, 0.02);
+    near(rb["max"][1].as_f64().unwrap(), -11.8, 0.02);
+
+    // U_TRAP: trapezoid at (24, 15) with size 1x1 and rect_delta (0, 2) -> width 3 in X, 1 in Y.
+    // Scene x in [22.5, 25.5], y in [-15.5, -14.5].
+    let u_trap = fp("U_TRAP");
+    let tb = &u_trap["footprintBounds"];
+    near(tb["min"][0].as_f64().unwrap(), 22.5, 0.02);
+    near(tb["max"][0].as_f64().unwrap(), 25.5, 0.02);
+    near(tb["min"][1].as_f64().unwrap(), -15.5, 0.02);
+    near(tb["max"][1].as_f64().unwrap(), -14.5, 0.02);
+
+    // Exported pads mesh bounds (glTF Y-up metres -> scene Z-up mm) must match the union of footprintBounds.
+    let pads = find_prim(&run, |p| p["extras"]["layer"] == "pads").expect("missing pads primitive");
+    let pmin = &pads["min"];
+    let pmax = &pads["max"];
+    near(pmin[0].as_f64().unwrap() * 1e3, 5.8, 0.05);
+    near(pmax[0].as_f64().unwrap() * 1e3, 25.5, 0.05);
+    near(-pmax[2].as_f64().unwrap() * 1e3, -15.5, 0.05);
+    near(-pmin[2].as_f64().unwrap() * 1e3, -4.8, 0.05);
+}

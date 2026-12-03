@@ -113,6 +113,8 @@ pub(crate) struct Shape {
     pub(crate) width: f64,
     pub(crate) style: LineStyle,
     pub(crate) filled: bool,
+    /// Net id (`0` = no net) for copper-layer graphics; `0` otherwise.
+    pub(crate) net: u32,
     /// Drawn by a DNP footprint.
     pub(crate) dnp: bool,
 }
@@ -764,7 +766,7 @@ impl<'a> Board<'a> {
                 _ => {
                     let mut shapes = (graphics || copper)
                         .then_some((&mut board.shapes, &mut board.shape_points));
-                    parse_graphic(
+                    if let Some(net) = parse_graphic(
                         &mut p,
                         name,
                         "gr_",
@@ -772,7 +774,14 @@ impl<'a> Board<'a> {
                         &board.copper_layers,
                         &mut board.edges,
                         &mut shapes,
-                    )?
+                    )? && copper
+                    {
+                        let net_name = board.net_name(net);
+                        let id = board.net_id(net_name);
+                        if let Some(shape) = board.shapes.last_mut() {
+                            shape.net = id;
+                        }
+                    }
                 }
             }
         }
@@ -1199,7 +1208,13 @@ impl<'a> Board<'a> {
                     }
                     let last_bit = 1u64 << self.copper_layers.len().saturating_sub(1).min(63);
                     for pad in &pads {
-                        grow_extent(&mut fp.extent, pad, fp.rotation);
+                        grow_extent(
+                            &mut fp.extent,
+                            pad,
+                            fp.rotation,
+                            &self.primitives,
+                            &self.primitive_points,
+                        );
                         if pad.kind == PadKind::ThroughHole
                             || (self.copper_layers.len() > 1
                                 && pad.layers & 1 != 0
@@ -1224,7 +1239,7 @@ impl<'a> Board<'a> {
                 _ => {
                     let mut shapes = (scratch.graphics || scratch.copper)
                         .then_some((&mut scratch.shapes, &mut scratch.shape_points));
-                    parse_graphic(
+                    if let Some(net) = parse_graphic(
                         p,
                         name,
                         "fp_",
@@ -1232,7 +1247,14 @@ impl<'a> Board<'a> {
                         &self.copper_layers,
                         &mut scratch.edges,
                         &mut shapes,
-                    )?
+                    )? && scratch.copper
+                    {
+                        let net_name = self.net_name(net);
+                        let id = self.net_id(net_name);
+                        if let Some(shape) = scratch.shapes.last_mut() {
+                            shape.net = id;
+                        }
+                    }
                 }
             }
         }
@@ -2361,24 +2383,119 @@ fn parse_machining(
     }
 }
 
-fn grow_extent(extent: &mut Option<(Vec2, Vec2)>, pad: &Pad, footprint_rotation: f64) {
-    let relative = (pad.rotation - footprint_rotation).to_radians();
+fn grow_extent(
+    extent: &mut Option<(Vec2, Vec2)>,
+    pad: &Pad,
+    footprint_rotation: f64,
+    primitives: &[Primitive],
+    primitive_points: &[Vec2],
+) {
+    let relative_deg = pad.rotation - footprint_rotation;
+    let relative = relative_deg.to_radians();
     let half = pad.size * 0.5;
     let (sin, cos) = relative.sin_cos();
     let hx = (half.x * cos).abs() + (half.y * sin).abs();
     let hy = (half.x * sin).abs() + (half.y * cos).abs();
-    let center = pad.at + rotate_kicad(pad.offset, relative.to_degrees());
-    let (lo, hi) = (
+    let to_fp = |local: Vec2| pad.at + rotate_kicad(local + pad.offset, relative_deg);
+    let center = to_fp(Vec2::ZERO);
+    let grow_box = |extent: &mut Option<(Vec2, Vec2)>, lo: Vec2, hi: Vec2| {
+        *extent = Some(match *extent {
+            None => (lo, hi),
+            Some((a, b)) => (
+                Vec2::new(a.x.min(lo.x), a.y.min(lo.y)),
+                Vec2::new(b.x.max(hi.x), b.y.max(hi.y)),
+            ),
+        });
+    };
+    let grow_pt = |extent: &mut Option<(Vec2, Vec2)>, p: Vec2, r: f64| {
+        grow_box(
+            extent,
+            Vec2::new(p.x - r, p.y - r),
+            Vec2::new(p.x + r, p.y + r),
+        );
+    };
+    grow_box(
+        extent,
         Vec2::new(center.x - hx, center.y - hy),
         Vec2::new(center.x + hx, center.y + hy),
     );
-    *extent = Some(match *extent {
-        None => (lo, hi),
-        Some((a, b)) => (
-            Vec2::new(a.x.min(lo.x), a.y.min(lo.y)),
-            Vec2::new(b.x.max(hi.x), b.y.max(hi.y)),
-        ),
-    });
+    if let PadShape::Trapezoid { delta } = pad.shape {
+        let (dx, dy) = (delta.x * 0.5, delta.y * 0.5);
+        for c in [
+            Vec2::new(-half.x - dy, half.y + dx),
+            Vec2::new(half.x + dy, half.y - dx),
+            Vec2::new(half.x - dy, -half.y + dx),
+            Vec2::new(-half.x + dy, -half.y - dx),
+        ] {
+            grow_pt(extent, to_fp(c), 0.0);
+        }
+    }
+    for primitive in &primitives[pad.primitives.start as usize..pad.primitives.end as usize] {
+        match *primitive {
+            Primitive::Line { a, b, width } => {
+                let r = width.max(0.0) * 0.5;
+                grow_pt(extent, to_fp(a), r);
+                grow_pt(extent, to_fp(b), r);
+            }
+            Primitive::Arc { a, mid, b, width } => {
+                let r = width.max(0.0) * 0.5;
+                let (fa, fm, fb) = (to_fp(a), to_fp(mid), to_fp(b));
+                grow_pt(extent, fa, r);
+                grow_pt(extent, fm, r);
+                grow_pt(extent, fb, r);
+                if let Some(c) = circle_center(fa, fm, fb) {
+                    let rad = (fa - c).length();
+                    let a0 = (fa.y - c.y).atan2(fa.x - c.x);
+                    let am = (fm.y - c.y).atan2(fm.x - c.x);
+                    let a1 = (fb.y - c.y).atan2(fb.x - c.x);
+                    let ccw_to_end = ccw_sweep(a0, a1);
+                    let ccw_to_mid = ccw_sweep(a0, am);
+                    let (start, sweep) = if ccw_to_mid <= ccw_to_end {
+                        (a0, ccw_to_end)
+                    } else {
+                        (a1, ccw_sweep(a1, a0))
+                    };
+                    for (angle, dir) in [
+                        (0.0, Vec2::new(1.0, 0.0)),
+                        (std::f64::consts::FRAC_PI_2, Vec2::new(0.0, 1.0)),
+                        (std::f64::consts::PI, Vec2::new(-1.0, 0.0)),
+                        (3.0 * std::f64::consts::FRAC_PI_2, Vec2::new(0.0, -1.0)),
+                    ] {
+                        if ccw_sweep(start, angle) <= sweep {
+                            grow_pt(extent, c + dir * rad, r);
+                        }
+                    }
+                }
+            }
+            Primitive::Circle {
+                center,
+                radius,
+                width,
+                ..
+            } => {
+                grow_pt(extent, to_fp(center), radius.abs() + width.max(0.0) * 0.5);
+            }
+            Primitive::Rect { a, b, width, .. } => {
+                let r = width.max(0.0) * 0.5;
+                for c in [a, Vec2::new(b.x, a.y), b, Vec2::new(a.x, b.y)] {
+                    grow_pt(extent, to_fp(c), r);
+                }
+            }
+            Primitive::Poly { points, width, .. } => {
+                let r = width.max(0.0) * 0.5;
+                for &p in &primitive_points[points.0 as usize..points.1 as usize] {
+                    grow_pt(extent, to_fp(p), r);
+                }
+            }
+            Primitive::Curve { control, width } => {
+                let r = width.max(0.0) * 0.5;
+                for i in 0..=BEZIER_SEGMENTS {
+                    let p = bezier_point(control, i as f64 / BEZIER_SEGMENTS as f64);
+                    grow_pt(extent, to_fp(p), r);
+                }
+            }
+        }
+    }
 }
 
 fn parse_model<'a>(p: &mut Parser<'a>) -> Result<Option<ModelRef<'a>>, Error> {
@@ -2423,9 +2540,9 @@ fn parse_model<'a>(p: &mut Parser<'a>) -> Result<Option<ModelRef<'a>>, Error> {
 
 /// One graphic item, appended to `out` as line and arc edges if it lies on
 /// `Edge.Cuts`. `prefix` is `gr_` for board items and `fp_` for footprint
-/// items.
-/// A `gr_*` or `fp_*` graphic: on `Edge.Cuts` it joins `out`; on a
-/// silkscreen or mask layer it joins `shapes` when those are wanted.
+/// items. On silkscreen, mask, paste, or copper layers it joins `shapes` when
+/// those are wanted. Returns the raw `(net ...)` atoms when a copper-layer
+/// shape was appended so the caller can resolve its net id.
 fn parse_graphic<'a>(
     p: &mut Parser<'a>,
     name: &str,
@@ -2434,13 +2551,17 @@ fn parse_graphic<'a>(
     copper_layers: &[&str],
     out: &mut Vec<RawEdge>,
     shapes: &mut Option<(&mut Vec<Shape>, &mut Vec<Vec2>)>,
-) -> Result<(), Error> {
+) -> Result<Option<NetAtoms<'a>>, Error> {
     let Some(kind) = name.strip_prefix(prefix) else {
-        return p.skip();
+        p.skip()?;
+        return Ok(None);
     };
     match kind {
         "line" | "arc" | "circle" | "rect" | "poly" | "curve" => {}
-        _ => return p.skip(),
+        _ => {
+            p.skip()?;
+            return Ok(None);
+        }
     }
     let mut start = Vec2::ZERO;
     let mut mid = None;
@@ -2453,6 +2574,7 @@ fn parse_graphic<'a>(
     let mut style = LineStyle::Solid;
     let mut filled = None;
     let mut radius = 0.0;
+    let mut net = (None, None);
     let mut pts: Vec<PolyPoint> = Vec::new();
     while let Some(field) = p.open()? {
         match field {
@@ -2467,6 +2589,7 @@ fn parse_graphic<'a>(
                 on_edge = layer == "Edge.Cuts";
                 tech = Tech::of_layer(layer, copper_layers);
             }
+            "net" => net = net_atoms(p)?,
             "width" => width = p.f64("width")?,
             "stroke" => {
                 (width, style) = parse_stroke(p)?;
@@ -2490,6 +2613,7 @@ fn parse_graphic<'a>(
     } else {
         Vec2::ZERO
     };
+    let mut copper_net = None;
     if let (Some(layer), Some((shapes, points))) = (tech, shapes.as_mut()) {
         let polygon = |points: &mut Vec<Vec2>, corners: &[Vec2], closed: bool| {
             let first = points.len() as u32;
@@ -2527,11 +2651,15 @@ fn parse_graphic<'a>(
             width,
             style,
             filled,
+            net: 0,
             dnp: false,
         });
+        if matches!(layer, Tech::Copper(_)) && (net.0.is_some() || net.1.is_some()) {
+            copper_net = Some(net);
+        }
     }
     if !on_edge {
-        return Ok(());
+        return Ok(copper_net);
     }
     match kind {
         "line" => out.push(RawEdge::Line { a: start, b: end }),
@@ -2556,7 +2684,7 @@ fn parse_graphic<'a>(
         }
         _ => push_polygon(&pts, out),
     }
-    Ok(())
+    Ok(copper_net)
 }
 
 /// The rest of a text item after its value: position, layer, effects.
@@ -2867,6 +2995,7 @@ fn parse_text_box<'a>(
             width,
             style: LineStyle::Solid,
             filled: false,
+            net: 0,
             dnp: false,
         });
     }
