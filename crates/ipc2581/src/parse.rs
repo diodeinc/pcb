@@ -41,6 +41,27 @@ pub(crate) fn parse(doc: &Dom) -> Result<Ipc2581> {
     parser.parse_document()
 }
 
+/// Parses only the document's `Avl` section, if present, skipping `Ecad`.
+pub(crate) fn parse_avl(doc: &Dom) -> Result<Option<(Avl, Interner)>> {
+    let Some(node) = doc
+        .children(doc.root())
+        .find(|&child| doc.name(child) == "Avl")
+    else {
+        return Ok(None);
+    };
+    let mut parser = Parser {
+        doc,
+        interner: InternerStore::Owned(Interner::new()),
+        ecad_units: None,
+        specs: HashMap::new(),
+    };
+    let avl = parser.parse_avl(&node)?;
+    let InternerStore::Owned(interner) = parser.interner else {
+        unreachable!()
+    };
+    Ok(Some((avl, interner)))
+}
+
 enum InternerStore<'a, 'b> {
     Owned(Interner),
     #[cfg_attr(target_family = "wasm", allow(dead_code))]

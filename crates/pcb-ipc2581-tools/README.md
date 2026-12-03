@@ -22,7 +22,7 @@ one canonical board. See the [assembly report contract](docs/assembly-report.md)
 
 `edit bom` applies path-based manufacturer, MPN, and supplier selections from
 JSON. Both `--selections` and `--output` are required; see the
-[selection format](src/commands/bom_edit.rs).
+[selection format](src/commands/hydrate/bom.rs).
 
 ```bash
 pcb ipc edit bom design.xml --selections selections.json --output selected.xml

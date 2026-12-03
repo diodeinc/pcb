@@ -22,7 +22,6 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::Read as _;
-use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
@@ -33,7 +32,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::utils::file as file_utils;
+use crate::utils::history::{prefixed, tag_prefix};
 
 /// Prefix shared by embedded model payload attributes on `<Step>` and model
 /// placement reference attributes on `<Component>`.
@@ -71,20 +70,6 @@ pub struct ExtractedModels {
     pub components: BTreeMap<String, Vec<ComponentModelRef>>,
 }
 
-/// One extracted STEP file entry recorded in `manifest.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExtractedModelEntry {
-    pub file: String,
-    pub bytes: usize,
-}
-
-/// Manifest written alongside unpacked `<sha256>.step` files by `pcb ipc extract-models`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ExtractedManifest {
-    pub models: BTreeMap<String, ExtractedModelEntry>,
-    pub components: BTreeMap<String, Vec<ComponentModelRef>>,
-}
-
 struct EncodedModel {
     sha256: String,
     base64_zstd: String,
@@ -106,18 +91,42 @@ pub fn embed_models(
     );
     let board = board.context("Failed to parse KiCad board for 3D models")?;
     let doc = doc.context("Failed to parse IPC-2581 XML")?;
-    let board_step = find_board_step(&doc)?;
+    let (edits, deleted_existing, summary) = embed_models_edits(&doc, &board, resolver)?;
+
+    let xml = if edits.is_empty() {
+        ipc_xml.to_string()
+    } else {
+        let spliced = doc.apply(edits)?;
+        if deleted_existing {
+            crate::utils::format::reformat_xml(&spliced)?
+        } else {
+            spliced
+        }
+    };
+    Ok(EmbedModelsResult { xml, ..summary })
+}
+
+/// Compute `diode.model.*` splice edits against an already-parsed [`Doc`] and
+/// KiCad [`Board`]. Unchanged attribute sets emit no edits so re-embedding is a
+/// no-op.
+pub(crate) fn embed_models_edits(
+    doc: &Doc<'_>,
+    board: &Board<'_>,
+    resolver: &ModelResolver,
+) -> Result<(Vec<Edit>, bool, EmbedModelsResult)> {
+    let ipc_xml = doc.full_source();
+    let board_step = find_board_step(doc)?;
 
     let mut edits = Vec::new();
     let mut deleted_existing = false;
+    let mut existing_step_attrs = Vec::new();
     let mut step_anchor = None;
     let mut components = Vec::new();
     let mut ipc_refdes = HashSet::new();
 
     for child in doc.children(board_step) {
-        if is_model_attr(&doc, child) {
-            edits.push(doc.delete(child));
-            deleted_existing = true;
+        if is_model_attr(doc, child) {
+            existing_step_attrs.push(child);
         } else if doc.name(child) != "NonstandardAttribute" {
             step_anchor.get_or_insert(child);
             if doc.name(child) == "Component"
@@ -167,7 +176,7 @@ pub fn embed_models(
     let unique_paths: Vec<Cow<'_, str>> = unique_paths.into_iter().collect();
     let resolved: Vec<(&str, std::result::Result<EncodedModel, String>)> = unique_paths
         .par_iter()
-        .map(|path| (path.as_ref(), load_and_encode_model(&board, resolver, path)))
+        .map(|path| (path.as_ref(), load_and_encode_model(board, resolver, path)))
         .collect();
 
     let mut path_to_sha: HashMap<&str, String> = HashMap::with_capacity(resolved.len());
@@ -191,20 +200,25 @@ pub fn embed_models(
         }
     }
 
-    if !models_by_sha.is_empty() {
-        let tag = attr_tag(&doc, board_step);
-        let indent = step_anchor.and_then(|a| leading_indent(ipc_xml, doc.span(a).start));
-        let mut attrs = String::new();
-        for (sha256, model) in &models_by_sha {
-            push_attr(
-                &mut attrs,
-                &tag,
-                &format!("{MODEL_ATTRIBUTE_PREFIX}{sha256}"),
-                &model.base64_zstd,
-                indent,
-            );
-        }
-        edits.push(insert_first(&doc, board_step, step_anchor, attrs));
+    let step_desired: Vec<(String, String)> = models_by_sha
+        .iter()
+        .map(|(sha256, model)| {
+            (
+                format!("{MODEL_ATTRIBUTE_PREFIX}{sha256}"),
+                model.base64_zstd.clone(),
+            )
+        })
+        .collect();
+    if replace_model_attrs(
+        doc,
+        ipc_xml,
+        board_step,
+        step_anchor,
+        &existing_step_attrs,
+        &step_desired,
+        &mut edits,
+    ) {
+        deleted_existing = true;
     }
 
     let mut ref_occurrence: HashMap<&str, usize> = HashMap::new();
@@ -215,89 +229,121 @@ pub fn embed_models(
         let occ = *count;
         *count += 1;
 
+        let mut existing_comp_attrs = Vec::new();
         let mut comp_anchor = None;
         for child in doc.children(comp_node) {
-            if is_model_attr(&doc, child) {
-                edits.push(doc.delete(child));
-                deleted_existing = true;
+            if is_model_attr(doc, child) {
+                existing_comp_attrs.push(child);
             } else if doc.name(child) != "NonstandardAttribute" {
                 comp_anchor.get_or_insert(child);
             }
         }
 
-        let Some((_, placements)) = footprints_by_ref
+        let mut desired = Vec::new();
+        if let Some((_, placements)) = footprints_by_ref
             .get(ref_des)
             .and_then(|fps| fps.get(occ).or_else(|| fps.first()))
-        else {
-            continue;
-        };
-
-        let tag = attr_tag(&doc, comp_node);
-        let indent = comp_anchor.and_then(|a| leading_indent(ipc_xml, doc.span(a).start));
-        let mut attrs = String::new();
-        let mut index = 0usize;
-        for p in placements {
-            let Some(sha256) = path_to_sha.get(p.path.as_ref()) else {
-                continue;
-            };
-            push_attr(
-                &mut attrs,
-                &tag,
-                &format!("{MODEL_ATTRIBUTE_PREFIX}{index}.sha256"),
-                sha256,
-                indent,
-            );
-            for (field, val, default) in [
-                ("offset_mm", p.offset_mm, [0.0; 3]),
-                ("rotate_deg", p.rotate_deg, [0.0; 3]),
-                ("scale", p.scale, [1.0; 3]),
-            ] {
-                if val
-                    .iter()
-                    .zip(default)
-                    .any(|(a, b)| (a - b).abs() > EPSILON)
-                {
-                    push_attr(
-                        &mut attrs,
-                        &tag,
-                        &format!("{MODEL_ATTRIBUTE_PREFIX}{index}.{field}"),
-                        &format!(
-                            "{},{},{}",
-                            fmt_num(val[0]),
-                            fmt_num(val[1]),
-                            fmt_num(val[2])
-                        ),
-                        indent,
-                    );
+        {
+            let mut index = 0usize;
+            for p in placements {
+                let Some(sha256) = path_to_sha.get(p.path.as_ref()) else {
+                    continue;
+                };
+                desired.push((
+                    format!("{MODEL_ATTRIBUTE_PREFIX}{index}.sha256"),
+                    sha256.clone(),
+                ));
+                for (field, val, default) in [
+                    ("offset_mm", p.offset_mm, [0.0; 3]),
+                    ("rotate_deg", p.rotate_deg, [0.0; 3]),
+                    ("scale", p.scale, [1.0; 3]),
+                ] {
+                    if val
+                        .iter()
+                        .zip(default)
+                        .any(|(a, b)| (a - b).abs() > EPSILON)
+                    {
+                        desired.push((
+                            format!("{MODEL_ATTRIBUTE_PREFIX}{index}.{field}"),
+                            format!(
+                                "{},{},{}",
+                                fmt_num(val[0]),
+                                fmt_num(val[1]),
+                                fmt_num(val[2])
+                            ),
+                        ));
+                    }
                 }
+                index += 1;
             }
-            index += 1;
+            if index > 0 {
+                matched_components += 1;
+            }
         }
-        if index > 0 {
-            matched_components += 1;
-            edits.push(insert_first(&doc, comp_node, comp_anchor, attrs));
+
+        if replace_model_attrs(
+            doc,
+            ipc_xml,
+            comp_node,
+            comp_anchor,
+            &existing_comp_attrs,
+            &desired,
+            &mut edits,
+        ) {
+            deleted_existing = true;
         }
     }
 
-    let xml = if edits.is_empty() {
-        ipc_xml.to_string()
-    } else {
-        let spliced = doc.apply(edits)?;
-        if deleted_existing {
-            crate::utils::format::reformat_xml(&spliced)?
-        } else {
-            spliced
-        }
-    };
+    Ok((
+        edits,
+        deleted_existing,
+        EmbedModelsResult {
+            xml: String::new(),
+            unique_models: models_by_sha.len(),
+            matched_components,
+            total_raw_bytes: models_by_sha.values().map(|m| m.raw_bytes).sum(),
+            total_zstd_bytes: models_by_sha.values().map(|m| m.zstd_bytes).sum(),
+            warnings,
+        },
+    ))
+}
 
-    Ok(EmbedModelsResult {
-        xml,
-        unique_models: models_by_sha.len(),
-        matched_components,
-        total_raw_bytes: models_by_sha.values().map(|m| m.raw_bytes).sum(),
-        total_zstd_bytes: models_by_sha.values().map(|m| m.zstd_bytes).sum(),
-        warnings,
-    })
+/// Replace `existing` `diode.model.*` attributes on `parent` with `desired`,
+/// emitting nothing when they already match. Returns true when any existing
+/// node was deleted.
+fn replace_model_attrs(
+    doc: &Doc<'_>,
+    ipc_xml: &str,
+    parent: Node,
+    anchor: Option<Node>,
+    existing: &[Node],
+    desired: &[(String, String)],
+    edits: &mut Vec<Edit>,
+) -> bool {
+    let unchanged = existing.len() == desired.len()
+        && existing.iter().zip(desired).all(|(&node, (name, value))| {
+            doc.attr(node, "name") == Some(name.as_str())
+                && doc.attr(node, "type") == Some("STRING")
+                && doc.attr(node, "value") == Some(value.as_str())
+        });
+    if unchanged {
+        return false;
+    }
+    let mut deleted = false;
+    for &node in existing {
+        edits.push(doc.delete(node));
+        deleted = true;
+    }
+    if !desired.is_empty() {
+        let tag = prefixed(tag_prefix(doc.source(parent)), "NonstandardAttribute");
+        let indent = anchor.and_then(|a| leading_indent(ipc_xml, doc.span(a).start));
+        let mut attrs = String::new();
+        for (name, value) in desired {
+            push_attr(&mut attrs, &tag, name, value, indent);
+        }
+        edits.push(insert_first(doc, parent, anchor, attrs));
+    }
+    deleted
 }
 
 /// Extract embedded STEP models and per-component placement references from an
@@ -443,19 +489,6 @@ fn insert_first(doc: &Doc<'_>, parent: Node, anchor: Option<Node>, text: String)
     match anchor {
         Some(a) => doc.insert_before(a, text),
         None => doc.append_inside(parent, text),
-    }
-}
-
-fn attr_tag(doc: &Doc<'_>, node: Node) -> Cow<'static, str> {
-    let prefix = doc.source(node).strip_prefix('<').and_then(|raw| {
-        let end = raw
-            .bytes()
-            .position(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/'))?;
-        raw[..end].split_once(':').map(|(p, _)| p)
-    });
-    match prefix {
-        Some(p) => Cow::Owned(format!("{p}:NonstandardAttribute")),
-        None => Cow::Borrowed("NonstandardAttribute"),
     }
 }
 
@@ -607,108 +640,6 @@ fn leading_indent(source: &str, at: usize) -> Option<&str> {
         .bytes()
         .all(|b| b == b' ' || b == b'\t')
         .then_some(indent)
-}
-
-/// CLI entrypoint for `pcb ipc embed-models`.
-pub fn execute(
-    ipc_file: &Path,
-    board_file: &Path,
-    output: &Path,
-    resolver: &ModelResolver,
-) -> Result<()> {
-    let ipc_xml = file_utils::load_ipc_file(ipc_file)?;
-    let kicad_pcb = std::fs::read(board_file)
-        .with_context(|| format!("Failed to read KiCad board: {}", board_file.display()))?;
-
-    let result = embed_models(&ipc_xml, &kicad_pcb, resolver)?;
-    for warning in &result.warnings {
-        eprintln!("warning: {warning}");
-    }
-
-    let dest = if output.as_os_str() == "-" {
-        pcb_ui::write_stdout(|stdout| stdout.write_all(result.xml.as_bytes()))?;
-        "stdout".to_string()
-    } else {
-        file_utils::save_ipc_file(output, &result.xml)?;
-        output.display().to_string()
-    };
-    eprintln!(
-        "✓ Embedded {} STEP model(s) across {} component(s) in {dest} ({} -> {} bytes zstd)",
-        result.unique_models,
-        result.matched_components,
-        result.total_raw_bytes,
-        result.total_zstd_bytes,
-    );
-    Ok(())
-}
-
-/// CLI entrypoint for `pcb ipc extract-models`.
-pub fn execute_extract(ipc_file: &Path, output_dir: &Path) -> Result<()> {
-    let ipc_xml = file_utils::load_ipc_file(ipc_file)?;
-    let extracted = extract_embedded_models(&ipc_xml)?;
-
-    for (ref_des, refs) in &extracted.components {
-        for r in refs {
-            if !extracted.models.contains_key(&r.sha256) {
-                eprintln!(
-                    "warning: component {ref_des} references missing embedded model {}",
-                    r.sha256
-                );
-            }
-        }
-    }
-
-    std::fs::create_dir_all(output_dir).with_context(|| {
-        format!(
-            "Failed to create output directory: {}",
-            output_dir.display()
-        )
-    })?;
-    extracted
-        .models
-        .par_iter()
-        .try_for_each(|(sha256, bytes)| {
-            let path = output_dir.join(format!("{sha256}.step"));
-            std::fs::write(&path, bytes)
-                .with_context(|| format!("Failed to write STEP model: {}", path.display()))
-        })?;
-
-    let manifest = ExtractedManifest {
-        models: extracted
-            .models
-            .iter()
-            .map(|(sha256, bytes)| {
-                (
-                    sha256.clone(),
-                    ExtractedModelEntry {
-                        file: format!("{sha256}.step"),
-                        bytes: bytes.len(),
-                    },
-                )
-            })
-            .collect(),
-        components: extracted.components,
-    };
-    let manifest_path = output_dir.join("manifest.json");
-    let mut json =
-        serde_json::to_string_pretty(&manifest).context("Failed to serialize model manifest")?;
-    json.push('\n');
-    std::fs::write(&manifest_path, json).with_context(|| {
-        format!(
-            "Failed to write model manifest: {}",
-            manifest_path.display()
-        )
-    })?;
-
-    let total_bytes: usize = manifest.models.values().map(|m| m.bytes).sum();
-    eprintln!(
-        "✓ Extracted {} STEP model(s) ({} bytes) across {} component(s) to {}",
-        manifest.models.len(),
-        total_bytes,
-        manifest.components.len(),
-        output_dir.display(),
-    );
-    Ok(())
 }
 
 #[cfg(test)]
@@ -964,40 +895,6 @@ mod tests {
         let sha_a = sha(SAMPLE_STEP_A);
         assert_eq!(extracted.models[&sha_a], SAMPLE_STEP_A);
         assert_eq!(extracted.components["R1"][0].sha256, sha_a);
-    }
-
-    #[test]
-    fn extract_models_writes_step_files_and_manifest() {
-        let dir = tempfile::tempdir().unwrap();
-        let (pcb_path, ipc_in, ipc_out, out_dir) = (
-            dir.path().join("board.kicad_pcb"),
-            dir.path().join("in.xml"),
-            dir.path().join("embedded.xml"),
-            dir.path().join("unpacked"),
-        );
-        std::fs::write(&pcb_path, sample_kicad_pcb()).unwrap();
-        std::fs::write(&ipc_in, SAMPLE_IPC).unwrap();
-
-        execute(&ipc_in, &pcb_path, &ipc_out, &ModelResolver::default()).unwrap();
-        execute_extract(&ipc_out, &out_dir).unwrap();
-
-        let (sha_a, sha_b) = (sha(SAMPLE_STEP_A), sha(SAMPLE_STEP_B));
-        assert_eq!(
-            std::fs::read(out_dir.join(format!("{sha_a}.step"))).unwrap(),
-            SAMPLE_STEP_A
-        );
-        assert_eq!(
-            std::fs::read(out_dir.join(format!("{sha_b}.step"))).unwrap(),
-            SAMPLE_STEP_B
-        );
-
-        let manifest: ExtractedManifest =
-            serde_json::from_slice(&std::fs::read(out_dir.join("manifest.json")).unwrap()).unwrap();
-        let expected =
-            extract_embedded_models(&std::fs::read_to_string(&ipc_out).unwrap()).unwrap();
-        assert_eq!(manifest.models[&sha_a].bytes, SAMPLE_STEP_A.len());
-        assert_eq!(manifest.models[&sha_b].file, format!("{sha_b}.step"));
-        assert_eq!(manifest.components, expected.components);
     }
 
     #[test]

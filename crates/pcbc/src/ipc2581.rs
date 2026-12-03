@@ -48,10 +48,6 @@ enum Commands {
     },
     /// Generate the test-fixture interposer board for a board-array panel
     Interposer(InterposerArgs),
-    /// Embed component 3D STEP models from a KiCad board into an IPC-2581 XML file
-    EmbedModels(EmbedModelsArgs),
-    /// Extract embedded 3D STEP models and component placement manifest from an IPC-2581 XML file
-    ExtractModels(ExtractModelsArgs),
     /// List ICT fixture contacts (components with an `Ict` BOM characteristic)
     Ict {
         /// IPC-2581 XML file to export from
@@ -86,6 +82,8 @@ enum Commands {
         #[arg(long, default_value = "release")]
         format: commands::cpl::CplFormat,
     },
+    /// Apply provenance, population, BOM selections, and optional STEP models in one pass
+    Hydrate(HydrateArgs),
     /// Edit IPC-2581 data
     Edit {
         #[command(subcommand)]
@@ -222,27 +220,15 @@ struct InterposerArgs {
 }
 
 #[derive(Args)]
-struct EmbedModelsArgs {
-    /// IPC-2581 XML file to embed models into
+struct HydrateArgs {
+    /// IPC-2581 XML file to hydrate (.xml or .xml.zst)
     #[arg(value_hint = clap::ValueHint::FilePath)]
     file: PathBuf,
-    /// KiCad `.kicad_pcb` board file carrying footprint model references and embedded files
-    #[arg(value_hint = clap::ValueHint::FilePath)]
-    board: PathBuf,
-    /// Output IPC-2581 XML file (or '-' for stdout)
+    /// JSON hydrate manifest (or '-' for stdin)
+    #[arg(short, long, value_name = "FILE|-", value_hint = clap::ValueHint::FilePath)]
+    manifest: PathBuf,
+    /// Output IPC-2581 XML file (.xml, .xml.zst, or '-' for stdout)
     #[arg(short, long, value_hint = clap::ValueHint::AnyPath)]
-    output: PathBuf,
-    #[command(flatten)]
-    models: pcb_step::cli::ModelResolverArgs,
-}
-
-#[derive(Args)]
-struct ExtractModelsArgs {
-    /// IPC-2581 XML file containing embedded STEP models
-    #[arg(value_hint = clap::ValueHint::FilePath)]
-    file: PathBuf,
-    /// Output directory where `<sha256>.step` files and `manifest.json` are written
-    #[arg(short, long, value_hint = clap::ValueHint::DirPath)]
     output: PathBuf,
 }
 
@@ -633,15 +619,6 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
             }
             Ok(())
         }
-        Commands::EmbedModels(EmbedModelsArgs {
-            file,
-            board,
-            output,
-            models,
-        }) => commands::embed_models::execute(&file, &board, &output, &models.build(&board)?),
-        Commands::ExtractModels(ExtractModelsArgs { file, output }) => {
-            commands::embed_models::execute_extract(&file, &output)
-        }
         Commands::Ict { file, output, side } => commands::ict::execute(
             &file,
             &commands::ict::IctOptions { output, side },
@@ -663,6 +640,11 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
             },
             resolution,
         ),
+        Commands::Hydrate(HydrateArgs {
+            file,
+            manifest,
+            output,
+        }) => commands::hydrate::execute(&file, &manifest, &output),
         Commands::Edit { command } => match command {
             EditCommands::RemoveUnusedViaLands { file, output } => {
                 commands::unused_via_lands::execute(&file, &output, resolution)
@@ -1146,7 +1128,7 @@ mod tests {
     }
 
     #[test]
-    fn no_models_opt_out_and_embed_models_subcommand_parse() {
+    fn no_models_opt_out_and_hydrate_subcommand_parse() {
         for args in [
             vec!["pcb", "publish", "--no-models"],
             vec!["pcb", "dfm", "board.zen", "--no-models"],
@@ -1165,18 +1147,13 @@ mod tests {
             vec![
                 "pcb",
                 "ipc",
-                "embed-models",
-                "in.xml",
-                "board.kicad_pcb",
+                "hydrate",
+                "in.xml.zst",
+                "--manifest",
+                "hydrate.json",
                 "-o",
-                "out.xml",
-                "--project-models",
-                "--model-dir",
-                "/tmp",
-                "--model-var",
-                "KICAD9_3DMODEL_DIR=/tmp",
+                "out.xml.zst",
             ],
-            vec!["pcb", "ipc", "extract-models", "in.xml", "-o", "models_out"],
         ] {
             assert!(crate::Cli::try_parse_from(args.clone()).is_ok(), "{args:?}");
         }
