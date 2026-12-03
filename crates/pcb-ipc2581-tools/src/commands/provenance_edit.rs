@@ -27,6 +27,9 @@ pub struct ProvenanceInput {
     pub history: HistoryInfo,
     /// The CadHeader Spec to write, replacing a Spec of the same name.
     pub spec: Option<ConfigurationSpec>,
+    /// Additional named configuration specs, e.g. one per allocated lot.
+    #[serde(default)]
+    pub additional_specs: Vec<ConfigurationSpec>,
     /// The Person the history ChangeRec is attributed to.
     pub changed_by: String,
 }
@@ -158,7 +161,11 @@ pub fn set_provenance(xml: &str, input: &ProvenanceInput) -> Result<String> {
         &history_attrs,
     )?);
 
-    if let Some(spec) = &input.spec {
+    let mut names = std::collections::HashSet::new();
+    for spec in input.spec.iter().chain(&input.additional_specs) {
+        if !names.insert(&spec.name) {
+            bail!("Duplicate provenance spec: {}", spec.name);
+        }
         edits.push(spec_edit(&doc, spec)?);
     }
 
