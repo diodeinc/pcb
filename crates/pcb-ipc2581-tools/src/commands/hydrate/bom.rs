@@ -87,7 +87,7 @@ fn validate_selections(selections: &[BomSelection]) -> Result<()> {
             s.external_part_identifier.is_none() || s.external_part_library.is_some(),
             "Selection externalPartIdentifier requires externalPartLibrary"
         );
-        for (name, val) in [
+        for (k, v) in [
             ("path", Some(s.path.as_str())),
             ("refdes", s.refdes.as_deref()),
             ("manufacturer", Some(s.manufacturer.as_str())),
@@ -104,7 +104,7 @@ fn validate_selections(selections: &[BomSelection]) -> Result<()> {
                 s.external_part_identifier.as_deref(),
             ),
         ] {
-            check(name, val)?;
+            check(k, v)?;
         }
         let mut aliases = HashSet::new();
         for (i, a) in s.mpn_aliases.iter().enumerate() {
@@ -390,10 +390,13 @@ fn apply_avl(
     let item = &mut avl.items[idx];
 
     for vmpn in &mut item.vmpn_list {
-        let legacy = vmpn.chosen.filter(|&c| c).and(prev_fl);
+        let mut legacy = vmpn.chosen.filter(|&c| c).and(prev_fl);
         for m in &mut vmpn.mpns {
             let cur = m.moisture_sensitivity.map(MoistureSensitivity::as_str);
-            if legacy.is_some_and(|(v, n)| i.resolve(m.name) == n && cur == Some(v)) {
+            if legacy
+                .take_if(|(_, n)| i.resolve(m.name) == *n)
+                .is_some_and(|(v, _)| cur == Some(v))
+            {
                 m.moisture_sensitivity = None;
             }
             if let Some(prev) = m

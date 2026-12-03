@@ -27,11 +27,9 @@ pub use provenance::{Party, ProvenanceInput};
 pub const HYDRATE_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct PopulationInput {
-    #[serde(default)]
     pub dnp: Vec<String>,
-    #[serde(default)]
     pub populate: Vec<String>,
 }
 
@@ -100,7 +98,7 @@ impl HydrateContext {
         );
         let existing = children_named(doc, header, "Spec")
             .find(|&c| doc.attr(c, "name") == Some(spec.name.as_str()));
-        let p = tag_prefix(doc.source(existing.unwrap_or(header)));
+        let p = tag_prefix(doc.source(header));
         let q = |local| prefixed(p, local);
         let mut w = XmlWriter::new();
         w.start_element(&q("Spec"), &[("name", spec.name.as_str())]);
@@ -367,7 +365,7 @@ fn xml_nodes_eq(doc: &Doc<'_>, existing: &[Node], xml: &str) -> bool {
     if existing.is_empty() && xml.is_empty() {
         return true;
     }
-    let p = existing.first().map_or("", |&n| tag_prefix(doc.source(n)));
+    let p = tag_prefix(xml);
     let wrapped = if p.is_empty() {
         format!("<_>{xml}</_>")
     } else {
@@ -1212,6 +1210,40 @@ mod tests {
         assert!(cleared.contains("SelectedSupplierLeadTime"));
         assert!(cleared.contains(r#"name="AUTHORED-MPN" rank="3" moistureSensitivity="72_HOURS""#));
 
+        // Legacy digikey-avl migration owns only the first matching MPN in the chosen option.
+        let dup_mpn_xml = base_xml.replace(
+            r#"<AvlMpn name="MPN&lt;&amp;&quot;" rank="1" moistureSensitivity="48_HOURS"/>"#,
+            concat!(
+                r#"<AvlMpn name="MPN&lt;&amp;&quot;" rank="1" moistureSensitivity="48_HOURS"/>"#,
+                r#"<AvlMpn name="MPN&lt;&amp;&quot;" rank="4" moistureSensitivity="48_HOURS"/>"#,
+            ),
+        );
+        let dup_cleared = hydrate_json(
+            &dup_mpn_xml,
+            serde_json::json!({
+                "schema_version": 1,
+                "bom": [{
+                    "path": "Power.R1",
+                    "manufacturerId": "550e8400-e29b-41d4-a716-446655440000",
+                    "manufacturer": "New & <Mfr>",
+                    "mpn": "MPN<&\""
+                }]
+            }),
+        )
+        .unwrap()
+        .xml
+        .unwrap();
+        let dup_doc = Doc::parse(&dup_cleared).unwrap();
+        let attr_for_rank = |r| {
+            dup_doc
+                .find_all("AvlMpn")
+                .into_iter()
+                .find(|&n| dup_doc.attr(n, "rank") == Some(r))
+                .and_then(|n| dup_doc.attr(n, "moistureSensitivity"))
+        };
+        assert_eq!(attr_for_rank("1"), None);
+        assert_eq!(attr_for_rank("4"), Some("48_HOURS"));
+
         // Existing `other` on AvlMpn is never overwritten by floor-life ownership.
         let with_other = base_xml.replace(
             r#"<AvlMpn name="MPN&lt;&amp;&quot;" rank="1" moistureSensitivity="48_HOURS"/>"#,
@@ -1342,10 +1374,10 @@ mod tests {
         ipc2581::validate(&models_only).unwrap();
         assert!(models_only.contains("<ipc:ChangeRec "));
 
-        // 3. Spec with multiline/indented text OR extra property attributes (e.g. unit) updates.
+        // 3. Spec with local xmlns prefix, multiline text, OR extra property attributes updates cleanly.
         let multiline_spec = BOARD_XML.replace(
             r#"<CadHeader units="MILLIMETER"/>"#,
-            "<CadHeader units=\"MILLIMETER\"><Spec name=\"LOT:A\"><General type=\"CONFIGURATION\"><Property name=\"supplier\" text=\"Digi-\n    Key\"/><Property name=\"width\" value=\"2\" unit=\"INCH\"/></General></Spec></CadHeader>",
+            "<CadHeader units=\"MILLIMETER\"><ipc:Spec xmlns:ipc=\"http://webstds.ipc.org/2581\" name=\"LOT:A\"><ipc:General type=\"CONFIGURATION\"><ipc:Property name=\"supplier\" text=\"Digi-\n    Key\"/><ipc:Property name=\"width\" value=\"2\" unit=\"INCH\"/></ipc:General></ipc:Spec></CadHeader>",
         );
         let fixed_spec = hydrate_json(
             &multiline_spec,
@@ -1360,9 +1392,11 @@ mod tests {
         .unwrap()
         .xml
         .expect("multiline/extra-attr spec must update");
+        ipc2581::Ipc2581::parse_validated(&fixed_spec).unwrap();
         assert!(fixed_spec.contains(r#"<Property name="supplier" text="Digi-Key"/>"#));
         assert!(fixed_spec.contains(r#"<Property name="width" value="2"/>"#));
         assert!(!fixed_spec.contains(r#"unit="INCH""#));
+        assert!(!fixed_spec.contains("<ipc:Spec"));
 
         // 3b. Updating an existing prefixed LogisticHeader entry preserves prefix and local xmlns.
         let local_ns_header = BOARD_XML.replace(
