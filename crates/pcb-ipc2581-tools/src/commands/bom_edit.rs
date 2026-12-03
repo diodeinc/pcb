@@ -16,8 +16,7 @@ const PART_IDENTITY_DEFINITION_SOURCE: &str = "urn:diode:ipc2581:part-identity:v
 const EXTERNAL_PART_IDENTIFIER: &str = "ExternalPartIdentifier";
 const MANUFACTURER_PART_NUMBER_ALIAS: &str = "ManufacturerPartNumberAlias";
 const DIGIKEY_DEFINITION_SOURCE: &str = "urn:diode:ipc2581:digikey:v1";
-const DIGIKEY_AVL_DEFINITION_SOURCE: &str = "urn:diode:ipc2581:digikey-avl:v1";
-const AVL_MOISTURE_SENSITIVITY: &str = "AvlMoistureSensitivity";
+const DIGIKEY_FLOOR_LIFE_PREFIX: &str = "urn:diode:ipc2581:digikey-floor-life:v1:";
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -64,7 +63,6 @@ struct ResolvedSelection<'a> {
     selection: &'a Selection,
     oem_design_number: String,
     used_refdes_fallback: bool,
-    previous_digikey_floor_life: Option<(&'a str, &'a str)>,
 }
 
 #[derive(Debug)]
@@ -74,7 +72,6 @@ struct BomHydration<'a> {
     external_part_identifier: Option<String>,
     mpn_aliases: Vec<String>,
     digi_key: Option<&'a DigiKeyAttributes>,
-    digikey_floor_life: Option<(MoistureSensitivity, &'a str)>,
 }
 
 #[derive(Debug, Default)]
@@ -260,7 +257,7 @@ fn parse_selections(content: &str) -> Result<Vec<Selection>> {
 }
 
 fn resolve_selections<'a>(
-    ipc: &'a ipc2581::Ipc2581,
+    ipc: &ipc2581::Ipc2581,
     selections: &'a [Selection],
 ) -> Result<Vec<ResolvedSelection<'a>>> {
     let bom = ipc.bom().ok_or_else(|| anyhow::anyhow!("No BOM section"))?;
@@ -268,24 +265,6 @@ fn resolve_selections<'a>(
     let resolved = selections
         .iter()
         .map(|selection| {
-            let resolved_for_item = |item: &ipc2581::types::BomItem, used_refdes_fallback| {
-                let previous_digikey_floor_life = item.characteristics.as_ref().and_then(|chars| {
-                    chars.textuals.iter().find_map(|textual| {
-                        if ipc.resolve(textual.definition_source?) != DIGIKEY_AVL_DEFINITION_SOURCE
-                            || ipc.resolve(textual.name?) != AVL_MOISTURE_SENSITIVITY
-                        {
-                            return None;
-                        }
-                        ipc.resolve(textual.value?).split_once(':')
-                    })
-                });
-                ResolvedSelection {
-                    selection,
-                    oem_design_number: ipc.resolve(item.oem_design_number_ref).to_string(),
-                    used_refdes_fallback,
-                    previous_digikey_floor_life,
-                }
-            };
             let path_matches: Vec<_> = bom
                 .items
                 .iter()
@@ -304,7 +283,11 @@ fn resolve_selections<'a>(
                 .collect();
 
             match path_matches.as_slice() {
-                [item] => Ok(resolved_for_item(item, false)),
+                [item] => Ok(ResolvedSelection {
+                    selection,
+                    oem_design_number: ipc.resolve(item.oem_design_number_ref).to_string(),
+                    used_refdes_fallback: false,
+                }),
                 [] => {
                     let Some(refdes) = selection.refdes.as_deref() else {
                         anyhow::bail!("Selection path not found: {}", selection.path);
@@ -319,7 +302,11 @@ fn resolve_selections<'a>(
                         .collect();
 
                     match refdes_matches.as_slice() {
-                        [item] => Ok(resolved_for_item(item, true)),
+                        [item] => Ok(ResolvedSelection {
+                            selection,
+                            oem_design_number: ipc.resolve(item.oem_design_number_ref).to_string(),
+                            used_refdes_fallback: true,
+                        }),
                         [] => anyhow::bail!(
                             "Selection path not found and fallback RefDes not found: {} ({})",
                             selection.path,
@@ -523,17 +510,17 @@ fn apply_selection<'a>(
     };
 
     for vmpn in &mut item.vmpn_list {
-        // Clear only the exact value we wrote on the previous selection. An
-        // unmarked or subsequently changed floor life belongs to the source.
-        if vmpn.chosen == Some(true)
-            && let Some((previous_value, previous_mpn)) = resolved.previous_digikey_floor_life
-            && let Some(mpn) = vmpn
-                .mpns
-                .iter_mut()
-                .find(|mpn| interner.resolve(mpn.name) == previous_mpn)
-            && mpn.moisture_sensitivity.map(MoistureSensitivity::as_str) == Some(previous_value)
-        {
-            mpn.moisture_sensitivity = None;
+        for mpn in &mut vmpn.mpns {
+            if let Some(previous) = mpn.other.and_then(|other| {
+                interner
+                    .resolve(other)
+                    .strip_prefix(DIGIKEY_FLOOR_LIFE_PREFIX)
+            }) {
+                if mpn.moisture_sensitivity.map(MoistureSensitivity::as_str) == Some(previous) {
+                    mpn.moisture_sensitivity = None;
+                }
+                mpn.other = None;
+            }
         }
         vmpn.chosen = None;
     }
@@ -574,7 +561,6 @@ fn apply_selection<'a>(
         .external_part_library_mpn
         .as_deref()
         .map(|value| interner.intern(value));
-    let mut digikey_floor_life = None;
     if let Some(msl) = selection
         .digi_key
         .as_ref()
@@ -586,9 +572,14 @@ fn apply_selection<'a>(
             .iter_mut()
             .find(|mpn| interner.resolve(mpn.name) == selection.mpn)
             && mpn.moisture_sensitivity.is_none()
+            && mpn.other.is_none()
         {
+            // Keep provenance with the value without overwriting authored AVL data.
             mpn.moisture_sensitivity = Some(floor_life);
-            digikey_floor_life = Some((floor_life, selection.mpn.as_str()));
+            mpn.other = Some(interner.intern(&format!(
+                "{DIGIKEY_FLOOR_LIFE_PREFIX}{}",
+                floor_life.as_str()
+            )));
         }
     }
 
@@ -598,7 +589,6 @@ fn apply_selection<'a>(
         external_part_identifier: selection.external_part_identifier.clone(),
         mpn_aliases: selection.mpn_aliases.clone(),
         digi_key: selection.digi_key.as_ref(),
-        digikey_floor_life,
     })
 }
 
@@ -798,10 +788,8 @@ fn bom_hydration_edits(
                     doc.attr(textual, "textualCharacteristicName"),
                     Some(EXTERNAL_PART_IDENTIFIER | MANUFACTURER_PART_NUMBER_ALIAS)
                 );
-            let is_digikey = matches!(
-                doc.attr(textual, "definitionSource"),
-                Some(DIGIKEY_DEFINITION_SOURCE | DIGIKEY_AVL_DEFINITION_SOURCE)
-            );
+            let is_digikey =
+                doc.attr(textual, "definitionSource") == Some(DIGIKEY_DEFINITION_SOURCE);
             if is_diode_offer || is_diode_part_identity || is_digikey {
                 edits.push(doc.delete(textual));
             }
@@ -862,19 +850,6 @@ fn bom_hydration_edits(
                         ("definitionSource", DIGIKEY_DEFINITION_SOURCE),
                         ("textualCharacteristicName", name.as_str()),
                         ("textualCharacteristicValue", value.as_str()),
-                    ],
-                );
-            }
-            if let Some((floor_life, mpn)) = hydration.digikey_floor_life {
-                writer.empty_element(
-                    "Textual",
-                    &[
-                        ("definitionSource", DIGIKEY_AVL_DEFINITION_SOURCE),
-                        ("textualCharacteristicName", AVL_MOISTURE_SENSITIVITY),
-                        (
-                            "textualCharacteristicValue",
-                            &format!("{}:{mpn}", floor_life.as_str()),
-                        ),
                     ],
                 );
             }
@@ -1322,11 +1297,9 @@ mod tests {
             Some("72_HOURS")
         );
         assert!(cleared_doc.find_all("Textual").into_iter().all(|node| {
-            !matches!(
-                cleared_doc.attr(node, "definitionSource"),
-                Some(DIGIKEY_DEFINITION_SOURCE | DIGIKEY_AVL_DEFINITION_SOURCE)
-            )
+            cleared_doc.attr(node, "definitionSource") != Some(DIGIKEY_DEFINITION_SOURCE)
         }));
+        assert!(!cleared_xml.contains(DIGIKEY_FLOOR_LIFE_PREFIX));
         let identity_textuals = cleared_doc
             .find_all("Textual")
             .into_iter()
@@ -1354,5 +1327,24 @@ mod tests {
             cleared_doc.attr(selected_mpn, "moistureSensitivity"),
             Some("24_HOURS")
         );
+
+        // If the source already uses `other`, leave it alone even if floor life is absent.
+        let authored = input_xml.replace(
+            "<AvlMpn name=\"MPN&lt;&amp;&quot;\"/>",
+            "<AvlMpn name=\"MPN&lt;&amp;&quot;\" other=\"inspection note\"/>",
+        );
+        std::fs::write(&input, authored).unwrap();
+        std::fs::write(
+            &selections,
+            r#"[{"path":"Power.R1","manufacturerId":"550E8400E29B41D4A716446655440000","manufacturer":"New & <Manufacturer>","mpn":"MPN<&\"","digiKey":{"characteristics":[["MoistureSensitivityLevel","3 (168 Hours)"]],"moistureSensitivity":"168_HOURS"}}]"#,
+        )
+        .unwrap();
+        execute_selections(&input, &selections, &cleared_output).unwrap();
+        let output = std::fs::read_to_string(&cleared_output).unwrap();
+        let doc = ipc2581::edit::Doc::parse(&output).unwrap();
+        let selected_mpn = unique_node_by_attr(&doc, "AvlMpn", "name", "MPN<&\"").unwrap();
+        assert_eq!(doc.attr(selected_mpn, "other"), Some("inspection note"));
+        assert_eq!(doc.attr(selected_mpn, "moistureSensitivity"), None);
+        assert!(output.contains("textualCharacteristicValue=\"3 (168 Hours)\""));
     }
 }
