@@ -182,6 +182,10 @@ pub struct PublishArgs {
     #[arg(long, value_enum)]
     pub exclude: Vec<release::ArtifactType>,
 
+    /// Skip embedding component 3D STEP models in the exported IPC-2581 file
+    #[arg(long)]
+    pub no_models: bool,
+
     /// Path to publish from (defaults to current directory).
     /// If a .zen file is provided, publishes a board release.
     /// Otherwise, publishes dirty packages in the workspace.
@@ -550,6 +554,7 @@ fn publish_board(zen_path: &Path, args: &PublishArgs) -> Result<()> {
         version: git::rev_parse_short_head(&workspace.root).unwrap_or_else(|| "unknown".into()),
         suppress: args.suppress.clone(),
         exclude: args.exclude.clone(),
+        no_models: args.no_models,
         check_bom_offers: false,
     };
 

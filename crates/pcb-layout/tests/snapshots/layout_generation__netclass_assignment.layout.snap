@@ -1,0 +1,9 @@
+---
+source: crates/pcb-layout/tests/layout_generation.rs
+expression: summary(& board)
+---
+footprint U1 path=U1 fpid=stdlib_kicad-footprints_Connector_PinHeader_2.54mm:PinHeader_2x05_P2.54mm_Vertical value=? at=(147.225 99.92) layer="F.Cu" attr=(through_hole exclude_from_bom) pads=[1=CLK_50 2=SPI_CLK_50 3=CLK_51 4=USB_D_P 5=USB_D_N 6=HDMI_P 7=HDMI_N 8=HIGH_Z 9=GND 10=VCC]
+footprint R1 path=USB_MOD.R_USB.R fpid=stdlib_kicad-footprints_Resistor_SMD:R_0603_1608Metric value=0 at=(156.665 98.4) layer="F.Cu" attr=(smd) pads=[1=USB_D_P 2=USB_D_N]
+footprint C1 path=HDMI_MOD.C_DIFFPAIR.C fpid=stdlib_kicad-footprints_Capacitor_SMD:C_0603_1608Metric value=0F at=(156.665 99.91) layer="F.Cu" attr=(smd) pads=[1=HDMI_P 2=HDMI_N]
+footprint U2 path=U2 fpid=stdlib_kicad-footprints_Connector_PinHeader_2.54mm:PinHeader_1x01_P2.54mm_Vertical value=? at=(153.365 98.87) layer="F.Cu" attr=(through_hole exclude_from_bom) pads=[1=DATA]
+footprint U3 path=U3 fpid=stdlib_kicad-footprints_Connector_PinHeader_2.54mm:PinHeader_2x04_P2.54mm_Vertical value=? at=(153.365 102.46) layer="F.Cu" attr=(through_hole exclude_from_bom) pads=[1=LOCAL_P 2=LOCAL_N 3=LINK_TX_P 4=LINK_TX_N 5=EXT_P 6=EXT_N 7=EXT_P 8=EXT_N]

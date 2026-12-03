@@ -1,0 +1,7 @@
+---
+source: crates/pcb-layout/tests/layout_generation.rs
+expression: summary(& board)
+---
+footprint C1 path=BMI270.C.C fpid=stdlib_kicad-footprints_Capacitor_SMD:C_0402_1005Metric value=0F at=(146.885 102.7) layer="F.Cu" attr=(smd) pads=[1=POWER 2=GND]
+footprint IC1 path=BMI270.IC fpid=workspace_eda:BMI270 value=BMI270 at=(148.5 105.485) layer="F.Cu" attr=(smd) pads=[1=BMI270.SDO 2=I2C_SDA 3=I2C_SCL 4=BMI270.INT1 5=POWER 6=GND 7=GND 8=POWER 9=BMI270.INT2 10=BMI270.OCSB 11=BMI270.OSDO 12=BMI270.CSB 13=I2C_SCL 14=I2C_SDA]
+group BMI270 members=[C1 IC1]

@@ -27,6 +27,9 @@ pub struct ProvenanceInput {
     pub history: HistoryInfo,
     /// The CadHeader Spec to write, replacing a Spec of the same name.
     pub spec: Option<ConfigurationSpec>,
+    /// Additional named configuration specs, e.g. one per allocated lot.
+    #[serde(default)]
+    pub additional_specs: Vec<ConfigurationSpec>,
     /// The Person the history ChangeRec is attributed to.
     pub changed_by: String,
 }
@@ -158,12 +161,66 @@ pub fn set_provenance(xml: &str, input: &ProvenanceInput) -> Result<String> {
         &history_attrs,
     )?);
 
-    if let Some(spec) = &input.spec {
+    let mut names = std::collections::HashSet::new();
+    for spec in input.spec.iter().chain(&input.additional_specs) {
+        if !names.insert(&spec.name) {
+            bail!("Duplicate provenance spec: {}", spec.name);
+        }
         edits.push(spec_edit(&doc, spec)?);
     }
 
     let xml = crate::utils::format::reformat_xml(&doc.apply(edits)?)?;
     ipc2581::Ipc2581::parse(&xml).context("IPC-2581 with provenance did not parse")?;
+    Ok(xml)
+}
+
+/// `xml` with its board step named `name`, and `revision` in place of a BOM
+/// revision left as an unexpanded variable. KiCad names the board step after
+/// its file, which `pcb` always calls `layout`, and writes `${PCB_VERSION}`
+/// as it stands.
+pub fn name_board(xml: &str, name: &str, revision: &str) -> Result<String> {
+    let doc = Doc::parse(xml)?;
+    let root = doc.root()?;
+    let content = doc
+        .child(root, "Content")
+        .context("IPC-2581 has no Content")?;
+    let old = doc
+        .child(content, "StepRef")
+        .and_then(|step| doc.attr(step, "name"))
+        .context("IPC-2581 Content names no step")?;
+    let steps = doc.find_all("Step");
+    if old != name
+        && steps
+            .iter()
+            .any(|&step| doc.attr(step, "name") == Some(name))
+    {
+        bail!("IPC-2581 already has a step named {name}");
+    }
+    let mut edits = Vec::new();
+    if old != name {
+        let references = [
+            ("Step", "name"),
+            ("StepRef", "name"),
+            ("StepRepeat", "stepRef"),
+        ];
+        for (element, attr) in references {
+            for node in doc.find_all(element) {
+                if doc.attr(node, attr) == Some(old) {
+                    edits.push(doc.set_attr(node, attr, name));
+                }
+            }
+        }
+    }
+    for header in doc.find_all("BomHeader") {
+        if doc
+            .attr(header, "revision")
+            .is_some_and(|value| value.contains("${"))
+        {
+            edits.push(doc.set_attr(header, "revision", revision));
+        }
+    }
+    let xml = doc.apply(edits)?;
+    ipc2581::Ipc2581::parse(&xml).context("IPC-2581 with its board named did not parse")?;
     Ok(xml)
 }
 
@@ -497,6 +554,32 @@ mod tests {
         let start = xml.find("<HistoryRecord").unwrap();
         let end = xml.find("</HistoryRecord>").unwrap();
         format!("{}{}", &xml[..start], &xml[end..])
+    }
+
+    #[test]
+    fn names_the_board_and_expands_its_revision() {
+        let exported = XML.replace(r#"revision="1""#, r#"revision="${PCB_VERSION}""#);
+        let named = name_board(&exported, "Mockingbird Feather", "v0.4.0").unwrap();
+        ipc2581::validate(&named).unwrap();
+        let ipc = ipc2581::Ipc2581::parse(&named).unwrap();
+        let accessor = IpcAccessor::new(&ipc);
+        let step = accessor.board_step().unwrap();
+        assert_eq!(ipc.resolve(step.name), "Mockingbird Feather");
+        // Content and the BOM header name the step by its new name.
+        assert_eq!(
+            named
+                .matches(r#"StepRef name="Mockingbird Feather""#)
+                .count(),
+            2
+        );
+        assert!(
+            !named.contains(r#"Step name="board""#) && !named.contains(r#"StepRef name="board""#)
+        );
+        assert!(named.contains(r#"assembly="board" revision="v0.4.0""#));
+
+        // A stated revision is the designer's and stays.
+        let named = name_board(XML, "Porter", "v1.0.5").unwrap();
+        assert!(named.contains(r#"revision="1""#));
     }
 
     #[test]

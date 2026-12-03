@@ -13,8 +13,221 @@ use uppsala::{PullEvent, PullParser};
 /// on documents of any size.
 pub fn reformat_xml(xml: &str) -> Result<String> {
     let xml = xml.strip_prefix('\u{feff}').unwrap_or(xml);
+    if let Some(formatted) = try_reformat_fast(xml) {
+        return Ok(formatted);
+    }
+    reformat_xml_uppsala(xml)
+}
+
+/// Fast byte-level reformatter for well-formed IPC-2581 XML. Skips attribute
+/// allocation via `memchr` and falls back to `reformat_xml_uppsala` on any
+/// uncommon construct or syntax error.
+fn try_reformat_fast(xml: &str) -> Option<String> {
+    let bytes = xml.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+
     let mut out = String::with_capacity(xml.len());
-    let mut open: Vec<OpenElement> = Vec::new();
+    let mut open: Vec<OpenElement<'_>> = Vec::with_capacity(32);
+    let mut root_done = false;
+    let mut pos = 0;
+
+    if let Some(decl) = [
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>",
+        "<?xml version=\"1.0\"?>",
+    ]
+    .into_iter()
+    .find(|d| xml.starts_with(d))
+    {
+        out.push_str(decl);
+        pos = decl.len();
+    }
+
+    while pos < bytes.len() {
+        let Some(off) = memchr::memchr(b'<', &bytes[pos..]) else {
+            return (bytes[pos..].iter().all(|&b| is_ws(b)) && open.is_empty() && root_done)
+                .then_some(out);
+        };
+        let next_lt = pos + off;
+        let text = &bytes[pos..next_lt];
+        if text.iter().any(|&b| !is_ws(b)) {
+            if memchr::memchr2(b'&', b']', text).is_some() || !text.is_ascii() {
+                return None;
+            }
+            open.last_mut()?.text = true;
+            out.push_str(xml[pos..next_lt].trim());
+        }
+        pos = next_lt;
+        let tag_start = pos;
+        match *bytes.get(pos + 1)? {
+            b'!' if bytes[pos..].starts_with(b"<!--") => {
+                pos += 4;
+                loop {
+                    let d = pos + memchr::memchr(b'-', &bytes[pos..])?;
+                    if bytes.get(d + 1) == Some(&b'-') {
+                        if bytes.get(d + 2) != Some(&b'>') {
+                            return None;
+                        }
+                        pos = d + 3;
+                        break;
+                    }
+                    pos = d + 1;
+                }
+                write_markup(&mut out, &mut open, &xml[tag_start..pos]);
+            }
+            b'/' => {
+                let end = scan_qname(bytes, pos + 2)?;
+                let name = &bytes[pos + 2..end];
+                pos = skip_ws(bytes, end);
+                if bytes.get(pos) != Some(&b'>') {
+                    return None;
+                }
+                pos += 1;
+                let element = open.pop()?;
+                if element.name != name {
+                    return None;
+                }
+                close_element(&mut out, &open, element, xml, tag_start, pos);
+                root_done |= open.is_empty();
+            }
+            _ => {
+                if root_done {
+                    return None;
+                }
+                let end = scan_qname(bytes, pos + 1)?;
+                let name = &bytes[pos + 1..end];
+                pos = end;
+                let self_closing = loop {
+                    let ws0 = pos;
+                    pos = skip_ws(bytes, pos);
+                    match *bytes.get(pos)? {
+                        b'>' => {
+                            pos += 1;
+                            break false;
+                        }
+                        b'/' if bytes.get(pos + 1) == Some(&b'>') => {
+                            pos += 2;
+                            break true;
+                        }
+                        b'/' => return None,
+                        _ if pos == ws0 => return None,
+                        _ => {}
+                    }
+                    pos = skip_ws(bytes, scan_qname(bytes, pos)?);
+                    if bytes.get(pos) != Some(&b'=') {
+                        return None;
+                    }
+                    pos = skip_ws(bytes, pos + 1);
+                    let quote = *bytes.get(pos)?;
+                    if !matches!(quote, b'"' | b'\'') {
+                        return None;
+                    }
+                    pos += 1;
+                    let v_end = pos + memchr::memchr(quote, &bytes[pos..])?;
+                    if !is_valid_attr_value(&bytes[pos..v_end]) {
+                        return None;
+                    }
+                    pos = v_end + 1;
+                };
+                write_markup(&mut out, &mut open, &xml[tag_start..pos]);
+                if self_closing {
+                    root_done |= open.is_empty();
+                } else {
+                    open.push(OpenElement {
+                        name,
+                        start: tag_start,
+                        content: pos,
+                        written: out.len(),
+                        text: false,
+                        markup: false,
+                    });
+                }
+            }
+        }
+    }
+    (open.is_empty() && root_done).then_some(out)
+}
+
+const fn is_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n')
+}
+
+fn skip_ws(bytes: &[u8], mut pos: usize) -> usize {
+    while pos < bytes.len() && is_ws(bytes[pos]) {
+        pos += 1;
+    }
+    pos
+}
+
+fn scan_qname(bytes: &[u8], mut pos: usize) -> Option<usize> {
+    let is_start = |b: u8| b.is_ascii_alphabetic() || b == b'_';
+    let is_name = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.');
+    if !bytes.get(pos).copied().is_some_and(is_start) {
+        return None;
+    }
+    pos += 1;
+    let mut colon = false;
+    while let Some(&b) = bytes.get(pos) {
+        if is_name(b) {
+            pos += 1;
+        } else if b == b':' && !colon && bytes.get(pos + 1).copied().is_some_and(is_start) {
+            colon = true;
+            pos += 2;
+        } else {
+            break;
+        }
+    }
+    Some(pos)
+}
+
+fn is_valid_attr_value(raw: &[u8]) -> bool {
+    let mut i = 0;
+    while let Some(off) = memchr::memchr2(b'<', b'&', &raw[i..]) {
+        let at = i + off;
+        if raw[at] == b'<' {
+            return false;
+        }
+        let Some(semi) = memchr::memchr(b';', &raw[at + 1..]) else {
+            return false;
+        };
+        if !matches!(
+            &raw[at + 1..at + 1 + semi],
+            b"amp" | b"lt" | b"gt" | b"quot" | b"apos"
+        ) {
+            return false;
+        }
+        i = at + semi + 2;
+    }
+    true
+}
+
+fn close_element(
+    out: &mut String,
+    open: &[OpenElement<'_>],
+    element: OpenElement<'_>,
+    xml: &str,
+    tag_start: usize,
+    tag_end: usize,
+) {
+    match (element.text, element.markup) {
+        // Whitespace is significant in mixed content.
+        (true, true) => {
+            out.truncate(element.written);
+            out.push_str(&xml[element.content..tag_end]);
+        }
+        (false, true) => {
+            line_start(out, open.len());
+            out.push_str(&xml[tag_start..tag_end]);
+        }
+        (_, false) => out.push_str(&xml[tag_start..tag_end]),
+    }
+}
+
+fn reformat_xml_uppsala(xml: &str) -> Result<String> {
+    let mut out = String::with_capacity(xml.len());
+    let mut open: Vec<OpenElement<'_>> = Vec::new();
     let mut parser = PullParser::new(xml);
     while let Some(event) = parser
         .next_event()
@@ -40,6 +253,7 @@ pub fn reformat_xml(xml: &str) -> Result<String> {
             } => {
                 write_markup(&mut out, &mut open, &xml[byte_start..byte_end]);
                 open.push(OpenElement {
+                    name: b"",
                     start: byte_start,
                     content: byte_end,
                     written: out.len(),
@@ -53,19 +267,9 @@ pub fn reformat_xml(xml: &str) -> Result<String> {
                 ..
             } => {
                 let element = open.pop().expect("the pull parser balances tags");
-                match (element.text, element.markup) {
-                    // `/>`: the start tag was the whole element.
-                    _ if byte_start == element.start => {}
-                    // Whitespace is significant in mixed content.
-                    (true, true) => {
-                        out.truncate(element.written);
-                        out.push_str(&xml[element.content..byte_end]);
-                    }
-                    (false, true) => {
-                        line_start(&mut out, open.len());
-                        out.push_str(&xml[byte_start..byte_end]);
-                    }
-                    (_, false) => out.push_str(&xml[byte_start..byte_end]),
+                // `/>`: the start tag was the whole element.
+                if byte_start != element.start {
+                    close_element(&mut out, &open, element, xml, byte_start, byte_end);
                 }
             }
             PullEvent::Text {
@@ -101,7 +305,9 @@ pub fn reformat_xml(xml: &str) -> Result<String> {
 }
 
 /// An element whose end tag is still to come.
-struct OpenElement {
+struct OpenElement<'a> {
+    /// Tag name bytes (used by the fast scanner to balance tags).
+    name: &'a [u8],
     /// Source offset of its start tag.
     start: usize,
     /// Source offset of its content, just past the start tag.
@@ -113,7 +319,7 @@ struct OpenElement {
 }
 
 /// Write markup on its own line inside the innermost open element.
-fn write_markup(out: &mut String, open: &mut [OpenElement], source: &str) {
+fn write_markup(out: &mut String, open: &mut [OpenElement<'_>], source: &str) {
     if let Some(parent) = open.last_mut() {
         parent.markup = true;
     }
@@ -186,5 +392,13 @@ mod tests {
         ] {
             assert!(reformat_xml(xml).is_err(), "{xml}");
         }
+    }
+
+    #[test]
+    fn fast_reformatter_matches_uppsala() {
+        let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<IPC-2581 revision=\"C\" xmlns=\"http://webstds.ipc.org/2581\">\n  <!-- note -->\n  <Step name=\"b\"><NonstandardAttribute name=\"k\" type=\"STRING\" value=\"a &amp; b\"/>\n  <Empty></Empty><Text> hi </Text></Step>\n</IPC-2581>\n";
+        let fast = try_reformat_fast(xml).expect("fast path should handle standard IPC XML");
+        let slow = reformat_xml_uppsala(xml).unwrap();
+        assert_eq!(fast, slow);
     }
 }

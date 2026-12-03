@@ -30,54 +30,16 @@ fn evaluate_board(
     output.context("Zen evaluation should produce a schematic")
 }
 
-fn footprint_snapshot<'a>(
-    snapshot: &'a serde_json::Value,
-    reference: &str,
-) -> Result<&'a serde_json::Value> {
-    snapshot["footprints"]
-        .as_array()
-        .and_then(|footprints| {
-            footprints
-                .iter()
-                .find(|footprint| footprint["reference"].as_str() == Some(reference))
-        })
-        .with_context(|| format!("Footprint {reference} not found"))
-}
-
-fn placement_state(footprint: &serde_json::Value) -> serde_json::Value {
-    serde_json::json!({
-        "position": footprint["position"],
-        "orientation": footprint["orientation"],
-        "layer": footprint["layer"],
-        "locked": footprint["locked"],
-        "group": footprint["group"],
-    })
-}
-
 /// UUIDs of a footprint and its pads, which KiCad DRC exclusions reference.
 fn footprint_and_pad_uuids(board: &str, reference: &str) -> Result<Vec<String>> {
-    let uuid = |item: &[pcb_sexpr::Sexpr]| {
-        pcb_sexpr::find_child_list(item, "uuid")
-            .and_then(|uuid| uuid.get(1)?.as_atom())
-            .map(str::to_owned)
-    };
-    let board = pcb_sexpr::parse(board)?;
-    let footprint = board
-        .find_all_lists("footprint")
-        .into_iter()
-        .find(|footprint| {
-            pcb_sexpr::find_all_child_lists(footprint, "property")
-                .iter()
-                .any(|property| {
-                    property.get(1).and_then(pcb_sexpr::Sexpr::as_atom) == Some("Reference")
-                        && property.get(2).and_then(pcb_sexpr::Sexpr::as_atom) == Some(reference)
-                })
-        })
-        .with_context(|| format!("Footprint {reference} not found"))?;
-    std::iter::once(footprint)
-        .chain(pcb_sexpr::find_all_child_lists(footprint, "pad"))
-        .map(|item| uuid(item).context("missing uuid"))
-        .collect()
+    let placed = footprint(board, reference)?;
+    let pads = placed.pads.into_iter().map(|pad| pad.uuid);
+    Ok(std::iter::once(placed.uuid).chain(pads).collect())
+}
+
+/// What the designer decides about a footprint.
+fn placement_state(placed: &Placed) -> (String, Option<String>) {
+    (placed.placement.clone(), placed.group.clone())
 }
 
 fn add_test_track(pcb_file: &std::path::Path) -> Result<()> {
@@ -93,7 +55,7 @@ fn add_test_track(pcb_file: &std::path::Path) -> Result<()> {
 		(end 149.5 105)
 		(width 0.2)
 		(layer "F.Cu")
-		(net 1)
+		(net "GND")
 		(uuid "35c6dc7d-77c1-44a1-a273-0e27aa0dbf50")
 	)
 "#,
@@ -184,11 +146,8 @@ fn sync_footprints_reloads_same_fpid_models_and_preserves_board_state() -> Resul
     let mut diagnostics = Diagnostics::default();
     let initial = process_layout(&schematic, LayoutOptions::default(), &mut diagnostics)?
         .context("initial layout was not generated")?;
-    let initial_snapshot: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&initial.snapshot_file)?)?;
-    let initial_ic1 = footprint_snapshot(&initial_snapshot, "IC1")?;
-    let initial_placement = placement_state(initial_ic1);
     let initial_board = std::fs::read_to_string(&initial.pcb_file)?;
+    let initial_ic1 = footprint(&initial_board, "IC1")?;
     assert!(initial_board.contains("(xyz -90 0 0)"));
     assert!(initial_board.contains(&old_checksum));
     add_test_track(&initial.pcb_file)?;
@@ -211,10 +170,14 @@ fn sync_footprints_reloads_same_fpid_models_and_preserves_board_state() -> Resul
     assert!(!unchanged_board.contains("(xyz -45 0 0)"));
     assert!(unchanged_board.contains(&old_checksum));
     assert!(!unchanged_board.contains(&new_checksum));
-    let unchanged_snapshot: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&unchanged.snapshot_file)?)?;
-    let unchanged_tracks = unchanged_snapshot["tracks"].clone();
-    assert_eq!(unchanged_tracks.as_array().map(Vec::len), Some(1));
+    let unchanged_tracks = tracks(&unchanged_board);
+    assert_eq!(unchanged_tracks.len(), 1);
+    // The library's model changed under a footprint that keeps its board copy.
+    let stale = diagnostics
+        .diagnostics
+        .iter()
+        .filter(|d| d.body.contains("keeps its board copy"));
+    assert_eq!(stale.count(), 1, "{diagnostics:?}");
 
     let schematic = evaluate_board(&zen_file, resolution.clone())?;
     let mut diagnostics = Diagnostics::default();
@@ -233,12 +196,10 @@ fn sync_footprints_reloads_same_fpid_models_and_preserves_board_state() -> Resul
     assert!(!synced_board.contains("(xyz -90 0 0)"));
     assert!(synced_board.contains(&new_checksum));
     assert!(!synced_board.contains(&old_checksum));
-    let synced_snapshot: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&synced.snapshot_file)?)?;
-    let synced_ic1 = footprint_snapshot(&synced_snapshot, "IC1")?;
-    assert_eq!(placement_state(synced_ic1), initial_placement);
-    assert_eq!(synced_ic1["pads"], initial_ic1["pads"]);
-    assert_eq!(synced_snapshot["tracks"], unchanged_tracks);
+    let synced_ic1 = footprint(&synced_board, "IC1")?;
+    assert_eq!(placement_state(&synced_ic1), placement_state(&initial_ic1));
+    assert_eq!(synced_ic1.pads, initial_ic1.pads);
+    assert_eq!(tracks(&synced_board), unchanged_tracks);
     assert_eq!(
         footprint_and_pad_uuids(&synced_board, "IC1")?,
         footprint_and_pad_uuids(&unchanged_board, "IC1")?
@@ -249,8 +210,11 @@ fn sync_footprints_reloads_same_fpid_models_and_preserves_board_state() -> Resul
     let reloaded = process_layout(&schematic, LayoutOptions::default(), &mut diagnostics)?
         .context("reloaded layout was not generated")?;
     let reloaded_board = std::fs::read_to_string(&reloaded.pcb_file)?;
-    assert!(reloaded_board.contains(&new_checksum));
-    assert!(!reloaded_board.contains(&old_checksum));
+    assert!(
+        reloaded_board == synced_board,
+        "the synced board is in sync"
+    );
+    assert_eq!(std::fs::read_to_string(&reloaded.log_file)?, "");
 
     Ok(())
 }
@@ -375,10 +339,9 @@ fn fpid_change_takes_new_embedded_model_without_flag() -> Result<()> {
     assert!(std::fs::read_to_string(&initial.pcb_file)?.contains(&old_checksum));
     add_test_track(&initial.pcb_file)?;
     process_layout(&schematic, LayoutOptions::default(), &mut diagnostics)?;
-    let before_snapshot: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&initial.snapshot_file)?)?;
-    let before_ic1 = footprint_snapshot(&before_snapshot, "IC1")?;
-    assert_eq!(before_snapshot["tracks"].as_array().map(Vec::len), Some(1));
+    let before = std::fs::read_to_string(&initial.pcb_file)?;
+    let before_ic1 = footprint(&before, "IC1")?;
+    assert_eq!(tracks(&before).len(), 1);
 
     use_new_footprint_version(&temp.path().join("BMI270.zen"))?;
     let schematic = evaluate_board(&zen_file, resolution)?;
@@ -392,11 +355,9 @@ fn fpid_change_takes_new_embedded_model_without_flag() -> Result<()> {
     assert!(!board.contains("(xyz -90 0 0)"));
     assert!(board.contains(&new_checksum));
     assert!(!board.contains(&old_checksum));
-    let snapshot: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&updated.snapshot_file)?)?;
-    let ic1 = footprint_snapshot(&snapshot, "IC1")?;
-    assert_eq!(placement_state(ic1), placement_state(before_ic1));
-    assert_eq!(snapshot["tracks"], before_snapshot["tracks"]);
+    let ic1 = footprint(&board, "IC1")?;
+    assert_eq!(placement_state(&ic1), placement_state(&before_ic1));
+    assert_eq!(tracks(&board), tracks(&before));
     Ok(())
 }
 

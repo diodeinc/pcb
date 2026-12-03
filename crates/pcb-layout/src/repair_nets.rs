@@ -34,7 +34,7 @@
 //! ```text
 //! Phase 1: Explicit moved() renames      (moved.rs)
 //! Phase 2: Implicit net rename detection (this module)
-//! Phase 3: Python layout sync            (update_layout_file.py)
+//! Phase 3: Layout sync                   (sync)
 //! ```
 
 use anyhow::{Result, bail};
@@ -267,7 +267,7 @@ pub fn detect_implicit_renames(
             continue;
         }
 
-        // Skip unconnected nets - they're handled specially by the lens sync
+        // Skip unconnected nets - they're handled specially by the sync
         // and should not be auto-renamed to regular nets
         if layout_net.starts_with("unconnected-") {
             continue;
@@ -297,7 +297,7 @@ pub fn detect_implicit_renames(
 
     // Identify orphaned layout-only nets
     for layout_net in &layout_nets {
-        // Skip unconnected nets - they're handled specially by the lens sync
+        // Skip unconnected nets - they're handled specially by the sync
         // and are intentionally not in the netlist
         if layout_net.starts_with("unconnected-") {
             continue;
@@ -680,7 +680,7 @@ mod tests {
 
     #[test]
     fn test_unconnected_nets_not_orphaned() {
-        // unconnected-(...) nets are handled by lens sync and should be
+        // unconnected-(...) nets are handled by the sync and should be
         // excluded from orphaned detection
         let schematic = Schematic::new();
 
