@@ -27,6 +27,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 ### Fixed
 
 - `io(NotConnected(), optional=True)` declares an io that stays not connected when omitted, instead of failing with "requires a Net or interface type, got Net".
+- Copper balancing no longer leaves copper necks thinner than the copper floor where clipped honeycomb walls nearly touch each other or the perimeter rim, which failed `copper.minimum_feature_width` in DFM.
 - The `io()` `default=` deprecation warning has kind `deprecated.io_default`, so `-S` suppresses it, and `pcb fix` rewrites `io(Net, default=NotConnected())` to `io(NotConnected())`.
 - `pcb layout` clears the net of a pad the netlist no longer connects, which `pcb layout --check` reported after every sync.
 - Two instances of a module that brings its own layout no longer land on each other's routing and zones.

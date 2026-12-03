@@ -535,7 +535,7 @@ pub(super) fn build_honeycomb_web(
         profile,
     };
 
-    // Build first pass at zero width shift, then run up to 2 Newton/secant
+    // Build first pass at zero width shift, then run up to 3 Newton/secant
     // calibration steps on a uniform additive width shift `delta_w` so the
     // discrete all-lines web matches `target_area_mm2`.
     let tolerance_mm2 = (usable.area() * 1.5e-3).max(1e-4);
@@ -546,7 +546,7 @@ pub(super) fn build_honeycomb_web(
     let mut prior_area = best.area_mm2;
     let max_shift = (w_max - w_min).max(0.0);
 
-    for iter in 0..2 {
+    for iter in 0..3 {
         let area_error = target_area_mm2 - prev_area;
         if area_error.abs() <= tolerance_mm2 {
             break;
@@ -761,15 +761,22 @@ impl<'a> WebBuilder<'a> {
         let resolution = self.usable.resolution;
         let mut tiles = self.rim_tiles(boundary_rings, rim_w)?;
 
-        if self.prune_rim_grazing_edges(edges, rim_w) {
-            prune_dangling_stubs(edges);
-        }
-
         let cell_radius = self.lattice.pitch_mm / SQRT_3;
+        let min_copper = self.profile.min_copper_web_mm;
+        // Deeper than a wall can reach the rim or a clipped wall.
+        let deep_reach = rim_w
+            + 1.5 * self.w_max
+            + STROKE_ACCURACY.max_error_mm()
+            + CONTAINMENT_GUARD_MM
+            + 0.5 * cell_radius;
         let deep_cell_margin = rim_w + cell_radius + 0.05;
-        let rim_line = RimLine::new(boundary_rings, rim_w, 0.5 * self.w_max);
+        let rim_line = RimLine::new(boundary_rings, rim_w);
 
         for pass in 0..MAX_SLIVER_PASSES {
+            let depths = &self.depths.cache;
+            drop_pinching_walls(edges, boundary_rings, rim_w, min_copper, |p| {
+                depths.get(&vertex_key(p)).is_some_and(|&d| d > deep_reach)
+            });
             let (deep_cells, deep_area_mm2) = self.classify_deep_cells(edges, deep_cell_margin);
             let rim_indices = (0..edges.len())
                 .filter(|&idx| {
@@ -799,11 +806,6 @@ impl<'a> WebBuilder<'a> {
                 && let Some(drop_flags) = self.find_sliver_edges_to_drop(
                     &tiles,
                     &self.rim_wedges(&rim_indices, edges, &rim_line),
-                    &rim_indices
-                        .iter()
-                        .copied()
-                        .filter(|&idx| rim_line.grazes(&edges[idx]))
-                        .collect::<Vec<_>>(),
                     &rim_indices,
                     edges,
                 )
@@ -815,9 +817,6 @@ impl<'a> WebBuilder<'a> {
                     keep
                 });
                 prune_dangling_stubs(edges);
-                if self.prune_rim_grazing_edges(edges, rim_w) {
-                    prune_dangling_stubs(edges);
-                }
                 continue;
             }
 
@@ -970,7 +969,6 @@ impl<'a> WebBuilder<'a> {
         &mut self,
         tiles: &[RimTile],
         wedges: &[Vec<[f64; 2]>],
-        grazing: &[usize],
         rim_indices: &[usize],
         edges: &[ClippedEdge],
     ) -> Option<Vec<bool>> {
@@ -987,10 +985,7 @@ impl<'a> WebBuilder<'a> {
         }
 
         let mut drop_flags = vec![false; edges.len()];
-        for &idx in grazing {
-            drop_flags[idx] = true;
-        }
-        let mut dropped_any = !grazing.is_empty();
+        let mut dropped_any = false;
         for ring in tiles.iter().flat_map(|tile| &tile.slivers).chain(wedges) {
             let hole_bbox = ring_bbox(ring);
             let mut best: Option<(usize, (u8, i64, i64, i64))> = None;
@@ -1035,11 +1030,9 @@ impl<'a> WebBuilder<'a> {
         dropped_any.then_some(drop_flags)
     }
 
-    /// Voids next to the rim too thin for the united rim to resolve, found
-    /// from the walls' edges directly: the wedges two walls leave at a cell
-    /// corner whose tip pokes past the rim's inner edge by micrometres, and
-    /// the cusps where two walls not meeting at a corner just touch. Each
-    /// comes back as a point touching both walls.
+    /// Voids next to the rim too thin for the united rim to resolve: wedges two
+    /// walls leave at a cell corner whose tip pokes past the rim's inner edge
+    /// by micrometres. Each comes back as a point touching both walls.
     fn rim_wedges(
         &self,
         rim_indices: &[usize],
@@ -1105,60 +1098,6 @@ impl<'a> WebBuilder<'a> {
                 }
             }
         }
-        // Two walls not meeting at a corner whose strokes just touch at a
-        // clipped end near the rim close, or fail to close, a thin cusp
-        // against it at a contact too fine for the united rim to resolve:
-        // strokes overlapping by less than both caps' chord sag still part
-        // there. Caps meeting under the rim leave no pocket, and caps
-        // touching at lattice corners, where a wall as wide as a cell edge
-        // is missing between them, are the lattice's own; both stay.
-        const TOUCH_MM: f64 = 0.003;
-        let max_overlap = 2.0 * STROKE_ACCURACY.max_error_mm();
-        let near_rim = 2.0 * self.profile.minimum_partial_void_inradius_mm();
-        let cell = |v: f64| v.floor() as i32;
-        let mut grid: FxHashMap<(i32, i32), Vec<usize>> = FxHashMap::default();
-        for &idx in rim_indices {
-            let b = edges[idx].bbox(0.5 * edges[idx].width_mm());
-            for gx in cell(b.min.x)..=cell(b.max.x) {
-                for gy in cell(b.min.y)..=cell(b.max.y) {
-                    grid.entry((gx, gy)).or_default().push(idx);
-                }
-            }
-        }
-        for &i in rim_indices {
-            let a = edges[i];
-            let b = a.bbox(0.5 * a.width_mm() + TOUCH_MM);
-            let mut seen = rustc_hash::FxHashSet::default();
-            for gx in cell(b.min.x)..=cell(b.max.x) {
-                for gy in cell(b.min.y)..=cell(b.max.y) {
-                    for &j in grid.get(&(gx, gy)).into_iter().flatten() {
-                        if j <= i || !seen.insert(j) {
-                            continue;
-                        }
-                        let c = edges[j];
-                        let ends = |e: ClippedEdge| [vertex_key(e.start), vertex_key(e.end)];
-                        if ends(a).iter().any(|k| ends(c).contains(k)) {
-                            continue;
-                        }
-                        let (gap, contact) = segment_contact(a.start, a.end, c.start, c.end);
-                        let gap = gap - 0.5 * (a.width_mm() + c.width_mm());
-                        let clipped_end = |e: ClippedEdge| {
-                            let reach = 0.5 * e.width_mm() + 2.0 * TOUCH_MM;
-                            (e.start_on_boundary && e.start.distance_to(contact) <= reach)
-                                || (e.end_on_boundary && e.end.distance_to(contact) <= reach)
-                        };
-                        if gap < TOUCH_MM
-                            && gap > -max_overlap
-                            && (clipped_end(a) || clipped_end(c))
-                            && !rim_line.covers(contact)
-                            && rim_line.near(contact, near_rim)
-                        {
-                            wedges.push(vec![[contact.x, contact.y]]);
-                        }
-                    }
-                }
-            }
-        }
         wedges
     }
 
@@ -1213,51 +1152,6 @@ impl<'a> WebBuilder<'a> {
             })
             .collect::<Vec<Result<f64, AccuracyError>>>();
         areas.into_iter().sum()
-    }
-
-    /// Remove unanchored edges grazing the inner edge of the perimeter rim
-    /// (`-0.06 mm <= gap <= +0.03 mm`), preventing tangential kissing contacts
-    /// that create thin copper pinch necks below `min_copper_web_mm`.
-    fn prune_rim_grazing_edges(&mut self, edges: &mut Vec<ClippedEdge>, rim_w: f64) -> bool {
-        const GRAZE_MIN_MM: f64 = -0.06;
-        const GRAZE_MAX_MM: f64 = 0.03;
-        const ANCHORED_MAX_MM: f64 = -0.08;
-
-        let rim_inner = rim_w + CONTAINMENT_GUARD_MM;
-        let mut anchored: FxHashMap<VertexKey, ()> = FxHashMap::default();
-        for edge in edges.iter() {
-            let half_w = 0.5 * edge.width_mm();
-            let g0 = self.depths.depth(edge.start) - half_w - rim_inner;
-            let g1 = self.depths.depth(edge.end) - half_w - rim_inner;
-            if g0 <= ANCHORED_MAX_MM || g1 <= ANCHORED_MAX_MM {
-                anchored.insert(vertex_key(edge.start), ());
-                anchored.insert(vertex_key(edge.end), ());
-            }
-        }
-
-        let before = edges.len();
-        edges.retain(|edge| {
-            if edge.start_on_boundary || edge.end_on_boundary {
-                return true;
-            }
-            let half_w = 0.5 * edge.width_mm();
-            let g0 = self.depths.depth(edge.start) - half_w - rim_inner;
-            let g1 = self.depths.depth(edge.end) - half_w - rim_inner;
-            if g0 > GRAZE_MAX_MM + 0.5 && g1 > GRAZE_MAX_MM + 0.5 {
-                return true;
-            }
-            let gm = self.depths.depth(edge.midpoint()) - half_w - rim_inner;
-            let g_min = g0.min(g1).min(gm);
-            if !(GRAZE_MIN_MM..=GRAZE_MAX_MM).contains(&g_min) {
-                return true;
-            }
-            let graze = |g: f64| (GRAZE_MIN_MM..=GRAZE_MAX_MM).contains(&g);
-            let unanchored = |p: Point| !anchored.contains_key(&vertex_key(p));
-            !(graze(gm)
-                || (graze(g0) && unanchored(edge.start))
-                || (graze(g1) && unanchored(edge.end)))
-        });
-        edges.len() != before
     }
 }
 
@@ -1452,92 +1346,34 @@ fn disk_triangle_area(a: Point, b: Point, radius: f64) -> f64 {
 
 /// The boundary rings a perimeter rim of `width_um` is traced along: `usable`
 /// inset by half the rim and the guard. `None` when nothing is left.
-/// The perimeter rim's centreline, bucketed so strokes near a point or a
-/// wall are found without a scan.
+/// The perimeter rim's centreline, bucketed so points under it are found
+/// without a scan.
 struct RimLine {
     half_w: f64,
     grid: FxHashMap<(i32, i32), Vec<(Point, Point)>>,
 }
 
 impl RimLine {
-    const CELL_MM: f64 = 1.0;
-
-    /// Each segment is filed under every cell within `reach` past its stroke.
-    fn new(boundary_rings: &[Vec<Point>], rim_w: f64, reach: f64) -> Self {
+    /// Each segment is filed under every 1 mm cell its stroke reaches.
+    fn new(boundary_rings: &[Vec<Point>], rim_w: f64) -> Self {
         let half_w = 0.5 * rim_w;
-        let pad = half_w + reach;
         let mut grid: FxHashMap<(i32, i32), Vec<(Point, Point)>> = FxHashMap::default();
-        for ring in boundary_rings {
-            for pair in ring.windows(2) {
-                let (a, b) = (pair[0], pair[1]);
-                for gx in Self::cell(a.x.min(b.x) - pad)..=Self::cell(a.x.max(b.x) + pad) {
-                    for gy in Self::cell(a.y.min(b.y) - pad)..=Self::cell(a.y.max(b.y) + pad) {
-                        grid.entry((gx, gy)).or_default().push((a, b));
-                    }
-                }
+        for pair in boundary_rings.iter().flat_map(|r| r.windows(2)) {
+            for key in grid_cells(pair[0], pair[1], half_w) {
+                grid.entry(key).or_default().push((pair[0], pair[1]));
             }
         }
         Self { half_w, grid }
     }
 
-    fn cell(v: f64) -> i32 {
-        (v / Self::CELL_MM).floor() as i32
-    }
-
-    /// Whether `p` lies within `extra` of the rim's stroke, up to the reach
-    /// the segments were filed with.
-    fn near(&self, p: Point, extra: f64) -> bool {
-        self.grid
-            .get(&(Self::cell(p.x), Self::cell(p.y)))
-            .is_some_and(|segments| {
-                segments
-                    .iter()
-                    .any(|&(a, b)| point_segment_distance(p, a, b) <= self.half_w + extra)
-            })
-    }
-
     /// Whether `p` lies under the rim's stroke.
     fn covers(&self, p: Point) -> bool {
         self.grid
-            .get(&(Self::cell(p.x), Self::cell(p.y)))
+            .get(&(p.x.floor() as i32, p.y.floor() as i32))
             .is_some_and(|segments| {
                 segments
                     .iter()
                     .any(|&(a, b)| point_segment_distance(p, a, b) <= self.half_w)
-            })
-    }
-
-    /// Whether the wall's stroke runs within micrometres of the rim's edge
-    /// at a shallow angle, where the two edges cross back and forth and
-    /// leave voids too thin for the united rim to resolve.
-    fn grazes(&self, edge: &ClippedEdge) -> bool {
-        const GRAZE_MM: f64 = 0.003;
-        let along = edge.end - edge.start;
-        let reach = self.half_w + 0.5 * edge.width_mm();
-        let cells = edge.bbox(0.0);
-        (Self::cell(cells.min.x)..=Self::cell(cells.max.x))
-            .flat_map(|gx| {
-                (Self::cell(cells.min.y)..=Self::cell(cells.max.y)).map(move |gy| (gx, gy))
-            })
-            .filter_map(|key| self.grid.get(&key))
-            .flatten()
-            .any(|&(a, b)| {
-                let rim = b - a;
-                // Within 15 degrees: the hex walls' own 30 degree slant to a
-                // rim side only touches it at their corner caps.
-                let shallow = cross(along, rim).abs() < 0.25 * along.length() * rim.length();
-                // A rim corner against the wall's side; touching its round
-                // ends leaves open cusps, not closed voids.
-                let side_gap = |p: Point| {
-                    let t = dot(p - edge.start, along) / dot(along, along);
-                    ((0.02..=0.98).contains(&t))
-                        .then(|| point_segment_distance(p, edge.start, edge.end) - reach)
-                };
-                let touches = [a, b]
-                    .into_iter()
-                    .filter_map(side_gap)
-                    .any(|gap| gap.abs() < GRAZE_MM);
-                shallow && touches
             })
     }
 }
@@ -1806,6 +1642,112 @@ fn clip_segment_by_depth(
         .collect()
 }
 
+/// 1 mm grid cells overlapped by segment `a..b` padded by `pad`.
+fn grid_cells(a: Point, b: Point, pad: f64) -> impl Iterator<Item = (i32, i32)> {
+    let span =
+        move |u: f64, v: f64| (u.min(v) - pad).floor() as i32..=(u.max(v) + pad).floor() as i32;
+    span(a.x, b.x).flat_map(move |gx| span(a.y, b.y).map(move |gy| (gx, gy)))
+}
+
+/// Drop walls whose capsule comes within `STROKE_ACCURACY` of a non-adjacent
+/// wall or rim ring without overlapping in a neck >= `min_copper` wide, unless
+/// a third stroke buries the contact. Repeats until stable (dropping a wall can
+/// uncover a buried contact); walls with both ends `deep` are skipped.
+fn drop_pinching_walls(
+    edges: &mut Vec<ClippedEdge>,
+    rim: &[Vec<Point>],
+    rim_w: f64,
+    min_copper: f64,
+    deep: impl Fn(Point) -> bool,
+) {
+    let min_gap = STROKE_ACCURACY.max_error_mm();
+    while !edges.is_empty() {
+        let walls = edges.len();
+        // Owner: wall index for walls, `walls + ring` for each rim ring.
+        let mut strokes: Vec<_> = edges
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.start, e.end, 0.5 * e.width_mm(), i))
+            .collect();
+        for (ring, pts) in rim.iter().enumerate() {
+            for w in pts.windows(2) {
+                strokes.push((w[0], w[1], 0.5 * rim_w, walls + ring));
+            }
+        }
+        let mut grid: FxHashMap<(i32, i32), Vec<usize>> = FxHashMap::default();
+        for (k, &(a, b, r, _)) in strokes.iter().enumerate() {
+            for key in grid_cells(a, b, r + min_gap) {
+                grid.entry(key).or_default().push(k);
+            }
+        }
+        let buried = |p: Point, oa: usize, ob: usize| {
+            grid.get(&(p.x.floor() as i32, p.y.floor() as i32))
+                .into_iter()
+                .flatten()
+                .map(|&k| strokes[k])
+                .any(|(a, b, r, o)| {
+                    o != oa && o != ob && point_segment_distance(p, a, b) <= r - 0.5 * min_copper
+                })
+        };
+        let mut drop = vec![false; walls];
+        for i in 0..walls {
+            let (a0, a1, ra, _) = strokes[i];
+            if deep(a0) && deep(a1) {
+                continue;
+            }
+            let ends = [vertex_key(a0), vertex_key(a1)];
+            // Closest approach per (other owner, wall part: start cap / end cap / side).
+            let mut closest = FxHashMap::default();
+            for &k in grid_cells(a0, a1, ra + min_gap)
+                .filter_map(|key| grid.get(&key))
+                .flatten()
+            {
+                let (b0, b1, rb, owner) = strokes[k];
+                if owner <= i
+                    || (owner < walls && [b0, b1].iter().any(|&p| ends.contains(&vertex_key(p))))
+                {
+                    continue;
+                }
+                let (pa, pb, ta, tb) = segment_contact(a0, a1, b0, b1);
+                let gap = pa.distance_to(pb) - ra - rb;
+                let key = (owner, ta == 0.0, ta == 1.0);
+                if gap < min_gap && closest.get(&key).is_none_or(|&(g, _, _)| gap < g) {
+                    let contact = pa + (pb - pa) * (ra / (ra + rb));
+                    closest.insert(key, (gap, contact, (tb == 0.0 || tb == 1.0).then_some(rb)));
+                }
+            }
+            for ((owner, s, e), (gap, contact, cb)) in closest {
+                if (gap < 0.0 && neck_width((s || e).then_some(ra), cb, -gap) >= min_copper)
+                    || buried(contact, i, owner)
+                {
+                    continue;
+                }
+                // Drop the wall clipped nearest the contact, else the shorter.
+                let score = |k: usize| {
+                    let e = edges[k];
+                    let r = 0.5 * e.width_mm() + min_gap;
+                    let clipped = (e.start_on_boundary && e.start.distance_to(contact) <= r)
+                        || (e.end_on_boundary && e.end.distance_to(contact) <= r);
+                    let len = (e.start.distance_to(e.end) * 1000.0).round() as i64;
+                    (!clipped, len, e.width_um, k)
+                };
+                let victim = if owner < walls && score(owner) < score(i) {
+                    owner
+                } else {
+                    i
+                };
+                drop[victim] = true;
+            }
+        }
+        if !drop.contains(&true) {
+            break;
+        }
+        let mut drop = drop.into_iter();
+        edges.retain(|_| !drop.next().unwrap());
+        prune_dangling_stubs(edges);
+    }
+}
+
 fn prune_dangling_stubs(edges: &mut Vec<ClippedEdge>) {
     loop {
         let mut degree: FxHashMap<VertexKey, usize> = FxHashMap::default();
@@ -1981,9 +1923,37 @@ fn ring_bbox(ring: &[[f64; 2]]) -> BBox {
     bbox
 }
 
-/// The distance between two segments that do not cross, and the point
-/// midway between their closest points.
-fn segment_contact(a0: Point, a1: Point, b0: Point, b1: Point) -> (f64, Point) {
+/// Width of the copper neck where two strokes overlap by `overlap` (`Some(r)`
+/// at a round cap, `None` along a straight side), or infinite when no waist
+/// forms (parallel sides, or chord past a centre).
+fn neck_width(ra: Option<f64>, rb: Option<f64>, overlap: f64) -> f64 {
+    let (r, x) = match (ra, rb) {
+        (Some(ra), Some(rb)) => {
+            let d = ra + rb - overlap;
+            let x = (d * d + ra * ra - rb * rb) / (2.0 * d);
+            if !(d > 0.0 && (0.0..d).contains(&x)) {
+                return f64::INFINITY;
+            }
+            (ra, x)
+        }
+        (Some(r), None) | (None, Some(r)) if overlap < r => (r, r - overlap),
+        _ => return f64::INFINITY,
+    };
+    2.0 * (r * r - x * x).max(0.0).sqrt()
+}
+
+/// Closest points of two segments and their parameters in `0..=1` (0 or 1 at
+/// a round cap, interior along a straight side).
+fn segment_contact(a0: Point, a1: Point, b0: Point, b1: Point) -> (Point, Point, f64, f64) {
+    let (ab, cd) = (a1 - a0, b1 - b0);
+    let det = cross(ab, cd);
+    if det != 0.0 {
+        let (ta, tb) = (cross(b0 - a0, cd) / det, cross(b0 - a0, ab) / det);
+        if ta > 0.0 && ta < 1.0 && tb > 0.0 && tb < 1.0 {
+            let p = a0 + ab * ta;
+            return (p, p, ta, tb);
+        }
+    }
     let closest = |p: Point, s0: Point, s1: Point| {
         let d = s1 - s0;
         let len2 = dot(d, d);
@@ -1992,16 +1962,20 @@ fn segment_contact(a0: Point, a1: Point, b0: Point, b1: Point) -> (f64, Point) {
         } else {
             0.0
         };
-        s0 + d * t
+        (s0 + d * t, t)
     };
-    [(a0, b0, b1), (a1, b0, b1), (b0, a0, a1), (b1, a0, a1)]
+    let on_b = |p, ta| {
+        let (q, tb) = closest(p, b0, b1);
+        (p, q, ta, tb)
+    };
+    let on_a = |p, tb| {
+        let (q, ta) = closest(p, a0, a1);
+        (q, p, ta, tb)
+    };
+    [on_b(a0, 0.0), on_b(a1, 1.0), on_a(b0, 0.0), on_a(b1, 1.0)]
         .into_iter()
-        .map(|(p, s0, s1)| {
-            let q = closest(p, s0, s1);
-            (p.distance_to(q), (p + q) * 0.5)
-        })
-        .min_by(|x, y| x.0.total_cmp(&y.0))
-        .expect("four candidates")
+        .min_by(|x, y| x.0.distance_to(x.1).total_cmp(&y.0.distance_to(y.1)))
+        .unwrap()
 }
 
 fn point_segment_distance(p: Point, a: Point, b: Point) -> f64 {
@@ -2200,6 +2174,36 @@ mod tests {
         )
         .unwrap();
         assert!(left.slivers.is_empty(), "stale: {:?}", left.slivers);
+    }
+
+    /// Ghiblet A7 rail fiducial regression: 1.004 mm caps overlapping by 1.3 µm
+    /// (a 52 µm neck) are dropped; clear caps and necks >= min copper stay.
+    #[test]
+    fn drop_pinching_walls_removes_kissing_caps_only() {
+        let site = DenseCopperLatticeSite { column: 0, row: 0 };
+        let wall = |start, end| ClippedEdge {
+            start,
+            end,
+            width_um: 1004,
+            start_on_boundary: true,
+            end_on_boundary: true,
+            interior_cell_edge: false,
+            sites: (site, site),
+        };
+        let kept = |dx: f64| {
+            let mut edges = vec![
+                wall(Point::new(5.45596, 75.6), Point::new(5.144648, 75.060791)),
+                wall(
+                    Point::new(5.734543 + dx, 74.25),
+                    Point::new(6.235383 + dx, 74.25),
+                ),
+            ];
+            drop_pinching_walls(&mut edges, &[], 0.2, V1.min_copper_web_mm, |_| false);
+            edges.len()
+        };
+        assert_eq!(kept(0.0), 1);
+        assert_eq!(kept(0.06), 2); // 35 µm gap
+        assert_eq!(kept(-0.3), 2); // 0.52 mm neck
     }
 
     /// The closed-form copper of a walled cell matches the measured union of
