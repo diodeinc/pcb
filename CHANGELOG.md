@@ -10,8 +10,8 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ### Added
 
-- `pcb ipc fab-drawing` draws a `fab-panel create` fabrication panel as a combo panel: the stock with its margins and every assembly panel outlined, numbered, typed, and placed, then each assembly-panel design's own board, drill, array, and tooling sheets, with fiducial and tooling tags numbered per array.
-- Castellated holes, plated holes a board outline cuts through, are tagged `CastellatedDrill` in drill files and called out in fabrication drawings.
+- `pcb ipc fab-drawing` draws a `fab-panel create` fabrication panel as a fab panel: the stock with its margins, layer stack, and every assembly panel outlined, numbered, typed, and placed, then each assembly-panel design's own board, drill, array, and tooling sheets, with fiducial and tooling tags numbered per array.
+- Castellated holes, plated holes a board outline cuts through, are tagged `CastellatedDrill` in drill files and called out on fabrication drawings' board outlines and drill tables.
 - `pcb ipc board-array create --auto` docks a framed SERIAL cell to each side's serial blank, its value left blank for the serial number as human-readable text and declared on the marking layer in a `Set` tagged `diode.marking_area="serial_text"`. The serial blank is placed before the Morse bar; when the cell does not fit, the blank is placed without it.
 
 ### Changed

@@ -934,7 +934,7 @@ fn fiducials(imported: &Design, cells: &HashMap<u32, usize>) -> Result<Vec<Fiduc
 
 /// A fabrication panel `fab-panel create` tiled assembly panels onto: the
 /// stock, its process margins, and where each assembly panel stands on it.
-pub struct ComboPanel {
+pub struct FabPanel {
     pub stock: BBox,
     /// What the margins leave, where the profile is the whole stock.
     pub usable: Option<BBox>,
@@ -950,7 +950,7 @@ pub struct ComboPanel {
 
 #[derive(Debug, Clone, Copy)]
 pub struct PlacedPanel {
-    /// Its place in [`ComboPanel::types`].
+    /// Its place in [`FabPanel::types`].
     pub kind: usize,
     pub bounds: BBox,
     /// Where the panel's own datum, the lower left of its extents, lands.
@@ -978,7 +978,7 @@ impl PanelType {
     }
 }
 
-impl ComboPanel {
+impl FabPanel {
     pub fn of(source: &Source<'_>) -> Result<Option<Self>> {
         let imported = source.imported;
         let geometry = &imported.geometry;
@@ -1197,36 +1197,17 @@ fn placed_under(
     false
 }
 
-/// Notes for a combo panel: the assembly panels are routed out and shipped.
-pub fn combo_notes(source: &Source<'_>, combo: &ComboPanel, scored: bool) -> Vec<String> {
+/// Notes for a fab panel: the assembly panels are routed out and delivered.
+pub fn fab_panel_notes(source: &Source<'_>, scored: bool) -> Vec<String> {
     let mut notes = notes(source, None);
-    let last = combo.panels.len();
-    let panels = if last == 1 {
-        "P1".to_string()
+    let keep = if scored {
+        "MOVE SCORES"
     } else {
-        format!("P1–P{last}")
+        "MOVE OR ADD TABS"
     };
     notes.push(format!(
-        "ROUT EACH ASSEMBLY PANEL ({panels}) OUT ALONG ITS PROFILE AND DELIVER THE ASSEMBLY PANELS. \
-         THE FRAME AROUND THEM IS SCRAP."
+        "ROUT OUT AND DELIVER THE ASSEMBLY PANELS; THE FRAME IS SCRAP. DO NOT {keep}."
     ));
-    notes.push(if scored {
-        "ROUT THE CUTOUTS INSIDE THE ASSEMBLY PANELS AND SCORE PER EACH TYPE'S ARRAY SHEET. \
-         DO NOT MOVE SCORES OR TABS."
-            .to_string()
-    } else {
-        "ROUT THE CUTOUTS INSIDE THE ASSEMBLY PANELS. LEAVE THE BOARD TABS IN; DO NOT MOVE OR ADD TABS."
-            .to_string()
-    });
-    notes.push(
-        "TOOLING, FIDUCIALS AND COUPONS OF YOUR OWN ONLY IN THE FRAME, CLEAR OF THE ASSEMBLY PANELS."
-            .to_string(),
-    );
-    notes.push(
-        "EACH TYPE'S SHEETS DIMENSION ITS PANEL FROM THE PANEL DATUM; THE PLACEMENT TABLE \
-         LOCATES EVERY PANEL DATUM FROM THE COMBO PANEL DATUM."
-            .to_string(),
-    );
     notes
 }
 
@@ -1262,24 +1243,6 @@ pub fn design_date(source: &Source<'_>) -> Option<String> {
     let changed = source.ipc.resolve(history.last_change);
     let day = changed.split('T').next()?;
     (!day.is_empty()).then(|| day.to_string())
-}
-
-/// The plated half-holes among `tools`, as the note a fabricator plans for.
-pub fn castellation_note(tools: &[DrillTool], of: Option<&str>) -> Option<String> {
-    let castellated = tools.iter().filter(|tool| tool.castellated);
-    let (holes, sizes) = castellated.fold((0, Vec::new()), |(holes, mut sizes), tool| {
-        sizes.push(format!("DIA {}", mm_fine(tool.diameter)));
-        (holes + tool.hits.len(), sizes)
-    });
-    (holes > 0).then(|| {
-        let of = of.map(|of| format!(" ON {of}")).unwrap_or_default();
-        let plural = if holes == 1 { "" } else { "S" };
-        format!(
-            "CASTELLATED EDGES{of}: {holes} PLATED HALF-HOLE{plural} PER BOARD, {}. \
-             PLATE THROUGH, THEN ROUT; LEAVE NO BURRS IN THE CUT BARRELS.",
-            sizes.join(", ")
-        )
-    })
 }
 
 pub fn notes(source: &Source<'_>, array: Option<&ArrayData>) -> Vec<String> {

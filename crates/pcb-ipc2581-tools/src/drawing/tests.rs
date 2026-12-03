@@ -3,7 +3,7 @@ use pcb_ir::dialects::ipc::ArtworkScope;
 use pcb_ir::dialects::{LayerRole, Side};
 use pcb_ir::geom::{BBox, Point, Resolution};
 
-use super::data::{self, ArrayData, Chip, ComboPanel, DrillTool, Hit, HoleKind, Source};
+use super::data::{self, ArrayData, Chip, DrillTool, FabPanel, Hit, HoleKind, Source};
 use super::{FabDrawingOptions, fab_drawing};
 use crate::LayoutTarget;
 use crate::commands::EdgeInsetsMm;
@@ -178,7 +178,7 @@ fn assembly_panels() -> [String; 2] {
 }
 
 /// Two widget arrays and one of gadgets on an 18 x 24 with 1" margins.
-fn combo() -> String {
+fn fab_panel() -> String {
     let mut spec = FabPanelSpec::default();
     spec.edge_margin_mm = EdgeInsetsMm::all(25.4);
     let sources = assembly_panels();
@@ -481,31 +481,31 @@ fn perforations_are_rows_and_holes_apart_are_tooling() {
 }
 
 #[test]
-fn a_combo_panel_draws_each_type_of_assembly_panel_as_the_board_array() {
-    let xml = combo();
+fn a_fab_panel_draws_each_type_of_assembly_panel_as_the_board_array() {
+    let xml = fab_panel();
     with_source(&xml, |source| {
-        let combo = ComboPanel::of(source).unwrap().expect("a combo panel");
+        let fab = FabPanel::of(source).unwrap().expect("a fab panel");
         let stock = FabPanelSpec::INCHES_18_X_24;
         let (width, height) = (stock.width_mm(), stock.height_mm());
         let near = |a: BBox, b: BBox| a.min.distance_to(b.min) + a.max.distance_to(b.max) < 1e-6;
         assert!(near(
-            combo.stock,
+            fab.stock,
             BBox::new(Point::ZERO, Point::new(width, height))
         ));
         let usable = BBox::new(
             Point::new(25.4, 25.4),
             Point::new(width - 25.4, height - 25.4),
         );
-        assert!(combo.usable.is_some_and(|stated| near(stated, usable)));
+        assert!(fab.usable.is_some_and(|stated| near(stated, usable)));
         // One type per design, lettered in the order they were given.
-        let names = combo.types.iter().map(|kind| kind.name.as_str());
+        let names = fab.types.iter().map(|kind| kind.name.as_str());
         assert_eq!(names.collect::<Vec<_>>(), ["widget", "gadget"]);
-        let kinds = combo.panels.iter().map(|panel| panel.kind);
+        let kinds = fab.panels.iter().map(|panel| panel.kind);
         let mut kinds = kinds.collect::<Vec<_>>();
         kinds.sort();
         assert_eq!(kinds, [0, 0, 1]);
         // A panel's datum is a corner of where it stands, however turned.
-        for panel in &combo.panels {
+        for panel in &fab.panels {
             let (low, high) = (panel.bounds.min, panel.bounds.max);
             let corners = [
                 low,
@@ -523,9 +523,9 @@ fn a_combo_panel_draws_each_type_of_assembly_panel_as_the_board_array() {
         // its own boards, and only its own tooling and fiducials.
         let sizes = [(4, 110.0, 90.0), (4, 90.0, 70.0)];
         for (kind, alone) in assembly_panels().iter().enumerate() {
-            let design = combo.rooted(source.imported, kind).unwrap();
+            let design = fab.rooted(source.imported, kind).unwrap();
             let rooted = source.with_design(&design);
-            let name = &combo.types[kind].name;
+            let name = &fab.types[kind].name;
             assert_eq!(&data::design_name(&rooted), name);
             let array = ArrayData::of(&rooted).unwrap().unwrap();
             let bounds = array.bounds;
@@ -545,14 +545,14 @@ fn a_combo_panel_draws_each_type_of_assembly_panel_as_the_board_array() {
 
     let pdf = draw(&xml, &FabDrawingOptions::default());
     let text = String::from_utf8_lossy(&pdf);
-    // The combo panel, each type's sheets, then the combo panel's layers.
+    // The fab panel, each type's sheets, then the fab panel's layers.
     let sheets = [
-        "COMBO PANEL",
+        "FAB PANEL",
         "TYPE A BOARD",
         "TYPE A ARRAY TOOLING, TOP SIDE",
         "TYPE B DRILL",
         "TYPE B ARRAY",
-        "COMBO PANEL, L1 F.Cu",
+        "FAB PANEL, L1 F.Cu",
     ];
     for sheet in sheets {
         assert!(text.contains(sheet), "no sheet {sheet}");

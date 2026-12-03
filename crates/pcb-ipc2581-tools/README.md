@@ -127,15 +127,16 @@ The outline files do not apply cutter compensation. Drill and route features
 remain in their XNC files. A plated hole that a board's outline cuts through is
 tagged `CastellatedDrill`.
 
-`fab-drawing` draws a fabrication panel as a combo panel: a first sheet with
-the stock, its process margins, every assembly panel outlined as a routed edge
-with its placement ID (`P1`, `P2`, …) and type letter, a placement table of each
-panel's datum and rotation, and notes to rout the assembly panels out and
-deliver them with the frame as scrap. Each distinct assembly panel then gets the
-sheets of a board array as if it were the file: its board outline and drill
-table, the array, and its own tooling holes and fiducials. The layers follow at
-combo-panel scale, which is what the fabricator images. Castellated holes are
-called out on the board outline, in the drill table, and in the notes.
+`fab-drawing` draws a fabrication panel from `fab-panel create` as a fab
+panel: a first sheet with the stock, its process margins, every assembly panel
+outlined with its placement ID (`P1`, `P2`, …) and type letter, the
+specification, layer stack, and a note to rout out and deliver the assembly
+panels with the frame as scrap. The assembly panel types and their placements
+follow. Each distinct assembly panel then gets the sheets of a board array as if
+it were the file: its board outline and drill table, the array, and its own
+tooling holes and fiducials. The layers follow at fab-panel scale, which is what
+the fabricator images. Castellated holes are called out on the board outline and
+in the drill table.
 
 The command supports up to 32 assembly panels and fails without writing an
 output when it cannot find a layout.

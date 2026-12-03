@@ -204,7 +204,7 @@ enum Commands {
     /// sheet for each side that carries fiducials; then every layer the
     /// fabricator images, two to a sheet, each to scale and in a colour of
     /// its own: of one board, and for an array file of the whole array too.
-    /// A fabrication panel from `fab-panel create` is drawn as a combo panel:
+    /// A fabrication panel from `fab-panel create` is drawn as a fab panel:
     /// the stock with every assembly panel placed on it, to be routed out and
     /// delivered, then each assembly panel's own sheets, then its layers.
     /// Lettered in TX-02 where it is installed (or found in `PCB_FONT_DIR`),

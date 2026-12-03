@@ -20,9 +20,9 @@ use pcb_ir::render::RenderOptions;
 
 use self::blocks::{Block, Cell, Column, Figure, Material, Notes, Sample, ScoreSection, Table};
 use self::data::{
-    ArrayData, ComboPanel, DrillTool, FabLayer, Fiducial, Hit, HoleKind, Ink, PanelType,
-    SCORE_ANGLE, Source, SpecRow, copper_weight, drill_tools, fab_layers, hole_count, layer_ink,
-    mm, mm_fine, score_web, size_mm, stack_rows,
+    ArrayData, DrillTool, FabLayer, FabPanel, Fiducial, Hit, HoleKind, Ink, PanelType, SCORE_ANGLE,
+    Source, SpecRow, copper_weight, drill_tools, fab_layers, hole_count, layer_ink, mm, mm_fine,
+    score_web, size_mm, stack_rows,
 };
 use self::pdf::{Align, Canvas, Dash, Document, DocumentInfo, Fonts, Pen, TextStyle};
 use self::sheet::{HEADING, SheetLabel, THIN, TitleBlock, draw_sheet};
@@ -83,9 +83,9 @@ pub fn fab_drawing(
     let source = Source::new(ipc, imported, resolution);
     let fonts = Fonts::new(&options.typeface).context("cannot letter the drawing")?;
     if options.target == LayoutTarget::BoardArray
-        && let Some(combo) = ComboPanel::of(&source)?
+        && let Some(fab) = FabPanel::of(&source)?
     {
-        return combo_drawing(&source, &combo, options, &fonts);
+        return fab_panel_drawing(&source, &fab, options, &fonts);
     }
     let array = match options.target {
         LayoutTarget::Board => None,
@@ -99,11 +99,9 @@ pub fn fab_drawing(
     let tools = drill_tools(imported, ArtworkScope::Board)?;
     let head = data::board_rows(drawing.bounds, array.as_ref());
     let specification = drawing.specification(&printed(&layers), &tools, head);
-    let mut notes = data::notes(&source, array.as_ref());
-    notes.extend(data::castellation_note(&tools, None));
     let notes = Block::Notes(Notes {
         title: "NOTES".to_string(),
-        notes,
+        notes: data::notes(&source, array.as_ref()),
     });
     let stack = drawing.stack_table();
     let carried = drawing.board_sheet(&tools, vec![specification, notes], stack)?;
@@ -133,17 +131,17 @@ fn printed(layers: &[(FabLayer, View, bool)]) -> Vec<(FabLayer, bool)> {
         .collect()
 }
 
-/// A combo panel: the panel as built, then for each type of assembly panel on
+/// A fab panel: the panel as built, then for each type of assembly panel on
 /// it that panel's board and array as if it were the file's, then the layers
-/// of the whole combo panel, which is what the fabricator images.
-fn combo_drawing(
+/// of the whole fab panel, which is what the fabricator images.
+fn fab_panel_drawing(
     source: &Source<'_>,
-    combo: &ComboPanel,
+    fab: &FabPanel,
     options: &FabDrawingOptions,
     fonts: &Fonts,
 ) -> Result<Vec<u8>> {
-    let designs = (0..combo.types.len())
-        .map(|kind| combo.rooted(source.imported, kind))
+    let designs = (0..fab.types.len())
+        .map(|kind| fab.rooted(source.imported, kind))
         .collect::<Result<Vec<_>>>()?;
     let sources = designs
         .iter()
@@ -151,7 +149,7 @@ fn combo_drawing(
         .collect::<Vec<_>>();
     let arrays = sources
         .iter()
-        .zip(&combo.types)
+        .zip(&fab.types)
         .map(|(source, kind)| {
             let array = ArrayData::of(source)?;
             array.with_context(|| format!("assembly panel '{}' is not a board array", kind.name))
@@ -159,37 +157,37 @@ fn combo_drawing(
         .collect::<Result<Vec<_>>>()?;
 
     let mut drawing = Drawing::new(source, options, fonts)?;
-    let names = combo.types.iter().map(|kind| kind.name.as_str());
-    drawing.combo = Some(names.collect::<Vec<_>>().join(" + "));
+    let mut names = fab
+        .types
+        .iter()
+        .map(|kind| kind.name.as_str())
+        .collect::<Vec<_>>();
+    names.dedup();
+    drawing.panel_title = Some(names.join(" + "));
     drawing.array = true;
     let layers = drawing.layer_views(false)?;
     let tools = drill_tools(source.imported, ArtworkScope::ArrayFlattened)?;
     let specification =
-        drawing.specification(&printed(&layers), &tools, combo_rows(combo, &arrays));
+        drawing.specification(&printed(&layers), &tools, fab_panel_rows(fab, &arrays));
     let boards = sources
         .iter()
         .map(|source| drill_tools(source.imported, ArtworkScope::Board))
         .collect::<Result<Vec<_>>>()?;
     let scored = arrays.iter().any(|array| !array.scores.is_empty());
-    let mut notes = data::combo_notes(source, combo, scored);
-    for (kind, tools) in boards.iter().enumerate() {
-        let of = (combo.types.len() > 1).then(|| format!("TYPE {}", PanelType::letter(kind)));
-        notes.extend(data::castellation_note(tools, of.as_deref()));
-    }
     let notes = Block::Notes(Notes {
         title: "NOTES".to_string(),
-        notes,
+        notes: data::fab_panel_notes(source, scored),
     });
-    // The key and notes read with the panel; what does not fit follows.
+    // The stack reads with the panel; the tables that do not fit follow.
     let blocks = [
         Some(specification),
-        Some(combo_key(combo)),
-        Some(notes),
-        Some(types_table(combo, &arrays)),
         drawing.stack_table(),
-        Some(placement_table(combo)),
+        Some(notes),
+        Some(fab_panel_key(fab)),
+        Some(types_table(fab, &arrays)),
+        Some(placement_table(fab)),
     ];
-    drawing.combo_sheet(combo, blocks.into_iter().flatten().collect())?;
+    drawing.fab_panel_sheet(fab, blocks.into_iter().flatten().collect())?;
 
     // Each type's sheets join the drawing's, in the order they are drawn.
     let mut doc = std::mem::replace(&mut drawing.doc, Document::new());
@@ -200,7 +198,7 @@ fn combo_drawing(
         part.section = Some(format!("TYPE {}", PanelType::letter(kind)));
         part.doc = doc;
         part.sheets = sheets;
-        part.type_sheets(combo, kind, array, tools)?;
+        part.type_sheets(fab, kind, array, tools)?;
         doc = part.doc;
         sheets = part.sheets;
     }
@@ -208,12 +206,12 @@ fn combo_drawing(
     drawing.sheets = sheets;
 
     let (boards, _) = views::outline(source.imported, ProfileSet::FabricationOutlines);
-    let edges = [&combo.frame, &combo.outlines, &combo.removal];
+    let edges = [&fab.frame, &fab.outlines, &fab.removal];
     let outline = boards
         .into_iter()
         .chain(edges.into_iter().flatten().cloned());
     let outline = outline.collect();
-    drawing.layer_sheets(layers, (outline, combo.stock), Some("COMBO PANEL"))?;
+    drawing.layer_sheets(layers, (outline, fab.stock), Some("FAB PANEL"))?;
     drawing.finish()
 }
 
@@ -223,23 +221,23 @@ fn inches(mm: f64) -> String {
     text.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-/// What a combo panel delivers and what it is cut from.
-fn combo_rows(combo: &ComboPanel, arrays: &[ArrayData]) -> Vec<SpecRow> {
-    let panels = combo.panels.len();
+/// What a fab panel delivers and what it is cut from.
+fn fab_panel_rows(fab: &FabPanel, arrays: &[ArrayData]) -> Vec<SpecRow> {
+    let panels = fab.panels.len();
     let mut rows = vec![
         data::row("DELIVERY", format!("{panels} ASSEMBLY PANELS, ROUTED OUT")),
         data::row(
-            "COMBO PANEL",
+            "FAB PANEL",
             format!(
                 "{} · {} × {} in",
-                size_mm(combo.stock),
-                inches(combo.stock.width()),
-                inches(combo.stock.height())
+                size_mm(fab.stock),
+                inches(fab.stock.width()),
+                inches(fab.stock.height())
             ),
         ),
     ];
-    if let Some(usable) = combo.usable {
-        let stock = combo.stock;
+    if let Some(usable) = fab.usable {
+        let stock = fab.stock;
         let sides = [
             ("TOP", stock.max.y - usable.max.y),
             ("RIGHT", stock.max.x - usable.max.x),
@@ -255,15 +253,15 @@ fn combo_rows(combo: &ComboPanel, arrays: &[ArrayData]) -> Vec<SpecRow> {
         };
         rows.push(data::row("PROCESS MARGIN", margin));
     }
-    if let Some(gap) = combo.gap {
+    if let Some(gap) = fab.gap {
         rows.push(data::row("PANEL GAP", format!("{} MIN", mm(gap))));
     }
-    let boards = combo
+    let boards = fab
         .panels
         .iter()
         .map(|panel| arrays[panel.kind].boards.len())
         .sum::<usize>();
-    let types = combo.types.len();
+    let types = fab.types.len();
     let plural = if types == 1 { "" } else { "S" };
     rows.push(data::row(
         "BOARDS",
@@ -272,7 +270,7 @@ fn combo_rows(combo: &ComboPanel, arrays: &[ArrayData]) -> Vec<SpecRow> {
     rows
 }
 
-fn combo_key(combo: &ComboPanel) -> Block {
+fn fab_panel_key(fab: &FabPanel) -> Block {
     let rows = [
         (
             true,
@@ -280,9 +278,9 @@ fn combo_key(combo: &ComboPanel) -> Block {
             "ASSEMBLY PANEL PROFILE · ROUT OUT",
         ),
         (true, Sample::Stock, "STOCK EDGE · FRAME IS SCRAP"),
-        (combo.usable.is_some(), Sample::Margin, "PROCESS MARGIN"),
+        (fab.usable.is_some(), Sample::Margin, "PROCESS MARGIN"),
         (true, Sample::BoardProfile, "BOARD PROFILE"),
-        (!combo.removal.is_empty(), Sample::Routed, "ROUTED OUT"),
+        (!fab.removal.is_empty(), Sample::Routed, "ROUTED OUT"),
         (true, Sample::Datum, "ASSEMBLY PANEL DATUM"),
     ];
     let rows = rows
@@ -292,25 +290,23 @@ fn combo_key(combo: &ComboPanel) -> Block {
     key(rows.collect())
 }
 
-fn types_table(combo: &ComboPanel, arrays: &[ArrayData]) -> Block {
-    let rows = combo
+fn types_table(fab: &FabPanel, arrays: &[ArrayData]) -> Block {
+    let rows = fab
         .types
         .iter()
         .zip(arrays)
         .enumerate()
         .map(|(kind, (panel, array))| {
-            let (count, _) = combo.panels_of(kind);
+            let size = |bounds: &BBox| format!("{} × {}", mm(bounds.width()), mm(bounds.height()));
+            let (count, _) = fab.panels_of(kind);
             let boards = array.boards.len();
             let grid = array.grid.as_ref();
             let grid = grid.map(|grid| format!(" ({}×{})", grid.columns, grid.rows));
             vec![
                 Cell::Bold(PanelType::letter(kind)),
                 Cell::text(&panel.name),
-                Cell::text(format!(
-                    "{} × {}",
-                    mm(array.bounds.width()),
-                    mm(array.bounds.height())
-                )),
+                Cell::text(array.boards.first().map(size).unwrap_or_default()),
+                Cell::text(size(&array.bounds)),
                 Cell::text(format!("{boards}{}", grid.unwrap_or_default())),
                 Cell::text(count.to_string()),
                 Cell::Bold((count * boards).to_string()),
@@ -321,11 +317,12 @@ fn types_table(combo: &ComboPanel, arrays: &[ArrayData]) -> Block {
         title: "ASSEMBLY PANEL TYPES".to_string(),
         columns: vec![
             Column::new("TYPE", 10.0, Align::Center),
-            Column::new("DESIGN", 27.0, Align::Left),
+            Column::new("DESIGN", 22.0, Align::Left),
+            Column::new("BOARD mm", 23.0, Align::Right),
             Column::new("PANEL mm", 25.0, Align::Right),
-            Column::new("BOARDS", 17.0, Align::Right),
-            Column::new("QTY", 10.0, Align::Right),
-            Column::new("TOTAL", 16.0, Align::Right),
+            Column::new("BOARDS", 15.0, Align::Right),
+            Column::new("QTY", 9.0, Align::Right),
+            Column::new("TOTAL", 12.0, Align::Right),
         ],
         rows,
         footer: None,
@@ -333,10 +330,10 @@ fn types_table(combo: &ComboPanel, arrays: &[ArrayData]) -> Block {
     })
 }
 
-/// Where each panel's datum stands, from the combo panel's datum.
-fn placement_table(combo: &ComboPanel) -> Block {
-    let datum = combo.stock.min;
-    let rows = combo
+/// Where each panel's datum stands, from the fab panel's datum.
+fn placement_table(fab: &FabPanel) -> Block {
+    let datum = fab.stock.min;
+    let rows = fab
         .panels
         .iter()
         .enumerate()
@@ -424,10 +421,10 @@ struct Drawing<'a> {
     outline: Vec<ContourBuf>,
     bounds: BBox,
     array: bool,
-    /// The part of a combo panel these sheets draw, such as "TYPE A".
+    /// The part of a fab panel these sheets draw, such as "TYPE A".
     section: Option<String>,
-    /// A combo panel's title, where the drawing is of one.
-    combo: Option<String>,
+    /// A fab panel's title, where the drawing is of one.
+    panel_title: Option<String>,
     doc: Document,
     sheets: Vec<Sheet<'a>>,
 }
@@ -559,7 +556,7 @@ impl<'a> Drawing<'a> {
             bounds,
             array: false,
             section: None,
-            combo: None,
+            panel_title: None,
             doc: Document::new(),
             sheets: Vec::new(),
         })
@@ -588,17 +585,17 @@ impl<'a> Drawing<'a> {
     /// One type of assembly panel: its board, then its array.
     fn type_sheets(
         &mut self,
-        combo: &ComboPanel,
+        fab: &FabPanel,
         kind: usize,
         array: &ArrayData,
         tools: &[DrillTool],
     ) -> Result<()> {
-        let (count, panels) = combo.panels_of(kind);
+        let (count, panels) = fab.panels_of(kind);
         let mut rows = Vec::new();
         let mut row = |item: &str, value: String| {
             rows.push(vec![Cell::text(item), Cell::Bold(value)]);
         };
-        row("DESIGN", combo.types[kind].name.clone());
+        row("DESIGN", fab.types[kind].name.clone());
         row("BOARD SIZE", size_mm(self.bounds));
         row("PANEL SIZE", size_mm(array.bounds));
         row("BOARDS PER PANEL", array.boards.len().to_string());
@@ -627,11 +624,11 @@ impl<'a> Drawing<'a> {
         self.array_sheets(array, tools)
     }
 
-    /// The combo panel as built: its stock, margins and assembly panels.
-    fn combo_sheet(&mut self, combo: &ComboPanel, blocks: Vec<Block>) -> Result<()> {
+    /// The fab panel as built: its stock, margins and assembly panels.
+    fn fab_panel_sheet(&mut self, fab: &FabPanel, blocks: Vec<Block>) -> Result<()> {
         let column = self.column(blocks);
         let mut canvas = self.canvas();
-        let bounds = combo.stock;
+        let bounds = fab.stock;
         let clear = Clear {
             left: ORDINATES,
             below: ORDINATES + TITLE_DROP + views::TITLE_HEIGHT,
@@ -639,9 +636,9 @@ impl<'a> Drawing<'a> {
         };
         let (scale, placement) = place(bounds, column.view, clear);
         let (boards, _) = views::outline(self.source.imported, ProfileSet::FabricationOutlines);
-        let view = views::combo_view(combo, boards, scale.factor())?;
+        let view = views::fab_panel_view(fab, boards, scale.factor())?;
         self.draw_view(&mut canvas, &view, bounds, placement)?;
-        if let Some(usable) = combo.usable {
+        if let Some(usable) = fab.usable {
             canvas.rect(
                 placement.sheet_box(usable),
                 Pen::solid(THIN).dash(Dash::Chain),
@@ -649,7 +646,7 @@ impl<'a> Drawing<'a> {
         }
         let id = TextStyle::new(HEADING).bold().align(Align::Center);
         let kind = TextStyle::new(sheet::BODY).align(Align::Center);
-        for (index, panel) in combo.panels.iter().enumerate() {
+        for (index, panel) in fab.panels.iter().enumerate() {
             // On a white ground, so the boards behind do not cross it.
             let center = placement.sheet_box(panel.bounds).center();
             let label = BBox::from_point(center).expand(1.0);
@@ -670,7 +667,7 @@ impl<'a> Drawing<'a> {
 
         let drawn = placement.sheet_box(bounds);
         let edges = |low: fn(BBox) -> f64, high: fn(BBox) -> f64| {
-            let usable = combo.usable.into_iter().chain([bounds]);
+            let usable = fab.usable.into_iter().chain([bounds]);
             usable.flat_map(move |edge| [low(edge), high(edge)])
         };
         let across = views::stations(edges(|edge| edge.min.x, |edge| edge.max.x), bounds.min.x);
@@ -683,7 +680,7 @@ impl<'a> Drawing<'a> {
         views::ordinates_vertical(&mut canvas, &on_sheet(&placement, up, false), drawn.min.x);
         views::datum(&mut canvas, drawn.min);
         let title = Title {
-            name: "COMBO PANEL".to_string(),
+            name: "FAB PANEL".to_string(),
             details: vec![
                 format!("SCALE {scale}"),
                 "VIEWED FROM TOP".to_string(),
@@ -692,7 +689,7 @@ impl<'a> Drawing<'a> {
         };
         let top = Point::new(drawn.center().x, drawn.min.y - ORDINATES - TITLE_DROP);
         title.draw(&mut canvas, top, TitleSide::Below, scale);
-        self.finish_sheet(canvas, column, "COMBO PANEL", scale);
+        self.finish_sheet(canvas, column, "FAB PANEL", scale);
         Ok(())
     }
 
@@ -1790,11 +1787,11 @@ impl<'a> Drawing<'a> {
     fn finish(mut self) -> Result<Vec<u8>> {
         let options = self.options;
         let name = options.title.clone().unwrap_or_else(|| {
-            let combo = self.combo.clone();
-            combo.unwrap_or_else(|| data::design_name(self.source))
+            let title = self.panel_title.clone();
+            title.unwrap_or_else(|| data::design_name(self.source))
         });
-        let subject = match (&self.combo, self.array) {
-            (Some(_), _) => "COMBO PANEL",
+        let subject = match (&self.panel_title, self.array) {
+            (Some(_), _) => "FAB PANEL",
             (None, true) => "BOARD ARRAY",
             (None, false) => "BARE BOARD",
         };

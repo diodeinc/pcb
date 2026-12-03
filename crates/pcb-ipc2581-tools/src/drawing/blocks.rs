@@ -33,7 +33,7 @@ pub enum Sample {
     Score,
     Routed,
     Mark(Mark),
-    /// A combo panel's stock edge, its process margin, and a panel's datum.
+    /// A fab panel's stock edge, its process margin, and a panel's datum.
     Stock,
     Margin,
     Datum,
