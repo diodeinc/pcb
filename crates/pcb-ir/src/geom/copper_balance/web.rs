@@ -2246,14 +2246,14 @@ mod tests {
         assert_eq!(kept(0.7), 1);
 
         // A narrow wall crossing the rim next to a bend: the crossing segment
-        // covers the bend's 2 µm cap overlap, so the wall stays.
+        // covers the bend's 1 µm cap overlap, so the wall stays.
         let mut edges = vec![ClippedEdge {
             width_um: 240,
             ..wall(Point::new(0.63, 0.0), Point::new(-0.08, 0.0))
         }];
         let bend = [
             (0.0, 2.0),
-            (0.0, -0.318),
+            (0.0, -0.319),
             (2.0, -0.5),
             (2.0, 2.0),
             (0.0, 2.0),
