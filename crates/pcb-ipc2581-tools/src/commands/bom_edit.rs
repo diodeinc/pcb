@@ -533,6 +533,17 @@ fn apply_selection<'a>(
     };
 
     for vmpn in &mut item.vmpn_list {
+        // The nightly writer only touched the first MPN with this name.
+        if vmpn.chosen == Some(true)
+            && let Some((value, name)) = resolved.previous_digikey_floor_life
+            && let Some(mpn) = vmpn
+                .mpns
+                .iter_mut()
+                .find(|mpn| interner.resolve(mpn.name) == name)
+            && mpn.moisture_sensitivity.map(MoistureSensitivity::as_str) == Some(value)
+        {
+            mpn.moisture_sensitivity = None;
+        }
         for mpn in &mut vmpn.mpns {
             if let Some(previous) = mpn.other.and_then(|other| {
                 interner
@@ -543,12 +554,6 @@ fn apply_selection<'a>(
                     mpn.moisture_sensitivity = None;
                 }
                 mpn.other = None;
-            } else if vmpn.chosen == Some(true)
-                && let Some((value, name)) = resolved.previous_digikey_floor_life
-                && interner.resolve(mpn.name) == name
-                && mpn.moisture_sensitivity.map(MoistureSensitivity::as_str) == Some(value)
-            {
-                mpn.moisture_sensitivity = None;
             }
         }
         vmpn.chosen = None;
@@ -1418,6 +1423,24 @@ mod tests {
             cleared_doc.attr(selected_mpn, "moistureSensitivity"),
             Some("24_HOURS")
         );
+
+        // The nightly wrote floor life to the first matching MPN only.
+        let legacy = schema_valid_hydration_ipc().replace(
+            "<AvlMpn name=\"MPN&lt;&amp;&quot;\" moistureSensitivity=\"48_HOURS\"/>",
+            concat!(
+                "<AvlMpn name=\"MPN&lt;&amp;&quot;\" rank=\"1\" moistureSensitivity=\"48_HOURS\"/>",
+                "<AvlMpn name=\"MPN&lt;&amp;&quot;\" rank=\"2\" moistureSensitivity=\"48_HOURS\"/>"
+            ),
+        );
+        std::fs::write(&input, legacy).unwrap();
+        execute_selections(&input, &selections, &cleared_output).unwrap();
+        let output = std::fs::read_to_string(&cleared_output).unwrap();
+        let doc = ipc2581::edit::Doc::parse(&output).unwrap();
+        let migrated = unique_node_by_attr(&doc, "AvlMpn", "rank", "1").unwrap();
+        let authored = unique_node_by_attr(&doc, "AvlMpn", "rank", "2").unwrap();
+        assert_eq!(doc.attr(migrated, "moistureSensitivity"), None);
+        assert_eq!(doc.attr(authored, "moistureSensitivity"), Some("48_HOURS"));
+        assert!(!output.contains(DIGIKEY_AVL_DEFINITION_SOURCE));
 
         // If the source already uses `other`, leave it alone even if floor life is absent.
         let authored = schema_valid_hydration_ipc().replace(
