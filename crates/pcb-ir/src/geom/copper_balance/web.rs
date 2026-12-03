@@ -39,6 +39,10 @@ const VERTEX_KEY_MM: f64 = 0.001;
 /// Maximum rim void-sliver pruning iterations per calibration pass.
 const MAX_SLIVER_PASSES: usize = 6;
 
+/// How far the chords of a stroked wall's round caps may sag inside them
+/// when the rim is united.
+const STROKE_ACCURACY: GeometryAccuracy = GeometryAccuracy::micrometres(15);
+
 type VertexKey = (i64, i64);
 
 /// Side of the square tiles the stroked rim is united in.
@@ -1031,10 +1035,11 @@ impl<'a> WebBuilder<'a> {
         dropped_any.then_some(drop_flags)
     }
 
-    /// The void wedges two walls leave at a cell corner whose tip pokes past
-    /// the rim's inner edge by micrometres: too thin for the united rim to
-    /// resolve, so found from the walls' edges directly. Each comes
-    /// back as its tip, which touches both walls.
+    /// Voids next to the rim too thin for the united rim to resolve, found
+    /// from the walls' edges directly: the wedges two walls leave at a cell
+    /// corner whose tip pokes past the rim's inner edge by micrometres, and
+    /// the cusps where two walls not meeting at a corner just touch. Each
+    /// comes back as a point touching both walls.
     fn rim_wedges(
         &self,
         rim_indices: &[usize],
@@ -1096,6 +1101,58 @@ impl<'a> WebBuilder<'a> {
                     }
                     if rim_line.covers(tip + axis / axis.length() * REACH_MM) {
                         wedges.push(vec![[tip.x, tip.y]]);
+                    }
+                }
+            }
+        }
+        // Two walls not meeting at a corner whose strokes just touch at a
+        // clipped end near the rim close, or fail to close, a thin cusp
+        // against it at a contact too fine for the united rim to resolve:
+        // strokes overlapping by less than both caps' chord sag still part
+        // there. Caps touching at lattice corners, where a wall as wide as a
+        // cell edge is missing between them, are the lattice's own and stay.
+        const TOUCH_MM: f64 = 0.003;
+        let max_overlap = 2.0 * STROKE_ACCURACY.max_error_mm();
+        let near_rim = 2.0 * self.profile.minimum_partial_void_inradius_mm();
+        let cell = |v: f64| v.floor() as i32;
+        let mut grid: FxHashMap<(i32, i32), Vec<usize>> = FxHashMap::default();
+        for &idx in rim_indices {
+            let b = edges[idx].bbox(0.5 * edges[idx].width_mm());
+            for gx in cell(b.min.x)..=cell(b.max.x) {
+                for gy in cell(b.min.y)..=cell(b.max.y) {
+                    grid.entry((gx, gy)).or_default().push(idx);
+                }
+            }
+        }
+        for &i in rim_indices {
+            let a = edges[i];
+            let b = a.bbox(0.5 * a.width_mm() + TOUCH_MM);
+            let mut seen = rustc_hash::FxHashSet::default();
+            for gx in cell(b.min.x)..=cell(b.max.x) {
+                for gy in cell(b.min.y)..=cell(b.max.y) {
+                    for &j in grid.get(&(gx, gy)).into_iter().flatten() {
+                        if j <= i || !seen.insert(j) {
+                            continue;
+                        }
+                        let c = edges[j];
+                        let ends = |e: ClippedEdge| [vertex_key(e.start), vertex_key(e.end)];
+                        if ends(a).iter().any(|k| ends(c).contains(k)) {
+                            continue;
+                        }
+                        let (gap, contact) = segment_contact(a.start, a.end, c.start, c.end);
+                        let gap = gap - 0.5 * (a.width_mm() + c.width_mm());
+                        let clipped_end = |e: ClippedEdge| {
+                            let reach = 0.5 * e.width_mm() + 2.0 * TOUCH_MM;
+                            (e.start_on_boundary && e.start.distance_to(contact) <= reach)
+                                || (e.end_on_boundary && e.end.distance_to(contact) <= reach)
+                        };
+                        if gap < TOUCH_MM
+                            && gap > -max_overlap
+                            && (clipped_end(a) || clipped_end(c))
+                            && rim_line.near(contact, near_rim)
+                        {
+                            wedges.push(vec![[contact.x, contact.y]]);
+                        }
                     }
                 }
             }
@@ -1423,6 +1480,18 @@ impl RimLine {
 
     fn cell(v: f64) -> i32 {
         (v / Self::CELL_MM).floor() as i32
+    }
+
+    /// Whether `p` lies within `extra` of the rim's stroke, up to the reach
+    /// the segments were filed with.
+    fn near(&self, p: Point, extra: f64) -> bool {
+        self.grid
+            .get(&(Self::cell(p.x), Self::cell(p.y)))
+            .is_some_and(|segments| {
+                segments
+                    .iter()
+                    .any(|&(a, b)| point_segment_distance(p, a, b) <= self.half_w + extra)
+            })
     }
 
     /// Whether `p` lies under the rim's stroke.
@@ -1910,6 +1979,29 @@ fn ring_bbox(ring: &[[f64; 2]]) -> BBox {
     bbox
 }
 
+/// The distance between two segments that do not cross, and the point
+/// midway between their closest points.
+fn segment_contact(a0: Point, a1: Point, b0: Point, b1: Point) -> (f64, Point) {
+    let closest = |p: Point, s0: Point, s1: Point| {
+        let d = s1 - s0;
+        let len2 = dot(d, d);
+        let t = if len2 > 0.0 {
+            (dot(p - s0, d) / len2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        s0 + d * t
+    };
+    [(a0, b0, b1), (a1, b0, b1), (b0, a0, a1), (b1, a0, a1)]
+        .into_iter()
+        .map(|(p, s0, s1)| {
+            let q = closest(p, s0, s1);
+            (p.distance_to(q), (p + q) * 0.5)
+        })
+        .min_by(|x, y| x.0.total_cmp(&y.0))
+        .expect("four candidates")
+}
+
 fn point_segment_distance(p: Point, a: Point, b: Point) -> f64 {
     let ab = b - a;
     let len2 = ab.x * ab.x + ab.y * ab.y;
@@ -1929,12 +2021,10 @@ fn stroke_outlines(
     if contours.is_empty() {
         return Ok(Vec::new());
     }
-    Ok(stroke_to_fill(
-        contours,
-        StrokeStyle::round(width_mm),
-        GeometryAccuracy::micrometres(15),
-    )?
-    .unwrap_or_default())
+    Ok(
+        stroke_to_fill(contours, StrokeStyle::round(width_mm), STROKE_ACCURACY)?
+            .unwrap_or_default(),
+    )
 }
 
 /// A closed ring as a contour.
