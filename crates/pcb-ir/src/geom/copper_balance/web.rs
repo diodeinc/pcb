@@ -1696,7 +1696,7 @@ fn drop_pinching_walls(
                 continue;
             }
             let ends = [vertex_key(a0), vertex_key(a1)];
-            // Closest approach per (other owner, wall part: start cap / end cap / side).
+            // Closest approach per (other owner, wall part: start cap / end cap / left or right side).
             let mut closest = FxHashMap::default();
             for &k in grid_cells(a0, a1, ra + min_gap)
                 .filter_map(|key| grid.get(&key))
@@ -1710,13 +1710,14 @@ fn drop_pinching_walls(
                 }
                 let (pa, pb, ta, tb) = segment_contact(a0, a1, b0, b1);
                 let gap = pa.distance_to(pb) - ra - rb;
-                let key = (owner, ta == 0.0, ta == 1.0);
+                let left = 0.0 < ta && ta < 1.0 && cross(a1 - a0, pb - pa) > 0.0;
+                let key = (owner, ta == 0.0, ta == 1.0, left);
                 if gap < min_gap && closest.get(&key).is_none_or(|&(g, _, _)| gap < g) {
                     let contact = pa + (pb - pa) * (ra / (ra + rb));
                     closest.insert(key, (gap, contact, (tb == 0.0 || tb == 1.0).then_some(rb)));
                 }
             }
-            for ((owner, s, e), (gap, contact, cb)) in closest {
+            for ((owner, s, e, _), (gap, contact, cb)) in closest {
                 if (gap < 0.0 && neck_width((s || e).then_some(ra), cb, -gap) >= min_copper)
                     || buried(contact, i, owner)
                 {
@@ -2204,6 +2205,42 @@ mod tests {
         assert_eq!(kept(0.0), 1);
         assert_eq!(kept(0.06), 2); // 35 µm gap
         assert_eq!(kept(-0.3), 2); // 0.52 mm neck
+
+        // One rim ring touching both sides of a wall: a sound 0.35 mm joint
+        // below must not hide a 0.06 mm graze above.
+        let ring = |top: f64| {
+            let pts = [
+                (-1.0, -1.5),
+                (0.5, -1.5),
+                (1.0, -0.5),
+                (1.5, -1.5),
+                (3.0, -1.5),
+            ];
+            let top = [
+                (3.0, 1.6),
+                (1.5, 1.6),
+                (1.0, top),
+                (0.5, 1.6),
+                (-1.0, 1.6),
+                (-1.0, -1.5),
+            ];
+            pts.into_iter()
+                .chain(top)
+                .map(|(x, y)| Point::new(x, y))
+                .collect()
+        };
+        let kept = |top: f64| {
+            let mut edges = vec![ClippedEdge {
+                width_um: 800,
+                ..wall(Point::new(0.0, 0.0), Point::new(2.0, 0.0))
+            }];
+            drop_pinching_walls(&mut edges, &[ring(top)], 0.4, V1.min_copper_web_mm, |_| {
+                false
+            });
+            edges.len()
+        };
+        assert_eq!(kept(0.598), 0);
+        assert_eq!(kept(0.7), 1);
     }
 
     /// The closed-form copper of a walled cell matches the measured union of
