@@ -229,6 +229,8 @@ pub struct BoardReleaseOptions {
     pub version: String,
     pub suppress: Vec<String>,
     pub exclude: Vec<ArtifactType>,
+    /// Skip embedding component 3D STEP models in the exported IPC-2581 file.
+    pub no_models: bool,
     /// Query supplier offers for the BOM. Only versioned publishes need this;
     /// local builds stay offline.
     pub check_bom_offers: bool,
@@ -248,7 +250,12 @@ pub fn build_board_release(
         review_release_preflight(&release_info, spinner, &mut diagnostics)
     })?;
 
-    generate_manufacturing(&release_info, &options.exclude, start_time)?;
+    generate_manufacturing(
+        &release_info,
+        &options.exclude,
+        !options.no_models,
+        start_time,
+    )?;
     execute_tasks(&release_info, FINALIZATION_TASKS, start_time)?;
     let zip_path = archive_zip_path(&release_info);
     eprintln!(
@@ -1040,6 +1047,7 @@ fn add_directory_to_zip<W: std::io::Write + std::io::Seek>(
 fn generate_manufacturing(
     info: &ReleaseInfo,
     excluded: &[ArtifactType],
+    embed_models: bool,
     start_time: Instant,
 ) -> Result<()> {
     let Some(kicad_pcb_path) = info.staged_pcb_path() else {
@@ -1050,12 +1058,40 @@ fn generate_manufacturing(
     }
     let manufacturing_dir = info.staging_dir.join("manufacturing");
     fs::create_dir_all(&manufacturing_dir)?;
-    execute_task("Generating IPC-2581 file", start_time, |_| {
-        export_ipc2581(&kicad_pcb_path, &manufacturing_dir.join("ipc2581.xml"))
+    execute_task("Generating IPC-2581 file", start_time, |spinner| {
+        let warnings = export_ipc2581_returning_warnings(
+            &kicad_pcb_path,
+            &manufacturing_dir.join("ipc2581.xml"),
+            embed_models,
+        )?;
+        if !warnings.is_empty() {
+            spinner.suspend(|| {
+                for warning in &warnings {
+                    eprintln!("warning: {warning}");
+                }
+            });
+        }
+        Ok(())
     })
 }
 
-pub(crate) fn export_ipc2581(kicad_pcb_path: &Path, ipc2581_path: &Path) -> Result<()> {
+pub(crate) fn export_ipc2581(
+    kicad_pcb_path: &Path,
+    ipc2581_path: &Path,
+    embed_models: bool,
+) -> Result<()> {
+    let warnings = export_ipc2581_returning_warnings(kicad_pcb_path, ipc2581_path, embed_models)?;
+    for warning in &warnings {
+        eprintln!("warning: {warning}");
+    }
+    Ok(())
+}
+
+fn export_ipc2581_returning_warnings(
+    kicad_pcb_path: &Path,
+    ipc2581_path: &Path,
+    embed_models: bool,
+) -> Result<Vec<String>> {
     KiCadCliBuilder::new()
         .command("pcb")
         .subcommand("export")
@@ -1072,7 +1108,37 @@ pub(crate) fn export_ipc2581(kicad_pcb_path: &Path, ipc2581_path: &Path) -> Resu
         .run()
         .context("Failed to generate IPC-2581 file")?;
 
-    Ok(())
+    if !embed_models {
+        return Ok(Vec::new());
+    }
+
+    let ipc_xml = fs::read_to_string(ipc2581_path).with_context(|| {
+        format!(
+            "Failed to read exported IPC-2581 {}",
+            ipc2581_path.display()
+        )
+    })?;
+    let kicad_pcb = fs::read(kicad_pcb_path)
+        .with_context(|| format!("Failed to read KiCad board {}", kicad_pcb_path.display()))?;
+    let resolver = pcb_step::cli::ModelResolverArgs {
+        project_models: true,
+        ..Default::default()
+    }
+    .build(kicad_pcb_path)
+    .unwrap_or_default();
+
+    let embedded =
+        pcb_ipc2581_tools::commands::embed_models::embed_models(&ipc_xml, &kicad_pcb, &resolver)
+            .context("Failed to embed 3D STEP models into IPC-2581 file")?;
+    if embedded.unique_models > 0 {
+        fs::write(ipc2581_path, embedded.xml.as_bytes()).with_context(|| {
+            format!(
+                "Failed to write IPC-2581 with embedded models to {}",
+                ipc2581_path.display()
+            )
+        })?;
+    }
+    Ok(embedded.warnings)
 }
 
 /// Run layout sync check and KiCad DRC directly against the built schematic.

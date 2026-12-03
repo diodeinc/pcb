@@ -288,9 +288,8 @@ impl<'a> Dom<'a> {
                         let v_end = pos + memchr::memchr(quote, &bytes[pos..])?;
                         pos = v_end + 1;
                         let raw_val = &bytes[v_start..v_end];
-                        let val_text = if raw_val
-                            .iter()
-                            .any(|&b| matches!(b, b'&' | b'<' | b'\r' | b'\n' | b'\t'))
+                        let val_text = if memchr::memchr3(b'&', b'<', b'\r', raw_val).is_some()
+                            || memchr::memchr2(b'\n', b'\t', raw_val).is_some()
                         {
                             let idx = u32::try_from(dom.rewritten.len())
                                 .ok()
