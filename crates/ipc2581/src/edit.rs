@@ -91,6 +91,17 @@ impl<'a> Doc<'a> {
         &self.source[self.span(node)]
     }
 
+    /// Namespace declarations (`xmlns` / `xmlns:*`) present directly on `node`'s
+    /// start tag, in source order.
+    pub fn xmlns_decls(&self, node: Node) -> Vec<(&'a str, &'a str)> {
+        let src = self.source(node);
+        let tag = &src[..start_tag_len(src)];
+        start_tag_attrs(tag)
+            .filter(|(qname, _)| *qname == "xmlns" || qname.starts_with("xmlns:"))
+            .map(|(qname, range)| (qname, &tag[range]))
+            .collect()
+    }
+
     /// Insert `xml` immediately before an element's opening tag.
     pub fn insert_before(&self, node: Node, xml: impl Into<String>) -> Edit {
         Edit::splice(self.span(node).start, 0, xml.into())
@@ -250,15 +261,16 @@ pub fn start_tag_len(element_source: &str) -> usize {
     element_source.len()
 }
 
-/// Byte range of the value (inside its quotes) of the attribute with local
-/// name `name` in a start tag. Namespace declarations never match.
-fn attr_value_range(tag: &str, name: &str) -> Option<Range<usize>> {
+/// Iterate `(qname, value_range)` over every attribute (including `xmlns`
+/// declarations) in a start tag, respecting quotes and whitespace around `=`.
+fn start_tag_attrs(tag: &str) -> impl Iterator<Item = (&str, Range<usize>)> {
     let bytes = tag.as_bytes();
-    let is_space = |at: usize| bytes.get(at).is_some_and(u8::is_ascii_whitespace);
-    let mut at = 1 + tag
-        .get(1..)?
-        .find(|c: char| c.is_whitespace() || c == '/' || c == '>')?;
-    loop {
+    let mut at = tag
+        .get(1..)
+        .and_then(|s| s.find(|c: char| c.is_whitespace() || c == '/' || c == '>'))
+        .map_or(bytes.len(), |i| i + 1);
+    std::iter::from_fn(move || {
+        let is_space = |i: usize| bytes.get(i).is_some_and(u8::is_ascii_whitespace);
         while is_space(at) {
             at += 1;
         }
@@ -284,14 +296,23 @@ fn attr_value_range(tag: &str, name: &str) -> Option<Range<usize>> {
             at += 1;
         }
         let quote = *bytes.get(at)? as char;
+        if quote != '"' && quote != '\'' {
+            return None;
+        }
         let value_start = at + 1;
         let value_end = value_start + tag[value_start..].find(quote)?;
-        let is_declaration = qname == "xmlns" || qname.starts_with("xmlns:");
-        if !is_declaration && qname.rsplit(':').next() == Some(name) {
-            return Some(value_start..value_end);
-        }
         at = value_end + 1;
-    }
+        Some((qname, value_start..value_end))
+    })
+}
+
+/// Byte range of the value (inside its quotes) of the attribute with local
+/// name `name` in a start tag. Namespace declarations never match.
+fn attr_value_range(tag: &str, name: &str) -> Option<Range<usize>> {
+    start_tag_attrs(tag).find_map(|(qname, range)| {
+        let is_declaration = qname == "xmlns" || qname.starts_with("xmlns:");
+        (!is_declaration && qname.rsplit(':').next() == Some(name)).then_some(range)
+    })
 }
 
 fn escape_attr(value: &str) -> String {
@@ -302,6 +323,9 @@ fn escape_attr(value: &str) -> String {
             '<' => escaped.push_str("&lt;"),
             '"' => escaped.push_str("&quot;"),
             '\'' => escaped.push_str("&apos;"),
+            '\t' => escaped.push_str("&#x9;"),
+            '\n' => escaped.push_str("&#xA;"),
+            '\r' => escaped.push_str("&#xD;"),
             c => escaped.push(c),
         }
     }

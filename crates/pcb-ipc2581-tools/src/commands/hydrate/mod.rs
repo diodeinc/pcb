@@ -203,6 +203,7 @@ pub fn hydrate(xml: &str, manifest: &HydrateManifest) -> Result<HydrateResult> {
 
     ctx.header.finish(&doc, &mut edits);
     let xml = if edits.is_empty() && !history_changed {
+        ctx.notes.clear();
         None
     } else {
         let comment = if ctx.notes.is_empty() {
@@ -400,10 +401,11 @@ pub(crate) fn replace_textual_namespaces(
             })
         })
         .collect();
+    let tag = prefixed(tag_prefix(doc.source(characteristics)), "Textual");
     let mut w = XmlWriter::new();
     for &(src, name, val) in desired {
         w.empty_element(
-            "Textual",
+            &tag,
             &[
                 ("definitionSource", src),
                 ("textualCharacteristicName", name),
@@ -436,20 +438,13 @@ fn attrs(pairs: &[(&str, &str)]) -> Attrs {
     pairs.iter().map(|&(k, v)| (k.into(), v.into())).collect()
 }
 
-fn entry_xml(prefix: &str, tag: &str, attrs: &Attrs, src: Option<&str>) -> String {
-    let ns = src
-        .into_iter()
-        .flat_map(|s| s[..ipc2581::edit::start_tag_len(s)].split_whitespace())
-        .filter_map(|t| t.split_once('='))
-        .filter(|(k, _)| *k == "xmlns" || k.starts_with("xmlns:"))
-        .filter_map(|(k, v)| {
-            let v = v.trim_end_matches(['>', '/']);
-            (v.len() >= 2).then(|| (k, &v[1..v.len() - 1]))
-        });
+fn entry_xml(doc: &Doc<'_>, prefix: &str, tag: &str, attrs: &Attrs, node: Option<Node>) -> String {
+    let ns = node.map(|n| doc.xmlns_decls(n)).unwrap_or_default();
     let mut w = XmlWriter::new();
     w.empty_element_with(
         &prefixed(prefix, tag),
-        ns.chain(attrs.iter().map(|(k, v)| (k.as_str(), v.as_str()))),
+        ns.into_iter()
+            .chain(attrs.iter().map(|(k, v)| (k.as_str(), v.as_str()))),
     );
     w.into_string()
 }
@@ -457,7 +452,7 @@ fn entry_xml(prefix: &str, tag: &str, attrs: &Attrs, src: Option<&str>) -> Strin
 #[derive(Default)]
 pub(crate) struct LogisticHeaderState {
     pub(crate) header_node: Option<Node>,
-    pub(crate) entries: [Vec<(Option<Node>, Attrs)>; 3],
+    pub(crate) entries: [Vec<(Option<Node>, Attrs, bool)>; 3],
     revisions: usize,
 }
 
@@ -472,6 +467,7 @@ impl LogisticHeaderState {
                 s.entries[k].push((
                     Some(c),
                     doc.attrs(c).map(|(k, v)| (k.into(), v.into())).collect(),
+                    false,
                 ));
             }
         }
@@ -480,9 +476,9 @@ impl LogisticHeaderState {
 
     pub(crate) fn upsert(&mut self, kind: usize, mut attrs: Attrs) {
         let key = HEADER_KINDS[kind].1;
-        if let Some((_, cur)) = self.entries[kind]
+        if let Some((_, cur, dirty)) = self.entries[kind]
             .iter_mut()
-            .find(|(_, a)| a.get(key) == attrs.get(key))
+            .find(|(_, a, _)| a.get(key) == attrs.get(key))
         {
             if let Some(pk) = cur.get("publicKey") {
                 attrs
@@ -491,10 +487,11 @@ impl LogisticHeaderState {
             }
             if *cur != attrs {
                 *cur = attrs;
+                *dirty = true;
                 self.revisions += 1;
             }
         } else {
-            self.entries[kind].push((None, attrs));
+            self.entries[kind].push((None, attrs, true));
             self.revisions += 1;
         }
     }
@@ -502,7 +499,7 @@ impl LogisticHeaderState {
     pub(crate) fn has_person_attr(&self, key: &str, val: &str) -> bool {
         self.entries[PERSON]
             .iter()
-            .any(|(_, a)| a.get(key).map(String::as_str) == Some(val))
+            .any(|(_, a, _)| a.get(key).map(String::as_str) == Some(val))
     }
 
     pub(crate) fn drop_placeholder(
@@ -514,8 +511,8 @@ impl LogisticHeaderState {
         let (_, key, ph) = HEADER_KINDS[kind];
         if let Some(pos) = self.entries[kind]
             .iter()
-            .position(|(n, a)| n.is_some() && a.get(key).map(String::as_str) == Some(ph))
-            && let (Some(node), _) = self.entries[kind].remove(pos)
+            .position(|(n, a, _)| n.is_some() && a.get(key).map(String::as_str) == Some(ph))
+            && let (Some(node), _, _) = self.entries[kind].remove(pos)
         {
             edits.push(doc.delete(node));
             return true;
@@ -525,17 +522,19 @@ impl LogisticHeaderState {
 
     #[cfg(feature = "cli")]
     pub(crate) fn supplier_enterprise_id(&mut self, name: &str) -> String {
-        if let Some((_, a)) = self.entries[ENTERPRISE].iter().find(|(_, a)| {
-            a.get("id")
-                .is_some_and(|id| !id.starts_with(bom::MANUFACTURER_ENTERPRISE_PREFIX))
-                && a.get("name").map(String::as_str) == Some(name)
-                && !matches!(name, "" | "Manufacturer" | "NONE" | "N/A")
+        if let Some((_, a, _)) = self.entries[ENTERPRISE].iter().find(|(node, a, _)| {
+            a.get("id").is_some_and(|id| {
+                !id.starts_with(bom::MANUFACTURER_ENTERPRISE_PREFIX)
+                    && (node.is_none()
+                        || id.starts_with("VENDOR_")
+                        || !matches!(name, "" | "Manufacturer" | "NONE" | "N/A"))
+            }) && a.get("name").map(String::as_str) == Some(name)
         }) {
             return a["id"].clone();
         }
         let next = self.entries[ENTERPRISE]
             .iter()
-            .filter_map(|(_, a)| a.get("id")?.strip_prefix("VENDOR_")?.parse::<usize>().ok())
+            .filter_map(|(_, a, _)| a.get("id")?.strip_prefix("VENDOR_")?.parse::<usize>().ok())
             .max()
             .unwrap_or(0)
             + 1;
@@ -556,10 +555,11 @@ impl LogisticHeaderState {
         let ent_id = format!("{}{id}", bom::MANUFACTURER_ENTERPRISE_PREFIX);
         let mut m = self.entries[ENTERPRISE]
             .iter_mut()
-            .filter(|(_, a)| a.get("id").map(String::as_str) == Some(ent_id.as_str()));
-        if let Some((_, a)) = m.next() {
+            .filter(|(_, a, _)| a.get("id").map(String::as_str) == Some(ent_id.as_str()));
+        if let Some((_, a, dirty)) = m.next() {
             ensure!(m.next().is_none(), "Enterprise id={ent_id} is duplicated");
             if a.insert("name".into(), name.into()).as_deref() != Some(name) {
+                *dirty = true;
                 self.revisions += 1;
             }
         } else {
@@ -573,7 +573,7 @@ impl LogisticHeaderState {
 
     fn ensure_person(&self, doc: &Doc<'_>, edits: &mut Vec<Edit>) -> Result<String> {
         let live = |k: usize| {
-            self.entries[k].iter().find_map(|(_, a)| {
+            self.entries[k].iter().find_map(|(_, a, _)| {
                 a.get(HEADER_KINDS[k].1)
                     .filter(|v| !v.is_empty())
                     .map(String::as_str)
@@ -589,7 +589,13 @@ impl LogisticHeaderState {
         let p_attrs = attrs(&[("name", "pcb"), ("enterpriseRef", ent), ("roleRef", role)]);
         edits.push(doc.append_inside(
             header,
-            entry_xml(tag_prefix(doc.source(header)), "Person", &p_attrs, None),
+            entry_xml(
+                doc,
+                tag_prefix(doc.source(header)),
+                "Person",
+                &p_attrs,
+                None,
+            ),
         ));
         Ok("pcb".into())
     }
@@ -601,30 +607,30 @@ impl LogisticHeaderState {
         let hp = tag_prefix(doc.source(header));
         for (kind, (tag, _, _)) in HEADER_KINDS.iter().enumerate() {
             let mut added = String::new();
-            for (node, attrs) in &self.entries[kind] {
+            for (node, attrs, dirty) in &self.entries[kind] {
                 match node {
-                    Some(n) => {
-                        let s = doc.source(*n);
-                        let xml = entry_xml(tag_prefix(s), tag, attrs, Some(s));
+                    Some(n) if *dirty => {
+                        let xml = entry_xml(doc, tag_prefix(doc.source(*n)), tag, attrs, Some(*n));
                         if !xml_nodes_eq(doc, &[*n], &xml) {
                             edits.push(doc.replace(*n, xml));
                         }
                     }
-                    None => added.push_str(&entry_xml(hp, tag, attrs, None)),
+                    Some(_) => {}
+                    None => added.push_str(&entry_xml(doc, hp, tag, attrs, None)),
                 }
             }
             if !added.is_empty() {
                 edits.push(
                     if let Some(n) = self.entries[kind]
                         .iter()
-                        .filter_map(|(n, _)| *n)
+                        .filter_map(|(n, _, _)| *n)
                         .next_back()
                     {
                         doc.insert_after(n, added)
                     } else if let Some(n) = self.entries[kind + 1..]
                         .iter()
                         .flatten()
-                        .filter_map(|(n, _)| *n)
+                        .filter_map(|(n, _, _)| *n)
                         .next()
                     {
                         doc.insert_before(n, added)
@@ -1398,11 +1404,17 @@ mod tests {
         assert!(!fixed_spec.contains(r#"unit="INCH""#));
         assert!(!fixed_spec.contains("<ipc:Spec"));
 
-        // 3b. Updating an existing prefixed LogisticHeader entry preserves prefix and local xmlns.
-        let local_ns_header = BOARD_XML.replace(
-            r#"<Enterprise id="diode-mfr-550e8400-e29b-41d4-a716-446655440000" name="Old Name" code="KEEP"/>"#,
-            r#"<ipc:Enterprise xmlns:ipc="http://webstds.ipc.org/2581" id="diode-mfr-550e8400-e29b-41d4-a716-446655440000" name="Old Name" code="KEEP"/>"#,
-        );
+        // 3b. Updating an existing prefixed LogisticHeader entry preserves prefix and local xmlns
+        // (including spaces around `=`), while untouched entries with `xmlns:` text in values stay intact.
+        let local_ns_header = BOARD_XML
+            .replace(
+                r#"<Enterprise id="UNKNOWN" code="NONE"/>"#,
+                r#"<Enterprise id="UNKNOWN" code="NONE" address1="Unit xmlns:a=bc"/>"#,
+            )
+            .replace(
+                r#"<Enterprise id="diode-mfr-550e8400-e29b-41d4-a716-446655440000" name="Old Name" code="KEEP"/>"#,
+                r#"<ipc:Enterprise xmlns:ipc = "http://webstds.ipc.org/2581" id="diode-mfr-550e8400-e29b-41d4-a716-446655440000" name="Old Name" code="KEEP"/>"#,
+            );
         let edited_ns = hydrate_json(
             &local_ns_header,
             serde_json::json!({
@@ -1415,6 +1427,69 @@ mod tests {
         .unwrap();
         ipc2581::validate(&edited_ns).unwrap();
         assert!(edited_ns.contains(r#"<ipc:Enterprise xmlns:ipc="http://webstds.ipc.org/2581""#));
+        assert!(edited_ns.contains(r#"address1="Unit xmlns:a=bc""#));
+        assert!(!edited_ns.contains(r#"xmlns:a=""#));
+
+        // 3c. Fully prefixed document (no default xmlns) validates after BOM Textual/SpecRef/Avl edits.
+        let prefixed_doc = BOARD_XML
+            .replace(
+                r#"xmlns="http://webstds.ipc.org/2581""#,
+                r#"xmlns:ipc="http://webstds.ipc.org/2581""#,
+            )
+            .replace('<', "<ipc:")
+            .replace("<ipc:/", "</ipc:")
+            .replace("<ipc:?", "<?");
+        let prefixed_manifest = serde_json::json!({
+            "schema_version": 1,
+            "provenance": {
+                "changedBy": "UNKNOWN",
+                "additionalSpecs": [{"name": "LOT:P", "properties": {"lot": "L1"}}]
+            },
+            "population": {"dnp": ["R1"]},
+            "bom": [{
+                "path": "Power.R1",
+                "manufacturerId": "550e8400-e29b-41d4-a716-446655440000",
+                "manufacturer": "Yageo",
+                "mpn": "RC0402",
+                "distributor": "Digi-Key",
+                "distributorPartId": "311-10K",
+                "digiKey": {"characteristics": [["RoHS", "ROHS3"]], "moistureSensitivity": "168_HOURS"},
+                "specRefs": ["LOT:P"]
+            }]
+        });
+        let prefixed_out = hydrate_json(&prefixed_doc, prefixed_manifest.clone())
+            .unwrap()
+            .xml
+            .unwrap();
+        ipc2581::validate(&prefixed_out).unwrap();
+        assert!(prefixed_out.contains("<ipc:Avl "));
+        assert!(prefixed_out.contains("<ipc:SpecRef id=\"LOT:P\"/>"));
+        assert!(
+            prefixed_out.contains("<ipc:Textual definitionSource=\"urn:diode:ipc2581:digikey:v1\"")
+        );
+        assert!(
+            hydrate_json(&prefixed_out, prefixed_manifest)
+                .unwrap()
+                .xml
+                .is_none()
+        );
+
+        // 3d. Placeholder distributor names ("NONE") deduplicate and stay idempotent across reruns.
+        let placeholder_dist = serde_json::json!({
+            "schema_version": 1,
+            "bom": [
+                {"path": "Power.R1", "manufacturerId": "550e8400-e29b-41d4-a716-446655440000", "manufacturer": "Yageo", "mpn": "RC0402", "distributor": "NONE", "distributorPartId": "S1"},
+                {"path": "Power.U1", "manufacturerId": "550e8400-e29b-41d4-a716-446655440000", "manufacturer": "Yageo", "mpn": "CC0402", "distributor": "NONE", "distributorPartId": "S2"}
+            ]
+        });
+        let dist_once = hydrate_json(BOARD_XML, placeholder_dist.clone())
+            .unwrap()
+            .xml
+            .unwrap();
+        assert_eq!(dist_once.matches(r#"name="NONE""#).count(), 1);
+        let dist_twice = hydrate_json(&dist_once, placeholder_dist).unwrap();
+        assert!(dist_twice.xml.is_none());
+        assert!(dist_twice.notes.is_empty());
 
         // 4. Combined provenance + BOM removing last UNKNOWN supplier ref cleans UNKNOWN in one pass.
         let with_unknown_supplier = BOARD_XML.replace(

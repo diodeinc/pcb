@@ -1,5 +1,15 @@
+use std::borrow::Cow;
+
 use crate::{Interner, Symbol};
 use uppsala::XmlWriter;
+
+fn qname<'a>(prefix: &str, local: &'a str) -> Cow<'a, str> {
+    if prefix.is_empty() {
+        Cow::Borrowed(local)
+    } else {
+        Cow::Owned(format!("{prefix}:{local}"))
+    }
+}
 
 /// AVL (Approved Vendor List) section
 #[derive(Debug, Clone, PartialEq)]
@@ -12,20 +22,30 @@ pub struct Avl {
 impl Avl {
     /// Serialize to an XML fragment (compact; callers reformat the document).
     pub fn to_xml(&self, interner: &Interner) -> String {
+        self.to_xml_with_prefix(interner, "")
+    }
+
+    /// Serialize to an XML fragment using `prefix` (or unprefixed when empty).
+    pub fn to_xml_with_prefix(&self, interner: &Interner, prefix: &str) -> String {
         let mut writer = XmlWriter::new();
-        self.write(&mut writer, interner);
+        self.write_with_prefix(&mut writer, interner, prefix);
         writer.into_string()
     }
 
     pub fn write(&self, writer: &mut XmlWriter, interner: &Interner) {
-        writer.start_element("Avl", &[("name", interner.resolve(self.name))]);
+        self.write_with_prefix(writer, interner, "");
+    }
+
+    pub fn write_with_prefix(&self, writer: &mut XmlWriter, interner: &Interner, prefix: &str) {
+        let tag = qname(prefix, "Avl");
+        writer.start_element(&tag, &[("name", interner.resolve(self.name))]);
         if let Some(ref header) = self.header {
-            header.write(writer, interner);
+            header.write_with_prefix(writer, interner, prefix);
         }
         for item in &self.items {
-            item.write(writer, interner);
+            item.write_with_prefix(writer, interner, prefix);
         }
-        writer.end_element("Avl");
+        writer.end_element(&tag);
     }
 }
 
@@ -43,6 +63,10 @@ pub struct AvlHeader {
 
 impl AvlHeader {
     pub fn write(&self, writer: &mut XmlWriter, interner: &Interner) {
+        self.write_with_prefix(writer, interner, "");
+    }
+
+    fn write_with_prefix(&self, writer: &mut XmlWriter, interner: &Interner, prefix: &str) {
         let version = self.version.to_string();
         let mut attrs = vec![
             ("title", interner.resolve(self.title)),
@@ -57,7 +81,7 @@ impl AvlHeader {
         if let Some(mod_ref) = self.mod_ref {
             attrs.push(("modRef", interner.resolve(mod_ref)));
         }
-        writer.empty_element("AvlHeader", &attrs);
+        writer.empty_element(&qname(prefix, "AvlHeader"), &attrs);
     }
 }
 
@@ -74,17 +98,23 @@ pub struct AvlItem {
 
 impl AvlItem {
     pub fn write(&self, writer: &mut XmlWriter, interner: &Interner) {
+        self.write_with_prefix(writer, interner, "");
+    }
+
+    fn write_with_prefix(&self, writer: &mut XmlWriter, interner: &Interner, prefix: &str) {
+        let tag = qname(prefix, "AvlItem");
         writer.start_element(
-            "AvlItem",
+            &tag,
             &[("OEMDesignNumber", interner.resolve(self.oem_design_number))],
         );
         for vmpn in &self.vmpn_list {
-            vmpn.write(writer, interner);
+            vmpn.write_with_prefix(writer, interner, prefix);
         }
+        let spec_ref_tag = qname(prefix, "SpecRef");
         for spec_ref in &self.spec_refs {
-            writer.empty_element("SpecRef", &[("id", interner.resolve(*spec_ref))]);
+            writer.empty_element(&spec_ref_tag, &[("id", interner.resolve(*spec_ref))]);
         }
-        writer.end_element("AvlItem");
+        writer.end_element(&tag);
     }
 }
 
@@ -131,6 +161,10 @@ impl AvlVmpn {
     }
 
     pub fn write(&self, writer: &mut XmlWriter, interner: &Interner) {
+        self.write_with_prefix(writer, interner, "");
+    }
+
+    fn write_with_prefix(&self, writer: &mut XmlWriter, interner: &Interner, prefix: &str) {
         let mut attrs = Vec::new();
         if let Some(evpl_vendor) = self.evpl_vendor {
             attrs.push(("evplVendor", interner.resolve(evpl_vendor).to_string()));
@@ -144,14 +178,15 @@ impl AvlVmpn {
         if let Some(chosen) = self.chosen {
             attrs.push(("chosen", chosen.to_string()));
         }
-        writer.start_element_with("AvlVmpn", attrs);
+        let tag = qname(prefix, "AvlVmpn");
+        writer.start_element_with(&tag, attrs);
         for mpn in &self.mpns {
-            mpn.write(writer, interner);
+            mpn.write_with_prefix(writer, interner, prefix);
         }
         for vendor in &self.vendors {
-            vendor.write(writer, interner);
+            vendor.write_with_prefix(writer, interner, prefix);
         }
-        writer.end_element("AvlVmpn");
+        writer.end_element(&tag);
     }
 }
 
@@ -174,6 +209,10 @@ pub struct AvlMpn {
 
 impl AvlMpn {
     pub fn write(&self, writer: &mut XmlWriter, interner: &Interner) {
+        self.write_with_prefix(writer, interner, "");
+    }
+
+    fn write_with_prefix(&self, writer: &mut XmlWriter, interner: &Interner, prefix: &str) {
         let mut attrs = vec![("name", interner.resolve(self.name).to_string())];
         if let Some(rank) = self.rank {
             attrs.push(("rank", rank.to_string()));
@@ -190,7 +229,7 @@ impl AvlMpn {
         if let Some(other) = self.other {
             attrs.push(("other", interner.resolve(other).to_string()));
         }
-        writer.empty_element_with("AvlMpn", attrs);
+        writer.empty_element_with(&qname(prefix, "AvlMpn"), attrs);
     }
 }
 
@@ -217,8 +256,12 @@ pub struct AvlVendor {
 
 impl AvlVendor {
     pub fn write(&self, writer: &mut XmlWriter, interner: &Interner) {
+        self.write_with_prefix(writer, interner, "");
+    }
+
+    fn write_with_prefix(&self, writer: &mut XmlWriter, interner: &Interner, prefix: &str) {
         writer.empty_element(
-            "AvlVendor",
+            &qname(prefix, "AvlVendor"),
             &[("enterpriseRef", interner.resolve(self.enterprise_ref))],
         );
     }

@@ -54,6 +54,18 @@ pub fn file_revision_edits(doc: &Doc, comment: &str) -> Result<Vec<Edit>> {
     revision_edits(doc, comment, &person_ref, false, &[], edits)
 }
 
+/// Like [`file_revision_edits`], attributing the ChangeRec to `person_ref`
+/// (which must exist in LogisticHeader after all edits apply) and setting
+/// extra `HistoryRecord` attributes `attrs`.
+pub fn file_revision_edits_by(
+    doc: &Doc,
+    comment: &str,
+    person_ref: &str,
+    attrs: &[(&str, &str)],
+) -> Result<Vec<Edit>> {
+    revision_edits(doc, comment, person_ref, true, attrs, Vec::new())
+}
+
 pub(crate) fn revision_edits(
     doc: &Doc,
     comment: &str,

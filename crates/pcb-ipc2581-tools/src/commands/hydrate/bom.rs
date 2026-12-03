@@ -11,6 +11,8 @@ use ipc2581::types::{Avl, AvlHeader, AvlItem, AvlMpn, AvlVendor, AvlVmpn, Moistu
 use serde::Deserialize;
 use uuid::Uuid;
 
+use crate::utils::history::{prefixed, tag_prefix};
+
 use super::{HydrateContext, children_named, replace_textual_namespaces};
 
 pub(crate) const MANUFACTURER_ENTERPRISE_PREFIX: &str = "diode-mfr-";
@@ -201,6 +203,7 @@ pub(crate) fn bom_edits(
             .and_then(|t| doc.attr(t, "textualCharacteristicValue")?.split_once(':'));
         apply_avl(&mut avl, &mut i, &mfr_id, s, oem, prev_fl)?;
 
+        let spec_ref_tag = prefixed(tag_prefix(doc.source(*item)), "SpecRef");
         let mut w = XmlWriter::new();
         for &id in spec_refs {
             let (p, n) = id.split_once(':').unwrap_or((id, id));
@@ -210,7 +213,7 @@ pub(crate) fn bom_edits(
             );
             ensure!(ctx.has_spec(doc, id), "Unknown CadHeader spec: {id}");
             if !children_named(doc, *item, "SpecRef").any(|c| doc.attr(c, "id") == Some(id)) {
-                w.empty_element("SpecRef", &[("id", id)]);
+                w.empty_element(&spec_ref_tag, &[("id", id)]);
             }
         }
         let xml = w.into_string();
@@ -255,8 +258,10 @@ pub(crate) fn bom_edits(
     );
     if original_avl.as_ref() != Some(&avl) {
         let root = doc.root()?;
-        let xml = avl.to_xml(&i);
-        edits.push(match doc.child(root, "Avl") {
+        let avl_node = doc.child(root, "Avl");
+        let prefix = tag_prefix(doc.source(avl_node.unwrap_or(root)));
+        let xml = avl.to_xml_with_prefix(&i, prefix);
+        edits.push(match avl_node {
             Some(node) => doc.replace(node, xml),
             None => doc.append_inside(root, xml),
         });
