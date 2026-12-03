@@ -16,6 +16,7 @@ cli = [
     "dep:colored",
     "dep:comfy-table",
     "dep:pcb-step",
+    "pcb-step/cli",
     "dep:pcb-ui",
     "dep:pdf-writer",
     "dep:rusqlite",

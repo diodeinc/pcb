@@ -2,17 +2,20 @@
 //! Thin wrapper around [`super::hydrate`], plus [`name_board`] for release-time
 //! export. Read provenance back with [`crate::accessors::IpcAccessor::provenance`].
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, ensure};
 use ipc2581::edit::Doc;
 
-use super::hydrate::{HydrateManifest, hydrate};
+use super::hydrate::{HYDRATE_SCHEMA_VERSION, HydrateManifest, hydrate};
 
 pub use super::hydrate::{Party, ProvenanceInput};
 
 /// `xml` with the provenance of `input` recorded.
 pub fn set_provenance(xml: &str, input: &ProvenanceInput) -> Result<String> {
-    let mut manifest = HydrateManifest::empty();
-    manifest.provenance = Some(input.clone());
+    let manifest = HydrateManifest {
+        schema_version: HYDRATE_SCHEMA_VERSION,
+        provenance: Some(input.clone()),
+        ..Default::default()
+    };
     Ok(hydrate(xml, &manifest)?
         .xml
         .unwrap_or_else(|| xml.to_string()))
@@ -24,45 +27,40 @@ pub fn set_provenance(xml: &str, input: &ProvenanceInput) -> Result<String> {
 /// as it stands.
 pub fn name_board(xml: &str, name: &str, revision: &str) -> Result<String> {
     let doc = Doc::parse(xml)?;
-    let root = doc.root()?;
     let content = doc
-        .child(root, "Content")
+        .child(doc.root()?, "Content")
         .context("IPC-2581 has no Content")?;
     let old = doc
         .child(content, "StepRef")
         .and_then(|step| doc.attr(step, "name"))
         .context("IPC-2581 Content names no step")?;
-    let steps = doc.find_all("Step");
-    if old != name
-        && steps
-            .iter()
-            .any(|&step| doc.attr(step, "name") == Some(name))
-    {
-        bail!("IPC-2581 already has a step named {name}");
-    }
     let mut edits = Vec::new();
     if old != name {
-        let references = [
+        ensure!(
+            !doc.find_all("Step")
+                .into_iter()
+                .any(|s| doc.attr(s, "name") == Some(name)),
+            "IPC-2581 already has a step named {name}"
+        );
+        for (el, attr) in [
             ("Step", "name"),
             ("StepRef", "name"),
             ("StepRepeat", "stepRef"),
-        ];
-        for (element, attr) in references {
-            for node in doc.find_all(element) {
-                if doc.attr(node, attr) == Some(old) {
-                    edits.push(doc.set_attr(node, attr, name));
-                }
-            }
+        ] {
+            edits.extend(
+                doc.find_all(el)
+                    .into_iter()
+                    .filter(|&n| doc.attr(n, attr) == Some(old))
+                    .map(|n| doc.set_attr(n, attr, name)),
+            );
         }
     }
-    for header in doc.find_all("BomHeader") {
-        if doc
-            .attr(header, "revision")
-            .is_some_and(|value| value.contains("${"))
-        {
-            edits.push(doc.set_attr(header, "revision", revision));
-        }
-    }
+    edits.extend(
+        doc.find_all("BomHeader")
+            .into_iter()
+            .filter(|&h| doc.attr(h, "revision").is_some_and(|v| v.contains("${")))
+            .map(|h| doc.set_attr(h, "revision", revision)),
+    );
     let xml = doc.apply(edits)?;
     ipc2581::Ipc2581::parse(&xml).context("IPC-2581 with its board named did not parse")?;
     Ok(xml)
@@ -76,13 +74,15 @@ pub fn execute(
 ) -> Result<()> {
     let json = std::fs::read(provenance)
         .with_context(|| format!("Failed to read provenance: {provenance:?}"))?;
-    let input: ProvenanceInput = serde_json::from_slice(&json)
-        .with_context(|| format!("Invalid provenance JSON: {provenance:?}"))?;
-    let mut manifest = HydrateManifest::empty();
-    manifest.provenance = Some(input);
-    super::hydrate::execute_manifest(file, &manifest, output)?;
-    eprintln!("Provenance recorded in {output:?}");
-    Ok(())
+    let manifest = HydrateManifest {
+        schema_version: HYDRATE_SCHEMA_VERSION,
+        provenance: Some(
+            serde_json::from_slice(&json)
+                .with_context(|| format!("Invalid provenance JSON: {provenance:?}"))?,
+        ),
+        ..Default::default()
+    };
+    super::hydrate::execute_manifest(file, &manifest, output)
 }
 
 #[cfg(test)]

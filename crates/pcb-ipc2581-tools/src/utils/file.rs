@@ -27,7 +27,7 @@ pub fn load_ipc_file(path: &Path) -> Result<String> {
 }
 
 /// A Zstandard or skippable frame, either of which may open a `.zst` file.
-fn is_zstd(bytes: &[u8]) -> bool {
+pub(crate) fn is_zstd(bytes: &[u8]) -> bool {
     matches!(
         bytes,
         [0x28, 0xb5, 0x2f, 0xfd, ..] | [0x50..=0x5f, 0x2a, 0x4d, 0x18, ..]

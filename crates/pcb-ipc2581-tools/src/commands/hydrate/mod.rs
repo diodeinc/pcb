@@ -1,41 +1,42 @@
 //! Single-pass IPC-2581 hydration: applies provenance, population, BOM
 //! selections, and optional embedded STEP models with one `Doc::parse`, one
 //! `Doc::apply`, one `reformat_xml`, and one history entry.
-//!
-//! Each section writes under its own namespace (`urn:diode:ipc2581:<section>:vN`
-//! or `diode.<section>.*`) and replaces only its own namespace when it differs,
-//! so running hydrate twice on its own output is a no-op.
 
 #[cfg(feature = "cli")]
 pub mod bom;
-pub mod population;
 pub mod provenance;
 
-#[cfg(feature = "cli")]
-use std::collections::BTreeMap;
-use std::collections::{HashMap, HashSet};
-#[cfg(feature = "cli")]
-use std::io::Read as _;
+use std::collections::{BTreeMap, HashMap, HashSet};
 #[cfg(feature = "cli")]
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, bail, ensure};
 use ipc2581::XmlWriter;
 use ipc2581::edit::{Doc, Edit, Node};
 use serde::Deserialize;
 
 use crate::accessors::{ConfigurationSpec, PropertyValue};
-
-pub use population::PopulationInput;
-pub use provenance::{Party, ProvenanceInput};
+#[cfg(feature = "cli")]
+use crate::utils::file::{ipc_text, is_zstd, save_ipc_file};
+use crate::utils::history::{file_revision_edits, prefixed, revision_edits, tag_prefix};
 
 #[cfg(feature = "cli")]
 pub use bom::{BomSelection, DigiKeyAttributes};
+pub use provenance::{Party, ProvenanceInput};
 
 pub const HYDRATE_SCHEMA_VERSION: u32 = 1;
 
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PopulationInput {
+    #[serde(default)]
+    pub dnp: Vec<String>,
+    #[serde(default)]
+    pub populate: Vec<String>,
+}
+
 /// JSON manifest accepted by `pcb ipc hydrate --manifest`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HydrateManifest {
     pub schema_version: u32,
@@ -47,21 +48,6 @@ pub struct HydrateManifest {
     pub models: Option<ModelsInput>,
 }
 
-impl HydrateManifest {
-    pub fn empty() -> Self {
-        Self {
-            schema_version: HYDRATE_SCHEMA_VERSION,
-            provenance: None,
-            population: None,
-            #[cfg(feature = "cli")]
-            bom: None,
-            #[cfg(feature = "cli")]
-            models: None,
-        }
-    }
-}
-
-/// Optional STEP model embedding input in a hydrate manifest.
 #[cfg(feature = "cli")]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -83,92 +69,130 @@ pub struct HydrateResult {
     pub warnings: Vec<String>,
 }
 
-pub(crate) struct HydrateContext<'a> {
+#[derive(Default)]
+pub(crate) struct HydrateContext {
     pub header: LogisticHeaderState,
-    pub specs: SpecRegistry<'a>,
-    #[cfg(feature = "cli")]
-    pub avl: AvlState,
-    #[cfg(feature = "cli")]
+    pub cad_header: Option<Node>,
+    added_specs: HashSet<String>,
     pub replaced_offer_chars: HashSet<usize>,
-    #[cfg(feature = "cli")]
-    pub bom_supplier_refs: HashSet<String>,
+    pub post_bom_ent_refs: HashSet<String>,
+    pub avl_replaced: bool,
     pub history_author: Option<String>,
     pub history_attrs: Vec<(&'static str, String)>,
     pub notes: Vec<String>,
     pub warnings: Vec<String>,
 }
 
+impl HydrateContext {
+    pub(crate) fn upsert_spec(
+        &mut self,
+        doc: &Doc<'_>,
+        spec: &ConfigurationSpec,
+        edits: &mut Vec<Edit>,
+    ) -> Result<()> {
+        let header = self
+            .cad_header
+            .context("IPC-2581 has no CadHeader to record the provenance spec in")?;
+        ensure!(
+            self.added_specs.insert(spec.name.clone()),
+            "Duplicate provenance spec: {}",
+            spec.name
+        );
+        let existing = children_named(doc, header, "Spec")
+            .find(|&c| doc.attr(c, "name") == Some(spec.name.as_str()));
+        let p = tag_prefix(doc.source(existing.unwrap_or(header)));
+        let q = |local| prefixed(p, local);
+        let mut w = XmlWriter::new();
+        w.start_element(&q("Spec"), &[("name", spec.name.as_str())]);
+        w.start_element(&q("General"), &[("type", "CONFIGURATION")]);
+        for (k, v) in &spec.properties {
+            let (attr, val) = match v {
+                PropertyValue::Text(t) => ("text", t.clone()),
+                PropertyValue::Number(n) => ("value", n.to_string()),
+            };
+            w.empty_element(&q("Property"), &[("name", k.as_str()), (attr, &val)]);
+        }
+        w.end_element(&q("General"));
+        w.end_element(&q("Spec"));
+        let xml = w.into_string();
+        match existing {
+            Some(node) if xml_nodes_eq(doc, &[node], &xml) => {}
+            Some(node) => edits.push(doc.replace(node, xml)),
+            None => edits.push(match children_named(doc, header, "ChangeRec").next() {
+                Some(c) => doc.insert_before(c, xml),
+                None => doc.append_inside(header, xml),
+            }),
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cli")]
+    pub(crate) fn has_spec(&self, doc: &Doc<'_>, name: &str) -> bool {
+        self.added_specs.contains(name)
+            || self.cad_header.is_some_and(|h| {
+                children_named(doc, h, "Spec").any(|c| doc.attr(c, "name") == Some(name))
+            })
+    }
+}
+
 /// Hydrate `xml` according to `manifest` in one parse, apply, and reformat pass.
 pub fn hydrate(xml: &str, manifest: &HydrateManifest) -> Result<HydrateResult> {
-    if manifest.schema_version != HYDRATE_SCHEMA_VERSION {
-        bail!(
-            "Unsupported hydrate manifest schema_version {}; expected {HYDRATE_SCHEMA_VERSION}",
-            manifest.schema_version
-        );
-    }
+    ensure!(
+        manifest.schema_version == HYDRATE_SCHEMA_VERSION,
+        "Unsupported hydrate manifest schema_version {}; expected {HYDRATE_SCHEMA_VERSION}",
+        manifest.schema_version
+    );
 
     #[cfg(feature = "cli")]
     let (doc, embedded) = parse_doc_and_models(xml, manifest.models.as_ref())?;
     #[cfg(not(feature = "cli"))]
     let doc = Doc::parse(xml)?;
 
+    let root = doc.root()?;
     let mut ctx = HydrateContext {
-        header: LogisticHeaderState::from_doc(&doc)?,
-        specs: SpecRegistry::from_doc(&doc)?,
-        #[cfg(feature = "cli")]
-        avl: AvlState::from_doc(&doc)?,
-        #[cfg(feature = "cli")]
-        replaced_offer_chars: HashSet::new(),
-        #[cfg(feature = "cli")]
-        bom_supplier_refs: HashSet::new(),
-        history_author: None,
-        history_attrs: Vec::new(),
-        notes: Vec::new(),
-        warnings: Vec::new(),
+        header: LogisticHeaderState::from_doc(&doc, root),
+        cad_header: doc
+            .child(root, "Ecad")
+            .and_then(|e| doc.child(e, "CadHeader")),
+        ..Default::default()
     };
     let mut edits = Vec::new();
-
-    let mut prov_changed = false;
-    let placeholder_plan = if let Some(prov) = &manifest.provenance {
-        let before = (edits.len(), ctx.header.dirty());
-        let plan = provenance::provenance_edits(&doc, &mut ctx, prov, &mut edits)?;
-        prov_changed = (edits.len(), ctx.header.dirty()) != before
-            || ctx.specs.changed
-            || history_attrs_differ(&doc, &ctx.history_attrs)?;
-        if prov_changed {
+    let mut history_changed = false;
+    if let Some(prov) = &manifest.provenance {
+        let before = (edits.len(), ctx.header.revisions);
+        provenance::provenance_edits(&doc, &mut ctx, prov, &mut edits)?;
+        history_changed = !ctx.history_attrs.is_empty()
+            && doc.child(root, "HistoryRecord").is_none_or(|r| {
+                doc.source(r).ends_with("/>")
+                    || ctx
+                        .history_attrs
+                        .iter()
+                        .any(|(k, v)| doc.attr(r, k) != Some(v.as_str()))
+            });
+        if (edits.len(), ctx.header.revisions) != before || history_changed {
             ctx.notes.push("Provenance updated".into());
         }
-        Some(plan)
-    } else {
-        None
-    };
+    }
     if let Some(pop) = &manifest.population {
-        population::population_edits(&doc, &mut ctx, pop, &mut edits)?;
+        population_edits(&doc, &mut ctx, pop, &mut edits)?;
     }
     #[cfg(feature = "cli")]
-    let bom_changed = if let Some(selections) = &manifest.bom {
-        let before = (edits.len(), ctx.header.dirty());
+    if let Some(selections) = &manifest.bom {
+        let before = (edits.len(), ctx.header.revisions);
         let count = bom::bom_edits(&doc, &mut ctx, selections, &mut edits)?;
-        Some((count, (edits.len(), ctx.header.dirty()) != before))
-    } else {
-        None
-    };
-    if let Some(plan) = placeholder_plan
-        && provenance::finalize_placeholders(&doc, &mut ctx, plan)?
-        && !prov_changed
-    {
-        ctx.notes.push("Provenance updated".into());
-    }
-    #[cfg(feature = "cli")]
-    if let Some((count, changed)) = bom_changed {
-        let avl_changed = ctx.avl.finish(&doc, &mut edits)?;
-        if changed || avl_changed {
+        if (edits.len(), ctx.header.revisions) != before {
             ctx.notes
                 .push(format!("BOM selections updated ({count} items)"));
         }
     }
+    if let Some(prov) = &manifest.provenance
+        && provenance::finalize_placeholders(&doc, &mut ctx, prov, &mut edits)?
+        && !ctx.notes.iter().any(|n| n == "Provenance updated")
+    {
+        ctx.notes.push("Provenance updated".into());
+    }
     #[cfg(feature = "cli")]
-    if let Some((model_edits, _, summary)) = embedded {
+    if let Some((model_edits, summary)) = embedded {
         ctx.warnings.extend(summary.warnings);
         if !model_edits.is_empty() {
             ctx.notes.push(format!(
@@ -179,111 +203,182 @@ pub fn hydrate(xml: &str, manifest: &HydrateManifest) -> Result<HydrateResult> {
         }
     }
 
-    ctx.specs.finish(&doc, &mut edits);
-    if edits.is_empty() && !ctx.header.dirty() && !history_attrs_differ(&doc, &ctx.history_attrs)? {
-        return Ok(HydrateResult {
-            xml: None,
-            notes: ctx.notes,
-            warnings: ctx.warnings,
-        });
-    }
-
-    let comment = if ctx.notes.is_empty() {
-        "Hydrated".into()
+    ctx.header.finish(&doc, &mut edits);
+    let xml = if edits.is_empty() && !history_changed {
+        None
     } else {
-        ctx.notes.join("; ")
-    };
-    let h_attrs: Vec<_> = ctx
-        .history_attrs
-        .iter()
-        .map(|(k, v)| (*k, v.as_str()))
-        .collect();
-    if ctx.history_author.is_none() && ctx.header.header_node.is_none() {
-        edits.extend(crate::utils::history::file_revision_edits(&doc, &comment)?);
-    } else {
-        let attribute_new = ctx.history_author.is_some();
-        let person = match ctx.history_author.take() {
-            Some(author) => author,
-            None => ctx.header.ensure_person()?,
+        let comment = if ctx.notes.is_empty() {
+            "Hydrated".into()
+        } else {
+            ctx.notes.join("; ")
         };
-        ctx.header.finish(&doc, &mut edits);
-        edits.extend(crate::utils::history::revision_edits_with(
-            &doc,
-            &comment,
-            &person,
-            attribute_new,
-            &h_attrs,
-        )?);
-    }
-
-    let (notes, warnings) = (ctx.notes, ctx.warnings);
-    let spliced = doc.apply(edits)?;
-    drop(doc);
+        let h_attrs: Vec<_> = ctx
+            .history_attrs
+            .iter()
+            .map(|(k, v)| (*k, v.as_str()))
+            .collect();
+        if ctx.history_author.is_none() && ctx.header.header_node.is_none() {
+            edits.extend(file_revision_edits(&doc, &comment)?);
+        } else {
+            let attr_new = ctx.history_author.is_some();
+            let person = match ctx.history_author.take() {
+                Some(author) => author,
+                None => ctx.header.ensure_person(&doc, &mut edits)?,
+            };
+            edits.extend(revision_edits(
+                &doc,
+                &comment,
+                &person,
+                attr_new,
+                &h_attrs,
+                Vec::new(),
+            )?);
+        }
+        let spliced = doc.apply(edits)?;
+        drop(doc);
+        Some(crate::utils::format::reformat_xml(&spliced)?)
+    };
     Ok(HydrateResult {
-        xml: Some(crate::utils::format::reformat_xml(&spliced)?),
-        notes,
-        warnings,
+        xml,
+        notes: ctx.notes,
+        warnings: ctx.warnings,
     })
 }
 
 #[cfg(feature = "cli")]
-type EmbeddedModels = (
-    Vec<Edit>,
-    bool,
-    crate::commands::embed_models::EmbedModelsResult,
-);
+type EmbeddedModels = (Vec<Edit>, crate::commands::embed_models::EmbedModelsResult);
 
 #[cfg(feature = "cli")]
 fn parse_doc_and_models<'a>(
     xml: &'a str,
     models: Option<&ModelsInput>,
 ) -> Result<(Doc<'a>, Option<EmbeddedModels>)> {
-    let Some(models) = models else {
+    let Some(m) = models else {
         return Ok((Doc::parse(xml)?, None));
     };
-    let kicad_pcb = std::fs::read(&models.board)
-        .with_context(|| format!("Failed to read KiCad board: {}", models.board.display()))?;
-    let mut resolver = pcb_step::ModelResolver::default();
-    if models.project_models {
-        let dir = std::path::absolute(&models.board)
-            .ok()
-            .and_then(|b| b.parent().map(Path::to_path_buf))
-            .context("cannot find the board's directory")?;
-        resolver = resolver.define("KIPRJMOD", &dir)?;
+    let pcb = std::fs::read(&m.board)
+        .with_context(|| format!("Failed to read KiCad board: {}", m.board.display()))?;
+    let resolver = pcb_step::cli::ModelResolverArgs {
+        model_dir: m.model_dirs.clone(),
+        model_var: m.model_vars.clone().into_iter().collect(),
+        project_models: m.project_models,
     }
-    for dir in &models.model_dirs {
-        resolver = resolver
-            .allow_root(dir)
-            .with_context(|| format!("cannot use model directory {}", dir.display()))?;
-    }
-    for (name, dir) in &models.model_vars {
-        resolver = resolver
-            .define(name, dir)
-            .with_context(|| format!("cannot use model directory {}", dir.display()))?;
-    }
+    .build(&m.board)?;
     let (board, doc) = rayon::join(
-        || pcb_step::Board::parse_with(&kicad_pcb, false, false),
+        || pcb_step::Board::parse_with(&pcb, false, false),
         || Doc::parse(xml),
     );
-    let (board, doc) = (
-        board.context("Failed to parse KiCad board for 3D models")?,
-        doc?,
-    );
-    let out = crate::commands::embed_models::embed_models_edits(&doc, &board, &resolver)?;
-    Ok((doc, Some(out)))
+    let board = board.context("Failed to parse KiCad board for 3D models")?;
+    let doc = doc?;
+    let (edits, _, summary) =
+        crate::commands::embed_models::embed_models_edits(&doc, &board, &resolver)?;
+    Ok((doc, Some((edits, summary))))
 }
 
-fn history_attrs_differ(doc: &Doc<'_>, attrs: &[(&str, String)]) -> Result<bool> {
-    if attrs.is_empty() {
-        return Ok(false);
+fn population_edits(
+    doc: &Doc<'_>,
+    ctx: &mut HydrateContext,
+    input: &PopulationInput,
+    edits: &mut Vec<Edit>,
+) -> Result<()> {
+    let refs: Vec<_> = children_named(doc, doc.root()?, "Bom")
+        .flat_map(|b| children_named(doc, b, "BomItem"))
+        .flat_map(|i| children_named(doc, i, "RefDes"))
+        .filter_map(|r| Some((r, doc.attr(r, "name").filter(|n| !n.is_empty())?)))
+        .collect();
+    let known: HashSet<&str> = refs.iter().map(|&(_, n)| n).collect();
+    let wanted = requested_population(&input.dnp, &input.populate, &known)?;
+    let (mut dnp, mut pop) = (HashSet::new(), HashSet::new());
+    for &(node, name) in &refs {
+        let Some(&target) = wanted.get(name) else {
+            continue;
+        };
+        let current = match doc.attr(node, "populate").map(str::trim) {
+            Some("true" | "1") => Some(true),
+            Some("false" | "0") => Some(false),
+            Some(v) => bail!("Invalid RefDes populate value {v:?}"),
+            None => None,
+        };
+        if current != Some(target) {
+            edits.push(doc.set_attr(node, "populate", if target { "true" } else { "false" }));
+            if target { &mut pop } else { &mut dnp }.insert(name);
+        }
     }
-    let Some(rec) = doc.child(doc.root()?, "HistoryRecord") else {
-        return Ok(true);
+    if !dnp.is_empty() || !pop.is_empty() {
+        ctx.notes.push(format!(
+            "Population changed ({} DNP, {} populated)",
+            dnp.len(),
+            pop.len()
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn requested_population<'a>(
+    dnp: &'a [String],
+    populate: &'a [String],
+    known: &HashSet<&str>,
+) -> Result<HashMap<&'a str, bool>> {
+    let mut wanted = HashMap::new();
+    for (names, value) in [(dnp, false), (populate, true)] {
+        for name in names {
+            ensure!(
+                wanted.insert(name.as_str(), value) != Some(!value),
+                "Designator {name} is listed as both DNP and populated"
+            );
+        }
+    }
+    let mut unknown: Vec<&str> = wanted
+        .keys()
+        .copied()
+        .filter(|n| !known.contains(n))
+        .collect();
+    if !unknown.is_empty() {
+        unknown.sort_unstable_by(|a, b| natord::compare(a, b));
+        bail!("Designators not in the BOM: {}", unknown.join(", "));
+    }
+    Ok(wanted)
+}
+
+pub(crate) fn children_named<'a>(
+    doc: &'a Doc<'_>,
+    parent: Node,
+    name: &'a str,
+) -> impl Iterator<Item = Node> + 'a {
+    doc.children(parent)
+        .into_iter()
+        .filter(move |&c| doc.name(c) == name)
+}
+
+/// Structural equality between `existing` elements in `doc` and serialized XML
+/// sibling elements `xml`. Ignores whitespace, quoting, prefixes, and attribute
+/// order; requires exact local tag names, complete attribute sets, and children.
+fn xml_nodes_eq(doc: &Doc<'_>, existing: &[Node], xml: &str) -> bool {
+    fn eq(a: &Doc<'_>, na: Node, b: &Doc<'_>, nb: Node) -> bool {
+        let (mut aa, mut ba): (Vec<_>, Vec<_>) = (a.attrs(na).collect(), b.attrs(nb).collect());
+        aa.sort_unstable();
+        ba.sort_unstable();
+        let (ca, cb) = (a.children(na), b.children(nb));
+        a.name(na) == b.name(nb)
+            && aa == ba
+            && ca.len() == cb.len()
+            && ca.into_iter().zip(cb).all(|(x, y)| eq(a, x, b, y))
+    }
+    if existing.is_empty() && xml.is_empty() {
+        return true;
+    }
+    let p = existing.first().map_or("", |&n| tag_prefix(doc.source(n)));
+    let wrapped = if p.is_empty() {
+        format!("<_>{xml}</_>")
+    } else {
+        format!("<_ xmlns:{p}=\"urn:_\">{xml}</_>")
     };
-    Ok(doc.source(rec).ends_with("/>")
-        || attrs
-            .iter()
-            .any(|(k, v)| doc.attr(rec, k) != Some(v.as_str())))
+    let Ok(cand) = Doc::parse(&wrapped) else {
+        return false;
+    };
+    let Ok(root) = cand.root() else { return false };
+    let cb = cand.children(root);
+    existing.len() == cb.len() && existing.iter().zip(cb).all(|(&a, b)| eq(doc, a, &cand, b))
 }
 
 /// Replace `<Textual>` children in `characteristics` owned by `namespaces`
@@ -296,51 +391,39 @@ pub(crate) fn replace_textual_namespaces(
     desired: &[(&str, &str, &str)],
     edits: &mut Vec<Edit>,
 ) {
-    let owned: Vec<Node> = doc
-        .children(characteristics)
-        .into_iter()
+    let owned: Vec<Node> = children_named(doc, characteristics, "Textual")
         .filter(|&c| {
-            doc.name(c) == "Textual"
-                && namespaces.iter().any(|&(src, names)| {
-                    doc.attr(c, "definitionSource") == Some(src)
-                        && names.is_none_or(|ns| {
-                            doc.attr(c, "textualCharacteristicName")
-                                .is_some_and(|n| ns.contains(&n))
-                        })
-                })
+            namespaces.iter().any(|&(src, names)| {
+                doc.attr(c, "definitionSource") == Some(src)
+                    && names.is_none_or(|ns| {
+                        doc.attr(c, "textualCharacteristicName")
+                            .is_some_and(|n| ns.contains(&n))
+                    })
+            })
         })
         .collect();
-    if owned.len() == desired.len()
-        && owned.iter().zip(desired).all(|(&n, &(src, name, val))| {
-            doc.attr(n, "definitionSource") == Some(src)
-                && doc.attr(n, "textualCharacteristicName") == Some(name)
-                && doc.attr(n, "textualCharacteristicValue") == Some(val)
-        })
-    {
+    let mut w = XmlWriter::new();
+    for &(src, name, val) in desired {
+        w.empty_element(
+            "Textual",
+            &[
+                ("definitionSource", src),
+                ("textualCharacteristicName", name),
+                ("textualCharacteristicValue", val),
+            ],
+        );
+    }
+    let xml = w.into_string();
+    if xml_nodes_eq(doc, &owned, &xml) {
         return;
     }
     edits.extend(owned.into_iter().map(|n| doc.delete(n)));
-    if !desired.is_empty() {
-        let mut w = XmlWriter::new();
-        for &(src, name, val) in desired {
-            w.empty_element(
-                "Textual",
-                &[
-                    ("definitionSource", src),
-                    ("textualCharacteristicName", name),
-                    ("textualCharacteristicValue", val),
-                ],
-            );
-        }
-        edits.push(doc.append_inside(characteristics, w.into_string()));
+    if !xml.is_empty() {
+        edits.push(doc.append_inside(characteristics, xml));
     }
 }
 
-// ---------------------------------------------------------------------------
-// Shared LogisticHeader / Enterprise registry
-// ---------------------------------------------------------------------------
-
-pub(crate) type Attrs = Vec<(String, String)>;
+pub(crate) type Attrs = BTreeMap<String, String>;
 pub(crate) const ROLE: usize = 0;
 pub(crate) const ENTERPRISE: usize = 1;
 pub(crate) const PERSON: usize = 2;
@@ -351,476 +434,224 @@ pub(crate) const HEADER_KINDS: [(&str, &str, &str); 3] = [
     ("Person", "name", "UNKNOWN"),
 ];
 
-fn attr_of<'a>(attrs: &'a [(String, String)], key: &str) -> Option<&'a str> {
-    attrs
-        .iter()
-        .find(|(k, _)| k == key)
-        .map(|(_, v)| v.as_str())
+fn attrs(pairs: &[(&str, &str)]) -> Attrs {
+    pairs.iter().map(|&(k, v)| (k.into(), v.into())).collect()
 }
 
-fn entry_xml(prefix: &str, tag: &str, attrs: &[(String, String)]) -> String {
+fn entry_xml(prefix: &str, tag: &str, attrs: &Attrs, src: Option<&str>) -> String {
+    let ns = src
+        .into_iter()
+        .flat_map(|s| s[..ipc2581::edit::start_tag_len(s)].split_whitespace())
+        .filter_map(|t| t.split_once('='))
+        .filter(|(k, _)| *k == "xmlns" || k.starts_with("xmlns:"))
+        .filter_map(|(k, v)| {
+            let v = v.trim_end_matches(['>', '/']);
+            (v.len() >= 2).then(|| (k, &v[1..v.len() - 1]))
+        });
     let mut w = XmlWriter::new();
     w.empty_element_with(
-        &crate::utils::history::prefixed(prefix, tag),
-        attrs.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        &prefixed(prefix, tag),
+        ns.chain(attrs.iter().map(|(k, v)| (k.as_str(), v.as_str()))),
     );
     w.into_string()
 }
 
+#[derive(Default)]
 pub(crate) struct LogisticHeaderState {
-    header_node: Option<Node>,
-    entries: [Vec<(Option<Node>, Attrs, bool)>; 3],
-    deletes: Vec<Node>,
-    next_vendor_id: usize,
-    #[cfg(feature = "cli")]
-    mfr_names: HashMap<String, String>,
+    pub(crate) header_node: Option<Node>,
+    pub(crate) entries: [Vec<(Option<Node>, Attrs)>; 3],
+    revisions: usize,
 }
 
 impl LogisticHeaderState {
-    fn from_doc(doc: &Doc<'_>) -> Result<Self> {
-        let header_node = doc.child(doc.root()?, "LogisticHeader");
-        let mut entries: [Vec<(Option<Node>, Attrs, bool)>; 3] = Default::default();
-        let mut max_vendor = 0usize;
-        for child in header_node.into_iter().flat_map(|h| doc.children(h)) {
-            let Some(kind) = HEADER_KINDS
-                .iter()
-                .position(|(t, _, _)| *t == doc.name(child))
-            else {
-                continue;
-            };
-            if kind == ENTERPRISE
-                && let Some(n) = doc
-                    .attr(child, "id")
-                    .and_then(|s| s.strip_prefix("VENDOR_")?.parse().ok())
-            {
-                max_vendor = max_vendor.max(n);
+    fn from_doc(doc: &Doc<'_>, root: Node) -> Self {
+        let mut s = Self {
+            header_node: doc.child(root, "LogisticHeader"),
+            ..Default::default()
+        };
+        for c in s.header_node.into_iter().flat_map(|h| doc.children(h)) {
+            if let Some(k) = HEADER_KINDS.iter().position(|(t, _, _)| *t == doc.name(c)) {
+                s.entries[k].push((
+                    Some(c),
+                    doc.attrs(c).map(|(k, v)| (k.into(), v.into())).collect(),
+                ));
             }
-            entries[kind].push((
-                Some(child),
-                doc.attrs(child)
-                    .map(|(k, v)| (k.into(), v.into()))
-                    .collect(),
-                false,
-            ));
         }
-        Ok(Self {
-            header_node,
-            entries,
-            deletes: Vec::new(),
-            next_vendor_id: max_vendor + 1,
-            #[cfg(feature = "cli")]
-            mfr_names: HashMap::new(),
-        })
+        s
     }
 
     pub(crate) fn upsert(&mut self, kind: usize, mut attrs: Attrs) {
-        let key = attrs[0].1.clone();
-        if kind == ENTERPRISE
-            && let Some(n) = key
-                .strip_prefix("VENDOR_")
-                .and_then(|s| s.parse::<usize>().ok())
-        {
-            self.next_vendor_id = self.next_vendor_id.max(n + 1);
-        }
-        let key_attr = HEADER_KINDS[kind].1;
-        if let Some((_, existing, modified)) = self.entries[kind]
+        let key = HEADER_KINDS[kind].1;
+        if let Some((_, cur)) = self.entries[kind]
             .iter_mut()
-            .find(|(_, a, _)| attr_of(a, key_attr) == Some(key.as_str()))
+            .find(|(_, a)| a.get(key) == attrs.get(key))
         {
-            if let Some(pk) = attr_of(existing, "publicKey") {
-                attrs.push(("publicKey".into(), pk.into()));
+            if let Some(pk) = cur.get("publicKey") {
+                attrs
+                    .entry("publicKey".into())
+                    .or_insert_with(|| pk.clone());
             }
-            if *existing != attrs {
-                *existing = attrs;
-                *modified = true;
+            if *cur != attrs {
+                *cur = attrs;
+                self.revisions += 1;
             }
         } else {
-            self.entries[kind].push((None, attrs, true));
+            self.entries[kind].push((None, attrs));
+            self.revisions += 1;
         }
     }
 
-    pub(crate) fn mark_deleted(&mut self, kind: usize, node: Node) {
-        if let Some(pos) = self.entries[kind]
-            .iter()
-            .position(|(n, _, _)| *n == Some(node))
-        {
-            self.entries[kind].remove(pos);
-            self.deletes.push(node);
-        }
-    }
-
-    pub(crate) fn has_live_person(&self, name: &str) -> bool {
+    pub(crate) fn has_person_attr(&self, key: &str, val: &str) -> bool {
         self.entries[PERSON]
             .iter()
-            .any(|(_, a, _)| attr_of(a, "name") == Some(name))
+            .any(|(_, a)| a.get(key).map(String::as_str) == Some(val))
     }
 
-    #[cfg(feature = "cli")]
-    fn push_enterprise(&mut self, id: String, name: &str) -> Result<String> {
-        if self.header_node.is_none() {
-            bail!("IPC-2581 has no LogisticHeader for new enterprises");
-        }
-        self.entries[ENTERPRISE].push((
-            None,
-            vec![
-                ("id".into(), id.clone()),
-                ("name".into(), name.into()),
-                ("code".into(), "NONE".into()),
-            ],
-            true,
-        ));
-        Ok(id)
-    }
-
-    #[cfg(feature = "cli")]
-    pub(crate) fn get_or_create_enterprise_id(&mut self, name: &str) -> Result<String> {
-        if let Some((_, a, _)) = self.entries[ENTERPRISE].iter().find(|(_, a, _)| {
-            attr_of(a, "id").is_some_and(|id| !id.starts_with(bom::MANUFACTURER_ENTERPRISE_PREFIX))
-                && attr_of(a, "name").is_some_and(|v| {
-                    !v.is_empty() && !matches!(v, "Manufacturer" | "NONE" | "N/A") && v == name
-                })
-        }) {
-            return Ok(attr_of(a, "id").unwrap_or("").into());
-        }
-        let id = format!("VENDOR_{}", self.next_vendor_id);
-        self.next_vendor_id += 1;
-        self.push_enterprise(id, name)
-    }
-
-    #[cfg(feature = "cli")]
-    pub(crate) fn get_or_create_manufacturer_id(
+    pub(crate) fn drop_placeholder(
         &mut self,
-        manufacturer_id: uuid::Uuid,
-        manufacturer: &str,
-    ) -> Result<String> {
-        let id = format!("{}{manufacturer_id}", bom::MANUFACTURER_ENTERPRISE_PREFIX);
-        if let Some(prev) = self.mfr_names.insert(id.clone(), manufacturer.into())
-            && prev != manufacturer
+        doc: &Doc<'_>,
+        kind: usize,
+        edits: &mut Vec<Edit>,
+    ) -> bool {
+        let (_, key, ph) = HEADER_KINDS[kind];
+        if let Some(pos) = self.entries[kind]
+            .iter()
+            .position(|(n, a)| n.is_some() && a.get(key).map(String::as_str) == Some(ph))
+            && let (Some(node), _) = self.entries[kind].remove(pos)
         {
-            bail!(
-                "Manufacturer ID {manufacturer_id} has conflicting names: {prev:?} and {manufacturer:?}"
+            edits.push(doc.delete(node));
+            return true;
+        }
+        false
+    }
+
+    #[cfg(feature = "cli")]
+    pub(crate) fn supplier_enterprise_id(&mut self, name: &str) -> String {
+        if let Some((_, a)) = self.entries[ENTERPRISE].iter().find(|(_, a)| {
+            a.get("id")
+                .is_some_and(|id| !id.starts_with(bom::MANUFACTURER_ENTERPRISE_PREFIX))
+                && a.get("name").map(String::as_str) == Some(name)
+                && !matches!(name, "" | "Manufacturer" | "NONE" | "N/A")
+        }) {
+            return a["id"].clone();
+        }
+        let next = self.entries[ENTERPRISE]
+            .iter()
+            .filter_map(|(_, a)| a.get("id")?.strip_prefix("VENDOR_")?.parse::<usize>().ok())
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let id = format!("VENDOR_{next}");
+        self.upsert(
+            ENTERPRISE,
+            attrs(&[("id", &id), ("name", name), ("code", "NONE")]),
+        );
+        id
+    }
+
+    #[cfg(feature = "cli")]
+    pub(crate) fn manufacturer_enterprise_id(
+        &mut self,
+        id: uuid::Uuid,
+        name: &str,
+    ) -> Result<String> {
+        let ent_id = format!("{}{id}", bom::MANUFACTURER_ENTERPRISE_PREFIX);
+        let mut m = self.entries[ENTERPRISE]
+            .iter_mut()
+            .filter(|(_, a)| a.get("id").map(String::as_str) == Some(ent_id.as_str()));
+        if let Some((_, a)) = m.next() {
+            ensure!(m.next().is_none(), "Enterprise id={ent_id} is duplicated");
+            if a.insert("name".into(), name.into()).as_deref() != Some(name) {
+                self.revisions += 1;
+            }
+        } else {
+            self.upsert(
+                ENTERPRISE,
+                attrs(&[("id", &ent_id), ("name", name), ("code", "NONE")]),
             );
         }
-        let mut matches = self.entries[ENTERPRISE]
-            .iter_mut()
-            .filter(|(_, a, _)| attr_of(a, "id") == Some(id.as_str()));
-        if let Some((_, a, modified)) = matches.next() {
-            if matches.next().is_some() {
-                bail!("Enterprise id={id} is duplicated");
-            }
-            if attr_of(a, "name") != Some(manufacturer) {
-                a.retain(|(k, _)| k != "name");
-                a.push(("name".into(), manufacturer.into()));
-                *modified = true;
-            }
-            return Ok(id);
-        }
-        self.push_enterprise(id, manufacturer)
+        Ok(ent_id)
     }
 
-    fn ensure_person(&mut self) -> Result<String> {
+    fn ensure_person(&self, doc: &Doc<'_>, edits: &mut Vec<Edit>) -> Result<String> {
         let live = |k: usize| {
-            self.entries[k]
-                .iter()
-                .find_map(|(_, a, _)| attr_of(a, HEADER_KINDS[k].1).filter(|v| !v.is_empty()))
-                .map(str::to_string)
+            self.entries[k].iter().find_map(|(_, a)| {
+                a.get(HEADER_KINDS[k].1)
+                    .filter(|v| !v.is_empty())
+                    .map(String::as_str)
+            })
         };
         if let Some(name) = live(PERSON) {
-            return Ok(name);
+            return Ok(name.into());
         }
-        let role = live(ROLE).context("LogisticHeader has no Role for history Person")?;
+        let header = self.header_node.context("IPC-2581 has no LogisticHeader")?;
         let ent =
             live(ENTERPRISE).context("LogisticHeader has no Enterprise for history Person")?;
-        self.upsert(
-            PERSON,
-            vec![
-                ("name".into(), "pcb".into()),
-                ("enterpriseRef".into(), ent),
-                ("roleRef".into(), role),
-            ],
-        );
+        let role = live(ROLE).context("LogisticHeader has no Role for history Person")?;
+        let p_attrs = attrs(&[("name", "pcb"), ("enterpriseRef", ent), ("roleRef", role)]);
+        edits.push(doc.append_inside(
+            header,
+            entry_xml(tag_prefix(doc.source(header)), "Person", &p_attrs, None),
+        ));
         Ok("pcb".into())
     }
 
-    fn dirty(&self) -> bool {
-        !self.deletes.is_empty()
-            || self
-                .entries
-                .iter()
-                .any(|list| list.iter().any(|(_, _, modified)| *modified))
-    }
-
-    fn finish(self, doc: &Doc<'_>, edits: &mut Vec<Edit>) {
-        let Some(header) = self.header_node else {
+    fn finish(&mut self, doc: &Doc<'_>, edits: &mut Vec<Edit>) {
+        let Some(header) = self.header_node.filter(|_| self.revisions > 0) else {
             return;
         };
-        let header_prefix = crate::utils::history::tag_prefix(doc.source(header));
-        edits.extend(self.deletes.into_iter().map(|n| doc.delete(n)));
-        for kind in 0..3 {
-            let mut new_xml = String::new();
-            for (node, attrs, modified) in &self.entries[kind] {
+        let hp = tag_prefix(doc.source(header));
+        for (kind, (tag, _, _)) in HEADER_KINDS.iter().enumerate() {
+            let mut added = String::new();
+            for (node, attrs) in &self.entries[kind] {
                 match node {
-                    Some(n) if *modified => {
-                        let p = crate::utils::history::tag_prefix(doc.source(*n));
-                        edits.push(doc.replace(*n, entry_xml(p, HEADER_KINDS[kind].0, attrs)));
+                    Some(n) => {
+                        let s = doc.source(*n);
+                        let xml = entry_xml(tag_prefix(s), tag, attrs, Some(s));
+                        if !xml_nodes_eq(doc, &[*n], &xml) {
+                            edits.push(doc.replace(*n, xml));
+                        }
                     }
-                    Some(_) => {}
-                    None => {
-                        new_xml.push_str(&entry_xml(header_prefix, HEADER_KINDS[kind].0, attrs))
-                    }
+                    None => added.push_str(&entry_xml(hp, tag, attrs, None)),
                 }
             }
-            if !new_xml.is_empty() {
-                let last_same = self.entries[kind]
-                    .iter()
-                    .filter_map(|(n, _, _)| *n)
-                    .next_back();
-                let next_later = ((kind + 1)..3)
-                    .flat_map(|i| self.entries[i].iter().filter_map(|(n, _, _)| *n))
-                    .next();
-                edits.push(match (last_same, next_later) {
-                    (Some(last), _) => doc.insert_after(last, new_xml),
-                    (None, Some(next)) => doc.insert_before(next, new_xml),
-                    (None, None) => doc.append_inside(header, new_xml),
-                });
+            if !added.is_empty() {
+                edits.push(
+                    if let Some(n) = self.entries[kind]
+                        .iter()
+                        .filter_map(|(n, _)| *n)
+                        .next_back()
+                    {
+                        doc.insert_after(n, added)
+                    } else if let Some(n) = self.entries[kind + 1..]
+                        .iter()
+                        .flatten()
+                        .filter_map(|(n, _)| *n)
+                        .next()
+                    {
+                        doc.insert_before(n, added)
+                    } else {
+                        doc.append_inside(header, added)
+                    },
+                );
             }
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Shared CadHeader Spec registry
-// ---------------------------------------------------------------------------
-
-pub(crate) struct SpecRegistry<'a> {
-    cad_header: Option<Node>,
-    existing: HashMap<&'a str, Node>,
-    added: HashSet<String>,
-    new_xml: String,
-    pub changed: bool,
-}
-
-impl<'a> SpecRegistry<'a> {
-    fn from_doc(doc: &'a Doc<'_>) -> Result<Self> {
-        let cad_header = doc
-            .child(doc.root()?, "Ecad")
-            .and_then(|e| doc.child(e, "CadHeader"));
-        let existing = cad_header
-            .into_iter()
-            .flat_map(|h| doc.children(h))
-            .filter(|&c| doc.name(c) == "Spec")
-            .filter_map(|c| Some((doc.attr(c, "name")?, c)))
-            .collect();
-        Ok(Self {
-            cad_header,
-            existing,
-            added: HashSet::new(),
-            new_xml: String::new(),
-            changed: false,
-        })
-    }
-
-    pub(crate) fn upsert(
-        &mut self,
-        doc: &Doc<'_>,
-        spec: &ConfigurationSpec,
-        edits: &mut Vec<Edit>,
-    ) -> Result<()> {
-        if self.cad_header.is_none() {
-            bail!("IPC-2581 has no CadHeader to record the provenance spec in");
-        }
-        if !self.added.insert(spec.name.clone()) {
-            bail!("Duplicate provenance spec: {}", spec.name);
-        }
-        if let Some(&node) = self.existing.get(spec.name.as_str())
-            && spec_matches(doc, node, spec)
-        {
-            return Ok(());
-        }
-        let mut w = XmlWriter::new();
-        w.start_element("Spec", &[("name", spec.name.as_str())]);
-        w.start_element("General", &[("type", "CONFIGURATION")]);
-        for (k, v) in &spec.properties {
-            match v {
-                PropertyValue::Text(t) => w.empty_element("Property", &[("name", k), ("text", t)]),
-                PropertyValue::Number(n) => {
-                    w.empty_element("Property", &[("name", k), ("value", &n.to_string())])
-                }
-            }
-        }
-        w.end_element("General");
-        w.end_element("Spec");
-        let xml = w.into_string();
-        if let Some(&node) = self.existing.get(spec.name.as_str()) {
-            edits.push(doc.replace(node, xml));
-        } else {
-            self.new_xml.push_str(&xml);
-        }
-        self.changed = true;
-        Ok(())
-    }
-
-    #[cfg(feature = "cli")]
-    pub(crate) fn contains(&self, name: &str) -> bool {
-        self.existing.contains_key(name) || self.added.contains(name)
-    }
-
-    fn finish(self, doc: &Doc<'_>, edits: &mut Vec<Edit>) {
-        if let Some(header) = self.cad_header
-            && !self.new_xml.is_empty()
-        {
-            let change = doc
-                .children(header)
-                .into_iter()
-                .find(|&c| doc.name(c) == "ChangeRec");
-            edits.push(match change {
-                Some(c) => doc.insert_before(c, self.new_xml),
-                None => doc.append_inside(header, self.new_xml),
-            });
-        }
-    }
-}
-
-fn spec_matches(doc: &Doc<'_>, node: Node, spec: &ConfigurationSpec) -> bool {
-    let children = doc.children(node);
-    let [general] = children.as_slice() else {
-        return false;
-    };
-    if doc.name(*general) != "General" || doc.attr(*general, "type") != Some("CONFIGURATION") {
-        return false;
-    }
-    let props = doc.children(*general);
-    props.len() == spec.properties.len()
-        && props.iter().zip(&spec.properties).all(|(&p, (k, v))| {
-            doc.name(p) == "Property"
-                && doc.attr(p, "name") == Some(k.as_str())
-                && match v {
-                    PropertyValue::Text(t) => {
-                        doc.attr(p, "text") == Some(t.as_str()) && doc.attr(p, "value").is_none()
-                    }
-                    PropertyValue::Number(n) => {
-                        doc.attr(p, "value") == Some(n.to_string().as_str())
-                            && doc.attr(p, "text").is_none()
-                    }
-                }
-        })
-}
-
-// ---------------------------------------------------------------------------
-// Shared lazy AVL registry
-// ---------------------------------------------------------------------------
-
-#[cfg(feature = "cli")]
-pub(crate) struct AvlState {
-    node: Option<Node>,
-    original: Option<ipc2581::types::Avl>,
-    loaded: Option<(ipc2581::types::Avl, ipc2581::Interner)>,
-}
-
-#[cfg(feature = "cli")]
-impl AvlState {
-    fn from_doc(doc: &Doc<'_>) -> Result<Self> {
-        Ok(Self {
-            node: doc.child(doc.root()?, "Avl"),
-            original: None,
-            loaded: None,
-        })
-    }
-
-    pub(crate) fn get_or_load(
-        &mut self,
-        doc: &Doc<'_>,
-    ) -> Result<(&mut ipc2581::types::Avl, &mut ipc2581::Interner)> {
-        if self.loaded.is_none() {
-            self.loaded = Some(match doc.parse_avl()? {
-                Some((avl, interner)) => {
-                    self.original = Some(avl.clone());
-                    (avl, interner)
-                }
-                None => {
-                    let mut i = ipc2581::Interner::new();
-                    let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string();
-                    let header = Some(ipc2581::types::AvlHeader {
-                        title: i.intern("BOM Selections"),
-                        source: i.intern("pcb"),
-                        author: i.intern("pcb"),
-                        datetime: i.intern(&now),
-                        version: 1,
-                        comment: None,
-                        mod_ref: None,
-                    });
-                    (
-                        ipc2581::types::Avl {
-                            name: i.intern("BOM_Selections"),
-                            header,
-                            items: Vec::new(),
-                        },
-                        i,
-                    )
-                }
-            });
-        }
-        let (avl, interner) = self.loaded.as_mut().expect("loaded above");
-        Ok((avl, interner))
-    }
-
-    pub(crate) fn live_enterprise_refs(&self) -> Option<HashSet<String>> {
-        let (avl, interner) = self.loaded.as_ref()?;
-        Some(
-            avl.items
-                .iter()
-                .flat_map(|item| &item.vmpn_list)
-                .flat_map(|vmpn| &vmpn.vendors)
-                .map(|v| interner.resolve(v.enterprise_ref).to_string())
-                .collect(),
-        )
-    }
-
-    fn finish(&mut self, doc: &Doc<'_>, edits: &mut Vec<Edit>) -> Result<bool> {
-        let Some((avl, interner)) = self.loaded.take() else {
-            return Ok(false);
-        };
-        if self.original.as_ref() == Some(&avl) {
-            return Ok(false);
-        }
-        let xml = avl.to_xml(&interner);
-        edits.push(match self.node {
-            Some(node) => doc.replace(node, xml),
-            None => doc.append_inside(doc.root()?, xml),
-        });
-        Ok(true)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// CLI entrypoint and shared file I/O
-// ---------------------------------------------------------------------------
 
 #[cfg(feature = "cli")]
 pub fn execute(file: &Path, manifest_path: &Path, output: &Path) -> Result<()> {
     let bytes = if manifest_path.as_os_str() == "-" {
-        let mut buf = Vec::new();
-        std::io::stdin()
-            .read_to_end(&mut buf)
-            .context("Failed to read hydrate manifest from stdin")?;
-        buf
+        std::io::read_to_string(std::io::stdin())
+            .context("Failed to read hydrate manifest from stdin")?
+            .into_bytes()
     } else {
         std::fs::read(manifest_path)
             .with_context(|| format!("Failed to read hydrate manifest: {manifest_path:?}"))?
     };
     let manifest: HydrateManifest = serde_json::from_slice(&bytes)
         .with_context(|| format!("Invalid hydrate manifest JSON: {manifest_path:?}"))?;
-    let result = execute_manifest(file, &manifest, output)?;
-    if result.xml.is_some() {
-        eprintln!(
-            "Hydrated {} ({})",
-            output.display(),
-            result.notes.join("; ")
-        );
-    } else {
-        eprintln!("No hydration changes in {}", output.display());
-    }
-    Ok(())
+    execute_manifest(file, &manifest, output)
 }
 
 #[cfg(feature = "cli")]
@@ -828,29 +659,29 @@ pub(crate) fn execute_manifest(
     file: &Path,
     manifest: &HydrateManifest,
     output: &Path,
-) -> Result<HydrateResult> {
+) -> Result<()> {
     let bytes = std::fs::read(file).with_context(|| format!("Failed to read file: {file:?}"))?;
-    let content = crate::utils::file::ipc_text(file, &bytes)?;
+    let content = ipc_text(file, &bytes)?;
     let result = hydrate(&content, manifest)?;
-    for warning in &result.warnings {
-        eprintln!("warning: {warning}");
+    for w in &result.warnings {
+        eprintln!("warning: {w}");
     }
+    let out_xml = result.xml.as_deref();
     if output.as_os_str() == "-" {
-        let out = result.xml.as_deref().unwrap_or(&content);
-        pcb_ui::write_stdout(|stdout| stdout.write_all(out.as_bytes()))?;
-    } else if let Some(xml) = result.xml.as_deref() {
-        crate::utils::file::save_ipc_file(output, xml)?;
-    } else if matches!(
-        bytes.as_slice(),
-        [0x28, 0xb5, 0x2f, 0xfd, ..] | [0x50..=0x5f, 0x2a, 0x4d, 0x18, ..]
-    ) == output.extension().is_some_and(|e| e == "zst")
+        pcb_ui::write_stdout(|w| w.write_all(out_xml.unwrap_or(&content).as_bytes()))?;
+    } else if out_xml.is_none() && is_zstd(&bytes) == output.extension().is_some_and(|e| e == "zst")
     {
         std::fs::write(output, &bytes)
             .with_context(|| format!("Failed to write file: {output:?}"))?;
     } else {
-        crate::utils::file::save_ipc_file(output, &content)?;
+        save_ipc_file(output, out_xml.unwrap_or(&content))?;
     }
-    Ok(result)
+    if out_xml.is_some() {
+        eprintln!("{} in {}", result.notes.join("; "), output.display());
+    } else {
+        eprintln!("No changes in {}", output.display());
+    }
+    Ok(())
 }
 
 #[cfg(all(test, feature = "cli"))]
@@ -1477,10 +1308,16 @@ mod tests {
             .replace("<Enterprise ", "<ipc:Enterprise ")
             .replace("<Person ", "<ipc:Person ");
         assert!(
-            hydrate(&prefixed_header, &HydrateManifest::empty())
-                .unwrap()
-                .xml
-                .is_none()
+            hydrate(
+                &prefixed_header,
+                &HydrateManifest {
+                    schema_version: HYDRATE_SCHEMA_VERSION,
+                    ..Default::default()
+                }
+            )
+            .unwrap()
+            .xml
+            .is_none()
         );
 
         // 2. Models-only hydrate on fully prefixed IPC-2581 keeps <ipc:HistoryRecord> valid.
@@ -1505,10 +1342,10 @@ mod tests {
         ipc2581::validate(&models_only).unwrap();
         assert!(models_only.contains("<ipc:ChangeRec "));
 
-        // 3. Spec with multiline/indented attribute value is detected as changed.
+        // 3. Spec with multiline/indented text OR extra property attributes (e.g. unit) updates.
         let multiline_spec = BOARD_XML.replace(
             r#"<CadHeader units="MILLIMETER"/>"#,
-            "<CadHeader units=\"MILLIMETER\"><Spec name=\"LOT:A\"><General type=\"CONFIGURATION\"><Property name=\"supplier\" text=\"Digi-\n    Key\"/></General></Spec></CadHeader>",
+            "<CadHeader units=\"MILLIMETER\"><Spec name=\"LOT:A\"><General type=\"CONFIGURATION\"><Property name=\"supplier\" text=\"Digi-\n    Key\"/><Property name=\"width\" value=\"2\" unit=\"INCH\"/></General></Spec></CadHeader>",
         );
         let fixed_spec = hydrate_json(
             &multiline_spec,
@@ -1516,14 +1353,34 @@ mod tests {
                 "schema_version": 1,
                 "provenance": {
                     "changedBy": "UNKNOWN",
-                    "additionalSpecs": [{"name": "LOT:A", "properties": {"supplier": "Digi-Key"}}]
+                    "additionalSpecs": [{"name": "LOT:A", "properties": {"supplier": "Digi-Key", "width": 2}}]
                 }
             }),
         )
         .unwrap()
         .xml
-        .expect("multiline spec value must update");
+        .expect("multiline/extra-attr spec must update");
         assert!(fixed_spec.contains(r#"<Property name="supplier" text="Digi-Key"/>"#));
+        assert!(fixed_spec.contains(r#"<Property name="width" value="2"/>"#));
+        assert!(!fixed_spec.contains(r#"unit="INCH""#));
+
+        // 3b. Updating an existing prefixed LogisticHeader entry preserves prefix and local xmlns.
+        let local_ns_header = BOARD_XML.replace(
+            r#"<Enterprise id="diode-mfr-550e8400-e29b-41d4-a716-446655440000" name="Old Name" code="KEEP"/>"#,
+            r#"<ipc:Enterprise xmlns:ipc="http://webstds.ipc.org/2581" id="diode-mfr-550e8400-e29b-41d4-a716-446655440000" name="Old Name" code="KEEP"/>"#,
+        );
+        let edited_ns = hydrate_json(
+            &local_ns_header,
+            serde_json::json!({
+                "schema_version": 1,
+                "bom": [{"path": "Power.R1", "manufacturerId": "550e8400-e29b-41d4-a716-446655440000", "manufacturer": "Yageo", "mpn": "RC0402"}]
+            }),
+        )
+        .unwrap()
+        .xml
+        .unwrap();
+        ipc2581::validate(&edited_ns).unwrap();
+        assert!(edited_ns.contains(r#"<ipc:Enterprise xmlns:ipc="http://webstds.ipc.org/2581""#));
 
         // 4. Combined provenance + BOM removing last UNKNOWN supplier ref cleans UNKNOWN in one pass.
         let with_unknown_supplier = BOARD_XML.replace(

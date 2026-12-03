@@ -1,22 +1,22 @@
-//! Change a document's population: the named designators are populated or
-//! not, and every other designator keeps the population it was authored with.
-//! Thin wrapper around [`super::hydrate`].
+//! Change a document's population. Thin wrapper around [`super::hydrate`].
 
 use anyhow::Result;
 
-use super::hydrate::{HydrateManifest, PopulationInput, hydrate};
+use super::hydrate::{HYDRATE_SCHEMA_VERSION, HydrateManifest, PopulationInput, hydrate};
 
-/// `xml` with `dnp` unpopulated and `populate` populated, or `None` when it
-/// already is. Every other designator is left alone.
-pub fn set_population(xml: &str, dnp: &[String], populate: &[String]) -> Result<Option<String>> {
-    let manifest = HydrateManifest {
+fn manifest(dnp: &[String], populate: &[String]) -> HydrateManifest {
+    HydrateManifest {
+        schema_version: HYDRATE_SCHEMA_VERSION,
         population: Some(PopulationInput {
             dnp: dnp.to_vec(),
             populate: populate.to_vec(),
         }),
-        ..HydrateManifest::empty()
-    };
-    Ok(hydrate(xml, &manifest)?.xml)
+        ..Default::default()
+    }
+}
+
+pub fn set_population(xml: &str, dnp: &[String], populate: &[String]) -> Result<Option<String>> {
+    Ok(hydrate(xml, &manifest(dnp, populate))?.xml)
 }
 
 #[cfg(feature = "cli")]
@@ -26,22 +26,5 @@ pub fn execute(
     populate: &[String],
     output: &std::path::Path,
 ) -> Result<()> {
-    let manifest = HydrateManifest {
-        population: Some(PopulationInput {
-            dnp: dnp.to_vec(),
-            populate: populate.to_vec(),
-        }),
-        ..HydrateManifest::empty()
-    };
-    let res = super::hydrate::execute_manifest(file, &manifest, output)?;
-    if res.xml.is_some() {
-        eprintln!(
-            "Population changed ({} DNP, {} populated) in {output:?}",
-            dnp.len(),
-            populate.len()
-        );
-    } else {
-        eprintln!("Population unchanged in {output:?}");
-    }
-    Ok(())
+    super::hydrate::execute_manifest(file, &manifest(dnp, populate), output)
 }

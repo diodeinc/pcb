@@ -365,7 +365,7 @@ pub fn set_population(
             .filter(|_| component.bom.is_some())
     }
     let known = report.components.iter().filter_map(in_bom).collect();
-    let wanted = crate::commands::hydrate::population::requested_population(dnp, populate, &known)?;
+    let wanted = crate::commands::hydrate::requested_population(dnp, populate, &known)?;
 
     for component in &mut report.components {
         if let Some(&populate) = in_bom(component).and_then(|name| wanted.get(name)) {

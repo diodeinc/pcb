@@ -7,38 +7,31 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use anyhow::{Context as _, Result, bail, ensure};
 use ipc2581::XmlWriter;
 use ipc2581::edit::{Doc, Edit, Node};
-use ipc2581::types::MoistureSensitivity;
+use ipc2581::types::{Avl, AvlHeader, AvlItem, AvlMpn, AvlVendor, AvlVmpn, MoistureSensitivity};
 use serde::Deserialize;
 use uuid::Uuid;
 
-use super::{HydrateContext, replace_textual_namespaces};
+use super::{HydrateContext, children_named, replace_textual_namespaces};
 
 pub(crate) const MANUFACTURER_ENTERPRISE_PREFIX: &str = "diode-mfr-";
-pub(crate) const OFFER_DEFINITION_SOURCE: &str = "urn:diode:ipc2581:offer:v1";
-pub(crate) const SUPPLIER_ENTERPRISE_REF: &str = "SelectedSupplierEnterpriseRef";
-pub(crate) const SUPPLIER_PART_NUMBER: &str = "SelectedSupplierPartNumber";
-pub(crate) const PART_IDENTITY_DEFINITION_SOURCE: &str = "urn:diode:ipc2581:part-identity:v1";
-pub(crate) const EXTERNAL_PART_IDENTIFIER: &str = "ExternalPartIdentifier";
-pub(crate) const MANUFACTURER_PART_NUMBER_ALIAS: &str = "ManufacturerPartNumberAlias";
+const OFFER: &str = "urn:diode:ipc2581:offer:v1";
+const SUPPLIER_REF: &str = "SelectedSupplierEnterpriseRef";
 pub(crate) const DIGIKEY_DEFINITION_SOURCE: &str = "urn:diode:ipc2581:digikey:v1";
 // The Dec 3 nightly stored floor-life ownership on the BOM instead of the AVL part.
 pub(crate) const DIGIKEY_AVL_DEFINITION_SOURCE: &str = "urn:diode:ipc2581:digikey-avl:v1";
-const AVL_MOISTURE_SENSITIVITY: &str = "AvlMoistureSensitivity";
 pub(crate) const DIGIKEY_FLOOR_LIFE_PREFIX: &str = "urn:diode:ipc2581:digikey-floor-life:v1:";
+const PART_ID: &str = "urn:diode:ipc2581:part-identity:v1";
 
 const BOM_NAMESPACES: &[(&str, Option<&[&str]>)] = &[
+    (OFFER, Some(&[SUPPLIER_REF, "SelectedSupplierPartNumber"])),
     (
-        OFFER_DEFINITION_SOURCE,
-        Some(&[SUPPLIER_ENTERPRISE_REF, SUPPLIER_PART_NUMBER]),
-    ),
-    (
-        PART_IDENTITY_DEFINITION_SOURCE,
-        Some(&[EXTERNAL_PART_IDENTIFIER, MANUFACTURER_PART_NUMBER_ALIAS]),
+        PART_ID,
+        Some(&["ExternalPartIdentifier", "ManufacturerPartNumberAlias"]),
     ),
     (DIGIKEY_DEFINITION_SOURCE, None),
     (
         DIGIKEY_AVL_DEFINITION_SOURCE,
-        Some(&[AVL_MOISTURE_SENSITIVITY]),
+        Some(&["AvlMoistureSensitivity"]),
     ),
 ];
 
@@ -49,7 +42,7 @@ pub struct DigiKeyAttributes {
     pub moisture_sensitivity: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BomSelection {
     pub path: String,
@@ -69,44 +62,18 @@ pub struct BomSelection {
     pub spec_refs: Vec<String>,
 }
 
-impl BomSelection {
-    fn metadata_key(&self) -> impl PartialEq + '_ {
-        (
-            self.manufacturer_id,
-            &self.manufacturer,
-            &self.mpn,
-            &self.distributor,
-            &self.distributor_part_id,
-            &self.external_part_library,
-            &self.external_part_library_mpn,
-            &self.external_part_identifier,
-            &self.mpn_aliases,
-            &self.digi_key,
-        )
-    }
-}
-
-#[derive(Debug)]
-struct ResolvedSelection<'a> {
-    selection: &'a BomSelection,
-    spec_refs: BTreeSet<&'a str>,
-    oem_design_number: String,
-    item: Node,
-    used_refdes_fallback: bool,
-    previous_digikey_floor_life: Option<(String, String)>,
-}
-
-fn check_text(name: &str, value: &str) -> Result<()> {
-    ensure!(!value.is_empty(), "Selection {name} must not be empty");
-    ensure!(
-        value.trim() == value,
-        "Selection {name} must not have leading or trailing whitespace"
-    );
-    Ok(())
-}
-
 fn validate_selections(selections: &[BomSelection]) -> Result<()> {
-    let mut paths = HashSet::new();
+    let check = |name: &str, v: Option<&str>| {
+        if let Some(v) = v {
+            ensure!(!v.is_empty(), "Selection {name} must not be empty");
+            ensure!(
+                v.trim() == v,
+                "Selection {name} must not have leading or trailing whitespace"
+            );
+        }
+        Ok(())
+    };
+    let (mut paths, mut mfr_names) = (HashSet::new(), HashMap::new());
     for s in selections {
         ensure!(
             s.distributor.is_some() == s.distributor_part_id.is_some(),
@@ -137,19 +104,17 @@ fn validate_selections(selections: &[BomSelection]) -> Result<()> {
                 s.external_part_identifier.as_deref(),
             ),
         ] {
-            if let Some(v) = val {
-                check_text(name, v)?;
-            }
+            check(name, val)?;
         }
         let mut aliases = HashSet::new();
-        for (i, alias) in s.mpn_aliases.iter().enumerate() {
-            check_text(&format!("mpnAliases[{i}]"), alias)?;
+        for (i, a) in s.mpn_aliases.iter().enumerate() {
+            check(&format!("mpnAliases[{i}]"), Some(a))?;
             ensure!(
-                !alias.eq_ignore_ascii_case(&s.mpn),
+                !a.eq_ignore_ascii_case(&s.mpn),
                 "Selection mpnAliases[{i}] must not duplicate the canonical mpn"
             );
             ensure!(
-                aliases.insert(alias.to_ascii_lowercase()),
+                aliases.insert(a.to_ascii_lowercase()),
                 "Selection mpnAliases must be unique case-insensitively"
             );
         }
@@ -158,13 +123,21 @@ fn validate_selections(selections: &[BomSelection]) -> Result<()> {
             "Duplicate selection path: {}",
             s.path
         );
+        if let Some(prev) = mfr_names.insert(s.manufacturer_id, s.manufacturer.as_str()) {
+            ensure!(
+                prev == s.manufacturer,
+                "Manufacturer ID {} has conflicting names: {prev:?} and {:?}",
+                s.manufacturer_id,
+                s.manufacturer
+            );
+        }
     }
     Ok(())
 }
 
 pub(crate) fn bom_edits(
     doc: &Doc<'_>,
-    ctx: &mut HydrateContext<'_>,
+    ctx: &mut HydrateContext,
     selections: &[BomSelection],
     edits: &mut Vec<Edit>,
 ) -> Result<usize> {
@@ -172,9 +145,12 @@ pub(crate) fn bom_edits(
     if selections.is_empty() {
         return Ok(0);
     }
-
+    ensure!(
+        ctx.header.header_node.is_some(),
+        "IPC-2581 has no LogisticHeader for new enterprises"
+    );
     let resolved = resolve_selections(doc, selections)?;
-    let fallbacks = resolved.iter().filter(|s| s.used_refdes_fallback).count();
+    let fallbacks = resolved.iter().filter(|r| r.4).count();
     if fallbacks > 0 {
         ctx.warnings.push(format!(
             "resolved {fallbacks} BOM selection{} by RefDes because Path was unavailable",
@@ -182,72 +158,83 @@ pub(crate) fn bom_edits(
         ));
     }
 
-    let (avl, interner) = ctx.avl.get_or_load(doc)?;
-    for res in &resolved {
-        let s = res.selection;
+    let (mut avl, mut i, original_avl) = match doc.parse_avl()? {
+        Some((avl, i)) => (avl.clone(), i, Some(avl)),
+        None => {
+            let mut i = ipc2581::Interner::new();
+            let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+            let source = i.intern("pcb");
+            let avl = Avl {
+                name: i.intern("BOM_Selections"),
+                header: Some(AvlHeader {
+                    title: i.intern("BOM Selections"),
+                    source,
+                    author: source,
+                    datetime: i.intern(&now),
+                    version: 1,
+                    comment: None,
+                    mod_ref: None,
+                }),
+                items: Vec::new(),
+            };
+            (avl, i, None)
+        }
+    };
+
+    for (s, spec_refs, oem, item, _) in &resolved {
         let mfr_id = ctx
             .header
-            .get_or_create_manufacturer_id(s.manufacturer_id, &s.manufacturer)?;
-        let supplier = match (s.distributor.as_deref(), s.distributor_part_id.as_deref()) {
-            (Some(dist), Some(sku)) => Some((ctx.header.get_or_create_enterprise_id(dist)?, sku)),
-            _ => None,
-        };
-        apply_avl_selection(avl, interner, &mfr_id, res)?;
+            .manufacturer_enterprise_id(s.manufacturer_id, &s.manufacturer)?;
+        let supplier = s
+            .distributor
+            .as_deref()
+            .zip(s.distributor_part_id.as_deref())
+            .map(|(dist, sku)| (ctx.header.supplier_enterprise_id(dist), sku));
+        let chars = doc
+            .child(*item, "Characteristics")
+            .with_context(|| format!("BOM item {oem} has no Characteristics section"))?;
+        let prev_fl = children_named(doc, chars, "Textual")
+            .find(|&t| {
+                doc.attr(t, "definitionSource") == Some(DIGIKEY_AVL_DEFINITION_SOURCE)
+                    && doc.attr(t, "textualCharacteristicName") == Some("AvlMoistureSensitivity")
+            })
+            .and_then(|t| doc.attr(t, "textualCharacteristicValue")?.split_once(':'));
+        apply_avl(&mut avl, &mut i, &mfr_id, s, oem, prev_fl)?;
 
-        let item = res.item;
-        let chars = doc.child(item, "Characteristics").with_context(|| {
-            format!(
-                "BOM item {} has no Characteristics section",
-                res.oem_design_number
-            )
-        })?;
-
-        if !res.spec_refs.is_empty() {
-            let mut linked: HashSet<_> = doc
-                .children(item)
-                .into_iter()
-                .filter(|&c| doc.name(c) == "SpecRef")
-                .filter_map(|c| doc.attr(c, "id"))
-                .collect();
-            let mut w = XmlWriter::new();
-            for &id in &res.spec_refs {
-                let (prefix, name) = id.split_once(':').unwrap_or((id, id));
-                ensure!(
-                    !prefix.is_empty() && !name.is_empty() && !name.contains(':'),
-                    "Invalid SpecRef id: {id:?}"
-                );
-                ensure!(ctx.specs.contains(id), "Unknown CadHeader spec: {id}");
-                if linked.insert(id) {
-                    w.empty_element("SpecRef", &[("id", id)]);
-                }
+        let mut w = XmlWriter::new();
+        for &id in spec_refs {
+            let (p, n) = id.split_once(':').unwrap_or((id, id));
+            ensure!(
+                !p.is_empty() && !n.is_empty() && !n.contains(':'),
+                "Invalid SpecRef id: {id:?}"
+            );
+            ensure!(ctx.has_spec(doc, id), "Unknown CadHeader spec: {id}");
+            if !children_named(doc, *item, "SpecRef").any(|c| doc.attr(c, "id") == Some(id)) {
+                w.empty_element("SpecRef", &[("id", id)]);
             }
-            let xml = w.into_string();
-            if !xml.is_empty() {
-                edits.push(doc.append_inside(item, xml));
-            }
+        }
+        let xml = w.into_string();
+        if !xml.is_empty() {
+            edits.push(doc.append_inside(*item, xml));
         }
 
         let mut desired: Vec<(&str, &str, &str)> = Vec::new();
         if let Some((ent, sku)) = &supplier {
-            desired.push((OFFER_DEFINITION_SOURCE, SUPPLIER_ENTERPRISE_REF, ent));
-            desired.push((OFFER_DEFINITION_SOURCE, SUPPLIER_PART_NUMBER, *sku));
-            ctx.bom_supplier_refs.insert(ent.clone());
+            desired.extend([
+                (OFFER, SUPPLIER_REF, ent.as_str()),
+                (OFFER, "SelectedSupplierPartNumber", *sku),
+            ]);
+            ctx.post_bom_ent_refs.insert(ent.clone());
         }
         ctx.replaced_offer_chars.insert(doc.span(chars).start);
         if let Some(id) = &s.external_part_identifier {
-            desired.push((
-                PART_IDENTITY_DEFINITION_SOURCE,
-                EXTERNAL_PART_IDENTIFIER,
-                id,
-            ));
+            desired.push((PART_ID, "ExternalPartIdentifier", id));
         }
-        for alias in &s.mpn_aliases {
-            desired.push((
-                PART_IDENTITY_DEFINITION_SOURCE,
-                MANUFACTURER_PART_NUMBER_ALIAS,
-                alias,
-            ));
-        }
+        desired.extend(
+            s.mpn_aliases
+                .iter()
+                .map(|a| (PART_ID, "ManufacturerPartNumberAlias", a.as_str())),
+        );
         if let Some(dk) = &s.digi_key {
             desired.extend(
                 dk.characteristics
@@ -258,263 +245,220 @@ pub(crate) fn bom_edits(
         replace_textual_namespaces(doc, chars, BOM_NAMESPACES, &desired, edits);
     }
 
+    ctx.avl_replaced = true;
+    ctx.post_bom_ent_refs.extend(
+        avl.items
+            .iter()
+            .flat_map(|it| &it.vmpn_list)
+            .flat_map(|v| &v.vendors)
+            .map(|v| i.resolve(v.enterprise_ref).to_string()),
+    );
+    if original_avl.as_ref() != Some(&avl) {
+        let root = doc.root()?;
+        let xml = avl.to_xml(&i);
+        edits.push(match doc.child(root, "Avl") {
+            Some(node) => doc.replace(node, xml),
+            None => doc.append_inside(root, xml),
+        });
+    }
     Ok(resolved.len())
 }
 
-fn resolve_selections<'a>(
-    doc: &Doc<'_>,
+type Resolved<'a, 'd> = (&'a BomSelection, BTreeSet<&'a str>, &'d str, Node, bool);
+
+fn resolve_selections<'a, 'd>(
+    doc: &'d Doc<'_>,
     selections: &'a [BomSelection],
-) -> Result<Vec<ResolvedSelection<'a>>> {
+) -> Result<Vec<Resolved<'a, 'd>>> {
     let root = doc.root()?;
-    let boms: Vec<_> = doc
-        .children(root)
-        .into_iter()
-        .filter(|&c| doc.name(c) == "Bom")
-        .collect();
+    let boms: Vec<_> = children_named(doc, root, "Bom").collect();
     let bom = doc
         .child(root, "Content")
         .into_iter()
-        .flat_map(|c| doc.children(c))
-        .filter(|&c| doc.name(c) == "BomRef")
+        .flat_map(|c| children_named(doc, c, "BomRef"))
         .filter_map(|c| doc.attr(c, "name"))
-        .find_map(|name| {
+        .find_map(|n| {
             boms.iter()
                 .copied()
-                .find(|&b| doc.attr(b, "name") == Some(name))
+                .find(|&b| doc.attr(b, "name") == Some(n))
         })
         .or_else(|| boms.first().copied())
         .context("No BOM section")?;
 
-    let mut oem_counts: HashMap<&str, usize> = HashMap::new();
+    let (mut oem_counts, mut infos) = (HashMap::<&str, usize>::new(), Vec::new());
+    let (mut by_path, mut by_refdes) = (HashMap::new(), HashMap::new());
+    let mark = |map: &mut HashMap<&'d str, Option<usize>>, k: &'d str, idx: usize| {
+        map.entry(k)
+            .and_modify(|v| {
+                if *v != Some(idx) {
+                    *v = None;
+                }
+            })
+            .or_insert(Some(idx));
+    };
     for &b in &boms {
-        for item in doc
-            .children(b)
-            .into_iter()
-            .filter(|&c| doc.name(c) == "BomItem")
-        {
-            if let Some(oem) = doc.attr(item, "OEMDesignNumberRef") {
-                *oem_counts.entry(oem).or_default() += 1;
+        for item in children_named(doc, b, "BomItem") {
+            let Some(oem) = doc.attr(item, "OEMDesignNumberRef") else {
+                continue;
+            };
+            *oem_counts.entry(oem).or_default() += 1;
+            if b != bom {
+                continue;
             }
+            let idx = infos.len();
+            for r in children_named(doc, item, "RefDes").filter_map(|r| doc.attr(r, "name")) {
+                mark(&mut by_refdes, r, idx);
+            }
+            for t in children_named(doc, item, "Characteristics")
+                .flat_map(|c| children_named(doc, c, "Textual"))
+            {
+                if doc.attr(t, "textualCharacteristicName") == Some("Path")
+                    && let Some(p) = doc.attr(t, "textualCharacteristicValue")
+                {
+                    mark(&mut by_path, p, idx);
+                }
+            }
+            infos.push((item, oem));
         }
     }
 
-    let mut infos = Vec::new();
-    let mut by_path: HashMap<&str, Vec<usize>> = HashMap::new();
-    let mut by_refdes: HashMap<&str, Vec<usize>> = HashMap::new();
-
-    for item in doc
-        .children(bom)
-        .into_iter()
-        .filter(|&c| doc.name(c) == "BomItem")
-    {
-        let Some(oem) = doc.attr(item, "OEMDesignNumberRef") else {
-            continue;
-        };
-        let idx = infos.len();
-        let (mut prev_fl, mut seen_paths, mut seen_refs) = (None, HashSet::new(), HashSet::new());
-        for child in doc.children(item) {
-            match doc.name(child) {
-                "RefDes" => {
-                    if let Some(n) = doc.attr(child, "name")
-                        && seen_refs.insert(n)
-                    {
-                        by_refdes.entry(n).or_default().push(idx);
-                    }
-                }
-                "Characteristics" => {
-                    for t in doc
-                        .children(child)
-                        .into_iter()
-                        .filter(|&c| doc.name(c) == "Textual")
-                    {
-                        let (src, name, val) = (
-                            doc.attr(t, "definitionSource"),
-                            doc.attr(t, "textualCharacteristicName"),
-                            doc.attr(t, "textualCharacteristicValue"),
-                        );
-                        if name == Some("Path")
-                            && let Some(v) = val
-                            && seen_paths.insert(v)
-                        {
-                            by_path.entry(v).or_default().push(idx);
-                        }
-                        if prev_fl.is_none()
-                            && src == Some(DIGIKEY_AVL_DEFINITION_SOURCE)
-                            && name == Some(AVL_MOISTURE_SENSITIVITY)
-                            && let Some((msl, mpn)) = val.and_then(|v| v.split_once(':'))
-                        {
-                            prev_fl = Some((msl.into(), mpn.into()));
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        infos.push((item, oem, prev_fl));
-    }
-
-    let mut by_oem: HashMap<&str, usize> = HashMap::new();
-    let mut out: Vec<ResolvedSelection<'a>> = Vec::new();
+    let mut by_oem = HashMap::<&str, usize>::new();
+    let mut out: Vec<Resolved<'a, 'd>> = Vec::new();
     for s in selections {
-        let (idx, fallback) = match by_path
-            .get(s.path.as_str())
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
-        {
-            [idx] => (*idx, false),
-            [] => {
-                let r = s
-                    .refdes
-                    .as_deref()
-                    .with_context(|| format!("Selection path not found: {}", s.path))?;
-                match by_refdes.get(r).map(Vec::as_slice).unwrap_or(&[]) {
-                    [idx] => (*idx, true),
-                    [] => bail!(
-                        "Selection path not found and fallback RefDes not found: {} ({r})",
-                        s.path
-                    ),
-                    _ => bail!("Selection fallback RefDes is ambiguous: {r}"),
-                }
-            }
-            _ => bail!("Selection path is ambiguous: {}", s.path),
+        let (idx, fallback) = match by_path.get(s.path.as_str()) {
+            Some(&Some(i)) => (i, false),
+            Some(None) => bail!("Selection path is ambiguous: {}", s.path),
+            None => match s.refdes.as_deref().map(|r| (r, by_refdes.get(r))) {
+                Some((_, Some(&Some(i)))) => (i, true),
+                Some((r, Some(None))) => bail!("Selection fallback RefDes is ambiguous: {r}"),
+                Some((r, None)) => bail!(
+                    "Selection path not found and fallback RefDes not found: {} ({r})",
+                    s.path
+                ),
+                None => bail!("Selection path not found: {}", s.path),
+            },
         };
-        let (item, oem, ref prev_fl) = infos[idx];
+        let (item, oem) = infos[idx];
         ensure!(
-            oem_counts.get(oem).copied().unwrap_or(0) == 1,
+            oem_counts[oem] == 1,
             "BomItem OEMDesignNumberRef={oem} is duplicated"
         );
         let spec_refs: BTreeSet<&'a str> = s.spec_refs.iter().map(String::as_str).collect();
         if let Some(&i) = by_oem.get(oem) {
+            let norm = |x: &BomSelection| BomSelection {
+                path: String::new(),
+                refdes: None,
+                spec_refs: Vec::new(),
+                ..x.clone()
+            };
             ensure!(
-                out[i].selection.metadata_key() == s.metadata_key(),
+                norm(out[i].0) == norm(s),
                 "Selections for paths {} and {} resolve to OEM {oem} but have differing metadata",
-                out[i].selection.path,
+                out[i].0.path,
                 s.path
             );
-            out[i].used_refdes_fallback |= fallback;
-            out[i].spec_refs.extend(spec_refs);
+            out[i].4 |= fallback;
+            out[i].1.extend(spec_refs);
         } else {
             by_oem.insert(oem, out.len());
-            out.push(ResolvedSelection {
-                selection: s,
-                spec_refs,
-                oem_design_number: oem.into(),
-                item,
-                used_refdes_fallback: fallback,
-                previous_digikey_floor_life: prev_fl.clone(),
-            });
+            out.push((s, spec_refs, oem, item, fallback));
         }
     }
     Ok(out)
 }
 
-fn apply_avl_selection(
-    avl: &mut ipc2581::types::Avl,
-    interner: &mut ipc2581::Interner,
+fn apply_avl(
+    avl: &mut Avl,
+    i: &mut ipc2581::Interner,
     mfr_id: &str,
-    resolved: &ResolvedSelection<'_>,
+    s: &BomSelection,
+    oem: &str,
+    prev_fl: Option<(&str, &str)>,
 ) -> Result<()> {
-    let s = resolved.selection;
-    let item = match avl
+    let idx = avl
         .items
-        .iter_mut()
-        .find(|i| interner.resolve(i.oem_design_number) == resolved.oem_design_number)
-    {
-        Some(item) => item,
-        None => {
-            avl.items.push(ipc2581::types::AvlItem {
-                oem_design_number: interner.intern(&resolved.oem_design_number),
+        .iter()
+        .position(|it| i.resolve(it.oem_design_number) == oem)
+        .unwrap_or_else(|| {
+            avl.items.push(AvlItem {
+                oem_design_number: i.intern(oem),
                 vmpn_list: Vec::new(),
                 spec_refs: Vec::new(),
             });
-            avl.items.last_mut().expect("appended")
-        }
-    };
+            avl.items.len() - 1
+        });
+    let item = &mut avl.items[idx];
 
     for vmpn in &mut item.vmpn_list {
-        if vmpn.chosen == Some(true)
-            && let Some((value, name)) = &resolved.previous_digikey_floor_life
-            && let Some(mpn) = vmpn
-                .mpns
-                .iter_mut()
-                .find(|m| interner.resolve(m.name) == name.as_str())
-            && mpn.moisture_sensitivity.map(MoistureSensitivity::as_str) == Some(value.as_str())
-        {
-            mpn.moisture_sensitivity = None;
-        }
-        for mpn in &mut vmpn.mpns {
-            if let Some(prev) = mpn
+        let legacy = vmpn.chosen.filter(|&c| c).and(prev_fl);
+        for m in &mut vmpn.mpns {
+            let cur = m.moisture_sensitivity.map(MoistureSensitivity::as_str);
+            if legacy.is_some_and(|(v, n)| i.resolve(m.name) == n && cur == Some(v)) {
+                m.moisture_sensitivity = None;
+            }
+            if let Some(prev) = m
                 .other
-                .and_then(|o| interner.resolve(o).strip_prefix(DIGIKEY_FLOOR_LIFE_PREFIX))
+                .and_then(|o| i.resolve(o).strip_prefix(DIGIKEY_FLOOR_LIFE_PREFIX))
             {
-                if mpn.moisture_sensitivity.map(MoistureSensitivity::as_str) == Some(prev) {
-                    mpn.moisture_sensitivity = None;
+                if cur == Some(prev) {
+                    m.moisture_sensitivity = None;
                 }
-                mpn.other = None;
+                m.other = None;
             }
         }
         vmpn.chosen = None;
     }
 
-    let pos = item.vmpn_list.iter().position(|v| {
-        v.mpns.iter().any(|m| interner.resolve(m.name) == s.mpn)
-            && v.vendors
-                .iter()
-                .any(|v| interner.resolve(v.enterprise_ref) == mfr_id)
-    });
-    let selected = match pos {
-        Some(i) => &mut item.vmpn_list[i],
-        None => {
-            item.vmpn_list.push(ipc2581::types::AvlVmpn {
+    let pos = item
+        .vmpn_list
+        .iter()
+        .position(|v| {
+            v.mpns.iter().any(|m| i.resolve(m.name) == s.mpn)
+                && v.vendors
+                    .iter()
+                    .any(|v| i.resolve(v.enterprise_ref) == mfr_id)
+        })
+        .unwrap_or_else(|| {
+            item.vmpn_list.push(AvlVmpn {
                 evpl_vendor: None,
                 evpl_mpn: None,
                 qualified: Some(true),
                 chosen: Some(true),
-                mpns: vec![ipc2581::types::AvlMpn {
-                    name: interner.intern(&s.mpn),
+                mpns: vec![AvlMpn {
+                    name: i.intern(&s.mpn),
                     rank: None,
                     cost: None,
                     moisture_sensitivity: None,
                     availability: None,
                     other: None,
                 }],
-                vendors: vec![ipc2581::types::AvlVendor {
-                    enterprise_ref: interner.intern(mfr_id),
+                vendors: vec![AvlVendor {
+                    enterprise_ref: i.intern(mfr_id),
                 }],
             });
-            item.vmpn_list.last_mut().expect("appended")
-        }
-    };
-
+            item.vmpn_list.len() - 1
+        });
+    let selected = &mut item.vmpn_list[pos];
     selected.qualified = Some(true);
     selected.chosen = Some(true);
-    selected.evpl_vendor = s
-        .external_part_library
-        .as_deref()
-        .map(|v| interner.intern(v));
-    selected.evpl_mpn = s
-        .external_part_library_mpn
-        .as_deref()
-        .map(|v| interner.intern(v));
+    selected.evpl_vendor = s.external_part_library.as_deref().map(|v| i.intern(v));
+    selected.evpl_mpn = s.external_part_library_mpn.as_deref().map(|v| i.intern(v));
 
     if let Some(msl) = s
         .digi_key
         .as_ref()
         .and_then(|dk| dk.moisture_sensitivity.as_deref())
     {
-        let floor_life = MoistureSensitivity::from_ipc(msl)?;
-        if let Some(mpn) = selected
+        let fl = MoistureSensitivity::from_ipc(msl)?;
+        if let Some(m) = selected
             .mpns
             .iter_mut()
-            .find(|m| interner.resolve(m.name) == s.mpn)
-            && mpn.moisture_sensitivity.is_none()
-            && mpn.other.is_none()
+            .find(|m| i.resolve(m.name) == s.mpn)
+            && m.moisture_sensitivity.is_none()
+            && m.other.is_none()
         {
-            mpn.moisture_sensitivity = Some(floor_life);
-            mpn.other = Some(interner.intern(&format!(
-                "{DIGIKEY_FLOOR_LIFE_PREFIX}{}",
-                floor_life.as_str()
-            )));
+            m.moisture_sensitivity = Some(fl);
+            m.other = Some(i.intern(&format!("{DIGIKEY_FLOOR_LIFE_PREFIX}{}", fl.as_str())));
         }
     }
     Ok(())

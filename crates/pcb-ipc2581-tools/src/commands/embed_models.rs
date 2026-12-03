@@ -32,6 +32,8 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::utils::history::{prefixed, tag_prefix};
+
 /// Prefix shared by embedded model payload attributes on `<Step>` and model
 /// placement reference attributes on `<Component>`.
 pub const MODEL_ATTRIBUTE_PREFIX: &str = "diode.model.";
@@ -333,7 +335,7 @@ fn replace_model_attrs(
         deleted = true;
     }
     if !desired.is_empty() {
-        let tag = attr_tag(doc, parent);
+        let tag = prefixed(tag_prefix(doc.source(parent)), "NonstandardAttribute");
         let indent = anchor.and_then(|a| leading_indent(ipc_xml, doc.span(a).start));
         let mut attrs = String::new();
         for (name, value) in desired {
@@ -487,19 +489,6 @@ fn insert_first(doc: &Doc<'_>, parent: Node, anchor: Option<Node>, text: String)
     match anchor {
         Some(a) => doc.insert_before(a, text),
         None => doc.append_inside(parent, text),
-    }
-}
-
-fn attr_tag(doc: &Doc<'_>, node: Node) -> Cow<'static, str> {
-    let prefix = doc.source(node).strip_prefix('<').and_then(|raw| {
-        let end = raw
-            .bytes()
-            .position(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/'))?;
-        raw[..end].split_once(':').map(|(p, _)| p)
-    });
-    match prefix {
-        Some(p) => Cow::Owned(format!("{p}:NonstandardAttribute")),
-        None => Cow::Borrowed("NonstandardAttribute"),
     }
 }
 

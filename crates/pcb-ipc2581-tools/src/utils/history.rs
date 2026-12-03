@@ -54,38 +54,7 @@ pub fn file_revision_edits(doc: &Doc, comment: &str) -> Result<Vec<Edit>> {
     revision_edits(doc, comment, &person_ref, false, &[], edits)
 }
 
-/// [`file_revision_edits`] attributed to the existing Person `person_ref`,
-/// also setting the HistoryRecord attributes `attrs`. A history this creates
-/// records the change as a ChangeRec too, so it keeps its author.
-pub fn file_revision_edits_by(
-    doc: &Doc,
-    comment: &str,
-    person_ref: &str,
-    attrs: &[(&str, &str)],
-) -> Result<Vec<Edit>> {
-    revision_edits(doc, comment, person_ref, true, attrs, Vec::new())
-}
-
-/// Low-level variant for hydrate, where the caller already resolved `person_ref`
-/// (and queued any `LogisticHeader` edits in its shared registry).
-pub(crate) fn revision_edits_with(
-    doc: &Doc,
-    comment: &str,
-    person_ref: &str,
-    attribute_new_history: bool,
-    attrs: &[(&str, &str)],
-) -> Result<Vec<Edit>> {
-    revision_edits(
-        doc,
-        comment,
-        person_ref,
-        attribute_new_history,
-        attrs,
-        Vec::new(),
-    )
-}
-
-fn revision_edits(
+pub(crate) fn revision_edits(
     doc: &Doc,
     comment: &str,
     person_ref: &str,
@@ -98,41 +67,13 @@ fn revision_edits(
     let root = doc.root()?;
 
     let edits = match doc.child(root, "HistoryRecord") {
-        // A childless record is expanded in place, keeping its attributes and prefix.
-        Some(record) if doc.source(record).ends_with("/>") => {
-            let prefix = tag_prefix(doc.source(record));
-            let mut updates: Vec<(&str, String)> = vec![("number", "1".into())];
-            if doc.attr(record, "lastChange").is_some() {
-                updates.push(("lastChange", now.clone()));
-            }
-            if doc.attr(record, "software").is_some() {
-                updates.push(("software", "pcb".into()));
-            }
-            merge_attr_updates(&mut updates, attrs);
-            for (k, v) in &updates {
-                edits.push(doc.set_attr(record, k, v));
-            }
-            let mut children = XmlWriter::new();
-            write_file_revision(&mut children, prefix, 1, comment);
-            if let Some(author) = author {
-                write_change_record(&mut children, prefix, &now, author, "pcb", comment);
-            }
-            edits.push(doc.append_inside(record, children.into_string()));
-            edits
-        }
         Some(record) => {
-            let file_revisions = doc
-                .children(record)
-                .into_iter()
-                .filter(|&child| doc.name(child) == "FileRevision")
-                .collect::<Vec<_>>();
-            if file_revisions.is_empty() {
-                bail!("HistoryRecord has no FileRevision");
-            }
-
             let prefix = tag_prefix(doc.source(record));
+            let empty = doc.source(record).ends_with("/>");
             let mut updates: Vec<(&str, String)> = Vec::new();
-            if let Some(num) = doc.attr(record, "number") {
+            if empty {
+                updates.push(("number", "1".into()));
+            } else if let Some(num) = doc.attr(record, "number") {
                 updates.push(("number", next_history_number(num)?));
             }
             if doc.attr(record, "lastChange").is_some() {
@@ -142,33 +83,34 @@ fn revision_edits(
                 updates.push(("software", "pcb".into()));
             }
             merge_attr_updates(&mut updates, attrs);
-            for (k, v) in &updates {
-                edits.push(doc.set_attr(record, k, v));
-            }
+            edits.extend(updates.iter().map(|(k, v)| doc.set_attr(record, k, v)));
 
-            let mut changes = XmlWriter::new();
-            let legacy_datetime = doc.attr(record, "lastChange").unwrap_or(&now);
-            for revision in file_revisions.iter().skip(1) {
-                let package = doc.child(*revision, "SoftwarePackage");
-                let application = package
-                    .and_then(|package| doc.attr(package, "name"))
-                    .unwrap_or("pcb");
-                let change = legacy_revision_change(doc, *revision, package);
-                write_change_record(
-                    &mut changes,
-                    prefix,
-                    legacy_datetime,
-                    person_ref,
-                    application,
-                    &change,
-                );
+            let mut body = XmlWriter::new();
+            if empty {
+                write_file_revision(&mut body, prefix, 1, comment);
+                if let Some(author) = author {
+                    write_change_record(&mut body, prefix, &now, author, "pcb", comment);
+                }
+            } else {
+                let revs: Vec<_> = doc
+                    .children(record)
+                    .into_iter()
+                    .filter(|&c| doc.name(c) == "FileRevision")
+                    .collect();
+                if revs.is_empty() {
+                    bail!("HistoryRecord has no FileRevision");
+                }
+                let legacy_dt = doc.attr(record, "lastChange").unwrap_or(&now);
+                for &rev in &revs[1..] {
+                    let pkg = doc.child(rev, "SoftwarePackage");
+                    let app = pkg.and_then(|p| doc.attr(p, "name")).unwrap_or("pcb");
+                    let change = legacy_revision_change(doc, rev, pkg);
+                    write_change_record(&mut body, prefix, legacy_dt, person_ref, app, &change);
+                    edits.push(doc.delete(rev));
+                }
+                write_change_record(&mut body, prefix, &now, person_ref, "pcb", comment);
             }
-            write_change_record(&mut changes, prefix, &now, person_ref, "pcb", comment);
-
-            for revision in file_revisions.iter().skip(1) {
-                edits.push(doc.delete(*revision));
-            }
-            edits.push(doc.append_inside(record, changes.into_string()));
+            edits.push(doc.append_inside(record, body.into_string()));
             edits
         }
         None => {
