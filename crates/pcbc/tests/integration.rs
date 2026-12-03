@@ -8,7 +8,6 @@ mod dfm;
 mod electrical_checks;
 mod fix;
 mod gerber;
-mod gltf;
 mod import;
 mod info;
 mod inspect;

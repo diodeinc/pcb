@@ -2,6 +2,7 @@ use std::path::Path;
 use std::process::Command;
 
 use base64::Engine;
+use serde_json::Value;
 
 const HEAD: &str = r#"(kicad_pcb (version 20241229) (generator "pcbnew")
   (general (thickness 1.6))
@@ -46,10 +47,7 @@ fn export_ok(board: &Path, output: &Path, flags: &[&str]) -> String {
     String::from_utf8_lossy(&result.stderr).into_owned()
 }
 
-/// A board with an outline, silkscreen text, one footprint whose model is
-/// embedded (itself an export of a 2x2 mm board) and one DNP footprint
-/// whose model is not on disk.
-fn write_board(dir: &Path) -> std::path::PathBuf {
+fn donor_step(dir: &Path) -> Vec<u8> {
     let donor_board = dir.join("donor.kicad_pcb");
     std::fs::write(
         &donor_board,
@@ -58,7 +56,14 @@ fn write_board(dir: &Path) -> std::path::PathBuf {
     .unwrap();
     let donor = dir.join("donor.step");
     export_ok(&donor_board, &donor, &[]);
-    let donor = std::fs::read(&donor).unwrap();
+    std::fs::read(&donor).unwrap()
+}
+
+/// A board with an outline, silkscreen text, one footprint whose model is
+/// embedded (itself an export of a 2x2 mm board) and one DNP footprint
+/// whose model is not on disk.
+fn write_board(dir: &Path) -> std::path::PathBuf {
+    let donor = donor_step(dir);
 
     let board = dir.join("board.kicad_pcb");
     std::fs::write(
@@ -272,4 +277,90 @@ fn gltf_export_honours_model_cache_flags_and_env() {
             .status
             .success()
     );
+}
+
+fn glb_json(bytes: &[u8]) -> Value {
+    assert_eq!(&bytes[0..4], b"glTF", "output is not a GLB");
+    let json_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    serde_json::from_slice(&bytes[20..20 + json_len]).unwrap()
+}
+
+#[test]
+fn gltf_export_accepts_standalone_kicad_mod_and_legacy_module() {
+    let dir = tempfile::tempdir().unwrap();
+    let fp = dir.path().join("part.kicad_mod");
+    std::fs::write(
+        &fp,
+        format!(
+            r#"(footprint "Lib:Part_SMD"
+  (version 20260206)
+  (layer "F.Cu")
+  (property "Reference" "REF**" (at 0 -2) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+  (attr smd)
+  (pad "1" smd rect (at -1 0) (size 0.8 1.2) (layers "F.Cu" "F.Mask" "F.Paste"))
+  (pad "2" smd rect (at 1 0) (size 0.8 1.2) (layers "F.Cu" "F.Mask" "F.Paste"))
+  {}
+  (model "kicad-embed://part.step" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))
+)"#,
+            embed("part.step", &donor_step(dir.path()))
+        ),
+    )
+    .unwrap();
+
+    // Default output path is `<stem>.glb` beside the `.kicad_mod`, with no body.
+    let cov = dir.path().join("coverage.json");
+    let first = Command::new(env!("CARGO_BIN_EXE_pcbc"))
+        .args(["gltf", "export"])
+        .arg(&fp)
+        .args(["--coverage", cov.to_str().unwrap(), "--require-complete"])
+        .output()
+        .unwrap();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&first.stderr).contains("warning:"));
+    let doc = glb_json(&std::fs::read(dir.path().join("part.glb")).unwrap());
+    assert_eq!(doc["nodes"][0]["extras"]["pcb"]["complete"], true);
+    assert_eq!(
+        doc["nodes"][0]["extras"]["pcb"]["board"]["syntheticOutline"],
+        false
+    );
+    let cov_json: Value = serde_json::from_slice(&std::fs::read(&cov).unwrap()).unwrap();
+    assert_eq!(cov_json["complete"], true);
+    assert_eq!(cov_json["models"][0]["status"], "rendered");
+
+    // Legacy `(module ...)` with an unembedded model honours `--proxy-missing-models`
+    // and fails `--require-complete` while still writing the GLB.
+    let legacy = dir.path().join("legacy.kicad_mod");
+    std::fs::write(
+        &legacy,
+        r#"(module Lib:Legacy_THT (layer F.Cu)
+  (fp_text reference "J1" (at 0 -2) (layer F.SilkS) (effects (font (size 1 1) (thickness 0.15))))
+  (pad 1 thru_hole circle (at -1.27 0) (size 1.7 1.7) (drill 1.0) (layers *.Cu *.Mask))
+  (pad 2 thru_hole circle (at 1.27 0) (size 1.7 1.7) (drill 1.0) (layers *.Cu *.Mask))
+  (model "${KISYS3DMOD}/Header.step" (at (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))
+)"#,
+    )
+    .unwrap();
+    let legacy_out = dir.path().join("legacy.glb");
+    let legacy_doc = glb_json(&gltf_ok(
+        &legacy,
+        &legacy_out,
+        &["--proxy-missing-models"],
+        None,
+    ));
+    let pcb = &legacy_doc["nodes"][0]["extras"]["pcb"];
+    assert_eq!(pcb["complete"], false);
+    assert_eq!(pcb["footprints"][0]["mount"], "through_hole");
+    assert_eq!(pcb["footprints"][0]["proxy"], true);
+
+    let req_out = dir.path().join("legacy_req.glb");
+    assert!(
+        !gltf_export(&legacy, &req_out, &["--require-complete"], None)
+            .status
+            .success()
+    );
+    assert!(req_out.exists());
 }

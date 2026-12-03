@@ -630,7 +630,6 @@ impl<'a> Board<'a> {
             Some(root @ ("footprint" | "module")) => {
                 board.standalone_footprint = true;
                 board.copper_layers = vec!["F.Cu", "B.Cu"];
-                scratch.at_origin = true;
                 scratch.legacy = root == "module";
                 board.parse_footprint(&mut p, &mut scratch)?;
                 if !p.at_end() {
@@ -894,7 +893,7 @@ impl<'a> Board<'a> {
 
         while let Some(name) = p.open()? {
             match name {
-                "version" if scratch.at_origin => {
+                "version" if self.standalone_footprint => {
                     self.version = p.atom()?.and_then(|v| v.parse().ok()).unwrap_or(0);
                     p.skip()?;
                 }
@@ -1037,7 +1036,7 @@ impl<'a> Board<'a> {
         if scratch.legacy && fp.mount == Mount::Unspecified && !virtual_attr {
             fp.mount = Mount::ThroughHole;
         }
-        if scratch.at_origin {
+        if self.standalone_footprint {
             fp.at = Vec2::ZERO;
         }
         let place = |local: Vec2| fp.at + rotate_kicad(local, fp.rotation);
@@ -1476,8 +1475,6 @@ impl<'a> Board<'a> {
 struct FootprintScratch<'a> {
     copper: bool,
     graphics: bool,
-    /// Ignore the footprint's `(at)`, keeping its rotation.
-    at_origin: bool,
     /// Legacy KiCad 5 `(module ...)` footprint.
     legacy: bool,
     holes: Vec<Hole<'a>>,
@@ -1868,22 +1865,49 @@ fn copper_layer_mask(name: &str, copper_layers: &[&str]) -> u64 {
 
 /// Convert a KiCad 5 `(start center) (end arc_start) (angle sweep_deg)` arc
 /// into the three-point `(start, mid, end)` form used by KiCad 6+.
-fn legacy_arc(
-    start: Vec2,
-    mid: Vec2,
-    has_mid: bool,
-    end: Vec2,
-    angle: Option<f64>,
-) -> (Vec2, Vec2, Vec2) {
-    if !has_mid && let Some(sweep) = angle {
-        let r = end - start;
-        (
-            end,
-            start + rotate_kicad(r, -sweep * 0.5),
-            start + rotate_kicad(r, -sweep),
-        )
+fn legacy_arc(start: Vec2, mid: Option<Vec2>, end: Vec2, angle: Option<f64>) -> (Vec2, Vec2, Vec2) {
+    match (mid, angle) {
+        (None, Some(sweep)) => {
+            let r = end - start;
+            (
+                end,
+                start + rotate_kicad(r, -sweep * 0.5),
+                start + rotate_kicad(r, -sweep),
+            )
+        }
+        (mid, _) => (start, mid.unwrap_or(Vec2::ZERO), end),
+    }
+}
+
+/// Apply polygon and KiCad 5 default fill/stroke rules when `(fill ...)` is omitted.
+fn resolve_fill_width(kind: &str, filled: Option<bool>, width: f64, legacy: bool) -> (bool, f64) {
+    let filled = filled
+        .unwrap_or(kind == "poly" || (legacy && width == 0.0 && matches!(kind, "rect" | "circle")));
+    let width = if legacy && width <= 0.0 && !filled {
+        0.1
     } else {
-        (start, mid, end)
+        width
+    };
+    (filled, width)
+}
+
+/// Advance to the next child list, absorbing both bare `hide` and `(hide [yes|no])`.
+fn next_or_hide<'a>(p: &mut Parser<'a>, hidden: &mut bool) -> Result<Option<&'a str>, Error> {
+    loop {
+        while let Some(flag) = p.atom()? {
+            if flag == "hide" {
+                *hidden = true;
+            }
+        }
+        let Some(field) = p.open()? else {
+            return Ok(None);
+        };
+        if field == "hide" {
+            *hidden = p.atom()? != Some("no");
+            p.skip()?;
+            continue;
+        }
+        return Ok(Some(field));
     }
 }
 
@@ -1895,8 +1919,7 @@ fn parse_primitives(
 ) -> Result<(), Error> {
     while let Some(kind) = p.open()? {
         let mut start = Vec2::ZERO;
-        let mut mid = Vec2::ZERO;
-        let mut has_mid = false;
+        let mut mid = None;
         let mut end = Vec2::ZERO;
         let mut center = Vec2::ZERO;
         let mut angle = None;
@@ -1906,10 +1929,7 @@ fn parse_primitives(
         while let Some(field) = p.open()? {
             match field {
                 "start" => start = p.xy("start")?,
-                "mid" => {
-                    mid = p.xy("mid")?;
-                    has_mid = true;
-                }
+                "mid" => mid = Some(p.xy("mid")?),
                 "end" => end = p.xy("end")?,
                 "center" => center = p.xy("center")?,
                 "angle" => angle = Some(p.f64("angle")?),
@@ -1930,12 +1950,7 @@ fn parse_primitives(
             p.skip()?;
         }
         let form = kind.strip_prefix("gr_").unwrap_or("");
-        let filled = filled.unwrap_or(
-            form == "poly" || (legacy && width == 0.0 && matches!(form, "rect" | "circle")),
-        );
-        if legacy && width <= 0.0 && !filled {
-            width = 0.1;
-        }
+        let (filled, width) = resolve_fill_width(form, filled, width, legacy);
         match kind {
             "gr_line" => out.push(Primitive::Line {
                 a: start,
@@ -1943,7 +1958,7 @@ fn parse_primitives(
                 width,
             }),
             "gr_arc" => {
-                let (a, mid, b) = legacy_arc(start, mid, has_mid, end, angle);
+                let (a, mid, b) = legacy_arc(start, mid, end, angle);
                 out.push(Primitive::Arc { a, mid, b, width });
             }
             "gr_circle" => out.push(Primitive::Circle {
@@ -2098,14 +2113,10 @@ fn grow_extent(extent: &mut Option<(Vec2, Vec2)>, pad: &Pad, footprint_rotation:
 }
 
 fn parse_model<'a>(p: &mut Parser<'a>) -> Result<Option<ModelRef<'a>>, Error> {
-    let Some(name) = p.atom()? else {
+    let Some(name) = p.atom()?.filter(|n| !n.is_empty()) else {
         p.skip()?;
         return Ok(None);
     };
-    if name.is_empty() {
-        p.skip()?;
-        return Ok(None);
-    }
     let mut model = ModelRef {
         name,
         hidden: false,
@@ -2113,18 +2124,8 @@ fn parse_model<'a>(p: &mut Parser<'a>) -> Result<Option<ModelRef<'a>>, Error> {
         rotate: Vec3::ZERO,
         scale: Vec3::ONE,
     };
-    let mut hidden = false;
-    loop {
-        while let Some(flag) = p.atom()? {
-            if flag == "hide" {
-                hidden = true;
-            }
-        }
-        let Some(field) = p.open()? else {
-            break;
-        };
+    while let Some(field) = next_or_hide(p, &mut model.hidden)? {
         match field {
-            "hide" => hidden = p.atom()? != Some("no"),
             "offset" | "at" | "scale" | "rotate" => {
                 while let Some(inner) = p.open()? {
                     if inner == "xyz" {
@@ -2148,7 +2149,6 @@ fn parse_model<'a>(p: &mut Parser<'a>) -> Result<Option<ModelRef<'a>>, Error> {
         }
         p.skip()?;
     }
-    model.hidden = hidden;
     Ok(Some(model))
 }
 
@@ -2174,8 +2174,7 @@ fn parse_graphic<'a>(
         _ => return p.skip(),
     }
     let mut start = Vec2::ZERO;
-    let mut mid = Vec2::ZERO;
-    let mut has_mid = false;
+    let mut mid = None;
     let mut end = Vec2::ZERO;
     let mut center = Vec2::ZERO;
     let mut angle = None;
@@ -2189,10 +2188,7 @@ fn parse_graphic<'a>(
     while let Some(field) = p.open()? {
         match field {
             "start" => start = p.xy("start")?,
-            "mid" => {
-                mid = p.xy("mid")?;
-                has_mid = true;
-            }
+            "mid" => mid = Some(p.xy("mid")?),
             "end" => end = p.xy("end")?,
             "center" => center = p.xy("center")?,
             "angle" => angle = Some(p.f64("angle")?),
@@ -2216,17 +2212,14 @@ fn parse_graphic<'a>(
         }
         p.skip()?;
     }
-    let filled = filled.unwrap_or(
-        (kind == "poly" && !on_edge)
-            || (legacy && width == 0.0 && matches!(kind, "rect" | "circle")),
-    );
-    if legacy && width <= 0.0 && !filled {
-        width = 0.1;
-    }
-    let (arc_start, arc_mid, arc_end) = if kind == "arc" {
-        legacy_arc(start, mid, has_mid, end, angle)
+    let (filled, width) = resolve_fill_width(kind, filled, width, legacy);
+    let arc_mid = if kind == "arc" {
+        let (a, m, b) = legacy_arc(start, mid, end, angle);
+        start = a;
+        end = b;
+        m
     } else {
-        (start, mid, end)
+        Vec2::ZERO
     };
     if let (Some(layer), Some((shapes, points))) = (tech, shapes.as_mut()) {
         let polygon = |points: &mut Vec<Vec2>, corners: &[Vec2], closed: bool| {
@@ -2240,9 +2233,9 @@ fn parse_graphic<'a>(
         let shape = match kind {
             "line" => ShapeKind::Line { a: start, b: end },
             "arc" => ShapeKind::Arc {
-                a: arc_start,
+                a: start,
                 mid: arc_mid,
-                b: arc_end,
+                b: end,
             },
             "circle" => ShapeKind::Circle { center, end },
             "rect" => polygon(points, &rounded_rect_points(start, end, radius), true),
@@ -2274,9 +2267,9 @@ fn parse_graphic<'a>(
     match kind {
         "line" => out.push(RawEdge::Line { a: start, b: end }),
         "arc" => out.push(RawEdge::Arc {
-            a: arc_start,
+            a: start,
             mid: arc_mid,
-            b: arc_end,
+            b: end,
         }),
         "circle" => out.push(RawEdge::Circle {
             center,
@@ -2313,15 +2306,7 @@ fn parse_text<'a>(
     let mut knockout = false;
     let mut keep_upright = in_footprint;
     let mut style = default_style(0, 0);
-    loop {
-        while let Some(flag) = p.atom()? {
-            if flag == "hide" {
-                hidden = true;
-            }
-        }
-        let Some(field) = p.open()? else {
-            break;
-        };
+    while let Some(field) = next_or_hide(p, &mut hidden)? {
         match field {
             "at" => {
                 at = p.xy("text at")?;
@@ -2342,7 +2327,6 @@ fn parse_text<'a>(
                 layer = p.atom()?.and_then(Tech::from_layer);
                 knockout = p.atom()? == Some("knockout");
             }
-            "hide" => hidden = p.atom()? != Some("no"),
             "unlocked" => keep_upright = p.atom()? == Some("no"),
             "effects" => {
                 hidden |= parse_effects(p, &mut style)?;
@@ -2404,15 +2388,7 @@ fn default_style(halign: i8, valign: i8) -> crate::font::TextStyle {
 fn parse_effects(p: &mut Parser<'_>, style: &mut crate::font::TextStyle) -> Result<bool, Error> {
     let mut hidden = false;
     (style.halign, style.valign, style.mirror) = (0, 0, false);
-    loop {
-        while let Some(flag) = p.atom()? {
-            if flag == "hide" {
-                hidden = true;
-            }
-        }
-        let Some(effect) = p.open()? else {
-            break;
-        };
+    while let Some(effect) = next_or_hide(p, &mut hidden)? {
         match effect {
             "font" => {
                 loop {
@@ -2455,7 +2431,6 @@ fn parse_effects(p: &mut Parser<'_>, style: &mut crate::font::TextStyle) -> Resu
                     }
                 }
             }
-            "hide" => hidden = p.atom()? != Some("no"),
             _ => {}
         }
         p.skip()?;
@@ -2503,15 +2478,7 @@ fn parse_text_box<'a>(
     let mut knockout = false;
     let mut width = 0.0;
     let mut style = default_style(-1, 0);
-    loop {
-        while let Some(flag) = p.atom()? {
-            if flag == "hide" {
-                hidden = true;
-            }
-        }
-        let Some(field) = p.open()? else {
-            break;
-        };
+    while let Some(field) = next_or_hide(p, &mut hidden)? {
         match field {
             "start" => start = p.xy("start")?,
             "end" => end = p.xy("end")?,
@@ -2528,7 +2495,6 @@ fn parse_text_box<'a>(
             "layer" => layer = p.atom()?.and_then(Tech::from_layer),
             "border" => border = p.atom()? != Some("no"),
             "knockout" => knockout = p.atom()? != Some("no"),
-            "hide" => hidden = p.atom()? != Some("no"),
             "stroke" => {
                 width = parse_stroke(p)?.0;
                 continue;

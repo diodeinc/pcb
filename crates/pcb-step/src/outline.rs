@@ -359,7 +359,13 @@ pub(crate) fn outline_solids(
     variables: &[(String, String)],
     warnings: &mut Vec<String>,
 ) -> Result<(Vec<Solid>, bool), Error> {
-    match board_solids(board, frame) {
+    // Standalone footprints carry board cutouts on Edge.Cuts, not an outer board outline.
+    let result = if board.is_standalone_footprint() {
+        Err(Error::Outline("board has no Edge.Cuts outline"))
+    } else {
+        board_solids(board, frame)
+    };
+    match result {
         Err(err @ (Error::Outline(_) | Error::OpenOutline(_)))
             if policy == OutlinePolicy::Synthesize =>
         {

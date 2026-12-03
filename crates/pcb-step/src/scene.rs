@@ -217,6 +217,7 @@ impl Scene {
             (solids, synthetic_outline) =
                 outline_solids(board, frame, options.outline, &fonts, &variables, warnings)?;
         }
+        let edge = (!solids.is_empty()).then(|| faces::BoardEdge::new(&solids));
         if options.board_body && !solids.is_empty() {
             layers.push(body(
                 board,
@@ -228,14 +229,12 @@ impl Scene {
             ));
         }
         if copper_options.any() {
-            let edge =
-                (options.visual && !solids.is_empty()).then(|| faces::BoardEdge::new(&solids));
             let copper = copper::build(
                 board,
                 frame,
                 &physical,
                 copper_options,
-                edge.as_ref(),
+                edge.as_ref().filter(|_| options.visual),
                 warnings,
             );
             let copper_rgb = [0.7, 0.61, 0.0];
@@ -305,7 +304,6 @@ impl Scene {
         }
         let need_mask = options.soldermask && !solids.is_empty();
         if options.silkscreen || need_mask {
-            let edge = (!solids.is_empty()).then(|| faces::BoardEdge::new(&solids));
             let tech_layers = faces::build(
                 board,
                 frame,

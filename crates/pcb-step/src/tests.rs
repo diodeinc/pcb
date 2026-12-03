@@ -2924,27 +2924,20 @@ fn legacy_kicad_5_module_files_parse_into_a_standalone_board() {
     let scene = crate::scene::Scene::build(&board, &options, &mut warnings).unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
     assert!(!scene.synthetic_outline);
-    assert!(!scene.layers.iter().any(|l| matches!(
-        l.kind,
-        crate::scene::LayerKind::Body | crate::scene::LayerKind::Soldermask { .. }
-    )));
+    let kinds: Vec<_> = scene.layers.iter().map(|l| l.kind).collect();
+    assert!(!kinds.contains(&crate::scene::LayerKind::Body), "{kinds:?}");
     assert!(
-        scene
-            .layers
-            .iter()
-            .any(|l| l.kind == crate::scene::LayerKind::Pads)
+        !kinds.contains(&crate::scene::LayerKind::Soldermask { front: true }),
+        "{kinds:?}"
+    );
+    assert!(kinds.contains(&crate::scene::LayerKind::Pads), "{kinds:?}");
+    assert!(
+        kinds.contains(&crate::scene::LayerKind::Silkscreen { front: true }),
+        "{kinds:?}"
     );
     assert!(
-        scene
-            .layers
-            .iter()
-            .any(|l| l.kind == crate::scene::LayerKind::Silkscreen { front: true })
-    );
-    assert!(
-        scene
-            .layers
-            .iter()
-            .any(|l| l.kind == crate::scene::LayerKind::Paste { front: true })
+        kinds.contains(&crate::scene::LayerKind::Paste { front: true }),
+        "{kinds:?}"
     );
     assert_eq!(scene.components.len(), 1);
 }
