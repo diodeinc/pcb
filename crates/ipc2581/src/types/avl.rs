@@ -2,7 +2,7 @@ use crate::{Interner, Symbol};
 use uppsala::XmlWriter;
 
 /// AVL (Approved Vendor List) section
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Avl {
     pub name: Symbol,
     pub header: Option<AvlHeader>,
@@ -30,7 +30,7 @@ impl Avl {
 }
 
 /// AVL header metadata
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AvlHeader {
     pub title: Symbol,
     pub source: Symbol,
@@ -62,7 +62,7 @@ impl AvlHeader {
 }
 
 /// AVL item representing sourcing options for a single part
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AvlItem {
     /// References OEMDesignNumber from BOM
     pub oem_design_number: Symbol,
@@ -89,7 +89,7 @@ impl AvlItem {
 }
 
 /// Vendor/Manufacturer/Part Number combination (one sourcing alternative)
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AvlVmpn {
     /// External vendor part library reference (optional)
     pub evpl_vendor: Option<Symbol>,
@@ -156,7 +156,7 @@ impl AvlVmpn {
 }
 
 /// Manufacturer Part Number with metadata
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AvlMpn {
     /// The actual manufacturer part number string
     pub name: Symbol,
@@ -209,7 +209,7 @@ ipc_enum! {
 }
 
 /// Vendor/Distributor reference
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AvlVendor {
     /// References Enterprise ID in LogisticHeader
     pub enterprise_ref: Symbol,

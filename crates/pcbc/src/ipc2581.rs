@@ -86,6 +86,8 @@ enum Commands {
         #[arg(long, default_value = "release")]
         format: commands::cpl::CplFormat,
     },
+    /// Apply provenance, population, BOM selections, and optional STEP models in one pass
+    Hydrate(HydrateArgs),
     /// Edit IPC-2581 data
     Edit {
         #[command(subcommand)]
@@ -216,6 +218,19 @@ struct InterposerArgs {
     /// Skip embedding component 3D STEP models when exporting IPC-2581
     #[arg(long, requires = "ipc")]
     no_models: bool,
+}
+
+#[derive(Args)]
+struct HydrateArgs {
+    /// IPC-2581 XML file to hydrate (.xml or .xml.zst)
+    #[arg(value_hint = clap::ValueHint::FilePath)]
+    file: PathBuf,
+    /// JSON hydrate manifest (or '-' for stdin)
+    #[arg(short, long, value_name = "FILE|-", value_hint = clap::ValueHint::FilePath)]
+    manifest: PathBuf,
+    /// Output IPC-2581 XML file (.xml, .xml.zst, or '-' for stdout)
+    #[arg(short, long, value_hint = clap::ValueHint::AnyPath)]
+    output: PathBuf,
 }
 
 #[derive(Args)]
@@ -660,6 +675,11 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
             },
             resolution,
         ),
+        Commands::Hydrate(HydrateArgs {
+            file,
+            manifest,
+            output,
+        }) => commands::hydrate::execute(&file, &manifest, &output),
         Commands::Edit { command } => match command {
             EditCommands::RemoveUnusedViaLands { file, output } => {
                 commands::unused_via_lands::execute(&file, &output, resolution)
@@ -1172,6 +1192,16 @@ mod tests {
                 "/tmp",
                 "--model-var",
                 "KICAD9_3DMODEL_DIR=/tmp",
+            ],
+            vec![
+                "pcb",
+                "ipc",
+                "hydrate",
+                "in.xml.zst",
+                "--manifest",
+                "hydrate.json",
+                "-o",
+                "out.xml.zst",
             ],
             vec!["pcb", "ipc", "extract-models", "in.xml", "-o", "models_out"],
         ] {

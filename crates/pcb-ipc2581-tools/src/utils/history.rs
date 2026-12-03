@@ -47,6 +47,25 @@ pub fn file_revision_edits_by(
     revision_edits(doc, comment, person_ref, true, attrs, Vec::new())
 }
 
+/// Low-level variant for hydrate, where the caller already resolved `person_ref`
+/// (and queued any `LogisticHeader` edits in its shared registry).
+pub(crate) fn revision_edits_with(
+    doc: &Doc,
+    comment: &str,
+    person_ref: &str,
+    attribute_new_history: bool,
+    attrs: &[(&str, &str)],
+) -> Result<Vec<Edit>> {
+    revision_edits(
+        doc,
+        comment,
+        person_ref,
+        attribute_new_history,
+        attrs,
+        Vec::new(),
+    )
+}
+
 fn revision_edits(
     doc: &Doc,
     comment: &str,

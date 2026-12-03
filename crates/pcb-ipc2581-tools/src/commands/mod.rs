@@ -14,6 +14,7 @@ pub mod fab_drawing;
 pub mod fab_panel;
 pub(crate) mod fabrication;
 pub mod html_export;
+pub mod hydrate;
 pub mod ict;
 pub mod info;
 pub mod outline;

@@ -176,6 +176,16 @@ impl<'a> Doc<'a> {
         self.dom.range(node.0)
     }
 
+    /// The original source text passed to [`Doc::parse`].
+    pub fn full_source(&self) -> &'a str {
+        self.source
+    }
+
+    /// Parse only the `<Avl>` section of this document, skipping `<Ecad>`.
+    pub fn parse_avl(&self) -> Result<Option<(crate::types::Avl, crate::Interner)>> {
+        crate::parse::parse_avl(&self.dom)
+    }
+
     /// Apply a set of non-overlapping edits to the source in one pass.
     ///
     /// Edits are ordered by position; insertions at the same position keep the
