@@ -3652,14 +3652,18 @@ name = "pcb-gltf"
 version = "0.4.107"
 dependencies = [
  "anyhow",
+ "atomicwrites",
  "base64",
+ "dirs",
  "glam 0.34.3",
+ "hex",
  "i_triangle",
  "meshopt-rs",
  "pcb-step",
  "rayon",
  "rustc-hash",
  "serde_json",
+ "sha2",
  "tempfile",
  "triangulate",
  "zstd",

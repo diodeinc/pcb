@@ -6,6 +6,7 @@
 //! The output frame is the STEP frame converted to glTF's: metres, y up.
 
 mod board;
+mod cache;
 mod glb;
 mod mesh;
 mod models;
@@ -17,11 +18,26 @@ use anyhow::Result;
 use pcb_step::scene::Scene;
 use pcb_step::{Board, Options, Report};
 
+pub use cache::ModelCache;
+
 /// Write the GLB for `board` to `sink`, adding warnings and models that
-/// could not be read to `report` as they are found.
+/// could not be read to `report` as they are found. Uses the default
+/// on-disk STEP model cache (see [`ModelCache::from_env`]).
 pub fn export(
     board: &Board,
     options: &Options,
+    sink: &mut dyn Write,
+    report: &mut Report,
+) -> Result<()> {
+    export_with_cache(board, options, &ModelCache::from_env(), sink, report)
+}
+
+/// Write the GLB for `board` to `sink`, using an explicit STEP model cache
+/// configuration.
+pub fn export_with_cache(
+    board: &Board,
+    options: &Options,
+    cache: &ModelCache,
     sink: &mut dyn Write,
     report: &mut Report,
 ) -> Result<()> {
@@ -39,7 +55,7 @@ pub fn export(
                 Ok((built, meshes))
             })
         },
-        || models::tessellate(board, options, &scene),
+        || models::tessellate(board, options, &scene, cache),
     );
     report.warnings.append(&mut layer_warnings);
     report.warnings.append(&mut models.report.warnings);

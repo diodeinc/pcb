@@ -186,3 +186,124 @@ fn step_export_refuses_the_board_as_output_and_keeps_the_previous_output() {
     assert_eq!(std::fs::read(&output).unwrap(), good);
     assert_eq!(files(), before);
 }
+
+fn gltf_export(
+    board: &Path,
+    output: &Path,
+    flags: &[&str],
+    cache_env: Option<&str>,
+) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_pcbc"));
+    cmd.args(["gltf", "export"])
+        .arg(board)
+        .arg("-o")
+        .arg(output)
+        .args(flags);
+    match cache_env {
+        Some(value) => {
+            cmd.env("PCB_GLTF_MODEL_CACHE_DIR", value);
+        }
+        None => {
+            cmd.env_remove("PCB_GLTF_MODEL_CACHE_DIR");
+        }
+    }
+    cmd.output().unwrap()
+}
+
+fn count_files_recursively(dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                count_files_recursively(&path)
+            } else {
+                usize::from(path.is_file())
+            }
+        })
+        .sum()
+}
+
+#[test]
+fn gltf_export_honours_model_cache_flags_and_env() {
+    let directory = tempfile::tempdir().unwrap();
+    let board = write_board(directory.path());
+
+    // Uncached baseline via --no-model-cache (overrides env var).
+    let unused_env_cache = directory.path().join("unused-env-cache");
+    let glb_uncached = directory.path().join("uncached.glb");
+    let result = gltf_export(
+        &board,
+        &glb_uncached,
+        &["--no-model-cache"],
+        Some(unused_env_cache.to_str().unwrap()),
+    );
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(count_files_recursively(&unused_env_cache), 0);
+    let expected = std::fs::read(&glb_uncached).unwrap();
+
+    // Cold and warm runs with --model-cache-dir produce byte-identical GLBs.
+    let cli_cache = directory.path().join("cli-cache");
+    let glb_cold = directory.path().join("cold.glb");
+    let glb_warm = directory.path().join("warm.glb");
+    for output in [&glb_cold, &glb_warm] {
+        let result = gltf_export(
+            &board,
+            output,
+            &["--model-cache-dir", cli_cache.to_str().unwrap()],
+            None,
+        );
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(std::fs::read(output).unwrap(), expected);
+    }
+    assert_eq!(count_files_recursively(&cli_cache), 1);
+
+    // PCB_GLTF_MODEL_CACHE_DIR populates the specified directory.
+    let env_cache = directory.path().join("env-cache");
+    let glb_env = directory.path().join("env.glb");
+    let result = gltf_export(&board, &glb_env, &[], Some(env_cache.to_str().unwrap()));
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(std::fs::read(&glb_env).unwrap(), expected);
+    assert_eq!(count_files_recursively(&env_cache), 1);
+
+    // Empty PCB_GLTF_MODEL_CACHE_DIR disables the cache cleanly.
+    let glb_empty_env = directory.path().join("empty-env.glb");
+    let result = gltf_export(&board, &glb_empty_env, &[], Some(""));
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(std::fs::read(&glb_empty_env).unwrap(), expected);
+
+    // Conflicting flags and empty --model-cache-dir are rejected.
+    let conflict = gltf_export(
+        &board,
+        &glb_warm,
+        &[
+            "--model-cache-dir",
+            cli_cache.to_str().unwrap(),
+            "--no-model-cache",
+        ],
+        None,
+    );
+    assert!(!conflict.status.success());
+
+    let empty_flag = gltf_export(&board, &glb_warm, &["--model-cache-dir", ""], None);
+    assert!(!empty_flag.status.success());
+}
