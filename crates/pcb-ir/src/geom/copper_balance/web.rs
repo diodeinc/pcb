@@ -375,6 +375,12 @@ fn interior_point(ring: &[[f64; 2]]) -> Option<Point> {
     })
 }
 
+/// The perimeter rim's band, whole and clipped to each tile's window.
+type RimBand = (
+    std::sync::Arc<Option<ContourSet>>,
+    Vec<std::sync::Arc<Vec<ContourBuf>>>,
+);
+
 struct DraftPass {
     rim_w: f64,
     boundary_rings: Vec<Vec<Point>>,
@@ -440,14 +446,9 @@ struct WebBuilder<'a> {
     rim_cache: FxHashMap<i64, Option<Vec<Vec<Point>>>>,
     /// Per rim width: whether it pinches a channel.
     pinch_cache: FxHashMap<u64, bool>,
-    /// Per rim width: the perimeter rim's band clipped to each tile.
-    boundary_cache: FxHashMap<
-        u64,
-        (
-            std::sync::Arc<Option<ContourSet>>,
-            Vec<std::sync::Arc<Vec<ContourBuf>>>,
-        ),
-    >,
+    /// Per rim width: the perimeter rim's band, whole and clipped to each
+    /// tile.
+    boundary_cache: FxHashMap<u64, RimBand>,
     lattice: DenseCopperLattice,
     site_table: SiteTable,
     site_radii: Vec<f64>,
