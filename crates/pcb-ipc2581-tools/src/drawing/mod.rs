@@ -20,8 +20,9 @@ use pcb_ir::render::RenderOptions;
 
 use self::blocks::{Block, Cell, Column, Figure, Material, Notes, Sample, ScoreSection, Table};
 use self::data::{
-    ArrayData, DrillTool, FabLayer, Fiducial, HoleKind, Ink, SCORE_ANGLE, Source, copper_weight,
-    drill_tools, fab_layers, hole_count, layer_ink, mm, mm_fine, score_web, size_mm, stack_rows,
+    ArrayData, ComboPanel, DrillTool, FabLayer, Fiducial, Hit, HoleKind, Ink, PanelType,
+    SCORE_ANGLE, Source, SpecRow, copper_weight, drill_tools, fab_layers, hole_count, layer_ink,
+    mm, mm_fine, score_web, size_mm, stack_rows,
 };
 use self::pdf::{Align, Canvas, Dash, Document, DocumentInfo, Fonts, Pen, TextStyle};
 use self::sheet::{HEADING, SheetLabel, THIN, TitleBlock, draw_sheet};
@@ -58,6 +59,8 @@ const DIMENSION_OFFSET: f64 = 7.0;
 const DIMENSION_VALUE: f64 = 13.0;
 /// Room ordinates take beside a view: their leaders and the longest label.
 const ORDINATES: f64 = 19.0;
+/// Room a castellation callout takes above a board's outline.
+const CALLOUT: f64 = 9.0;
 /// Room between a view, with what is lettered around it, and its title.
 const TITLE_DROP: f64 = 5.0;
 
@@ -78,57 +81,37 @@ pub fn fab_drawing(
     resolution: Resolution,
 ) -> Result<Vec<u8>> {
     let source = Source::new(ipc, imported, resolution);
-    let (outline, bounds) = views::outline(imported, ProfileSet::BoardOutlines);
-    anyhow::ensure!(
-        !bounds.is_empty(),
-        "IPC-2581 design has no board profile to draw"
-    );
+    let fonts = Fonts::new(&options.typeface).context("cannot letter the drawing")?;
+    if options.target == LayoutTarget::BoardArray
+        && let Some(combo) = ComboPanel::of(&source)?
+    {
+        return combo_drawing(&source, &combo, options, &fonts);
+    }
     let array = match options.target {
         LayoutTarget::Board => None,
         LayoutTarget::BoardArray => ArrayData::of(&source)?,
     };
-    let fonts = Fonts::new(&options.typeface).context("cannot letter the drawing")?;
-    let mut drawing = Drawing {
-        source: &source,
-        options,
-        fonts: &fonts,
-        outline,
-        bounds,
-        array: array.is_some(),
-        doc: Document::new(),
-        sheets: Vec::new(),
-    };
+    let mut drawing = Drawing::new(&source, options, &fonts)?;
+    drawing.array = array.is_some();
 
     // Layer views first: the specification says which sides are printed.
     let layers = drawing.layer_views(true)?;
-    let printed = layers
-        .iter()
-        .map(|(layer, _, has_artwork)| (layer.clone(), *has_artwork))
-        .collect::<Vec<_>>();
     let tools = drill_tools(imported, ArtworkScope::Board)?;
-    let symbols = assign_symbols(&tools);
-
-    let specification = drawing.specification(&printed, &tools, array.as_ref());
+    let head = data::board_rows(drawing.bounds, array.as_ref());
+    let specification = drawing.specification(&printed(&layers), &tools, head);
+    let mut notes = data::notes(&source, array.as_ref());
+    notes.extend(data::castellation_note(&tools, None));
     let notes = Block::Notes(Notes {
         title: "NOTES".to_string(),
-        notes: data::notes(&source, array.as_ref()),
+        notes,
     });
-    let carried = drawing.board_sheet(&tools, specification, drawing.stack_table(), notes)?;
-    // No holes, no drill sheet: only what the first sheet had no room for.
-    if tools.is_empty() {
-        drawing.table_sheets(carried.into_iter().collect());
-    } else {
-        drawing.drill_sheet(&tools, &symbols, carried)?;
-    }
+    let stack = drawing.stack_table();
+    let carried = drawing.board_sheet(&tools, vec![specification, notes], stack)?;
+    drawing.drill_sheets(&tools, carried)?;
     if let Some(array) = &array {
-        let holes = hole_count(&tools);
-        let mut blocks = vec![drawing.array_table(array, holes), drawing.array_key(array)];
-        blocks.extend(drawing.tab_figure(array)?);
-        blocks.extend(drawing.score_section(array));
-        drawing.array_sheet(array, blocks)?;
-        drawing.tooling_sheets(array)?;
+        drawing.array_sheets(array, &tools)?;
     }
-    let board = (drawing.outline.clone(), bounds);
+    let board = (drawing.outline.clone(), drawing.bounds);
     drawing.layer_sheets(layers, board, None)?;
     // The array's own copper, mask and legend show only on the whole array.
     if let Some(array) = &array {
@@ -142,6 +125,247 @@ pub fn fab_drawing(
     drawing.finish()
 }
 
+/// Which layers carry artwork, as the specification states them.
+fn printed(layers: &[(FabLayer, View, bool)]) -> Vec<(FabLayer, bool)> {
+    layers
+        .iter()
+        .map(|(layer, _, has_artwork)| (layer.clone(), *has_artwork))
+        .collect()
+}
+
+/// A combo panel: the panel as built, then for each type of assembly panel on
+/// it that panel's board and array as if it were the file's, then the layers
+/// of the whole combo panel, which is what the fabricator images.
+fn combo_drawing(
+    source: &Source<'_>,
+    combo: &ComboPanel,
+    options: &FabDrawingOptions,
+    fonts: &Fonts,
+) -> Result<Vec<u8>> {
+    let designs = (0..combo.types.len())
+        .map(|kind| combo.rooted(source.imported, kind))
+        .collect::<Result<Vec<_>>>()?;
+    let sources = designs
+        .iter()
+        .map(|design| source.with_design(design))
+        .collect::<Vec<_>>();
+    let arrays = sources
+        .iter()
+        .zip(&combo.types)
+        .map(|(source, kind)| {
+            let array = ArrayData::of(source)?;
+            array.with_context(|| format!("assembly panel '{}' is not a board array", kind.name))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut drawing = Drawing::new(source, options, fonts)?;
+    let names = combo.types.iter().map(|kind| kind.name.as_str());
+    drawing.combo = Some(names.collect::<Vec<_>>().join(" + "));
+    drawing.array = true;
+    let layers = drawing.layer_views(false)?;
+    let tools = drill_tools(source.imported, ArtworkScope::ArrayFlattened)?;
+    let specification =
+        drawing.specification(&printed(&layers), &tools, combo_rows(combo, &arrays));
+    let boards = sources
+        .iter()
+        .map(|source| drill_tools(source.imported, ArtworkScope::Board))
+        .collect::<Result<Vec<_>>>()?;
+    let scored = arrays.iter().any(|array| !array.scores.is_empty());
+    let mut notes = data::combo_notes(source, combo, scored);
+    for (kind, tools) in boards.iter().enumerate() {
+        let of = (combo.types.len() > 1).then(|| format!("TYPE {}", PanelType::letter(kind)));
+        notes.extend(data::castellation_note(tools, of.as_deref()));
+    }
+    let notes = Block::Notes(Notes {
+        title: "NOTES".to_string(),
+        notes,
+    });
+    // The key and notes read with the panel; what does not fit follows.
+    let blocks = [
+        Some(specification),
+        Some(combo_key(combo)),
+        Some(notes),
+        Some(types_table(combo, &arrays)),
+        drawing.stack_table(),
+        Some(placement_table(combo)),
+    ];
+    drawing.combo_sheet(combo, blocks.into_iter().flatten().collect())?;
+
+    // Each type's sheets join the drawing's, in the order they are drawn.
+    let mut doc = std::mem::replace(&mut drawing.doc, Document::new());
+    let mut sheets = std::mem::take(&mut drawing.sheets);
+    for (kind, ((source, array), tools)) in sources.iter().zip(&arrays).zip(&boards).enumerate() {
+        let mut part = Drawing::new(source, options, fonts)?;
+        part.array = true;
+        part.section = Some(format!("TYPE {}", PanelType::letter(kind)));
+        part.doc = doc;
+        part.sheets = sheets;
+        part.type_sheets(combo, kind, array, tools)?;
+        doc = part.doc;
+        sheets = part.sheets;
+    }
+    drawing.doc = doc;
+    drawing.sheets = sheets;
+
+    let (boards, _) = views::outline(source.imported, ProfileSet::FabricationOutlines);
+    let edges = [&combo.frame, &combo.outlines, &combo.removal];
+    let outline = boards
+        .into_iter()
+        .chain(edges.into_iter().flatten().cloned());
+    let outline = outline.collect();
+    drawing.layer_sheets(layers, (outline, combo.stock), Some("COMBO PANEL"))?;
+    drawing.finish()
+}
+
+/// Inches to two places, as stock is sold: "18", "24.5".
+fn inches(mm: f64) -> String {
+    let text = format!("{:.2}", mm / 25.4);
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// What a combo panel delivers and what it is cut from.
+fn combo_rows(combo: &ComboPanel, arrays: &[ArrayData]) -> Vec<SpecRow> {
+    let panels = combo.panels.len();
+    let mut rows = vec![
+        data::row("DELIVERY", format!("{panels} ASSEMBLY PANELS, ROUTED OUT")),
+        data::row(
+            "COMBO PANEL",
+            format!(
+                "{} · {} × {} in",
+                size_mm(combo.stock),
+                inches(combo.stock.width()),
+                inches(combo.stock.height())
+            ),
+        ),
+    ];
+    if let Some(usable) = combo.usable {
+        let stock = combo.stock;
+        let sides = [
+            ("TOP", stock.max.y - usable.max.y),
+            ("RIGHT", stock.max.x - usable.max.x),
+            ("BOTTOM", usable.min.y - stock.min.y),
+            ("LEFT", usable.min.x - stock.min.x),
+        ]
+        .map(|(side, width)| (side, mm(width)));
+        let margin = if sides.iter().all(|(_, width)| *width == sides[0].1) {
+            format!("{} ALL ROUND", sides[0].1)
+        } else {
+            let sides = sides.iter().map(|(side, width)| format!("{side} {width}"));
+            sides.collect::<Vec<_>>().join(" · ")
+        };
+        rows.push(data::row("PROCESS MARGIN", margin));
+    }
+    if let Some(gap) = combo.gap {
+        rows.push(data::row("PANEL GAP", format!("{} MIN", mm(gap))));
+    }
+    let boards = combo
+        .panels
+        .iter()
+        .map(|panel| arrays[panel.kind].boards.len())
+        .sum::<usize>();
+    let types = combo.types.len();
+    let plural = if types == 1 { "" } else { "S" };
+    rows.push(data::row(
+        "BOARDS",
+        format!("{boards} · {types} PANEL TYPE{plural}"),
+    ));
+    rows
+}
+
+fn combo_key(combo: &ComboPanel) -> Block {
+    let rows = [
+        (
+            true,
+            Sample::ArrayProfile,
+            "ASSEMBLY PANEL PROFILE · ROUT OUT",
+        ),
+        (true, Sample::Stock, "STOCK EDGE · FRAME IS SCRAP"),
+        (combo.usable.is_some(), Sample::Margin, "PROCESS MARGIN"),
+        (true, Sample::BoardProfile, "BOARD PROFILE"),
+        (!combo.removal.is_empty(), Sample::Routed, "ROUTED OUT"),
+        (true, Sample::Datum, "ASSEMBLY PANEL DATUM"),
+    ];
+    let rows = rows
+        .into_iter()
+        .filter(|(shown, ..)| *shown)
+        .map(|(_, sample, meaning)| (sample, meaning.to_string()));
+    key(rows.collect())
+}
+
+fn types_table(combo: &ComboPanel, arrays: &[ArrayData]) -> Block {
+    let rows = combo
+        .types
+        .iter()
+        .zip(arrays)
+        .enumerate()
+        .map(|(kind, (panel, array))| {
+            let (count, _) = combo.panels_of(kind);
+            let boards = array.boards.len();
+            let grid = array.grid.as_ref();
+            let grid = grid.map(|grid| format!(" ({}×{})", grid.columns, grid.rows));
+            vec![
+                Cell::Bold(PanelType::letter(kind)),
+                Cell::text(&panel.name),
+                Cell::text(format!(
+                    "{} × {}",
+                    mm(array.bounds.width()),
+                    mm(array.bounds.height())
+                )),
+                Cell::text(format!("{boards}{}", grid.unwrap_or_default())),
+                Cell::text(count.to_string()),
+                Cell::Bold((count * boards).to_string()),
+            ]
+        })
+        .collect();
+    Block::Table(Table {
+        title: "ASSEMBLY PANEL TYPES".to_string(),
+        columns: vec![
+            Column::new("TYPE", 10.0, Align::Center),
+            Column::new("DESIGN", 27.0, Align::Left),
+            Column::new("PANEL mm", 25.0, Align::Right),
+            Column::new("BOARDS", 17.0, Align::Right),
+            Column::new("QTY", 10.0, Align::Right),
+            Column::new("TOTAL", 16.0, Align::Right),
+        ],
+        rows,
+        footer: None,
+        header: true,
+    })
+}
+
+/// Where each panel's datum stands, from the combo panel's datum.
+fn placement_table(combo: &ComboPanel) -> Block {
+    let datum = combo.stock.min;
+    let rows = combo
+        .panels
+        .iter()
+        .enumerate()
+        .map(|(index, panel)| {
+            let at = panel.datum - datum;
+            vec![
+                Cell::Bold(format!("P{}", index + 1)),
+                Cell::text(PanelType::letter(panel.kind)),
+                Cell::text(mm(at.x)),
+                Cell::text(mm(at.y)),
+                Cell::text(format!("{}°", (panel.angle * 100.0).round() / 100.0)),
+            ]
+        })
+        .collect();
+    Block::Table(Table {
+        title: "ASSEMBLY PANEL PLACEMENT".to_string(),
+        columns: vec![
+            Column::new("PANEL", 15.0, Align::Left),
+            Column::new("TYPE", 14.0, Align::Center),
+            Column::new("DATUM X mm", 27.0, Align::Right),
+            Column::new("DATUM Y mm", 27.0, Align::Right),
+            Column::new("ROTATION", 22.0, Align::Right),
+        ],
+        rows,
+        footer: None,
+        header: true,
+    })
+}
+
 /// Ordinate stations of the design as they fall on a sheet, along X or along Y.
 fn on_sheet(placement: &Placement, stations: Vec<(f64, String)>, x: bool) -> Vec<(f64, String)> {
     stations
@@ -151,6 +375,27 @@ fn on_sheet(placement: &Placement, stations: Vec<(f64, String)>, x: bool) -> Vec
             (if x { at.x } else { at.y }, text)
         })
         .collect()
+}
+
+fn spec_table(rows: Vec<SpecRow>) -> Block {
+    let rows = rows
+        .into_iter()
+        .map(|row| {
+            let chip = row.chip.map_or(Cell::Empty, Cell::Chip);
+            vec![Cell::text(row.label), chip, Cell::Bold(row.value)]
+        })
+        .collect();
+    Block::Table(Table {
+        title: "SPECIFICATION".to_string(),
+        columns: vec![
+            Column::new("", 29.0, Align::Left),
+            Column::new("", 8.0, Align::Left),
+            Column::new("", 68.0, Align::Left),
+        ],
+        rows,
+        footer: None,
+        header: false,
+    })
 }
 
 /// The tools with the most holes take the lightest symbols.
@@ -179,6 +424,10 @@ struct Drawing<'a> {
     outline: Vec<ContourBuf>,
     bounds: BBox,
     array: bool,
+    /// The part of a combo panel these sheets draw, such as "TYPE A".
+    section: Option<String>,
+    /// A combo panel's title, where the drawing is of one.
+    combo: Option<String>,
     doc: Document,
     sheets: Vec<Sheet<'a>>,
 }
@@ -291,8 +540,185 @@ fn place_titled(bounds: BBox, region: BBox, title: TitleRoom) -> (Scale, Placeme
 }
 
 impl<'a> Drawing<'a> {
+    /// The drawing of `source`'s board, its sheets still to be drawn.
+    fn new(
+        source: &'a Source<'a>,
+        options: &'a FabDrawingOptions,
+        fonts: &'a Fonts,
+    ) -> Result<Self> {
+        let (outline, bounds) = views::outline(source.imported, ProfileSet::BoardOutlines);
+        anyhow::ensure!(
+            !bounds.is_empty(),
+            "IPC-2581 design has no board profile to draw"
+        );
+        Ok(Self {
+            source,
+            options,
+            fonts,
+            outline,
+            bounds,
+            array: false,
+            section: None,
+            combo: None,
+            doc: Document::new(),
+            sheets: Vec::new(),
+        })
+    }
+
+    /// The drill pattern, or with no holes only what the board sheet carried.
+    fn drill_sheets(&mut self, tools: &[DrillTool], carried: Option<Block>) -> Result<()> {
+        if tools.is_empty() {
+            self.table_sheets(carried.into_iter().collect());
+            Ok(())
+        } else {
+            self.drill_sheet(tools, &assign_symbols(tools), carried)
+        }
+    }
+
+    /// The array as delivered, then its tooling and fiducials.
+    fn array_sheets(&mut self, array: &ArrayData, tools: &[DrillTool]) -> Result<()> {
+        let holes = hole_count(tools);
+        let mut blocks = vec![self.array_table(array, holes), self.array_key(array)];
+        blocks.extend(self.tab_figure(array)?);
+        blocks.extend(self.score_section(array));
+        self.array_sheet(array, blocks)?;
+        self.tooling_sheets(array)
+    }
+
+    /// One type of assembly panel: its board, then its array.
+    fn type_sheets(
+        &mut self,
+        combo: &ComboPanel,
+        kind: usize,
+        array: &ArrayData,
+        tools: &[DrillTool],
+    ) -> Result<()> {
+        let (count, panels) = combo.panels_of(kind);
+        let mut rows = Vec::new();
+        let mut row = |item: &str, value: String| {
+            rows.push(vec![Cell::text(item), Cell::Bold(value)]);
+        };
+        row("DESIGN", combo.types[kind].name.clone());
+        row("BOARD SIZE", size_mm(self.bounds));
+        row("PANEL SIZE", size_mm(array.bounds));
+        row("BOARDS PER PANEL", array.boards.len().to_string());
+        row("PANELS", format!("{count} · {panels}"));
+        row("HOLES", format!("{} · ONE BOARD", hole_count(tools)));
+        let castellated = tools.iter().filter(|tool| tool.castellated);
+        let castellations = castellated.map(|tool| tool.hits.len()).sum::<usize>();
+        if castellations > 0 {
+            row(
+                "CASTELLATIONS",
+                format!("{castellations} PLATED HALF-HOLES · ONE BOARD"),
+            );
+        }
+        let table = Block::Table(Table {
+            title: self.named("ASSEMBLY PANEL"),
+            columns: vec![
+                Column::new("", 29.0, Align::Left),
+                Column::new("", 76.0, Align::Left),
+            ],
+            rows,
+            footer: None,
+            header: false,
+        });
+        let carried = self.board_sheet(tools, vec![table], None)?;
+        self.drill_sheets(tools, carried)?;
+        self.array_sheets(array, tools)
+    }
+
+    /// The combo panel as built: its stock, margins and assembly panels.
+    fn combo_sheet(&mut self, combo: &ComboPanel, blocks: Vec<Block>) -> Result<()> {
+        let column = self.column(blocks);
+        let mut canvas = self.canvas();
+        let bounds = combo.stock;
+        let clear = Clear {
+            left: ORDINATES,
+            below: ORDINATES + TITLE_DROP + views::TITLE_HEIGHT,
+            ..Clear::default()
+        };
+        let (scale, placement) = place(bounds, column.view, clear);
+        let (boards, _) = views::outline(self.source.imported, ProfileSet::FabricationOutlines);
+        let view = views::combo_view(combo, boards, scale.factor())?;
+        self.draw_view(&mut canvas, &view, bounds, placement)?;
+        if let Some(usable) = combo.usable {
+            canvas.rect(
+                placement.sheet_box(usable),
+                Pen::solid(THIN).dash(Dash::Chain),
+            );
+        }
+        let id = TextStyle::new(HEADING).bold().align(Align::Center);
+        let kind = TextStyle::new(sheet::BODY).align(Align::Center);
+        for (index, panel) in combo.panels.iter().enumerate() {
+            // On a white ground, so the boards behind do not cross it.
+            let center = placement.sheet_box(panel.bounds).center();
+            let label = BBox::from_point(center).expand(1.0);
+            let label = BBox::new(
+                label.min - Point::new(5.0, 2.6),
+                label.max + Point::new(5.0, 2.6),
+            );
+            canvas.fill_rect(label, 0xffffff);
+            canvas.text(
+                Point::new(center.x, center.y + 0.4),
+                &format!("P{}", index + 1),
+                id,
+            );
+            let letter = format!("TYPE {}", PanelType::letter(panel.kind));
+            canvas.text(Point::new(center.x, center.y - 2.6), &letter, kind);
+            canvas.fill_circle(placement.sheet(panel.datum), views::PANEL_DATUM, pdf::INK);
+        }
+
+        let drawn = placement.sheet_box(bounds);
+        let edges = |low: fn(BBox) -> f64, high: fn(BBox) -> f64| {
+            let usable = combo.usable.into_iter().chain([bounds]);
+            usable.flat_map(move |edge| [low(edge), high(edge)])
+        };
+        let across = views::stations(edges(|edge| edge.min.x, |edge| edge.max.x), bounds.min.x);
+        let up = views::stations(edges(|edge| edge.min.y, |edge| edge.max.y), bounds.min.y);
+        views::ordinates_horizontal(
+            &mut canvas,
+            &on_sheet(&placement, across, true),
+            drawn.min.y,
+        );
+        views::ordinates_vertical(&mut canvas, &on_sheet(&placement, up, false), drawn.min.x);
+        views::datum(&mut canvas, drawn.min);
+        let title = Title {
+            name: "COMBO PANEL".to_string(),
+            details: vec![
+                format!("SCALE {scale}"),
+                "VIEWED FROM TOP".to_string(),
+                "ORDINATES TO STOCK EDGE AND MARGIN".to_string(),
+            ],
+        };
+        let top = Point::new(drawn.center().x, drawn.min.y - ORDINATES - TITLE_DROP);
+        title.draw(&mut canvas, top, TitleSide::Below, scale);
+        self.finish_sheet(canvas, column, "COMBO PANEL", scale);
+        Ok(())
+    }
+
     fn canvas(&self) -> Canvas<'a> {
         Canvas::new(self.fonts)
+    }
+
+    /// File a sheet, its content named for the section it is in.
+    fn push_sheet(&mut self, canvas: Canvas<'a>, content: &str, scale: String) {
+        let content = match &self.section {
+            Some(section) => format!("{section} {content}"),
+            None => content.to_string(),
+        };
+        self.sheets.push(Sheet {
+            canvas,
+            content,
+            scale,
+        });
+    }
+
+    /// A view's name, with the section it is in.
+    fn named(&self, name: &str) -> String {
+        match &self.section {
+            Some(section) => format!("{section} · {name}"),
+            None => name.to_string(),
+        }
     }
 
     fn render_options(&self, view: &View, viewport: BBox) -> RenderOptions {
@@ -362,11 +788,7 @@ impl<'a> Drawing<'a> {
                 }
             }
             blocks = remaining.collect();
-            self.sheets.push(Sheet {
-                canvas,
-                content: titles.join(", "),
-                scale: "NONE".to_string(),
-            });
+            self.push_sheet(canvas, &titles.join(", "), "NONE".to_string());
         }
     }
 
@@ -374,26 +796,9 @@ impl<'a> Drawing<'a> {
         &self,
         layers: &[(FabLayer, bool)],
         tools: &[DrillTool],
-        array: Option<&ArrayData>,
+        head: Vec<SpecRow>,
     ) -> Block {
-        let rows = data::specification(self.source, layers, tools, self.bounds, array)
-            .into_iter()
-            .map(|row| {
-                let chip = row.chip.map_or(Cell::Empty, Cell::Chip);
-                vec![Cell::text(row.label), chip, Cell::Bold(row.value)]
-            })
-            .collect();
-        Block::Table(Table {
-            title: "SPECIFICATION".to_string(),
-            columns: vec![
-                Column::new("", 29.0, Align::Left),
-                Column::new("", 8.0, Align::Left),
-                Column::new("", 68.0, Align::Left),
-            ],
-            rows,
-            footer: None,
-            header: false,
-        })
+        spec_table(data::specification(self.source, layers, tools, head))
     }
 
     fn drill_table(&mut self, tools: &[DrillTool], symbols: &[usize]) -> Result<Table> {
@@ -406,7 +811,13 @@ impl<'a> Drawing<'a> {
                 let plot = self
                     .doc
                     .plot(&symbol.artwork, &self.render_options(&symbol, viewport))?;
-                let kind = [Some(tool.usage().to_string()), tool.span(), tool.shape()];
+                let castellated = tool.castellated.then(|| "CASTELLATED".to_string());
+                let kind = [
+                    Some(tool.usage().to_string()),
+                    tool.span(),
+                    tool.shape(),
+                    castellated,
+                ];
                 let kind = kind.into_iter().flatten().collect::<Vec<_>>().join(" · ");
                 Ok(vec![
                     Cell::Symbol(plot),
@@ -785,7 +1196,7 @@ impl<'a> Drawing<'a> {
             None => "ARRAY TOOLING",
         };
         let title = Title {
-            name: name.to_string(),
+            name: self.named(name),
             details: vec![format!("SCALE {scale}"), "VIEWED FROM TOP".to_string()],
         };
         let top = Point::new(drawn.center().x, drawn.min.y - views::TAGS - TITLE_DROP);
@@ -908,23 +1319,20 @@ impl<'a> Drawing<'a> {
     }
 
     /// Returns the stack where it is too tall to share the sheet.
+    /// `blocks` beside the outline, the stack after the first of them.
     fn board_sheet(
         &mut self,
         tools: &[DrillTool],
-        specification: Block,
+        blocks: Vec<Block>,
         stack: Option<Block>,
-        notes: Block,
     ) -> Result<Option<Block>> {
-        let all = [
-            Some(specification.clone()),
-            stack.clone(),
-            Some(notes.clone()),
-        ];
-        let column = self.column(all.into_iter().flatten().collect());
+        let mut all = blocks.clone();
+        all.splice(1.min(all.len())..1.min(all.len()), stack.clone());
+        let column = self.column(all);
         let (column, carried) = if column.left_over.is_empty() {
             (column, None)
         } else {
-            (self.column(vec![specification, notes]), stack)
+            (self.column(blocks), stack)
         };
         let mut canvas = self.canvas();
         let bounds = self.bounds;
@@ -952,11 +1360,14 @@ impl<'a> Drawing<'a> {
         } else {
             (0.0, DIMENSION_OFFSET + DIMENSION_VALUE)
         };
+        // Castellations are called out above the outline.
+        let castellated = tools.iter().filter(|tool| tool.castellated);
+        let castellated = castellated.collect::<Vec<_>>();
         let clear = Clear {
             left,
             right,
             below: below + TITLE_DROP + title_height,
-            ..Clear::default()
+            above: if castellated.is_empty() { 0.0 } else { CALLOUT },
         };
         let (scale, placement) = place(bounds, column.view, clear);
         // Holes that are part of the board's shape: every hole but the vias.
@@ -1001,8 +1412,37 @@ impl<'a> Drawing<'a> {
         if datum {
             views::datum(&mut canvas, drawn.min);
         }
+        // The topmost castellation, the leftmost of several, carries a leader.
+        let holes = castellated
+            .iter()
+            .flat_map(|tool| tool.hits.iter().map(Hit::center));
+        let top = holes.max_by(|a, b| a.y.total_cmp(&b.y).then(b.x.total_cmp(&a.x)));
+        if let Some(hole) = top {
+            let count = castellated
+                .iter()
+                .map(|tool| tool.hits.len())
+                .sum::<usize>();
+            let mut sizes = castellated
+                .iter()
+                .map(|tool| mm_fine(tool.diameter))
+                .collect::<Vec<_>>();
+            sizes.dedup();
+            let text = format!(
+                "{count}X DIA {} PTH · CASTELLATED, PLATED HALF-HOLES",
+                sizes.join(" / ")
+            );
+            let at = placement.sheet(hole);
+            // Leaning off the edge it is on, so it does not run along it.
+            let rise = drawn.max.y + CALLOUT - 3.0 - at.y;
+            let elbow = Point::new(at.x + rise * 0.4, at.y + rise);
+            let shoulder = elbow + Point::new(3.0, 0.0);
+            canvas.fill_circle(at, 0.35, pdf::INK);
+            canvas.polyline(&[at, elbow, shoulder], false, Pen::solid(THIN));
+            let style = TextStyle::new(sheet::BODY);
+            canvas.text(shoulder + Point::new(1.0, -sheet::BODY / 3.0), &text, style);
+        }
         let title = Title {
-            name: "BOARD OUTLINE".to_string(),
+            name: self.named("BOARD OUTLINE"),
             details: vec![format!("SCALE {scale} · VIEWED FROM TOP")],
         };
         let top = Point::new(drawn.center().x, drawn.min.y - below - TITLE_DROP);
@@ -1027,11 +1467,7 @@ impl<'a> Drawing<'a> {
         for (block, at) in &column.placed {
             block.draw(&mut canvas, *at, width);
         }
-        self.sheets.push(Sheet {
-            canvas,
-            content: content.to_string(),
-            scale: scale.to_string(),
-        });
+        self.push_sheet(canvas, content, scale.to_string());
         self.table_sheets(column.left_over);
     }
 
@@ -1046,8 +1482,9 @@ impl<'a> Drawing<'a> {
         /// The narrowest a drill table is set.
         const NARROWEST: f64 = 58.0;
         let bounds = self.bounds;
+        let name = self.named("DRILL PATTERN");
         let title = |scale: Scale| Title {
-            name: "DRILL PATTERN".to_string(),
+            name: name.clone(),
             details: vec![
                 format!("SCALE {scale}"),
                 "VIEWED FROM TOP".to_string(),
@@ -1195,7 +1632,7 @@ impl<'a> Drawing<'a> {
             "ORDINATES TO BOARD EDGES AND SCORES"
         };
         let title = Title {
-            name: "BOARD ARRAY".to_string(),
+            name: self.named("BOARD ARRAY"),
             details: vec![
                 format!("SCALE {scale}"),
                 "VIEWED FROM TOP".to_string(),
@@ -1343,11 +1780,8 @@ impl<'a> Drawing<'a> {
                 });
             }
             let content = of.into_iter().map(str::to_string).chain(names);
-            self.sheets.push(Sheet {
-                canvas,
-                content: content.collect::<Vec<_>>().join(", "),
-                scale: scale.to_string(),
-            });
+            let content = content.collect::<Vec<_>>().join(", ");
+            self.push_sheet(canvas, &content, scale.to_string());
         }
         Ok(())
     }
@@ -1355,14 +1789,14 @@ impl<'a> Drawing<'a> {
     /// Frame every sheet, now that the count is known, and write the document.
     fn finish(mut self) -> Result<Vec<u8>> {
         let options = self.options;
-        let name = options
-            .title
-            .clone()
-            .unwrap_or_else(|| data::design_name(self.source));
-        let subject = if self.array {
-            "BOARD ARRAY"
-        } else {
-            "BARE BOARD"
+        let name = options.title.clone().unwrap_or_else(|| {
+            let combo = self.combo.clone();
+            combo.unwrap_or_else(|| data::design_name(self.source))
+        });
+        let subject = match (&self.combo, self.array) {
+            (Some(_), _) => "COMBO PANEL",
+            (None, true) => "BOARD ARRAY",
+            (None, false) => "BARE BOARD",
         };
         let title = TitleBlock {
             title: name.clone(),

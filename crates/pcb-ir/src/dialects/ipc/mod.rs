@@ -36,8 +36,9 @@ pub(crate) mod xform;
 
 pub use analysis::{
     ArtworkScope, ProfileOccurrenceRole, ProfileSet, SimpleBoardArrayLayout, board_bbox,
-    board_instance_count, board_step_count, layout_steps_by_kind, panel_bbox, panel_step_count,
-    profile_occurrences_for, root_panel_step, root_step, simple_board_array_layout,
+    board_instance_count, board_step, board_step_count, layout_steps_by_kind, panel_bbox,
+    panel_step_count, profile_occurrences_for, root_panel_step, root_step,
+    simple_board_array_layout,
 };
 pub use attributes::{
     ARRAY_SEPARATION_ATTRIBUTE_NAME, ARRAY_SEPARATION_MOUSE_BITE_VALUE,
@@ -69,8 +70,8 @@ pub use feature::{
     PinRef, PlatingKind, PrimitiveRef, SimpleShape, SourceRef,
 };
 pub use layout::{
-    FAB_PANEL_STEP_NAME, LayoutInstance, LayoutMargins, LayoutPurpose, LayoutRepeat, LayoutStep,
-    LayoutStepKind, StepProfile, StepProfileCutout,
+    FAB_PANEL_STEP_NAME, LayoutGraph, LayoutInstance, LayoutMargins, LayoutPurpose, LayoutRepeat,
+    LayoutStep, LayoutStepKind, StepProfile, StepProfileCutout,
 };
 pub use lower::{
     ArtworkTarget, BoardArrayFabricationProfile, contour_flash_aperture, lower_layer_to_artwork,

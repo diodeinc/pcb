@@ -4,6 +4,7 @@ use pcb_ir::dialects::ipc::ArtworkScope;
 use pcb_ir::dialects::ipc::{Design, LayerId};
 use pcb_ir::dialects::nc;
 
+use crate::accessors::castellations::EdgeHoles;
 use crate::manufacturing::ManufacturingFile;
 use crate::xnc::{XncAttribute, XncBuilder, write_xnc};
 
@@ -30,7 +31,8 @@ pub(crate) fn build_xnc_drill_files_from_design(
         pcb_ir::dialects::ipc::lower_to_nc(&doc, &mut nc).map_err(anyhow::Error::msg)?;
     }
 
-    xnc_files_from_nc(imported, &nc, &copper_layers)
+    let edges = crate::accessors::castellations::EdgeHoles::of(imported, view)?;
+    xnc_files_from_nc(imported, &nc, &copper_layers, &edges)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -49,6 +51,7 @@ fn xnc_files_from_nc(
     imported: &Design,
     nc: &nc::Document,
     copper_layers: &[ipc2581::Symbol],
+    edges: &EdgeHoles,
 ) -> Result<Vec<ManufacturingFile>> {
     let mut groups = std::collections::BTreeMap::<XncGroupKey, XncBuilder>::new();
     for object in &nc.objects {
@@ -57,7 +60,16 @@ fn xnc_files_from_nc(
             span: xnc_span_key(copper_layers, &object.span),
         };
         let file_function = xnc_file_function(&key, copper_layers);
-        let tool_attributes = xnc_tool_attributes(object, key.span);
+        // A plated hole a board's edge cuts through is a castellation.
+        let castellated = match object.geometry {
+            nc::Geometry::Drill { at, diameter } => {
+                object.plating == nc::Plating::Plated
+                    && object.function == nc::Function::Component
+                    && edges.cuts(at, diameter)
+            }
+            nc::Geometry::Slot { .. } => false,
+        };
+        let tool_attributes = xnc_tool_attributes(object, key.span, castellated);
         let builder = groups
             .entry(key)
             .or_insert_with(|| XncBuilder::new(vec![file_function]));
@@ -108,7 +120,11 @@ fn xnc_file_function(key: &XncGroupKey, copper_layers: &[ipc2581::Symbol]) -> Xn
     )
 }
 
-fn xnc_tool_attributes(object: &nc::Object, span: XncSpanKey) -> Vec<XncAttribute> {
+fn xnc_tool_attributes(
+    object: &nc::Object,
+    span: XncSpanKey,
+    castellated: bool,
+) -> Vec<XncAttribute> {
     let plating = match (object.plating, span) {
         (nc::Plating::Plated, XncSpanKey::ThroughBoard) => ["Plated", "PTH"],
         // KiCad uses Buried for both blind and buried tools; FileFunction
@@ -117,6 +133,7 @@ fn xnc_tool_attributes(object: &nc::Object, span: XncSpanKey) -> Vec<XncAttribut
         (nc::Plating::NonPlated, _) => ["NonPlated", "NPTH"],
     };
     let function: &[&str] = match object.function {
+        _ if castellated => &["CastellatedDrill"],
         nc::Function::Via => &["ViaDrill"],
         nc::Function::Component => &["ComponentDrill"],
         nc::Function::Breakout => &["MechanicalDrill", "Breakout"],
@@ -269,5 +286,54 @@ mod tests {
             )));
             assert!(contents.contains("X3.0Y-7.0\n"));
         }
+    }
+
+    /// A plated hole the outline cuts through is a castellation; the same
+    /// size inside the board is a component hole.
+    #[test]
+    fn plated_holes_on_the_outline_are_castellated() {
+        let ipc = ipc2581::Ipc2581::parse(
+            r#"<IPC-2581 revision="C" xmlns="http://webstds.ipc.org/2581">
+              <Content roleRef="owner"><FunctionMode mode="FABRICATION"/><StepRef name="board"/></Content>
+              <Ecad><CadHeader units="MILLIMETER"/><CadData>
+                <Layer name="TOP" layerFunction="SIGNAL" side="TOP" polarity="POSITIVE"/>
+                <Layer name="BOTTOM" layerFunction="SIGNAL" side="BOTTOM" polarity="POSITIVE"/>
+                <Layer name="DRILL" layerFunction="DRILL" side="ALL" polarity="POSITIVE"/>
+                <Step name="board" type="BOARD">
+                  <Profile><Polygon><PolyBegin x="0" y="0"/><PolyStepSegment x="20" y="0"/>
+                    <PolyStepSegment x="20" y="15"/><PolyStepSegment x="0" y="15"/>
+                    <PolyStepSegment x="0" y="0"/></Polygon></Profile>
+                  <LayerFeature layerRef="DRILL">
+                    <Set><Hole name="C1" diameter="0.6" platingStatus="PLATED" plusTol="0" minusTol="0" x="5" y="0"/></Set>
+                    <Set><Hole name="C2" diameter="0.6" platingStatus="PLATED" plusTol="0" minusTol="0" x="20" y="7"/></Set>
+                    <Set><Hole name="P1" diameter="0.6" platingStatus="PLATED" plusTol="0" minusTol="0" x="10" y="7"/></Set>
+                  </LayerFeature>
+                </Step>
+              </CadData></Ecad>
+            </IPC-2581>"#,
+        )
+        .unwrap();
+        let imported = pcb_ir::import::ipc2581::import_design(&ipc, Default::default()).unwrap();
+        let files = build_xnc_drill_files_from_design(&imported, ArtworkScope::Board).unwrap();
+        let contents = &files[0].contents;
+        // The holes each tool drills, by the function its header gives it.
+        let holes = |function: &str| {
+            let header = format!("PTH,{function}\n");
+            let at = contents.find(&header).expect(function) + header.len();
+            let tool = contents[at..].split('C').next().unwrap();
+            let body = contents.split("\n%\n").nth(1).unwrap();
+            let start = body.find(&format!("{tool}\n")).unwrap();
+            let lines = body[start..].lines().skip(1);
+            let lines = lines.filter(|line| !line.starts_with('G'));
+            lines
+                .take_while(|line| line.starts_with('X'))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            holes("CastellatedDrill"),
+            ["X5.0Y0", "X20.0Y7.0"],
+            "{contents}"
+        );
+        assert_eq!(holes("ComponentDrill"), ["X10.0Y7.0"], "{contents}");
     }
 }

@@ -5,7 +5,7 @@ use pcb_ir::geom::{BBox, Point};
 use super::data::{Chip, SCORE_ANGLE};
 use super::pdf::{Align, Canvas, Dash, Fonts, INK, Pen, Plot, TextStyle, Weight};
 use super::sheet::{BODY, HAIR, HEADING, HEAVY, LABEL, MEDIUM, THICK, THIN};
-use super::views::{Mark, ROUTED, datum};
+use super::views::{Mark, PANEL_DATUM, ROUTED, datum};
 
 const HEADING_HEIGHT: f64 = 4.6;
 const ROW_HEIGHT: f64 = 4.0;
@@ -33,6 +33,10 @@ pub enum Sample {
     Score,
     Routed,
     Mark(Mark),
+    /// A combo panel's stock edge, its process margin, and a panel's datum.
+    Stock,
+    Margin,
+    Datum,
 }
 
 #[derive(Debug, Clone)]
@@ -535,6 +539,9 @@ fn draw_sample(canvas: &mut Canvas<'_>, sample: Sample, cell: BBox) {
             canvas.rect(swatch, Pen::solid(THIN));
         }
         Sample::Mark(mark) => mark.draw(canvas, center, 0.0),
+        Sample::Stock => canvas.line(left, right, Pen::solid(MEDIUM)),
+        Sample::Margin => canvas.line(left, right, Pen::solid(THIN).dash(Dash::Chain)),
+        Sample::Datum => canvas.fill_circle(center, PANEL_DATUM, INK),
     }
 }
 

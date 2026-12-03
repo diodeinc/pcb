@@ -10,10 +10,13 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ### Added
 
+- `pcb ipc fab-drawing` draws a `fab-panel create` fabrication panel as a combo panel: the stock with its margins and every assembly panel outlined, numbered, typed, and placed, then each assembly-panel design's own board, drill, array, and tooling sheets, with fiducial and tooling tags numbered per array.
+- Castellated holes, plated holes a board outline cuts through, are tagged `CastellatedDrill` in drill files and called out in fabrication drawings.
 - `pcb ipc board-array create --auto` docks a framed SERIAL cell to each side's serial blank, its value left blank for the serial number as human-readable text and declared on the marking layer in a `Set` tagged `diode.marking_area="serial_text"`. The serial blank is placed before the Morse bar; when the cell does not fit, the blank is placed without it.
 
 ### Changed
 
+- Fabrication-panel Gerber exports have one profile: `Fab_Panel_Outline.gm1` now carries the cutouts formerly in `Board_Cutouts.gm1`, and `Assembly_Panel_Outlines.gm1` is an `ArrayDrawing` instead of a second `Profile`, so `pcb gerber render` and CAM no longer take the assembly panels for openings.
 - Every HTTPS connection from `pcb` and `pcbc` offers the post-quantum hybrid key exchange X25519MLKEM768 first, falling back to X25519, P-256, and P-384 for servers without it. TLS now uses the `aws-lc-rs` crypto provider instead of `ring`.
 
 ### Fixed

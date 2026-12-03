@@ -3,12 +3,14 @@ use pcb_ir::dialects::ipc::ArtworkScope;
 use pcb_ir::dialects::{LayerRole, Side};
 use pcb_ir::geom::{BBox, Point, Resolution};
 
-use super::data::{self, ArrayData, Chip, DrillTool, Hit, HoleKind, Source};
+use super::data::{self, ArrayData, Chip, ComboPanel, DrillTool, Hit, HoleKind, Source};
 use super::{FabDrawingOptions, fab_drawing};
 use crate::LayoutTarget;
+use crate::commands::EdgeInsetsMm;
 use crate::commands::board_array::{
     BoardArrayCreateOptions, BoardMarginMm, Separation, create_board_array,
 };
+use crate::commands::fab_panel::{FabPanelSpec, create_fab_panel};
 
 /// A 40 x 30 mm two-layer board: black mask and ENIG on both sides, top legend
 /// only, three vias, two component holes, a mounting hole and a plated slot.
@@ -133,15 +135,65 @@ const BOARD: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 </IPC-2581>"#;
 
 fn array(separation: Separation) -> String {
+    array_of(BOARD, (2, 2), separation)
+}
+
+fn array_of(board: &str, (columns, rows): (u32, u32), separation: Separation) -> String {
     let options = BoardArrayCreateOptions {
-        columns: 2,
-        rows: 2,
+        columns,
+        rows,
         board_margin_mm: BoardMarginMm::all(5.0),
         edge_rail_mm: BoardMarginMm::all(5.0),
     };
-    create_board_array(BOARD, &options, false, separation, Resolution::default())
+    create_board_array(board, &options, false, separation, Resolution::default())
         .unwrap()
         .xml
+}
+
+/// The fixture board under another name, a 30 x 20 mm rectangle.
+fn gadget() -> String {
+    let outline = r#"<PolyStepSegment x="40" y="0"/>
+            <PolyStepSegment x="40" y="30"/>
+            <PolyStepSegment x="25" y="30"/>
+            <PolyStepSegment x="25" y="24"/>
+            <PolyStepSegment x="15" y="24"/>
+            <PolyStepSegment x="15" y="30"/>
+            <PolyStepSegment x="0" y="30"/>"#;
+    assert!(BOARD.contains(outline));
+    let rectangle = r#"<PolyStepSegment x="30" y="0"/>
+            <PolyStepSegment x="30" y="20"/>
+            <PolyStepSegment x="0" y="20"/>"#;
+    BOARD
+        .replace(outline, rectangle)
+        .replace(r#"x="35" y="25""#, r#"x="25" y="15""#)
+        .replace("widget", "gadget")
+}
+
+/// An array of widgets, held by tabs, and one of gadgets, which are scored.
+fn assembly_panels() -> [String; 2] {
+    [
+        array(Separation::MouseBite),
+        array_of(&gadget(), (2, 2), Separation::VScore),
+    ]
+}
+
+/// Two widget arrays and one of gadgets on an 18 x 24 with 1" margins.
+fn combo() -> String {
+    let mut spec = FabPanelSpec::default();
+    spec.edge_margin_mm = EdgeInsetsMm::all(25.4);
+    let sources = assembly_panels();
+    create_fab_panel(&sources, &[0, 1, 0], spec, false, Resolution::default())
+        .unwrap()
+        .xml
+}
+
+/// What an array's tooling sheets tag: its own fiducials and tooling holes.
+fn tagged(array: &ArrayData) -> (usize, usize) {
+    let own = array
+        .fiducials
+        .iter()
+        .filter(|fiducial| fiducial.board.is_none());
+    (own.count(), array.tooling.len())
 }
 
 fn with_source<T>(xml: &str, inspect: impl FnOnce(&Source<'_>) -> T) -> T {
@@ -294,7 +346,12 @@ fn the_specification_states_inks_and_finish_with_one_chip_each() {
     with_source(BOARD, |source| {
         let tools = data::drill_tools(source.imported, ArtworkScope::Board).unwrap();
         let board = BBox::new(Point::ZERO, Point::new(40.0, 30.0));
-        let rows = data::specification(source, &printed(source), &tools, board, None);
+        let rows = data::specification(
+            source,
+            &printed(source),
+            &tools,
+            data::board_rows(board, None),
+        );
         let row = |label: &str| {
             let row = rows.iter().find(|row| row.label == label);
             row.unwrap_or_else(|| panic!("no {label} row in {rows:?}"))
@@ -408,6 +465,7 @@ fn perforations_are_rows_and_holes_apart_are_tooling() {
         kind: HoleKind::NonPlated,
         layers: (1, 2),
         layer_count: 2,
+        castellated: false,
         hits: (0..4)
             .map(|hole| Hit::Hole(Point::new(f64::from(hole) * pitch, 0.0)))
             .chain([Hit::Hole(Point::new(50.0, 50.0))])
@@ -420,4 +478,84 @@ fn perforations_are_rows_and_holes_apart_are_tooling() {
     let (rows, apart) = data::perforations(&tool(20.0));
     assert!(rows.is_empty());
     assert_eq!(apart.len(), 5);
+}
+
+#[test]
+fn a_combo_panel_draws_each_type_of_assembly_panel_as_the_board_array() {
+    let xml = combo();
+    with_source(&xml, |source| {
+        let combo = ComboPanel::of(source).unwrap().expect("a combo panel");
+        let stock = FabPanelSpec::INCHES_18_X_24;
+        let (width, height) = (stock.width_mm(), stock.height_mm());
+        let near = |a: BBox, b: BBox| a.min.distance_to(b.min) + a.max.distance_to(b.max) < 1e-6;
+        assert!(near(
+            combo.stock,
+            BBox::new(Point::ZERO, Point::new(width, height))
+        ));
+        let usable = BBox::new(
+            Point::new(25.4, 25.4),
+            Point::new(width - 25.4, height - 25.4),
+        );
+        assert!(combo.usable.is_some_and(|stated| near(stated, usable)));
+        // One type per design, lettered in the order they were given.
+        let names = combo.types.iter().map(|kind| kind.name.as_str());
+        assert_eq!(names.collect::<Vec<_>>(), ["widget", "gadget"]);
+        let kinds = combo.panels.iter().map(|panel| panel.kind);
+        let mut kinds = kinds.collect::<Vec<_>>();
+        kinds.sort();
+        assert_eq!(kinds, [0, 0, 1]);
+        // A panel's datum is a corner of where it stands, however turned.
+        for panel in &combo.panels {
+            let (low, high) = (panel.bounds.min, panel.bounds.max);
+            let corners = [
+                low,
+                high,
+                Point::new(low.x, high.y),
+                Point::new(high.x, low.y),
+            ];
+            let at_corner = corners
+                .iter()
+                .any(|corner| corner.distance_to(panel.datum) < 1e-6);
+            assert!(at_corner, "{panel:?}");
+        }
+
+        // Each type is the array it was made from, in that array's frame:
+        // its own boards, and only its own tooling and fiducials.
+        let sizes = [(4, 110.0, 90.0), (4, 90.0, 70.0)];
+        for (kind, alone) in assembly_panels().iter().enumerate() {
+            let design = combo.rooted(source.imported, kind).unwrap();
+            let rooted = source.with_design(&design);
+            let name = &combo.types[kind].name;
+            assert_eq!(&data::design_name(&rooted), name);
+            let array = ArrayData::of(&rooted).unwrap().unwrap();
+            let bounds = array.bounds;
+            let (boards, width, height) = sizes[kind];
+            assert_eq!(array.boards.len(), boards, "{name}");
+            assert_eq!(
+                (bounds.min, bounds.width(), bounds.height()),
+                (Point::ZERO, width, height)
+            );
+            assert_eq!(array.scores.is_empty(), kind == 0, "{name}");
+            let expected = with_source(alone, |source| {
+                tagged(&ArrayData::of(source).unwrap().unwrap())
+            });
+            assert_eq!(tagged(&array), expected, "{name} as drawn alone");
+        }
+    });
+
+    let pdf = draw(&xml, &FabDrawingOptions::default());
+    let text = String::from_utf8_lossy(&pdf);
+    // The combo panel, each type's sheets, then the combo panel's layers.
+    let sheets = [
+        "COMBO PANEL",
+        "TYPE A BOARD",
+        "TYPE A ARRAY TOOLING, TOP SIDE",
+        "TYPE B DRILL",
+        "TYPE B ARRAY",
+        "COMBO PANEL, L1 F.Cu",
+    ];
+    for sheet in sheets {
+        assert!(text.contains(sheet), "no sheet {sheet}");
+    }
+    assert!(!text.contains("fab_"), "an internal name is lettered");
 }

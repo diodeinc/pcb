@@ -19,6 +19,50 @@ pub struct LayoutGraph {
     pub instances: Vec<LayoutInstance>,
 }
 
+impl LayoutGraph {
+    /// The part of the graph that `instance` places, rooted at its step and
+    /// in that step's own frame, as if the file were about that step: one
+    /// assembly panel of a fabrication panel drawn on its own.
+    pub fn rooted_at(&self, instance: u32) -> Option<Self> {
+        let root = self.instances.get(instance as usize)?;
+        let frame = root.transform.inverse()?;
+        let mut graph = Self {
+            root_step: Some(root.child_step),
+            steps: self.steps.clone(),
+            ..Self::default()
+        };
+        // Each placement with the index its copy takes, `None` for the root.
+        let mut parents = vec![(instance, None)];
+        while let Some((old, new)) = parents.pop() {
+            for repeat in self.repeats.iter() {
+                if repeat.parent_instance != Some(old) {
+                    continue;
+                }
+                let repeat_index = graph.repeats.len() as u32;
+                let first = graph.instances.len() as u32;
+                for index in repeat.instances.indices() {
+                    let child = self.instances.get(index as usize)?;
+                    parents.push((index, Some(graph.instances.len() as u32)));
+                    graph.instances.push(LayoutInstance {
+                        repeat: repeat_index,
+                        parent_instance: new,
+                        transform: frame.concat(child.transform),
+                        bbox: child.bbox.transformed(frame),
+                        ..child.clone()
+                    });
+                }
+                graph.repeats.push(LayoutRepeat {
+                    parent_instance: new,
+                    instances: Span::new(first, graph.instances.len() as u32 - first),
+                    bbox: repeat.bbox.transformed(frame),
+                    ..repeat.clone()
+                });
+            }
+        }
+        Some(graph)
+    }
+}
+
 /// Reusable IPC step definition.
 ///
 /// A step owns its local profile/layer features. A board array is represented
