@@ -5,8 +5,9 @@
 //! flat shaded.
 //!
 //! Copper is drawn flat, as KiCad's VRML export draws it: caps without
-//! walls. Caps resting on the board body and copper inside it are left
-//! out.
+//! walls. Caps resting on the board body are left out; copper inside the
+//! body is left out unless inner copper is requested. Each copper, pad and
+//! via vertex carries its net id (`0` = no net).
 
 use std::f64::consts::TAU;
 
@@ -29,7 +30,7 @@ const MAX_ERROR: f64 = 0.01;
 const TOUCHING: f64 = 1e-6;
 
 /// One optimized primitive per layer, in order.
-pub(crate) fn mesh(layers: &[Layer]) -> Vec<Primitive> {
+pub(crate) fn mesh(layers: &[Layer], include_inner_copper: bool) -> Vec<Primitive> {
     let body = layers
         .iter()
         .find_map(|layer| match (&layer.kind, &layer.shape) {
@@ -39,7 +40,7 @@ pub(crate) fn mesh(layers: &[Layer]) -> Vec<Primitive> {
     layers
         .par_iter()
         .map(|layer| {
-            let mut primitive = self::layer(layer, body);
+            let mut primitive = self::layer(layer, body, include_inner_copper);
             primitive.optimize();
             primitive
         })
@@ -47,9 +48,9 @@ pub(crate) fn mesh(layers: &[Layer]) -> Vec<Primitive> {
 }
 
 /// A layer's faces. Copper is drawn flat: the board `body`'s bottom and
-/// top, when it is exported, hide the caps resting on it and the copper
-/// inside it.
-fn layer(layer: &Layer, body: Option<(f64, f64)>) -> Primitive {
+/// top, when it is exported, hide caps resting on it (and copper inside it
+/// unless `include_inner_copper` is set).
+fn layer(layer: &Layer, body: Option<(f64, f64)>, include_inner_copper: bool) -> Primitive {
     let copper = layer.kind.is_copper();
     let parts: Vec<Primitive> = match &layer.shape {
         Shape::Solids(prisms) => {
@@ -62,7 +63,7 @@ fn layer(layer: &Layer, body: Option<(f64, f64)>) -> Primitive {
             };
             prisms
                 .par_iter()
-                .map(|p| prism(p, copper, body, error))
+                .map(|p| prism(p, copper, include_inner_copper, body, error))
                 .collect()
         }
         Shape::Faces { z, up, faces } => faces
@@ -73,7 +74,7 @@ fn layer(layer: &Layer, body: Option<(f64, f64)>) -> Primitive {
                     .map(|l| points(&l.polyline(MAX_ERROR)))
                     .collect();
                 let mut out = Primitive::default();
-                cap(&mut out, &rings, *z, *up);
+                cap(&mut out, &rings, *z, *up, None);
                 out
             })
             .collect(),
@@ -87,14 +88,25 @@ fn layer(layer: &Layer, body: Option<(f64, f64)>) -> Primitive {
 
 /// A prism's faces, with curves chorded within `error` millimetres; only
 /// its caps not hidden by the board `body` when it is copper.
-fn prism(prism: &Prism, copper: bool, body: Option<(f64, f64)>, error: f64) -> Primitive {
-    let Prism { z0, z1, solid } = prism;
+fn prism(
+    prism: &Prism,
+    copper: bool,
+    include_inner_copper: bool,
+    body: Option<(f64, f64)>,
+    error: f64,
+) -> Primitive {
+    let Prism { z0, z1, net, solid } = prism;
     let (z0, z1) = (*z0, *z1);
-    // Which faces the body hides: all of copper inside it, and a cap
-    // resting on it.
+    // Which faces the body hides: when inner copper is not requested, all
+    // copper inside the body and any cap on or inside it; when inner copper
+    // is requested, inner copper emits both caps and only caps resting flush
+    // on the body's outer faces are hidden.
     let (top_hidden, bottom_hidden) = match body.filter(|_| copper) {
-        Some((b0, b1)) if z0 >= b0 - TOUCHING && z1 <= b1 + TOUCHING => {
+        Some((b0, b1)) if !include_inner_copper && z0 >= b0 - TOUCHING && z1 <= b1 + TOUCHING => {
             return Primitive::default();
+        }
+        Some((b0, b1)) if include_inner_copper => {
+            ((z1 - b0).abs() <= TOUCHING, (z0 - b1).abs() <= TOUCHING)
         }
         Some((b0, b1)) => (
             (b0 - TOUCHING..b1 - TOUCHING).contains(&z1),
@@ -124,11 +136,12 @@ fn prism(prism: &Prism, copper: bool, body: Option<(f64, f64)>, error: f64) -> P
             round_hole(&mut out, hole, n);
         }
     }
+    let net = copper.then_some(*net);
     if !top_hidden {
-        cap(&mut out, &top, z1, true);
+        cap(&mut out, &top, z1, true, net);
     }
     if !bottom_hidden {
-        cap(&mut out, &bottom, z0, false);
+        cap(&mut out, &bottom, z0, false, net);
     }
     if !copper {
         walls(&mut out, &outer, true, z0, z1);
@@ -151,7 +164,7 @@ fn circle(c: DVec2, r: f64, n: usize) -> Vec<DVec2> {
 
 /// A flat region at `z`, facing up or down. Rings may wind either way:
 /// they are filled even-odd.
-fn cap(out: &mut Primitive, rings: &[Vec<DVec2>], z: f64, up: bool) {
+fn cap(out: &mut Primitive, rings: &[Vec<DVec2>], z: f64, up: bool, net: Option<u32>) {
     let contours: Vec<Vec<[f64; 2]>> = rings
         .iter()
         .filter(|r| r.len() >= 3)
@@ -171,6 +184,9 @@ fn cap(out: &mut Primitive, rings: &[Vec<DVec2>], z: f64, up: bool) {
     let base = out.positions.len() as u32;
     for [x, y] in triangulation.points {
         out.vertex(DVec3::new(x, y, z), normal);
+        if let Some(net) = net {
+            out.net_ids.push(net);
+        }
     }
     for t in triangulation.indices.as_chunks::<3>().0 {
         // Triangles come counter-clockwise, facing up.
@@ -240,7 +256,7 @@ fn round_hole(out: &mut Primitive, hole: &RoundHole, n: usize) {
             if narrow > 0.0 {
                 rings.push(circle(hole.center, narrow, n));
             }
-            cap(out, &rings, z0, up);
+            cap(out, &rings, z0, up, None);
             continue;
         }
         // The profile runs top down; the wall leans towards the axis.

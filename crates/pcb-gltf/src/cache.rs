@@ -155,6 +155,7 @@ fn encode(key: &CacheKey, entry: &CachedStep) -> Option<Vec<u8>> {
                 let Primitive {
                     positions,
                     normals,
+                    net_ids: _,
                     indices,
                 } = primitive;
                 if positions.len() != normals.len() {
@@ -236,6 +237,7 @@ fn decode(bytes: &[u8], key: &CacheKey) -> Option<CachedStep> {
                     Primitive {
                         positions,
                         normals,
+                        net_ids: Vec::new(),
                         indices,
                     },
                 ));
@@ -355,6 +357,7 @@ mod tests {
                 Primitive {
                     positions: vec![[0.0, -0.0, 1.5], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]],
                     normals: vec![[0.0, 0.0, 1.0]; 3],
+                    net_ids: Vec::new(),
                     indices: vec![0, 1, 2],
                 },
             )]),

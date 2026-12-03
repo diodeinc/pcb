@@ -8,14 +8,16 @@ use crate::Error;
 use crate::geom::{
     KICAD_MAX_ERROR, Vec2, Vec3, bezier_point, ccw_sweep, chord_count, circle_center, rotate_kicad,
 };
-use crate::sexpr::{Parser, unescape};
+use crate::sexpr::{Item, Parser, unescape};
 
 pub struct Board<'a> {
     pub(crate) version: u32,
     pub(crate) standalone_footprint: bool,
     pub(crate) thickness: f64,
     pub(crate) copper_layers: Vec<&'a str>,
+    pub(crate) copper_layer_roles: Vec<Option<&'a str>>,
     pub(crate) stackup: Option<Stackup>,
+    pub(crate) authored_stackup: Option<AuthoredStackup>,
     pub(crate) aux_origin: Vec2,
     pub(crate) grid_origin: Vec2,
     /// Board-wide via fill and cap defaults from `(setup ...)`.
@@ -221,16 +223,84 @@ pub(crate) struct StackLayer {
     pub(crate) thickness: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StackupLayerKind {
+    Silkscreen,
+    SolderPaste,
+    SolderMask,
+    Copper,
+    Dielectric,
+    Other,
+}
+
+impl StackupLayerKind {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Silkscreen => "Silkscreen",
+            Self::SolderPaste => "SolderPaste",
+            Self::SolderMask => "SolderMask",
+            Self::Copper => "Copper",
+            Self::Dielectric => "Dielectric",
+            Self::Other => "Other",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StackupSide {
+    Front,
+    Back,
+}
+
+impl StackupSide {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Front => "Front",
+            Self::Back => "Back",
+        }
+    }
+}
+
+/// Full authored stackup metadata parsed from `(setup (stackup ...))`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AuthoredStackup {
+    pub(crate) layers: Vec<AuthoredStackupLayer>,
+    pub(crate) copper_finish: Option<String>,
+    pub(crate) dielectric_constraints: Option<bool>,
+    pub(crate) edge_connector: Option<String>,
+    pub(crate) castellated_pads: bool,
+    pub(crate) edge_plating: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct AuthoredStackupLayer {
+    pub(crate) name: String,
+    pub(crate) sublayer_index: usize,
+    pub(crate) kind: StackupLayerKind,
+    pub(crate) side: Option<StackupSide>,
+    pub(crate) layer_type: Option<String>,
+    pub(crate) thickness: Option<f64>,
+    pub(crate) color: Option<String>,
+    pub(crate) material: Option<String>,
+    pub(crate) epsilon_r: Option<f64>,
+    pub(crate) loss_tangent: Option<f64>,
+    pub(crate) dielectric_form: Option<String>,
+}
+
 pub(crate) struct Footprint<'a> {
     pub(crate) reference: &'a str,
     pub(crate) lib_id: Cow<'a, str>,
     pub(crate) value: Cow<'a, str>,
     pub(crate) uuid: &'a str,
+    pub(crate) kicad_path: Option<Cow<'a, str>>,
+    pub(crate) description: Option<Cow<'a, str>>,
+    pub(crate) properties: Vec<(Cow<'a, str>, Cow<'a, str>)>,
     pub(crate) at: Vec2,
     pub(crate) rotation: f64,
     pub(crate) back: bool,
     pub(crate) dnp: bool,
     pub(crate) mount: Mount,
+    pub(crate) has_tht_pad: bool,
     pub(crate) exclude_from_bom: bool,
     pub(crate) exclude_from_pos: bool,
     pub(crate) board_only: bool,
@@ -573,6 +643,25 @@ impl<'a> Board<'a> {
             })
     }
 
+    /// Copper layer names from top (`F.Cu`) to bottom (`B.Cu`).
+    pub fn copper_layers(&self) -> &[&str] {
+        &self.copper_layers
+    }
+
+    /// Copper layer role declared in `(layers ...)` for `name` (e.g. `signal`, `power`, `mixed`).
+    pub(crate) fn copper_role_of(&self, name: &str) -> Option<String> {
+        let idx = self.copper_layers.iter().position(|&c| c == name)?;
+        let role = (*self.copper_layer_roles.get(idx)?)?;
+        Some(match role.to_ascii_lowercase().as_str() {
+            "signal" => "signal".to_owned(),
+            "power" => "power".to_owned(),
+            "mixed" => "mixed".to_owned(),
+            "jumper" => "jumper".to_owned(),
+            "ground" => "ground".to_owned(),
+            _ => role.to_owned(),
+        })
+    }
+
     /// Parse a board; with `copper` false, pad copper, tracks and zone
     /// fills are skipped, which is a fifth of the parse time on large
     /// boards and all an export without copper needs; with `graphics`
@@ -586,7 +675,9 @@ impl<'a> Board<'a> {
             standalone_footprint: false,
             thickness: DEFAULT_THICKNESS,
             copper_layers: Vec::new(),
+            copper_layer_roles: Vec::new(),
             stackup: None,
+            authored_stackup: None,
             aux_origin: Vec2::ZERO,
             grid_origin: Vec2::ZERO,
             fill_vias: false,
@@ -630,6 +721,7 @@ impl<'a> Board<'a> {
             Some(root @ ("footprint" | "module")) => {
                 board.standalone_footprint = true;
                 board.copper_layers = vec!["F.Cu", "B.Cu"];
+                board.copper_layer_roles = vec![Some("signal"), Some("signal")];
                 scratch.legacy = root == "module";
                 board.parse_footprint(&mut p, &mut scratch)?;
                 if !p.at_end() {
@@ -726,7 +818,9 @@ impl<'a> Board<'a> {
             if let Some(layer) = p.atom()?
                 && layer.ends_with(".Cu")
             {
+                let role = p.atom()?;
                 self.copper_layers.push(layer);
+                self.copper_layer_roles.push(role);
             }
             p.skip()?;
         }
@@ -799,60 +893,149 @@ impl<'a> Board<'a> {
             core_color: None,
             finish_color: None,
         };
+        let mut authored = AuthoredStackup::default();
         while let Some(name) = p.open()? {
-            if name == "copper_finish" {
-                stackup.finish_color = p.atom()?.and_then(finish_color);
-                p.skip()?;
-                continue;
-            }
-            if name != "layer" {
-                p.skip()?;
-                continue;
-            }
-            let layer_name = p.atom()?.unwrap_or("");
-            let mut kind = "";
-            let mut thickness = 0.0;
-            let mut color = None;
-            while let Some(field) = p.open()? {
-                match field {
-                    "type" => kind = p.atom()?.unwrap_or(""),
-                    "thickness" => thickness += p.f64("stackup thickness")?,
-                    "color" => color = p.atom()?,
-                    _ => {}
+            match name {
+                "copper_finish" => {
+                    let finish = p.atom()?.map(|s| unescape(s).into_owned());
+                    stackup.finish_color = finish.as_deref().and_then(finish_color);
+                    authored.copper_finish = finish;
+                    p.skip()?;
                 }
-                p.skip()?;
-            }
-            match kind {
-                "copper" => stackup.layers.push(StackLayer {
-                    copper: true,
-                    thickness,
-                }),
-                "core" | "prepreg" => {
-                    stackup.layers.push(StackLayer {
-                        copper: false,
-                        thickness,
-                    });
-                    if kind == "core"
-                        && let Some(c) = color.and_then(mask_color)
+                "dielectric_constraints" => {
+                    authored.dielectric_constraints = parse_yes_no(p.atom()?);
+                    p.skip()?;
+                }
+                "edge_connector" => {
+                    authored.edge_connector = p
+                        .atom()?
+                        .map(|s| parse_edge_connector(unescape(s).into_owned()));
+                    p.skip()?;
+                }
+                "castellated_pads" => {
+                    authored.castellated_pads = parse_yes_no(p.atom()?).unwrap_or(true);
+                    p.skip()?;
+                }
+                "edge_plating" => {
+                    authored.edge_plating = parse_yes_no(p.atom()?).unwrap_or(true);
+                    p.skip()?;
+                }
+                "layer" => {
+                    let Some(first) = p.atom()? else {
+                        p.skip()?;
+                        continue;
+                    };
+                    let layer_name = if first == "dielectric" {
+                        if let Some(num) = p.atom()? {
+                            format!("dielectric {num}")
+                        } else {
+                            first.to_owned()
+                        }
+                    } else {
+                        unescape(first).into_owned()
+                    };
+                    let kind = stackup_layer_kind(&layer_name);
+                    let side = stackup_layer_side(&layer_name);
+                    let mut sublayers = vec![StackupLayerProps::default()];
+                    while let Some(item) = p.next_item()? {
+                        match item {
+                            Item::Atom("addsublayer") if kind == StackupLayerKind::Dielectric => {
+                                sublayers.push(StackupLayerProps::default());
+                            }
+                            Item::Atom(_) => {}
+                            Item::Open("addsublayer") if kind == StackupLayerKind::Dielectric => {
+                                p.skip()?;
+                                sublayers.push(StackupLayerProps::default());
+                            }
+                            Item::Open(field) => {
+                                let props = sublayers.last_mut().unwrap();
+                                match field {
+                                    "type" => {
+                                        props.layer_type =
+                                            p.atom()?.map(|s| unescape(s).into_owned())
+                                    }
+                                    "thickness" => {
+                                        props.thickness = Some(p.f64("stackup thickness")?)
+                                    }
+                                    "color" => {
+                                        props.color = p.atom()?.map(|s| unescape(s).into_owned())
+                                    }
+                                    "material" => {
+                                        props.material = p.atom()?.map(|s| unescape(s).into_owned())
+                                    }
+                                    "epsilon_r" => {
+                                        props.epsilon_r = Some(p.f64("stackup epsilon_r")?)
+                                    }
+                                    "loss_tangent" => {
+                                        props.loss_tangent = Some(p.f64("stackup loss_tangent")?)
+                                    }
+                                    _ => {}
+                                }
+                                p.skip()?;
+                            }
+                        }
+                    }
+                    while sublayers.len() > 1
+                        && sublayers.last().is_some_and(StackupLayerProps::is_empty)
                     {
-                        stackup.core_color = Some(c);
+                        sublayers.pop();
+                    }
+                    for (sublayer_index, props) in sublayers.into_iter().enumerate() {
+                        let layer_type = props.layer_type.as_deref().unwrap_or("");
+                        if layer_type == "copper" {
+                            stackup.layers.push(StackLayer {
+                                copper: true,
+                                thickness: props.thickness.unwrap_or(0.0),
+                            });
+                        } else if matches!(layer_type, "core" | "prepreg")
+                            || kind == StackupLayerKind::Dielectric
+                        {
+                            stackup.layers.push(StackLayer {
+                                copper: false,
+                                thickness: props.thickness.unwrap_or(0.0),
+                            });
+                            if layer_type == "core"
+                                && let Some(c) = props.color.as_deref().and_then(mask_color)
+                            {
+                                stackup.core_color = Some(c);
+                            }
+                        } else {
+                            let slot = match layer_name.as_str() {
+                                "F.Mask" => Some(&mut stackup.front_mask_color),
+                                "B.Mask" => Some(&mut stackup.back_mask_color),
+                                "F.SilkS" => Some(&mut stackup.front_silk_color),
+                                "B.SilkS" => Some(&mut stackup.back_silk_color),
+                                _ => None,
+                            };
+                            if let Some(slot) = slot {
+                                *slot = props.color.as_deref().and_then(mask_color);
+                            }
+                        }
+                        let dielectric_form = (kind == StackupLayerKind::Dielectric)
+                            .then(|| props.layer_type.as_deref().map(parse_dielectric_form))
+                            .flatten();
+                        authored.layers.push(AuthoredStackupLayer {
+                            name: layer_name.clone(),
+                            sublayer_index,
+                            kind,
+                            side,
+                            layer_type: props.layer_type,
+                            thickness: props.thickness,
+                            color: props.color,
+                            material: props.material,
+                            epsilon_r: props.epsilon_r,
+                            loss_tangent: props.loss_tangent,
+                            dielectric_form,
+                        });
                     }
                 }
-                _ => {
-                    let slot = match layer_name {
-                        "F.Mask" => &mut stackup.front_mask_color,
-                        "B.Mask" => &mut stackup.back_mask_color,
-                        "F.SilkS" => &mut stackup.front_silk_color,
-                        "B.SilkS" => &mut stackup.back_silk_color,
-                        _ => continue,
-                    };
-                    *slot = color.and_then(mask_color);
-                }
+                _ => p.skip()?,
             }
         }
         if stackup.layers.iter().any(|l| l.copper) {
             self.stackup = Some(stackup);
         }
+        self.authored_stackup = Some(authored);
         Ok(())
     }
 
@@ -867,11 +1050,15 @@ impl<'a> Board<'a> {
             lib_id,
             value: Cow::Borrowed(""),
             uuid: "",
+            kicad_path: None,
+            description: None,
+            properties: Vec::new(),
             at: Vec2::ZERO,
             rotation: 0.0,
             back: false,
             dnp: false,
             mount: Mount::Unspecified,
+            has_tht_pad: false,
             exclude_from_bom: false,
             exclude_from_pos: false,
             board_only: false,
@@ -910,6 +1097,14 @@ impl<'a> Board<'a> {
                     fp.uuid = p.atom()?.unwrap_or("");
                     p.skip()?;
                 }
+                "descr" => {
+                    fp.description = p.atom()?.filter(|s| !s.is_empty()).map(unescape);
+                    p.skip()?;
+                }
+                "path" => {
+                    fp.kicad_path = p.atom()?.filter(|s| !s.is_empty()).map(unescape);
+                    p.skip()?;
+                }
                 "attr" => {
                     while let Some(a) = p.atom()? {
                         match a {
@@ -935,7 +1130,8 @@ impl<'a> Board<'a> {
                     match key {
                         Some("Reference") => fp.reference = value,
                         Some("Value") => scratch.value = unescape(value),
-                        _ => {}
+                        Some(k) => fp.properties.push((unescape(k), unescape(value))),
+                        None => {}
                     }
                     if scratch.graphics {
                         scratch.texts.extend(parse_text(p, value, true)?);
@@ -1001,8 +1197,16 @@ impl<'a> Board<'a> {
                     {
                         fp.nets.push(net);
                     }
+                    let last_bit = 1u64 << self.copper_layers.len().saturating_sub(1).min(63);
                     for pad in &pads {
                         grow_extent(&mut fp.extent, pad, fp.rotation);
+                        if pad.kind == PadKind::ThroughHole
+                            || (self.copper_layers.len() > 1
+                                && pad.layers & 1 != 0
+                                && pad.layers & last_bit != 0)
+                        {
+                            fp.has_tht_pad = true;
+                        }
                     }
                     // Pads are copper, and also what opens the mask.
                     if scratch.copper || scratch.graphics {
@@ -1492,6 +1696,71 @@ pub(crate) fn linear_to_srgb(v: f64) -> f64 {
         v * 12.92
     } else {
         1.055 * v.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+#[derive(Default)]
+struct StackupLayerProps {
+    layer_type: Option<String>,
+    thickness: Option<f64>,
+    color: Option<String>,
+    material: Option<String>,
+    epsilon_r: Option<f64>,
+    loss_tangent: Option<f64>,
+}
+
+impl StackupLayerProps {
+    fn is_empty(&self) -> bool {
+        self.layer_type.is_none()
+            && self.thickness.is_none()
+            && self.color.is_none()
+            && self.material.is_none()
+            && self.epsilon_r.is_none()
+            && self.loss_tangent.is_none()
+    }
+}
+
+fn stackup_layer_kind(name: &str) -> StackupLayerKind {
+    if name.ends_with(".Cu") {
+        StackupLayerKind::Copper
+    } else if name.eq_ignore_ascii_case("F.SilkS") || name.eq_ignore_ascii_case("B.SilkS") {
+        StackupLayerKind::Silkscreen
+    } else if name.eq_ignore_ascii_case("F.Paste") || name.eq_ignore_ascii_case("B.Paste") {
+        StackupLayerKind::SolderPaste
+    } else if name.eq_ignore_ascii_case("F.Mask") || name.eq_ignore_ascii_case("B.Mask") {
+        StackupLayerKind::SolderMask
+    } else if name.to_ascii_lowercase().starts_with("dielectric ")
+        || name.eq_ignore_ascii_case("dielectric")
+    {
+        StackupLayerKind::Dielectric
+    } else {
+        StackupLayerKind::Other
+    }
+}
+
+fn stackup_layer_side(name: &str) -> Option<StackupSide> {
+    if name.starts_with("F.") {
+        Some(StackupSide::Front)
+    } else if name.starts_with("B.") {
+        Some(StackupSide::Back)
+    } else {
+        None
+    }
+}
+
+fn parse_dielectric_form(value: &str) -> String {
+    match value.to_ascii_lowercase().as_str() {
+        "core" => "core".to_owned(),
+        "prepreg" => "prepreg".to_owned(),
+        _ => value.to_owned(),
+    }
+}
+
+fn parse_edge_connector(value: String) -> String {
+    match value.to_ascii_lowercase().as_str() {
+        "yes" => "yes".to_owned(),
+        "bevelled" => "bevelled".to_owned(),
+        _ => value,
     }
 }
 

@@ -556,7 +556,7 @@ fn the_manifest_ties_every_instance_to_its_footprint() {
     ));
     let run = export(&text, &visual()).unwrap();
     let manifest = &run.stats["pcb"];
-    assert_eq!(manifest["schema"], "pcb-scene/1");
+    assert_eq!(manifest["schema"], "pcb-scene/2");
     let footprints = manifest["footprints"].as_array().unwrap();
     assert_eq!(footprints.len(), 3);
     assert_eq!(footprints[1]["side"], "back");
@@ -580,7 +580,10 @@ fn a_huge_board_keeps_mask_and_copper_apart_in_depth() {
     );
     let run = export(&text, &visual()).unwrap();
     let z = layer_z(&run);
-    assert!(z["soldermask:front"].0 - z["pads:"].1 >= 0.0145, "{z:?}");
+    assert!(
+        z["soldermask:front"].0 - z["pads:front"].1 >= 0.0145,
+        "{z:?}"
+    );
 }
 
 #[test]
@@ -804,7 +807,7 @@ fn graphics_on_copper_layers_are_copper() {
 "#,
     );
     let run = export(&text, &visual()).unwrap();
-    let front = area_up(&run, "copper", None);
+    let front = area_up(&run, "copper", Some("front"));
     near(front, 29.22 + 16.81, 0.6);
     let back: f64 = run.stats["things"]
         .as_array()
@@ -812,7 +815,7 @@ fn graphics_on_copper_layers_are_copper() {
         .iter()
         .filter(|t| t["kind"] == "board")
         .flat_map(|t| t["primitives"].as_array().unwrap())
-        .filter(|p| p["extras"]["layer"] == "copper")
+        .filter(|p| p["extras"]["layer"] == "copper" && p["extras"]["side"] == "back")
         .map(|p| p["areaDown"].as_f64().unwrap() * 1e6)
         .sum();
     near(back, 6.5 * 4.5 - 5.5 * 3.5, 0.3);
@@ -827,8 +830,8 @@ fn copper_is_cut_to_the_board_outline_as_in_kicads_vrml_export() {
 (segment (start 25 5) (end 33 5) (width 1) (layer "F.Cu") (net 0))
 "#,
     );
-    let pads = |r: &Run| area_up(r, "pads", None);
-    let tracks = |r: &Run| area_up(r, "copper", None);
+    let pads = |r: &Run| area_up(r, "pads", Some("front"));
+    let tracks = |r: &Run| area_up(r, "copper", Some("front"));
     let plain = export(&text, &copper()).unwrap();
     let clipped = export(&text, &visual()).unwrap();
     near(pads(&plain), 4.0, 0.05);
@@ -897,13 +900,13 @@ fn standalone_kicad_mod_with_embedded_step_exports_cleanly_and_deterministically
         !z.contains_key("body:") && !z.contains_key("soldermask:front"),
         "{z:?}"
     );
-    near(area_up(&run, "pads", None), 4.0, 0.05);
+    near(area_up(&run, "pads", Some("front")), 4.0, 0.05);
     near(area_up(&run, "paste", Some("front")), 4.0, 0.05);
     assert!(area_up(&run, "silkscreen", Some("front")) > 0.5);
 
     // Manifest links both model instances cleanly.
     let manifest = &run.stats["pcb"];
-    assert_eq!(manifest["schema"], "pcb-scene/1");
+    assert_eq!(manifest["schema"], "pcb-scene/2");
     assert_eq!(manifest["complete"], true);
     assert_eq!(manifest["board"]["syntheticOutline"], false);
     let fp = &manifest["footprints"][0];
@@ -949,11 +952,11 @@ fn standalone_kicad_mod_with_embedded_step_exports_cleanly_and_deterministically
         cutout_default.stats["pcb"]["board"]["syntheticOutline"],
         false
     );
-    near(area_up(&cutout_default, "pads", None), 4.0, 0.05);
+    near(area_up(&cutout_default, "pads", Some("front")), 4.0, 0.05);
 
     let cutout_synth = export(with_cutout, &synth_opts).unwrap();
     assert_eq!(cutout_synth.stats["pcb"]["board"]["syntheticOutline"], true);
-    near(area_up(&cutout_synth, "pads", None), 4.0, 0.05);
+    near(area_up(&cutout_synth, "pads", Some("front")), 4.0, 0.05);
     assert!(area_up(&cutout_synth, "silkscreen", Some("front")) > 0.2);
 }
 
@@ -971,7 +974,7 @@ fn standalone_kicad_mod_without_embedded_models_supports_pads_only_and_proxies()
     assert!(run.report.warnings.is_empty(), "{:?}", run.report.warnings);
     assert!(run.coverage().is_complete());
     assert_eq!(run.stats["pcb"]["footprints"][0]["proxy"], false);
-    near(area_up(&run, "pads", None), 2.0, 0.05);
+    near(area_up(&run, "pads", Some("front")), 2.0, 0.05);
     assert!(area_up(&run, "silkscreen", Some("front")) > 0.2);
 
     // Footprint-only draws a 3x1x1 proxy box over the pads.
@@ -1002,7 +1005,7 @@ fn standalone_kicad_mod_without_embedded_models_supports_pads_only_and_proxies()
     assert!(!pads_only.coverage().is_complete());
     assert_eq!(pads_only.status("U1"), [Status::Absent]);
     assert_eq!(pads_only.stats["pcb"]["footprints"][0]["proxy"], false);
-    near(area_up(&pads_only, "pads", None), 2.0, 0.05);
+    near(area_up(&pads_only, "pads", Some("front")), 2.0, 0.05);
 
     let with_proxy = export(
         missing_model,
@@ -1061,11 +1064,20 @@ fn standalone_kicad_mod_through_hole_and_legacy_module_preserve_drills_and_offse
 
     // Through-hole pads span F.Cu and B.Cu with drill openings subtracted.
     let z = layer_z(&run);
-    assert!(z["pads:"].0 < 0.0 && z["pads:"].1 > 1.5, "{z:?}");
+    assert!(
+        z["pads:back"].0 < 0.0
+            && z["pads:front"].1 > 1.5
+            && z["pads:"].0 < 0.0
+            && z["pads:"].1 > 1.5,
+        "{z:?}"
+    );
     let pi = std::f64::consts::PI;
     let expected_tht = (pi * (1.0 - 0.25) + pi * (0.25 - 0.475 * 0.475))
         + ((2.0 + pi) - (1.0 + pi * 0.25) + ((1.0 + pi * 0.25) - (1.0 + pi * 0.475 * 0.475)));
-    near(area_up(&run, "pads", None), expected_tht * 2.0 + 1.0, 0.25);
+    let total_pads = area_up(&run, "pads", Some("front"))
+        + area_up(&run, "pads", Some("back"))
+        + area_up(&run, "pads", None);
+    near(total_pads, expected_tht * 2.0 + 1.0, 0.25);
 
     // KiCad 5 `(at (xyz 0.1 0 0))` places the 2x2 block at x = 2.54..4.54 mm.
     let (lo, hi) = run.bounds("J1");
@@ -1266,4 +1278,640 @@ fn step_model_cache_keys_by_simplify_error_and_preserves_board_names() {
     assert_eq!(export_raw(&board_scaled, &options, &cache).0, uncached_c);
     assert_eq!(export_raw(&board_scaled, &options, &cache).0, uncached_c);
     assert_eq!(cache_files(dir.path()).len(), 3);
+}
+
+fn board_prims(run: &Run) -> Vec<&Value> {
+    run.stats["things"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["kind"] == "board")
+        .flat_map(|t| t["primitives"].as_array().unwrap())
+        .collect()
+}
+
+fn find_prim(run: &Run, pred: impl Fn(&Value) -> bool) -> Option<&Value> {
+    board_prims(run).into_iter().find(|p| pred(p))
+}
+
+#[test]
+fn inner_copper_is_exported_per_layer_when_requested() {
+    let text = format!(
+        r#"(kicad_pcb (version 20241229) (generator "pcbnew")
+  (general (thickness 1.6) (legacy_teardrops no))
+  (layers
+    (0 "F.Cu" signal)
+    (1 "In1.Cu" power)
+    (2 "In2.Cu" mixed)
+    (31 "B.Cu" signal)
+    (44 "Edge.Cuts" user))
+  (setup
+    (stackup
+      (layer "F.Cu" (type "copper") (thickness 0.035))
+      (layer "dielectric 1" (type "prepreg") (thickness 0.2))
+      (layer "In1.Cu" (type "copper") (thickness 0.0152))
+      (layer "dielectric 2" (type "core") (thickness 1.065))
+      (layer "In2.Cu" (type "copper") (thickness 0.0152))
+      (layer "dielectric 3" (type "prepreg") (thickness 0.2))
+      (layer "B.Cu" (type "copper") (thickness 0.035)))
+    (aux_axis_origin 0 0)
+    (grid_origin 0 0))
+  (net 0 "")
+  (net 1 "GND")
+  (net 2 "SIG")
+  {OUTLINE}
+  (segment (start 2 4) (end 12 4) (width 1.0) (layer "F.Cu") (net 2))
+  (segment (start 2 8) (end 16 8) (width 1.2) (layer "In1.Cu") (net 2))
+  (segment (start 2 12) (end 10 12) (width 0.8) (layer "In2.Cu") (net 1))
+  (segment (start 2 16) (end 18 16) (width 1.0) (layer "B.Cu") (net 1))
+  (zone (net 1) (net_name "GND") (layer "In1.Cu")
+    (polygon (pts (xy 20 2) (xy 28 2) (xy 28 10) (xy 20 10)))
+    (filled_polygon (layer "In1.Cu") (pts (xy 20 2) (xy 28 2) (xy 28 10) (xy 20 10))))
+  (via (at 6 10) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu") (net 1))
+  (via (at 10 10) (size 0.8) (drill 0.4) (layers "F.Cu" "In1.Cu") (net 2))
+  (via (at 14 10) (size 0.8) (drill 0.4) (layers "In1.Cu" "In2.Cu") (net 1))
+  (footprint "Lib:THT" (layer "F.Cu") (at 24 15) (property "Reference" "J1" (at 0 0) (layer "F.SilkS")) (attr through_hole)
+    (pad "1" thru_hole circle (at 0 0) (size 2.0 2.0) (drill 1.0) (layers "*.Cu" "*.Mask") (net 1 "GND")))
+  (footprint "Lib:SMD" (layer "B.Cu") (at 18 5) (property "Reference" "R1" (at 0 0) (layer "B.SilkS")) (attr smd)
+    (pad "1" smd rect (at 0 0) (size 1.5 1.0) (layers "B.Cu" "B.Mask") (net 2 "SIG")))
+)"#
+    );
+
+    // Without --include-inner-copper, only outer copper layers appear.
+    let outer_only = export(&text, &visual()).unwrap();
+    let outer_copper: Vec<&Value> = board_prims(&outer_only)
+        .into_iter()
+        .filter(|p| p["extras"]["layer"] == "copper")
+        .collect();
+    assert_eq!(outer_copper.len(), 2);
+    assert_eq!(outer_copper[0]["extras"]["copperLayer"], 0);
+    assert_eq!(outer_copper[0]["extras"]["copperLayerName"], "F.Cu");
+    assert_eq!(outer_copper[0]["extras"]["side"], "front");
+    assert!(outer_copper[0]["areaUp"].as_f64().unwrap() > 0.0);
+    assert_eq!(outer_copper[0]["areaDown"].as_f64().unwrap(), 0.0);
+    assert_eq!(outer_copper[1]["extras"]["copperLayer"], 3);
+    assert_eq!(outer_copper[1]["extras"]["copperLayerName"], "B.Cu");
+    assert_eq!(outer_copper[1]["extras"]["side"], "back");
+    assert_eq!(outer_copper[1]["areaUp"].as_f64().unwrap(), 0.0);
+    assert!(outer_copper[1]["areaDown"].as_f64().unwrap() > 0.0);
+    assert!(find_prim(&outer_only, |p| p["extras"]["copperLayerName"] == "In1.Cu").is_none());
+    assert!(find_prim(&outer_only, |p| p["extras"]["copperLayerName"] == "In2.Cu").is_none());
+
+    // With --include-inner-copper, all four copper layers, inner pads, and inner via ends appear.
+    let inner_opts = with(visual(), |o| o.inner_copper = true);
+    let with_inner = export(&text, &inner_opts).unwrap();
+    let manifest = &with_inner.stats["pcb"];
+    let copper_z = manifest["board"]["copperZ"].as_array().unwrap();
+    assert_eq!(copper_z.len(), 4);
+
+    let copper_prims: Vec<&Value> = board_prims(&with_inner)
+        .into_iter()
+        .filter(|p| p["extras"]["layer"] == "copper")
+        .collect();
+    let names: Vec<&str> = copper_prims
+        .iter()
+        .map(|p| p["extras"]["copperLayerName"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]);
+
+    for (idx, prim) in copper_prims.iter().enumerate() {
+        assert_eq!(prim["extras"]["copperLayer"], idx as u64);
+        let expected_side = match idx {
+            0 => Value::from("front"),
+            3 => Value::from("back"),
+            _ => Value::Null,
+        };
+        assert_eq!(prim["extras"]["side"], expected_side);
+        let z0 = copper_z[idx][0].as_f64().unwrap();
+        let z1 = copper_z[idx][1].as_f64().unwrap();
+        // glTF +Y is scene +Z (metres).
+        let got_z0 = prim["min"][1].as_f64().unwrap() * 1e3;
+        let got_z1 = prim["max"][1].as_f64().unwrap() * 1e3;
+        match idx {
+            0 => {
+                // Only the top face above the board body is emitted.
+                near(got_z0, z1, 1e-3);
+                near(got_z1, z1, 1e-3);
+                assert!(prim["areaUp"].as_f64().unwrap() > 0.0);
+                assert_eq!(prim["areaDown"].as_f64().unwrap(), 0.0);
+            }
+            3 => {
+                // Only the bottom face below the board body is emitted.
+                near(got_z0, z0, 1e-3);
+                near(got_z1, z0, 1e-3);
+                assert_eq!(prim["areaUp"].as_f64().unwrap(), 0.0);
+                assert!(prim["areaDown"].as_f64().unwrap() > 0.0);
+            }
+            _ => {
+                // Inner copper emits both top and bottom caps at its stackup Z heights.
+                near(got_z0, z0, 1e-3);
+                near(got_z1, z1, 1e-3);
+                let up = prim["areaUp"].as_f64().unwrap() * 1e6;
+                let down = prim["areaDown"].as_f64().unwrap() * 1e6;
+                assert!(
+                    up > 5.0,
+                    "expected inner copper area on layer {idx}, got {up}"
+                );
+                near(up, down, 0.1);
+            }
+        }
+    }
+
+    // Through-hole pad produces per-layer pads on all 4 copper layers plus a barrel primitive.
+    let pad_prims: Vec<&Value> = board_prims(&with_inner)
+        .into_iter()
+        .filter(|p| p["extras"]["layer"] == "pads")
+        .collect();
+    let pad_layers: Vec<Option<&str>> = pad_prims
+        .iter()
+        .map(|p| p["extras"]["copperLayerName"].as_str())
+        .collect();
+    assert_eq!(
+        pad_layers,
+        vec![
+            Some("F.Cu"),
+            Some("In1.Cu"),
+            Some("In2.Cu"),
+            Some("B.Cu"),
+            None
+        ]
+    );
+    let barrel = pad_prims.last().unwrap();
+    assert_eq!(barrel["extras"]["barrel"], true);
+    assert!(barrel["extras"]["side"].is_null());
+
+    // Inner vias (blind bottom + buried both caps) increase via geometry over outer-only export.
+    let via_area = |r: &Run| -> f64 {
+        let p = find_prim(r, |p| p["extras"]["layer"] == "vias").unwrap();
+        (p["areaUp"].as_f64().unwrap() + p["areaDown"].as_f64().unwrap()) * 1e6
+    };
+    assert!(via_area(&with_inner) > via_area(&outer_only) + 0.01);
+
+    // Output is deterministic across repeated exports with inner copper enabled.
+    let board = Board::parse(text.as_bytes()).unwrap();
+    let (mut glb_a, mut glb_b) = (Vec::new(), Vec::new());
+    pcb_gltf::export(&board, &inner_opts, &mut glb_a, &mut Report::default()).unwrap();
+    pcb_gltf::export(&board, &inner_opts, &mut glb_b, &mut Report::default()).unwrap();
+    assert_eq!(glb_a, glb_b);
+}
+
+#[test]
+fn net_ids_round_trip_on_copper_pads_and_vias_and_are_omitted_elsewhere() {
+    let text = format!(
+        r#"(kicad_pcb (version 20241229) (generator "pcbnew")
+  (general (thickness 1.6) (legacy_teardrops no))
+  (layers
+    (0 "F.Cu" signal)
+    (1 "In1.Cu" power)
+    (2 "B.Cu" signal)
+    (44 "Edge.Cuts" user))
+  (setup
+    (stackup
+      (layer "F.Cu" (type "copper") (thickness 0.035))
+      (layer "dielectric 1" (type "prepreg") (thickness 0.7))
+      (layer "In1.Cu" (type "copper") (thickness 0.018))
+      (layer "dielectric 2" (type "core") (thickness 0.8))
+      (layer "B.Cu" (type "copper") (thickness 0.035)))
+    (aux_axis_origin 0 0)
+    (grid_origin 0 0))
+  (net 0 "")
+  (net 1 "GND")
+  (net 2 "VCC")
+  (net 3 "SIG")
+  {OUTLINE}
+  (segment (start 2 3) (end 12 3) (width 1.0) (layer "F.Cu") (net 1))
+  (segment (start 2 6) (end 8 6) (width 1.0) (layer "F.Cu") (net 3))
+  (gr_poly (pts (xy 2 9) (xy 6 9) (xy 6 12) (xy 2 12)) (stroke (width 0.1) (type default)) (fill yes) (layer "F.Cu"))
+  (segment (start 2 15) (end 10 15) (width 1.0) (layer "In1.Cu") (net 2))
+  (zone (net 1) (net_name "GND") (layer "In1.Cu")
+    (polygon (pts (xy 14 12) (xy 20 12) (xy 20 18) (xy 14 18)))
+    (filled_polygon (layer "In1.Cu") (pts (xy 14 12) (xy 20 12) (xy 20 18) (xy 14 18))))
+  (via (at 24 4) (size 1.0) (drill 0.5) (layers "F.Cu" "B.Cu") (net 2))
+  (via (at 27 4) (size 1.0) (drill 0.5) (layers "F.Cu" "B.Cu") (net 0))
+  (footprint "Lib:IC" (layer "F.Cu") (at 18 5) (property "Reference" "U1" (at 0 0) (layer "F.SilkS")) (attr smd)
+    (pad "1" smd rect (at -2 0) (size 2 1) (layers "F.Cu" "F.Mask" "F.Paste") (net 2 "VCC"))
+    (pad "2" smd rect (at 2 0) (size 3 1) (layers "F.Cu" "F.Mask" "F.Paste") (net 3 "SIG"))
+    {model})
+  (footprint "Lib:HDR" (layer "F.Cu") (at 25 14) (property "Reference" "J1" (at 0 0) (layer "F.SilkS")) (attr through_hole)
+    (pad "1" thru_hole circle (at 0 0) (size 2.4 2.4) (drill 1.0) (layers "*.Cu" "*.Mask") (net 1 "GND")))
+  {embed}
+)"#,
+        model = model("kicad-embed://box.step", ""),
+        embed = embedded("box.step", &block_step()),
+    );
+
+    let run = export(&text, &with(visual(), |o| o.inner_copper = true)).unwrap();
+    let nets: Vec<&str> = run.stats["pcb"]["board"]["nets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    let net_id = |name: &str| -> String {
+        let idx = nets
+            .iter()
+            .position(|&n| n == name)
+            .unwrap_or_else(|| panic!("missing net {name} in {nets:?}"));
+        (idx + 1).to_string()
+    };
+    let gnd = net_id("GND");
+    let vcc = net_id("VCC");
+    let sig = net_id("SIG");
+    let area_for = |prim: &Value, id: &str| -> f64 {
+        prim["netArea"]
+            .get(id)
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+            * 1e6
+    };
+
+    // Every copper/pad/via primitive carries UNSIGNED_SHORT _NET_ID; non-copper and models omit it.
+    for thing in run.stats["things"].as_array().unwrap() {
+        let is_board = thing["kind"] == "board";
+        for prim in thing["primitives"].as_array().unwrap() {
+            let is_copper = is_board
+                && matches!(
+                    prim["extras"]["layer"].as_str(),
+                    Some("copper" | "pads" | "vias")
+                );
+            if is_copper {
+                assert_eq!(prim["netIdComponentType"], 5123, "prim={prim}");
+                assert!(prim["netArea"].is_object());
+            } else {
+                assert!(
+                    prim["netIdComponentType"].is_null(),
+                    "unexpected _NET_ID on non-copper primitive: {prim}"
+                );
+            }
+        }
+    }
+
+    // F.Cu copper: GND track (10*1 + pi*0.25), SIG track (6*1 + pi*0.25), net-0 gr_poly (4*3 = 12),
+    // and VCC via ring on F.Cu + net-0 via ring on F.Cu.
+    let f_cu = find_prim(&run, |p| {
+        p["extras"]["layer"] == "copper" && p["extras"]["copperLayerName"] == "F.Cu"
+    })
+    .unwrap();
+    near(
+        area_for(f_cu, &gnd),
+        10.0 + std::f64::consts::PI * 0.25,
+        0.2,
+    );
+    near(area_for(f_cu, &sig), 6.0 + std::f64::consts::PI * 0.25, 0.2);
+    // Net 0 includes the 4x3 gr_poly (plus stroke) and the net-0 via annular ring.
+    assert!(area_for(f_cu, "0") > 12.0);
+    // VCC via annular ring (r_out=0.5, r_in=0.25) is on F.Cu.
+    near(
+        area_for(f_cu, &vcc),
+        std::f64::consts::PI * (0.25 - 0.0625),
+        0.1,
+    );
+
+    // In1.Cu copper: VCC track (both caps) + VCC through-via annular ring on In1.Cu (both caps)
+    // + GND zone (both caps, 6x6*2 = 72).
+    let in1 = find_prim(&run, |p| {
+        p["extras"]["layer"] == "copper" && p["extras"]["copperLayerName"] == "In1.Cu"
+    })
+    .unwrap();
+    let vcc_via_ring = std::f64::consts::PI * (0.25 - 0.0625);
+    near(
+        area_for(in1, &vcc),
+        2.0 * (8.0 + std::f64::consts::PI * 0.25 + vcc_via_ring),
+        0.4,
+    );
+    near(area_for(in1, &gnd), 72.0, 0.5);
+    assert_eq!(area_for(in1, &sig), 0.0);
+
+    // F.Cu pads: VCC 2x1=2, SIG 3x1=3, GND THT annular ring pi*(1.2^2 - 0.5^2).
+    let f_pads = find_prim(&run, |p| {
+        p["extras"]["layer"] == "pads" && p["extras"]["copperLayerName"] == "F.Cu"
+    })
+    .unwrap();
+    near(area_for(f_pads, &vcc), 2.0, 0.05);
+    near(area_for(f_pads, &sig), 3.0, 0.05);
+    near(
+        area_for(f_pads, &gnd),
+        std::f64::consts::PI * (1.44 - 0.25),
+        0.1,
+    );
+    assert_eq!(area_for(f_pads, "0"), 0.0);
+
+    // Pad barrel carries only the THT pad's GND net.
+    let barrel = find_prim(&run, |p| {
+        p["extras"]["layer"] == "pads" && p["extras"]["barrel"] == true
+    })
+    .unwrap();
+    assert!(area_for(barrel, &gnd) > 0.05);
+    assert_eq!(area_for(barrel, &vcc), 0.0);
+    assert_eq!(area_for(barrel, &sig), 0.0);
+    assert_eq!(area_for(barrel, "0"), 0.0);
+
+    // Via barrels carry VCC and net 0 (and not SIG).
+    let vias = find_prim(&run, |p| p["extras"]["layer"] == "vias").unwrap();
+    assert!(area_for(vias, &vcc) > 0.01);
+    assert!(area_for(vias, "0") > 0.01);
+    assert_eq!(area_for(vias, &sig), 0.0);
+}
+
+#[test]
+fn manifest_exposes_authored_stackup_footprint_metadata_and_scene_bounds() {
+    let box_step = block_step();
+    let text = format!(
+        r##"(kicad_pcb (version 20241229) (generator "pcbnew")
+  (general (thickness 1.6) (legacy_teardrops no))
+  (layers
+    (0 "F.Cu" signal)
+    (1 "In1.Cu" power)
+    (31 "B.Cu" mixed)
+    (44 "Edge.Cuts" user))
+  (setup
+    (stackup
+      (layer "F.SilkS" (type "Top Silk Screen") (color "White"))
+      (layer "F.Paste" (type "Top Solder Paste"))
+      (layer "F.Mask" (type "Top Solder Mask") (thickness 0.01) (color "Green") (epsilon_r 3.8) (loss_tangent 0.02))
+      (layer "F.Cu" (type "copper") (thickness 0.035))
+      (layer "dielectric 1"
+        (type "prepreg") (thickness 0.1) (material "1080") (epsilon_r 3.9) (loss_tangent 0.025)
+        addsublayer
+        (type "core") (thickness 1.0) (material "FR4") (color "#334455") (epsilon_r 4.5) (loss_tangent 0.02))
+      (layer "In1.Cu" (type "copper") (thickness 0.018))
+      (layer "dielectric 2" (type "prepreg") (thickness 0.1) (addsublayer) (thickness 0.05))
+      (layer "B.Cu" (type "copper") (thickness 0.035))
+      (layer "B.Mask" (type "Bottom Solder Mask") (thickness 0.01) (color "Green"))
+      (layer "B.Paste" (type "Bottom Solder Paste"))
+      (layer "B.SilkS" (type "Bottom Silk Screen") (color "White"))
+      (copper_finish "ENIG")
+      (dielectric_constraints yes)
+      (edge_connector bevelled)
+      (castellated_pads yes)
+      (edge_plating yes))
+    (aux_axis_origin 5 3)
+    (grid_origin 0 0))
+  {OUTLINE}
+  (footprint "Lib:Reg" (layer "F.Cu") (at 29 10 90)
+    (uuid "u1-uuid")
+    (descr "Voltage regulator")
+    (path "/sheet/u1")
+    (property "Reference" "U1" (at 0 0) (layer "F.SilkS"))
+    (property "Value" "TPS62130" (at 0 0) (layer "F.SilkS"))
+    (property "Path" "power.reg" (at 0 0) (layer "F.Fab"))
+    (property "MPN" "TPS62130RGT" (at 0 0) (layer "F.Fab"))
+    (property "Datasheet" "https://example.com/tps.pdf" (at 0 0) (layer "F.Fab"))
+    (attr smd)
+    (pad "1" smd rect (at -1 0 90) (size 1 2) (layers "F.Cu" "F.Mask"))
+    (pad "2" smd rect (at 1 0 90) (size 1 2) (layers "F.Cu" "F.Mask"))
+    (model "kicad-embed://box.step" (offset (xyz 0 0 0)) (scale (xyz 2 1 2)) (rotate (xyz 0 0 0))))
+  (footprint "Lib:Dnp" (layer "F.Cu") (at 10 1)
+    (uuid "dnp-uuid")
+    (path "/sheet/r_dnp")
+    (property "Reference" "R_DNP" (at 0 0) (layer "F.SilkS"))
+    (property "Value" "0R" (at 0 0) (layer "F.SilkS"))
+    (property "Description" "Tall DNP jumper" (at 0 0) (layer "F.Fab"))
+    (attr smd dnp)
+    (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask"))
+    (model "kicad-embed://box.step" (offset (xyz 0 3 0)) (scale (xyz 1 2 5)) (rotate (xyz 0 0 0))))
+  (footprint "Lib:Conn" (layer "B.Cu") (at 15 10)
+    (uuid "j1-uuid")
+    (property "Reference" "J1" (at 0 0) (layer "B.SilkS"))
+    (property "Value" "HDR_1x1" (at 0 0) (layer "B.SilkS"))
+    (attr through_hole)
+    (pad "1" thru_hole circle (at 0 0) (size 2 2) (drill 1) (layers "*.Cu" "*.Mask"))
+    (model "missing.step" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0))))
+  (footprint "Lib:Hole" (layer "F.Cu") (at 5 5)
+    (uuid "h1-uuid")
+    (property "Reference" "H1" (at 0 0) (layer "F.SilkS"))
+    (property "Value" "M3" (at 0 0) (layer "F.SilkS")))
+  {embed}
+)"##,
+        embed = embedded("box.step", &box_step),
+    );
+
+    let opts = with(visual(), |o| o.proxies = ProxyMode::Missing);
+    let run = export(&text, &opts).unwrap();
+    let manifest = &run.stats["pcb"];
+    assert_eq!(manifest["schema"], "pcb-scene/2");
+
+    // 1. Authored stackup metadata, including both bare and list addsublayer forms.
+    let stackup = &manifest["board"]["stackup"];
+    assert_eq!(stackup["copperFinish"], "ENIG");
+    assert_eq!(stackup["dielectricConstraints"], true);
+    assert_eq!(stackup["edgeConnector"], "bevelled");
+    assert_eq!(stackup["castellatedPads"], true);
+    assert_eq!(stackup["edgePlating"], true);
+    let layers = stackup["layers"].as_array().unwrap();
+    assert_eq!(layers.len(), 13);
+
+    assert_eq!(layers[0]["name"], "F.SilkS");
+    assert_eq!(layers[0]["kind"], "Silkscreen");
+    assert_eq!(layers[0]["side"], "Front");
+    assert_eq!(layers[0]["color"], "White");
+
+    assert_eq!(layers[2]["name"], "F.Mask");
+    assert_eq!(layers[2]["kind"], "SolderMask");
+    assert_eq!(layers[2]["side"], "Front");
+    near(layers[2]["thickness"].as_f64().unwrap(), 0.01, 1e-9);
+    near(layers[2]["epsilonR"].as_f64().unwrap(), 3.8, 1e-9);
+    near(layers[2]["lossTangent"].as_f64().unwrap(), 0.02, 1e-9);
+
+    assert_eq!(layers[3]["name"], "F.Cu");
+    assert_eq!(layers[3]["kind"], "Copper");
+    assert_eq!(layers[3]["side"], "Front");
+    assert_eq!(layers[3]["copperRole"], "signal");
+    assert!(layers[3]["dielectricForm"].is_null());
+
+    // Bare `addsublayer` splits dielectric 1 into sublayerIndex 0 (prepreg) and 1 (core).
+    assert_eq!(layers[4]["name"], "dielectric 1");
+    assert_eq!(layers[4]["sublayerIndex"], 0);
+    assert_eq!(layers[4]["kind"], "Dielectric");
+    assert!(layers[4]["side"].is_null());
+    assert_eq!(layers[4]["material"], "1080");
+    assert_eq!(layers[4]["dielectricForm"], "prepreg");
+    near(layers[4]["epsilonR"].as_f64().unwrap(), 3.9, 1e-9);
+
+    assert_eq!(layers[5]["name"], "dielectric 1");
+    assert_eq!(layers[5]["sublayerIndex"], 1);
+    assert_eq!(layers[5]["kind"], "Dielectric");
+    assert_eq!(layers[5]["material"], "FR4");
+    assert_eq!(layers[5]["color"], "#334455");
+    assert_eq!(layers[5]["dielectricForm"], "core");
+    near(layers[5]["thickness"].as_f64().unwrap(), 1.0, 1e-9);
+
+    assert_eq!(layers[6]["name"], "In1.Cu");
+    assert_eq!(layers[6]["copperRole"], "power");
+
+    // List `(addsublayer)` splits dielectric 2 into sublayerIndex 0 (0.1) and 1 (0.05).
+    assert_eq!(layers[7]["name"], "dielectric 2");
+    assert_eq!(layers[7]["sublayerIndex"], 0);
+    near(layers[7]["thickness"].as_f64().unwrap(), 0.1, 1e-9);
+    assert_eq!(layers[8]["name"], "dielectric 2");
+    assert_eq!(layers[8]["sublayerIndex"], 1);
+    near(layers[8]["thickness"].as_f64().unwrap(), 0.05, 1e-9);
+
+    assert_eq!(layers[9]["name"], "B.Cu");
+    assert_eq!(layers[9]["side"], "Back");
+    assert_eq!(layers[9]["copperRole"], "mixed");
+
+    // Boards without a (stackup ...) block emit stackup: null.
+    let no_stackup = export(&board(""), &visual()).unwrap();
+    assert!(no_stackup.stats["pcb"]["board"]["stackup"].is_null());
+
+    // 2. Per-footprint metadata, properties, componentBounds, and footprintBounds.
+    let fp = |reference: &str| -> &Value {
+        manifest["footprints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["reference"] == reference)
+            .unwrap()
+    };
+    let copper_z = manifest["board"]["copperZ"].as_array().unwrap();
+    let back_z0 = copper_z[2][0].as_f64().unwrap();
+    let front_z0 = copper_z[0][0].as_f64().unwrap();
+    let front_z1 = copper_z[0][1].as_f64().unwrap();
+
+    let u1 = fp("U1");
+    assert_eq!(u1["description"], "Voltage regulator");
+    assert_eq!(u1["path"], "power.reg");
+    assert_eq!(
+        u1["properties"],
+        serde_json::json!([
+            ["Path", "power.reg"],
+            ["MPN", "TPS62130RGT"],
+            ["Datasheet", "https://example.com/tps.pdf"],
+        ])
+    );
+    // U1 is at (29, -10) in scene mm, rotated +90 deg CCW:
+    // pads at local (-1,0) and (1,0) of size 1x2 -> extent [-1.5..1.5, -1..1] -> rotated [-1..1, -1.5..1.5]
+    let u1_fp = &u1["footprintBounds"];
+    near(u1_fp["min"][0].as_f64().unwrap(), 28.0, 1e-6);
+    near(u1_fp["max"][0].as_f64().unwrap(), 30.0, 1e-6);
+    near(u1_fp["min"][1].as_f64().unwrap(), -11.5, 1e-6);
+    near(u1_fp["max"][1].as_f64().unwrap(), -8.5, 1e-6);
+    near(u1_fp["min"][2].as_f64().unwrap(), front_z0, 1e-6);
+    near(u1_fp["max"][2].as_f64().unwrap(), front_z1, 1e-6);
+    // U1's placed model overhangs X > 30; componentBounds matches audit's decoded scene-mm bounds.
+    let u1_cb = &u1["componentBounds"];
+    let (u1_lo, u1_hi) = run.bounds("U1");
+    for axis in 0..3 {
+        near(u1_cb["min"][axis].as_f64().unwrap(), u1_lo[axis], 0.02);
+        near(u1_cb["max"][axis].as_f64().unwrap(), u1_hi[axis], 0.02);
+    }
+    assert!(u1_cb["max"][0].as_f64().unwrap() > 30.9);
+
+    let r_dnp = fp("R_DNP");
+    assert_eq!(r_dnp["description"], "Tall DNP jumper");
+    assert_eq!(r_dnp["path"], "/sheet/r_dnp");
+    assert_eq!(r_dnp["dnp"], true);
+    // Tall DNP model has Z height 1.51 * 5 = 7.55 mm above front copper, and overhangs Y > 0.
+    assert!(r_dnp["componentBounds"]["max"][2].as_f64().unwrap() > front_z1 + 7.5);
+    assert!(r_dnp["componentBounds"]["max"][1].as_f64().unwrap() > 1.9);
+
+    let j1 = fp("J1");
+    assert_eq!(j1["side"], "back");
+    assert_eq!(j1["proxy"], true);
+    // THT footprintBounds span the full board thickness (back copper bottom to front copper top).
+    near(
+        j1["footprintBounds"]["min"][2].as_f64().unwrap(),
+        back_z0,
+        1e-6,
+    );
+    near(
+        j1["footprintBounds"]["max"][2].as_f64().unwrap(),
+        front_z1,
+        1e-6,
+    );
+    // Back-side proxy sits below back copper.
+    assert!(j1["componentBounds"]["min"][2].as_f64().unwrap() < back_z0);
+    near(
+        j1["componentBounds"]["max"][2].as_f64().unwrap(),
+        back_z0,
+        1e-6,
+    );
+
+    let h1 = fp("H1");
+    assert!(h1["description"].is_null());
+    assert!(h1["path"].is_null());
+    assert_eq!(h1["properties"], serde_json::json!([]));
+    assert!(h1["componentBounds"].is_null());
+    assert!(h1["footprintBounds"].is_null());
+
+    // 3. Board and scene bounds + Z ranges (with/without DNP, with/without components).
+    let bb = &manifest["board"]["bounds"];
+    near(bb["minX"].as_f64().unwrap(), 0.0, 1e-3);
+    near(bb["maxX"].as_f64().unwrap(), 30.0, 1e-3);
+    near(bb["minY"].as_f64().unwrap(), -20.0, 1e-3);
+    near(bb["maxY"].as_f64().unwrap(), 0.0, 1e-3);
+
+    let sb_no_comp = &manifest["sceneBoundsWithoutComponents"];
+    near(sb_no_comp["maxX"].as_f64().unwrap(), 30.0, 0.05);
+    near(sb_no_comp["maxY"].as_f64().unwrap(), 0.0, 0.05);
+
+    let sb_no_dnp = &manifest["sceneBoundsWithoutDnp"];
+    assert!(sb_no_dnp["maxX"].as_f64().unwrap() > 30.9);
+    near(sb_no_dnp["maxY"].as_f64().unwrap(), 0.0, 0.05);
+
+    let sb_all = &manifest["sceneBounds"];
+    assert!(sb_all["maxX"].as_f64().unwrap() > 30.9);
+    assert!(sb_all["maxY"].as_f64().unwrap() > 1.9);
+
+    let z_no_comp = manifest["sceneZRangeWithoutComponents"]["maxZ"]
+        .as_f64()
+        .unwrap();
+    let z_no_dnp = manifest["sceneZRangeWithoutDnp"]["maxZ"].as_f64().unwrap();
+    let z_all = manifest["sceneZRange"]["maxZ"].as_f64().unwrap();
+    assert!(z_no_comp < front_z1 + 0.1);
+    assert!(z_no_dnp > front_z1 + 3.0 && z_no_dnp < front_z1 + 3.15);
+    assert!(z_all > front_z1 + 7.5);
+
+    // Filtering DNP or components collapses the corresponding scene bounds.
+    let no_dnp = export(&text, &with(opts.clone(), |o| o.include_dnp = false)).unwrap();
+    assert_eq!(
+        no_dnp.stats["pcb"]["sceneBounds"],
+        no_dnp.stats["pcb"]["sceneBoundsWithoutDnp"]
+    );
+    assert_eq!(
+        no_dnp.stats["pcb"]["sceneZRange"],
+        no_dnp.stats["pcb"]["sceneZRangeWithoutDnp"]
+    );
+
+    let no_comp = export(&text, &with(opts.clone(), |o| o.components = false)).unwrap();
+    assert_eq!(
+        no_comp.stats["pcb"]["sceneBounds"],
+        no_comp.stats["pcb"]["sceneBoundsWithoutComponents"]
+    );
+    assert_eq!(
+        no_comp.stats["pcb"]["sceneZRange"],
+        no_comp.stats["pcb"]["sceneZRangeWithoutComponents"]
+    );
+
+    // Shifted origin shifts board.bounds, sceneBounds, componentBounds and footprintBounds together.
+    let shifted = export(&text, &with(opts, |o| o.origin = pcb_step::Origin::Drill)).unwrap();
+    let sm = &shifted.stats["pcb"];
+    // aux_axis_origin is (5, 3) in KiCad coords -> scene shifts by (-5, +3).
+    near(
+        sm["board"]["bounds"]["minX"].as_f64().unwrap(),
+        bb["minX"].as_f64().unwrap() - 5.0,
+        1e-3,
+    );
+    near(
+        sm["board"]["bounds"]["maxY"].as_f64().unwrap(),
+        bb["maxY"].as_f64().unwrap() + 3.0,
+        1e-3,
+    );
+    let shifted_u1 = sm["footprints"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["reference"] == "U1")
+        .unwrap();
+    near(
+        shifted_u1["footprintBounds"]["min"][0].as_f64().unwrap(),
+        u1_fp["min"][0].as_f64().unwrap() - 5.0,
+        1e-3,
+    );
+    near(
+        shifted_u1["componentBounds"]["max"][0].as_f64().unwrap(),
+        u1_cb["max"][0].as_f64().unwrap() - 5.0,
+        1e-3,
+    );
 }

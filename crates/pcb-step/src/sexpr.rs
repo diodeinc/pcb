@@ -133,6 +133,44 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Next child list or atom in the current list; `None` closes the list.
+    pub(crate) fn next_item(&mut self) -> Result<Option<Item<'a>>, Error> {
+        self.skip_ws();
+        let Some(&b) = self.src.get(self.pos) else {
+            return if self.depth == 0 {
+                Ok(None)
+            } else {
+                Err(Error::Syntax("unterminated list"))
+            };
+        };
+        match b {
+            b'(' => {
+                self.pos += 1;
+                self.depth += 1;
+                self.skip_ws();
+                let name = match self.src.get(self.pos) {
+                    Some(b'"') => self.quoted_atom()?,
+                    _ => self.bare_atom(),
+                };
+                Ok(Some(Item::Open(name)))
+            }
+            b')' => {
+                if self.depth == 0 {
+                    return Err(Error::Syntax("unbalanced close paren"));
+                }
+                self.pos += 1;
+                self.depth -= 1;
+                Ok(None)
+            }
+            b'"' => Ok(Some(Item::Atom(self.quoted_atom()?))),
+            b'|' => {
+                self.bar_text()?;
+                Ok(Some(Item::Atom("")))
+            }
+            _ => Ok(Some(Item::Atom(self.bare_atom()))),
+        }
+    }
+
     /// Advance to the next child list of the current list, skipping atoms.
     /// Returns its name, or `None` once the current list is closed.
     pub(crate) fn open(&mut self) -> Result<Option<&'a str>, Error> {
@@ -214,6 +252,11 @@ impl<'a> Parser<'a> {
         self.skip_ws();
         self.pos >= self.src.len()
     }
+}
+
+pub(crate) enum Item<'a> {
+    Open(&'a str),
+    Atom(&'a str),
 }
 
 enum Tok<'a> {

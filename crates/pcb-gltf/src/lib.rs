@@ -49,7 +49,7 @@ pub fn export_with_cache(
         || -> Result<_> {
             board_pool.install(|| {
                 let built = Scene::layers(board, options, &mut layer_warnings)?;
-                let meshes = board::mesh(&built.layers);
+                let meshes = board::mesh(&built.layers, options.inner_copper);
                 Ok((built, meshes))
             })
         },

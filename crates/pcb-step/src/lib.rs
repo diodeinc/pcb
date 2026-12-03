@@ -292,19 +292,34 @@ ENDSEC;\nDATA;\n",
     scene.resolve(board, options, &outcomes);
     report.coverage = scene.coverage.clone();
 
-    for layer in &scene.layers {
-        let (suffix, occurrence) = match layer.kind {
-            LayerKind::Body => ("PCB", "PCB"),
-            LayerKind::Copper => ("copper", "copper"),
-            LayerKind::Pads => ("pad", "pads"),
-            LayerKind::Vias => ("via", "vias"),
-            LayerKind::Silkscreen { front: true } => ("silkscreen", "Top Silkscreen"),
-            LayerKind::Silkscreen { front: false } => ("silkscreen", "Bottom Silkscreen"),
-            LayerKind::Soldermask { front: true } => ("soldermask", "Top Soldermask"),
-            LayerKind::Soldermask { front: false } => ("soldermask", "Bottom Soldermask"),
-            LayerKind::Paste { front: true } => ("paste", "Top Paste"),
-            LayerKind::Paste { front: false } => ("paste", "Bottom Paste"),
-        };
+    let step_part = |kind: LayerKind| match kind {
+        LayerKind::Body => ("PCB", "PCB"),
+        LayerKind::Copper { .. } => ("copper", "copper"),
+        LayerKind::Pads { .. } => ("pad", "pads"),
+        LayerKind::Vias => ("via", "vias"),
+        LayerKind::Silkscreen { front: true } => ("silkscreen", "Top Silkscreen"),
+        LayerKind::Silkscreen { front: false } => ("silkscreen", "Bottom Silkscreen"),
+        LayerKind::Soldermask { front: true } => ("soldermask", "Top Soldermask"),
+        LayerKind::Soldermask { front: false } => ("soldermask", "Bottom Soldermask"),
+        LayerKind::Paste { front: true } => ("paste", "Top Paste"),
+        LayerKind::Paste { front: false } => ("paste", "Bottom Paste"),
+    };
+
+    let mut i = 0;
+    while i < scene.layers.len() {
+        let layer = &scene.layers[i];
+        let (suffix, occurrence) = step_part(layer.kind);
+        let mut end = i + 1;
+        if matches!(
+            layer.kind,
+            LayerKind::Copper { .. } | LayerKind::Pads { .. }
+        ) {
+            while end < scene.layers.len()
+                && step_part(scene.layers[end].kind) == (suffix, occurrence)
+            {
+                end += 1;
+            }
+        }
         // OCCT encodes KiCad's colours from linear to sRGB.
         let srgb = layer.color.map(board::linear_to_srgb);
         let placement = w.axis_placement(&Transform::IDENTITY);
@@ -327,15 +342,22 @@ ENDSEC;\nDATA;\n",
                 w.presentation_representation(&styled, root.geom_context);
                 representation
             }
-            (Shape::Solids(solids), _) => {
+            (Shape::Solids(_), _) => {
+                let solids: Vec<&scene::Prism> = scene.layers[i..end]
+                    .iter()
+                    .flat_map(|l| match &l.shape {
+                        Shape::Solids(solids) => solids.as_slice(),
+                        Shape::Faces { .. } => &[],
+                    })
+                    .collect();
                 let style = w.style_assignment(srgb);
                 let weights: Vec<usize> = solids
                     .iter()
                     .map(|s| loop_edges(&s.solid.outer, &s.solid.holes))
                     .collect();
-                let ids = write_batched(&mut w, sink, &weights, |local, i| {
-                    let s = &solids[i];
-                    local.solid(&format!("{suffix} {}", i + 1), &s.solid, s.z0, s.z1)
+                let ids = write_batched(&mut w, sink, &weights, |local, idx| {
+                    let s = solids[idx];
+                    local.solid(&format!("{suffix} {}", idx + 1), &s.solid, s.z0, s.z1)
                 })?;
                 items.extend(ids);
                 let styled: Vec<u32> = items[1..]
@@ -353,8 +375,8 @@ ENDSEC;\nDATA;\n",
                     .iter()
                     .map(|f| loop_edges(&f.outer, &f.holes))
                     .collect();
-                let ids = write_batched(&mut w, sink, &weights, |local, i| {
-                    let face = &faces[i];
+                let ids = write_batched(&mut w, sink, &weights, |local, idx| {
+                    let face = &faces[idx];
                     local.flat_face(&face.outer, &face.holes, *z, *up)
                 })?;
                 let styled: Vec<u32> = ids.iter().map(|&id| w.styled_item(id, style)).collect();
@@ -379,6 +401,7 @@ ENDSEC;\nDATA;\n",
             &Transform::IDENTITY,
         );
         placements.push(axis);
+        i = end;
     }
 
     if placements.is_empty() {

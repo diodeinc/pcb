@@ -18,15 +18,19 @@ const SIMPLIFY_CHUNK: usize = 1 << 17;
 pub(crate) struct Primitive {
     pub(crate) positions: Vec<[f32; 3]>,
     pub(crate) normals: Vec<[f32; 3]>,
+    /// Per-vertex net id (`0` = no net) on copper/pad/via primitives; empty
+    /// on all other primitives.
+    pub(crate) net_ids: Vec<u32>,
     pub(crate) indices: Vec<u32>,
 }
 
-/// A position and normal, as meshoptimizer simplifies and reorders them.
+/// A position, normal and net id, as meshoptimizer simplifies and reorders them.
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
 struct Corner {
     position: [f32; 3],
     normal: [f32; 3],
+    net_id: u32,
 }
 
 impl Vertex for Corner {
@@ -85,9 +89,18 @@ impl Primitive {
     }
 
     pub(crate) fn append(&mut self, other: Primitive) {
+        if other.positions.is_empty() && other.indices.is_empty() {
+            return;
+        }
+        debug_assert!(self.net_ids.is_empty() || self.net_ids.len() == self.positions.len());
+        debug_assert!(other.net_ids.is_empty() || other.net_ids.len() == other.positions.len());
+        debug_assert!(
+            self.positions.is_empty() || self.net_ids.is_empty() == other.net_ids.is_empty()
+        );
         let base = self.positions.len() as u32;
         self.positions.extend(other.positions);
         self.normals.extend(other.normals);
+        self.net_ids.extend(other.net_ids);
         self.indices
             .extend(other.indices.into_iter().map(|i| i + base));
     }
@@ -101,12 +114,17 @@ impl Primitive {
     /// boundaries do too, and so do the seams between chunks of a large
     /// primitive.
     pub(crate) fn simplify(&mut self, error: f32) {
+        let has_nets = !self.net_ids.is_empty();
+        debug_assert!(!has_nets || self.net_ids.len() == self.positions.len());
         let mut ids = FxHashMap::with_capacity_and_hasher(self.positions.len(), Default::default());
         let mut unique = Vec::new();
         let remap: Vec<u32> = self
             .corners()
             .map(|corner| {
-                let key = [corner.position, corner.normal].map(|v| v.map(f32::to_bits));
+                let key = (
+                    [corner.position, corner.normal].map(|v| v.map(f32::to_bits)),
+                    corner.net_id,
+                );
                 *ids.entry(key).or_insert_with(|| {
                     unique.push(corner);
                     unique.len() as u32 - 1
@@ -124,13 +142,15 @@ impl Primitive {
                 .flatten_iter()
                 .collect()
         };
-        self.set_corners(&unique);
+        self.set_corners(&unique, has_nets);
     }
 
     /// Order the triangles for the vertex cache and the vertices by first
     /// use, dropping unused ones. This is also the order the meshopt codec
     /// compresses best.
     pub(crate) fn optimize(&mut self) {
+        let has_nets = !self.net_ids.is_empty();
+        debug_assert!(!has_nets || self.net_ids.len() == self.positions.len());
         let corners: Vec<Corner> = self.corners().collect();
         let mut indices = vec![0; self.indices.len()];
         optimize_vertex_cache(&mut indices, &self.indices, corners.len());
@@ -138,19 +158,29 @@ impl Primitive {
         let used = optimize_vertex_fetch(&mut ordered, &mut indices, &corners);
         ordered.truncate(used);
         self.indices = indices;
-        self.set_corners(&ordered);
+        self.set_corners(&ordered, has_nets);
     }
 
-    fn corners(&self) -> impl Iterator<Item = Corner> {
+    fn corners(&self) -> impl Iterator<Item = Corner> + '_ {
         self.positions
             .iter()
             .zip(&self.normals)
-            .map(|(&position, &normal)| Corner { position, normal })
+            .enumerate()
+            .map(|(i, (&position, &normal))| Corner {
+                position,
+                normal,
+                net_id: self.net_ids.get(i).copied().unwrap_or(0),
+            })
     }
 
-    fn set_corners(&mut self, corners: &[Corner]) {
+    fn set_corners(&mut self, corners: &[Corner], has_nets: bool) {
         self.positions = corners.iter().map(|c| c.position).collect();
         self.normals = corners.iter().map(|c| c.normal).collect();
+        self.net_ids = if has_nets {
+            corners.iter().map(|c| c.net_id).collect()
+        } else {
+            Vec::new()
+        };
     }
 }
 
