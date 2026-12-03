@@ -253,18 +253,37 @@ impl Scene {
                 copper_rgb
             };
             let z = &physical.copper_z;
+            let mut push_solids = |kind: LayerKind, color: [f64; 3], solids: Vec<Prism>| {
+                if !solids.is_empty() {
+                    layers.push(Layer {
+                        kind,
+                        color,
+                        transparency: None,
+                        shape: Shape::Solids(solids),
+                    });
+                }
+            };
+            let piece_prism = |piece: copper::Piece| -> Option<Prism> {
+                let (z0, z1) = (z[piece.bottom as usize].0, z[piece.top as usize].1);
+                (z1 - z0 > 1e-9).then_some(Prism {
+                    z0,
+                    z1,
+                    net: piece.net,
+                    solid: piece.solid,
+                })
+            };
+
             let island_groups: Vec<(u32, Vec<Prism>)> = copper
                 .islands
                 .par_iter()
                 .map(|island| {
                     let (z0, z1) = z[island.layer as usize];
-                    let net = island.net;
                     let prisms = loops_of(&island.region)
                         .into_iter()
                         .map(|(outer, holes)| Prism {
                             z0,
                             z1,
-                            net,
+                            net: island.net,
                             solid: Solid {
                                 outer,
                                 holes,
@@ -280,76 +299,42 @@ impl Scene {
                 by_layer[layer as usize].extend(prisms);
             }
             for (layer, solids) in by_layer.into_iter().enumerate() {
-                if !solids.is_empty() {
-                    layers.push(Layer {
-                        kind: LayerKind::Copper {
-                            layer: layer as u32,
-                        },
-                        color: copper_rgb,
-                        transparency: None,
-                        shape: Shape::Solids(solids),
-                    });
-                }
+                push_solids(
+                    LayerKind::Copper {
+                        layer: layer as u32,
+                    },
+                    copper_rgb,
+                    solids,
+                );
             }
 
             let mut pad_layers: Vec<Vec<Prism>> = (0..z.len()).map(|_| Vec::new()).collect();
-            let mut pad_barrels: Vec<Prism> = Vec::new();
+            let mut pad_barrels = Vec::new();
             for piece in copper.pads {
-                let prism = Prism {
-                    z0: z[piece.bottom as usize].0,
-                    z1: z[piece.top as usize].1,
-                    net: piece.net,
-                    solid: piece.solid,
-                };
-                if prism.z1 - prism.z0 <= 1e-9 {
-                    continue;
-                }
-                if piece.barrel {
-                    pad_barrels.push(prism);
-                } else {
-                    pad_layers[piece.top as usize].push(prism);
+                let (barrel, top) = (piece.barrel, piece.top as usize);
+                if let Some(prism) = piece_prism(piece) {
+                    if barrel {
+                        pad_barrels.push(prism);
+                    } else {
+                        pad_layers[top].push(prism);
+                    }
                 }
             }
             for (layer, solids) in pad_layers.into_iter().enumerate() {
-                if !solids.is_empty() {
-                    layers.push(Layer {
-                        kind: LayerKind::Pads {
-                            layer: Some(layer as u32),
-                        },
-                        color: pad_rgb,
-                        transparency: None,
-                        shape: Shape::Solids(solids),
-                    });
-                }
+                push_solids(
+                    LayerKind::Pads {
+                        layer: Some(layer as u32),
+                    },
+                    pad_rgb,
+                    solids,
+                );
             }
-            if !pad_barrels.is_empty() {
-                layers.push(Layer {
-                    kind: LayerKind::Pads { layer: None },
-                    color: pad_rgb,
-                    transparency: None,
-                    shape: Shape::Solids(pad_barrels),
-                });
-            }
-
-            let vias: Vec<Prism> = copper
-                .vias
-                .into_iter()
-                .map(|piece| Prism {
-                    z0: z[piece.bottom as usize].0,
-                    z1: z[piece.top as usize].1,
-                    net: piece.net,
-                    solid: piece.solid,
-                })
-                .filter(|prism| prism.z1 - prism.z0 > 1e-9)
-                .collect();
-            if !vias.is_empty() {
-                layers.push(Layer {
-                    kind: LayerKind::Vias,
-                    color: copper_rgb,
-                    transparency: None,
-                    shape: Shape::Solids(vias),
-                });
-            }
+            push_solids(LayerKind::Pads { layer: None }, pad_rgb, pad_barrels);
+            push_solids(
+                LayerKind::Vias,
+                copper_rgb,
+                copper.vias.into_iter().filter_map(piece_prism).collect(),
+            );
         }
         if options.visual {
             for (front, drawn) in faces::paste(board, frame, &fonts, true, &variables, warnings) {

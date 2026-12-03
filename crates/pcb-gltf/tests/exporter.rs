@@ -1294,6 +1294,23 @@ fn find_prim(run: &Run, pred: impl Fn(&Value) -> bool) -> Option<&Value> {
     board_prims(run).into_iter().find(|p| pred(p))
 }
 
+fn net_id(run: &Run, name: &str) -> String {
+    let nets = run.stats["pcb"]["board"]["nets"].as_array().unwrap();
+    let idx = nets
+        .iter()
+        .position(|v| v.as_str() == Some(name))
+        .unwrap_or_else(|| panic!("missing net {name} in {nets:?}"));
+    (idx + 1).to_string()
+}
+
+fn net_area_mm2(prim: &Value, id: &str) -> f64 {
+    prim["netArea"]
+        .get(id)
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
+        * 1e6
+}
+
 #[test]
 fn inner_copper_is_exported_per_layer_when_requested() {
     let text = format!(
@@ -1501,29 +1518,11 @@ fn net_ids_round_trip_on_copper_pads_and_vias_and_are_omitted_elsewhere() {
     );
 
     let run = export(&text, &with(visual(), |o| o.inner_copper = true)).unwrap();
-    let nets: Vec<&str> = run.stats["pcb"]["board"]["nets"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_str().unwrap())
-        .collect();
-    let net_id = |name: &str| -> String {
-        let idx = nets
-            .iter()
-            .position(|&n| n == name)
-            .unwrap_or_else(|| panic!("missing net {name} in {nets:?}"));
-        (idx + 1).to_string()
-    };
-    let gnd = net_id("GND");
-    let vcc = net_id("VCC");
-    let sig = net_id("SIG");
-    let area_for = |prim: &Value, id: &str| -> f64 {
-        prim["netArea"]
-            .get(id)
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0)
-            * 1e6
-    };
+    let (gnd, vcc, sig) = (
+        net_id(&run, "GND"),
+        net_id(&run, "VCC"),
+        net_id(&run, "SIG"),
+    );
 
     // Every copper/pad/via primitive carries UNSIGNED_SHORT _NET_ID; non-copper and models omit it.
     for thing in run.stats["things"].as_array().unwrap() {
@@ -1553,16 +1552,20 @@ fn net_ids_round_trip_on_copper_pads_and_vias_and_are_omitted_elsewhere() {
     })
     .unwrap();
     near(
-        area_for(f_cu, &gnd),
+        net_area_mm2(f_cu, &gnd),
         10.0 + std::f64::consts::PI * 0.25,
         0.2,
     );
-    near(area_for(f_cu, &sig), 6.0 + std::f64::consts::PI * 0.25, 0.2);
+    near(
+        net_area_mm2(f_cu, &sig),
+        6.0 + std::f64::consts::PI * 0.25,
+        0.2,
+    );
     // Net 0 includes the 4x3 gr_poly (plus stroke) and the net-0 via annular ring.
-    assert!(area_for(f_cu, "0") > 12.0);
+    assert!(net_area_mm2(f_cu, "0") > 12.0);
     // VCC via annular ring (r_out=0.5, r_in=0.25) is on F.Cu.
     near(
-        area_for(f_cu, &vcc),
+        net_area_mm2(f_cu, &vcc),
         std::f64::consts::PI * (0.25 - 0.0625),
         0.1,
     );
@@ -1575,42 +1578,42 @@ fn net_ids_round_trip_on_copper_pads_and_vias_and_are_omitted_elsewhere() {
     .unwrap();
     let vcc_via_ring = std::f64::consts::PI * (0.25 - 0.0625);
     near(
-        area_for(in1, &vcc),
+        net_area_mm2(in1, &vcc),
         2.0 * (8.0 + std::f64::consts::PI * 0.25 + vcc_via_ring),
         0.4,
     );
-    near(area_for(in1, &gnd), 72.0, 0.5);
-    assert_eq!(area_for(in1, &sig), 0.0);
+    near(net_area_mm2(in1, &gnd), 72.0, 0.5);
+    assert_eq!(net_area_mm2(in1, &sig), 0.0);
 
     // F.Cu pads: VCC 2x1=2, SIG 3x1=3, GND THT annular ring pi*(1.2^2 - 0.5^2).
     let f_pads = find_prim(&run, |p| {
         p["extras"]["layer"] == "pads" && p["extras"]["copperLayerName"] == "F.Cu"
     })
     .unwrap();
-    near(area_for(f_pads, &vcc), 2.0, 0.05);
-    near(area_for(f_pads, &sig), 3.0, 0.05);
+    near(net_area_mm2(f_pads, &vcc), 2.0, 0.05);
+    near(net_area_mm2(f_pads, &sig), 3.0, 0.05);
     near(
-        area_for(f_pads, &gnd),
+        net_area_mm2(f_pads, &gnd),
         std::f64::consts::PI * (1.44 - 0.25),
         0.1,
     );
-    assert_eq!(area_for(f_pads, "0"), 0.0);
+    assert_eq!(net_area_mm2(f_pads, "0"), 0.0);
 
     // Pad barrel carries only the THT pad's GND net.
     let barrel = find_prim(&run, |p| {
         p["extras"]["layer"] == "pads" && p["extras"]["barrel"] == true
     })
     .unwrap();
-    assert!(area_for(barrel, &gnd) > 0.05);
-    assert_eq!(area_for(barrel, &vcc), 0.0);
-    assert_eq!(area_for(barrel, &sig), 0.0);
-    assert_eq!(area_for(barrel, "0"), 0.0);
+    assert!(net_area_mm2(barrel, &gnd) > 0.05);
+    assert_eq!(net_area_mm2(barrel, &vcc), 0.0);
+    assert_eq!(net_area_mm2(barrel, &sig), 0.0);
+    assert_eq!(net_area_mm2(barrel, "0"), 0.0);
 
     // Via barrels carry VCC and net 0 (and not SIG).
     let vias = find_prim(&run, |p| p["extras"]["layer"] == "vias").unwrap();
-    assert!(area_for(vias, &vcc) > 0.01);
-    assert!(area_for(vias, "0") > 0.01);
-    assert_eq!(area_for(vias, &sig), 0.0);
+    assert!(net_area_mm2(vias, &vcc) > 0.01);
+    assert!(net_area_mm2(vias, "0") > 0.01);
+    assert_eq!(net_area_mm2(vias, &sig), 0.0);
 }
 
 #[test]
@@ -1952,59 +1955,34 @@ fn copper_graphics_preserve_assigned_net_ids() {
     );
 
     let run = export(&text, &visual()).unwrap();
-    let nets: Vec<&str> = run.stats["pcb"]["board"]["nets"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_str().unwrap())
-        .collect();
     assert!(
-        !nets.contains(&"SILK_ONLY"),
-        "non-copper graphic should not add net to board.nets: {nets:?}"
-    );
-    let net_id = |name: &str| -> String {
-        let idx = nets
+        !run.stats["pcb"]["board"]["nets"]
+            .as_array()
+            .unwrap()
             .iter()
-            .position(|&n| n == name)
-            .unwrap_or_else(|| panic!("missing net {name} in {nets:?}"));
-        (idx + 1).to_string()
-    };
-    let sig_a = net_id("SIG_A");
-    let sig_b = net_id("SIG_B");
-    let sig_c = net_id("SIG_C");
-    let fp_net = net_id("FP_NET");
-
-    let f_cu = run.stats["things"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|t| t["kind"] == "board")
-        .unwrap()["primitives"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|p| p["extras"]["layer"] == "copper" && p["extras"]["copperLayerName"] == "F.Cu")
-        .expect("missing F.Cu copper primitive");
-
-    let area_mm2 = |id: &str| -> f64 {
-        f_cu["netArea"]
-            .get(id)
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0)
-            * 1e6
-    };
+            .any(|v| v.as_str() == Some("SILK_ONLY")),
+        "non-copper graphic should not add net to board.nets"
+    );
+    let f_cu = find_prim(&run, |p| {
+        p["extras"]["layer"] == "copper" && p["extras"]["copperLayerName"] == "F.Cu"
+    })
+    .expect("missing F.Cu copper primitive");
 
     // Outer F.Cu copper emits only the top face (bottom sits on the board body) plus 0.035 mm sidewalls.
     // SIG_A gr_poly (4x3 = 12 mm^2) completely contains the SIG_A segment: union stays 12 mm^2.
-    near(area_mm2(&sig_a), 12.0, 0.25);
+    near(net_area_mm2(f_cu, &net_id(&run, "SIG_A")), 12.0, 0.25);
     // SIG_B gr_line (length 6, width 1 -> stadium 6 + pi/4 ≈ 6.785 mm^2).
-    near(area_mm2(&sig_b), 6.0 + std::f64::consts::FRAC_PI_4, 0.25);
+    near(
+        net_area_mm2(f_cu, &net_id(&run, "SIG_B")),
+        6.0 + std::f64::consts::FRAC_PI_4,
+        0.25,
+    );
     // SIG_C KiCad-10 string net gr_poly (3x2 = 6 mm^2).
-    near(area_mm2(&sig_c), 6.0, 0.25);
+    near(net_area_mm2(f_cu, &net_id(&run, "SIG_C")), 6.0, 0.25);
     // FP_NET footprint fp_poly (3x3 = 9 mm^2).
-    near(area_mm2(&fp_net), 9.0, 0.25);
+    near(net_area_mm2(f_cu, &net_id(&run, "FP_NET")), 9.0, 0.25);
     // Only the unassigned 2x2 = 4 mm^2 gr_poly carries _NET_ID = 0.
-    near(area_mm2("0"), 4.0, 0.25);
+    near(net_area_mm2(f_cu, "0"), 4.0, 0.25);
 }
 
 #[test]

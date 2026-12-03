@@ -292,34 +292,24 @@ ENDSEC;\nDATA;\n",
     scene.resolve(board, options, &outcomes);
     report.coverage = scene.coverage.clone();
 
-    let step_part = |kind: LayerKind| match kind {
-        LayerKind::Body => ("PCB", "PCB"),
-        LayerKind::Copper { .. } => ("copper", "copper"),
-        LayerKind::Pads { .. } => ("pad", "pads"),
-        LayerKind::Vias => ("via", "vias"),
-        LayerKind::Silkscreen { front: true } => ("silkscreen", "Top Silkscreen"),
-        LayerKind::Silkscreen { front: false } => ("silkscreen", "Bottom Silkscreen"),
-        LayerKind::Soldermask { front: true } => ("soldermask", "Top Soldermask"),
-        LayerKind::Soldermask { front: false } => ("soldermask", "Bottom Soldermask"),
-        LayerKind::Paste { front: true } => ("paste", "Top Paste"),
-        LayerKind::Paste { front: false } => ("paste", "Bottom Paste"),
-    };
-
-    let mut i = 0;
-    while i < scene.layers.len() {
-        let layer = &scene.layers[i];
-        let (suffix, occurrence) = step_part(layer.kind);
-        let mut end = i + 1;
-        if matches!(
-            layer.kind,
-            LayerKind::Copper { .. } | LayerKind::Pads { .. }
-        ) {
-            while end < scene.layers.len()
-                && step_part(scene.layers[end].kind) == (suffix, occurrence)
-            {
-                end += 1;
-            }
-        }
+    // Merge adjacent per-layer Copper/Pads slices back into one STEP part each.
+    for group in scene.layers.chunk_by(|a, b| {
+        matches!(a.kind, LayerKind::Copper { .. } | LayerKind::Pads { .. })
+            && std::mem::discriminant(&a.kind) == std::mem::discriminant(&b.kind)
+    }) {
+        let layer = &group[0];
+        let (suffix, occurrence) = match layer.kind {
+            LayerKind::Body => ("PCB", "PCB"),
+            LayerKind::Copper { .. } => ("copper", "copper"),
+            LayerKind::Pads { .. } => ("pad", "pads"),
+            LayerKind::Vias => ("via", "vias"),
+            LayerKind::Silkscreen { front: true } => ("silkscreen", "Top Silkscreen"),
+            LayerKind::Silkscreen { front: false } => ("silkscreen", "Bottom Silkscreen"),
+            LayerKind::Soldermask { front: true } => ("soldermask", "Top Soldermask"),
+            LayerKind::Soldermask { front: false } => ("soldermask", "Bottom Soldermask"),
+            LayerKind::Paste { front: true } => ("paste", "Top Paste"),
+            LayerKind::Paste { front: false } => ("paste", "Bottom Paste"),
+        };
         // OCCT encodes KiCad's colours from linear to sRGB.
         let srgb = layer.color.map(board::linear_to_srgb);
         let placement = w.axis_placement(&Transform::IDENTITY);
@@ -343,7 +333,7 @@ ENDSEC;\nDATA;\n",
                 representation
             }
             (Shape::Solids(_), _) => {
-                let solids: Vec<&scene::Prism> = scene.layers[i..end]
+                let solids: Vec<&scene::Prism> = group
                     .iter()
                     .flat_map(|l| match &l.shape {
                         Shape::Solids(solids) => solids.as_slice(),
@@ -401,7 +391,6 @@ ENDSEC;\nDATA;\n",
             &Transform::IDENTITY,
         );
         placements.push(axis);
-        i = end;
     }
 
     if placements.is_empty() {

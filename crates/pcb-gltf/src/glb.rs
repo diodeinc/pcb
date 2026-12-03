@@ -17,7 +17,7 @@ use meshopt_rs::index::buffer::{encode_index_buffer, encode_index_buffer_bound};
 use meshopt_rs::vertex::VertexEncodingVersion;
 use meshopt_rs::vertex::buffer::{encode_vertex_buffer, encode_vertex_buffer_bound};
 use meshopt_rs::vertex::filter::encode_filter_oct_8;
-use pcb_step::manifest::{Aabb3, Bounds2, GeometryBounds, ZRange};
+use pcb_step::manifest::{Aabb3, GeometryBounds};
 use pcb_step::scene::{Layer, LayerKind, Scene};
 use pcb_step::{Board, Options, OutlinePolicy};
 use rayon::prelude::*;
@@ -196,15 +196,6 @@ impl Grid {
     }
 }
 
-/// Encoded per-vertex `_NET_ID` attribute buffer, always 4-byte strided for
-/// `EXT_meshopt_compression` `ATTRIBUTES` mode.
-enum EncodedNetIds {
-    /// `UNSIGNED_SHORT` (glTF 2.0 compliant for boards with <= 65535 nets).
-    U16(Vec<u8>),
-    /// `UNSIGNED_INT` fallback when any net id exceeds `u16::MAX`.
-    U32(Vec<u8>),
-}
-
 /// A primitive's buffers, quantized and compressed.
 struct Encoded {
     vertices: usize,
@@ -212,12 +203,13 @@ struct Encoded {
     /// Grid bounds of the positions.
     bounds: [[u16; 3]; 2],
     normals: Option<Vec<u8>>,
-    net_ids: Option<EncodedNetIds>,
+    /// Meshopt-encoded 4-byte-strided `_NET_ID` buffer and its glTF componentType.
+    net_ids: Option<(Vec<u8>, u32)>,
     indices: Vec<u8>,
     index_count: usize,
 }
 
-fn encode_net_ids(net_ids: &[u32]) -> EncodedNetIds {
+fn encode_net_ids(net_ids: &[u32]) -> (Vec<u8>, u32) {
     let max_net = net_ids.iter().copied().max().unwrap_or(0);
     if max_net <= u16::MAX as u32 {
         let packed: Vec<[u8; 4]> = net_ids
@@ -227,10 +219,10 @@ fn encode_net_ids(net_ids: &[u32]) -> EncodedNetIds {
                 [lo, hi, 0, 0]
             })
             .collect();
-        EncodedNetIds::U16(encode_vertices(&packed))
+        (encode_vertices(&packed), UNSIGNED_SHORT)
     } else {
         let packed: Vec<[u8; 4]> = net_ids.iter().map(|&n| n.to_le_bytes()).collect();
-        EncodedNetIds::U32(encode_vertices(&packed))
+        (encode_vertices(&packed), UNSIGNED_INT)
     }
 }
 
@@ -414,11 +406,7 @@ impl Gltf {
                 "type": "VEC3",
             })));
         }
-        if let Some(net_ids) = &encoded.net_ids {
-            let (data, component) = match net_ids {
-                EncodedNetIds::U16(data) => (data.as_slice(), UNSIGNED_SHORT),
-                EncodedNetIds::U32(data) => (data.as_slice(), UNSIGNED_INT),
-            };
+        if let Some((data, component)) = &encoded.net_ids {
             let view =
                 self.compressed_view(data, 4, encoded.vertices, "ATTRIBUTES", None, ARRAY_BUFFER);
             attributes["_NET_ID"] = json!(self.accessor(json!({
@@ -622,7 +610,7 @@ pub(crate) fn write(
         children.push(nodes.len() - 1);
     }
 
-    let geometry_bounds = compute_geometry_bounds(board, scene, &board_layers, models);
+    let geometry_bounds = compute_geometry_bounds(scene, &board_layers, models);
     let manifest =
         pcb_step::manifest::manifest(board, options, scene, &geometry_bounds, &|coverage| {
             drawn.get(&coverage).cloned()
@@ -702,38 +690,18 @@ fn write_glb(document: Value, bin: &[u8], sink: &mut dyn Write) -> Result<()> {
 }
 
 fn compute_geometry_bounds(
-    board: &Board,
     scene: &Scene,
     board_layers: &[(&Layer, &Primitive)],
     models: &Models,
 ) -> GeometryBounds {
-    let mut body_bounds: Option<Bounds2> = None;
-    let mut board_all: Option<Bounds2> = None;
-    let mut board_z: Option<ZRange> = None;
-    let expand_xy = |slot: &mut Option<Bounds2>, x: f64, y: f64| match slot {
-        Some(b) => b.expand_point(x, y),
-        None => {
-            *slot = Some(Bounds2 {
-                min_x: x,
-                min_y: y,
-                max_x: x,
-                max_y: y,
-            })
-        }
-    };
-    let expand_z = |slot: &mut Option<ZRange>, z: f64| match slot {
-        Some(r) => r.expand(z),
-        None => *slot = Some(ZRange { min_z: z, max_z: z }),
-    };
+    let mut body = None;
+    let mut board_all = None;
     for (layer, prim) in board_layers {
-        for &[x, y, z] in &prim.positions {
-            let (x, y, z) = (f64::from(x), f64::from(y), f64::from(z));
-            if layer.kind == LayerKind::Body {
-                expand_xy(&mut body_bounds, x, y);
-            }
-            expand_xy(&mut board_all, x, y);
-            expand_z(&mut board_z, z);
+        let aabb = Aabb3::from_points(prim.positions.iter().map(|p| p.map(f64::from)));
+        if layer.kind == LayerKind::Body {
+            body = Aabb3::union(body, aabb);
         }
+        board_all = Aabb3::union(board_all, aabb);
     }
 
     let placed: Vec<(usize, Aabb3)> = scene
@@ -741,21 +709,18 @@ fn compute_geometry_bounds(
         .par_iter()
         .filter_map(|component| {
             let mesh_idx = models.of_model[component.model]?;
-            let scale = scene.models[component.model].scale;
-            let placement = component.transform * DMat4::from_scale(scale);
-            let mut aabb: Option<Aabb3> = None;
-            for (_, prim) in &models.meshes[mesh_idx].primitives {
-                for &p in &prim.positions {
-                    let pt = placement
-                        .transform_point3(DVec3::from(p.map(f64::from)))
-                        .to_array();
-                    match &mut aabb {
-                        Some(b) => b.expand_point(pt),
-                        None => aabb = Some(Aabb3::from_point(pt)),
-                    }
-                }
-            }
-            aabb.map(|b| (component.footprint, b))
+            let placement =
+                component.transform * DMat4::from_scale(scene.models[component.model].scale);
+            let aabb = Aabb3::from_points(models.meshes[mesh_idx].primitives.iter().flat_map(
+                |(_, prim)| {
+                    prim.positions.iter().map(|p| {
+                        placement
+                            .transform_point3(DVec3::from(p.map(f64::from)))
+                            .to_array()
+                    })
+                },
+            ))?;
+            Some((component.footprint, aabb))
         })
         .collect();
 
@@ -764,99 +729,57 @@ fn compute_geometry_bounds(
         .map(|(fp, _)| fp + 1)
         .chain(scene.proxies.iter().map(|p| p.footprint + 1))
         .max()
-        .unwrap_or(0)
-        .max(
-            board
-                .footprint_models()
-                .map(|m| m.footprint_index + 1)
-                .max()
-                .unwrap_or(0),
-        );
-    let mut components: Vec<Option<Aabb3>> = vec![None; footprint_count];
-    let merge_aabb = |slot: &mut Option<Aabb3>, aabb: Aabb3| match slot {
-        Some(b) => {
-            b.expand_point(aabb.min);
-            b.expand_point(aabb.max);
-        }
-        None => *slot = Some(aabb),
-    };
+        .unwrap_or(0);
+    let mut components = vec![None; footprint_count];
     for (fp, aabb) in placed {
-        merge_aabb(&mut components[fp], aabb);
+        components[fp] = Aabb3::union(components[fp], Some(aabb));
     }
     for proxy in &scene.proxies {
-        let mut aabb: Option<Aabb3> = None;
-        for sx in [-0.5, 0.5] {
-            for sy in [-0.5, 0.5] {
-                for sz in [-0.5, 0.5] {
-                    let pt = proxy
-                        .transform
-                        .transform_point3(DVec3::new(sx, sy, sz))
-                        .to_array();
-                    match &mut aabb {
-                        Some(b) => b.expand_point(pt),
-                        None => aabb = Some(Aabb3::from_point(pt)),
-                    }
-                }
-            }
-        }
-        if let Some(aabb) = aabb {
-            merge_aabb(&mut components[proxy.footprint], aabb);
-        }
+        let aabb = Aabb3::from_points((0..8).map(|bits| {
+            let corner = DVec3::new(
+                if bits & 1 == 0 { -0.5 } else { 0.5 },
+                if bits & 2 == 0 { -0.5 } else { 0.5 },
+                if bits & 4 == 0 { -0.5 } else { 0.5 },
+            );
+            proxy.transform.transform_point3(corner).to_array()
+        }));
+        components[proxy.footprint] = Aabb3::union(components[proxy.footprint], aabb);
     }
 
     GeometryBounds {
-        board: body_bounds.or(board_all),
+        board: body.or(board_all),
         board_all,
-        board_z,
         components,
     }
 }
 
 fn layer_extras(layer: &Layer, copper_layers: &[&str]) -> Value {
-    let copper_side = |idx: u32| -> Option<&'static str> {
-        let last = copper_layers.len().saturating_sub(1) as u32;
-        if copper_layers.get(idx as usize) == Some(&"B.Cu") {
+    let copper_extras = |kind: &str, idx: u32| {
+        let name = copper_layers.get(idx as usize).copied();
+        let side = if name == Some("B.Cu") || (idx > 0 && idx as usize + 1 == copper_layers.len()) {
             Some("back")
         } else if idx == 0 {
             Some("front")
-        } else if idx == last {
-            Some("back")
         } else {
             None
-        }
+        };
+        json!({
+            "layer": kind,
+            "side": side,
+            "copperLayer": idx,
+            "copperLayerName": name,
+        })
     };
+    let side = |front| if front { "front" } else { "back" };
     match layer.kind {
-        LayerKind::Body => json!({ "layer": "body", "side": Value::Null }),
-        LayerKind::Copper { layer } => json!({
-            "layer": "copper",
-            "side": copper_side(layer),
-            "copperLayer": layer,
-            "copperLayerName": copper_layers.get(layer as usize).copied(),
-        }),
-        LayerKind::Pads { layer: Some(layer) } => json!({
-            "layer": "pads",
-            "side": copper_side(layer),
-            "copperLayer": layer,
-            "copperLayerName": copper_layers.get(layer as usize).copied(),
-        }),
-        LayerKind::Pads { layer: None } => json!({
-            "layer": "pads",
-            "side": Value::Null,
-            "barrel": true,
-        }),
-        LayerKind::Vias => json!({ "layer": "vias", "side": Value::Null }),
-        LayerKind::Silkscreen { front } => json!({
-            "layer": "silkscreen",
-            "side": if front { "front" } else { "back" },
-        }),
-        LayerKind::Soldermask { front } => json!({
-            "layer": "soldermask",
-            "side": if front { "front" } else { "back" },
-        }),
-        LayerKind::Paste { front } => json!({
-            "layer": "paste",
-            "side": if front { "front" } else { "back" },
-        }),
+        LayerKind::Copper { layer } => copper_extras("copper", layer),
+        LayerKind::Pads { layer: Some(layer) } => copper_extras("pads", layer),
+        LayerKind::Pads { layer: None } => json!({ "layer": "pads", "side": null, "barrel": true }),
+        LayerKind::Body => json!({ "layer": "body", "side": null }),
+        LayerKind::Vias => json!({ "layer": "vias", "side": null }),
+        LayerKind::Silkscreen { front } => json!({ "layer": "silkscreen", "side": side(front) }),
+        LayerKind::Soldermask { front } => json!({ "layer": "soldermask", "side": side(front) }),
+        LayerKind::Paste { front } => json!({ "layer": "paste", "side": side(front) }),
     }
 }
 
@@ -868,31 +791,25 @@ mod tests {
     #[test]
     fn net_id_encoding_uses_u16_up_to_65535_and_u32_above() {
         let small = vec![0, 1, 1, 42, u16::MAX as u32];
-        match encode_net_ids(&small) {
-            EncodedNetIds::U16(bytes) => {
-                let mut decoded = vec![[0u8; 4]; small.len()];
-                decode_vertex_buffer(&mut decoded, &bytes).unwrap();
-                let got: Vec<u32> = decoded
-                    .iter()
-                    .map(|b| {
-                        assert_eq!([b[2], b[3]], [0, 0]);
-                        u16::from_le_bytes([b[0], b[1]]) as u32
-                    })
-                    .collect();
-                assert_eq!(got, small);
-            }
-            EncodedNetIds::U32(_) => panic!("expected U16 encoding for net ids <= 65535"),
-        }
+        let (bytes, component) = encode_net_ids(&small);
+        assert_eq!(component, UNSIGNED_SHORT);
+        let mut decoded = vec![[0u8; 4]; small.len()];
+        decode_vertex_buffer(&mut decoded, &bytes).unwrap();
+        let got: Vec<u32> = decoded
+            .iter()
+            .map(|b| {
+                assert_eq!([b[2], b[3]], [0, 0]);
+                u16::from_le_bytes([b[0], b[1]]) as u32
+            })
+            .collect();
+        assert_eq!(got, small);
 
         let large = vec![0, 1, u16::MAX as u32, u16::MAX as u32 + 1, 100_000];
-        match encode_net_ids(&large) {
-            EncodedNetIds::U32(bytes) => {
-                let mut decoded = vec![[0u8; 4]; large.len()];
-                decode_vertex_buffer(&mut decoded, &bytes).unwrap();
-                let got: Vec<u32> = decoded.iter().map(|b| u32::from_le_bytes(*b)).collect();
-                assert_eq!(got, large);
-            }
-            EncodedNetIds::U16(_) => panic!("expected U32 encoding for net ids > 65535"),
-        }
+        let (bytes, component) = encode_net_ids(&large);
+        assert_eq!(component, UNSIGNED_INT);
+        let mut decoded = vec![[0u8; 4]; large.len()];
+        decode_vertex_buffer(&mut decoded, &bytes).unwrap();
+        let got: Vec<u32> = decoded.iter().map(|b| u32::from_le_bytes(*b)).collect();
+        assert_eq!(got, large);
     }
 }

@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 
 use crate::Options;
-use crate::board::{AuthoredStackup, Board, Footprint, Mount, Physical, StackupLayerKind};
+use crate::board::{AuthoredStackup, Board, Footprint, Mount, Physical, is_dielectric_name};
 use crate::geom::{Transform, Vec2};
 use crate::outline::Frame;
 use crate::scene::{Scene, frame};
@@ -18,110 +18,47 @@ pub struct Aabb3 {
 }
 
 impl Aabb3 {
-    pub fn from_point(p: [f64; 3]) -> Self {
-        Self { min: p, max: p }
-    }
-
-    pub fn expand_point(&mut self, p: [f64; 3]) {
-        for i in 0..3 {
-            self.min[i] = self.min[i].min(p[i]);
-            self.max[i] = self.max[i].max(p[i]);
+    pub fn from_points(points: impl IntoIterator<Item = [f64; 3]>) -> Option<Self> {
+        let mut iter = points.into_iter();
+        let first = iter.next()?;
+        let mut aabb = Self {
+            min: first,
+            max: first,
+        };
+        for p in iter {
+            for i in 0..3 {
+                aabb.min[i] = aabb.min[i].min(p[i]);
+                aabb.max[i] = aabb.max[i].max(p[i]);
+            }
         }
-    }
-
-    fn to_json(self) -> Value {
-        json!({
-            "min": self.min,
-            "max": self.max,
-        })
-    }
-}
-
-/// 2D axis-aligned bounding box in scene millimetres.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Bounds2 {
-    pub min_x: f64,
-    pub min_y: f64,
-    pub max_x: f64,
-    pub max_y: f64,
-}
-
-impl Bounds2 {
-    pub fn expand_point(&mut self, x: f64, y: f64) {
-        self.min_x = self.min_x.min(x);
-        self.min_y = self.min_y.min(y);
-        self.max_x = self.max_x.max(x);
-        self.max_y = self.max_y.max(y);
+        Some(aabb)
     }
 
     pub fn union(a: Option<Self>, b: Option<Self>) -> Option<Self> {
         match (a, b) {
             (Some(a), Some(b)) => Some(Self {
-                min_x: a.min_x.min(b.min_x),
-                min_y: a.min_y.min(b.min_y),
-                max_x: a.max_x.max(b.max_x),
-                max_y: a.max_y.max(b.max_y),
+                min: std::array::from_fn(|i| a.min[i].min(b.min[i])),
+                max: std::array::from_fn(|i| a.max[i].max(b.max[i])),
             }),
-            (Some(x), None) | (None, Some(x)) => Some(x),
-            (None, None) => None,
-        }
-    }
-
-    fn from_aabb3(aabb: Aabb3) -> Self {
-        Self {
-            min_x: aabb.min[0],
-            min_y: aabb.min[1],
-            max_x: aabb.max[0],
-            max_y: aabb.max[1],
+            (a, b) => a.or(b),
         }
     }
 
     fn to_json(self) -> Value {
+        json!({ "min": self.min, "max": self.max })
+    }
+
+    fn xy_json(self) -> Value {
         json!({
-            "minX": self.min_x,
-            "minY": self.min_y,
-            "maxX": self.max_x,
-            "maxY": self.max_y,
+            "minX": self.min[0],
+            "minY": self.min[1],
+            "maxX": self.max[0],
+            "maxY": self.max[1],
         })
     }
-}
 
-/// Z range in scene millimetres.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ZRange {
-    pub min_z: f64,
-    pub max_z: f64,
-}
-
-impl ZRange {
-    pub fn expand(&mut self, z: f64) {
-        self.min_z = self.min_z.min(z);
-        self.max_z = self.max_z.max(z);
-    }
-
-    pub fn union(a: Option<Self>, b: Option<Self>) -> Option<Self> {
-        match (a, b) {
-            (Some(a), Some(b)) => Some(Self {
-                min_z: a.min_z.min(b.min_z),
-                max_z: a.max_z.max(b.max_z),
-            }),
-            (Some(x), None) | (None, Some(x)) => Some(x),
-            (None, None) => None,
-        }
-    }
-
-    fn from_aabb3(aabb: Aabb3) -> Self {
-        Self {
-            min_z: aabb.min[2],
-            max_z: aabb.max[2],
-        }
-    }
-
-    fn to_json(self) -> Value {
-        json!({
-            "minZ": self.min_z,
-            "maxZ": self.max_z,
-        })
+    fn z_json(self) -> Value {
+        json!({ "minZ": self.min[2], "maxZ": self.max[2] })
     }
 }
 
@@ -129,12 +66,10 @@ impl ZRange {
 /// tessellated models and board meshes).
 #[derive(Debug, Default)]
 pub struct GeometryBounds {
-    /// Board outline/body XY bounds in scene mm.
-    pub board: Option<Bounds2>,
-    /// All board layers (body + copper/mask/silk/paste) XY bounds in scene mm.
-    pub board_all: Option<Bounds2>,
-    /// All board layers Z range in scene mm.
-    pub board_z: Option<ZRange>,
+    /// Board outline/body bounds in scene mm.
+    pub board: Option<Aabb3>,
+    /// All board layers (body + copper/mask/silk/paste) bounds in scene mm.
+    pub board_all: Option<Aabb3>,
     /// Per-footprint 3D AABB of placed models/proxies in scene mm, indexed by
     /// footprint index.
     pub components: Vec<Option<Aabb3>>,
@@ -155,12 +90,9 @@ pub fn manifest(
         proxy[p.footprint] = true;
     }
 
-    let scene_without_components = Bounds2::union(bounds.board, bounds.board_all);
-    let scene_z_without_components = bounds.board_z;
+    let scene_without_components = Aabb3::union(bounds.board, bounds.board_all);
     let mut scene_bounds = scene_without_components;
-    let mut scene_bounds_without_dnp = scene_without_components;
-    let mut scene_z = scene_z_without_components;
-    let mut scene_z_without_dnp = scene_z_without_components;
+    let mut scene_without_dnp = scene_without_components;
 
     let mut footprints: Vec<Value> = board
         .footprints
@@ -169,19 +101,10 @@ pub fn manifest(
         .map(|(index, fp)| {
             let at = frame.point(fp.at);
             let comp_bounds = bounds.components.get(index).copied().flatten();
-            if let Some(aabb) = comp_bounds {
-                let xy = Some(Bounds2::from_aabb3(aabb));
-                let z = Some(ZRange::from_aabb3(aabb));
-                scene_bounds = Bounds2::union(scene_bounds, xy);
-                scene_z = ZRange::union(scene_z, z);
-                if !fp.dnp {
-                    scene_bounds_without_dnp = Bounds2::union(scene_bounds_without_dnp, xy);
-                    scene_z_without_dnp = ZRange::union(scene_z_without_dnp, z);
-                }
+            scene_bounds = Aabb3::union(scene_bounds, comp_bounds);
+            if !fp.dnp {
+                scene_without_dnp = Aabb3::union(scene_without_dnp, comp_bounds);
             }
-            let fp_bounds = footprint_bounds(fp, frame, &physical);
-            let path = footprint_path(fp);
-            let description = footprint_description(fp);
             let properties: Vec<[&str; 2]> = fp
                 .properties
                 .iter()
@@ -192,8 +115,9 @@ pub fn manifest(
                 "uuid": fp.uuid,
                 "libId": fp.lib_id,
                 "value": fp.value,
-                "path": path,
-                "description": description,
+                "path": prop(fp, "Path").or_else(|| trimmed(fp.kicad_path.as_deref())),
+                "description": trimmed(fp.description.as_deref())
+                    .or_else(|| prop(fp, "Description").filter(|&d| d != "~")),
                 "properties": properties,
                 "side": if fp.back { "back" } else { "front" },
                 "at": [at.x, at.y],
@@ -210,7 +134,7 @@ pub fn manifest(
                 "nets": fp.nets,
                 "proxy": proxy[index],
                 "componentBounds": comp_bounds.map(Aabb3::to_json),
-                "footprintBounds": fp_bounds.map(Aabb3::to_json),
+                "footprintBounds": footprint_bounds(fp, frame, &physical).map(Aabb3::to_json),
                 "models": [],
             })
         })
@@ -250,17 +174,25 @@ pub fn manifest(
             "nets": nets.iter().map(|(n, _)| n).collect::<Vec<_>>(),
             "syntheticOutline": scene.synthetic_outline,
             "stackup": stackup,
-            "bounds": bounds.board.map(Bounds2::to_json),
+            "bounds": bounds.board.map(Aabb3::xy_json),
         },
-        "sceneBounds": scene_bounds.map(Bounds2::to_json),
-        "sceneBoundsWithoutDnp": scene_bounds_without_dnp.map(Bounds2::to_json),
-        "sceneBoundsWithoutComponents": scene_without_components.map(Bounds2::to_json),
-        "sceneZRange": scene_z.map(ZRange::to_json),
-        "sceneZRangeWithoutDnp": scene_z_without_dnp.map(ZRange::to_json),
-        "sceneZRangeWithoutComponents": scene_z_without_components.map(ZRange::to_json),
+        "sceneBounds": scene_bounds.map(Aabb3::xy_json),
+        "sceneBoundsWithoutDnp": scene_without_dnp.map(Aabb3::xy_json),
+        "sceneBoundsWithoutComponents": scene_without_components.map(Aabb3::xy_json),
+        "sceneZRange": scene_bounds.map(Aabb3::z_json),
+        "sceneZRangeWithoutDnp": scene_without_dnp.map(Aabb3::z_json),
+        "sceneZRangeWithoutComponents": scene_without_components.map(Aabb3::z_json),
         "complete": scene.coverage.is_complete(),
         "footprints": footprints,
     })
+}
+
+fn normalize_keyword<'a>(value: &'a str, known: &[&'static str]) -> &'a str {
+    known
+        .iter()
+        .copied()
+        .find(|k| value.eq_ignore_ascii_case(k))
+        .unwrap_or(value)
 }
 
 fn stackup_json(board: &Board, stackup: &AuthoredStackup) -> Value {
@@ -268,22 +200,54 @@ fn stackup_json(board: &Board, stackup: &AuthoredStackup) -> Value {
         .layers
         .iter()
         .map(|layer| {
-            let copper_role = (layer.kind == StackupLayerKind::Copper)
-                .then(|| board.copper_role_of(&layer.name))
-                .flatten();
+            let name = layer.name.as_ref();
+            let kind = if name.ends_with(".Cu") {
+                "Copper"
+            } else if name.eq_ignore_ascii_case("F.SilkS") || name.eq_ignore_ascii_case("B.SilkS") {
+                "Silkscreen"
+            } else if name.eq_ignore_ascii_case("F.Paste") || name.eq_ignore_ascii_case("B.Paste") {
+                "SolderPaste"
+            } else if name.eq_ignore_ascii_case("F.Mask") || name.eq_ignore_ascii_case("B.Mask") {
+                "SolderMask"
+            } else if is_dielectric_name(name) {
+                "Dielectric"
+            } else {
+                "Other"
+            };
+            let side = if name.starts_with("F.") {
+                Some("Front")
+            } else if name.starts_with("B.") {
+                Some("Back")
+            } else {
+                None
+            };
+            let copper_role = (kind == "Copper").then(|| {
+                let idx = board.copper_layers.iter().position(|&c| c == name)?;
+                let role = (*board.copper_layer_roles.get(idx)?)?;
+                Some(normalize_keyword(
+                    role,
+                    &["signal", "power", "mixed", "jumper", "ground"],
+                ))
+            });
+            let dielectric_form = (kind == "Dielectric").then(|| {
+                layer
+                    .layer_type
+                    .as_deref()
+                    .map(|ty| normalize_keyword(ty, &["core", "prepreg"]))
+            });
             json!({
-                "name": layer.name,
+                "name": name,
                 "sublayerIndex": layer.sublayer_index,
-                "kind": layer.kind.as_str(),
-                "side": layer.side.map(|s| s.as_str()),
+                "kind": kind,
+                "side": side,
                 "layerType": layer.layer_type,
                 "thickness": layer.thickness,
                 "color": layer.color,
                 "material": layer.material,
                 "epsilonR": layer.epsilon_r,
                 "lossTangent": layer.loss_tangent,
-                "copperRole": copper_role,
-                "dielectricForm": layer.dielectric_form,
+                "copperRole": copper_role.flatten(),
+                "dielectricForm": dielectric_form.flatten(),
             })
         })
         .collect();
@@ -291,37 +255,25 @@ fn stackup_json(board: &Board, stackup: &AuthoredStackup) -> Value {
         "layers": layers,
         "copperFinish": stackup.copper_finish,
         "dielectricConstraints": stackup.dielectric_constraints,
-        "edgeConnector": stackup.edge_connector,
+        "edgeConnector": stackup
+            .edge_connector
+            .as_deref()
+            .map(|v| normalize_keyword(v, &["yes", "bevelled"])),
         "castellatedPads": stackup.castellated_pads,
         "edgePlating": stackup.edge_plating,
     })
 }
 
-fn footprint_path<'a>(fp: &'a Footprint<'a>) -> Option<&'a str> {
-    fp.properties
-        .iter()
-        .find_map(|(k, v)| {
-            (k.eq_ignore_ascii_case("Path") && !v.trim().is_empty()).then_some(v.trim())
-        })
-        .or_else(|| {
-            fp.kicad_path
-                .as_deref()
-                .map(str::trim)
-                .filter(|p| !p.is_empty())
-        })
+fn trimmed(s: Option<&str>) -> Option<&str> {
+    s.map(str::trim).filter(|s| !s.is_empty())
 }
 
-fn footprint_description<'a>(fp: &'a Footprint<'a>) -> Option<&'a str> {
-    fp.description
-        .as_deref()
-        .map(str::trim)
-        .filter(|d| !d.is_empty())
-        .or_else(|| {
-            fp.properties.iter().find_map(|(k, v)| {
-                let v = v.trim();
-                (k.eq_ignore_ascii_case("Description") && !v.is_empty() && v != "~").then_some(v)
-            })
-        })
+fn prop<'a>(fp: &'a Footprint<'a>, key: &str) -> Option<&'a str> {
+    fp.properties.iter().find_map(|(k, v)| {
+        k.eq_ignore_ascii_case(key)
+            .then(|| trimmed(Some(v.as_ref())))
+            .flatten()
+    })
 }
 
 /// 3D AABB of a footprint's pads in scene millimetres.
@@ -347,16 +299,8 @@ fn footprint_bounds(fp: &Footprint, frame: Frame, physical: &Physical) -> Option
         Vec2::new(hi.x, hi.y),
         Vec2::new(lo.x, hi.y),
     ];
-    let mut aabb: Option<Aabb3> = None;
-    for c in corners {
+    Aabb3::from_points(corners.into_iter().flat_map(|c| {
         let p = placement.point(c.extend(0.0));
-        for z in [z_min, z_max] {
-            let pt = [p.x, p.y, z];
-            match &mut aabb {
-                Some(b) => b.expand_point(pt),
-                None => aabb = Some(Aabb3::from_point(pt)),
-            }
-        }
-    }
-    aabb
+        [[p.x, p.y, z_min], [p.x, p.y, z_max]]
+    }))
 }

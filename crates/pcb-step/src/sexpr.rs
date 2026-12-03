@@ -88,52 +88,8 @@ impl<'a> Parser<'a> {
         Ok(&self.src[start..start + off])
     }
 
-    /// Consume one token of the current list. Returns `None` at the closing
-    /// paren, which is consumed.
-    fn token(&mut self) -> Result<Option<Tok<'a>>, Error> {
-        self.skip_ws();
-        let Some(&b) = self.src.get(self.pos) else {
-            return if self.depth == 0 {
-                Ok(None)
-            } else {
-                Err(Error::Syntax("unterminated list"))
-            };
-        };
-        match b {
-            b'(' => {
-                self.pos += 1;
-                self.depth += 1;
-                self.skip_ws();
-                let name = match self.src.get(self.pos) {
-                    Some(b'"') => self.quoted_atom()?,
-                    _ => self.bare_atom(),
-                };
-                Ok(Some(Tok::Open(name)))
-            }
-            b')' => {
-                if self.depth == 0 {
-                    return Err(Error::Syntax("unbalanced close paren"));
-                }
-                self.pos += 1;
-                self.depth -= 1;
-                Ok(None)
-            }
-            b'"' => {
-                self.quoted_atom()?;
-                Ok(Some(Tok::Other))
-            }
-            b'|' => {
-                self.bar_text()?;
-                Ok(Some(Tok::Other))
-            }
-            _ => {
-                self.bare_atom();
-                Ok(Some(Tok::Other))
-            }
-        }
-    }
-
-    /// Next child list or atom in the current list; `None` closes the list.
+    /// Consume one child list or atom of the current list. Returns `None` at
+    /// the closing paren, which is consumed.
     pub(crate) fn next_item(&mut self) -> Result<Option<Item<'a>>, Error> {
         self.skip_ws();
         let Some(&b) = self.src.get(self.pos) else {
@@ -175,9 +131,9 @@ impl<'a> Parser<'a> {
     /// Returns its name, or `None` once the current list is closed.
     pub(crate) fn open(&mut self) -> Result<Option<&'a str>, Error> {
         loop {
-            match self.token()? {
-                Some(Tok::Open(name)) => return Ok(Some(name)),
-                Some(Tok::Other) => {}
+            match self.next_item()? {
+                Some(Item::Open(name)) => return Ok(Some(name)),
+                Some(Item::Atom(_)) => {}
                 None => return Ok(None),
             }
         }
@@ -243,7 +199,7 @@ impl<'a> Parser<'a> {
     pub(crate) fn skip(&mut self) -> Result<(), Error> {
         let target = self.depth - 1;
         while self.depth != target {
-            self.token()?;
+            self.next_item()?;
         }
         Ok(())
     }
@@ -257,11 +213,6 @@ impl<'a> Parser<'a> {
 pub(crate) enum Item<'a> {
     Open(&'a str),
     Atom(&'a str),
-}
-
-enum Tok<'a> {
-    Open(&'a str),
-    Other,
 }
 
 /// Resolve KiCad string escapes; the common case has none and borrows.
