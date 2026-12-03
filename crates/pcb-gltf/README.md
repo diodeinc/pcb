@@ -38,7 +38,10 @@ comes from `pcb-step`'s scene, and every STEP model is tessellated with
   0.01 mm of the placed model. Faces
   foxtrot cannot tessellate are left out with a warning; a model none of
   whose faces can be tessellated fails the export, as an unreadable model
-  fails `pcb step export`.
+  fails `pcb step export`. Tessellated STEP primitives are cached by content
+  hash and simplification tolerance under `<user cache dir>/pcb/gltf-models-v1/`
+  (override with `PCB_GLTF_MODEL_CACHE_DIR` or `--model-cache-dir`, disable
+  with an empty value or `--no-model-cache`).
 - **Encoding**: vertices are ordered for the GPU's caches with
   [meshopt-rs](https://github.com/yzsolt/meshopt-rs), positions are snapped
   to a 16-bit grid per mesh (the board's height on a grid of its own, so a

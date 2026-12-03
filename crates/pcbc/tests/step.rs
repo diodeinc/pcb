@@ -186,3 +186,90 @@ fn step_export_refuses_the_board_as_output_and_keeps_the_previous_output() {
     assert_eq!(std::fs::read(&output).unwrap(), good);
     assert_eq!(files(), before);
 }
+
+fn gltf_export(
+    board: &Path,
+    output: &Path,
+    flags: &[&str],
+    cache_env: Option<&str>,
+) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_pcbc"));
+    cmd.args(["gltf", "export"])
+        .arg(board)
+        .arg("-o")
+        .arg(output)
+        .args(flags);
+    match cache_env {
+        Some(v) => cmd.env("PCB_GLTF_MODEL_CACHE_DIR", v),
+        None => cmd.env_remove("PCB_GLTF_MODEL_CACHE_DIR"),
+    };
+    cmd.output().unwrap()
+}
+
+fn gltf_ok(board: &Path, output: &Path, flags: &[&str], cache_env: Option<&str>) -> Vec<u8> {
+    let result = gltf_export(board, output, flags, cache_env);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    std::fs::read(output).unwrap()
+}
+
+fn count_files(dir: &Path) -> usize {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| {
+            let p = e.path();
+            if p.is_dir() {
+                count_files(&p)
+            } else {
+                usize::from(p.is_file())
+            }
+        })
+        .sum()
+}
+
+#[test]
+fn gltf_export_honours_model_cache_flags_and_env() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = write_board(dir.path());
+    let out = dir.path().join("out.glb");
+
+    let unused_env = dir.path().join("unused-env");
+    let expected = gltf_ok(&board, &out, &["--no-model-cache"], unused_env.to_str());
+    assert_eq!(count_files(&unused_env), 0);
+
+    let cli_cache = dir.path().join("cli-cache");
+    let cli_flag = ["--model-cache-dir", cli_cache.to_str().unwrap()];
+    assert_eq!(gltf_ok(&board, &out, &cli_flag, None), expected);
+    assert_eq!(gltf_ok(&board, &out, &cli_flag, None), expected);
+    assert_eq!(count_files(&cli_cache), 1);
+
+    let env_cache = dir.path().join("env-cache");
+    assert_eq!(gltf_ok(&board, &out, &[], env_cache.to_str()), expected);
+    assert_eq!(count_files(&env_cache), 1);
+    assert_eq!(gltf_ok(&board, &out, &[], Some("")), expected);
+
+    assert!(
+        !gltf_export(
+            &board,
+            &out,
+            &[
+                "--model-cache-dir",
+                cli_cache.to_str().unwrap(),
+                "--no-model-cache"
+            ],
+            None,
+        )
+        .status
+        .success()
+    );
+    assert!(
+        !gltf_export(&board, &out, &["--model-cache-dir", ""], None)
+            .status
+            .success()
+    );
+}
