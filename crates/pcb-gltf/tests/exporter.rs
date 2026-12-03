@@ -1148,4 +1148,19 @@ fn standalone_kicad_mod_through_hole_and_legacy_module_preserve_drills_and_offse
         expected_drills,
         0.1,
     );
+
+    // Legacy zero-width silkscreen lines default to a 0.1 mm stroke and
+    // zero-width circles without an explicit fill render as filled disks.
+    let legacy_zero_width = r#"(module Lib:Legacy_ZeroWidth (layer F.Cu)
+  (fp_line (start 0 0) (end 4 0) (layer F.SilkS) (width 0))
+  (fp_circle (center 0 5) (end 1 5) (layer F.SilkS) (width 0))
+)"#;
+    let zw = export(legacy_zero_width, &visual()).unwrap();
+    let expected_line = 4.0 * 0.1 + pi * 0.05 * 0.05;
+    let expected_disk = pi * 1.0 * 1.0;
+    near(
+        area_up(&zw, "silkscreen", Some("front")),
+        expected_line + expected_disk,
+        0.05,
+    );
 }

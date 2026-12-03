@@ -677,6 +677,7 @@ impl<'a> Board<'a> {
                         &mut p,
                         name,
                         "gr_",
+                        false,
                         &board.copper_layers,
                         &mut board.edges,
                         &mut shapes,
@@ -1024,6 +1025,7 @@ impl<'a> Board<'a> {
                         p,
                         name,
                         "fp_",
+                        scratch.legacy,
                         &self.copper_layers,
                         &mut scratch.edges,
                         &mut shapes,
@@ -1927,6 +1929,13 @@ fn parse_primitives(
             }
             p.skip()?;
         }
+        let form = kind.strip_prefix("gr_").unwrap_or("");
+        let filled = filled.unwrap_or(
+            form == "poly" || (legacy && width == 0.0 && matches!(form, "rect" | "circle")),
+        );
+        if legacy && width <= 0.0 && !filled {
+            width = 0.1;
+        }
         match kind {
             "gr_line" => out.push(Primitive::Line {
                 a: start,
@@ -1941,13 +1950,13 @@ fn parse_primitives(
                 center,
                 radius: center.distance(end),
                 width,
-                filled: filled.unwrap_or(legacy && width == 0.0),
+                filled,
             }),
             "gr_rect" => out.push(Primitive::Rect {
                 a: start,
                 b: end,
                 width,
-                filled: filled.unwrap_or(false),
+                filled,
             }),
             "gr_curve" if points.len() == 4 => out.push(Primitive::Curve {
                 control: [points[0], points[1], points[2], points[3]],
@@ -1959,7 +1968,7 @@ fn parse_primitives(
                 out.push(Primitive::Poly {
                     points: (start, all_points.len() as u32),
                     width,
-                    filled: filled.unwrap_or(true),
+                    filled,
                 });
             }
             _ => {}
@@ -2152,6 +2161,7 @@ fn parse_graphic<'a>(
     p: &mut Parser<'a>,
     name: &str,
     prefix: &str,
+    legacy: bool,
     copper_layers: &[&str],
     out: &mut Vec<RawEdge>,
     shapes: &mut Option<(&mut Vec<Shape>, &mut Vec<Vec2>)>,
@@ -2206,7 +2216,13 @@ fn parse_graphic<'a>(
         }
         p.skip()?;
     }
-    let filled = filled.unwrap_or(kind == "poly");
+    let filled = filled.unwrap_or(
+        (kind == "poly" && !on_edge)
+            || (legacy && width == 0.0 && matches!(kind, "rect" | "circle")),
+    );
+    if legacy && width <= 0.0 && !filled {
+        width = 0.1;
+    }
     let (arc_start, arc_mid, arc_end) = if kind == "arc" {
         legacy_arc(start, mid, has_mid, end, angle)
     } else {

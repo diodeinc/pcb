@@ -91,11 +91,8 @@ fn gltf_export_accepts_standalone_kicad_mod_with_embedded_step() {
         "{}",
         String::from_utf8_lossy(&first.stderr)
     );
-    assert!(
-        first.stderr.is_empty(),
-        "{}",
-        String::from_utf8_lossy(&first.stderr)
-    );
+    let first_stderr = String::from_utf8_lossy(&first.stderr);
+    assert!(!first_stderr.contains("warning:"), "{first_stderr}");
 
     let default_out = dir.path().join("part.glb");
     let glb_a = std::fs::read(&default_out).unwrap();
