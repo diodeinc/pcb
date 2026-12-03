@@ -1059,11 +1059,18 @@ fn generate_manufacturing(
     let manufacturing_dir = info.staging_dir.join("manufacturing");
     fs::create_dir_all(&manufacturing_dir)?;
     execute_task("Generating IPC-2581 file", start_time, |spinner| {
-        let warnings = export_ipc2581_returning_warnings(
-            &kicad_pcb_path,
-            &manufacturing_dir.join("ipc2581.xml"),
-            embed_models,
-        )?;
+        let ipc2581_path = manufacturing_dir.join("ipc2581.xml");
+        let warnings =
+            export_ipc2581_returning_warnings(&kicad_pcb_path, &ipc2581_path, embed_models)?;
+        // Named for the board and version released, not the layout file.
+        let xml = fs::read_to_string(&ipc2581_path)?;
+        let xml = pcb_ipc2581_tools::commands::provenance_edit::name_board(
+            &xml,
+            &info.board_name,
+            &info.version,
+        )
+        .context("Failed to name the board in the IPC-2581 file")?;
+        fs::write(&ipc2581_path, xml)?;
         if !warnings.is_empty() {
             spinner.suspend(|| {
                 for warning in &warnings {

@@ -14,6 +14,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ### Changed
 
+- `pcb release` names the board step of its IPC-2581 file after the board (`Porter`) instead of the layout file (`layout`), and writes the release version where KiCad left the BOM revision as `${PCB_VERSION}`, so fabrication drawings, board arrays, and fab panels made from a release carry its name and version.
 - Every HTTPS connection from `pcb` and `pcbc` offers the post-quantum hybrid key exchange X25519MLKEM768 first, falling back to X25519, P-256, and P-384 for servers without it. TLS now uses the `aws-lc-rs` crypto provider instead of `ring`.
 - `pcb layout` syncs by editing the KiCad board file directly instead of driving KiCad's Python API: a sync is deterministic, writes the board once and only on change, and no longer needs KiCad's Python. Boards are read and written in the KiCad 10 format. `kicad-cli` runs only to upgrade a board from an older KiCad, to convert a module layout older than KiCad 9, or to embed a newly used font; library footprints of any KiCad version are read without it. `layout.log` lists the operations applied; `snapshot.layout.json` is no longer written.
 - `pcb layout --check` also asks the sync what it would change, and warns (`layout.sync.pending`) when the netlists compare equal but a sync would still edit the layout.
