@@ -11,6 +11,7 @@ use pcb_sexpr::edit::{Edit, apply};
 use pcb_sexpr::formatter::quote_string;
 use pcb_sexpr::kicad::decode_embedded_payload;
 use pcb_sexpr::{Arena, Node, Span};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -598,6 +599,114 @@ pub struct Spot<'a> {
     pub board_layers: Option<&'a BTreeSet<&'a str>>,
 }
 
+/// What a pad has for each copper layer, in the order KiCad writes them in a
+/// `(layer ...)` of the pad's `(padstack ...)`. The pad itself has those of
+/// the front.
+const PER_LAYER: &[&str] = &[
+    "size",
+    "rect_delta",
+    "offset",
+    "roundrect_rratio",
+    "chamfer_ratio",
+    "chamfer",
+    "thermal_bridge_angle",
+    "thermal_gap",
+    "thermal_bridge_width",
+    "clearance",
+    "zone_connect",
+];
+
+/// The library footprint `src` seen from its other side: each pad whose
+/// copper differs by layer has that of its front and that of its back
+/// swapped. [`Placer`] mirrors what this leaves where it is.
+fn turned_over(src: &str) -> Result<Cow<'_, str>> {
+    if !src.contains("(padstack") {
+        return Ok(Cow::Borrowed(src));
+    }
+    let arena = Arena::new();
+    let root = arena.parse(src)?;
+    let raw = |node: &Node<'_>| &src[node.span().start..node.span().end];
+    let mut edits = Vec::new();
+    let items = root.as_list().unwrap_or_default();
+    for pad in items.iter().filter(|item| tag(item) == Some("pad")) {
+        let list = pad.as_list().unwrap_or_default();
+        let Some(padstack) = child(list, "padstack") else {
+            continue;
+        };
+        let number = list.get(1).and_then(Node::as_atom).unwrap_or("");
+        let stack = padstack.as_list().unwrap_or_default();
+        let mode = child_text(stack, "mode").unwrap_or("");
+        if mode != "front_inner_back" {
+            bail!("pad {number} has a `{mode}` padstack, which sync cannot place on the back yet");
+        }
+        let mut layers = stack.iter().filter(|part| tag(part) == Some("layer"));
+        let back_layer = layers.find(|layer| {
+            let name = layer.as_list().and_then(|layer| layer.get(1));
+            name.and_then(Node::as_atom) == Some("B.Cu")
+        });
+        let back = back_layer.and_then(Node::as_list).unwrap_or_default();
+        let back_shape = child_list(back, "shape").and_then(|shape| shape.get(1));
+        let (Some(front_shape), Some(back_shape)) = (list.get(3), back_shape) else {
+            bail!("pad {number} has a padstack that does not say what its back is");
+        };
+        let drill = child_list(list, "drill").unwrap_or_default();
+        let unknown = back[2..].iter().find(|part| {
+            tag(part).is_none_or(|kind| kind != "shape" && !PER_LAYER.contains(&kind))
+        });
+        let custom = [front_shape, back_shape]
+            .into_iter()
+            .find(|shape| shape.as_sym() == Some("custom"));
+        if let Some(part) = unknown.or(custom) {
+            bail!(
+                "pad {number} has `{}` in its padstack, which sync cannot place on the back yet",
+                raw(part)
+            );
+        }
+
+        // A layer KiCad has given what the front had always says how it
+        // connects to zones, and the pad itself only when that is its own.
+        let front = |kind: &str| child(if kind == "offset" { drill } else { list }, kind);
+        let mut to_back = format!("(layer \"B.Cu\" (shape {})", raw(front_shape));
+        for kind in PER_LAYER {
+            match front(kind) {
+                Some(part) => {
+                    to_back.push_str(&format!(" {}", raw(part)));
+                    edits.push(Edit::delete(part.span()));
+                }
+                None if *kind == "zone_connect" => to_back.push_str(" (zone_connect -1)"),
+                None => {}
+            }
+        }
+        to_back.push(')');
+        let mut to_front = String::new();
+        for part in &back[2..] {
+            match tag(part) {
+                Some("shape") => edits.push(Edit {
+                    span: front_shape.span(),
+                    text: raw(back_shape).to_string(),
+                }),
+                Some("offset") => edits.extend(drill.last().map(|last| Edit {
+                    span: Span::new(last.span().end, last.span().end),
+                    text: format!(" {}", raw(part)),
+                })),
+                Some("zone_connect") if child_numbers(back, "zone_connect") == [-1.0] => {}
+                _ => to_front.push_str(&format!("{} ", raw(part))),
+            }
+        }
+        if !to_front.is_empty() {
+            edits.push(Edit {
+                span: Span::new(padstack.span().start, padstack.span().start),
+                text: to_front,
+            });
+        }
+        edits.extend(back_layer.map(|layer| Edit {
+            span: layer.span(),
+            text: to_back,
+        }));
+    }
+    Ok(Cow::Owned(apply(src, edits)))
+}
+
 /// `library` as the footprint of component `path`, at `spot`.
 pub fn instantiate(
     library: &LibFootprint,
@@ -612,7 +721,13 @@ pub fn instantiate(
         locked,
         board_layers,
     } = spot;
-    let src = library.text.as_str();
+    let turned;
+    let src = if pose.back {
+        turned = turned_over(&library.text)?;
+        turned.as_ref()
+    } else {
+        library.text.as_str()
+    };
     let arena = Arena::new();
     let root = arena.parse(src)?;
     let items = root.as_list().context("footprint is not a list")?;
@@ -691,17 +806,33 @@ pub fn instantiate(
         number: &'a str,
         at: (i64, i64),
         uuid: String,
+        /// The pad of the replaced footprint that this one replaces.
+        replaces: Option<&'a [Node<'a>]>,
     }
-    /// A pad's type and copper layers, then its size.
-    fn likeness<'a>(pad: &'a [Node<'a>]) -> ((Option<&'a str>, Vec<&'a str>), Vec<i64>) {
+    /// What tells the pads at one place apart: a pad's type and copper
+    /// layers, then all its layers, then its size. `back` is for a pad as
+    /// the library has it that goes on the back.
+    type Likeness<'a> = ((Option<&'a str>, Vec<String>), BTreeSet<String>, Vec<i64>);
+    fn likeness<'a>(pad: &'a [Node<'a>], back: bool) -> Likeness<'a> {
         let layers = child_list(pad, "layers").unwrap_or_default();
-        let copper = layers
+        let placed = |layer: &str| match back {
+            true => swap_side(layer),
+            false => layer.to_string(),
+        };
+        let layers: BTreeSet<String> = layers
             .iter()
             .filter_map(Node::as_atom)
-            .filter(|layer| layer.ends_with(".Cu"));
+            .map(placed)
+            .collect();
+        let copper = layers.iter().filter(|layer| layer.ends_with(".Cu"));
+        let kind = (
+            pad.get(2).and_then(Node::as_atom),
+            copper.cloned().collect(),
+        );
         let size = child_numbers(pad, "size").into_iter().map(nm).collect();
-        ((pad.get(2).and_then(Node::as_atom), copper.collect()), size)
+        (kind, layers, size)
     }
+
     let mut pads: Vec<NewPad<'_>> = Vec::new();
     for item in items.iter().filter(|item| tag(item) == Some("pad")) {
         let list = item.as_list().unwrap_or_default();
@@ -715,6 +846,7 @@ pub fn instantiate(
                 at.get(1).copied().unwrap_or(0.0),
             ),
             uuid: String::new(),
+            replaces: None,
         });
     }
     let mut inherited = BTreeSet::new();
@@ -725,16 +857,17 @@ pub fn instantiate(
             let (Some(x), Some(y)) = (at.first(), at.get(1)) else {
                 continue;
             };
-            let (old_kind, old_size) = likeness(old.items);
+            let (old_kind, old_layers, old_size) = likeness(old.items, false);
             for (j, pad) in pads
                 .iter()
                 .enumerate()
                 .filter(|(_, pad)| pad.number == old.number)
             {
                 let (dx, dy) = ((nm(*x) - pad.at.0) as i128, (nm(*y) - pad.at.1) as i128);
-                let (kind, size) = likeness(pad.list);
+                let (kind, layers, size) = likeness(pad.list, pose.back);
                 let resized: i64 = old_size.iter().zip(&size).map(|(a, b)| (a - b).abs()).sum();
-                pairs.push((dx * dx + dy * dy, old_kind != kind, resized, i, j));
+                let unlike = (old_kind != kind, old_layers != layers, resized);
+                pairs.push((dx * dx + dy * dy, unlike, i, j));
             }
         }
         pairs.sort();
@@ -747,6 +880,7 @@ pub fn instantiate(
                 used_old.insert(i);
                 inherited.insert(j);
                 pads[j].uuid = old_uuid.to_string();
+                pads[j].replaces = Some(donor.footprint.pads[i].items);
             }
         }
     }
@@ -767,28 +901,38 @@ pub fn instantiate(
     type PadKey = (NaturalKey, (i64, i64), Vec<i64>, Vec<u32>, String);
     let mut pad_texts: Vec<(PadKey, String)> = Vec::new();
     for pad in &pads {
-        // KiCad writes a pad's `(property ...)` before its layers.
-        let mut parts: Vec<Node<'_>> = pad.list.to_vec();
-        if let Some(layers) = parts.iter().position(|part| tag(part) == Some("layers")) {
-            parts[layers..].sort_by_key(|part| tag(part) != Some("property"));
-        }
-        let anchor = pad_anchor(&parts, "net");
-        let mut text = String::from("(");
-        for (index, part) in parts.iter().enumerate() {
-            if !matches!(tag(part), Some("uuid" | "net" | "pintype")) {
-                text.push_str(&placer.emit(part, Angle::Pad)?);
-                text.push(' ');
-            }
-            if index == anchor
-                && let Some(net) = view.pads.get(pad.number).filter(|_| !pad.number.is_empty())
-            {
-                text.push_str(&quoted("net", &net.net));
-                if net.no_connect {
-                    text.push_str(&quoted("pintype", "no_connect"));
-                }
+        // What the pad is, then what it has in the order KiCad writes it.
+        let (head, has): (Vec<_>, Vec<_>) = pad.list.iter().partition(|part| tag(part).is_none());
+        let mut parts: Vec<(&str, String)> = Vec::new();
+        for part in has {
+            let kind = tag(part).unwrap_or("");
+            if !matches!(kind, "uuid" | "net" | "pintype") {
+                parts.push((kind, placer.emit(part, Angle::Pad)?));
             }
         }
-        text.push_str(&format!("(uuid \"{}\"))", pad.uuid));
+        if let Some(net) = view.pads.get(pad.number).filter(|_| !pad.number.is_empty()) {
+            parts.push(("net", quoted("net", &net.net)));
+            if net.no_connect {
+                parts.push(("pintype", quoted("pintype", "no_connect")));
+            }
+        }
+        // A pad that is only on the layers it connects on says on which of
+        // them zones reach it, which is KiCad's to work out: none at first.
+        let unused = child_text(pad.list, "remove_unused_layers") == Some("yes");
+        if unused && child(pad.list, "zone_layer_connections").is_none() {
+            let kept = donor.zip(pad.replaces).and_then(|(donor, old)| {
+                let reached = child(old, "zone_layer_connections")?;
+                Some(donor.src[reached.span().start..reached.span().end].to_string())
+            });
+            let none = || "(zone_layer_connections)".to_string();
+            parts.push(("zone_layer_connections", kept.unwrap_or_else(none)));
+        }
+        parts.push(("uuid", format!("(uuid \"{}\")", pad.uuid)));
+        let order = |kind: &str| PAD_ORDER.iter().position(|name| *name == kind);
+        parts.sort_by_key(|(kind, _)| order(kind).or(order("uuid")));
+        let head = head.into_iter().map(|part| raw(part).to_string());
+        let parts = head.chain(parts.into_iter().map(|(_, text)| text));
+        let text = format!("({})", parts.collect::<Vec<_>>().join(" "));
         let layers = child_list(pad.list, "layers");
         let mut layers: Vec<u32> = layers
             .unwrap_or_default()
@@ -925,6 +1069,7 @@ pub fn instantiate(
         None => attr_text(None, view.flags),
     };
     let mut header = Some(fields);
+    let mut points = 0;
     let filters = items
         .iter()
         .find(|item| property_name(item) == Some(FILTERS));
@@ -967,6 +1112,16 @@ pub fn instantiate(
             }
             "zone" => out.extend(std::mem::take(&mut zones).into_iter().map(|(_, text)| text)),
             "group" => out.extend(std::mem::take(&mut groups)),
+            // A point is placed as a graphic is, and KiCad gives it a UUID.
+            "point" => {
+                let text = placer.emit(item, Angle::Keep)?;
+                out.push_str(&with_child(
+                    &text,
+                    &id("point", &points.to_string()),
+                    false,
+                )?);
+                points += 1;
+            }
             "image" | "table" => {
                 bail!("a footprint with a {kind} cannot be placed yet");
             }
@@ -1019,35 +1174,10 @@ fn zone_key(text: &str, uuid: String) -> Result<ZoneKey> {
         .map(layer_id)
         .collect();
     layers.sort();
-    let xy = |point: &Node<'_>| {
-        let point = point.as_list()?;
-        Some((nm(number(point.get(1)?)?), nm(number(point.get(2)?)?)))
-    };
     let mut corners: Vec<(i64, i64)> = Vec::new();
-    let pts = items
-        .iter()
-        .filter(|item| tag(item) == Some("polygon"))
-        .filter_map(|polygon| child(polygon.as_list()?, "pts")?.as_list())
-        .flatten();
-    for point in pts {
-        match (tag(point), point.as_list()) {
-            (Some("xy"), _) => corners.extend(xy(point)),
-            // KiCad counts the corners it draws the arc with. Their number
-            // is what matters here; where they are is the arc's ends and,
-            // standing in for the rest, its middle.
-            (Some("arc"), Some(arc)) => {
-                let point = |name: &str| child(arc, name).and_then(xy);
-                let (Some(start), Some(mid), Some(end)) =
-                    (point("start"), point("mid"), point("end"))
-                else {
-                    bail!("a zone's arc lacks a point");
-                };
-                corners.push(start);
-                corners.extend(std::iter::repeat_n(mid, arc_segments(start, mid, end)));
-                corners.push(end);
-            }
-            _ => {}
-        }
+    let polygons = items.iter().filter(|item| tag(item) == Some("polygon"));
+    for pts in polygons.filter_map(|polygon| child_list(polygon.as_list()?, "pts")) {
+        corners.extend(outline(pts)?.into_iter().map(|(x, y)| (nm(x), nm(y))));
     }
     Ok((
         priority.unwrap_or(0.0) as i64,
@@ -1056,6 +1186,36 @@ fn zone_key(text: &str, uuid: String) -> Result<ZoneKey> {
         corners,
         uuid,
     ))
+}
+
+/// The corners of the outline `pts`, which KiCad orders outlines by. It
+/// draws an arc with corners of its own: their number is what matters, so
+/// the arc's middle stands in for those between its ends.
+fn outline(pts: &[Node<'_>]) -> Result<Vec<(f64, f64)>> {
+    let xy = |point: &Node<'_>| {
+        let point = point.as_list()?;
+        Some((number(point.get(1)?)?, number(point.get(2)?)?))
+    };
+    let mut corners = Vec::new();
+    for point in pts {
+        match (tag(point), point.as_list()) {
+            (Some("xy"), _) => corners.extend(xy(point)),
+            (Some("arc"), Some(arc)) => {
+                let point = |name: &str| child(arc, name).and_then(xy);
+                let (Some(start), Some(mid), Some(end)) =
+                    (point("start"), point("mid"), point("end"))
+                else {
+                    bail!("an arc of an outline lacks a point");
+                };
+                let [a, b, c] = [start, mid, end].map(|(x, y)| (nm(x), nm(y)));
+                corners.push(start);
+                corners.extend(std::iter::repeat_n(mid, arc_segments(a, b, c)));
+                corners.push(end);
+            }
+            _ => {}
+        }
+    }
+    Ok(corners)
 }
 
 /// How many corners KiCad puts between the ends of an arc in an outline, to
@@ -1246,8 +1406,36 @@ impl Placer<'_> {
                 let names: Vec<&str> = kept.map(|(corner, _)| *corner).collect();
                 format!("(chamfer {})", names.join(" "))
             }
-            "fp_arc" | "gr_arc" | "arc" if back => {
-                // Mirroring reverses an arc's direction, so its ends swap.
+            "padstack" if back => {
+                // A layer of a padstack keeps its name: `turned_over` has
+                // given it what it has on the back.
+                let layer = |part: &Node<'_>| match part.as_list() {
+                    Some([head, name, rest @ ..]) if head.as_sym() == Some("layer") => {
+                        let rest: Result<Vec<String>> =
+                            rest.iter().map(|part| self.emit(part, angle)).collect();
+                        Ok(format!("(layer {} {})", self.raw(name), rest?.join(" ")))
+                    }
+                    _ => Ok(self.raw(part).to_string()),
+                };
+                let parts: Result<Vec<String>> = list.iter().map(layer).collect();
+                format!("({})", parts?.join(" "))
+            }
+            "tenting" if back => {
+                // What covers the front of the pad now covers its back.
+                let side = |name: &str| {
+                    let other = if name == "front" { "back" } else { "front" };
+                    let part = list[1..]
+                        .iter()
+                        .find(|part| part.as_sym().or(tag(part)) == Some(other))?;
+                    Some(self.raw(part).replacen(other, name, 1))
+                };
+                let sides = ["front", "back"].into_iter().filter_map(side);
+                format!("(tenting {})", sides.collect::<Vec<_>>().join(" "))
+            }
+            "fp_arc" | "gr_arc" if back => {
+                // Mirroring reverses an arc's direction, so its ends swap. An
+                // arc of an outline keeps its ends: the outline goes on from
+                // where it ends.
                 let (start, end) = (child(list, "start"), child(list, "end"));
                 let parts: Result<Vec<String>> = list
                     .iter()
@@ -1340,14 +1528,7 @@ impl Placer<'_> {
             "fp_circle" => (0, 3, ends("center", "end")),
             "fp_poly" => {
                 let pts = child_list(list, "pts").unwrap_or_default();
-                let points = pts
-                    .iter()
-                    .filter(|xy| tag(xy) == Some("xy"))
-                    .filter_map(|xy| {
-                        let xy: Vec<f64> = xy.as_list()?[1..].iter().filter_map(number).collect();
-                        Some((*xy.first()?, *xy.get(1)?))
-                    });
-                (0, 4, Some(polygon(points.collect())))
+                (0, 4, Some(polygon(outline(pts)?)))
             }
             "fp_curve" => (0, 5, Some(Vec::new())),
             "fp_text" => (2, 0, point("at").map(|at| on_board(&[at]))),
@@ -1897,6 +2078,7 @@ fn with_child(text: &str, id: &str, hide: bool) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sync::view::PadNet;
 
     fn spot(pose: Pose) -> Spot<'static> {
         Spot {
@@ -2523,6 +2705,178 @@ mod tests {
             "{text}"
         );
         assert!(text.contains(r#"(layers "*.Cu") (uuid "hole")"#), "{text}");
+    }
+
+    /// Pads that share a number and a place are told apart by the layers
+    /// they are on, so a replacement leaves each with its UUID: lands on
+    /// either side of a footprint on the back, which the library has as they
+    /// are on the front, and openings without a number in paste and in mask.
+    #[test]
+    fn a_replacement_pairs_pads_at_one_place_by_their_layers() {
+        let land = |side: &str| {
+            format!(
+                r#"(pad "1" smd circle (at 0 0) (size 2 2) (layers "{side}.Cu" "{side}.Mask"))"#
+            )
+        };
+        let opening =
+            |layer: &str| format!(r#"(pad "" smd rect (at 0 0) (size 1 1) (layers "{layer}"))"#);
+        let cases = [
+            (true, [land("F"), land("B")]),
+            (false, [opening("F.Paste"), opening("F.Mask")]),
+        ];
+        for (back, pads) in cases {
+            let library = LibFootprint::parse(format!(
+                r#"(footprint "X" (version {FORMAT_VERSION}) (generator "pcbnew") (layer "F.Cu") {})"#,
+                pads.concat()
+            ))
+            .unwrap();
+            let view = FootprintView {
+                fpid: "lib:X".to_string(),
+                ..Default::default()
+            };
+            let pose = Pose {
+                back,
+                ..Default::default()
+            };
+            let first = instantiate(&library, "X", &view, spot(pose), None).unwrap();
+            let board = format!("(kicad_pcb (version {FORMAT_VERSION}) {first})");
+            let arena = Arena::new();
+            let placed = crate::sync::board::extract(arena.parse(&board).unwrap()).unwrap();
+            let donor = Donor {
+                src: &board,
+                footprint: &placed.footprints[0],
+            };
+            let again = instantiate(&library, "X", &view, spot(pose), Some(&donor)).unwrap();
+            assert_eq!(again, first, "{pads:?}");
+        }
+    }
+
+    /// A pad whose copper differs by layer has, on the back, what its back
+    /// had as its own and what its front had in its `B.Cu` layer, each
+    /// mirrored: what pcbnew writes when it flips the footprint.
+    #[test]
+    fn a_padstack_on_the_back_has_its_front_and_back_swapped() {
+        let every = r#"(pad "1" thru_hole trapezoid (at 0 0) (size 2 1) (rect_delta 0.2 0) (drill 0.5 (offset 0.1 0.2))
+            (layers "*.Cu" "F.Mask") (remove_unused_layers no) (clearance 0.3) (zone_connect 0)
+            (thermal_bridge_width 0.3) (thermal_bridge_angle 30) (thermal_gap 0.4) (tenting (front yes) (back no))
+            (padstack (mode front_inner_back) (layer "Inner" (shape circle) (size 1.2 1.2) (offset 0.1 0.2))
+                (layer "B.Cu" (shape roundrect) (size 1.4 2.4) (offset 0.3 0.4) (roundrect_rratio 0.1) (chamfer_ratio 0.2)
+                    (chamfer top_left bottom_right) (thermal_gap 0.7) (thermal_bridge_width 0.6) (clearance 0.9) (zone_connect 0))))"#;
+        let back = placed_at(every, 100.0, 10.0, 180.0, true).unwrap();
+        assert_has(
+            &back,
+            &[
+                concat!(
+                    r#"(pad "1" thru_hole roundrect (at 0 0 180) (size 1.4 2.4) (drill 0.5 (offset 0.3 -0.4)) "#,
+                    r#"(layers "*.Cu" "B.Mask") (remove_unused_layers no) (roundrect_rratio 0.1) (chamfer_ratio 0.2) "#,
+                    r#"(chamfer top_right bottom_left) (clearance 0.9) (zone_connect 0) (thermal_bridge_width 0.6) "#,
+                    r#"(thermal_gap 0.7) (tenting (front no) (back yes)) (uuid "#
+                ),
+                concat!(
+                    r#"(padstack (mode front_inner_back) (layer "Inner" (shape circle) (size 1.2 1.2) (offset 0.1 -0.2)) "#,
+                    r#"(layer "B.Cu" (shape trapezoid) (size 2 1) (rect_delta 0.2 0) (offset 0.1 -0.2) "#,
+                    r#"(thermal_bridge_angle 30) (thermal_gap 0.4) (thermal_bridge_width 0.3) (clearance 0.3) (zone_connect 0)))"#
+                ),
+            ],
+        );
+        // On the front the pad is as its library has it.
+        let front = placed_at(every, 100.0, 10.0, 0.0, false).unwrap();
+        assert_has(&front, &["thru_hole trapezoid (at 0 0) (size 2 1)"]);
+
+        // A pin whose land is larger on the side its part is on. Each layer
+        // that had the front's copper says how it connects to zones.
+        let pin = r#"(pad "1" thru_hole circle (at 0 0) (size 1.83 1.83) (drill 0.533) (layers "*.Cu" "*.Mask" "F.Paste")
+            (remove_unused_layers yes) (keep_end_layers yes) (thermal_bridge_angle 90)
+            (padstack (mode front_inner_back) (layer "Inner" (shape circle) (size 1.2 1.2))
+                (layer "B.Cu" (shape circle) (size 1.2 1.2) (zone_connect -1))))"#;
+        let back = placed_at(pin, 100.0, 10.0, 180.0, true).unwrap();
+        assert_has(
+            &back,
+            &[
+                concat!(
+                    r#"(pad "1" thru_hole circle (at 0 0 180) (size 1.2 1.2) (drill 0.533) (layers "*.Cu" "*.Mask" "B.Paste") "#,
+                    r#"(remove_unused_layers yes) (keep_end_layers yes) (zone_layer_connections) (uuid "#
+                ),
+                concat!(
+                    r#"(padstack (mode front_inner_back) (layer "Inner" (shape circle) (size 1.2 1.2)) "#,
+                    r#"(layer "B.Cu" (shape circle) (size 1.83 1.83) (thermal_bridge_angle 90) (zone_connect -1)))"#
+                ),
+            ],
+        );
+
+        // Sync says what it cannot turn over instead of placing it wrong.
+        let layered = pin.replace("front_inner_back", "custom");
+        let error = placed_at(&layered, 0.0, 0.0, 0.0, true).unwrap_err();
+        assert!(error.to_string().contains("`custom` padstack"), "{error}");
+        assert!(placed_at(&layered, 0.0, 0.0, 0.0, false).is_ok());
+    }
+
+    /// Mirroring reverses a lone arc, so its ends swap. An arc that is part
+    /// of an outline keeps its ends, for the outline to go on from where the
+    /// arc ends: what pcbnew writes when it flips the footprint.
+    #[test]
+    fn an_arc_of_an_outline_on_the_back_keeps_its_ends() {
+        let outline = "(pts (xy 0 0) (arc (start 4 0) (mid 5 2) (end 4 3)) (xy 0 3))";
+        let body = format!(
+            r#"(fp_poly {outline} (stroke (width 0.1) (type solid)) (fill yes) (layer "F.SilkS"))
+            (pad "1" smd custom (at 0 0) (size 0.5 0.5) (layers "F.Cu") (options (clearance outline) (anchor circle))
+                (primitives (gr_poly {outline} (width 0.1) (fill yes)) (gr_arc (start 0 1) (mid 1.5 2.5) (end 0 4) (width 0.2))))"#
+        );
+        let back = placed_at(&body, 100.0, 10.0, 180.0, true).unwrap();
+        let mirrored = "(pts (xy 0 0) (arc (start 4 0) (mid 5 -2) (end 4 -3)) (xy 0 -3))";
+        assert_has(
+            &back,
+            &[
+                &format!("(fp_poly {mirrored}"),
+                &format!("(gr_poly {mirrored}"),
+                "(gr_arc (start 0 -4) (mid 1.5 -2.5) (end 0 -1)",
+            ],
+        );
+    }
+
+    /// A point of a footprint is where the footprint has it, on the side the
+    /// footprint is on. KiCad 10.0 itself, flipping a footprint, mirrors the
+    /// point as if it were placed on the board, which leaves it elsewhere.
+    #[test]
+    fn a_point_goes_where_its_footprint_goes() {
+        let body = r#"(point (at 1.27 0.5) (size 2) (layer "F.Fab"))"#;
+        let front = placed_at(body, 100.0, 50.0, 0.0, false).unwrap();
+        assert_has(
+            &front,
+            &[r#"(point (at 1.27 0.5) (size 2) (layer "F.Fab") (uuid "#],
+        );
+        let back = placed_at(body, 100.0, 50.0, 0.0, true).unwrap();
+        assert_has(
+            &back,
+            &[r#"(point (at 1.27 -0.5) (size 2) (layer "B.Fab") (uuid "#],
+        );
+    }
+
+    /// KiCad writes what a pad has in one order, wherever the library has it
+    /// and whatever sync adds: the pin's type after its name.
+    #[test]
+    fn a_pad_has_its_parts_in_the_order_kicad_writes_them() {
+        let library = LibFootprint::parse(format!(
+            r#"(footprint "X" (version {FORMAT_VERSION}) (generator "pcbnew") (layer "F.Cu")
+                (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu") (pinfunction "NC") (teardrops (enabled yes))))"#
+        ))
+        .unwrap();
+        let net = PadNet {
+            net: "N".to_string(),
+            no_connect: true,
+        };
+        let view = FootprintView {
+            fpid: "lib:X".to_string(),
+            pads: [("1".to_string(), net)].into(),
+            ..Default::default()
+        };
+        let text = instantiate(&library, "X", &view, spot(Pose::default()), None).unwrap();
+        assert_has(
+            &text,
+            &[
+                r#"(layers "F.Cu") (net "N") (pinfunction "NC") (pintype "no_connect") (teardrops (enabled yes)) (uuid "#,
+            ],
+        );
     }
 
     /// The footprints a symbol accepts are not a field: KiCad writes them

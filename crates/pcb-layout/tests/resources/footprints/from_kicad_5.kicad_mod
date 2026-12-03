@@ -1,6 +1,7 @@
 (module LIB:Legacy_Thing locked (layer F.Cu) (tedit 5A0B3C4D)
   (descr "net tie thing")
   (tags "net tie 0603")
+  (net_tie_pad_groups "2, 1")
   (solder_mask_margin 0)
   (clearance 0.2)
   (fp_text reference REF** (at 0 -2) (layer F.SilkS)

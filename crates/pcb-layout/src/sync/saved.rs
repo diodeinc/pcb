@@ -567,11 +567,17 @@ impl File<'_> {
             out.push(("attr", format!("(attr {})", attr.join(" "))));
         }
         if self.version < since::NET_TIES && net_tie && !pads.is_empty() {
+            // After the groups the footprint lists itself, if it does.
             let group = quote_string(&pads.join(", "));
-            out.push((
-                "net_tie_pad_groups",
-                format!("(net_tie_pad_groups {group})"),
-            ));
+            let listed = out
+                .iter()
+                .position(|(kind, _)| *kind == "net_tie_pad_groups");
+            let groups = listed.map(|listed| out.remove(listed).1);
+            let groups = groups
+                .as_deref()
+                .and_then(|groups| groups.strip_suffix(')'));
+            let groups = groups.unwrap_or("(net_tie_pad_groups");
+            out.push(("net_tie_pad_groups", format!("{groups} {group})")));
         }
         for setting in ["duplicate_pad_numbers_are_jumpers", "embedded_fonts"] {
             if !out.iter().any(|(kind, _)| *kind == setting) {
