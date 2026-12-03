@@ -20,7 +20,7 @@ use super::board::{
 };
 use super::footprint::{Frame, Pose, bounds, child_uuid, item_bbox, mm, nm};
 use super::hierplace::{Rect, merge};
-use super::nets::propagated;
+use super::nets::{on_net, propagated};
 
 /// Module layouts by directory, as KiCad 10 board text.
 pub type Fragments = BTreeMap<PathBuf, String>;
@@ -97,11 +97,10 @@ fn from_kicad_9(text: &str) -> Result<String> {
     };
     // `(net 3)` and `(net 3 "name")` become `(net "name")`. Net 0, and a
     // number the board does not name, are no net, which `bare` is how to
-    // say. Copper that KiCad gives another net has `other`.
-    let named = |edits: &mut Vec<Edit>, list: &[Node<'_>], other: Option<i64>, bare: &str| {
+    // say.
+    let named = |edits: &mut Vec<Edit>, list: &[Node<'_>], bare: &str| {
         for net in children(list, "net") {
-            let number = net.as_list().and_then(|net| net.get(1)?.as_int());
-            let Some(number) = other.or(number) else {
+            let Some(number) = net.as_list().and_then(|net| net.get(1)?.as_int()) else {
                 continue;
             };
             let text = match names.get(&number).filter(|name| !name.is_empty()) {
@@ -128,7 +127,7 @@ fn from_kicad_9(text: &str) -> Result<String> {
             "net" => set(&mut edits, item, String::new()),
             "footprint" => {
                 for pad in children(list, "pad") {
-                    named(&mut edits, pad.as_list().unwrap_or_default(), None, "");
+                    named(&mut edits, pad.as_list().unwrap_or_default(), "");
                 }
             }
             _ => {
@@ -137,20 +136,12 @@ fn from_kicad_9(text: &str) -> Result<String> {
                     "segment" | "arc" | "via" => r#"(net "")"#,
                     _ => "",
                 };
-                let other = moved.get(&item.span().start).copied();
-                named(&mut edits, list, other, bare);
-                // A shape that says no net and is given one says it before
-                // its uuid.
-                let name = other.and_then(|net| names.get(&net));
-                let name = name.filter(|name| !name.is_empty());
-                if let (None, Some(name), Some(uuid)) =
-                    (child(list, "net"), name, child(list, "uuid"))
-                {
-                    let at = uuid.span().start;
-                    edits.push(Edit {
-                        span: Span::new(at, at),
-                        text: format!("(net {}) ", quote_string(name)),
-                    });
+                // Copper that KiCad gives another net is on that net.
+                let other = moved.get(&item.span().start);
+                let other = other.and_then(|net| names.get(net));
+                match other.filter(|name| !name.is_empty()) {
+                    Some(name) => edits.extend(on_net(list, name)),
+                    None => named(&mut edits, list, bare),
                 }
             }
         }
@@ -411,9 +402,12 @@ impl Mover<'_> {
         let mut priority_at = None;
         for part in list {
             match tag(part) {
-                // A net the board does not have is dropped.
+                // A net the board does not have is dropped. A track without
+                // a net says so, and the rest say nothing.
                 Some("net") => {
-                    parts.extend(self.net.map(|net| format!("(net {})", quote_string(net))))
+                    let track = matches!(tag(item), Some("segment" | "arc" | "via"));
+                    let net = self.net.or(track.then_some(""));
+                    parts.extend(net.map(|net| format!("(net {})", quote_string(net))))
                 }
                 // A copied zone fills before the board's own.
                 Some("priority") if is_zone => {
@@ -716,6 +710,10 @@ mod tests {
             )
         );
         assert_eq!((copy.tracks, copy.members[""].clone()), (1, vec![uuid]));
+
+        // On a net the board does not have, it is a track without a net.
+        let via = r#"(via (at 1 2) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net "LOCAL") (uuid "v"))"#;
+        assert!(copied(via, None).items[0].contains(r#"(layers "F.Cu" "B.Cu") (net "") (uuid "#));
     }
 
     #[test]

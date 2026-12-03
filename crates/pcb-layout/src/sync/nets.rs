@@ -6,8 +6,9 @@
 //! touches nothing but the fills of zones takes the net of a fill, unless a
 //! fill of its own net is among them.
 //!
-//! [`propagated`] is that rule for a KiCad 9 board, with copper touching
-//! where it overlaps: see [`super::shape`]. That is not always what KiCad
+//! [`propagated`] is that rule for a KiCad 9 board, and [`joined`] for the
+//! copper around pads of a KiCad 10 board, with copper touching where it
+//! overlaps: see [`super::shape`]. That is not always what KiCad
 //! says. KiCad takes an arc or the line around a circle to be off a pad or
 //! a via that its stroke alone reaches, or that it is wholly within, and
 //! here they are joined, as the copper is. Copper that joins no pad and has
@@ -16,7 +17,9 @@
 //! layer: layers that have another shape, or only the hole, are not looked
 //! at.
 
-use pcb_sexpr::Node;
+use pcb_sexpr::edit::Edit;
+use pcb_sexpr::formatter::quote_string;
+use pcb_sexpr::{Node, Span};
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::board::{child, child_list, child_numbers, child_text, number, tag};
@@ -181,10 +184,39 @@ fn graphic(shape: &Node<'_>, place: &dyn Fn(Point) -> Point) -> Vec<Shape> {
     }
 }
 
-/// The number of an item's net in a KiCad 9 board, where 0 is no net.
-fn net(list: &[Node<'_>]) -> i64 {
-    let net = child(list, "net").and_then(|net| net.as_list()?.get(1)?.as_int());
-    net.unwrap_or(0)
+/// The nets a KiCad 10 board names, numbered in the order the board names
+/// them, which is how KiCad numbers them when it reads the board. A KiCad 9
+/// board numbers its nets itself, and has none here.
+type Numbers<'a> = BTreeMap<&'a str, i64>;
+
+fn numbers<'a>(items: &'a [Node<'a>]) -> Numbers<'a> {
+    let mut numbers = Numbers::new();
+    for list in items.iter().filter_map(Node::as_list) {
+        let pads = list.iter().filter(|part| tag(part) == Some("pad"));
+        let on_pads = pads.filter_map(|pad| name(pad.as_list()?));
+        for name in on_pads.chain(name(list)) {
+            let next = numbers.len() as i64 + 1;
+            numbers.entry(name).or_insert(next);
+        }
+    }
+    numbers
+}
+
+/// The name of an item's net, when it says one.
+fn name<'a>(list: &'a [Node<'a>]) -> Option<&'a str> {
+    let net = child_list(list, "net")?;
+    net[1..]
+        .iter()
+        .find_map(Node::as_str)
+        .filter(|name| !name.is_empty())
+}
+
+/// The number of an item's net, where 0 is no net: the one it has in a
+/// KiCad 9 board, or the one in `numbers` of the net it names.
+fn net(list: &[Node<'_>], numbers: &Numbers<'_>) -> i64 {
+    let said = child_list(list, "net").and_then(|net| net.get(1)?.as_int());
+    let named = || name(list).and_then(|name| numbers.get(name).copied());
+    said.or_else(named).unwrap_or(0)
 }
 
 const FRONT: u64 = 1;
@@ -296,7 +328,13 @@ fn pad_outline(
 
 /// The copper of a pad of a footprint at `origin`, turned by `turn` degrees,
 /// when it has any.
-fn pad(pad: &Node<'_>, origin: Point, turn: f64, board: u64) -> Option<Copper> {
+fn pad(
+    pad: &Node<'_>,
+    origin: Point,
+    turn: f64,
+    board: u64,
+    numbers: &Numbers<'_>,
+) -> Option<Copper> {
     let list = pad.as_list()?;
     let (form, outline) = (list.get(2)?.as_sym()?, list.get(3)?.as_sym()?);
     let size = xy(list, "size")?;
@@ -339,11 +377,10 @@ fn pad(pad: &Node<'_>, origin: Point, turn: f64, board: u64) -> Option<Copper> {
 
     // The pad of a pin that may be joined to any net, and is to none yet,
     // has a net of its own that is not one to give.
-    let name = child(list, "net").and_then(|net| net.as_list()?.get(2)?.as_atom());
-    let short = name.map(|name| name.rsplit('/').next().unwrap_or(name));
+    let short = name(list).map(|name| name.rsplit('/').next().unwrap_or(name));
     let free = child_text(list, "pintype") == Some("free")
         && short.is_some_and(|name| name.starts_with("unconnected-("));
-    let net = net(list);
+    let net = net(list, numbers);
     let kind = Kind::Pad {
         counts: net > 0 && !free,
     };
@@ -356,8 +393,8 @@ fn pad(pad: &Node<'_>, origin: Point, turn: f64, board: u64) -> Option<Copper> {
     )
 }
 
-/// The copper of the KiCad 9 board of `items`, and the fills of its zones.
-fn read(items: &[Node<'_>]) -> (Vec<Copper>, Vec<Fill>) {
+/// The copper of the board of `items`, and the fills of its zones.
+fn read(items: &[Node<'_>], numbers: &Numbers<'_>) -> (Vec<Copper>, Vec<Fill>) {
     let layers = child_list(items, "layers");
     let names = layers.unwrap_or_default().iter();
     let names = names.filter_map(|layer| layer.as_list()?.get(1)?.as_atom());
@@ -379,7 +416,7 @@ fn read(items: &[Node<'_>]) -> (Vec<Copper>, Vec<Fill>) {
                 };
                 let turn = place.get(2).copied().unwrap_or(0.0);
                 let pads = list.iter().filter(|part| tag(part) == Some("pad"));
-                copper.extend(pads.filter_map(|part| pad(part, origin, turn, board)));
+                copper.extend(pads.filter_map(|part| pad(part, origin, turn, board, numbers)));
                 continue;
             }
             "zone" => {
@@ -388,7 +425,7 @@ fn read(items: &[Node<'_>]) -> (Vec<Copper>, Vec<Fill>) {
                     .filter(|part| tag(part) == Some("filled_polygon"));
                 for fill in outlines.filter_map(|fill| fill.as_list()) {
                     fills.extend(Shape::new(outline(fill), 0).map(|outline| Fill {
-                        net: net(list),
+                        net: net(list, numbers),
                         layer: named_layers(fill, board),
                         outline,
                     }));
@@ -427,7 +464,7 @@ fn read(items: &[Node<'_>]) -> (Vec<Copper>, Vec<Fill>) {
         };
         copper.extend(Copper::new(
             item.span().start,
-            net(list),
+            net(list, numbers),
             layers,
             shapes,
             kind,
@@ -480,12 +517,21 @@ fn net_from_fills(via: &Copper, fills: &[Fill]) -> Option<i64> {
 }
 
 /// The tracks, vias and copper shapes that KiCad gives another net when it
-/// loads the KiCad 9 board of `items`, by where each starts in the text,
-/// with the number of the net.
-pub fn propagated(items: &[Node<'_>]) -> BTreeMap<usize, i64> {
-    let (copper, fills) = read(items);
+/// loads the board of `items`, by where each starts in the text, with the
+/// number of the net. With `around`, only the copper that is joined to one
+/// of the pads that start there.
+fn moved(
+    items: &[Node<'_>],
+    numbers: &Numbers<'_>,
+    around: Option<&BTreeSet<usize>>,
+) -> BTreeMap<usize, i64> {
+    let (copper, fills) = read(items, numbers);
     let mut changed: BTreeMap<usize, i64> = BTreeMap::new();
     for cluster in clusters(&copper) {
+        let near = |around: &BTreeSet<usize>| cluster.iter().any(|item| around.contains(&item.at));
+        if !around.is_none_or(near) {
+            continue;
+        }
         let nets = |pick: fn(&Copper) -> bool| -> BTreeSet<i64> {
             let picked = cluster.iter().filter(|item| pick(item));
             picked.map(|item| item.net).collect()
@@ -506,6 +552,46 @@ pub fn propagated(items: &[Node<'_>]) -> BTreeMap<usize, i64> {
         changed.extend(loose.map(|item| (item.at, net)));
     }
     changed
+}
+
+/// The tracks, vias and copper shapes that KiCad gives another net when it
+/// loads the KiCad 9 board of `items`, by where each starts in the text,
+/// with the number of the net.
+pub fn propagated(items: &[Node<'_>]) -> BTreeMap<usize, i64> {
+    moved(items, &Numbers::new(), None)
+}
+
+/// The tracks, vias and copper shapes of the KiCad 10 board of `items` that
+/// are joined to one of the pads that start at `pads` and are not on its
+/// net, by where each starts in the text, with the name of the net KiCad
+/// gives it when it loads the board.
+pub fn joined<'a>(items: &'a [Node<'a>], pads: &BTreeSet<usize>) -> BTreeMap<usize, &'a str> {
+    if pads.is_empty() {
+        return BTreeMap::new();
+    }
+    let numbers = numbers(items);
+    let names: BTreeMap<i64, &str> = numbers.iter().map(|(name, net)| (*net, *name)).collect();
+    let moved = moved(items, &numbers, Some(pads)).into_iter();
+    moved
+        .filter_map(|(at, net)| Some((at, *names.get(&net)?)))
+        .collect()
+}
+
+/// The edit that puts the track, via or shape `list` on the net `name`. A
+/// shape that says no net says its net before its uuid.
+pub fn on_net(list: &[Node<'_>], name: &str) -> Option<Edit> {
+    let text = format!("(net {})", quote_string(name));
+    match (child(list, "net"), child(list, "uuid")) {
+        (Some(net), _) => Some(Edit {
+            span: net.span(),
+            text,
+        }),
+        (None, Some(uuid)) => Some(Edit {
+            span: Span::new(uuid.span().start, uuid.span().start),
+            text: format!("{text} "),
+        }),
+        (None, None) => None,
+    }
 }
 
 #[cfg(test)]
@@ -614,6 +700,44 @@ mod tests {
             moved(&[vin, line.to_string(), via("v", "20 10", 1)]),
             [change("l", 2), change("v", 2)]
         );
+    }
+
+    /// A KiCad 10 board names its nets. The copper joined to the pads that
+    /// are asked about takes their net, and the rest is left as it is.
+    #[test]
+    fn copper_joined_to_a_pad_of_a_kicad_10_board_takes_its_net() {
+        let pad = |at: &str, net: &str| {
+            let pad = pad("rect", "0 0", &format!(r#"(net "{net}")"#));
+            footprint(at, pad)
+        };
+        let track = |uuid: &str, y: i64, net: &str| {
+            format!(
+                r#"(segment (start 10 {y}) (end 20 {y}) (width 0.2) (layer "F.Cu") (net "{net}") (uuid "{uuid}"))"#
+            )
+        };
+        let items = [
+            pad("10 10", "VIN"),
+            pad("10 30", "VOUT"),
+            track("s", 10, "OLD"),
+            track("t", 30, "OLD"),
+            track("u", 50, "OLD"),
+        ];
+        let layers = r#"(layers (0 "F.Cu" signal) (2 "B.Cu" signal))"#;
+        let text = format!("(kicad_pcb (version 20260206) {layers} {})", items.concat());
+        let arena = pcb_sexpr::Arena::new();
+        let root = arena.parse(&text).unwrap();
+        let items = root.as_list().unwrap();
+        let start = |item: usize| items[item].span().start;
+        let pad_of = |footprint: usize| {
+            let parts = items[footprint].as_list().unwrap();
+            child(parts, "pad").unwrap().span().start
+        };
+        let both = BTreeSet::from([pad_of(3), pad_of(4)]);
+        let nets = BTreeMap::from([(start(5), "VIN"), (start(6), "VOUT")]);
+        assert_eq!(joined(items, &both), nets);
+        let first = BTreeSet::from([pad_of(3)]);
+        assert_eq!(joined(items, &first), BTreeMap::from([(start(5), "VIN")]));
+        assert_eq!(joined(items, &BTreeSet::new()), BTreeMap::new());
     }
 
     #[test]

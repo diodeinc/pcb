@@ -2,7 +2,7 @@ use anyhow::Result;
 use pcb_layout::sync::{PlanOptions, sync};
 use pcb_sch::Schematic;
 use pcb_zen_core::Diagnostics;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -383,6 +383,46 @@ fn a_module_layout_seeds_each_new_instance() -> Result<()> {
         .collect();
     assert_eq!(points(&board, (0.0, 0.0)), expected);
     assert_eq!(tracks(&board).len(), 2 * tracks(&fragment).len());
+    Ok(())
+}
+
+/// The two nets of a module change places. The routing between its pads goes
+/// with them, as it does when KiCad loads the board, and to where KiCad
+/// saves the tracks of each net. The other module's routing stays as it is.
+#[test]
+fn copper_follows_the_net_of_the_pads_it_joins() -> Result<()> {
+    let temp = fixture("tracks")?;
+    let pcb = layout(temp.path(), "Board")?.pcb_file;
+    let dir = pcb.parent().unwrap();
+    let board = fs::read_to_string(&pcb)?;
+    let source = fs::read_to_string(temp.path().join("Board.zen"))?;
+    let swapped = source.replace("\"M1\", P1=P1, P2=P2", "\"M1\", P1=P2, P2=P1");
+    assert_ne!(swapped, source);
+    let swapped = schematic_of(temp.path(), &swapped)?;
+
+    let (oplog, synced) = plan(&swapped, &board, dir)?;
+    let pads = oplog
+        .lines()
+        .filter(|op| op.starts_with("PAD_NET path=M1."));
+    assert_eq!((pads.count(), oplog.lines().count()), (4, 4), "{oplog}");
+    // The net of each track and via, by its UUID.
+    let nets = |board: &str| -> BTreeMap<String, String> {
+        let said = regex::Regex::new(r#"(?s)\(net "([^"]*)"\).*\(uuid "([^"]+)"\)"#).unwrap();
+        let tracks = tracks(board);
+        let found = tracks.iter().filter_map(|track| said.captures(track));
+        found
+            .map(|found| (found[2].to_string(), found[1].to_string()))
+            .collect()
+    };
+    let (before, after) = (nets(&board), nets(&synced));
+    let other = |net: &str| ["BOARD_ONE", "BOARD_TWO"][usize::from(net == "BOARD_ONE")];
+    let moved = before.iter().filter(|(uuid, net)| after[*uuid] != **net);
+    assert!(moved.clone().all(|(uuid, net)| after[uuid] == other(net)));
+    assert_eq!(moved.count(), before.len() / 2);
+
+    fs::write(&pcb, &synced)?;
+    assert_same_board(&synced, &saved_by_kicad(&pcb)?, "swapped");
+    assert_eq!(plan(&swapped, &synced, dir)?.0, "");
     Ok(())
 }
 

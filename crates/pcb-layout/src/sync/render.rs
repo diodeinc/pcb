@@ -1,8 +1,9 @@
 //! Render a plan as edits to the board's text.
 //!
 //! Each operation edits the span of the node it changes, or inserts new text
-//! where KiCad would save it. Everything else in the file passes through as
-//! the designer and KiCad left it.
+//! where KiCad would save it. Copper joined to a pad that got another net
+//! goes with the pad. Everything else in the file passes through as the
+//! designer and KiCad left it.
 
 use anyhow::{Context, Result};
 use pcb_sexpr::edit::{Edit, apply};
@@ -12,6 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::board::{Board, Footprint, Order, Pad, child, child_list, child_text, tag};
 use super::footprint::{attr_anchor, attr_text, new_field, pad_anchor, quoted};
+use super::nets::{joined, on_net};
 use super::plan::{Op, Plan};
 
 /// The top-level lists KiCad writes after everything sync adds.
@@ -223,7 +225,57 @@ pub fn render(src: &str, board: &Board<'_>, plan: &Plan) -> Result<String> {
         let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
         text = apply(&text, inserts(root, &rest)?);
     }
-    Ok(prettify(&text, FormatMode::Normal))
+    Ok(prettify(&follow(board, text)?, FormatMode::Normal))
+}
+
+/// `text`, the board that `old` is after a plan, as KiCad has it once it
+/// loads it: the copper joined to a pad that the plan gave a net is on that
+/// net, where KiCad saves the copper of that net. See [`joined`].
+fn follow(old: &Board<'_>, text: String) -> Result<String> {
+    fn net<'a>(pad: &'a [Node<'a>]) -> Option<&'a str> {
+        child_text(pad, "net").filter(|net| !net.is_empty())
+    }
+    let pads = old.footprints.iter().flat_map(|footprint| &footprint.pads);
+    let before: BTreeMap<&str, Option<&str>> = pads
+        .filter_map(|pad| Some((child_text(pad.items, "uuid")?, net(pad.items))))
+        .collect();
+    let arena = Arena::new();
+    let root = arena.parse(&text)?;
+    let items = root.as_list().unwrap_or_default();
+    let footprints = items.iter().filter(|item| tag(item) == Some("footprint"));
+    let pads = footprints
+        .flat_map(|footprint| footprint.as_list().unwrap_or_default())
+        .filter(|part| tag(part) == Some("pad"));
+    let given: BTreeSet<usize> = pads
+        .filter(|pad| {
+            let pad = pad.as_list().unwrap_or_default();
+            child_text(pad, "uuid").is_some_and(|uuid| before.get(uuid) != Some(&net(pad)))
+        })
+        .map(|pad| pad.span().start)
+        .collect();
+    let nets = joined(items, &given);
+    if nets.is_empty() {
+        return Ok(text);
+    }
+
+    // Each goes from where it is to where KiCad saves it on its new net.
+    let mut edits = Vec::new();
+    let mut moved = Vec::new();
+    for item in items {
+        let net = nets.get(&item.span().start);
+        let edit = net.and_then(|net| on_net(item.as_list()?, net));
+        let Some(Edit { span, text: net }) = edit else {
+            continue;
+        };
+        let (start, end) = (item.span().start, item.span().end);
+        moved.push([&text[start..span.start], &net, &text[span.end..end]].concat());
+        edits.push(delete(item));
+    }
+    let without = apply(&text, edits);
+    let arena = Arena::new();
+    let moved: Vec<&str> = moved.iter().map(String::as_str).collect();
+    let edits = inserts(arena.parse(&without)?, &moved)?;
+    Ok(apply(&without, edits))
 }
 
 fn members_text<'m>(members: impl Iterator<Item = &'m str>) -> String {
