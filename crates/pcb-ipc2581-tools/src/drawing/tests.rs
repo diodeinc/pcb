@@ -523,8 +523,7 @@ fn a_fab_panel_draws_each_type_of_assembly_panel_as_the_board_array() {
         // its own boards, and only its own tooling and fiducials.
         let sizes = [(4, 110.0, 90.0), (4, 90.0, 70.0)];
         for (kind, alone) in assembly_panels().iter().enumerate() {
-            let design = fab.rooted(source.imported, kind).unwrap();
-            let rooted = source.with_design(&design);
+            let rooted = source.with_design(&fab.types[kind].design);
             let name = &fab.types[kind].name;
             assert_eq!(&data::design_name(&rooted), name);
             let array = ArrayData::of(&rooted).unwrap().unwrap();

@@ -140,12 +140,10 @@ fn fab_panel_drawing(
     options: &FabDrawingOptions,
     fonts: &Fonts,
 ) -> Result<Vec<u8>> {
-    let designs = (0..fab.types.len())
-        .map(|kind| fab.rooted(source.imported, kind))
-        .collect::<Result<Vec<_>>>()?;
-    let sources = designs
+    let sources = fab
+        .types
         .iter()
-        .map(|design| source.with_design(design))
+        .map(|kind| source.with_design(&kind.design))
         .collect::<Vec<_>>();
     let arrays = sources
         .iter()
@@ -374,27 +372,6 @@ fn on_sheet(placement: &Placement, stations: Vec<(f64, String)>, x: bool) -> Vec
         .collect()
 }
 
-fn spec_table(rows: Vec<SpecRow>) -> Block {
-    let rows = rows
-        .into_iter()
-        .map(|row| {
-            let chip = row.chip.map_or(Cell::Empty, Cell::Chip);
-            vec![Cell::text(row.label), chip, Cell::Bold(row.value)]
-        })
-        .collect();
-    Block::Table(Table {
-        title: "SPECIFICATION".to_string(),
-        columns: vec![
-            Column::new("", 29.0, Align::Left),
-            Column::new("", 8.0, Align::Left),
-            Column::new("", 68.0, Align::Left),
-        ],
-        rows,
-        footer: None,
-        header: false,
-    })
-}
-
 /// The tools with the most holes take the lightest symbols.
 fn assign_symbols(tools: &[DrillTool]) -> Vec<usize> {
     let mut order = (0..tools.len()).collect::<Vec<_>>();
@@ -601,14 +578,6 @@ impl<'a> Drawing<'a> {
         row("BOARDS PER PANEL", array.boards.len().to_string());
         row("PANELS", format!("{count} · {panels}"));
         row("HOLES", format!("{} · ONE BOARD", hole_count(tools)));
-        let castellated = tools.iter().filter(|tool| tool.castellated);
-        let castellations = castellated.map(|tool| tool.hits.len()).sum::<usize>();
-        if castellations > 0 {
-            row(
-                "CASTELLATIONS",
-                format!("{castellations} PLATED HALF-HOLES · ONE BOARD"),
-            );
-        }
         let table = Block::Table(Table {
             title: self.named("ASSEMBLY PANEL"),
             columns: vec![
@@ -795,7 +764,24 @@ impl<'a> Drawing<'a> {
         tools: &[DrillTool],
         head: Vec<SpecRow>,
     ) -> Block {
-        spec_table(data::specification(self.source, layers, tools, head))
+        let rows = data::specification(self.source, layers, tools, head)
+            .into_iter()
+            .map(|row| {
+                let chip = row.chip.map_or(Cell::Empty, Cell::Chip);
+                vec![Cell::text(row.label), chip, Cell::Bold(row.value)]
+            })
+            .collect();
+        Block::Table(Table {
+            title: "SPECIFICATION".to_string(),
+            columns: vec![
+                Column::new("", 29.0, Align::Left),
+                Column::new("", 8.0, Align::Left),
+                Column::new("", 68.0, Align::Left),
+            ],
+            rows,
+            footer: None,
+            header: false,
+        })
     }
 
     fn drill_table(&mut self, tools: &[DrillTool], symbols: &[usize]) -> Result<Table> {

@@ -960,9 +960,8 @@ pub struct PlacedPanel {
 }
 
 pub struct PanelType {
-    /// The layout step, and one placement of it to draw it from.
-    pub step: u32,
-    pub instance: u32,
+    /// The file as if it were about this assembly panel alone.
+    pub design: Design,
     pub name: String,
 }
 
@@ -1034,13 +1033,33 @@ impl FabPanel {
         };
 
         let layout = &geometry.layout;
-        let mut types: Vec<PanelType> = Vec::new();
-        let mut panels = Vec::new();
-        for (index, instance) in layout.instances.iter().enumerate() {
+        let placed = layout.instances.iter().enumerate().filter(|(_, instance)| {
+            instance.parent_instance.is_none()
+                && layout.steps[instance.child_step as usize].kind == LayoutStepKind::Panel
+        });
+        let placed = placed.collect::<Vec<_>>();
+        // One type per distinct design, lettered in the order the inputs
+        // were given, which is the order their steps are written in.
+        let mut steps = placed
+            .iter()
+            .map(|(_, instance)| instance.child_step)
+            .collect::<Vec<_>>();
+        steps.sort();
+        steps.dedup();
+        let types = steps
+            .iter()
+            .map(|&step| {
+                let (index, _) = placed.iter().find(|(_, i)| i.child_step == step).unwrap();
+                let mut design = imported.clone();
+                design.geometry.layout = layout
+                    .rooted_at(*index as u32)
+                    .context("assembly panel placement cannot be inverted")?;
+                let name = design_name(&source.with_design(&design));
+                Ok(PanelType { design, name })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let panels = placed.iter().map(|(_, instance)| {
             let child = &layout.steps[instance.child_step as usize];
-            if instance.parent_instance.is_some() || child.kind != LayoutStepKind::Panel {
-                continue;
-            }
             let profiles = child
                 .profiles
                 .indices()
@@ -1049,32 +1068,9 @@ impl FabPanel {
                 .map(|profile| profile.bbox)
                 .fold(BBox::empty(), BBox::union);
             let local = if local.is_empty() { child.bbox } else { local };
-            let kind = match types
-                .iter()
-                .position(|kind| kind.step == instance.child_step)
-            {
-                Some(kind) => kind,
-                None => {
-                    // Named for the board it places.
-                    let board = layout.instances.iter().filter(|board| {
-                        layout.steps[board.child_step as usize].kind == LayoutStepKind::Board
-                            && placed_under(layout, board.parent_instance, index as u32)
-                    });
-                    let board = board.map(|board| board.child_step).next();
-                    let name = board.map_or(child.source_step_ref, |board| {
-                        layout.steps[board as usize].source_step_ref
-                    });
-                    types.push(PanelType {
-                        step: instance.child_step,
-                        instance: index as u32,
-                        name: display_name(imported.resolve(name)).to_string(),
-                    });
-                    types.len() - 1
-                }
-            };
             let transform = instance.transform;
-            panels.push(PlacedPanel {
-                kind,
+            PlacedPanel {
+                kind: steps.binary_search(&instance.child_step).unwrap_or(0),
                 bounds: local.transformed(transform),
                 datum: transform.transform_point(local.min),
                 angle: transform
@@ -1082,35 +1078,13 @@ impl FabPanel {
                     .atan2(transform.m00)
                     .to_degrees()
                     .rem_euclid(360.0),
-            });
-        }
+            }
+        });
+        let mut panels = panels.collect::<Vec<_>>();
         anyhow::ensure!(
             !panels.is_empty(),
             "IPC-2581 fabrication panel places no assembly panel"
         );
-        // Lettered in the order the inputs were given: fab_0_, fab_1_, …
-        let input = |kind: &PanelType| {
-            let name = imported.resolve(layout.steps[kind.step as usize].source_step_ref);
-            let digits = name.strip_prefix("fab_").unwrap_or_default();
-            let digits = digits
-                .split('_')
-                .next()
-                .and_then(|digits| digits.parse::<u32>().ok());
-            (digits.unwrap_or(u32::MAX), name.to_string())
-        };
-        let mut order = (0..types.len()).collect::<Vec<_>>();
-        order.sort_by_cached_key(|&kind| input(&types[kind]));
-        for panel in &mut panels {
-            panel.kind = order
-                .iter()
-                .position(|&kind| kind == panel.kind)
-                .unwrap_or(panel.kind);
-        }
-        let mut types = types.into_iter().map(Some).collect::<Vec<_>>();
-        let types = order
-            .iter()
-            .filter_map(|&kind| types[kind].take())
-            .collect::<Vec<_>>();
         // In rows from the top, each left to right: a panel whose middle is
         // level with the top panel left in a row is in that row.
         panels.sort_by(|a, b| b.bounds.max.y.total_cmp(&a.bounds.max.y));
@@ -1166,35 +1140,6 @@ impl FabPanel {
         });
         (count, runs.collect::<Vec<_>>().join(", "))
     }
-
-    /// The layout as if the file were about one type of assembly panel.
-    pub fn rooted(&self, imported: &Design, kind: usize) -> Result<Design> {
-        let mut design = imported.clone();
-        design.geometry.layout = imported
-            .geometry
-            .layout
-            .rooted_at(self.types[kind].instance)
-            .context("assembly panel placement cannot be inverted")?;
-        Ok(design)
-    }
-}
-
-/// Whether the placement `parent` is `ancestor` or placed under it.
-fn placed_under(
-    layout: &pcb_ir::dialects::ipc::LayoutGraph,
-    mut parent: Option<u32>,
-    ancestor: u32,
-) -> bool {
-    while let Some(instance) = parent {
-        if instance == ancestor {
-            return true;
-        }
-        parent = layout
-            .instances
-            .get(instance as usize)
-            .and_then(|instance| instance.parent_instance);
-    }
-    false
 }
 
 /// Notes for a fab panel: the assembly panels are routed out and delivered.
