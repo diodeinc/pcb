@@ -808,6 +808,12 @@ fn bom_hydration_edits(
                 .collect();
             let mut writer = ipc2581::XmlWriter::new();
             for &id in &hydration.spec_refs {
+                // IPC-2581C restricts SpecRef@id to qualifiedNameType, unlike Spec@name.
+                let (prefix, name) = id.split_once(':').unwrap_or((id, id));
+                anyhow::ensure!(
+                    !prefix.is_empty() && !name.is_empty() && !name.contains(':'),
+                    "Invalid SpecRef id: {id:?}"
+                );
                 anyhow::ensure!(specs.contains(id), "Unknown CadHeader spec: {id}");
                 if linked.insert(id) {
                     writer.empty_element("SpecRef", &[("id", id)]);
@@ -1307,9 +1313,16 @@ mod tests {
         let cleared_output = temp.path().join("cleared.xml");
 
         let input_xml = super::super::provenance_edit::set_provenance(schema_valid_hydration_ipc(),
-            &serde_json::from_value(serde_json::json!({"changedBy":"designer", "additionalSpecs":[{"name":"LOT:A", "properties":{"supplier":"A&B"}}]})).unwrap()).unwrap();
+            &serde_json::from_value(serde_json::json!({"changedBy":"designer", "additionalSpecs":[{"name":"LOT:A", "properties":{"supplier":"A&B"}},{"name":"LOT:ACME:123", "properties":{"supplier":"ACME"}}]})).unwrap()).unwrap();
         ipc2581::Ipc2581::validate(&input_xml).unwrap();
         std::fs::write(&input, input_xml).unwrap();
+        std::fs::write(&selections, r#"[{"path":"Power.C1","manufacturerId":"AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE","manufacturer":"ACME","mpn":"123","specRefs":["LOT:ACME:123"]}]"#).unwrap();
+        let err = execute_selections(&input, &selections, &first_output).unwrap_err();
+        assert!(
+            format!("{err:#}").contains(r#"Invalid SpecRef id: "LOT:ACME:123""#),
+            "{err:#}"
+        );
+        assert!(!first_output.exists());
         std::fs::write(
             &selections,
             r#"[
