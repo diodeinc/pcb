@@ -12,6 +12,7 @@ use crate::sexpr::{Parser, unescape};
 
 pub struct Board<'a> {
     pub(crate) version: u32,
+    pub(crate) standalone_footprint: bool,
     pub(crate) thickness: f64,
     pub(crate) copper_layers: Vec<&'a str>,
     pub(crate) stackup: Option<Stackup>,
@@ -535,12 +536,21 @@ pub(crate) struct Physical {
 }
 
 impl<'a> Board<'a> {
-    /// Parse a `.kicad_pcb` board, or a `.kicad_mod` footprint, which is
-    /// placed at the origin of a two-layer board of the default thickness.
-    /// A footprint seldom has an Edge.Cuts outline, so it needs
-    /// [`OutlinePolicy::Synthesize`](crate::OutlinePolicy::Synthesize).
+    /// Parse a `.kicad_pcb` board, or a standalone `.kicad_mod` footprint
+    /// (`(footprint ...)` or legacy KiCad 5 `(module ...)`), which is placed
+    /// at the origin of a minimal two-layer board of the default thickness.
+    /// Standalone footprints have no `Edge.Cuts` outline; [`Scene::build`](crate::scene::Scene::build)
+    /// renders their pads, drills, silkscreen, paste and models directly unless
+    /// [`OutlinePolicy::Synthesize`](crate::OutlinePolicy::Synthesize) requests
+    /// a synthesized board body.
     pub fn parse(src: &'a [u8]) -> Result<Self, Error> {
         Self::parse_with(src, true, true)
+    }
+
+    /// Whether this board was synthesized from a standalone `.kicad_mod`
+    /// footprint rather than a `.kicad_pcb` board file.
+    pub fn is_standalone_footprint(&self) -> bool {
+        self.standalone_footprint
     }
 
     /// Every 3D model declared by every footprint on the board, in footprint
@@ -569,9 +579,11 @@ impl<'a> Board<'a> {
     /// false, silkscreen, mask and paste graphics and text are skipped.
     pub fn parse_with(src: &'a [u8], copper: bool, graphics: bool) -> Result<Self, Error> {
         std::str::from_utf8(src).map_err(|_| Error::Utf8)?;
+        let src = src.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(src);
         let mut p = Parser::new(src);
         let mut board = Board {
             version: 0,
+            standalone_footprint: false,
             thickness: DEFAULT_THICKNESS,
             copper_layers: Vec::new(),
             stackup: None,
@@ -612,18 +624,21 @@ impl<'a> Board<'a> {
 
         match p.open()? {
             Some("kicad_pcb") => {}
-            // A `.kicad_mod` footprint: alone at the origin of a two-layer
-            // board, as KiCad's footprint editor shows it.
-            Some("footprint") => {
+            // A `.kicad_mod` footprint (`(footprint ...)` or legacy KiCad 5
+            // `(module ...)`): alone at the origin of a two-layer board, as
+            // KiCad's footprint editor shows it.
+            Some(root @ ("footprint" | "module")) => {
+                board.standalone_footprint = true;
                 board.copper_layers = vec!["F.Cu", "B.Cu"];
                 scratch.at_origin = true;
+                scratch.legacy = root == "module";
                 board.parse_footprint(&mut p, &mut scratch)?;
                 if !p.at_end() {
                     return Err(Error::Syntax("trailing data after footprint"));
                 }
                 return Ok(board);
             }
-            _ => return Err(Error::Syntax("expected kicad_pcb or footprint")),
+            _ => return Err(Error::Syntax("expected kicad_pcb, footprint, or module")),
         }
         while let Some(name) = p.open()? {
             match name {
@@ -874,9 +889,14 @@ impl<'a> Board<'a> {
         let mut mask_margin = None;
         let mut paste_margin = None;
         let mut paste_ratio = None;
+        let mut virtual_attr = false;
 
         while let Some(name) = p.open()? {
             match name {
+                "version" if scratch.at_origin => {
+                    self.version = p.atom()?.and_then(|v| v.parse().ok()).unwrap_or(0);
+                    p.skip()?;
+                }
                 "at" => {
                     fp.at = p.xy("footprint at")?;
                     fp.rotation = p.f64_or(0.0)?;
@@ -899,6 +919,11 @@ impl<'a> Board<'a> {
                             "exclude_from_bom" => fp.exclude_from_bom = true,
                             "exclude_from_pos_files" => fp.exclude_from_pos = true,
                             "board_only" => fp.board_only = true,
+                            "virtual" => {
+                                fp.exclude_from_bom = true;
+                                fp.exclude_from_pos = true;
+                                virtual_attr = true;
+                            }
                             _ => {}
                         }
                     }
@@ -953,6 +978,7 @@ impl<'a> Board<'a> {
                     let (hole, pads, net) = parse_pad(
                         p,
                         fp.rotation,
+                        scratch.legacy,
                         &self.copper_layers,
                         &mut self.primitives,
                         &mut self.primitive_points,
@@ -1006,6 +1032,9 @@ impl<'a> Board<'a> {
             }
         }
 
+        if scratch.legacy && fp.mount == Mount::Unspecified && !virtual_attr {
+            fp.mount = Mount::ThroughHole;
+        }
         if scratch.at_origin {
             fp.at = Vec2::ZERO;
         }
@@ -1040,10 +1069,15 @@ impl<'a> Board<'a> {
             });
         }
         for text in &scratch.texts {
-            let content = text
+            let mut content = text
                 .text
                 .replace("${REFERENCE}", fp.reference)
                 .replace("${VALUE}", &scratch.value);
+            if scratch.legacy {
+                content = content
+                    .replace("%R", fp.reference)
+                    .replace("%V", &scratch.value);
+            }
             let knockout = match text.knockout {
                 Knockout::Frame((a, b)) => Knockout::Frame((a + base, b + base)),
                 other => other,
@@ -1442,6 +1476,8 @@ struct FootprintScratch<'a> {
     graphics: bool,
     /// Ignore the footprint's `(at)`, keeping its rotation.
     at_origin: bool,
+    /// Legacy KiCad 5 `(module ...)` footprint.
+    legacy: bool,
     holes: Vec<Hole<'a>>,
     edges: Vec<RawEdge>,
     pads: Vec<Pad>,
@@ -1529,6 +1565,7 @@ fn pad_shape(name: Option<&str>) -> PadShape {
 fn parse_shape_field(
     p: &mut Parser<'_>,
     name: &str,
+    legacy: bool,
     g: &mut PadGeometry,
     primitives: &mut Vec<Primitive>,
     primitive_points: &mut Vec<Vec2>,
@@ -1584,7 +1621,7 @@ fn parse_shape_field(
         }
         "primitives" => {
             let first = primitives.len() as u32;
-            parse_primitives(p, primitives, primitive_points)?;
+            parse_primitives(p, legacy, primitives, primitive_points)?;
             g.primitives = first..primitives.len() as u32;
             return Ok(true);
         }
@@ -1602,6 +1639,7 @@ fn parse_shape_field(
 fn parse_pad<'a>(
     p: &mut Parser<'a>,
     footprint_rotation: f64,
+    legacy: bool,
     copper_layers: &[&str],
     primitives: &mut Vec<Primitive>,
     primitive_points: &mut Vec<Vec2>,
@@ -1707,7 +1745,14 @@ fn parse_pad<'a>(
                     };
                     let mut own = geometry.clone();
                     while let Some(field) = p.open()? {
-                        if !parse_shape_field(p, field, &mut own, primitives, primitive_points)? {
+                        if !parse_shape_field(
+                            p,
+                            field,
+                            legacy,
+                            &mut own,
+                            primitives,
+                            primitive_points,
+                        )? {
                             p.skip()?;
                         }
                     }
@@ -1718,7 +1763,7 @@ fn parse_pad<'a>(
                 continue;
             }
             _ => {
-                if parse_shape_field(p, name, &mut geometry, primitives, primitive_points)?
+                if parse_shape_field(p, name, legacy, &mut geometry, primitives, primitive_points)?
                     || parse_machining(p, name, copper_layers, &mut machining)?
                 {
                     continue;
@@ -1727,7 +1772,8 @@ fn parse_pad<'a>(
         }
         p.skip()?;
     }
-    let has_hole = drill.x > 0.0 && drill.y > 0.0;
+    let has_hole =
+        matches!(kind, PadKind::ThroughHole | PadKind::NoPlate) && drill.x > 0.0 && drill.y > 0.0;
     let hole = has_hole.then(|| {
         let half = drill * 0.5;
         let (r, half_len) = if half.x > half.y {
@@ -1818,27 +1864,59 @@ fn copper_layer_mask(name: &str, copper_layers: &[&str]) -> u64 {
     }
 }
 
+/// Convert a KiCad 5 `(start center) (end arc_start) (angle sweep_deg)` arc
+/// into the three-point `(start, mid, end)` form used by KiCad 6+.
+fn legacy_arc(
+    start: Vec2,
+    mid: Vec2,
+    has_mid: bool,
+    end: Vec2,
+    angle: Option<f64>,
+) -> (Vec2, Vec2, Vec2) {
+    if !has_mid && let Some(sweep) = angle {
+        let r = end - start;
+        (
+            end,
+            start + rotate_kicad(r, -sweep * 0.5),
+            start + rotate_kicad(r, -sweep),
+        )
+    } else {
+        (start, mid, end)
+    }
+}
+
 fn parse_primitives(
     p: &mut Parser<'_>,
+    legacy: bool,
     out: &mut Vec<Primitive>,
     all_points: &mut Vec<Vec2>,
 ) -> Result<(), Error> {
     while let Some(kind) = p.open()? {
         let mut start = Vec2::ZERO;
         let mut mid = Vec2::ZERO;
+        let mut has_mid = false;
         let mut end = Vec2::ZERO;
         let mut center = Vec2::ZERO;
+        let mut angle = None;
         let mut width = 0.0;
-        let mut filled = false;
+        let mut filled = None;
         let mut points: Vec<Vec2> = Vec::new();
         while let Some(field) = p.open()? {
             match field {
                 "start" => start = p.xy("start")?,
-                "mid" => mid = p.xy("mid")?,
+                "mid" => {
+                    mid = p.xy("mid")?;
+                    has_mid = true;
+                }
                 "end" => end = p.xy("end")?,
                 "center" => center = p.xy("center")?,
+                "angle" => angle = Some(p.f64("angle")?),
                 "width" => width = p.f64("width")?,
-                "fill" => filled = matches!(p.atom()?, Some("yes" | "solid")),
+                "stroke" => {
+                    width = parse_stroke(p)?.0;
+                    continue;
+                }
+                "fill" => filled = Some(matches!(p.atom()?, Some("yes" | "solid"))),
                 "pts" => {
                     let mut pts = Vec::new();
                     parse_pts(p, &mut pts)?;
@@ -1855,23 +1933,21 @@ fn parse_primitives(
                 b: end,
                 width,
             }),
-            "gr_arc" => out.push(Primitive::Arc {
-                a: start,
-                mid,
-                b: end,
-                width,
-            }),
+            "gr_arc" => {
+                let (a, mid, b) = legacy_arc(start, mid, has_mid, end, angle);
+                out.push(Primitive::Arc { a, mid, b, width });
+            }
             "gr_circle" => out.push(Primitive::Circle {
                 center,
                 radius: center.distance(end),
                 width,
-                filled,
+                filled: filled.unwrap_or(legacy && width == 0.0),
             }),
             "gr_rect" => out.push(Primitive::Rect {
                 a: start,
                 b: end,
                 width,
-                filled,
+                filled: filled.unwrap_or(false),
             }),
             "gr_curve" if points.len() == 4 => out.push(Primitive::Curve {
                 control: [points[0], points[1], points[2], points[3]],
@@ -1883,7 +1959,7 @@ fn parse_primitives(
                 out.push(Primitive::Poly {
                     points: (start, all_points.len() as u32),
                     width,
-                    filled,
+                    filled: filled.unwrap_or(true),
                 });
             }
             _ => {}
@@ -2017,6 +2093,10 @@ fn parse_model<'a>(p: &mut Parser<'a>) -> Result<Option<ModelRef<'a>>, Error> {
         p.skip()?;
         return Ok(None);
     };
+    if name.is_empty() {
+        p.skip()?;
+        return Ok(None);
+    }
     let mut model = ModelRef {
         name,
         hidden: false,
@@ -2025,10 +2105,18 @@ fn parse_model<'a>(p: &mut Parser<'a>) -> Result<Option<ModelRef<'a>>, Error> {
         scale: Vec3::ONE,
     };
     let mut hidden = false;
-    while let Some(field) = p.open()? {
+    loop {
+        while let Some(flag) = p.atom()? {
+            if flag == "hide" {
+                hidden = true;
+            }
+        }
+        let Some(field) = p.open()? else {
+            break;
+        };
         match field {
-            "hide" => hidden = p.atom()? == Some("yes"),
-            "offset" | "scale" | "rotate" => {
+            "hide" => hidden = p.atom()? != Some("no"),
+            "offset" | "at" | "scale" | "rotate" => {
                 while let Some(inner) = p.open()? {
                     if inner == "xyz" {
                         let x = p.f64("xyz")?;
@@ -2037,6 +2125,8 @@ fn parse_model<'a>(p: &mut Parser<'a>) -> Result<Option<ModelRef<'a>>, Error> {
                         let v = Vec3::new(x, y, z);
                         match field {
                             "offset" => model.offset = v,
+                            // KiCad 5 stored the model offset as `(at (xyz ...))` in inches.
+                            "at" => model.offset = v * 25.4,
                             "scale" => model.scale = v,
                             _ => model.rotate = v,
                         }
@@ -2075,21 +2165,27 @@ fn parse_graphic<'a>(
     }
     let mut start = Vec2::ZERO;
     let mut mid = Vec2::ZERO;
+    let mut has_mid = false;
     let mut end = Vec2::ZERO;
     let mut center = Vec2::ZERO;
+    let mut angle = None;
     let mut on_edge = false;
     let mut tech = None;
     let mut width = 0.0;
     let mut style = LineStyle::Solid;
-    let mut filled = false;
+    let mut filled = None;
     let mut radius = 0.0;
     let mut pts: Vec<PolyPoint> = Vec::new();
     while let Some(field) = p.open()? {
         match field {
             "start" => start = p.xy("start")?,
-            "mid" => mid = p.xy("mid")?,
+            "mid" => {
+                mid = p.xy("mid")?;
+                has_mid = true;
+            }
             "end" => end = p.xy("end")?,
             "center" => center = p.xy("center")?,
+            "angle" => angle = Some(p.f64("angle")?),
             "radius" => radius = p.f64("radius")?,
             "layer" => {
                 let layer = p.atom()?.unwrap_or("");
@@ -2101,7 +2197,7 @@ fn parse_graphic<'a>(
                 (width, style) = parse_stroke(p)?;
                 continue;
             }
-            "fill" => filled = matches!(p.atom()?, Some("yes" | "solid")),
+            "fill" => filled = Some(matches!(p.atom()?, Some("yes" | "solid"))),
             "pts" => {
                 parse_pts(p, &mut pts)?;
                 continue;
@@ -2110,6 +2206,12 @@ fn parse_graphic<'a>(
         }
         p.skip()?;
     }
+    let filled = filled.unwrap_or(kind == "poly");
+    let (arc_start, arc_mid, arc_end) = if kind == "arc" {
+        legacy_arc(start, mid, has_mid, end, angle)
+    } else {
+        (start, mid, end)
+    };
     if let (Some(layer), Some((shapes, points))) = (tech, shapes.as_mut()) {
         let polygon = |points: &mut Vec<Vec2>, corners: &[Vec2], closed: bool| {
             let first = points.len() as u32;
@@ -2122,9 +2224,9 @@ fn parse_graphic<'a>(
         let shape = match kind {
             "line" => ShapeKind::Line { a: start, b: end },
             "arc" => ShapeKind::Arc {
-                a: start,
-                mid,
-                b: end,
+                a: arc_start,
+                mid: arc_mid,
+                b: arc_end,
             },
             "circle" => ShapeKind::Circle { center, end },
             "rect" => polygon(points, &rounded_rect_points(start, end, radius), true),
@@ -2156,9 +2258,9 @@ fn parse_graphic<'a>(
     match kind {
         "line" => out.push(RawEdge::Line { a: start, b: end }),
         "arc" => out.push(RawEdge::Arc {
-            a: start,
-            mid,
-            b: end,
+            a: arc_start,
+            mid: arc_mid,
+            b: arc_end,
         }),
         "circle" => out.push(RawEdge::Circle {
             center,
@@ -2195,7 +2297,15 @@ fn parse_text<'a>(
     let mut knockout = false;
     let mut keep_upright = in_footprint;
     let mut style = default_style(0, 0);
-    while let Some(field) = p.open()? {
+    loop {
+        while let Some(flag) = p.atom()? {
+            if flag == "hide" {
+                hidden = true;
+            }
+        }
+        let Some(field) = p.open()? else {
+            break;
+        };
         match field {
             "at" => {
                 at = p.xy("text at")?;
@@ -2278,7 +2388,15 @@ fn default_style(halign: i8, valign: i8) -> crate::font::TextStyle {
 fn parse_effects(p: &mut Parser<'_>, style: &mut crate::font::TextStyle) -> Result<bool, Error> {
     let mut hidden = false;
     (style.halign, style.valign, style.mirror) = (0, 0, false);
-    while let Some(effect) = p.open()? {
+    loop {
+        while let Some(flag) = p.atom()? {
+            if flag == "hide" {
+                hidden = true;
+            }
+        }
+        let Some(effect) = p.open()? else {
+            break;
+        };
         match effect {
             "font" => {
                 loop {
@@ -2369,7 +2487,15 @@ fn parse_text_box<'a>(
     let mut knockout = false;
     let mut width = 0.0;
     let mut style = default_style(-1, 0);
-    while let Some(field) = p.open()? {
+    loop {
+        while let Some(flag) = p.atom()? {
+            if flag == "hide" {
+                hidden = true;
+            }
+        }
+        let Some(field) = p.open()? else {
+            break;
+        };
         match field {
             "start" => start = p.xy("start")?,
             "end" => end = p.xy("end")?,

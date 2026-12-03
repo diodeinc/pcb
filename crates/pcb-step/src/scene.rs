@@ -208,11 +208,12 @@ impl Scene {
         let variables = board.text_variables(&options.text_variables);
         let fonts = Fonts::load(board, warnings);
         let mut solids = Vec::new();
-        if options.board_body
+        let need_outline = (options.board_body
             || options.silkscreen
             || options.soldermask
-            || (options.visual && copper_options.any())
-        {
+            || (options.visual && copper_options.any()))
+            && (!board.is_standalone_footprint() || options.outline == OutlinePolicy::Synthesize);
+        if need_outline {
             (solids, synthetic_outline) =
                 outline_solids(board, frame, options.outline, &fonts, &variables, warnings)?;
         }
@@ -227,7 +228,8 @@ impl Scene {
             ));
         }
         if copper_options.any() {
-            let edge = options.visual.then(|| faces::BoardEdge::new(&solids));
+            let edge =
+                (options.visual && !solids.is_empty()).then(|| faces::BoardEdge::new(&solids));
             let copper = copper::build(
                 board,
                 frame,
@@ -301,14 +303,15 @@ impl Scene {
                 });
             }
         }
-        if options.silkscreen || options.soldermask {
-            let edge = faces::BoardEdge::new(&solids);
+        let need_mask = options.soldermask && !solids.is_empty();
+        if options.silkscreen || need_mask {
+            let edge = (!solids.is_empty()).then(|| faces::BoardEdge::new(&solids));
             let tech_layers = faces::build(
                 board,
                 frame,
-                &edge,
+                edge.as_ref(),
                 options.silkscreen,
-                options.soldermask,
+                need_mask,
                 options.visual,
                 &fonts,
                 &variables,
@@ -537,7 +540,7 @@ fn proxy(board: &Board, index: usize, frame: Frame, physical: &Physical) -> Opti
 }
 
 /// Whether the options leave out everything a board is made of.
-pub(crate) fn selects_nothing(options: &Options) -> bool {
+pub fn selects_nothing(options: &Options) -> bool {
     !options.board_body
         && !options.components
         && !(options.pads || options.tracks || options.zones)

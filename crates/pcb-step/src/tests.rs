@@ -2844,3 +2844,107 @@ fn a_cap_meets_the_edge_it_rounds_off_where_they_touch() {
     assert_eq!(count(&silk, "CIRCLE"), 4, "{silk}");
     assert_eq!(silk.matches(",0.075);").count(), 2, "{silk}");
 }
+
+#[test]
+fn legacy_kicad_5_module_files_parse_into_a_standalone_board() {
+    let text = format!(
+        "\u{FEFF}(module LIB:Legacy_THT locked (layer F.Cu) (tedit 5A0B3C4D)
+  (fp_text reference REF** (at 0 -2) (layer F.SilkS) (effects (font (size 1 1) (thickness 0.15))))
+  (fp_text value Legacy_THT (at 0 2) (layer F.Fab) hide (effects (font (size 1 1) (thickness 0.15))))
+  (fp_text user \"tag %R %V\" (at 0 3) (layer F.SilkS) (effects (font (size 1 1) (thickness 0.15))))
+  (fp_text user \"hidden_a\" (at 0 4) (layer F.SilkS) hide (effects (font (size 1 1) (thickness 0.15))))
+  (fp_text user \"hidden_b\" (at 0 5) (layer F.SilkS) (effects (font (size 1 1) (thickness 0.15)) hide))
+  (fp_arc (start 0 0) (end 1.5 0) (angle 90) (layer F.SilkS) (width 0.12))
+  (fp_poly (pts (xy 0 0) (xy 1 0) (xy 1 1)) (layer F.Mask) (width 0.1))
+  (pad 1 smd rect (at -2 0) (size 0.8 0.9) (drill 0.3) (layers F.Cu F.Mask F.Paste))
+  (pad 2 thru_hole circle locked (at 2 0) (size 1.6 1.6) (drill 0.8) (layers *.Cu *.Mask))
+  (pad 3 smd custom (at 5 0) (size 0.5 0.5) (layers F.Cu)
+    (options (clearance outline) (anchor circle))
+    (primitives
+      (gr_poly (pts (xy 0 0) (xy 1 0) (xy 1 1)) (width 0.1))
+      (gr_circle (center 0 0) (end 0.4 0) (width 0))
+      (gr_arc (start 0 0) (end 1 0) (angle 90) (width 0.1))))
+  {}
+  (model \"\" (offset (xyz 0 0 0)))
+  (model \"kicad-embed://cube.step\" (at (xyz 0.1 0.2 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))
+  (model \"other.step\" hide)
+)
+",
+        embed("cube.step", &donor_step())
+    );
+    let board = Board::parse(text.as_bytes()).unwrap();
+    assert!(board.is_standalone_footprint());
+    assert_eq!(board.footprints.len(), 1);
+    let fp = &board.footprints[0];
+    assert_eq!(fp.reference, "REF**");
+    assert_eq!(fp.value, "Legacy_THT");
+    assert_eq!(fp.lib_id, "LIB:Legacy_THT");
+    assert_eq!(fp.mount, crate::board::Mount::ThroughHole);
+
+    // Bare `hide` hides both texts; `%R` and `%V` expand on visible text.
+    let texts: Vec<&str> = board.texts.iter().map(|t| t.text.as_str()).collect();
+    assert_eq!(texts, ["REF**", "tag REF** Legacy_THT"]);
+
+    // Legacy `fp_arc` converts center/start/angle to 3-point start/mid/end,
+    // and legacy `fp_poly` defaults to filled.
+    assert!(board.shapes.iter().any(|s| match s.kind {
+        crate::board::ShapeKind::Arc { a, mid, b } => {
+            (a - Vec2::new(1.5, 0.0)).length() < 1e-6
+                && (mid - Vec2::new(1.06066, 1.06066)).length() < 1e-4
+                && (b - Vec2::new(0.0, 1.5)).length() < 1e-6
+        }
+        _ => false,
+    }));
+    assert!(
+        board
+            .shapes
+            .iter()
+            .any(|s| s.layer == crate::board::Tech::FrontMask && s.filled)
+    );
+
+    // Stray `(drill ...)` on an SMD pad is ignored; only the THT pad drills.
+    assert_eq!(board.holes.len(), 1);
+    assert_eq!(board.holes[0].pin, "2");
+
+    // Empty model skipped; KiCad 5 `(at ...)` is converted from inches to mm;
+    // bare `hide` marks the second model hidden.
+    assert_eq!(board.models.len(), 2);
+    assert!((board.models[0].offset.x - 2.54).abs() < 1e-9);
+    assert!((board.models[0].offset.y - 5.08).abs() < 1e-9);
+    assert!(!board.models[0].hidden);
+    assert!(board.models[1].hidden);
+
+    // Default Scene::build succeeds without Edge.Cuts and adds no board body.
+    let mut warnings = Vec::new();
+    let options = Options {
+        pads: true,
+        visual: true,
+        ..Options::default()
+    };
+    let scene = crate::scene::Scene::build(&board, &options, &mut warnings).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(!scene.synthetic_outline);
+    assert!(!scene.layers.iter().any(|l| matches!(
+        l.kind,
+        crate::scene::LayerKind::Body | crate::scene::LayerKind::Soldermask { .. }
+    )));
+    assert!(
+        scene
+            .layers
+            .iter()
+            .any(|l| l.kind == crate::scene::LayerKind::Pads)
+    );
+    assert!(
+        scene
+            .layers
+            .iter()
+            .any(|l| l.kind == crate::scene::LayerKind::Silkscreen { front: true })
+    );
+    assert!(
+        scene
+            .layers
+            .iter()
+            .any(|l| l.kind == crate::scene::LayerKind::Paste { front: true })
+    );
+    assert_eq!(scene.components.len(), 1);
+}

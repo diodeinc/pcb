@@ -192,7 +192,7 @@ enum Commands {
     /// Export a KiCad board to STEP without kicad-cli
     Step(step::StepArgs),
 
-    /// Export a KiCad board to glTF (GLB) without kicad-cli
+    /// Export a KiCad board or footprint to glTF (GLB) without kicad-cli
     Gltf(gltf::GltfArgs),
 
     /// Check footprint <-> 3d model alignment in .kicad_mod file

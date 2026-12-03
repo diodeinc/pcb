@@ -856,3 +856,296 @@ fn layer_extent_x(run: &Run, layer: &str) -> (f64, f64) {
     }
     (lo, hi)
 }
+
+fn board_layers(run: &Run) -> Vec<(String, Option<String>)> {
+    run.stats["things"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["kind"] == "board")
+        .flat_map(|t| t["primitives"].as_array().unwrap())
+        .map(|p| {
+            (
+                p["extras"]["layer"].as_str().unwrap().to_owned(),
+                p["extras"]["side"].as_str().map(str::to_owned),
+            )
+        })
+        .collect()
+}
+
+fn export_bytes(text: &str, options: &Options) -> Result<(Vec<u8>, Run), anyhow::Error> {
+    let board = Board::parse(text.as_bytes())?;
+    let mut report = Report::default();
+    let mut glb = Vec::new();
+    pcb_gltf::export(&board, options, &mut glb, &mut report)?;
+    let stats = audit::stats_of(&glb)?;
+    assert_eq!(stats["defects"], Value::Array(vec![]), "structural defects");
+    Ok((glb, Run { report, stats }))
+}
+
+#[test]
+fn standalone_kicad_mod_with_embedded_step_exports_cleanly_and_deterministically() {
+    let text = format!(
+        r#"(footprint "Lib:SOIC_Test"
+  (version 20260206)
+  (generator "pcbnew")
+  (layer "F.Cu")
+  (property "Reference" "REF**" (at 0 -3) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+  (property "Value" "SOIC_Test" (at 0 3) (layer "F.Fab") (effects (font (size 1 1) (thickness 0.15))))
+  (attr smd)
+  (fp_line (start -2 -1.5) (end 2 -1.5) (stroke (width 0.15) (type solid)) (layer "F.SilkS"))
+  (fp_rect (start -0.5 -0.5) (end 0.5 0.5) (stroke (width 0) (type solid)) (fill yes) (layer "F.Mask"))
+  (pad "1" smd rect (at -1.5 0) (size 1 2) (layers "F.Cu" "F.Mask" "F.Paste"))
+  (pad "2" smd rect (at 1.5 0) (size 1 2) (layers "F.Cu" "F.Mask" "F.Paste"))
+  {}
+  {}
+  (model "kicad-embed://block.step" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))
+  (model "kicad-embed://box.wrl" (offset (xyz 4 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))
+)"#,
+        embedded("block.step", &block_step()),
+        embedded("box.wrl", WRL_BOX.as_bytes()),
+    );
+    let (glb_a, run) = export_bytes(&text, &visual()).unwrap();
+    let (glb_b, _) = export_bytes(&text, &visual()).unwrap();
+    assert_eq!(glb_a, glb_b, "GLB output must be deterministic");
+    assert!(run.report.warnings.is_empty(), "{:?}", run.report.warnings);
+    assert_eq!(run.report.failed_models, 0);
+    assert!(run.coverage().is_complete());
+    assert_eq!(run.status("REF**"), [Status::Rendered, Status::Rendered]);
+
+    // No board body or floating soldermask sheet by default.
+    let layers = board_layers(&run);
+    assert!(!layers.iter().any(|(l, _)| l == "body"), "{layers:?}");
+    assert!(!layers.iter().any(|(l, _)| l == "soldermask"), "{layers:?}");
+    assert!(layers.iter().any(|(l, _)| l == "pads"), "{layers:?}");
+    assert!(
+        layers
+            .iter()
+            .any(|(l, s)| l == "paste" && s.as_deref() == Some("front")),
+        "{layers:?}"
+    );
+    assert!(
+        layers
+            .iter()
+            .any(|(l, s)| l == "silkscreen" && s.as_deref() == Some("front")),
+        "{layers:?}"
+    );
+    // Two 1x2 mm SMD pads on F.Cu.
+    near(area_up(&run, "pads", None), 4.0, 0.05);
+    near(area_up(&run, "paste", Some("front")), 4.0, 0.05);
+    assert!(area_up(&run, "silkscreen", Some("front")) > 0.5);
+
+    // Manifest links both model instances cleanly.
+    let manifest = &run.stats["pcb"];
+    assert_eq!(manifest["schema"], "pcb-scene/1");
+    assert_eq!(manifest["complete"], true);
+    assert_eq!(manifest["board"]["syntheticOutline"], false);
+    let fp = &manifest["footprints"][0];
+    assert_eq!(fp["reference"], "REF**");
+    assert_eq!(fp["libId"], "Lib:SOIC_Test");
+    assert_eq!(fp["value"], "SOIC_Test");
+    assert_eq!(fp["mount"], "smd");
+    assert_eq!(fp["side"], "front");
+    assert_eq!(fp["at"], serde_json::json!([0.0, 0.0]));
+    assert_eq!(fp["proxy"], false);
+    for model in fp["models"].as_array().unwrap() {
+        assert_eq!(model["status"], "rendered");
+        let node = model["instance"]["node"].as_u64().unwrap() as usize;
+        let index = model["instance"]["index"].as_u64().unwrap() as usize;
+        assert_eq!(
+            run.stats["json"]["nodes"][node]["extras"]["references"][index],
+            "REF**"
+        );
+    }
+
+    // Requesting a synthesized outline adds the body and soldermask with pad
+    // and F.Mask graphic openings subtracted.
+    let synth = export(
+        &text,
+        &Options {
+            outline: OutlinePolicy::Synthesize,
+            ..visual()
+        },
+    )
+    .unwrap();
+    assert_eq!(synth.stats["pcb"]["board"]["syntheticOutline"], true);
+    let synth_layers = board_layers(&synth);
+    assert!(synth_layers.iter().any(|(l, _)| l == "body"));
+    assert!(
+        synth_layers
+            .iter()
+            .any(|(l, s)| l == "soldermask" && s.as_deref() == Some("front"))
+    );
+    let body_area = area_up(&synth, "body", None);
+    let front_mask_area = area_up(&synth, "soldermask", Some("front"));
+    // Two 1x2 pads plus the 1x1 F.Mask graphic open 5 mm² of the front mask.
+    near(body_area - front_mask_area, 5.0, 0.1);
+}
+
+#[test]
+fn standalone_kicad_mod_without_embedded_models_supports_pads_only_and_proxies() {
+    // Pads + silkscreen, no model declared.
+    let no_model = r#"(footprint "Lib:Bare_SMD"
+  (layer "F.Cu")
+  (property "Reference" "R1" (at 0 -2) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+  (attr smd)
+  (fp_line (start -1 -1) (end 1 -1) (stroke (width 0.15) (type solid)) (layer "F.SilkS"))
+  (pad "1" smd rect (at -1 0) (size 1 1) (layers "F.Cu" "F.Mask" "F.Paste"))
+  (pad "2" smd rect (at 1 0) (size 1 1) (layers "F.Cu" "F.Mask" "F.Paste"))
+)"#;
+    let run = export(no_model, &visual()).unwrap();
+    assert!(run.report.warnings.is_empty(), "{:?}", run.report.warnings);
+    assert!(run.coverage().is_complete());
+    assert_eq!(run.stats["pcb"]["footprints"][0]["proxy"], false);
+    assert_eq!(
+        run.stats["pcb"]["footprints"][0]["models"],
+        serde_json::json!([])
+    );
+    near(area_up(&run, "pads", None), 2.0, 0.05);
+    assert!(area_up(&run, "silkscreen", Some("front")) > 0.2);
+
+    // Footprint-only draws a proxy box over the pads even without a model tag.
+    let fp_only = export(
+        no_model,
+        &Options {
+            proxies: ProxyMode::All,
+            ..visual()
+        },
+    )
+    .unwrap();
+    assert_eq!(fp_only.stats["pcb"]["footprints"][0]["proxy"], true);
+    let e = fp_only.extent("R1");
+    near(e[0], 3.0, 0.01);
+    near(e[1], 1.0, 0.01);
+    near(e[2], 1.0, 0.01);
+
+    // Unembedded model: absent coverage, optional missing-model proxy.
+    let missing_model = r#"(footprint "Lib:Missing_Model"
+  (layer "F.Cu")
+  (property "Reference" "U1" (at 0 -2) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+  (attr smd)
+  (pad "1" smd rect (at -1 0) (size 1 1) (layers "F.Cu" "F.Mask"))
+  (pad "2" smd rect (at 1 0) (size 1 1) (layers "F.Cu" "F.Mask"))
+  (model "${KICAD9_3DMODEL_DIR}/Missing.3dshapes/missing.step" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))
+)"#;
+    let pads_only = export(missing_model, &visual()).unwrap();
+    assert!(!pads_only.coverage().is_complete());
+    assert_eq!(pads_only.status("U1"), [Status::Absent]);
+    assert_eq!(pads_only.stats["pcb"]["footprints"][0]["proxy"], false);
+    near(area_up(&pads_only, "pads", None), 2.0, 0.05);
+
+    let with_proxy = export(
+        missing_model,
+        &Options {
+            proxies: ProxyMode::Missing,
+            ..visual()
+        },
+    )
+    .unwrap();
+    assert!(!with_proxy.coverage().is_complete());
+    assert_eq!(with_proxy.status("U1"), [Status::Absent]);
+    assert_eq!(with_proxy.stats["pcb"]["footprints"][0]["proxy"], true);
+    let e = with_proxy.extent("U1");
+    near(e[0], 3.0, 0.01);
+    near(e[1], 1.0, 0.01);
+    near(e[2], 1.0, 0.01);
+
+    // A footprint with only fabrication graphics exports an empty preview scene.
+    let fab_only = r#"(footprint "Lib:Fab_Only"
+  (layer "F.Cu")
+  (fp_rect (start -1 -1) (end 1 1) (stroke (width 0.1) (type solid)) (fill no) (layer "F.Fab"))
+)"#;
+    let empty = export(fab_only, &visual()).unwrap();
+    assert!(
+        empty.report.warnings.is_empty(),
+        "{:?}",
+        empty.report.warnings
+    );
+    assert_eq!(empty.stats["things"], serde_json::json!([]));
+    assert_eq!(empty.stats["pcb"]["footprints"][0]["libId"], "Lib:Fab_Only");
+}
+
+#[test]
+fn standalone_kicad_mod_through_hole_and_legacy_module_preserve_drills_and_offsets() {
+    // KiCad 5 `(module ...)` with THT round pad, oval slot pad, NPTH hole,
+    // SMD pad, legacy `fp_arc`, silkscreen crossing a drill, hidden model,
+    // and embedded STEP model with KiCad 5 inch `(at ...)`.
+    let legacy_mod = format!(
+        r#"(module Lib:Legacy_Connector (layer F.Cu)
+  (fp_text reference "J1" (at 0 -3) (layer F.SilkS) (effects (font (size 1 1) (thickness 0.15))))
+  (fp_text value "Header_1x2" (at 0 3) (layer F.Fab) hide (effects (font (size 1 1) (thickness 0.15))))
+  (fp_line (start -3 0) (end 3 0) (layer F.SilkS) (width 0.2))
+  (fp_arc (start 0 0) (end 2 0) (angle 90) (layer F.SilkS) (width 0.15))
+  (pad 1 thru_hole circle (at 0 0) (size 2 2) (drill 1) (layers *.Cu *.Mask))
+  (pad 2 thru_hole oval (at 3 0) (size 2 3) (drill oval 1 2) (layers *.Cu *.Mask))
+  (pad "" np_thru_hole circle (at -3 0) (size 1.2 1.2) (drill 1.2) (layers *.Cu *.Mask))
+  (pad 3 smd rect (at 0 3) (size 1 1) (layers F.Cu F.Mask F.Paste))
+  {}
+  (model "kicad-embed://block.step" (at (xyz 0.1 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))
+  (model "hidden.step" hide)
+)"#,
+        embedded("block.step", &block_step()),
+    );
+    let run = export(&legacy_mod, &visual()).unwrap();
+    assert!(run.report.warnings.is_empty(), "{:?}", run.report.warnings);
+    assert_eq!(run.status("J1"), [Status::Rendered, Status::Hidden]);
+    assert!(run.coverage().is_complete());
+    assert_eq!(run.stats["pcb"]["footprints"][0]["mount"], "through_hole");
+    assert_eq!(run.stats["pcb"]["footprints"][0]["value"], "Header_1x2");
+
+    // Through-hole pads appear on both F.Cu (z > 1.5) and B.Cu (z < 0.0),
+    // with drill openings subtracted rather than filled solid.
+    let z = layer_z(&run);
+    assert!(z["pads:"].0 < 0.0 && z["pads:"].1 > 1.5, "{z:?}");
+    let pi = std::f64::consts::PI;
+    // Pad 1 ring: pi*(1^2 - 0.5^2) + barrel cap pi*(0.5^2 - 0.475^2).
+    // Pad 2 oval: (2*1 + pi*1^2) - (1*1 + pi*0.5^2) + barrel cap.
+    // Pad 3 SMD: 1x1 on F.Cu only.
+    let expected_tht = (pi * (1.0 - 0.25) + pi * (0.25 - 0.475 * 0.475))
+        + ((2.0 + pi) - (1.0 + pi * 0.25) + ((1.0 + pi * 0.25) - (1.0 + pi * 0.475 * 0.475)));
+    let pad_up = area_up(&run, "pads", None);
+    // Without a board body, both F.Cu and B.Cu pads have upward-facing caps:
+    // F.Cu has pad1 + pad2 + pad3 (SMD), B.Cu has pad1 + pad2.
+    near(pad_up, expected_tht * 2.0 + 1.0, 0.25);
+
+    // KiCad 5 `(at (xyz 0.1 0 0))` places the 2x2 block starting at x = 2.54 mm.
+    let (lo, hi) = run.bounds("J1");
+    near(lo[0], 2.54, 0.02);
+    near(hi[0], 4.54, 0.02);
+
+    // Synthesizing an outline cuts all three drills (round PTH, oval PTH, NPTH)
+    // through the board body.
+    let synth = export(
+        &legacy_mod,
+        &Options {
+            outline: OutlinePolicy::Synthesize,
+            ..visual()
+        },
+    )
+    .unwrap();
+    let without_drills = {
+        let bare_mod = r#"(module Lib:Legacy_Connector (layer F.Cu)
+  (fp_text reference "J1" (at 0 -3) (layer F.SilkS) (effects (font (size 1 1) (thickness 0.15))))
+  (fp_line (start -3 0) (end 3 0) (layer F.SilkS) (width 0.2))
+  (fp_arc (start 0 0) (end 2 0) (angle 90) (layer F.SilkS) (width 0.15))
+  (pad 1 smd circle (at 0 0) (size 2 2) (layers F.Cu F.Mask))
+  (pad 2 smd oval (at 3 0) (size 2 3) (layers F.Cu F.Mask))
+  (pad 4 smd circle (at -3 0) (size 1.2 1.2) (layers F.Cu F.Mask))
+  (pad 3 smd rect (at 0 3) (size 1 1) (layers F.Cu F.Mask F.Paste))
+)"#;
+        export(
+            bare_mod,
+            &Options {
+                outline: OutlinePolicy::Synthesize,
+                ..visual()
+            },
+        )
+        .unwrap()
+    };
+    let expected_drills = (pi * 0.5 * 0.5) + (1.0 + pi * 0.5 * 0.5) + (pi * 0.6 * 0.6);
+    near(
+        area_up(&without_drills, "body", None) - area_up(&synth, "body", None),
+        expected_drills,
+        0.1,
+    );
+}

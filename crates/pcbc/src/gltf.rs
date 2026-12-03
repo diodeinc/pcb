@@ -1,6 +1,7 @@
-//! `pcb gltf`: glTF export of a KiCad board through `pcb-gltf`. Takes the
-//! arguments of `pcb step export`, as `kicad-cli pcb export glb` takes those
-//! of `kicad-cli pcb export step`, but always exports outer copper, as
+//! `pcb gltf`: glTF export of a KiCad board (`.kicad_pcb`) or standalone
+//! footprint (`.kicad_mod`) through `pcb-gltf`. Takes the arguments of
+//! `pcb step export`, as `kicad-cli pcb export glb` takes those of
+//! `kicad-cli pcb export step`, but always exports outer copper, as
 //! KiCad's VRML export does.
 
 use anyhow::Result;
@@ -15,7 +16,7 @@ pub struct GltfArgs {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Export a board to a GLB file: body, drills, copper, models, silkscreen and solder mask
+    /// Export a board or footprint to a GLB file: body, drills, copper, models, silkscreen and solder mask
     Export {
         #[command(flatten)]
         args: ExportArgs,
