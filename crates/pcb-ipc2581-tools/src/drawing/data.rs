@@ -936,8 +936,10 @@ fn fiducials(imported: &Design, cells: &HashMap<u32, usize>) -> Result<Vec<Fiduc
 /// stock, its process margins, and where each assembly panel stands on it.
 pub struct FabPanel {
     pub stock: BBox,
-    /// What the margins leave, where the profile is the whole stock.
+    /// What the margins leave.
     pub usable: Option<BBox>,
+    /// The profile's extents: the stock, or only its usable area.
+    pub profile: BBox,
     pub gap: Option<f64>,
     /// In placement order: top row first, left to right.
     pub panels: Vec<PlacedPanel>,
@@ -1010,26 +1012,28 @@ impl FabPanel {
             .into_iter()
             .flatten()
             .collect::<Vec<_>>();
-        let stock = frame
+        let profile_bounds = frame
             .iter()
             .map(|contour| contour.bbox)
             .fold(BBox::empty(), BBox::union);
         anyhow::ensure!(
-            !stock.is_empty(),
+            !profile_bounds.is_empty(),
             "IPC-2581 fabrication panel has no profile to draw"
         );
         let margins = ["top", "right", "bottom", "left"]
             .map(|side| number(&format!("diode.fab_panel.edge_margin_{side}_mm")));
-        let usable = match margins {
-            [Some(top), Some(right), Some(bottom), Some(left)]
-                if attribute("diode.fab_panel.output_region").as_deref() != Some("usable") =>
-            {
-                Some(BBox::new(
-                    Point::new(stock.min.x + left, stock.min.y + bottom),
-                    Point::new(stock.max.x - right, stock.max.y - top),
-                ))
+        // A panel emitted as its usable area is that much inside its stock.
+        let (stock, usable) = match margins {
+            [Some(top), Some(right), Some(bottom), Some(left)] => {
+                let (low, high) = (Point::new(left, bottom), Point::new(right, top));
+                let (min, max) = (profile_bounds.min, profile_bounds.max);
+                if attribute("diode.fab_panel.output_region").as_deref() == Some("usable") {
+                    (BBox::new(min - low, max + high), Some(profile_bounds))
+                } else {
+                    (profile_bounds, Some(BBox::new(min + low, max - high)))
+                }
             }
-            _ => None,
+            _ => (profile_bounds, None),
         };
 
         let layout = &geometry.layout;
@@ -1105,6 +1109,7 @@ impl FabPanel {
         Ok(Some(Self {
             stock,
             usable,
+            profile: profile_bounds,
             gap: number("diode.fab_panel.gap_mm"),
             panels,
             types,
@@ -1142,16 +1147,18 @@ impl FabPanel {
     }
 }
 
-/// Notes for a fab panel: the assembly panels are routed out and delivered.
-pub fn fab_panel_notes(source: &Source<'_>, scored: bool) -> Vec<String> {
+/// Notes for a fab panel: the assembly panels are routed out and delivered,
+/// their scores and tabs as drawn.
+pub fn fab_panel_notes(source: &Source<'_>, scored: bool, tabbed: bool) -> Vec<String> {
     let mut notes = notes(source, None);
-    let keep = if scored {
-        "MOVE SCORES"
-    } else {
-        "MOVE OR ADD TABS"
+    let keep = match (scored, tabbed) {
+        (true, true) => " DO NOT MOVE SCORES, OR MOVE OR ADD TABS.",
+        (true, false) => " DO NOT MOVE SCORES.",
+        (false, true) => " DO NOT MOVE OR ADD TABS.",
+        (false, false) => "",
     };
     notes.push(format!(
-        "ROUT OUT AND DELIVER THE ASSEMBLY PANELS; THE FRAME IS SCRAP. DO NOT {keep}."
+        "ROUT OUT AND DELIVER THE ASSEMBLY PANELS; THE FRAME IS SCRAP.{keep}"
     ));
     notes
 }

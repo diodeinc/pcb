@@ -172,9 +172,10 @@ fn fab_panel_drawing(
         .map(|source| drill_tools(source.imported, ArtworkScope::Board))
         .collect::<Result<Vec<_>>>()?;
     let scored = arrays.iter().any(|array| !array.scores.is_empty());
+    let tabbed = arrays.iter().any(|array| array.scores.is_empty());
     let notes = Block::Notes(Notes {
         title: "NOTES".to_string(),
-        notes: data::fab_panel_notes(source, scored),
+        notes: data::fab_panel_notes(source, scored, tabbed),
     });
     // The stack reads with the panel; the tables that do not fit follow.
     let blocks = [
@@ -209,7 +210,7 @@ fn fab_panel_drawing(
         .into_iter()
         .chain(edges.into_iter().flatten().cloned());
     let outline = outline.collect();
-    drawing.layer_sheets(layers, (outline, fab.stock), Some("FAB PANEL"))?;
+    drawing.layer_sheets(layers, (outline, fab.profile), Some("FAB PANEL"))?;
     drawing.finish()
 }
 
@@ -612,6 +613,10 @@ impl<'a> Drawing<'a> {
                 placement.sheet_box(usable),
                 Pen::solid(THIN).dash(Dash::Chain),
             );
+        }
+        // Stock the profile leaves out: the panel is its usable area alone.
+        if fab.profile != bounds {
+            canvas.rect(placement.sheet_box(bounds), Pen::solid(sheet::MEDIUM));
         }
         let id = TextStyle::new(HEADING).bold().align(Align::Center);
         let kind = TextStyle::new(sheet::BODY).align(Align::Center);
@@ -1415,14 +1420,23 @@ impl<'a> Drawing<'a> {
                 sizes.join(" / ")
             );
             let at = placement.sheet(hole);
-            // Leaning off the edge it is on, so it does not run along it.
+            // Leaning off the edge it is on, so it does not run along it,
+            // and to the left where the text would run out of the view.
             let rise = drawn.max.y + CALLOUT - 3.0 - at.y;
-            let elbow = Point::new(at.x + rise * 0.4, at.y + rise);
-            let shoulder = elbow + Point::new(3.0, 0.0);
+            let width = self.fonts.width(pdf::Weight::Regular, sheet::BODY, &text);
+            let right = at.x + rise * 0.4 + 4.0 + width <= column.view.max.x;
+            let lean = if right { 1.0 } else { -1.0 };
+            let elbow = Point::new(at.x + lean * rise * 0.4, at.y + rise);
+            let shoulder = elbow + Point::new(lean * 3.0, 0.0);
             canvas.fill_circle(at, 0.35, pdf::INK);
             canvas.polyline(&[at, elbow, shoulder], false, Pen::solid(THIN));
             let style = TextStyle::new(sheet::BODY);
-            canvas.text(shoulder + Point::new(1.0, -sheet::BODY / 3.0), &text, style);
+            let (style, gap) = if right {
+                (style, 1.0)
+            } else {
+                (style.align(Align::Right), -1.0)
+            };
+            canvas.text(shoulder + Point::new(gap, -sheet::BODY / 3.0), &text, style);
         }
         let title = Title {
             name: self.named("BOARD OUTLINE"),

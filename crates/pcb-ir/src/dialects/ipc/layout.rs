@@ -31,9 +31,11 @@ impl LayoutGraph {
             steps: self.steps.clone(),
             ..Self::default()
         };
-        // Each placement with the index its copy takes, `None` for the root.
+        // Each placement with the index its copy takes, `None` for the root,
+        // taken depth first in repeat order, as the file is walked.
         let mut parents = vec![(instance, None)];
         while let Some((old, new)) = parents.pop() {
+            let mut children = Vec::new();
             for repeat in self.repeats.iter() {
                 if repeat.parent_instance != Some(old) {
                     continue;
@@ -42,7 +44,7 @@ impl LayoutGraph {
                 let first = graph.instances.len() as u32;
                 for index in repeat.instances.indices() {
                     let child = self.instances.get(index as usize)?;
-                    parents.push((index, Some(graph.instances.len() as u32)));
+                    children.push((index, Some(graph.instances.len() as u32)));
                     graph.instances.push(LayoutInstance {
                         repeat: repeat_index,
                         parent_instance: new,
@@ -58,6 +60,7 @@ impl LayoutGraph {
                     ..repeat.clone()
                 });
             }
+            parents.extend(children.into_iter().rev());
         }
         Some(graph)
     }
@@ -154,4 +157,82 @@ pub struct LayoutMargins {
     pub right: f64,
     pub bottom: f64,
     pub left: f64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An assembly panel placing subpanel A, then subpanel B, each with a
+    /// board of its own, re-rooted: A's board comes first, as in the file.
+    #[test]
+    fn a_rooted_layout_keeps_its_placements_depth_first() {
+        let mut names = ipc2581::Interner::new();
+        let mut step = |name: &str, kind| LayoutStep {
+            source_step_ref: names.intern(name),
+            kind,
+            purpose: LayoutPurpose::Product,
+            profiles: Span::new(0, 0),
+            bbox: BBox::empty(),
+        };
+        let steps = vec![
+            step("fab_panel", LayoutStepKind::Panel),
+            step("assembly", LayoutStepKind::Panel),
+            step("a", LayoutStepKind::Panel),
+            step("b", LayoutStepKind::Panel),
+            step("board_a", LayoutStepKind::Board),
+            step("board_b", LayoutStepKind::Board),
+        ];
+        // (parent instance, child step) of each placement, one per repeat.
+        let placements = [
+            (None, 1),
+            (Some(0), 2),
+            (Some(0), 3),
+            (Some(1), 4),
+            (Some(2), 5),
+        ];
+        let mut graph = LayoutGraph {
+            root_step: Some(0),
+            steps,
+            ..LayoutGraph::default()
+        };
+        for (index, (parent, child)) in placements.into_iter().enumerate() {
+            let parent_step = parent.map_or(0, |parent: u32| placements[parent as usize].1);
+            graph.repeats.push(LayoutRepeat {
+                parent_step,
+                parent_instance: parent,
+                child_step: child,
+                source_step_ref: graph.steps[child as usize].source_step_ref,
+                x: 0.0,
+                y: 0.0,
+                nx: 1,
+                ny: 1,
+                dx: 0.0,
+                dy: 0.0,
+                angle: 0.0,
+                mirror: false,
+                instances: Span::new(index as u32, 1),
+                bbox: BBox::empty(),
+            });
+            graph.instances.push(LayoutInstance {
+                repeat: index as u32,
+                parent_instance: parent,
+                child_step: child,
+                source_step_ref: graph.steps[child as usize].source_step_ref,
+                transform: Affine2::IDENTITY,
+                repeat_index_x: 0,
+                repeat_index_y: 0,
+                bbox: BBox::empty(),
+            });
+        }
+
+        let rooted = graph.rooted_at(0).unwrap();
+        let children = rooted.instances.iter().map(|instance| instance.child_step);
+        assert_eq!(children.collect::<Vec<_>>(), [2, 3, 4, 5]);
+        let parents = rooted
+            .instances
+            .iter()
+            .map(|instance| instance.parent_instance);
+        assert_eq!(parents.collect::<Vec<_>>(), [None, None, Some(0), Some(1)]);
+    }
 }

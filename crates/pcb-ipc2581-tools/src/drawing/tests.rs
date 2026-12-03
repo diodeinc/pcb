@@ -179,8 +179,13 @@ fn assembly_panels() -> [String; 2] {
 
 /// Two widget arrays and one of gadgets on an 18 x 24 with 1" margins.
 fn fab_panel() -> String {
+    fab_panel_emitting(false)
+}
+
+fn fab_panel_emitting(usable_area: bool) -> String {
     let mut spec = FabPanelSpec::default();
     spec.edge_margin_mm = EdgeInsetsMm::all(25.4);
+    spec.emit_usable_area = usable_area;
     let sources = assembly_panels();
     create_fab_panel(&sources, &[0, 1, 0], spec, false, Resolution::default())
         .unwrap()
@@ -497,6 +502,7 @@ fn a_fab_panel_draws_each_type_of_assembly_panel_as_the_board_array() {
             Point::new(width - 25.4, height - 25.4),
         );
         assert!(fab.usable.is_some_and(|stated| near(stated, usable)));
+        assert!(near(fab.profile, fab.stock));
         // One type per design, lettered in the order they were given.
         let names = fab.types.iter().map(|kind| kind.name.as_str());
         assert_eq!(names.collect::<Vec<_>>(), ["widget", "gadget"]);
@@ -557,4 +563,19 @@ fn a_fab_panel_draws_each_type_of_assembly_panel_as_the_board_array() {
         assert!(text.contains(sheet), "no sheet {sheet}");
     }
     assert!(!text.contains("fab_"), "an internal name is lettered");
+}
+
+#[test]
+fn a_fab_panel_emitted_as_its_usable_area_still_states_its_stock() {
+    let xml = fab_panel_emitting(true);
+    with_source(&xml, |source| {
+        let fab = FabPanel::of(source).unwrap().expect("a fab panel");
+        let stock = FabPanelSpec::INCHES_18_X_24;
+        assert!((fab.stock.width() - stock.width_mm()).abs() < 1e-6);
+        assert!((fab.stock.height() - stock.height_mm()).abs() < 1e-6);
+        // The profile is what the margins leave, an inch in all round.
+        assert_eq!(fab.usable.map(|usable| usable.min), Some(fab.profile.min));
+        let inset = fab.profile.min - fab.stock.min;
+        assert!((inset.x - 25.4).abs() < 1e-6 && (inset.y - 25.4).abs() < 1e-6);
+    });
 }
