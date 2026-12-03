@@ -855,6 +855,10 @@ fn http_client(timeout: Duration) -> Result<ureq::Agent> {
         .tls_config(
             ureq::tls::TlsConfig::builder()
                 .provider(ureq::tls::TlsProvider::Rustls)
+                // aws-lc-rs offers the post-quantum X25519MLKEM768 key exchange first.
+                .unversioned_rustls_crypto_provider(std::sync::Arc::new(
+                    rustls::crypto::aws_lc_rs::default_provider(),
+                ))
                 .build(),
         )
         .timeout_global(Some(timeout))
