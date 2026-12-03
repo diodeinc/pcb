@@ -1680,13 +1680,15 @@ fn drop_pinching_walls(
                 grid.entry(key).or_default().push(k);
             }
         }
-        let buried = |p: Point, oa: usize, ob: usize| {
+        // Covered by a stroke other than the pair, including another segment of the same ring.
+        let buried = |p: Point, ka: usize, kb: usize| {
             grid.get(&(p.x.floor() as i32, p.y.floor() as i32))
                 .into_iter()
                 .flatten()
-                .map(|&k| strokes[k])
-                .any(|(a, b, r, o)| {
-                    o != oa && o != ob && point_segment_distance(p, a, b) <= r - 0.5 * min_copper
+                .filter(|&&k| k != ka && k != kb)
+                .any(|&k| {
+                    let (a, b, r, _) = strokes[k];
+                    point_segment_distance(p, a, b) <= r - 0.5 * min_copper
                 })
         };
         let mut drop = vec![false; walls];
@@ -1712,14 +1714,15 @@ fn drop_pinching_walls(
                 let gap = pa.distance_to(pb) - ra - rb;
                 let left = 0.0 < ta && ta < 1.0 && cross(a1 - a0, pb - pa) > 0.0;
                 let key = (owner, ta == 0.0, ta == 1.0, left);
-                if gap < min_gap && closest.get(&key).is_none_or(|&(g, _, _)| gap < g) {
+                if gap < min_gap && closest.get(&key).is_none_or(|&(g, _, _, _)| gap < g) {
                     let contact = pa + (pb - pa) * (ra / (ra + rb));
-                    closest.insert(key, (gap, contact, (tb == 0.0 || tb == 1.0).then_some(rb)));
+                    let cb = (tb == 0.0 || tb == 1.0).then_some(rb);
+                    closest.insert(key, (gap, contact, cb, k));
                 }
             }
-            for ((owner, s, e, _), (gap, contact, cb)) in closest {
+            for ((owner, s, e, _), (gap, contact, cb, k)) in closest {
                 if (gap < 0.0 && neck_width((s || e).then_some(ra), cb, -gap) >= min_copper)
-                    || buried(contact, i, owner)
+                    || buried(contact, i, k)
                 {
                     continue;
                 }
@@ -2241,6 +2244,23 @@ mod tests {
         };
         assert_eq!(kept(0.598), 0);
         assert_eq!(kept(0.7), 1);
+
+        // A narrow wall crossing the rim next to a bend: the crossing segment
+        // covers the bend's 2 µm cap overlap, so the wall stays.
+        let mut edges = vec![ClippedEdge {
+            width_um: 240,
+            ..wall(Point::new(0.63, 0.0), Point::new(-0.08, 0.0))
+        }];
+        let bend = [
+            (0.0, 2.0),
+            (0.0, -0.318),
+            (2.0, -0.5),
+            (2.0, 2.0),
+            (0.0, 2.0),
+        ];
+        let bend = bend.map(|(x, y)| Point::new(x, y)).to_vec();
+        drop_pinching_walls(&mut edges, &[bend], 0.4, V1.min_copper_web_mm, |_| false);
+        assert_eq!(edges.len(), 1);
     }
 
     /// The closed-form copper of a walled cell matches the measured union of
