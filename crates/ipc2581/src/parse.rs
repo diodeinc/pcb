@@ -1383,6 +1383,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         let mut step = Step {
             name: self.required_attr(node, "name", "Step")?,
             step_type: self.opt_enum(node, "type", StepType::from_ipc)?,
+            nonstandard_attributes: Vec::new(),
             datum: None,
             profile: None,
             step_repeats: Vec::new(),
@@ -1396,6 +1397,9 @@ impl<'a, 'b> Parser<'a, 'b> {
         let mut layer_feature_nodes = Vec::new();
         for child in self.element_children(node) {
             match self.name(&child) {
+                "NonstandardAttribute" => step
+                    .nonstandard_attributes
+                    .push(self.parse_nonstandard_attribute(&child)?),
                 "Datum" => step.datum = Some(self.parse_datum(&child)?),
                 "Profile" => step.profile = Some(self.parse_profile(&child)?),
                 "StepRepeat" => step.step_repeats.push(self.parse_step_repeat(&child)?),

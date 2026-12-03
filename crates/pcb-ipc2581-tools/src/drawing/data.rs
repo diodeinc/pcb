@@ -12,10 +12,11 @@ use pcb_ir::dialects::ipc::{
     ArtworkScope, Feature, FeatureKind, FeatureSpan, FiducialKind, PlatingKind,
     ProfileOccurrenceRole, ProfileSet, SimpleShape, profile_occurrences_for,
 };
-use pcb_ir::dialects::ipc::{Design, Document, LayerId};
+use pcb_ir::dialects::ipc::{Design, Document, LayerId, LayoutStepKind};
 use pcb_ir::dialects::{LayerRole, Side};
 use pcb_ir::geom::{BBox, ContourBuf, Point, Resolution};
 
+use crate::accessors::castellations::EdgeHoles;
 use crate::accessors::{
     BoardArrayGridInfo, ColorInfo, IpcAccessor, StackupDetails, StackupLayerInfo, StackupLayerType,
 };
@@ -39,6 +40,14 @@ impl<'a> Source<'a> {
             accessor,
             resolution,
         }
+    }
+
+    /// The same file, drawn through another layout of it.
+    pub fn with_design<'b>(&self, imported: &'b Design) -> Source<'b>
+    where
+        'a: 'b,
+    {
+        Source::new(self.ipc, imported, self.resolution)
     }
 
     pub fn thickness(&self) -> Option<f64> {
@@ -124,6 +133,8 @@ pub struct DrillTool {
     /// First and last copper layer the hole connects, counted from one.
     pub layers: (usize, usize),
     pub layer_count: usize,
+    /// Plated half-holes: a board's edge cuts through every one.
+    pub castellated: bool,
     pub hits: Vec<Hit>,
 }
 
@@ -190,6 +201,7 @@ pub fn span_layers(imported: &Design, copper: &[Symbol], span: FeatureSpan) -> (
 
 /// The drill table of what `scope` materializes, smallest tool first.
 pub fn drill_tools(imported: &Design, scope: ArtworkScope) -> Result<Vec<DrillTool>> {
+    let edges = EdgeHoles::of(imported, scope)?;
     let copper = imported.copper_stack();
     let layer_count = copper.len().max(1);
     let mut tools = BTreeMap::new();
@@ -217,12 +229,17 @@ pub fn drill_tools(imported: &Design, scope: ArtworkScope) -> Result<Vec<DrillTo
                 }
             };
             let layers = span_layers(imported, &copper, feature.intent.span);
+            let castellated = match hit {
+                Hit::Hole(at) => kind == HoleKind::Plated && edges.cuts(at, diameter),
+                _ => false,
+            };
             let key = (
                 micrometres(diameter),
                 slot_length.map(micrometres),
                 kind,
                 layers,
                 matches!(hit, Hit::Routed(_)),
+                castellated,
             );
             tools
                 .entry(key)
@@ -232,6 +249,7 @@ pub fn drill_tools(imported: &Design, scope: ArtworkScope) -> Result<Vec<DrillTo
                     kind,
                     layers,
                     layer_count,
+                    castellated,
                     hits: Vec::new(),
                 })
                 .hits
@@ -490,7 +508,7 @@ pub struct SpecRow {
     pub value: String,
 }
 
-fn row(label: &'static str, value: impl Into<String>) -> SpecRow {
+pub fn row(label: &'static str, value: impl Into<String>) -> SpecRow {
     SpecRow {
         label,
         chip: None,
@@ -519,19 +537,25 @@ fn sides_row(label: &'static str, top: Option<Ink>, bottom: Option<Ink>) -> Spec
     }
 }
 
-pub fn specification(
-    source: &Source<'_>,
-    layers: &[(FabLayer, bool)],
-    tools: &[DrillTool],
-    board: BBox,
-    array: Option<&ArrayData>,
-) -> Vec<SpecRow> {
+/// What is delivered and the board's size, which head a specification.
+pub fn board_rows(board: BBox, array: Option<&ArrayData>) -> Vec<SpecRow> {
     let mut rows = Vec::new();
     if let Some(array) = array {
         let (boards, size) = (array.boards.len(), size_mm(array.bounds));
         rows.push(row("DELIVERY", format!("ARRAY OF {boards} · {size}")));
     }
     rows.push(row("BOARD SIZE", size_mm(board)));
+    rows
+}
+
+/// `head`, then what the whole build shares: copper, finish, inks, holes.
+pub fn specification(
+    source: &Source<'_>,
+    layers: &[(FabLayer, bool)],
+    tools: &[DrillTool],
+    head: Vec<SpecRow>,
+) -> Vec<SpecRow> {
+    let mut rows = head;
 
     let stackup = source.stackup.as_ref();
     let copper = stackup
@@ -763,10 +787,9 @@ impl ArrayData {
             .filter_map(|(tool, rows)| tab(tool, rows, bounds.min))
             .min_by(|a, b| a.diameter.total_cmp(&b.diameter));
         Ok(Some(Self {
-            grid: source
-                .accessor
-                .board_layout_info()
-                .and_then(|layout| layout.board_array?.grid),
+            // Of the layout drawn, which need not be the file's own.
+            grid: pcb_ir::dialects::ipc::simple_board_array_layout(geometry)
+                .map(crate::accessors::board::board_array_grid_from_ir),
             bounds,
             boards: of_role(ProfileOccurrenceRole::BoardInstance)
                 .map(bbox)
@@ -909,12 +932,255 @@ fn fiducials(imported: &Design, cells: &HashMap<u32, usize>) -> Result<Vec<Fiduc
     Ok(fiducials)
 }
 
+/// A fabrication panel `fab-panel create` tiled assembly panels onto: the
+/// stock, its process margins, and where each assembly panel stands on it.
+pub struct FabPanel {
+    pub stock: BBox,
+    /// What the margins leave.
+    pub usable: Option<BBox>,
+    /// The profile's extents: the stock, or only its usable area.
+    pub profile: BBox,
+    pub gap: Option<f64>,
+    /// In placement order: top row first, left to right.
+    pub panels: Vec<PlacedPanel>,
+    pub types: Vec<PanelType>,
+    pub frame: Vec<ContourBuf>,
+    pub outlines: Vec<ContourBuf>,
+    /// Routed out inside the assembly panels.
+    pub removal: Vec<ContourBuf>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PlacedPanel {
+    /// Its place in [`FabPanel::types`].
+    pub kind: usize,
+    pub bounds: BBox,
+    /// Where the panel's own datum, the lower left of its extents, lands.
+    pub datum: Point,
+    /// Counter-clockwise, in degrees.
+    pub angle: f64,
+}
+
+pub struct PanelType {
+    /// The file as if it were about this assembly panel alone.
+    pub design: Design,
+    pub name: String,
+}
+
+impl PanelType {
+    /// A, B, …
+    pub fn letter(index: usize) -> String {
+        let letter = char::from(b'A' + (index % 26) as u8);
+        if index < 26 {
+            letter.to_string()
+        } else {
+            format!("{letter}{}", index / 26)
+        }
+    }
+}
+
+impl FabPanel {
+    pub fn of(source: &Source<'_>) -> Result<Option<Self>> {
+        let imported = source.imported;
+        let geometry = &imported.geometry;
+        let Some((_, step)) = pcb_ir::dialects::ipc::root_panel_step(geometry) else {
+            return Ok(None);
+        };
+        if step.purpose != pcb_ir::dialects::ipc::LayoutPurpose::FabricationPanel {
+            return Ok(None);
+        }
+        let root_name = imported.resolve(step.source_step_ref);
+        let attribute = |name: &str| {
+            let steps = source.ipc.ecad()?.cad_data.steps.iter();
+            let mut steps = steps.filter(|step| source.ipc.resolve(step.name) == root_name);
+            let attributes = steps.next()?.nonstandard_attributes.iter();
+            let mut attributes =
+                attributes.filter(|attribute| source.ipc.resolve(attribute.name) == name);
+            let value = source.ipc.resolve(attributes.next()?.value?);
+            Some(value.to_string())
+        };
+        let number = |name: &str| attribute(name)?.parse::<f64>().ok();
+        let scores = pcb_ir::dialects::ipc::board_array_vscore_lines(imported)?;
+        let profile = pcb_ir::dialects::ipc::board_array_fabrication_profile(
+            imported,
+            geometry,
+            &scores,
+            source.resolution,
+        )?;
+        let frame = profile
+            .array_outlines
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        let profile_bounds = frame
+            .iter()
+            .map(|contour| contour.bbox)
+            .fold(BBox::empty(), BBox::union);
+        anyhow::ensure!(
+            !profile_bounds.is_empty(),
+            "IPC-2581 fabrication panel has no profile to draw"
+        );
+        let margins = ["top", "right", "bottom", "left"]
+            .map(|side| number(&format!("diode.fab_panel.edge_margin_{side}_mm")));
+        // A panel emitted as its usable area is that much inside its stock.
+        let (stock, usable) = match margins {
+            [Some(top), Some(right), Some(bottom), Some(left)] => {
+                let (low, high) = (Point::new(left, bottom), Point::new(right, top));
+                let (min, max) = (profile_bounds.min, profile_bounds.max);
+                if attribute("diode.fab_panel.output_region").as_deref() == Some("usable") {
+                    (BBox::new(min - low, max + high), Some(profile_bounds))
+                } else {
+                    (profile_bounds, Some(BBox::new(min + low, max - high)))
+                }
+            }
+            _ => (profile_bounds, None),
+        };
+
+        let layout = &geometry.layout;
+        let placed = layout.instances.iter().enumerate().filter(|(_, instance)| {
+            instance.parent_instance.is_none()
+                && layout.steps[instance.child_step as usize].kind == LayoutStepKind::Panel
+        });
+        let placed = placed.collect::<Vec<_>>();
+        // One type per distinct design, lettered in the order the inputs
+        // were given, which is the order their steps are written in.
+        let mut steps = placed
+            .iter()
+            .map(|(_, instance)| instance.child_step)
+            .collect::<Vec<_>>();
+        steps.sort();
+        steps.dedup();
+        let types = steps
+            .iter()
+            .map(|&step| {
+                let (index, _) = placed.iter().find(|(_, i)| i.child_step == step).unwrap();
+                let mut design = imported.clone();
+                design.geometry.layout = layout
+                    .rooted_at(*index as u32)
+                    .context("assembly panel placement cannot be inverted")?;
+                let name = design_name(&source.with_design(&design));
+                Ok(PanelType { design, name })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let panels = placed.iter().map(|(_, instance)| {
+            let child = &layout.steps[instance.child_step as usize];
+            let profiles = child
+                .profiles
+                .indices()
+                .filter_map(|profile| geometry.profiles.get(profile as usize));
+            let local = profiles
+                .map(|profile| profile.bbox)
+                .fold(BBox::empty(), BBox::union);
+            let local = if local.is_empty() { child.bbox } else { local };
+            let transform = instance.transform;
+            PlacedPanel {
+                kind: steps.binary_search(&instance.child_step).unwrap_or(0),
+                bounds: local.transformed(transform),
+                datum: transform.transform_point(local.min),
+                angle: transform
+                    .m10
+                    .atan2(transform.m00)
+                    .to_degrees()
+                    .rem_euclid(360.0),
+            }
+        });
+        let mut panels = panels.collect::<Vec<_>>();
+        anyhow::ensure!(
+            !panels.is_empty(),
+            "IPC-2581 fabrication panel places no assembly panel"
+        );
+        // In rows from the top, each left to right: a panel whose middle is
+        // level with the top panel left in a row is in that row.
+        panels.sort_by(|a, b| b.bounds.max.y.total_cmp(&a.bounds.max.y));
+        let mut rows: Vec<Vec<PlacedPanel>> = Vec::new();
+        for panel in panels {
+            match rows.last_mut() {
+                Some(row) if panel.bounds.center().y > row[0].bounds.min.y => row.push(panel),
+                _ => rows.push(vec![panel]),
+            }
+        }
+        let panels = rows
+            .into_iter()
+            .flat_map(|mut row| {
+                row.sort_by(|a, b| a.bounds.min.x.total_cmp(&b.bounds.min.x));
+                row
+            })
+            .collect();
+        Ok(Some(Self {
+            stock,
+            usable,
+            profile: profile_bounds,
+            gap: number("diode.fab_panel.gap_mm"),
+            panels,
+            types,
+            frame,
+            outlines: profile
+                .assembly_panel_outlines
+                .into_iter()
+                .flatten()
+                .collect(),
+            removal: profile.material_removal,
+        }))
+    }
+
+    /// How many panels are of one type, and their `P` numbers in runs:
+    /// "P1–P3, P5".
+    pub fn panels_of(&self, kind: usize) -> (usize, String) {
+        let numbers = self.panels.iter().enumerate();
+        let numbers = numbers
+            .filter(|(_, panel)| panel.kind == kind)
+            .map(|(index, _)| index + 1);
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for number in numbers {
+            match runs.last_mut() {
+                Some((_, last)) if *last + 1 == number => *last = number,
+                _ => runs.push((number, number)),
+            }
+        }
+        let count = runs.iter().map(|(first, last)| last - first + 1).sum();
+        let runs = runs.iter().map(|&(first, last)| match last - first {
+            0 => format!("P{first}"),
+            1 => format!("P{first}, P{last}"),
+            _ => format!("P{first}–P{last}"),
+        });
+        (count, runs.collect::<Vec<_>>().join(", "))
+    }
+}
+
+/// Notes for a fab panel: the assembly panels are routed out and delivered,
+/// their scores and tabs as drawn.
+pub fn fab_panel_notes(source: &Source<'_>, scored: bool, tabbed: bool) -> Vec<String> {
+    let mut notes = notes(source, None);
+    let keep = match (scored, tabbed) {
+        (true, true) => " DO NOT MOVE SCORES, OR MOVE OR ADD TABS.",
+        (true, false) => " DO NOT MOVE SCORES.",
+        (false, true) => " DO NOT MOVE OR ADD TABS.",
+        (false, false) => "",
+    };
+    notes.push(format!(
+        "ROUT OUT AND DELIVER THE ASSEMBLY PANELS; THE FRAME IS SCRAP.{keep}"
+    ));
+    notes
+}
+
+/// The board the drawn layout places, by the name its designer gave it.
 pub fn design_name(source: &Source<'_>) -> String {
-    source
-        .accessor
-        .board_step()
-        .map(|step| source.ipc.resolve(step.name).to_string())
+    let geometry = &source.imported.geometry;
+    pcb_ir::dialects::ipc::board_step(geometry)
+        .map(|(_, step)| display_name(source.imported.resolve(step.source_step_ref)).to_string())
         .unwrap_or_else(|| "UNNAMED".to_string())
+}
+
+/// A name without the `fab_N_` prefix `fab-panel create` gives each input's.
+pub fn display_name(name: &str) -> &str {
+    let Some(rest) = name.strip_prefix("fab_") else {
+        return name;
+    };
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    match rest[digits..].strip_prefix('_') {
+        Some(name) if digits > 0 && !name.is_empty() => name,
+        _ => name,
+    }
 }
 
 pub fn design_revision(source: &Source<'_>) -> Option<String> {

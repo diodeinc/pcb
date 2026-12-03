@@ -217,7 +217,7 @@ where
     )
 }
 
-fn board_array_grid_from_ir(layout: SimpleBoardArrayLayout) -> BoardArrayGridInfo {
+pub(crate) fn board_array_grid_from_ir(layout: SimpleBoardArrayLayout) -> BoardArrayGridInfo {
     BoardArrayGridInfo {
         columns: layout.columns,
         rows: layout.rows,

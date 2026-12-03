@@ -679,35 +679,30 @@ fn board_array_profile_gerber_files(
         .collect());
     }
 
-    [
-        (
-            "Fab Panel Outline",
-            "Fab_Panel_Outline.gm1",
-            profile.array_outlines,
-        ),
-        (
-            "Assembly Panel Outlines",
-            "Assembly_Panel_Outlines.gm1",
-            profile.assembly_panel_outlines,
-        ),
-        (
-            "Board Cutouts",
-            "Board_Cutouts.gm1",
-            vec![profile.material_removal],
-        ),
-    ]
-    .into_iter()
-    .filter_map(|(layer_name, filename, contour_groups)| {
-        profile_gerber_file(
-            layer_name,
-            filename,
-            contour_groups,
-            GerberPart::FabricationPanel,
-            resolution.accuracy,
-        )
-        .transpose()
-    })
-    .collect()
+    // One profile: the stock edge, with the cutouts inside the assembly
+    // panels as its openings. The assembly panels' own outlines are where
+    // they are routed out, a drawing of the arrays rather than a second
+    // profile, which CAM and readers alike would take for openings in the
+    // first.
+    let mut profile_groups = profile.array_outlines;
+    profile_groups.push(profile.material_removal);
+    let outline = profile_gerber_file(
+        "Fab Panel Outline",
+        "Fab_Panel_Outline.gm1",
+        profile_groups,
+        GerberPart::FabricationPanel,
+        resolution.accuracy,
+    )?;
+    let mut arrays = profile_artwork("Assembly Panel Outlines", GerberPart::FabricationPanel);
+    arrays.layers[0].meta.file_function = vec!["ArrayDrawing".to_string()];
+    for contours in profile.assembly_panel_outlines {
+        append_profile_payloads(&mut arrays, 0, contours);
+    }
+    for object in &mut arrays.objects {
+        object.meta.aperture_function = None;
+    }
+    let arrays = profile_file(&arrays, "Assembly_Panel_Outlines.gm1", resolution.accuracy)?;
+    Ok(outline.into_iter().chain(arrays).collect())
 }
 
 fn profile_gerber_file(

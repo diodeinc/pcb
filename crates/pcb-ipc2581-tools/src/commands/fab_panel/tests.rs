@@ -266,7 +266,7 @@ fn assembly_panel_with_non_manufacturing_data() -> String {
 }
 
 #[test]
-fn exports_separate_nominal_panel_outlines_and_board_cutouts() {
+fn exports_one_profile_and_a_drawing_of_the_assembly_panels() {
     let resolution = Resolution::default();
 
     let sources = vec![
@@ -325,21 +325,26 @@ fn exports_separate_nominal_panel_outlines_and_board_cutouts() {
         contour_bbox(profile.array_outlines.iter().flatten()).expand(profile_stroke_radius);
     let expected_assembly_bbox = contour_bbox(profile.assembly_panel_outlines.iter().flatten())
         .expand(profile_stroke_radius);
-    let expected_cutout_bbox =
-        contour_bbox(profile.material_removal.iter()).expand(profile_stroke_radius);
     let package = manufacturing_package(&parsed, ArtworkScope::ArrayFlattened).unwrap();
-    for (filename, expected_bbox) in [
-        ("Fab_Panel_Outline.gm1", expected_fab_bbox),
-        ("Assembly_Panel_Outlines.gm1", expected_assembly_bbox),
-        ("Board_Cutouts.gm1", expected_cutout_bbox),
+    // One profile, the stock edge with the cutouts as its openings; the
+    // assembly panels' outlines are a drawing of the arrays routed out of it.
+    for (filename, expected_bbox, expected) in [
+        (
+            "Fab_Panel_Outline.gm1",
+            expected_fab_bbox,
+            [
+                "%TF.FileFunction,Profile,NP*%",
+                "%TA.AperFunction,Profile*%",
+            ],
+        ),
+        (
+            "Assembly_Panel_Outlines.gm1",
+            expected_assembly_bbox,
+            ["%TF.FileFunction,ArrayDrawing*%", "%ADD10C,0.05*%"],
+        ),
     ] {
         let file = gerber(&package, filename).unwrap_or_else(|| panic!("missing {filename}"));
-        for expected in [
-            "%TF.FileFunction,Profile,NP*%",
-            "%TF.Part,FabricationPanel*%",
-            "%TA.AperFunction,Profile*%",
-            "%ADD10C,0.05*%",
-        ] {
+        for expected in expected.into_iter().chain(["%TF.Part,FabricationPanel*%"]) {
             assert!(file.contains(expected), "{filename} lacks {expected}");
         }
         assert!(!file.contains("C,1*%"));
@@ -349,13 +354,23 @@ fn exports_separate_nominal_panel_outlines_and_board_cutouts() {
         assert_bbox_close(artwork.layers[0].bbox, expected_bbox);
         assert!(!parsed_gerber.objects().is_empty());
     }
+    let outline = gerber(&package, "Fab_Panel_Outline.gm1").unwrap();
+    let cutouts = profile.material_removal.len();
+    let parsed_outline = gerberx2::GerberX2::parse(outline).unwrap();
+    let outline_artwork =
+        gerberx2::geometry::extract_document(&parsed_outline, resolution.accuracy).unwrap();
+    let closed = pcb_ir::dialects::artwork::closed_outlines(&outline_artwork, 0, 1e-3);
+    assert_eq!(closed.len(), 1 + cutouts, "the stock edge and every cutout");
+    let assembly = gerber(&package, "Assembly_Panel_Outlines.gm1").unwrap();
+    assert!(!assembly.contains("AperFunction,Profile"));
+    assert!(gerber(&package, "Board_Cutouts.gm1").is_none());
     assert_eq!(
         package
             .files
             .iter()
-            .filter(|file| file.contents.contains("%TF.FileFunction,Profile,NP*%"))
+            .filter(|file| file.contents.contains("%TF.FileFunction,Profile"))
             .count(),
-        3
+        1
     );
     assert!(gerber(&package, "Fab_Panel_Profile.gm1").is_none());
     assert!(gerber(&package, "Board_Array_Profile.gm1").is_none());

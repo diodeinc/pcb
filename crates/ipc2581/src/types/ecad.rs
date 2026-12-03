@@ -120,6 +120,7 @@ pub struct StackupLayer {
 pub struct Step {
     pub name: Symbol,
     pub step_type: Option<StepType>,
+    pub nonstandard_attributes: Vec<NonstandardAttribute>,
     pub datum: Option<Datum>,
     pub profile: Option<Profile>,
     pub step_repeats: Vec<StepRepeat>,

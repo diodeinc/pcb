@@ -4,7 +4,7 @@ use pcb_ir::dialects::ipc::{LayoutStepKind, layout_steps_by_kind};
 
 use crate::geometry::{self, Document};
 
-mod board;
+pub(crate) mod board;
 mod bom;
 pub(crate) mod castellations;
 mod components;

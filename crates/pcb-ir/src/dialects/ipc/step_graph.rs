@@ -17,8 +17,7 @@ use crate::geom::{Point, Polarity};
 /// definition it places.
 pub fn root_step(imported: &Design, board: bool) -> Result<&StepDefinition> {
     let source = if board {
-        ipc::layout_steps_by_kind(&imported.geometry, ipc::LayoutStepKind::Board)
-            .next()
+        ipc::board_step(&imported.geometry)
             .map(|(_, step)| step.source_step_ref)
             .context("IPC-2581 primary step does not reference a board step")?
     } else {

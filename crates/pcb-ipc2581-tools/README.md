@@ -113,16 +113,30 @@ profile bounding boxes; it does not validate rounded-rectangle shape or winding,
 nor does accepting a profile establish manufacturing qualification.
 
 The generated panel applies the fabrication projection by default. Gerber
-manufacturing export separates profile geometry by purpose:
+manufacturing export writes one profile and a drawing of the assembly panels:
 
-- `Fab_Panel_Outline.gm1` contains the emitted panel outline: the stock panel by
-  default, or its usable packing area with `--emit-usable-area`.
-- `Assembly_Panel_Outlines.gm1` contains nominal assembly-panel outlines.
-- `Board_Cutouts.gm1` contains assembly-panel and board profile cutouts plus
-  generated routing reliefs.
+- `Fab_Panel_Outline.gm1` (`Profile,NP`) contains the emitted panel outline,
+  the stock panel by default or its usable packing area with
+  `--emit-usable-area`, with the assembly-panel and board profile cutouts and
+  generated routing reliefs as its openings.
+- `Assembly_Panel_Outlines.gm1` (`ArrayDrawing`) contains the nominal
+  assembly-panel outlines, where the fabricator routs each assembly panel out.
+  It is not a second profile, so readers do not take the panels for openings.
 
 The outline files do not apply cutter compensation. Drill and route features
-remain in their XNC files.
+remain in their XNC files. A plated hole that a board's outline cuts through is
+tagged `CastellatedDrill`.
+
+`fab-drawing` draws a fabrication panel from `fab-panel create` as a fab
+panel: a first sheet with the stock, its process margins, every assembly panel
+outlined with its placement ID (`P1`, `P2`, …) and type letter, the
+specification, layer stack, and a note to rout out and deliver the assembly
+panels with the frame as scrap. The assembly panel types and their placements
+follow. Each distinct assembly panel then gets the sheets of a board array as if
+it were the file: its board outline and drill table, the array, and its own
+tooling holes and fiducials. The layers follow at fab-panel scale, which is what
+the fabricator images. Castellated holes are called out on the board outline and
+in the drill table.
 
 The command supports up to 32 assembly panels and fails without writing an
 output when it cannot find a layout.

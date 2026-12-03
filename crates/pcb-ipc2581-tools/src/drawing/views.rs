@@ -15,7 +15,7 @@ use pcb_ir::geom::{
 use pcb_ir::render::LayerStyle;
 
 use super::data::{
-    ArrayData, DrillTool, FabLayer, Hit, Source, micrometres, mm, mm_fine, span_layers,
+    ArrayData, DrillTool, FabLayer, FabPanel, Hit, Source, micrometres, mm, mm_fine, span_layers,
 };
 use super::pdf::{Align, Canvas, Fonts, INK, Pen, TextStyle, Weight};
 use super::sheet::{BODY, HAIR, HEADING, HEAVY, LABEL, MEDIUM, THIN};
@@ -450,6 +450,35 @@ pub fn array_view(source: &Source<'_>, array: &ArrayData, scale: f64) -> Result<
     }
 
     draw_tools(&mut view, &array.tools, HoleMarks::Edges, scale);
+    view.finish()
+}
+
+/// The radius of the dot that marks an assembly panel's datum on a fab panel.
+pub const PANEL_DATUM: f64 = 0.8;
+
+/// A fab panel: its stock edge, the assembly panels routed out of it, and
+/// the boards and cutouts in them.
+pub fn fab_panel_view(fab: &FabPanel, boards: Vec<ContourBuf>, scale: f64) -> Result<View> {
+    let mut view = View::new();
+    let routed = view.layer("Routed", LayerRole::Other, ink(ROUTED));
+    view.fill(routed, fab.removal.clone());
+    let profile = view.layer("Profile", LayerRole::Profile, BLACK);
+    view.stroke(
+        profile,
+        fab.removal.clone(),
+        StrokeStyle::round(THIN / scale),
+    );
+    view.stroke(profile, boards, StrokeStyle::round(THIN / scale));
+    view.stroke(
+        profile,
+        fab.frame.clone(),
+        StrokeStyle::round(MEDIUM / scale),
+    );
+    view.stroke(
+        profile,
+        fab.outlines.clone(),
+        StrokeStyle::round(HEAVY / scale),
+    );
     view.finish()
 }
 

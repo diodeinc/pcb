@@ -57,9 +57,30 @@ pub enum ProfileSet {
 }
 
 pub fn board_bbox(doc: &Document) -> Option<BBox> {
-    layout_steps_by_kind(doc, LayoutStepKind::Board)
+    board_step(doc)
         .map(|(_, step)| step.bbox)
-        .find(|bbox| !bbox.is_empty())
+        .filter(|bbox| !bbox.is_empty())
+        .or_else(|| {
+            layout_steps_by_kind(doc, LayoutStepKind::Board)
+                .map(|(_, step)| step.bbox)
+                .find(|bbox| !bbox.is_empty())
+        })
+}
+
+/// The board the root is or first places, else the first board declared: a
+/// layout rooted at one of several assembly panels names that panel's board.
+pub fn board_step(doc: &Document) -> Option<(u32, &LayoutStep)> {
+    let is_board = |index: u32| {
+        let step = doc.layout.steps.get(index as usize)?;
+        (step.kind == LayoutStepKind::Board).then_some((index, step))
+    };
+    let root = doc.layout.root_step.and_then(is_board);
+    let placed = || {
+        let mut instances = doc.layout.instances.iter();
+        instances.find_map(|instance| is_board(instance.child_step))
+    };
+    root.or_else(placed)
+        .or_else(|| layout_steps_by_kind(doc, LayoutStepKind::Board).next())
 }
 
 pub fn panel_bbox(doc: &Document) -> Option<BBox> {
@@ -618,7 +639,7 @@ fn include_instance_profiles(
 }
 
 fn board_profile_occurrences(doc: &Document) -> Vec<ProfileOccurrence<'_>> {
-    let Some(board) = layout_steps_by_kind(doc, LayoutStepKind::Board).next() else {
+    let Some(board) = board_step(doc) else {
         return Vec::new();
     };
     let role = if doc.layout.root_step == Some(board.0) {

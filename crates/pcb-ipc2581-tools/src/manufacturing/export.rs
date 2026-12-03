@@ -396,7 +396,8 @@ fn write_manufacturing_directory(package: &ManufacturingPackage, output_dir: &Pa
             output_dir.display()
         )
     })?;
-    // An opt-out export must not succeed with older auxiliary Gerbers still
+    // An opt-out export must not succeed with older auxiliary Gerbers or
+    // retired profiles, such as a fab panel's Board_Cutouts.gm1, still
     // present. Refuse before writing anything rather than delete user files.
     for entry in fs::read_dir(output_dir)? {
         let path = entry?.path();
@@ -404,7 +405,7 @@ fn write_manufacturing_directory(package: &ManufacturingPackage, output_dir: &Pa
             path.extension()
                 .and_then(|ext| ext.to_str())
                 .is_some_and(|ext| {
-                    ["gbr", "gta", "gba"]
+                    ["gbr", "gta", "gba", "gm1"]
                         .iter()
                         .any(|candidate| ext.eq_ignore_ascii_case(candidate))
                 });
@@ -904,6 +905,7 @@ mod tests {
             "F_Adhesive.gta",
             "B_Adhesive.gba",
             "Custom.GBR",
+            "Board_Cutouts.gm1",
         ] {
             let directory = tempfile::tempdir().unwrap();
             let output = directory.path().join("gerbers");
