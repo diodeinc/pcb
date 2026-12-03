@@ -9,6 +9,7 @@
 //! rebuilds the document in a single pass, leaving everything outside the
 //! edited ranges byte-for-byte intact.
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use crate::dom::{self, Dom};
@@ -92,13 +93,26 @@ impl<'a> Doc<'a> {
     }
 
     /// Namespace declarations (`xmlns` / `xmlns:*`) present directly on `node`'s
-    /// start tag, in source order.
-    pub fn xmlns_decls(&self, node: Node) -> Vec<(&'a str, &'a str)> {
+    /// start tag, in source order, with XML references decoded.
+    pub fn xmlns_decls(&self, node: Node) -> Vec<(&'a str, Cow<'a, str>)> {
         let src = self.source(node);
         let tag = &src[..start_tag_len(src)];
         start_tag_attrs(tag)
             .filter(|(qname, _)| *qname == "xmlns" || qname.starts_with("xmlns:"))
-            .map(|(qname, range)| (qname, &tag[range]))
+            .map(|(qname, range)| {
+                let raw = &tag[range.clone()];
+                let val = if raw.contains(['&', '\t', '\n', '\r']) {
+                    let q = tag.as_bytes()[range.start - 1] as char;
+                    let wrapped = format!("<_ v={q}{raw}{q}/>");
+                    Doc::parse(&wrapped)
+                        .ok()
+                        .and_then(|d| Some(d.attr(d.root().ok()?, "v")?.to_owned()))
+                        .map_or(Cow::Borrowed(raw), Cow::Owned)
+                } else {
+                    Cow::Borrowed(raw)
+                };
+                (qname, val)
+            })
             .collect()
     }
 

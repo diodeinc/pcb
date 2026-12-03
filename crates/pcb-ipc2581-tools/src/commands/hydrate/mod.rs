@@ -443,7 +443,8 @@ fn entry_xml(doc: &Doc<'_>, prefix: &str, tag: &str, attrs: &Attrs, node: Option
     let mut w = XmlWriter::new();
     w.empty_element_with(
         &prefixed(prefix, tag),
-        ns.into_iter()
+        ns.iter()
+            .map(|(k, v)| (*k, v.as_ref()))
             .chain(attrs.iter().map(|(k, v)| (k.as_str(), v.as_str()))),
     );
     w.into_string()
@@ -1498,11 +1499,12 @@ mod tests {
         assert!(dist_twice.xml.is_none());
         assert!(dist_twice.notes.is_empty());
 
-        // 3e. Rewriting an existing <Avl> that declares its own local namespace prefix preserves it.
+        // 3e. Rewriting an existing <Avl> that declares its own local namespace prefix (including
+        // XML character references) preserves and decodes the declaration without double-escaping.
         let (before_avl, avl_tail) = BOARD_XML.split_once("  <Avl name=\"avl\">").unwrap();
         let (_, after_avl) = avl_tail.split_once("</Avl>").unwrap();
         let local_avl_ns = format!(
-            "{before_avl}  <a:Avl xmlns:a=\"http://webstds.ipc.org/2581\" name=\"avl\"><a:AvlHeader title=\"parts\" source=\"pcb\" author=\"pcb\" datetime=\"2026-01-01T00:00:00Z\" version=\"1\"/><a:AvlItem OEMDesignNumber=\"part-r\"><a:AvlVmpn chosen=\"true\"><a:AvlMpn name=\"OLD-MPN\"/><a:AvlVendor enterpriseRef=\"diode-mfr-550e8400-e29b-41d4-a716-446655440000\"/></a:AvlVmpn></a:AvlItem></a:Avl>{after_avl}"
+            "{before_avl}  <a:Avl xmlns:a=\"http://webstds.ipc.org/258&#49;\" name=\"avl\"><a:AvlHeader title=\"parts\" source=\"pcb\" author=\"pcb\" datetime=\"2026-01-01T00:00:00Z\" version=\"1\"/><a:AvlItem OEMDesignNumber=\"part-r\"><a:AvlVmpn chosen=\"true\"><a:AvlMpn name=\"OLD-MPN\"/><a:AvlVendor enterpriseRef=\"diode-mfr-550e8400-e29b-41d4-a716-446655440000\"/></a:AvlVmpn></a:AvlItem></a:Avl>{after_avl}"
         );
         let edited_avl = hydrate_json(
             &local_avl_ns,

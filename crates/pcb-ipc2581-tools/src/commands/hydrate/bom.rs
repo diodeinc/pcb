@@ -261,7 +261,8 @@ pub(crate) fn bom_edits(
         let avl_node = doc.child(root, "Avl");
         let prefix = tag_prefix(doc.source(avl_node.unwrap_or(root)));
         let xmlns = avl_node.map(|n| doc.xmlns_decls(n)).unwrap_or_default();
-        let xml = avl.to_xml_with_prefix(&i, prefix, &xmlns);
+        let xmlns_refs: Vec<_> = xmlns.iter().map(|(k, v)| (*k, v.as_ref())).collect();
+        let xml = avl.to_xml_with_prefix(&i, prefix, &xmlns_refs);
         edits.push(match avl_node {
             Some(node) => doc.replace(node, xml),
             None => doc.append_inside(root, xml),
