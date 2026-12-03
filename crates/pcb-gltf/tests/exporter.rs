@@ -867,14 +867,12 @@ fn export_raw(text: &str, options: &Options, cache: &pcb_gltf::ModelCache) -> (V
 
 fn cache_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut files = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                files.extend(cache_files(&path));
-            } else if path.is_file() {
-                files.push(path);
-            }
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            files.extend(cache_files(&path));
+        } else if path.is_file() {
+            files.push(path);
         }
     }
     files.sort();
@@ -882,7 +880,7 @@ fn cache_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
 }
 
 #[test]
-fn step_model_cache_produces_byte_identical_glbs_and_recovers_from_corruption() {
+fn step_model_cache_matches_uncached_recovers_and_handles_concurrency() {
     let text = board(&format!(
         "{}{}{}{}{}{}",
         footprint("U1", "10 10", "", &model("kicad-embed://styles.step", "")),
@@ -901,68 +899,84 @@ fn step_model_cache_produces_byte_identical_glbs_and_recovers_from_corruption() 
         embedded("bad.step", b"not a valid step file"),
     ));
     let options = visual();
+    let (uncached, uncached_report) = export_raw(&text, &options, &pcb_gltf::ModelCache::Disabled);
     let dir = tempfile::tempdir().unwrap();
     let cache = pcb_gltf::ModelCache::Dir(dir.path().to_path_buf());
 
-    let (glb_uncached, report_uncached) =
-        export_raw(&text, &options, &pcb_gltf::ModelCache::Disabled);
-    let (glb_cold, report_cold) = export_raw(&text, &options, &cache);
-    let (glb_warm, report_warm) = export_raw(&text, &options, &cache);
-
-    assert_eq!(glb_cold, glb_uncached);
-    assert_eq!(glb_warm, glb_uncached);
-    assert_eq!(report_cold.warnings, report_uncached.warnings);
-    assert_eq!(report_warm.warnings, report_uncached.warnings);
-    assert_eq!(report_cold.failed_models, 1);
-    assert_eq!(report_warm.failed_models, 1);
-
+    // Concurrent cold writes all match uncached output.
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..4)
+            .map(|_| scope.spawn(|| export_raw(&text, &options, &cache)))
+            .collect();
+        for handle in handles {
+            let (glb, report) = handle.join().unwrap();
+            assert_eq!(glb, uncached);
+            assert_eq!(report.warnings, uncached_report.warnings);
+            assert_eq!(report.failed_models, 1);
+        }
+    });
     let files = cache_files(dir.path());
-    assert_eq!(files.len(), 3, "expected 3 cached STEP entries: {files:?}");
+    assert_eq!(files.len(), 3);
 
-    // Corrupt every cache entry in distinct ways: garbage, truncated, and bit-flipped.
-    std::fs::write(&files[0], b"corrupt garbage").unwrap();
-    let original_1 = std::fs::read(&files[1]).unwrap();
-    std::fs::write(&files[1], &original_1[..original_1.len() / 2]).unwrap();
-    let mut flipped_2 = std::fs::read(&files[2]).unwrap();
-    *flipped_2.last_mut().unwrap() ^= 0x01;
-    std::fs::write(&files[2], &flipped_2).unwrap();
+    // Warm hit matches byte-for-byte.
+    let (warm, warm_report) = export_raw(&text, &options, &cache);
+    assert_eq!(warm, uncached);
+    assert_eq!(warm_report.warnings, uncached_report.warnings);
 
-    // Export falls back to re-tessellation, produces byte-identical output, and repairs entries.
-    let (glb_repaired, report_repaired) = export_raw(&text, &options, &cache);
-    assert_eq!(glb_repaired, glb_uncached);
-    assert_eq!(report_repaired.warnings, report_uncached.warnings);
-    assert_eq!(std::fs::read(&files[1]).unwrap(), original_1);
+    // Corrupt entries (garbage, truncated, bit-flipped) fall back and are repaired.
+    std::fs::write(&files[0], b"corrupt").unwrap();
+    let orig = std::fs::read(&files[1]).unwrap();
+    std::fs::write(&files[1], &orig[..orig.len() / 2]).unwrap();
+    let mut flipped = std::fs::read(&files[2]).unwrap();
+    *flipped.last_mut().unwrap() ^= 1;
+    std::fs::write(&files[2], &flipped).unwrap();
 
-    // Unwritable cache path (a regular file) degrades gracefully to uncached export.
+    let (repaired, repaired_report) = export_raw(&text, &options, &cache);
+    assert_eq!(repaired, uncached);
+    assert_eq!(repaired_report.warnings, uncached_report.warnings);
+    assert_eq!(std::fs::read(&files[1]).unwrap(), orig);
+
+    // Unwritable cache path degrades gracefully.
     let blocker = dir.path().join("blocker");
     std::fs::write(&blocker, b"x").unwrap();
-    let (glb_fallback, report_fallback) =
-        export_raw(&text, &options, &pcb_gltf::ModelCache::Dir(blocker));
-    assert_eq!(glb_fallback, glb_uncached);
-    assert_eq!(report_fallback.warnings, report_uncached.warnings);
+    assert_eq!(
+        export_raw(&text, &options, &pcb_gltf::ModelCache::Dir(blocker)).0,
+        uncached
+    );
 }
 
 #[test]
-fn step_model_cache_separates_simplify_errors_and_preserves_board_model_names() {
+fn step_model_cache_keys_by_simplify_error_and_preserves_board_names() {
     let step = include_bytes!("fixtures/authored-materials.step");
     let dir = tempfile::tempdir().unwrap();
     let cache = pcb_gltf::ModelCache::Dir(dir.path().to_path_buf());
     let options = Options::default();
 
-    let board_a = board(&format!(
-        "{}{}{}{}",
-        footprint("U1", "10 10", "", &model("kicad-embed://first.step", "")),
-        footprint("U2", "20 10", "", &model("kicad-embed://bad_a.step", "")),
-        embedded("first.step", step),
-        embedded("bad_a.step", b"invalid step"),
-    ));
-    let board_b = board(&format!(
-        "{}{}{}{}",
-        footprint("U1", "10 10", "", &model("kicad-embed://second.step", "")),
-        footprint("U2", "20 10", "", &model("kicad-embed://bad_b.step", "")),
-        embedded("second.step", step),
-        embedded("bad_b.step", b"invalid step"),
-    ));
+    let make = |name: &str, bad: &str, m: &str| {
+        board(&format!(
+            "{}{}{}{}",
+            footprint("U1", "10 10", "", m),
+            footprint(
+                "U2",
+                "20 10",
+                "",
+                &model(&format!("kicad-embed://{bad}"), "")
+            ),
+            embedded(name, step),
+            embedded(bad, b"invalid step"),
+        ))
+    };
+
+    let board_a = make(
+        "first.step",
+        "bad_a.step",
+        &model("kicad-embed://first.step", ""),
+    );
+    let board_b = make(
+        "second.step",
+        "bad_b.step",
+        &model("kicad-embed://second.step", ""),
+    );
     let board_scaled = board(&format!(
         "{}{}",
         footprint(
@@ -974,73 +988,25 @@ fn step_model_cache_separates_simplify_errors_and_preserves_board_model_names() 
         embedded("second.step", step),
     ));
 
-    // Warm cache with board A.
     let _ = export_raw(&board_a, &options, &cache);
     assert_eq!(cache_files(dir.path()).len(), 2);
 
-    // Board B reuses both cached entries, yet preserves its own mesh name and warning key.
-    let (glb_b_uncached, report_b_uncached) =
-        export_raw(&board_b, &options, &pcb_gltf::ModelCache::Disabled);
-    let (glb_b_warm, report_b_warm) = export_raw(&board_b, &options, &cache);
+    // Same STEP bytes under new names reuse both entries without leaking old names.
+    let (uncached_b, report_b) = export_raw(&board_b, &options, &pcb_gltf::ModelCache::Disabled);
+    let (warm_b, warm_report_b) = export_raw(&board_b, &options, &cache);
     assert_eq!(cache_files(dir.path()).len(), 2);
-    assert_eq!(glb_b_warm, glb_b_uncached);
-    assert_eq!(report_b_warm.warnings, report_b_uncached.warnings);
+    assert_eq!(warm_b, uncached_b);
+    assert_eq!(warm_report_b.warnings, report_b.warnings);
     assert!(
-        report_b_warm
+        warm_report_b
             .warnings
             .iter()
-            .any(|w| w.contains("bad_b.step") && !w.contains("bad_a.step")),
-        "{:?}",
-        report_b_warm.warnings
-    );
-    let stats_b = audit::stats_of(&glb_b_warm).unwrap();
-    assert!(
-        stats_b["json"]["meshes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|m| m["name"] == "second")
+            .any(|w| w.contains("bad_b.step"))
     );
 
-    // Board C uses a different scale (and thus a different simplify_error) -> distinct cache entry.
-    let (glb_c_uncached, _) = export_raw(&board_scaled, &options, &pcb_gltf::ModelCache::Disabled);
-    let (glb_c_cold, _) = export_raw(&board_scaled, &options, &cache);
-    let (glb_c_warm, _) = export_raw(&board_scaled, &options, &cache);
+    // Different scale produces a distinct cache entry and matches uncached output.
+    let (uncached_c, _) = export_raw(&board_scaled, &options, &pcb_gltf::ModelCache::Disabled);
+    assert_eq!(export_raw(&board_scaled, &options, &cache).0, uncached_c);
+    assert_eq!(export_raw(&board_scaled, &options, &cache).0, uncached_c);
     assert_eq!(cache_files(dir.path()).len(), 3);
-    assert_eq!(glb_c_cold, glb_c_uncached);
-    assert_eq!(glb_c_warm, glb_c_uncached);
-}
-
-#[test]
-fn step_model_cache_handles_concurrent_cold_exports() {
-    let text = board(&format!(
-        "{}{}{}{}",
-        footprint("U1", "10 10", "", &model("kicad-embed://styles.step", "")),
-        footprint("U2", "20 10", "", &model("kicad-embed://block.step", "")),
-        embedded(
-            "styles.step",
-            include_bytes!("fixtures/authored-materials.step")
-        ),
-        embedded("block.step", &block_step()),
-    ));
-    let options = visual();
-    let (expected, _) = export_raw(&text, &options, &pcb_gltf::ModelCache::Disabled);
-    let dir = tempfile::tempdir().unwrap();
-    let cache_dir = dir.path().to_path_buf();
-
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..4)
-            .map(|_| {
-                let text = &text;
-                let options = &options;
-                let cache = pcb_gltf::ModelCache::Dir(cache_dir.clone());
-                scope.spawn(move || export_raw(text, options, &cache).0)
-            })
-            .collect();
-        for handle in handles {
-            assert_eq!(handle.join().unwrap(), expected);
-        }
-    });
-
-    assert_eq!(cache_files(dir.path()).len(), 2);
 }

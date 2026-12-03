@@ -21,8 +21,7 @@ use pcb_step::{Board, Options, Report};
 pub use cache::ModelCache;
 
 /// Write the GLB for `board` to `sink`, adding warnings and models that
-/// could not be read to `report` as they are found. Uses the default
-/// on-disk STEP model cache (see [`ModelCache::from_env`]).
+/// could not be read to `report` as they are found.
 pub fn export(
     board: &Board,
     options: &Options,
@@ -32,8 +31,7 @@ pub fn export(
     export_with_cache(board, options, &ModelCache::from_env(), sink, report)
 }
 
-/// Write the GLB for `board` to `sink`, using an explicit STEP model cache
-/// configuration.
+/// Like [`export`], with an explicit STEP model cache configuration.
 pub fn export_with_cache(
     board: &Board,
     options: &Options,

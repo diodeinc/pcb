@@ -24,8 +24,7 @@ enum Commands {
         args: ExportArgs,
         #[command(flatten)]
         visual: VisualArgs,
-        /// Directory for caching tessellated STEP models (defaults to
-        /// PCB_GLTF_MODEL_CACHE_DIR or the user cache directory)
+        /// Cache directory for tessellated STEP models
         #[arg(
             long,
             value_name = "DIR",
@@ -33,7 +32,7 @@ enum Commands {
             conflicts_with = "no_model_cache"
         )]
         model_cache_dir: Option<PathBuf>,
-        /// Do not read or write the on-disk tessellated STEP model cache
+        /// Disable the tessellated STEP model cache
         #[arg(long)]
         no_model_cache: bool,
     },

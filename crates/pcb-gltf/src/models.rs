@@ -145,86 +145,53 @@ struct Tessellated {
 /// millimetres.
 fn tessellate_one(payload: &Payload, simplify_error: f32, cache: &ModelCache) -> Tessellated {
     let key = &payload.model.key;
-    match payload.format {
+    let step = match payload.format {
         ModelFormat::Wrl => {
             let mut notes = Vec::new();
-            let primitives = wrl::parse(&payload.bytes).map(|parsed| {
-                notes.extend(parsed.notes.iter().map(|n| format!("model {key}: {n}")));
-                parsed
-                    .primitives
-                    .into_iter()
-                    .map(|(color, p)| (ModelMaterial::color(color), p))
-                    .collect()
-            });
-            let mesh = primitives
-                .map_err(ModelError::Failed)
-                .and_then(|primitives| {
-                    let primitives = simplify_primitives(primitives, simplify_error);
-                    if primitives.is_empty() {
-                        return Err(ModelError::Empty);
-                    }
-                    Ok(Mesh {
-                        name: payload.model.name().to_owned(),
-                        primitives,
-                    })
-                });
-            Tessellated { mesh, notes }
-        }
-        ModelFormat::Step => {
-            let cached = tessellate_step(&payload.bytes, simplify_error, cache);
-            let notes = cached
-                .notes
-                .into_iter()
-                .map(|n| format!("model {key}: {n}"))
-                .collect();
-            let mesh = match cached.outcome {
-                CachedOutcome::Ok(primitives) => Ok(Mesh {
-                    name: payload.model.name().to_owned(),
-                    primitives,
-                }),
-                CachedOutcome::Empty => Err(ModelError::Empty),
-                CachedOutcome::Failed(msg) => Err(ModelError::Failed(msg)),
+            let outcome = match wrl::parse(&payload.bytes) {
+                Err(msg) => CachedOutcome::Failed(msg),
+                Ok(parsed) => {
+                    notes = parsed.notes;
+                    let primitives = parsed
+                        .primitives
+                        .into_iter()
+                        .map(|(color, p)| (ModelMaterial::color(color), p))
+                        .collect();
+                    simplify_outcome(primitives, simplify_error)
+                }
             };
-            Tessellated { mesh, notes }
+            CachedStep { notes, outcome }
         }
-    }
-}
-
-fn tessellate_step(bytes: &[u8], simplify_error: f32, cache: &ModelCache) -> CachedStep {
-    let cache_key = cache.key(bytes, simplify_error);
-    if let Some(key) = &cache_key
-        && let Some(hit) = cache.read(key)
-    {
-        return hit;
-    }
-    let computed = compute_step(bytes, simplify_error);
-    if let Some(key) = &cache_key {
-        cache.write(key, &computed);
-    }
-    computed
-}
-
-fn compute_step(bytes: &[u8], simplify_error: f32) -> CachedStep {
-    let mut notes = Vec::new();
-    let outcome = match step_primitives(bytes, &mut notes) {
-        Err(msg) => CachedOutcome::Failed(msg),
-        Ok(primitives) => {
-            let primitives = simplify_primitives(primitives, simplify_error);
-            if primitives.is_empty() {
-                CachedOutcome::Empty
-            } else {
-                CachedOutcome::Ok(primitives)
-            }
-        }
+        ModelFormat::Step => cache.get_or_insert(&payload.bytes, simplify_error, || {
+            let mut notes = Vec::new();
+            let outcome = match step_primitives(&payload.bytes, &mut notes) {
+                Err(msg) => CachedOutcome::Failed(msg),
+                Ok(primitives) => simplify_outcome(primitives, simplify_error),
+            };
+            CachedStep { notes, outcome }
+        }),
     };
-    CachedStep { notes, outcome }
+    let notes = step
+        .notes
+        .into_iter()
+        .map(|n| format!("model {key}: {n}"))
+        .collect();
+    let mesh = match step.outcome {
+        CachedOutcome::Ok(primitives) => Ok(Mesh {
+            name: payload.model.name().to_owned(),
+            primitives,
+        }),
+        CachedOutcome::Empty => Err(ModelError::Empty),
+        CachedOutcome::Failed(msg) => Err(ModelError::Failed(msg)),
+    };
+    Tessellated { mesh, notes }
 }
 
-fn simplify_primitives(
+fn simplify_outcome(
     primitives: Vec<(ModelMaterial, Primitive)>,
     simplify_error: f32,
-) -> Vec<(ModelMaterial, Primitive)> {
-    primitives
+) -> CachedOutcome {
+    let primitives: Vec<(ModelMaterial, Primitive)> = primitives
         .into_par_iter()
         .map(|(color, mut primitive)| {
             primitive.simplify(simplify_error);
@@ -233,7 +200,12 @@ fn simplify_primitives(
         })
         // Simplification drops solids smaller than the error budget.
         .filter(|(_, p)| !p.is_empty())
-        .collect()
+        .collect();
+    if primitives.is_empty() {
+        CachedOutcome::Empty
+    } else {
+        CachedOutcome::Ok(primitives)
+    }
 }
 
 fn step_primitives(
