@@ -5,27 +5,22 @@ use pcb_sch::{ATTR_LAYOUT_PATH, AttributeValue, InstanceKind, Schematic};
 use pcb_zen_core::diagnostics::Diagnostic;
 use pcb_zen_core::lang::stackup::{BoardConfig, DesignRules, NetClass, Stackup, StackupError};
 use rust_decimal::prelude::ToPrimitive;
-use serde::{Deserialize, Serialize};
 use starlark::errors::EvalSeverity;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use tempfile::TempDir;
 use thiserror::Error;
 
-use include_dir::{Dir, include_dir};
-use pcb_kicad::{PythonScriptBuilder, ensure_board_compatible_with_installed_kicad};
 use pcb_sch::kicad_netlist::write_fp_lib_table;
-use pcb_sexpr::board::{FootprintInfo, extract_keyed_footprints};
 
 mod effective_netlist;
 mod kicad_project_patch;
 mod moved;
 mod repair_nets;
+pub mod sync;
 use effective_netlist::{
-    BoardFootprintPath, DiffSeverity, diff_effective_netlists, layout_effective_netlist,
-    match_board_footprints, source_effective_netlist,
+    DiffSeverity, diff_effective_netlists, layout_effective_netlist, source_effective_netlist,
 };
 pub use moved::compute_moved_paths_patches;
 pub use moved::compute_net_renames_patches;
@@ -43,9 +38,6 @@ pub fn extract_kicad_design_rules(
     kicad_project_patch::extract_design_rules(pro_path, board)
 }
 
-/// Embedded lens module directory (for Python imports)
-static LENS_MODULE: Dir = include_dir!("$CARGO_MANIFEST_DIR/src/scripts/lens");
-
 /// Result of layout generation/update
 #[derive(Debug)]
 pub struct LayoutResult {
@@ -53,9 +45,8 @@ pub struct LayoutResult {
     pub layout_dir: PathBuf,
     pub pcb_file: PathBuf,
     pub netlist_file: PathBuf,
-    pub snapshot_file: PathBuf,
+    /// The operations the sync applied, one per line.
     pub log_file: PathBuf,
-    pub diagnostics_file: PathBuf,
     pub created: bool, // true if new, false if updated
 }
 
@@ -91,9 +82,6 @@ pub enum LayoutError {
 
     #[error("Stackup error: {0}")]
     StackupError(#[from] StackupError),
-
-    #[error("JSON error: {0}")]
-    Json(#[from] serde_json::Error),
 }
 
 /// Helper struct for layout file paths
@@ -101,52 +89,7 @@ pub enum LayoutError {
 pub struct LayoutPaths {
     pub netlist: PathBuf,
     pub pcb: PathBuf,
-    pub snapshot: PathBuf,
     pub log: PathBuf,
-    pub json_netlist: PathBuf,
-    pub diagnostics: PathBuf,
-    pub temp_dir: TempDir,
-}
-
-/// A single diagnostic from layout sync (e.g., FPID mismatch)
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LayoutSyncDiagnostic {
-    pub kind: String,
-    pub severity: String,
-    pub body: String,
-    #[serde(default)]
-    pub path: String,
-    #[serde(default)]
-    pub reference: Option<String>,
-}
-
-impl LayoutSyncDiagnostic {
-    /// Convert to a pcb_zen_core Diagnostic
-    pub fn to_diagnostic(&self, pcb_path: &str) -> Diagnostic {
-        let severity = match self.severity.as_str() {
-            "error" => EvalSeverity::Error,
-            _ => EvalSeverity::Warning,
-        };
-        let body = match &self.reference {
-            Some(ref_des) => format!("{}: {}", ref_des, self.body),
-            None => self.body.clone(),
-        };
-        Diagnostic::categorized(pcb_path, &body, &self.kind, severity)
-    }
-}
-
-/// Container for layout sync diagnostics from Python script
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LayoutSyncDiagnostics {
-    pub diagnostics: Vec<LayoutSyncDiagnostic>,
-}
-
-impl LayoutSyncDiagnostics {
-    /// Parse diagnostics from a JSON file
-    pub fn from_file(path: &Path) -> anyhow::Result<Self> {
-        let contents = fs::read_to_string(path).context("Failed to read diagnostics file")?;
-        serde_json::from_str(&contents).context("Failed to parse diagnostics JSON")
-    }
 }
 
 /// Check for moved() paths that target content inside submodules with their own layouts.
@@ -232,51 +175,6 @@ fn write_file_atomically(path: &Path, content: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn apply_source_preserving_patches_to_file(
-    pcb_path: &Path,
-    pcb_content: &str,
-    patches: &pcb_sexpr::PatchSet,
-) -> anyhow::Result<()> {
-    AtomicFile::new(pcb_path, OverwriteBehavior::AllowOverwrite)
-        .write(|f| {
-            let mut writer = std::io::BufWriter::new(f);
-            patches.write_to(pcb_content, &mut writer)?;
-            writer.flush()
-        })
-        .with_context(|| format!("Failed to write file atomically: {}", pcb_path.display()))?;
-    Ok(())
-}
-
-fn apply_canonical_patches_to_file(
-    pcb_path: &Path,
-    pcb_content: &str,
-    patches: &pcb_sexpr::PatchSet,
-) -> anyhow::Result<()> {
-    let patched = patches.apply(pcb_content);
-    let canonical =
-        pcb_sexpr::formatter::prettify(&patched, pcb_sexpr::formatter::FormatMode::Normal);
-    write_file_atomically(pcb_path, &canonical)
-}
-
-#[derive(Debug, Clone)]
-struct EmbeddedFilePayload {
-    name: String,
-    file_type: String,
-    checksum: String,
-    /// The `(data ...)` payload with whitespace removed. KiCad 9 and 10 write different
-    /// checksums for the same file, so payloads, not checksums, tell whether two files match.
-    data: String,
-    span: pcb_sexpr::Span,
-}
-
-#[derive(Debug, Clone)]
-struct SourceEmbeddedModel {
-    checksum: String,
-    data: String,
-    file_text: String,
-    source_path: PathBuf,
-}
-
 fn find_node_named_list_index(items: &[pcb_sexpr::Node<'_>], name: &str) -> Option<usize> {
     items.iter().position(|item| {
         item.as_list()
@@ -305,354 +203,40 @@ fn child_atom<'a>(items: &'a [pcb_sexpr::Node<'a>], name: &str) -> Option<&'a st
     find_node_child_list(items, name)?.get(1)?.as_atom()
 }
 
-fn embedded_file_payloads(
-    items: &[pcb_sexpr::Node<'_>],
-) -> anyhow::Result<Vec<EmbeddedFilePayload>> {
-    let Some(embedded_files) = find_node_child_list(items, "embedded_files") else {
-        return Ok(Vec::new());
-    };
-
-    embedded_files
-        .iter()
-        .skip(1)
-        .filter_map(|node| {
-            let file = node.as_list()?;
-            (file.first().and_then(pcb_sexpr::Node::as_sym) == Some("file")).then_some((node, file))
-        })
-        .filter(|(_, file)| find_node_child_list(file, "data").is_some_and(|data| data.len() > 1))
-        .map(|(node, file)| {
-            let name = child_atom(file, "name")
-                .with_context(|| "Embedded file is missing its name")?
-                .to_string();
-            let file_type = child_atom(file, "type")
-                .with_context(|| format!("Embedded file `{name}` is missing its type"))?
-                .to_string();
-            let checksum = child_atom(file, "checksum")
-                .with_context(|| {
-                    format!("Embedded file `{name}` with data is missing its checksum")
-                })?
-                .to_ascii_uppercase();
-            // The parser splits the payload at whitespace, so joining its atoms removes it.
-            let data = find_node_child_list(file, "data")
-                .unwrap_or_default()
-                .iter()
-                .skip(1)
-                .filter_map(pcb_sexpr::Node::atom_text)
-                .collect();
-
-            Ok(EmbeddedFilePayload {
-                name,
-                file_type,
-                checksum,
-                data,
-                span: node.span(),
-            })
-        })
-        .collect()
-}
-
-/// Whether two `(data ...)` payloads hold the same file. Equal text is the common case; otherwise
-/// decode both, since the same file can be compressed into different payloads.
-fn same_model_data(a: &str, b: &str) -> bool {
-    let decode = |data: &str| {
-        pcb_sexpr::kicad::decode_embedded_payload(data.trim_matches('|').as_bytes()).ok()
-    };
-    a == b || decode(a).is_some_and(|a| Some(a) == decode(b))
-}
-
-fn source_footprint_path(
-    footprint: &str,
-    package_roots: &BTreeMap<String, PathBuf>,
-) -> anyhow::Result<PathBuf> {
-    if footprint.starts_with(pcb_sch::PACKAGE_URI_PREFIX) {
-        pcb_sch::resolve_package_uri(footprint, package_roots)
+/// The file or directory a `package://` URI or a plain path names.
+fn resolve_path(uri: &str, package_roots: &BTreeMap<String, PathBuf>) -> anyhow::Result<PathBuf> {
+    if uri.starts_with(pcb_sch::PACKAGE_URI_PREFIX) {
+        pcb_sch::resolve_package_uri(uri, package_roots)
     } else {
-        Ok(PathBuf::from(footprint))
+        Ok(PathBuf::from(uri))
     }
 }
 
-/// The embedded models a source footprint file carries, by filename.
-fn read_source_models(source_path: &Path) -> anyhow::Result<BTreeMap<String, SourceEmbeddedModel>> {
-    let source = fs::read_to_string(source_path)
-        .with_context(|| format!("Failed to read source footprint {}", source_path.display()))?;
-    pcb_sexpr::kicad::footprint::validate_footprint_source(&source)
-        .with_context(|| format!("Invalid source footprint {}", source_path.display()))?;
+/// Turn on KiCad's font embedding, and say whether it was on already.
+/// KiCad stores the outline fonts a board's text uses in the board itself
+/// whenever it saves with this flag set, so the fonts the designer sees
+/// travel with the layout and a release draws them exactly.
+fn embed_board_fonts(text: &mut String) -> anyhow::Result<bool> {
     let arena = pcb_sexpr::Arena::new();
-    let root = arena
-        .parse(&source)
-        .with_context(|| format!("Failed to parse source footprint {}", source_path.display()))?;
-    let root_items = root
-        .as_list()
-        .with_context(|| format!("Source footprint {} is not a list", source_path.display()))?;
-
-    let mut models = BTreeMap::new();
-    for file in embedded_file_payloads(root_items)? {
-        if file.file_type != "model" {
-            continue;
-        }
-        let file_text = source
-            .get(file.span.start..file.span.end)
-            .with_context(|| {
-                format!(
-                    "Embedded model `{}` has an invalid source span in {}",
-                    file.name,
-                    source_path.display()
-                )
-            })?
-            .to_string();
-        models.insert(
-            file.name,
-            SourceEmbeddedModel {
-                checksum: file.checksum,
-                data: file.data,
-                file_text,
-                source_path: source_path.to_path_buf(),
-            },
-        );
-    }
-    Ok(models)
-}
-
-/// Checksums of the model stubs in a board footprint's own `(embedded_files ...)`, by filename.
-/// KiCad keeps the payload at board level, so these stubs carry no data.
-fn footprint_model_checksums(items: &[pcb_sexpr::Node<'_>]) -> BTreeMap<String, String> {
-    let Some(embedded_files) = find_node_child_list(items, "embedded_files") else {
-        return BTreeMap::new();
-    };
-    embedded_files
-        .iter()
-        .skip(1)
-        .filter_map(pcb_sexpr::Node::as_list)
-        .filter(|file| file.first().and_then(pcb_sexpr::Node::as_sym) == Some("file"))
-        .filter(|file| child_atom(file, "type") == Some("model"))
-        .filter_map(|file| {
-            Some((
-                child_atom(file, "name")?.to_string(),
-                child_atom(file, "checksum")?.to_ascii_uppercase(),
-            ))
-        })
-        .collect()
-}
-
-/// Make board-level model payloads match the footprints the sync will replace, before KiCad
-/// loads the board.
-///
-/// KiCad stores embedded files once per board, keyed by filename, and keeps the existing entry,
-/// so a replaced footprint would otherwise keep the old model. A payload change under a filename
-/// that any footprint staying on the board also uses (including footprints the sync does not
-/// manage) is refused, since it would leave that footprint half one version.
-fn refresh_board_embedded_models(
-    pcb_path: &Path,
-    schematic: &Schematic,
-    sync_footprints: bool,
-    diagnostics_pcb_path: &str,
-    diagnostics: &mut pcb_zen_core::Diagnostics,
-) -> anyhow::Result<()> {
-    let board_source = fs::read_to_string(pcb_path)
-        .with_context(|| format!("Failed to read PCB file: {}", pcb_path.display()))?;
-    let arena = pcb_sexpr::Arena::new();
-    let board = arena
-        .parse(&board_source)
-        .with_context(|| format!("Failed to parse PCB file: {}", pcb_path.display()))?;
-    let board_items = board
-        .as_list()
-        .with_context(|| format!("PCB file {} is not a list", pcb_path.display()))?;
-
-    let components: BTreeMap<String, &pcb_sch::Instance> = schematic
-        .instances
-        .iter()
-        .filter(|(_, instance)| instance.kind == InstanceKind::Component)
-        .map(|(instance_ref, instance)| (instance_ref.instance_path.join("."), instance))
-        .collect();
-    let keyed = extract_keyed_footprints(board).map_err(anyhow::Error::msg)?;
-    let mut board_footprints: BTreeMap<String, &FootprintInfo> = BTreeMap::new();
-    // Footprints the sync owns: managed ones, and ones with a `Path` but the wrong KIID path,
-    // which it deletes. Only the managed ones it keeps stay on the board.
-    let mut synced = HashSet::new();
-    for (fp, path) in match_board_footprints(&keyed, components.keys()) {
-        match path {
-            BoardFootprintPath::Managed(path) => {
-                board_footprints.insert(path, fp);
-            }
-            BoardFootprintPath::Unmanaged { .. } => {}
-            BoardFootprintPath::Unknown => continue,
-        }
-        synced.insert(fp.span.start);
-    }
-
-    let mut source_models: HashMap<PathBuf, BTreeMap<String, SourceEmbeddedModel>> = HashMap::new();
-    // Models the replaced footprints bring, by filename, with the footprint that brings each.
-    let mut refreshed: BTreeMap<String, (SourceEmbeddedModel, String)> = BTreeMap::new();
-    // Managed footprints that keep their board copy, by span start.
-    let mut kept: HashMap<usize, (String, PathBuf)> = HashMap::new();
-    for (path, instance) in &components {
-        let Some(AttributeValue::String(footprint)) = instance.attributes.get("footprint") else {
-            continue;
-        };
-        let source_path = source_footprint_path(footprint, &schematic.package_roots)
-            .with_context(|| format!("Failed to resolve footprint path `{footprint}`"))?;
-        if !source_models.contains_key(&source_path) {
-            let models = read_source_models(&source_path)?;
-            source_models.insert(source_path.clone(), models);
-        }
-        let label = instance
-            .reference_designator
-            .clone()
-            .unwrap_or_else(|| path.clone());
-        let (fpid, _) = schematic.kicad_footprint(instance)?;
-        match board_footprints.get(path) {
-            Some(fp) if !sync_footprints && fp.fpid.as_deref() == Some(fpid.as_str()) => {
-                kept.insert(fp.span.start, (label, source_path));
-            }
-            _ => {
-                for (name, model) in &source_models[&source_path] {
-                    if let Some((existing, _)) = refreshed.get(name)
-                        && !same_model_data(&existing.data, &model.data)
-                    {
-                        anyhow::bail!(
-                            "Cannot synchronize embedded model `{name}`: source footprints {} and {} contain different payloads ({} and {})",
-                            existing.source_path.display(),
-                            model.source_path.display(),
-                            existing.checksum,
-                            model.checksum
-                        );
-                    }
-                    refreshed
-                        .entry(name.clone())
-                        .or_insert_with(|| (model.clone(), label.clone()));
-                }
-            }
-        }
-    }
-
-    let board_payloads: BTreeMap<String, EmbeddedFilePayload> =
-        embedded_file_payloads(board_items)?
-            .into_iter()
-            .map(|file| (file.name.clone(), file))
-            .collect();
-
-    for node in board_items {
-        let Some(items) = node.as_list() else {
-            continue;
-        };
-        if items.first().and_then(pcb_sexpr::Node::as_sym) != Some("footprint") {
-            continue;
-        }
-        let span_start = node.span().start;
-        let kept_source = kept.get(&span_start);
-        if synced.contains(&span_start) && kept_source.is_none() {
-            continue;
-        }
-        let label = match kept_source {
-            Some((label, _)) => label.clone(),
-            None => footprint_property(items, "Reference")
-                .unwrap_or("an unmanaged footprint")
-                .to_string(),
-        };
-        let stubs = footprint_model_checksums(items);
-        for name in stubs.keys() {
-            if let Some((model, replacer)) = refreshed.get(name)
-                && board_payloads
-                    .get(name)
-                    .is_some_and(|board_file| !same_model_data(&board_file.data, &model.data))
-            {
-                anyhow::bail!(
-                    "Embedded model conflict: {replacer} takes its new footprint definition from the library, which changes embedded model `{name}`, but {label} keeps its board copy and uses the same model file. KiCad stores one model per filename, so {label} would end up with the new model on its old footprint. Move both footprints to one footprint version, or use a different STEP filename in the new version."
-                );
-            }
-        }
-        let Some((_, source_path)) = kept_source else {
-            continue;
-        };
-        if let Some((name, _)) = stubs.iter().find(|(name, checksum)| {
-            source_models[source_path].get(*name).is_some_and(|model| {
-                match board_payloads.get(*name) {
-                    Some(board_file) => !same_model_data(&board_file.data, &model.data),
-                    None => model.checksum != **checksum,
-                }
-            })
-        }) {
-            diagnostics.diagnostics.push(Diagnostic::categorized(
-                diagnostics_pcb_path,
-                &format!(
-                    "{label} keeps its board copy; the library model `{name}` changed (use --sync-footprints to replace)"
-                ),
-                "layout.sync.stale_footprint",
-                EvalSeverity::Warning,
-            ));
-        }
-    }
-
-    let mut patches = pcb_sexpr::PatchSet::new();
-    for (name, board_file) in &board_payloads {
-        let Some((model, _)) = refreshed.get(name) else {
-            continue;
-        };
-        if !same_model_data(&board_file.data, &model.data) {
-            info!(
-                "Refreshing embedded model {name}: {} -> {}",
-                board_file.checksum, model.checksum
-            );
-            patches.replace_raw(board_file.span, model.file_text.clone());
-        }
-    }
-
-    if !patches.is_empty() {
-        apply_source_preserving_patches_to_file(pcb_path, &board_source, &patches)?;
-    }
-
-    Ok(())
-}
-
-fn embed_board_fonts_patch(
-    board: &pcb_sexpr::Node<'_>,
-) -> anyhow::Result<Option<(pcb_sexpr::Span, String)>> {
-    let items = board
-        .as_list()
-        .context("PCB root is not an S-expression list")?;
+    let board = arena.parse(text).context("Failed to parse PCB file")?;
+    let items = board.as_list().context("PCB file is not a list")?;
     let flag = "(embedded_fonts yes)";
+    let mut patches = pcb_sexpr::PatchSet::new();
     match find_node_named_list_index(items, "embedded_fonts") {
         Some(index) => {
             let node = &items[index];
-            let value = node
-                .as_list()
-                .and_then(|list| list.get(1))
-                .and_then(pcb_sexpr::Node::as_atom);
-            if value == Some("yes") {
-                return Ok(None);
+            if child_atom(items, "embedded_fonts") == Some("yes") {
+                return Ok(true);
             }
-            Ok(Some((node.span(), flag.to_string())))
+            patches.replace_raw(node.span(), flag.to_string());
         }
         None => {
             let close = board.span().end - 1;
-            Ok(Some((
-                pcb_sexpr::Span::new(close, close),
-                format!("\t{flag}\n"),
-            )))
+            patches.replace_raw(pcb_sexpr::Span::new(close, close), format!("\t{flag}\n"));
         }
     }
-}
-
-/// Turn on KiCad's font embedding. KiCad stores the outline fonts a
-/// board's text uses in the board itself whenever it saves with this flag
-/// set, and the sync saves through KiCad, so the fonts the designer sees
-/// travel with the layout and a release draws them exactly.
-fn embed_board_fonts(pcb_path: &Path) -> anyhow::Result<()> {
-    let board_source = fs::read_to_string(pcb_path)
-        .with_context(|| format!("Failed to read PCB file: {}", pcb_path.display()))?;
-    let arena = pcb_sexpr::Arena::new();
-    let board = arena
-        .parse(&board_source)
-        .with_context(|| format!("Failed to parse PCB file: {}", pcb_path.display()))?;
-    let Some((span, text)) = embed_board_fonts_patch(board)
-        .with_context(|| format!("PCB file {} is not a list", pcb_path.display()))?
-    else {
-        return Ok(());
-    };
-    let mut patches = pcb_sexpr::PatchSet::new();
-    patches.replace_raw(span, text);
-    info!("Enabling font embedding in {}", pcb_path.display());
-    apply_source_preserving_patches_to_file(pcb_path, &board_source, &patches)
+    *text = patches.apply(text);
+    Ok(false)
 }
 
 /// The faces the board's text names that no embedded font answers to,
@@ -660,17 +244,14 @@ fn embed_board_fonts(pcb_path: &Path) -> anyhow::Result<()> {
 /// substitute when a face is not installed where the sync runs, or
 /// nothing when it finds none, and either way the text is not drawn in
 /// the font the designer chose.
-fn unembedded_faces_in_board(
-    pcb_path: &Path,
-    board_source: &str,
-    board: &pcb_sexpr::Node<'_>,
-) -> anyhow::Result<Vec<String>> {
-    let embedded = pcb_step::embedded_font_names(board_source.as_bytes()).with_context(|| {
-        format!(
-            "Failed to read the fonts embedded in {}",
-            pcb_path.display()
-        )
-    })?;
+fn unembedded_faces(text: &str) -> anyhow::Result<Vec<String>> {
+    if !text.contains("(face ") {
+        return Ok(Vec::new());
+    }
+    let arena = pcb_sexpr::Arena::new();
+    let board = arena.parse(text).context("Failed to parse PCB file")?;
+    let embedded = pcb_step::embedded_font_names(text.as_bytes())
+        .context("Failed to read the fonts embedded in the PCB file")?;
     let mut faces = BTreeSet::new();
     board.walk(|node, ctx| {
         let Some(list) = node.as_list() else {
@@ -692,20 +273,9 @@ fn unembedded_faces_in_board(
         .collect())
 }
 
-#[cfg(test)]
-fn unembedded_faces(pcb_path: &Path) -> anyhow::Result<Vec<String>> {
-    let board_source = fs::read_to_string(pcb_path)
-        .with_context(|| format!("Failed to read PCB file: {}", pcb_path.display()))?;
-    let arena = pcb_sexpr::Arena::new();
-    let board = arena
-        .parse(&board_source)
-        .with_context(|| format!("Failed to parse PCB file: {}", pcb_path.display()))?;
-    unembedded_faces_in_board(pcb_path, &board_source, board)
-}
-
-/// Apply moved() path renames to a PCB file, then restore paths truncated by older syncs
+/// Apply moved() path renames to the board, then restore paths truncated by older syncs.
 fn apply_moved_paths(
-    pcb_path: &Path,
+    text: &mut String,
     schematic: &Schematic,
     diagnostics_pcb_path: &str,
     diagnostics: &mut pcb_zen_core::Diagnostics,
@@ -715,55 +285,18 @@ fn apply_moved_paths(
         return Ok(());
     }
 
-    let mut pcb_content = fs::read_to_string(pcb_path)
-        .with_context(|| format!("Failed to read PCB file: {}", pcb_path.display()))?;
-    let mut renames = Vec::new();
-
-    let (mut patches, needs_truncation_pass) = {
-        let arena = pcb_sexpr::Arena::new();
-        let board = arena
-            .parse(&pcb_content)
-            .with_context(|| format!("Failed to parse PCB file: {}", pcb_path.display()))?;
-        let moved_patches = if schematic.moved_paths.is_empty() {
-            pcb_sexpr::PatchSet::default()
-        } else {
-            let (patches, moved_renames) =
-                compute_moved_paths_patches(board, &schematic.moved_paths);
-            renames.extend(moved_renames);
-            patches
-        };
-        if moved_patches.is_empty() && !truncated_paths.is_empty() {
-            let (patches, restored) =
-                moved::compute_truncated_path_patches(board, &truncated_paths);
-            renames.extend(restored);
-            (patches, false)
-        } else {
-            let needs_second_pass = !moved_patches.is_empty() && !truncated_paths.is_empty();
-            (moved_patches, needs_second_pass)
-        }
-    };
-
-    if needs_truncation_pass {
-        pcb_content = patches.apply(&pcb_content);
-        let arena = pcb_sexpr::Arena::new();
-        let board = arena
-            .parse(&pcb_content)
-            .with_context(|| format!("Failed to parse PCB file: {}", pcb_path.display()))?;
-        let (trunc_patches, restored) =
-            moved::compute_truncated_path_patches(board, &truncated_paths);
-        renames.extend(restored);
-        patches = trunc_patches;
-    }
+    let arena = pcb_sexpr::Arena::new();
+    let board = arena.parse(text).context("Failed to parse PCB file")?;
+    let (patches, mut renames) = compute_moved_paths_patches(board, &schematic.moved_paths);
+    let renamed = patches.apply(text);
+    let board = arena.parse(&renamed).context("Failed to parse PCB file")?;
+    let (patches, restored) = moved::compute_truncated_path_patches(board, &truncated_paths);
+    renames.extend(restored);
 
     if renames.is_empty() {
         return Ok(());
     }
-
-    if !patches.is_empty() {
-        apply_source_preserving_patches_to_file(pcb_path, &pcb_content, &patches)?;
-    } else if needs_truncation_pass {
-        write_file_atomically(pcb_path, &pcb_content)?;
-    }
+    *text = patches.apply(&renamed);
 
     for (old_path, new_path) in &renames {
         diagnostics.diagnostics.push(Diagnostic::categorized(
@@ -776,138 +309,50 @@ fn apply_moved_paths(
     Ok(())
 }
 
-/// Detect and apply implicit net renames.
-///
-/// This is Phase 1.5: after explicit moved() renames, before Python sync.
-/// Detects nets that were renamed without explicit moved() directives and
-/// patches the layout file to update the net names.
+/// Detect nets that were renamed without a moved() directive and rename them
+/// on the board, after the explicit renames and before the sync.
 fn repair_net_names(
-    pcb_path: &Path,
+    text: &mut String,
     schematic: &Schematic,
     diagnostics_pcb_path: &str,
     diagnostics: &mut pcb_zen_core::Diagnostics,
 ) -> anyhow::Result<()> {
-    let pcb_content = fs::read_to_string(pcb_path)
-        .with_context(|| format!("Failed to read PCB file: {}", pcb_path.display()))?;
     let arena = pcb_sexpr::Arena::new();
-    let board = arena
-        .parse(&pcb_content)
-        .with_context(|| format!("Failed to parse PCB file: {}", pcb_path.display()))?;
-
+    let board = arena.parse(text).context("Failed to parse PCB file")?;
     let result = repair_nets::detect_implicit_renames(schematic, board)
         .context("Failed to detect implicit net renames")?;
 
-    if result.renames.is_empty() && result.orphaned_layout_nets.is_empty() {
-        return Ok(());
-    }
-
-    // Report orphaned layout-only nets as warnings
     for orphaned_net in &result.orphaned_layout_nets {
-        let msg = format!(
-            "\"{}\" not in netlist and could not be auto-resolved",
-            orphaned_net
-        );
         diagnostics.diagnostics.push(Diagnostic::categorized(
             diagnostics_pcb_path,
-            &msg,
+            &format!("\"{orphaned_net}\" not in netlist and could not be auto-resolved"),
             "layout.orphaned_net",
             EvalSeverity::Warning,
         ));
     }
-
-    if !result.renames.is_empty() {
-        let (patches, _) = moved::compute_net_renames_patches(board, &result.renames);
-        apply_source_preserving_patches_to_file(pcb_path, &pcb_content, &patches)?;
-
-        // Only report implicit renames after the patch successfully applies.
-        for (old_net, new_net) in &result.renames {
-            let msg = format!("implicit rename \"{}\" -> \"{}\"", old_net, new_net);
-
-            diagnostics.diagnostics.push(Diagnostic::categorized(
-                diagnostics_pcb_path,
-                &msg,
-                "layout.implicit_rename",
-                EvalSeverity::Advice,
-            ));
-        }
+    if result.renames.is_empty() {
+        return Ok(());
     }
 
+    let (patches, _) = moved::compute_net_renames_patches(board, &result.renames);
+    *text = patches.apply(text);
+    for (old_net, new_net) in &result.renames {
+        diagnostics.diagnostics.push(Diagnostic::categorized(
+            diagnostics_pcb_path,
+            &format!("implicit rename \"{old_net}\" -> \"{new_net}\""),
+            "layout.implicit_rename",
+            EvalSeverity::Advice,
+        ));
+    }
     Ok(())
-}
-
-/// Extract the embedded lens module to a directory.
-///
-/// Writes all .py files from the embedded lens module to a "lens" subdirectory
-/// under the given path, making it importable via PYTHONPATH.
-fn extract_lens_module(base_path: &Path) -> AnyhowResult<PathBuf> {
-    let lens_dir = base_path.join("lens");
-    fs::create_dir_all(&lens_dir)
-        .with_context(|| format!("Failed to create lens directory: {}", lens_dir.display()))?;
-
-    // Extract all files from the embedded directory
-    extract_dir_recursive(&LENS_MODULE, &lens_dir)?;
-
-    Ok(base_path.to_path_buf())
-}
-
-/// Recursively extract files from an include_dir Dir to a filesystem path
-fn extract_dir_recursive(dir: &Dir, target: &Path) -> AnyhowResult<()> {
-    // Extract files
-    for file in dir.files() {
-        let file_path = target.join(file.path().file_name().unwrap());
-        fs::write(&file_path, file.contents())
-            .with_context(|| format!("Failed to write file: {}", file_path.display()))?;
-    }
-
-    // Recursively extract subdirectories (but skip 'tests' and 'tla')
-    for subdir in dir.dirs() {
-        let subdir_name = subdir.path().file_name().unwrap().to_str().unwrap();
-        if subdir_name == "tests" || subdir_name == "tla" || subdir_name == "__pycache__" {
-            continue;
-        }
-
-        let subdir_path = target.join(subdir_name);
-        fs::create_dir_all(&subdir_path)?;
-        extract_dir_recursive(subdir, &subdir_path)?;
-    }
-
-    Ok(())
-}
-
-/// Run the Python layout sync script
-fn run_sync_script(
-    paths: &LayoutPaths,
-    lens_python_path: &Path,
-    sync_footprints: bool,
-) -> anyhow::Result<()> {
-    let script = include_str!("scripts/update_layout_file.py");
-    let mut builder = PythonScriptBuilder::new(script)
-        .python_path(lens_python_path.to_str().unwrap())
-        .arg("-j")
-        .arg(paths.json_netlist.to_str().unwrap())
-        .arg("-o")
-        .arg(paths.pcb.to_str().unwrap())
-        .arg("-s")
-        .arg(paths.snapshot.to_str().unwrap())
-        .arg("--diagnostics")
-        .arg(paths.diagnostics.to_str().unwrap());
-
-    if sync_footprints {
-        builder = builder.arg("--sync-footprints");
-    }
-
-    let log_file = fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&paths.log)?;
-
-    builder.log_file(log_file).run()
 }
 
 /// Check the checked-in KiCad layout against the schematic using a semantic effective-netlist
-/// comparison. This is intentionally read-only: it does not run the Python sync pipeline and
-/// ignores byte-level KiCad serialization churn.
+/// comparison. This is intentionally read-only and ignores byte-level KiCad serialization churn.
+///
+/// When that comparison finds nothing, the sync itself is asked what it would change, and
+/// anything it would is reported as a warning: a layout is in sync when a sync leaves it alone.
+/// A board from an older KiCad is one a sync upgrades first, which a check does not do.
 pub fn check_layout_sync(
     schematic: &Schematic,
     diagnostics: &mut pcb_zen_core::Diagnostics,
@@ -940,6 +385,31 @@ pub fn check_layout_sync(
     let mut semantic_diffs = extraction_diagnostics;
     semantic_diffs.extend(diff_effective_netlists(&expected, &actual));
 
+    if semantic_diffs.is_empty()
+        && sync::format_version(&board_content) == Some(sync::FORMAT_VERSION)
+    {
+        let options = sync::PlanOptions {
+            sync_footprints: false,
+        };
+        let pending = match sync::sync(schematic, &board_content, &layout_dir, options) {
+            Ok(outcome) if outcome.ops.is_empty() => None,
+            Ok(outcome) => Some(format!(
+                "Layout sync would change the layout in {} place(s), starting with `{}`; run `pcb layout` to apply",
+                outcome.ops.len(),
+                outcome.ops[0]
+            )),
+            Err(error) => Some(format!("Layout sync cannot be planned: {error:#}")),
+        };
+        diagnostics.diagnostics.extend(pending.map(|message| {
+            Diagnostic::categorized(
+                &diagnostics_pcb_path,
+                &message,
+                "layout.sync.pending",
+                EvalSeverity::Warning,
+            )
+        }));
+    }
+
     for diff in semantic_diffs {
         diagnostics.diagnostics.push(Diagnostic::categorized(
             &diagnostics_pcb_path,
@@ -957,9 +427,7 @@ pub fn check_layout_sync(
         layout_dir,
         pcb_file: pcb_file.clone(),
         netlist_file: paths.netlist,
-        snapshot_file: paths.snapshot,
         log_file: paths.log,
-        diagnostics_file: paths.diagnostics,
         created: false,
     }))
 }
@@ -1003,6 +471,10 @@ pub fn process_layout(
 ///
 /// This supports callers that need layout synchronization against a disposable
 /// working copy instead of the directory declared by the schematic.
+///
+/// The board is read once, every change is made to its text in memory, and it
+/// is written once, atomically, and only when it changed. A sync that fails
+/// leaves the board as it was.
 pub fn generate_layout_in(
     schematic: &Schematic,
     layout_dir: &Path,
@@ -1022,6 +494,9 @@ pub fn generate_layout_in(
     let kicad_files = utils::resolve_kicad_files(&layout_dir, &layout_name)?;
     let paths = utils::get_layout_paths_for_pcb(&layout_dir, kicad_files.kicad_pcb());
     let diagnostics_pcb_path = paths.pcb.to_string_lossy().to_string();
+    let warning = |message: &str, kind: &str| {
+        Diagnostic::categorized(&diagnostics_pcb_path, message, kind, EvalSeverity::Warning)
+    };
 
     debug!(
         "Generating layout for {} in {}",
@@ -1036,22 +511,11 @@ pub fn generate_layout_in(
         )
     })?;
 
-    // Write netlist files
     let netlist_content = pcb_sch::kicad_netlist::to_kicad_netlist(schematic)?;
     fs::write(&paths.netlist, netlist_content)
         .with_context(|| format!("Failed to write netlist: {}", paths.netlist.display()))?;
 
     utils::write_footprint_library_table(&layout_dir, schematic)?;
-
-    // Write JSON netlist for Python script
-    let json_content =
-        utils::layout_json_netlist(schematic).context("Failed to serialize layout JSON netlist")?;
-    fs::write(&paths.json_netlist, json_content).with_context(|| {
-        format!(
-            "Failed to write JSON netlist: {}",
-            paths.json_netlist.display()
-        )
-    })?;
 
     let board_config = utils::extract_board_config(schematic);
 
@@ -1061,110 +525,126 @@ pub fn generate_layout_in(
         if pcb_exists { "Updating" } else { "Creating" },
         paths.pcb.display()
     );
-
-    ensure_board_compatible_with_installed_kicad(&paths.pcb)?;
+    let on_disk = if pcb_exists {
+        Some(
+            fs::read_to_string(&paths.pcb)
+                .with_context(|| format!("Failed to read PCB file: {}", paths.pcb.display()))?,
+        )
+    } else {
+        None
+    };
+    // Font embedding is turned on before an older board is upgraded, so the
+    // KiCad save that upgrades it embeds its fonts too.
+    let (mut board, saved_with_embedding) = match &on_disk {
+        Some(text) => {
+            let mut text = text.clone();
+            let was_on = embed_board_fonts(&mut text)?;
+            let current = sync::current(text.clone(), &paths.pcb)?;
+            let upgraded = current != text;
+            (current, was_on || upgraded)
+        }
+        None => (sync::EMPTY_BOARD.to_string(), false),
+    };
+    // A face that a board saved with embedding on does not embed is one
+    // KiCad did not find here. Saving the board again would not find it.
+    let not_found = if saved_with_embedding {
+        unembedded_faces(&board)?
+    } else {
+        Vec::new()
+    };
 
     // Check for moved() paths that can't be applied to submodule layouts (always warn)
-    for warning in check_submodule_moved_paths(schematic) {
-        diagnostics.diagnostics.push(Diagnostic::categorized(
-            &diagnostics_pcb_path,
-            &warning,
-            "layout.moved",
-            EvalSeverity::Warning,
-        ));
+    for message in check_submodule_moved_paths(schematic) {
+        diagnostics
+            .diagnostics
+            .push(warning(&message, "layout.moved"));
     }
 
-    // Apply moved() path renames and detect implicit net renames before sync
+    // Renames come first, so the sync finds each footprint and net under its new name.
     if pcb_exists {
-        // With the flag on before the sync saves, this run embeds the fonts.
-        embed_board_fonts(&paths.pcb)?;
-        apply_moved_paths(&paths.pcb, schematic, &diagnostics_pcb_path, diagnostics)?;
-        repair_net_names(&paths.pcb, schematic, &diagnostics_pcb_path, diagnostics)?;
-        // After moved() renames, so footprints match their source paths.
-        refresh_board_embedded_models(
-            &paths.pcb,
-            schematic,
-            sync_footprints,
-            &diagnostics_pcb_path,
-            diagnostics,
+        apply_moved_paths(&mut board, schematic, &diagnostics_pcb_path, diagnostics)?;
+        repair_net_names(&mut board, schematic, &diagnostics_pcb_path, diagnostics)?;
+    }
+
+    // The board's own settings come before the sync: where KiCad saves a new
+    // via or group depends on the copper layers the board has.
+    let internal_connectivity = component_internal_connectivity_by_path(schematic);
+    patch_pcb(
+        &mut board,
+        board_config.as_ref(),
+        &layout_name,
+        &internal_connectivity,
+    )?;
+
+    let options = sync::PlanOptions { sync_footprints };
+    let outcome = sync::sync(schematic, &board, &layout_dir, options)?;
+    let log = outcome.oplog();
+    let changed = !outcome.ops.is_empty();
+    for diagnostic in &outcome.diagnostics {
+        diagnostics
+            .diagnostics
+            .push(warning(&diagnostic.message, diagnostic.kind));
+    }
+    board = outcome.text;
+
+    embed_board_fonts(&mut board)?;
+    // Again for the footprints the sync added.
+    if changed {
+        patch_pcb(
+            &mut board,
+            board_config.as_ref(),
+            &layout_name,
+            &internal_connectivity,
         )?;
     }
+    // KiCad embeds the fonts a board's text uses when it saves the board.
+    // The sync has it save a board that names a face for the first time.
+    let mut missing = unembedded_faces(&board)?;
+    if missing.iter().any(|face| !not_found.contains(face)) {
+        board = sync::saved_by_kicad(&board)?;
+        missing = unembedded_faces(&board)?;
+    }
+    for face in missing {
+        let message = format!(
+            "Font \"{face}\" is not embedded in the layout, so its text is drawn in a substitute; install the font and save the layout in KiCad"
+        );
+        diagnostics
+            .diagnostics
+            .push(warning(&message, "layout.fonts"));
+    }
 
-    // Extract lens module to temp directory for Python imports
-    let lens_python_path =
-        extract_lens_module(paths.temp_dir.path()).context("Failed to extract lens module")?;
+    if on_disk.as_ref() != Some(&board) {
+        write_file_atomically(&paths.pcb, &board)?;
+    }
+    fs::write(&paths.log, log)
+        .with_context(|| format!("Failed to write log: {}", paths.log.display()))?;
 
-    // Run the Python sync script
-    run_sync_script(&paths, &lens_python_path, sync_footprints)?;
-
+    let project = paths.pcb.with_extension("kicad_pro");
+    if !project.exists() {
+        let name = project.file_name().unwrap_or_default().to_string_lossy();
+        fs::write(
+            &project,
+            sync::EMPTY_PROJECT.replace("empty.kicad_pro", &name),
+        )
+        .with_context(|| format!("Failed to write {}", project.display()))?;
+    }
     let netclass_assignments = board_config
         .as_ref()
         .map(|config| build_netclass_assignments(schematic, config.netclasses()))
         .unwrap_or_default();
     patch_project_file(
-        &paths.pcb.with_extension("kicad_pro"),
+        &project,
         board_config.as_ref(),
         &netclass_assignments,
         &layout_name,
     )?;
-
-    // Read and parse the synced board once for font diagnostics, font embedding, and PCB patching.
-    let pcb_content = fs::read_to_string(&paths.pcb)
-        .with_context(|| format!("Failed to read PCB file: {}", paths.pcb.display()))?;
-    let arena = pcb_sexpr::Arena::new();
-    let board = arena
-        .parse(&pcb_content)
-        .with_context(|| format!("Failed to parse PCB file: {}", paths.pcb.display()))?;
-    for face in unembedded_faces_in_board(&paths.pcb, &pcb_content, board)? {
-        diagnostics.diagnostics.push(Diagnostic::categorized(
-            &diagnostics_pcb_path,
-            &format!(
-                "Font \"{face}\" is not installed here, so the layout does not embed it and its text is drawn in a substitute; install the font and sync again"
-            ),
-            "layout.fonts",
-            EvalSeverity::Warning,
-        ));
-    }
-    let mut patches = build_pcb_patchset(
-        board,
-        board_config.as_ref(),
-        &layout_name,
-        &component_internal_connectivity_by_path(schematic),
-    )?;
-    // A board the sync just created gets the flag now, so the designer's
-    // first save in KiCad embeds the fonts.
-    if let Some((span, text)) = embed_board_fonts_patch(board)? {
-        info!("Enabling font embedding in {}", paths.pcb.display());
-        patches.replace_raw(span, text);
-    }
-    info!("Updating PCB settings in {}", paths.pcb.display());
-    apply_canonical_patches_to_file(&paths.pcb, &pcb_content, &patches).map_err(|e| {
-        LayoutError::StackupPatchingError(format!(
-            "Failed to write updated PCB file {}: {}",
-            paths.pcb.display(),
-            e
-        ))
-    })?;
-    info!("Successfully updated PCB settings");
-
-    // Add sync diagnostics from JSON file
-    if paths.diagnostics.exists() {
-        let sync_diagnostics = LayoutSyncDiagnostics::from_file(&paths.diagnostics)?;
-        for sync_diag in sync_diagnostics.diagnostics {
-            diagnostics
-                .diagnostics
-                .push(sync_diag.to_diagnostic(&diagnostics_pcb_path));
-        }
-    }
 
     Ok(LayoutResult {
         source_file: source_path,
         layout_dir,
         pcb_file: paths.pcb.clone(),
         netlist_file: paths.netlist,
-        snapshot_file: paths.snapshot,
         log_file: paths.log,
-        diagnostics_file: paths.diagnostics,
         created: !pcb_exists,
     })
 }
@@ -1390,17 +870,10 @@ pub mod utils {
 
     /// Get all the file paths that would be generated for a layout, with explicit PCB path.
     pub fn get_layout_paths_for_pcb(layout_dir: &Path, pcb_path: PathBuf) -> LayoutPaths {
-        let temp_dir = tempfile::tempdir().expect("Failed to create temp directory for netlist");
-        let json_netlist = temp_dir.path().join("netlist.json");
-        let diagnostics = temp_dir.path().join("diagnostics.layout.json");
         LayoutPaths {
             netlist: layout_dir.join("default.net"),
             pcb: pcb_path,
-            snapshot: layout_dir.join("snapshot.layout.json"),
             log: layout_dir.join("layout.log"),
-            json_netlist,
-            diagnostics,
-            temp_dir,
         }
     }
 
@@ -1434,52 +907,6 @@ pub mod utils {
             .map(str::to_string)
     }
 
-    /// Serialize the schematic to JSON for Python layout sync, enriching every instance
-    /// with its `instance_path` and component instances with a derived `footprint_fpid`
-    /// field while preserving the original authored `attributes.footprint` value.
-    pub fn layout_json_netlist(schematic: &Schematic) -> anyhow::Result<String> {
-        let mut json: serde_json::Value = serde_json::from_str(
-            &schematic
-                .to_json()
-                .context("Failed to serialize schematic")?,
-        )?;
-
-        let instances = json
-            .get_mut("instances")
-            .and_then(serde_json::Value::as_object_mut)
-            .context("Schematic JSON missing instances object")?;
-
-        for (inst_ref, inst) in &schematic.instances {
-            let instance = instances
-                .get_mut(&inst_ref.to_string())
-                .and_then(serde_json::Value::as_object_mut)
-                .with_context(|| format!("Missing instance in JSON: {inst_ref}"))?;
-            instance.insert(
-                "instance_path".to_string(),
-                serde_json::Value::String(inst_ref.instance_path.join(".")),
-            );
-
-            if inst.kind != InstanceKind::Component {
-                continue;
-            }
-            instance.insert(
-                "kicad_value".to_string(),
-                serde_json::Value::String(inst.kicad_value()),
-            );
-
-            let (footprint_fpid, _) = schematic
-                .kicad_footprint(inst)
-                .with_context(|| format!("component {inst_ref}"))?;
-
-            instance.insert(
-                "footprint_fpid".to_string(),
-                serde_json::Value::String(footprint_fpid),
-            );
-        }
-
-        serde_json::to_string(&json).context("Failed to serialize enriched layout JSON")
-    }
-
     /// Write the fp-lib-table for every footprint library the schematic uses.
     pub fn write_footprint_library_table(
         layout_dir: &Path,
@@ -1504,66 +931,6 @@ pub mod utils {
     }
 }
 
-#[cfg(test)]
-mod diff_tests {
-    use super::*;
-    use pcb_sch::{Instance, InstanceRef, ModuleRef, Schematic};
-    use serde_json::Value;
-    use std::path::PathBuf;
-
-    #[test]
-    fn layout_json_netlist_adds_derived_footprint_fpid() -> anyhow::Result<()> {
-        let mut schematic = Schematic::new();
-        schematic.package_roots.insert(
-            "gitlab.com/example/libs/footprints@10.0.3".to_string(),
-            PathBuf::from("/tmp/vendor/gitlab.com/example/libs/footprints/10.0.3"),
-        );
-
-        let module_ref = ModuleRef::new("/tmp/demo.zen", "<root>");
-        let component_ref = InstanceRef::new(module_ref.clone(), vec!["R".into()]);
-
-        let mut component = Instance::component(module_ref);
-        component.reference_designator = Some("R1".to_string());
-        component.attributes.insert(
-            "footprint".into(),
-            AttributeValue::String(
-                "package://gitlab.com/example/libs/footprints@10.0.3/Resistor_SMD.pretty/R_0603_1608Metric.kicad_mod"
-                    .to_string(),
-            ),
-        );
-        component.internal_connectivity = pcb_sch::InternalConnectivity::new(
-            true,
-            [std::collections::BTreeSet::from([
-                "1".to_string(),
-                "3".to_string(),
-            ])],
-        );
-
-        schematic.add_instance(component_ref.clone(), component);
-
-        let json: Value = serde_json::from_str(&utils::layout_json_netlist(&schematic)?)?;
-        let instance = &json["instances"][component_ref.to_string()];
-
-        assert_eq!(
-            instance["attributes"]["footprint"]["String"],
-            "package://gitlab.com/example/libs/footprints@10.0.3/Resistor_SMD.pretty/R_0603_1608Metric.kicad_mod"
-        );
-        assert_eq!(
-            instance["footprint_fpid"],
-            "example_libs_footprints_Resistor_SMD@10.0.3:R_0603_1608Metric"
-        );
-        assert_eq!(
-            instance["internal_connectivity"]["duplicate_numbers_are_jumpers"],
-            true
-        );
-        assert_eq!(instance["internal_connectivity"]["groups"][0][0], "1");
-        assert_eq!(instance["internal_connectivity"]["groups"][0][1], "3");
-
-        Ok(())
-    }
-}
-
-/// Build netclass assignments from net impedance properties
 fn build_netclass_assignments(
     schematic: &Schematic,
     netclasses: &[NetClass],
@@ -1632,38 +999,29 @@ fn patch_project_file(
     kicad_project_patch::patch_kicad_pro(pro_path, board_config, assignments, layout_name)
 }
 
-#[cfg(test)]
-fn patch_pcb_file(
-    pcb_path: &Path,
+/// Write what the board configuration owns: title block, board properties,
+/// internal pad connectivity, stackup and setup rules.
+fn patch_pcb(
+    text: &mut String,
     board_config: Option<&BoardConfig>,
     layout_name: &str,
     internal_connectivity_by_path: &BTreeMap<String, pcb_sch::InternalConnectivity>,
 ) -> Result<(), LayoutError> {
-    let pcb_content = fs::read_to_string(pcb_path).map_err(|e| {
-        LayoutError::StackupPatchingError(format!("Failed to read PCB file: {}", e))
-    })?;
-
     let arena = pcb_sexpr::Arena::new();
-    let board = arena.parse(&pcb_content).map_err(|e| {
+    let board = arena.parse(text).map_err(|e| {
         LayoutError::StackupPatchingError(format!("Failed to parse PCB file: {}", e))
     })?;
-
     let patches = build_pcb_patchset(
         board,
         board_config,
         layout_name,
         internal_connectivity_by_path,
     )?;
-    info!("Updating PCB settings in {}", pcb_path.display());
-    apply_canonical_patches_to_file(pcb_path, &pcb_content, &patches).map_err(|e| {
-        LayoutError::StackupPatchingError(format!(
-            "Failed to write updated PCB file {}: {}",
-            pcb_path.display(),
-            e
-        ))
-    })?;
-    info!("Successfully updated PCB settings");
-
+    if patches.is_empty() {
+        return Ok(());
+    }
+    let patched = patches.apply(text);
+    *text = pcb_sexpr::formatter::prettify(&patched, pcb_sexpr::formatter::FormatMode::Normal);
     Ok(())
 }
 
@@ -1777,7 +1135,7 @@ fn build_footprint_internal_connectivity_patchset(
         }
 
         // Managed footprints carry the schematic component path in their "Path"
-        // property (written by the lens, which runs before this postprocess).
+        // property (written by the sync, which runs before this).
         let Some(connectivity) = footprint_property(footprint, "Path")
             .and_then(|path| internal_connectivity_by_path.get(path))
         else {
@@ -2165,7 +1523,7 @@ mod tests {
     use super::{
         PCB_GIT_HASH_PLACEHOLDER, PCB_VERSION_PLACEHOLDER, PcbIu, build_board_properties_patchset,
         build_footprint_internal_connectivity_patchset, build_stackup_patchset,
-        build_title_block_patchset, patch_pcb_file, stackup_thickness_iu,
+        build_title_block_patchset, patch_pcb, stackup_thickness_iu,
     };
     use pcb_zen_core::lang::stackup::{BoardConfig, CopperRole, DielectricForm, Layer, Stackup};
     use std::collections::{BTreeMap, BTreeSet};
@@ -2468,7 +1826,7 @@ mod tests {
     }
 
     #[test]
-    fn patch_pcb_file_writes_canonical_document() {
+    fn patch_pcb_writes_canonical_document() {
         let input = r#"(kicad_pcb
 	(version 20250101)
 	(generator "pcbnew")
@@ -2518,18 +1876,14 @@ mod tests {
             stackup: Some(stackup),
             num_user_layers: 0,
         };
-        let temp_dir = tempfile::tempdir().unwrap();
-        let pcb_path = temp_dir.path().join("layout.kicad_pcb");
-        std::fs::write(&pcb_path, input).unwrap();
-
-        patch_pcb_file(
-            &pcb_path,
+        let mut first = input.to_string();
+        patch_pcb(
+            &mut first,
             Some(&board_config),
             "DemoBoard",
             &BTreeMap::new(),
         )
         .unwrap();
-        let first = std::fs::read_to_string(&pcb_path).unwrap();
         let canonical =
             pcb_sexpr::formatter::prettify(&first, pcb_sexpr::formatter::FormatMode::Normal);
 
@@ -2538,29 +1892,28 @@ mod tests {
         assert!(first.contains("\t(layers\n\t\t(0"));
         assert!(first.contains("\t\t(stackup\n\t\t\t(layer"));
 
-        patch_pcb_file(
-            &pcb_path,
+        let mut second = first.clone();
+        patch_pcb(
+            &mut second,
             Some(&board_config),
             "DemoBoard",
             &BTreeMap::new(),
         )
         .unwrap();
-        assert_eq!(std::fs::read_to_string(&pcb_path).unwrap(), first);
+        assert_eq!(second, first);
     }
 
     #[test]
-    fn patch_pcb_file_writes_solder_mask_rules_to_setup() {
+    fn patch_pcb_writes_solder_mask_rules_to_setup() {
         let input = r#"(kicad_pcb
 	(general (thickness 1.6))
 	(layers (0 "F.Cu" signal) (2 "B.Cu" signal))
 	(setup (pad_to_mask_clearance 0.05) (allow_soldermask_bridges_in_footprints no))
 )"#;
-        let temp_dir = tempfile::tempdir().unwrap();
-        let pcb_path = temp_dir.path().join("layout.kicad_pcb");
-        std::fs::write(&pcb_path, input).unwrap();
+        let mut text = input.to_string();
         // Returns the setup items after patching. The stackup is inserted too, so both
         // patches edit the setup section.
-        let layout = |clearance: f64, minimum_width: f64| -> Vec<String> {
+        let mut layout = |clearance: f64, minimum_width: f64| -> Vec<String> {
             let config: BoardConfig = serde_json::from_value(serde_json::json!({
                 "design_rules": {"constraints": {"solder_mask": {
                     "clearance": clearance,
@@ -2574,8 +1927,8 @@ mod tests {
                 "num_user_layers": 0,
             }))
             .unwrap();
-            patch_pcb_file(&pcb_path, Some(&config), "Demo", &BTreeMap::new()).unwrap();
-            let board = pcb_sexpr::parse(&std::fs::read_to_string(&pcb_path).unwrap()).unwrap();
+            patch_pcb(&mut text, Some(&config), "Demo", &BTreeMap::new()).unwrap();
+            let board = pcb_sexpr::parse(&text).unwrap();
             board.find_list("setup").unwrap()[1..]
                 .iter()
                 .map(|item| match item.as_list().unwrap()[0].as_sym() {
@@ -2663,37 +2016,27 @@ mod tests {
 
     #[test]
     fn embed_board_fonts_sets_the_flag_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let pcb = dir.path().join("layout.kicad_pcb");
         let head = "(kicad_pcb\n\t(version 20250101)\n\t(general\n\t\t(thickness 1.6)\n\t)\n";
+        let embed = |text: String| {
+            let mut text = text;
+            super::embed_board_fonts(&mut text).unwrap();
+            text
+        };
         // Absent: inserted at the end of the board.
-        std::fs::write(&pcb, format!("{head})\n")).unwrap();
-        super::embed_board_fonts(&pcb).unwrap();
-        let written = std::fs::read_to_string(&pcb).unwrap();
-        assert_eq!(written, format!("{head}\t(embedded_fonts yes)\n)\n"));
+        let on = format!("{head}\t(embedded_fonts yes)\n)\n");
+        assert_eq!(embed(format!("{head})\n")), on);
         // Off: flipped in place, nothing else touched.
-        std::fs::write(&pcb, format!("{head}\t(embedded_fonts no)\n)\n")).unwrap();
-        super::embed_board_fonts(&pcb).unwrap();
-        assert_eq!(
-            std::fs::read_to_string(&pcb).unwrap(),
-            format!("{head}\t(embedded_fonts yes)\n)\n")
-        );
+        assert_eq!(embed(format!("{head}\t(embedded_fonts no)\n)\n")), on);
         // On: left alone, byte for byte.
-        let on = format!("{head}\t(embedded_fonts yes)\n   )\n");
-        std::fs::write(&pcb, &on).unwrap();
-        super::embed_board_fonts(&pcb).unwrap();
-        assert_eq!(std::fs::read_to_string(&pcb).unwrap(), on);
+        let spaced = format!("{head}\t(embedded_fonts yes)\n   )\n");
+        assert_eq!(embed(spaced.clone()), spaced);
     }
 
     #[test]
     fn unembedded_faces_are_the_ones_no_embedded_font_answers_to() {
-        let dir = tempfile::tempdir().unwrap();
-        let pcb = dir.path().join("layout.kicad_pcb");
         // Nothing readable is embedded, so every face but KiCad's own is
         // reported once, footprint text included.
-        std::fs::write(
-            &pcb,
-            r#"(kicad_pcb (version 20250101)
+        let board = r#"(kicad_pcb (version 20250101)
   (gr_text "a" (effects (font (face "Arial") (size 1 1))))
   (gr_text "b" (effects (font (face "Inter ExtraBold") (size 1 1))))
   (gr_text "d" (effects (font (face "KiCad Font") (size 1 1))))
@@ -2701,11 +2044,9 @@ mod tests {
   (embedded_files (file (name "part.step") (type model) (data |AA==|)))
   (embedded_fonts yes)
 )
-"#,
-        )
-        .unwrap();
+"#;
         assert_eq!(
-            super::unembedded_faces(&pcb).unwrap(),
+            super::unembedded_faces(board).unwrap(),
             vec!["Arial", "Inter ExtraBold"]
         );
     }
