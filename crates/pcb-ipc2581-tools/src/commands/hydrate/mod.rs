@@ -88,6 +88,10 @@ pub(crate) struct HydrateContext<'a> {
     pub specs: SpecRegistry<'a>,
     #[cfg(feature = "cli")]
     pub avl: AvlState,
+    #[cfg(feature = "cli")]
+    pub replaced_offer_chars: HashSet<usize>,
+    #[cfg(feature = "cli")]
+    pub bom_supplier_refs: HashSet<String>,
     pub history_author: Option<String>,
     pub history_attrs: Vec<(&'static str, String)>,
     pub notes: Vec<String>,
@@ -113,6 +117,10 @@ pub fn hydrate(xml: &str, manifest: &HydrateManifest) -> Result<HydrateResult> {
         specs: SpecRegistry::from_doc(&doc)?,
         #[cfg(feature = "cli")]
         avl: AvlState::from_doc(&doc)?,
+        #[cfg(feature = "cli")]
+        replaced_offer_chars: HashSet::new(),
+        #[cfg(feature = "cli")]
+        bom_supplier_refs: HashSet::new(),
         history_author: None,
         history_attrs: Vec::new(),
         notes: Vec::new(),
@@ -120,25 +128,41 @@ pub fn hydrate(xml: &str, manifest: &HydrateManifest) -> Result<HydrateResult> {
     };
     let mut edits = Vec::new();
 
-    if let Some(prov) = &manifest.provenance {
-        let before = (edits.len(), ctx.header.dirty(&doc));
-        provenance::provenance_edits(&doc, &mut ctx, prov, &mut edits)?;
-        if (edits.len(), ctx.header.dirty(&doc)) != before
+    let mut prov_changed = false;
+    let placeholder_plan = if let Some(prov) = &manifest.provenance {
+        let before = (edits.len(), ctx.header.dirty());
+        let plan = provenance::provenance_edits(&doc, &mut ctx, prov, &mut edits)?;
+        prov_changed = (edits.len(), ctx.header.dirty()) != before
             || ctx.specs.changed
-            || history_attrs_differ(&doc, &ctx.history_attrs)?
-        {
+            || history_attrs_differ(&doc, &ctx.history_attrs)?;
+        if prov_changed {
             ctx.notes.push("Provenance updated".into());
         }
-    }
+        Some(plan)
+    } else {
+        None
+    };
     if let Some(pop) = &manifest.population {
         population::population_edits(&doc, &mut ctx, pop, &mut edits)?;
     }
     #[cfg(feature = "cli")]
-    if let Some(selections) = &manifest.bom {
-        let before = (edits.len(), ctx.header.dirty(&doc));
+    let bom_changed = if let Some(selections) = &manifest.bom {
+        let before = (edits.len(), ctx.header.dirty());
         let count = bom::bom_edits(&doc, &mut ctx, selections, &mut edits)?;
+        Some((count, (edits.len(), ctx.header.dirty()) != before))
+    } else {
+        None
+    };
+    if let Some(plan) = placeholder_plan
+        && provenance::finalize_placeholders(&doc, &mut ctx, plan)?
+        && !prov_changed
+    {
+        ctx.notes.push("Provenance updated".into());
+    }
+    #[cfg(feature = "cli")]
+    if let Some((count, changed)) = bom_changed {
         let avl_changed = ctx.avl.finish(&doc, &mut edits)?;
-        if (edits.len(), ctx.header.dirty(&doc)) != before || avl_changed {
+        if changed || avl_changed {
             ctx.notes
                 .push(format!("BOM selections updated ({count} items)"));
         }
@@ -156,10 +180,7 @@ pub fn hydrate(xml: &str, manifest: &HydrateManifest) -> Result<HydrateResult> {
     }
 
     ctx.specs.finish(&doc, &mut edits);
-    if edits.is_empty()
-        && !ctx.header.dirty(&doc)
-        && !history_attrs_differ(&doc, &ctx.history_attrs)?
-    {
+    if edits.is_empty() && !ctx.header.dirty() && !history_attrs_differ(&doc, &ctx.history_attrs)? {
         return Ok(HydrateResult {
             xml: None,
             notes: ctx.notes,
@@ -337,15 +358,18 @@ fn attr_of<'a>(attrs: &'a [(String, String)], key: &str) -> Option<&'a str> {
         .map(|(_, v)| v.as_str())
 }
 
-fn entry_xml(tag: &str, attrs: &[(String, String)]) -> String {
+fn entry_xml(prefix: &str, tag: &str, attrs: &[(String, String)]) -> String {
     let mut w = XmlWriter::new();
-    w.empty_element_with(tag, attrs.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    w.empty_element_with(
+        &crate::utils::history::prefixed(prefix, tag),
+        attrs.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+    );
     w.into_string()
 }
 
 pub(crate) struct LogisticHeaderState {
     header_node: Option<Node>,
-    entries: [Vec<(Option<Node>, Attrs)>; 3],
+    entries: [Vec<(Option<Node>, Attrs, bool)>; 3],
     deletes: Vec<Node>,
     next_vendor_id: usize,
     #[cfg(feature = "cli")]
@@ -355,7 +379,7 @@ pub(crate) struct LogisticHeaderState {
 impl LogisticHeaderState {
     fn from_doc(doc: &Doc<'_>) -> Result<Self> {
         let header_node = doc.child(doc.root()?, "LogisticHeader");
-        let mut entries: [Vec<(Option<Node>, Attrs)>; 3] = Default::default();
+        let mut entries: [Vec<(Option<Node>, Attrs, bool)>; 3] = Default::default();
         let mut max_vendor = 0usize;
         for child in header_node.into_iter().flat_map(|h| doc.children(h)) {
             let Some(kind) = HEADER_KINDS
@@ -376,6 +400,7 @@ impl LogisticHeaderState {
                 doc.attrs(child)
                     .map(|(k, v)| (k.into(), v.into()))
                     .collect(),
+                false,
             ));
         }
         Ok(Self {
@@ -398,23 +423,26 @@ impl LogisticHeaderState {
             self.next_vendor_id = self.next_vendor_id.max(n + 1);
         }
         let key_attr = HEADER_KINDS[kind].1;
-        if let Some((_, existing)) = self.entries[kind]
+        if let Some((_, existing, modified)) = self.entries[kind]
             .iter_mut()
-            .find(|(_, a)| attr_of(a, key_attr) == Some(key.as_str()))
+            .find(|(_, a, _)| attr_of(a, key_attr) == Some(key.as_str()))
         {
             if let Some(pk) = attr_of(existing, "publicKey") {
                 attrs.push(("publicKey".into(), pk.into()));
             }
-            *existing = attrs;
+            if *existing != attrs {
+                *existing = attrs;
+                *modified = true;
+            }
         } else {
-            self.entries[kind].push((None, attrs));
+            self.entries[kind].push((None, attrs, true));
         }
     }
 
     pub(crate) fn mark_deleted(&mut self, kind: usize, node: Node) {
         if let Some(pos) = self.entries[kind]
             .iter()
-            .position(|(n, _)| *n == Some(node))
+            .position(|(n, _, _)| *n == Some(node))
         {
             self.entries[kind].remove(pos);
             self.deletes.push(node);
@@ -424,7 +452,7 @@ impl LogisticHeaderState {
     pub(crate) fn has_live_person(&self, name: &str) -> bool {
         self.entries[PERSON]
             .iter()
-            .any(|(_, a)| attr_of(a, "name") == Some(name))
+            .any(|(_, a, _)| attr_of(a, "name") == Some(name))
     }
 
     #[cfg(feature = "cli")]
@@ -439,13 +467,14 @@ impl LogisticHeaderState {
                 ("name".into(), name.into()),
                 ("code".into(), "NONE".into()),
             ],
+            true,
         ));
         Ok(id)
     }
 
     #[cfg(feature = "cli")]
     pub(crate) fn get_or_create_enterprise_id(&mut self, name: &str) -> Result<String> {
-        if let Some((_, a)) = self.entries[ENTERPRISE].iter().find(|(_, a)| {
+        if let Some((_, a, _)) = self.entries[ENTERPRISE].iter().find(|(_, a, _)| {
             attr_of(a, "id").is_some_and(|id| !id.starts_with(bom::MANUFACTURER_ENTERPRISE_PREFIX))
                 && attr_of(a, "name").is_some_and(|v| {
                     !v.is_empty() && !matches!(v, "Manufacturer" | "NONE" | "N/A") && v == name
@@ -474,14 +503,15 @@ impl LogisticHeaderState {
         }
         let mut matches = self.entries[ENTERPRISE]
             .iter_mut()
-            .filter(|(_, a)| attr_of(a, "id") == Some(id.as_str()));
-        if let Some((_, a)) = matches.next() {
+            .filter(|(_, a, _)| attr_of(a, "id") == Some(id.as_str()));
+        if let Some((_, a, modified)) = matches.next() {
             if matches.next().is_some() {
                 bail!("Enterprise id={id} is duplicated");
             }
             if attr_of(a, "name") != Some(manufacturer) {
                 a.retain(|(k, _)| k != "name");
                 a.push(("name".into(), manufacturer.into()));
+                *modified = true;
             }
             return Ok(id);
         }
@@ -492,7 +522,7 @@ impl LogisticHeaderState {
         let live = |k: usize| {
             self.entries[k]
                 .iter()
-                .find_map(|(_, a)| attr_of(a, HEADER_KINDS[k].1).filter(|v| !v.is_empty()))
+                .find_map(|(_, a, _)| attr_of(a, HEADER_KINDS[k].1).filter(|v| !v.is_empty()))
                 .map(str::to_string)
         };
         if let Some(name) = live(PERSON) {
@@ -512,37 +542,41 @@ impl LogisticHeaderState {
         Ok("pcb".into())
     }
 
-    fn dirty(&self, doc: &Doc<'_>) -> bool {
+    fn dirty(&self) -> bool {
         !self.deletes.is_empty()
-            || (0..3).any(|k| {
-                self.entries[k].iter().any(|(n, a)| {
-                    n.is_none_or(|node| doc.source(node) != entry_xml(HEADER_KINDS[k].0, a))
-                })
-            })
+            || self
+                .entries
+                .iter()
+                .any(|list| list.iter().any(|(_, _, modified)| *modified))
     }
 
     fn finish(self, doc: &Doc<'_>, edits: &mut Vec<Edit>) {
         let Some(header) = self.header_node else {
             return;
         };
+        let header_prefix = crate::utils::history::tag_prefix(doc.source(header));
         edits.extend(self.deletes.into_iter().map(|n| doc.delete(n)));
         for kind in 0..3 {
             let mut new_xml = String::new();
-            for (node, attrs) in &self.entries[kind] {
-                let xml = entry_xml(HEADER_KINDS[kind].0, attrs);
+            for (node, attrs, modified) in &self.entries[kind] {
                 match node {
-                    Some(n) if doc.source(*n) != xml => edits.push(doc.replace(*n, xml)),
+                    Some(n) if *modified => {
+                        let p = crate::utils::history::tag_prefix(doc.source(*n));
+                        edits.push(doc.replace(*n, entry_xml(p, HEADER_KINDS[kind].0, attrs)));
+                    }
                     Some(_) => {}
-                    None => new_xml.push_str(&xml),
+                    None => {
+                        new_xml.push_str(&entry_xml(header_prefix, HEADER_KINDS[kind].0, attrs))
+                    }
                 }
             }
             if !new_xml.is_empty() {
                 let last_same = self.entries[kind]
                     .iter()
-                    .filter_map(|(n, _)| *n)
+                    .filter_map(|(n, _, _)| *n)
                     .next_back();
                 let next_later = ((kind + 1)..3)
-                    .flat_map(|i| self.entries[i].iter().filter_map(|(n, _)| *n))
+                    .flat_map(|i| self.entries[i].iter().filter_map(|(n, _, _)| *n))
                     .next();
                 edits.push(match (last_same, next_later) {
                     (Some(last), _) => doc.insert_after(last, new_xml),
@@ -598,6 +632,11 @@ impl<'a> SpecRegistry<'a> {
         if !self.added.insert(spec.name.clone()) {
             bail!("Duplicate provenance spec: {}", spec.name);
         }
+        if let Some(&node) = self.existing.get(spec.name.as_str())
+            && spec_matches(doc, node, spec)
+        {
+            return Ok(());
+        }
         let mut w = XmlWriter::new();
         w.start_element("Spec", &[("name", spec.name.as_str())]);
         w.start_element("General", &[("type", "CONFIGURATION")]);
@@ -613,14 +652,11 @@ impl<'a> SpecRegistry<'a> {
         w.end_element("Spec");
         let xml = w.into_string();
         if let Some(&node) = self.existing.get(spec.name.as_str()) {
-            if doc.source(node).lines().map(str::trim).collect::<String>() != xml {
-                edits.push(doc.replace(node, xml));
-                self.changed = true;
-            }
+            edits.push(doc.replace(node, xml));
         } else {
             self.new_xml.push_str(&xml);
-            self.changed = true;
         }
+        self.changed = true;
         Ok(())
     }
 
@@ -643,6 +679,31 @@ impl<'a> SpecRegistry<'a> {
             });
         }
     }
+}
+
+fn spec_matches(doc: &Doc<'_>, node: Node, spec: &ConfigurationSpec) -> bool {
+    let children = doc.children(node);
+    let [general] = children.as_slice() else {
+        return false;
+    };
+    if doc.name(*general) != "General" || doc.attr(*general, "type") != Some("CONFIGURATION") {
+        return false;
+    }
+    let props = doc.children(*general);
+    props.len() == spec.properties.len()
+        && props.iter().zip(&spec.properties).all(|(&p, (k, v))| {
+            doc.name(p) == "Property"
+                && doc.attr(p, "name") == Some(k.as_str())
+                && match v {
+                    PropertyValue::Text(t) => {
+                        doc.attr(p, "text") == Some(t.as_str()) && doc.attr(p, "value").is_none()
+                    }
+                    PropertyValue::Number(n) => {
+                        doc.attr(p, "value") == Some(n.to_string().as_str())
+                            && doc.attr(p, "text").is_none()
+                    }
+                }
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -703,6 +764,18 @@ impl AvlState {
         Ok((avl, interner))
     }
 
+    pub(crate) fn live_enterprise_refs(&self) -> Option<HashSet<String>> {
+        let (avl, interner) = self.loaded.as_ref()?;
+        Some(
+            avl.items
+                .iter()
+                .flat_map(|item| &item.vmpn_list)
+                .flat_map(|vmpn| &vmpn.vendors)
+                .map(|v| interner.resolve(v.enterprise_ref).to_string())
+                .collect(),
+        )
+    }
+
     fn finish(&mut self, doc: &Doc<'_>, edits: &mut Vec<Edit>) -> Result<bool> {
         let Some((avl, interner)) = self.loaded.take() else {
             return Ok(false);
@@ -710,18 +783,13 @@ impl AvlState {
         if self.original.as_ref() == Some(&avl) {
             return Ok(false);
         }
-        edits.push(avl_section_edit(doc, self.node, avl.to_xml(&interner))?);
+        let xml = avl.to_xml(&interner);
+        edits.push(match self.node {
+            Some(node) => doc.replace(node, xml),
+            None => doc.append_inside(doc.root()?, xml),
+        });
         Ok(true)
     }
-}
-
-#[cfg(feature = "cli")]
-pub(crate) fn avl_section_edit(doc: &Doc<'_>, existing: Option<Node>, xml: String) -> Result<Edit> {
-    let root = doc.root()?;
-    Ok(match existing.or_else(|| doc.child(root, "Avl")) {
-        Some(node) => doc.replace(node, xml),
-        None => doc.append_inside(root, xml),
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1007,5 +1075,485 @@ mod tests {
                 .to_string()
                 .contains("schema_version 2")
         );
+    }
+
+    fn hydrate_json(xml: &str, json: serde_json::Value) -> Result<HydrateResult> {
+        let manifest: HydrateManifest = serde_json::from_value(json)?;
+        hydrate(xml, &manifest)
+    }
+
+    #[test]
+    fn population_preserves_unmentioned_and_prefixed_and_rejects_bad_inputs() {
+        let xml = BOARD_XML
+            .replace(
+                r#"<RefDes name="U1" packageRef="QFN" populate="true" layerRef="F.Cu"/>"#,
+                r#"<ipc:RefDes xmlns:ipc="http://webstds.ipc.org/2581" name="U1" packageRef="QFN" populate="1" layerRef="F.Cu"><Tuning value="trim"/></ipc:RefDes>"#,
+            )
+            .replace(
+                r#"<RefDes name="R2" packageRef="R0402" populate="false" layerRef="F.Cu"/>"#,
+                r#"<RefDes name="R2" packageRef="R0402" populate="false" layerRef="F.Cu"/><RefDes name="R3" packageRef="R0402" layerRef="F.Cu"/>"#,
+            );
+
+        // No-op returns None.
+        assert!(
+            hydrate_json(
+                &xml,
+                serde_json::json!({"schema_version": 1, "population": {"dnp": ["R2", "LOGO"], "populate": ["R1", "U1"]}})
+            )
+            .unwrap()
+            .xml
+            .is_none()
+        );
+
+        let edited = hydrate_json(
+            &xml,
+            serde_json::json!({"schema_version": 1, "population": {"dnp": ["U1"], "populate": ["R2"]}}),
+        )
+        .unwrap()
+        .xml
+        .unwrap();
+        assert!(edited.contains(
+            r#"<ipc:RefDes xmlns:ipc="http://webstds.ipc.org/2581" name="U1" packageRef="QFN" populate="false" layerRef="F.Cu">"#
+        ));
+        assert!(edited.contains("</ipc:RefDes>"));
+        assert!(edited.contains(r#"<RefDes name="R3" packageRef="R0402" layerRef="F.Cu"/>"#));
+
+        assert_eq!(
+            hydrate_json(
+                BOARD_XML,
+                serde_json::json!({"schema_version": 1, "population": {"dnp": ["R10", "C2"]}})
+            )
+            .unwrap_err()
+            .to_string(),
+            "Designators not in the BOM: C2, R10"
+        );
+        assert_eq!(
+            hydrate_json(
+                BOARD_XML,
+                serde_json::json!({"schema_version": 1, "population": {"dnp": ["R1"], "populate": ["R1"]}})
+            )
+            .unwrap_err()
+            .to_string(),
+            "Designator R1 is listed as both DNP and populated"
+        );
+    }
+
+    #[test]
+    fn provenance_round_trips_keeps_history_placeholders_and_public_keys() {
+        let prov: serde_json::Value =
+            serde_json::from_str(include_str!("../testdata/provenance.json")).unwrap();
+        let edited = hydrate_json(
+            BOARD_XML,
+            serde_json::json!({"schema_version": 1, "provenance": prov}),
+        )
+        .unwrap()
+        .xml
+        .unwrap();
+        ipc2581::validate(&edited).unwrap();
+        let ipc = ipc2581::Ipc2581::parse(&edited).unwrap();
+        let read = crate::accessors::IpcAccessor::new(&ipc).provenance();
+        assert_eq!(read.content_role_ref, "diode-owner");
+        assert_eq!(read.bom.as_ref().unwrap().assembly, "rover-main");
+        assert_eq!(read.specs.len(), 1);
+        assert!(read.specs[0].properties.contains_key("orderNumber"));
+        assert!(!read.persons.iter().any(|p| p.details.name == "UNKNOWN"));
+
+        // Removing a spec property replaces the spec whole.
+        let mut updated_prov = prov.clone();
+        updated_prov["spec"]["properties"]
+            .as_object_mut()
+            .unwrap()
+            .remove("orderNumber");
+        let rerun = hydrate_json(
+            &edited,
+            serde_json::json!({"schema_version": 1, "provenance": updated_prov}),
+        )
+        .unwrap()
+        .xml
+        .unwrap();
+        ipc2581::validate(&rerun).unwrap();
+        let ipc2 = ipc2581::Ipc2581::parse(&rerun).unwrap();
+        let read2 = crate::accessors::IpcAccessor::new(&ipc2).provenance();
+        assert!(!read2.specs[0].properties.contains_key("orderNumber"));
+
+        // Placeholders referenced by an earlier ChangeRec stay.
+        let with_change = BOARD_XML.replace(
+            "</FileRevision>",
+            "</FileRevision><ChangeRec datetime=\"2026-01-02T00:00:00Z\" personRef=\"UNKNOWN\" application=\"pcb\" change=\"prior\"/>",
+        );
+        let kept = hydrate_json(
+            &with_change,
+            serde_json::json!({"schema_version": 1, "provenance": prov}),
+        )
+        .unwrap()
+        .xml
+        .unwrap();
+        ipc2581::validate(&kept).unwrap();
+        let ipc_kept = ipc2581::Ipc2581::parse(&kept).unwrap();
+        let read_kept = crate::accessors::IpcAccessor::new(&ipc_kept).provenance();
+        assert!(read_kept.roles.iter().any(|r| r.id == "Owner"));
+        assert!(read_kept.enterprises.iter().any(|e| e.id == "UNKNOWN"));
+        assert!(
+            read_kept
+                .persons
+                .iter()
+                .any(|p| p.details.name == "UNKNOWN")
+        );
+
+        // Upserts preserve publicKey and childless HistoryRecord attributes new ChangeRec.
+        let start = BOARD_XML.find("<HistoryRecord").unwrap();
+        let end = BOARD_XML.find("</HistoryRecord>").unwrap() + "</HistoryRecord>".len();
+        let empty_hist = format!(
+            r#"{}<HistoryRecord number="1" origination="2026-01-01T00:00:00Z" software="KiCad EDA" lastChange="2026-01-01T00:00:00Z"/>{}"#,
+            &BOARD_XML[..start],
+            &BOARD_XML[end..]
+        )
+        .replace(
+            r#"<Person name="UNKNOWN" enterpriseRef="UNKNOWN" roleRef="Owner"/>"#,
+            r#"<Person name="Diode" enterpriseRef="UNKNOWN" roleRef="Owner" publicKey="YWJj"/>"#,
+        );
+        let with_pk = hydrate_json(
+            &empty_hist,
+            serde_json::json!({"schema_version": 1, "provenance": prov}),
+        )
+        .unwrap()
+        .xml
+        .unwrap();
+        ipc2581::validate(&with_pk).unwrap();
+        assert!(with_pk.contains(r#"publicKey="YWJj""#));
+        let ipc_pk = ipc2581::Ipc2581::parse(&with_pk).unwrap();
+        assert_eq!(
+            crate::accessors::IpcAccessor::new(&ipc_pk)
+                .provenance()
+                .changes[0]
+                .person_ref,
+            "Diode"
+        );
+
+        // Rejects invalid schema enum and unknown changedBy.
+        let mut bad_role = prov.clone();
+        bad_role["parties"][0]["role"]["roleFunction"] = serde_json::json!("FOUNDER");
+        assert!(
+            hydrate_json(
+                BOARD_XML,
+                serde_json::json!({"schema_version": 1, "provenance": bad_role})
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("roleFunctionType")
+        );
+        let mut bad_author = prov;
+        bad_author["changedBy"] = serde_json::json!("Nobody");
+        assert_eq!(
+            hydrate_json(
+                BOARD_XML,
+                serde_json::json!({"schema_version": 1, "provenance": bad_author})
+            )
+            .unwrap_err()
+            .to_string(),
+            "changedBy names no Person: Nobody"
+        );
+    }
+
+    #[test]
+    fn bom_resolution_validation_escaping_and_namespace_cleanup() {
+        let base_xml = BOARD_XML
+            .replace(
+                r#"<Textual definitionSource="pcb" textualCharacteristicName="Path" textualCharacteristicValue="Power.R1"/>"#,
+                concat!(
+                    r#"<Textual definitionSource="pcb" textualCharacteristicName="Path" textualCharacteristicValue="Power.R1"/>"#,
+                    r#"<Textual definitionSource="urn:diode:ipc2581:offer:v1" textualCharacteristicName="SelectedSupplierLeadTime" textualCharacteristicValue="2w"/>"#,
+                    r#"<Textual definitionSource="urn:diode:ipc2581:part-identity:v1" textualCharacteristicName="FutureIdentityField" textualCharacteristicValue="keep-me"/>"#,
+                    r#"<Textual definitionSource="urn:diode:ipc2581:digikey-avl:v1" textualCharacteristicName="AvlMoistureSensitivity" textualCharacteristicValue="48_HOURS:MPN&lt;&amp;&quot;"/>"#,
+                ),
+            )
+            .replace(
+                r#"<Textual definitionSource="pcb" textualCharacteristicName="Path" textualCharacteristicValue="Power.U1"/>"#,
+                "",
+            )
+            .replace(
+                r#"<AvlVmpn qualified="true" chosen="true">
+        <AvlMpn name="OLD-MPN" rank="1"/>
+        <AvlVendor enterpriseRef="diode-mfr-550e8400-e29b-41d4-a716-446655440000"/>
+      </AvlVmpn>"#,
+                concat!(
+                    r#"<AvlVmpn qualified="true" chosen="true"><AvlMpn name="MPN&lt;&amp;&quot;" rank="1" moistureSensitivity="48_HOURS"/><AvlVendor enterpriseRef="diode-mfr-550e8400-e29b-41d4-a716-446655440000"/></AvlVmpn>"#,
+                    r#"<AvlVmpn qualified="true" chosen="false"><AvlMpn name="MPN&lt;&amp;&quot;" rank="2" moistureSensitivity="48_HOURS"/><AvlVendor enterpriseRef="diode-mfr-550e8400-e29b-41d4-a716-446655440000"/></AvlVmpn>"#,
+                    r#"<AvlVmpn qualified="true" chosen="false"><AvlMpn name="AUTHORED-MPN" rank="3" moistureSensitivity="72_HOURS"/><AvlVendor enterpriseRef="diode-mfr-550e8400-e29b-41d4-a716-446655440000"/></AvlVmpn>"#,
+                ),
+            );
+
+        // Path is authoritative even when RefDes points elsewhere; missing Path falls back to RefDes with warning;
+        // duplicate OEM selections dedupe and union SpecRefs.
+        let res = hydrate_json(
+            &base_xml,
+            serde_json::json!({
+                "schema_version": 1,
+                "provenance": {
+                    "changedBy": "UNKNOWN",
+                    "additionalSpecs": [
+                        {"name": "LOT:A", "properties": {"supplier": "A&B"}},
+                        {"name": "LOT:B", "properties": {"supplier": "C"}}
+                    ]
+                },
+                "bom": [
+                    {
+                        "path": "Power.R1",
+                        "refdes": "U1",
+                        "manufacturerId": "550e8400-e29b-41d4-a716-446655440000",
+                        "manufacturer": "New & <Mfr>",
+                        "mpn": "MPN<&\"",
+                        "distributor": "Digi-Key & Co",
+                        "distributorPartId": "SKU<&\"",
+                        "externalPartLibrary": "Cofactr",
+                        "externalPartLibraryMpn": "LIB-MPN",
+                        "externalPartIdentifier": "cofactr:1",
+                        "mpnAliases": ["ALIAS<&\""],
+                        "digiKey": {
+                            "characteristics": [["SelectedPackaging", "Tape & Reel"]],
+                            "moistureSensitivity": "168_HOURS"
+                        },
+                        "specRefs": ["LOT:A"]
+                    },
+                    {
+                        "path": "kicad::R2",
+                        "refdes": "R2",
+                        "manufacturerId": "550e8400-e29b-41d4-a716-446655440000",
+                        "manufacturer": "New & <Mfr>",
+                        "mpn": "MPN<&\"",
+                        "distributor": "Digi-Key & Co",
+                        "distributorPartId": "SKU<&\"",
+                        "externalPartLibrary": "Cofactr",
+                        "externalPartLibraryMpn": "LIB-MPN",
+                        "externalPartIdentifier": "cofactr:1",
+                        "mpnAliases": ["ALIAS<&\""],
+                        "digiKey": {
+                            "characteristics": [["SelectedPackaging", "Tape & Reel"]],
+                            "moistureSensitivity": "168_HOURS"
+                        },
+                        "specRefs": ["LOT:B"]
+                    }
+                ]
+            }),
+        )
+        .unwrap();
+        assert_eq!(res.warnings.len(), 1);
+        assert!(res.warnings[0].contains("RefDes"));
+        let xml = res.xml.unwrap();
+        ipc2581::validate(&xml).unwrap();
+        assert!(xml.contains("New &amp; &lt;Mfr&gt;"));
+        assert!(xml.contains("MPN&lt;&amp;&quot;"));
+        assert!(xml.contains(r#"<SpecRef id="LOT:A"/>"#));
+        assert!(xml.contains(r#"<SpecRef id="LOT:B"/>"#));
+        assert!(xml.contains("FutureIdentityField"));
+        assert!(xml.contains("SelectedSupplierLeadTime"));
+        assert!(!xml.contains(bom::DIGIKEY_AVL_DEFINITION_SOURCE));
+
+        // Legacy digikey-avl migration cleared rank="1" (and wrote 168_HOURS) while leaving duplicate rank="2" alone.
+        let doc = Doc::parse(&xml).unwrap();
+        let rank2 = doc
+            .find_all("AvlMpn")
+            .into_iter()
+            .find(|&n| doc.attr(n, "rank") == Some("2"))
+            .unwrap();
+        assert_eq!(doc.attr(rank2, "moistureSensitivity"), Some("48_HOURS"));
+
+        // Clearing optional metadata removes Diode-owned fields while preserving authored/unrelated fields.
+        let cleared = hydrate_json(
+            &xml,
+            serde_json::json!({
+                "schema_version": 1,
+                "bom": [{
+                    "path": "Power.R1",
+                    "manufacturerId": "550e8400-e29b-41d4-a716-446655440000",
+                    "manufacturer": "New & <Mfr>",
+                    "mpn": "MPN<&\""
+                }]
+            }),
+        )
+        .unwrap()
+        .xml
+        .unwrap();
+        ipc2581::validate(&cleared).unwrap();
+        assert!(!cleared.contains(bom::DIGIKEY_DEFINITION_SOURCE));
+        assert!(!cleared.contains(bom::DIGIKEY_FLOOR_LIFE_PREFIX));
+        assert!(cleared.contains("FutureIdentityField"));
+        assert!(cleared.contains("SelectedSupplierLeadTime"));
+        assert!(cleared.contains(r#"name="AUTHORED-MPN" rank="3" moistureSensitivity="72_HOURS""#));
+
+        // Existing `other` on AvlMpn is never overwritten by floor-life ownership.
+        let with_other = base_xml.replace(
+            r#"<AvlMpn name="MPN&lt;&amp;&quot;" rank="1" moistureSensitivity="48_HOURS"/>"#,
+            r#"<AvlMpn name="MPN&lt;&amp;&quot;" rank="1" other="inspection note"/>"#,
+        );
+        let kept_other = hydrate_json(
+            &with_other,
+            serde_json::json!({
+                "schema_version": 1,
+                "bom": [{
+                    "path": "Power.R1",
+                    "manufacturerId": "550e8400-e29b-41d4-a716-446655440000",
+                    "manufacturer": "New & <Mfr>",
+                    "mpn": "MPN<&\"",
+                    "digiKey": {"characteristics": [], "moistureSensitivity": "168_HOURS"}
+                }]
+            }),
+        )
+        .unwrap()
+        .xml
+        .unwrap();
+        assert!(kept_other.contains(r#"other="inspection note""#));
+        assert!(!kept_other.contains(r#"moistureSensitivity="168_HOURS""#));
+
+        // Missing <Avl> is created when needed.
+        let no_avl = BOARD_XML[..BOARD_XML.find("<Avl ").unwrap()].to_string() + "</IPC-2581>";
+        let added_avl = hydrate_json(
+            &no_avl,
+            serde_json::json!({
+                "schema_version": 1,
+                "bom": [{
+                    "path": "Power.R1",
+                    "manufacturerId": "550e8400-e29b-41d4-a716-446655440000",
+                    "manufacturer": "Yageo",
+                    "mpn": "RC0402"
+                }]
+            }),
+        )
+        .unwrap()
+        .xml
+        .unwrap();
+        assert!(added_avl.contains("<Avl name=\"BOM_Selections\">"));
+
+        // Validation failures: ambiguous fallback RefDes, conflicting OEM metadata, bad SpecRef, bad fields.
+        let ambig = BOARD_XML.replace(
+            r#"<RefDes name="U1""#,
+            r#"<RefDes name="R2" packageRef="R0402" populate="true" layerRef="F.Cu"/><RefDes name="U1""#,
+        );
+        assert!(
+            hydrate_json(
+                &ambig,
+                serde_json::json!({
+                    "schema_version": 1,
+                    "bom": [{"path": "missing", "refdes": "R2", "manufacturerId": "550e8400-e29b-41d4-a716-446655440000", "manufacturer": "Y", "mpn": "M"}]
+                })
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("ambiguous")
+        );
+        for bad_bom in [
+            serde_json::json!([{"path":"Power.R1","manufacturerId":"550e8400-e29b-41d4-a716-446655440000","manufacturer":"Y","mpn":"M","distributor":"DK"}]),
+            serde_json::json!([{"path":"Power.R1","manufacturerId":"550e8400-e29b-41d4-a716-446655440000","manufacturer":"Y","mpn":"M","externalPartIdentifier":"id"}]),
+            serde_json::json!([{"path":"Power.R1","manufacturerId":"550e8400-e29b-41d4-a716-446655440000","manufacturer":"Y","mpn":"M","mpnAliases":["m"]}]),
+            serde_json::json!([{"path":"Power.R1","manufacturerId":"550e8400-e29b-41d4-a716-446655440000","manufacturer":"Y","mpn":"M","mpnAliases":["A","a"]}]),
+            serde_json::json!([{"path":"Power.R1","manufacturerId":"550e8400-e29b-41d4-a716-446655440000","manufacturer":"Y","mpn":"M","specRefs":["LOT:ACME:123"]}]),
+            serde_json::json!([
+                {"path":"Power.R1","manufacturerId":"550e8400-e29b-41d4-a716-446655440000","manufacturer":"Y","mpn":"M1"},
+                {"path":"kicad::R2","refdes":"R2","manufacturerId":"550e8400-e29b-41d4-a716-446655440000","manufacturer":"Y","mpn":"M2"}
+            ]),
+        ] {
+            assert!(
+                hydrate_json(
+                    BOARD_XML,
+                    serde_json::json!({"schema_version": 1, "bom": bad_bom})
+                )
+                .is_err(),
+                "should reject {bad_bom}"
+            );
+        }
+    }
+
+    #[test]
+    fn prefixed_xml_multiline_spec_and_combined_placeholder_cleanup() {
+        // 1. Empty manifest on prefixed LogisticHeader is a no-op (keeps prefixes).
+        let prefixed_header = BOARD_XML
+            .replace(
+                r#"xmlns="http://webstds.ipc.org/2581""#,
+                r#"xmlns="http://webstds.ipc.org/2581" xmlns:ipc="http://webstds.ipc.org/2581""#,
+            )
+            .replace("<LogisticHeader>", r#"<ipc:LogisticHeader xmlns="">"#)
+            .replace("</LogisticHeader>", "</ipc:LogisticHeader>")
+            .replace("<Role ", "<ipc:Role ")
+            .replace("<Enterprise ", "<ipc:Enterprise ")
+            .replace("<Person ", "<ipc:Person ");
+        assert!(
+            hydrate(&prefixed_header, &HydrateManifest::empty())
+                .unwrap()
+                .xml
+                .is_none()
+        );
+
+        // 2. Models-only hydrate on fully prefixed IPC-2581 keeps <ipc:HistoryRecord> valid.
+        let dir = tempfile::tempdir().unwrap();
+        let pcb_path = dir.path().join("board.kicad_pcb");
+        std::fs::write(&pcb_path, sample_kicad_pcb()).unwrap();
+        let prefixed = BOARD_XML
+            .replace(
+                r#"xmlns="http://webstds.ipc.org/2581""#,
+                r#"xmlns:ipc="http://webstds.ipc.org/2581""#,
+            )
+            .replace('<', "<ipc:")
+            .replace("<ipc:/", "</ipc:")
+            .replace("<ipc:?", "<?");
+        let models_only = hydrate_json(
+            &prefixed,
+            serde_json::json!({"schema_version": 1, "models": {"board": pcb_path}}),
+        )
+        .unwrap()
+        .xml
+        .unwrap();
+        ipc2581::validate(&models_only).unwrap();
+        assert!(models_only.contains("<ipc:ChangeRec "));
+
+        // 3. Spec with multiline/indented attribute value is detected as changed.
+        let multiline_spec = BOARD_XML.replace(
+            r#"<CadHeader units="MILLIMETER"/>"#,
+            "<CadHeader units=\"MILLIMETER\"><Spec name=\"LOT:A\"><General type=\"CONFIGURATION\"><Property name=\"supplier\" text=\"Digi-\n    Key\"/></General></Spec></CadHeader>",
+        );
+        let fixed_spec = hydrate_json(
+            &multiline_spec,
+            serde_json::json!({
+                "schema_version": 1,
+                "provenance": {
+                    "changedBy": "UNKNOWN",
+                    "additionalSpecs": [{"name": "LOT:A", "properties": {"supplier": "Digi-Key"}}]
+                }
+            }),
+        )
+        .unwrap()
+        .xml
+        .expect("multiline spec value must update");
+        assert!(fixed_spec.contains(r#"<Property name="supplier" text="Digi-Key"/>"#));
+
+        // 4. Combined provenance + BOM removing last UNKNOWN supplier ref cleans UNKNOWN in one pass.
+        let with_unknown_supplier = BOARD_XML.replace(
+            r#"<Textual definitionSource="pcb" textualCharacteristicName="Path" textualCharacteristicValue="Power.R1"/>"#,
+            concat!(
+                r#"<Textual definitionSource="pcb" textualCharacteristicName="Path" textualCharacteristicValue="Power.R1"/>"#,
+                r#"<Textual definitionSource="urn:diode:ipc2581:offer:v1" textualCharacteristicName="SelectedSupplierEnterpriseRef" textualCharacteristicValue="UNKNOWN"/>"#,
+            ),
+        );
+        let prov: serde_json::Value =
+            serde_json::from_str(include_str!("../testdata/provenance.json")).unwrap();
+        let combined_manifest: HydrateManifest = serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "provenance": prov,
+            "bom": [{
+                "path": "Power.R1",
+                "manufacturerId": "550e8400-e29b-41d4-a716-446655440000",
+                "manufacturer": "Yageo",
+                "mpn": "RC0402",
+                "distributor": "Digi-Key",
+                "distributorPartId": "311-10K"
+            }]
+        }))
+        .unwrap();
+        let once = hydrate(&with_unknown_supplier, &combined_manifest)
+            .unwrap()
+            .xml
+            .unwrap();
+        ipc2581::validate(&once).unwrap();
+        assert!(!once.contains(r#"id="UNKNOWN""#));
+        assert!(hydrate(&once, &combined_manifest).unwrap().xml.is_none());
     }
 }

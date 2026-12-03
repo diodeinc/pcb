@@ -1,5 +1,7 @@
 //! Provenance section of [`super::hydrate`].
 
+use std::collections::HashSet;
+
 use anyhow::{Context as _, Result, bail};
 use ipc2581::edit::{Doc, Edit, Node};
 use serde::Deserialize;
@@ -34,12 +36,19 @@ pub struct Party {
     pub persons: Vec<PersonDetails>,
 }
 
-pub(crate) fn provenance_edits(
+pub(crate) struct PlaceholderCleanup<'a> {
+    header: Node,
+    entries: Vec<(usize, Attrs)>,
+    content_role_replaced: bool,
+    changed_by: &'a str,
+}
+
+pub(crate) fn provenance_edits<'a>(
     doc: &Doc<'_>,
     ctx: &mut HydrateContext<'_>,
-    input: &ProvenanceInput,
+    input: &'a ProvenanceInput,
     edits: &mut Vec<Edit>,
-) -> Result<()> {
+) -> Result<PlaceholderCleanup<'a>> {
     let entries = header_entries(input)?;
     for party in &input.parties {
         for (attr, simple_type, value) in [
@@ -83,14 +92,8 @@ pub(crate) fn provenance_edits(
         _ => bail!("More than one OWNER role: {}", owners.join(", ")),
     };
 
-    for (kind, node) in unreferenced_placeholders(doc, header, &entries, owner.is_some()) {
-        ctx.header.mark_deleted(kind, node);
-    }
-    for (kind, attrs) in entries {
-        ctx.header.upsert(kind, attrs);
-    }
-    if !ctx.header.has_live_person(&input.changed_by) {
-        bail!("changedBy names no Person: {}", input.changed_by);
+    for (kind, attrs) in &entries {
+        ctx.header.upsert(*kind, attrs.clone());
     }
 
     if let Some(owner) = owner
@@ -134,7 +137,30 @@ pub(crate) fn provenance_edits(
     for spec in input.spec.iter().chain(&input.additional_specs) {
         ctx.specs.upsert(doc, spec, edits)?;
     }
-    Ok(())
+    Ok(PlaceholderCleanup {
+        header,
+        entries,
+        content_role_replaced: owner.is_some(),
+        changed_by: &input.changed_by,
+    })
+}
+
+/// Remove unreferenced KiCad placeholders after all sections (including BOM)
+/// have recorded their enterprise references, then verify `changedBy` survives.
+pub(crate) fn finalize_placeholders(
+    doc: &Doc<'_>,
+    ctx: &mut HydrateContext<'_>,
+    plan: PlaceholderCleanup<'_>,
+) -> Result<bool> {
+    let mut removed_any = false;
+    for (kind, node) in unreferenced_placeholders(doc, ctx, &plan) {
+        ctx.header.mark_deleted(kind, node);
+        removed_any = true;
+    }
+    if !ctx.header.has_live_person(plan.changed_by) {
+        bail!("changedBy names no Person: {}", plan.changed_by);
+    }
+    Ok(removed_any)
 }
 
 fn header_entries(input: &ProvenanceInput) -> Result<Vec<(usize, Attrs)>> {
@@ -222,12 +248,11 @@ fn is_upserted(doc: &Doc<'_>, node: Node, entries: &[(usize, Attrs)]) -> bool {
 /// is applied. Walks only metadata sections, skipping `<CadData>`.
 fn unreferenced_placeholders(
     doc: &Doc<'_>,
-    header: Node,
-    entries: &[(usize, Attrs)],
-    content_role_replaced: bool,
+    ctx: &HydrateContext<'_>,
+    plan: &PlaceholderCleanup<'_>,
 ) -> Vec<(usize, Node)> {
     let mut removed: Vec<(usize, Node)> = doc
-        .children(header)
+        .children(plan.header)
         .into_iter()
         .filter_map(|node| {
             let kind = HEADER_KINDS
@@ -235,8 +260,8 @@ fn unreferenced_placeholders(
                 .position(|(t, _, _)| *t == doc.name(node))?;
             let (_, key, placeholder) = HEADER_KINDS[kind];
             (doc.attr(node, key) == Some(placeholder)
-                && entries.iter().any(|(k, _)| *k == kind)
-                && !is_upserted(doc, node, entries))
+                && plan.entries.iter().any(|(k, _)| *k == kind)
+                && !is_upserted(doc, node, &plan.entries))
             .then_some((kind, node))
         })
         .collect();
@@ -244,21 +269,47 @@ fn unreferenced_placeholders(
         return removed;
     }
 
+    #[cfg(feature = "cli")]
+    let avl_live_refs = ctx.avl.live_enterprise_refs();
+    #[cfg(not(feature = "cli"))]
+    let avl_live_refs: Option<HashSet<String>> = None;
+
+    let mut fixed_enterprise_refs: HashSet<String> = HashSet::new();
+    #[cfg(feature = "cli")]
+    fixed_enterprise_refs.extend(ctx.bom_supplier_refs.iter().cloned());
+    if let Some(avl_refs) = &avl_live_refs {
+        fixed_enterprise_refs.extend(avl_refs.iter().cloned());
+    }
+
     let Ok(root) = doc.root() else { return removed };
-    let mut stack: Vec<Node> = doc
+    let mut stack: Vec<(Option<Node>, Node)> = doc
         .children(root)
         .into_iter()
         .filter_map(|c| {
             if doc.name(c) == "Ecad" {
-                doc.child(c, "CadHeader")
+                doc.child(c, "CadHeader").map(|h| (Some(c), h))
+            } else if doc.name(c) == "Avl" && avl_live_refs.is_some() {
+                None
             } else {
-                Some(c)
+                Some((Some(root), c))
             }
         })
         .collect();
     let mut refs: Vec<(Node, usize, &str)> = Vec::new();
-    while let Some(node) = stack.pop() {
-        stack.extend(doc.children(node));
+    while let Some((parent, node)) = stack.pop() {
+        for child in doc.children(node) {
+            stack.push((Some(node), child));
+        }
+        #[cfg(feature = "cli")]
+        if doc.name(node) == "Textual"
+            && parent.is_some_and(|p| ctx.replaced_offer_chars.contains(&doc.span(p).start))
+            && doc.attr(node, "definitionSource") == Some(super::bom::OFFER_DEFINITION_SOURCE)
+            && doc.attr(node, "textualCharacteristicName")
+                == Some(super::bom::SUPPLIER_ENTERPRISE_REF)
+        {
+            continue;
+        }
+        let _ = parent;
         for &(from, target_kind, attr) in &[
             ("Person", ROLE, "roleRef"),
             ("Person", ENTERPRISE, "enterpriseRef"),
@@ -269,8 +320,8 @@ fn unreferenced_placeholders(
             ("Textual", ENTERPRISE, "textualCharacteristicValue"),
         ] {
             if doc.name(node) == from
-                && !(from == "Content" && content_role_replaced)
-                && !(from == "Person" && is_upserted(doc, node, entries))
+                && !(from == "Content" && plan.content_role_replaced)
+                && !(from == "Person" && is_upserted(doc, node, &plan.entries))
                 && (from != "Textual"
                     || doc
                         .attr(node, "textualCharacteristicName")
@@ -288,9 +339,12 @@ fn unreferenced_placeholders(
             .copied()
             .filter(|&(kind, placeholder)| {
                 let id = doc.attr(placeholder, HEADER_KINDS[kind].1);
-                !refs.iter().any(|&(from, tk, val)| {
-                    tk == kind && Some(val) == id && !removed.iter().any(|&(_, n)| n == from)
-                })
+                let pinned_by_post_bom =
+                    kind == ENTERPRISE && id.is_some_and(|id| fixed_enterprise_refs.contains(id));
+                !pinned_by_post_bom
+                    && !refs.iter().any(|&(from, tk, val)| {
+                        tk == kind && Some(val) == id && !removed.iter().any(|&(_, n)| n == from)
+                    })
             })
             .collect();
         if next.len() == removed.len() {

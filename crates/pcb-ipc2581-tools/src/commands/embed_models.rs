@@ -22,7 +22,6 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::Read as _;
-use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
@@ -32,8 +31,6 @@ use pcb_step::{Board, FootprintModel, ModelFormat, ModelResolver};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-
-use crate::utils::file as file_utils;
 
 /// Prefix shared by embedded model payload attributes on `<Step>` and model
 /// placement reference attributes on `<Component>`.
@@ -68,20 +65,6 @@ pub struct ExtractedModels {
     /// Raw STEP bytes keyed by lowercase hex SHA-256.
     pub models: BTreeMap<String, Vec<u8>>,
     /// Model placements per component reference designator.
-    pub components: BTreeMap<String, Vec<ComponentModelRef>>,
-}
-
-/// One extracted STEP file entry recorded in `manifest.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ExtractedModelEntry {
-    pub file: String,
-    pub bytes: usize,
-}
-
-/// Manifest written alongside unpacked `<sha256>.step` files by `pcb ipc extract-models`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ExtractedManifest {
-    pub models: BTreeMap<String, ExtractedModelEntry>,
     pub components: BTreeMap<String, Vec<ComponentModelRef>>,
 }
 
@@ -670,108 +653,6 @@ fn leading_indent(source: &str, at: usize) -> Option<&str> {
         .then_some(indent)
 }
 
-/// CLI entrypoint for `pcb ipc embed-models`.
-pub fn execute(
-    ipc_file: &Path,
-    board_file: &Path,
-    output: &Path,
-    resolver: &ModelResolver,
-) -> Result<()> {
-    let ipc_xml = file_utils::load_ipc_file(ipc_file)?;
-    let kicad_pcb = std::fs::read(board_file)
-        .with_context(|| format!("Failed to read KiCad board: {}", board_file.display()))?;
-
-    let result = embed_models(&ipc_xml, &kicad_pcb, resolver)?;
-    for warning in &result.warnings {
-        eprintln!("warning: {warning}");
-    }
-
-    let dest = if output.as_os_str() == "-" {
-        pcb_ui::write_stdout(|stdout| stdout.write_all(result.xml.as_bytes()))?;
-        "stdout".to_string()
-    } else {
-        file_utils::save_ipc_file(output, &result.xml)?;
-        output.display().to_string()
-    };
-    eprintln!(
-        "✓ Embedded {} STEP model(s) across {} component(s) in {dest} ({} -> {} bytes zstd)",
-        result.unique_models,
-        result.matched_components,
-        result.total_raw_bytes,
-        result.total_zstd_bytes,
-    );
-    Ok(())
-}
-
-/// CLI entrypoint for `pcb ipc extract-models`.
-pub fn execute_extract(ipc_file: &Path, output_dir: &Path) -> Result<()> {
-    let ipc_xml = file_utils::load_ipc_file(ipc_file)?;
-    let extracted = extract_embedded_models(&ipc_xml)?;
-
-    for (ref_des, refs) in &extracted.components {
-        for r in refs {
-            if !extracted.models.contains_key(&r.sha256) {
-                eprintln!(
-                    "warning: component {ref_des} references missing embedded model {}",
-                    r.sha256
-                );
-            }
-        }
-    }
-
-    std::fs::create_dir_all(output_dir).with_context(|| {
-        format!(
-            "Failed to create output directory: {}",
-            output_dir.display()
-        )
-    })?;
-    extracted
-        .models
-        .par_iter()
-        .try_for_each(|(sha256, bytes)| {
-            let path = output_dir.join(format!("{sha256}.step"));
-            std::fs::write(&path, bytes)
-                .with_context(|| format!("Failed to write STEP model: {}", path.display()))
-        })?;
-
-    let manifest = ExtractedManifest {
-        models: extracted
-            .models
-            .iter()
-            .map(|(sha256, bytes)| {
-                (
-                    sha256.clone(),
-                    ExtractedModelEntry {
-                        file: format!("{sha256}.step"),
-                        bytes: bytes.len(),
-                    },
-                )
-            })
-            .collect(),
-        components: extracted.components,
-    };
-    let manifest_path = output_dir.join("manifest.json");
-    let mut json =
-        serde_json::to_string_pretty(&manifest).context("Failed to serialize model manifest")?;
-    json.push('\n');
-    std::fs::write(&manifest_path, json).with_context(|| {
-        format!(
-            "Failed to write model manifest: {}",
-            manifest_path.display()
-        )
-    })?;
-
-    let total_bytes: usize = manifest.models.values().map(|m| m.bytes).sum();
-    eprintln!(
-        "✓ Extracted {} STEP model(s) ({} bytes) across {} component(s) to {}",
-        manifest.models.len(),
-        total_bytes,
-        manifest.components.len(),
-        output_dir.display(),
-    );
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1025,40 +906,6 @@ mod tests {
         let sha_a = sha(SAMPLE_STEP_A);
         assert_eq!(extracted.models[&sha_a], SAMPLE_STEP_A);
         assert_eq!(extracted.components["R1"][0].sha256, sha_a);
-    }
-
-    #[test]
-    fn extract_models_writes_step_files_and_manifest() {
-        let dir = tempfile::tempdir().unwrap();
-        let (pcb_path, ipc_in, ipc_out, out_dir) = (
-            dir.path().join("board.kicad_pcb"),
-            dir.path().join("in.xml"),
-            dir.path().join("embedded.xml"),
-            dir.path().join("unpacked"),
-        );
-        std::fs::write(&pcb_path, sample_kicad_pcb()).unwrap();
-        std::fs::write(&ipc_in, SAMPLE_IPC).unwrap();
-
-        execute(&ipc_in, &pcb_path, &ipc_out, &ModelResolver::default()).unwrap();
-        execute_extract(&ipc_out, &out_dir).unwrap();
-
-        let (sha_a, sha_b) = (sha(SAMPLE_STEP_A), sha(SAMPLE_STEP_B));
-        assert_eq!(
-            std::fs::read(out_dir.join(format!("{sha_a}.step"))).unwrap(),
-            SAMPLE_STEP_A
-        );
-        assert_eq!(
-            std::fs::read(out_dir.join(format!("{sha_b}.step"))).unwrap(),
-            SAMPLE_STEP_B
-        );
-
-        let manifest: ExtractedManifest =
-            serde_json::from_slice(&std::fs::read(out_dir.join("manifest.json")).unwrap()).unwrap();
-        let expected =
-            extract_embedded_models(&std::fs::read_to_string(&ipc_out).unwrap()).unwrap();
-        assert_eq!(manifest.models[&sha_a].bytes, SAMPLE_STEP_A.len());
-        assert_eq!(manifest.models[&sha_b].file, format!("{sha_b}.step"));
-        assert_eq!(manifest.components, expected.components);
     }
 
     #[test]

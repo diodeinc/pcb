@@ -27,13 +27,19 @@ const AVL_MOISTURE_SENSITIVITY: &str = "AvlMoistureSensitivity";
 pub(crate) const DIGIKEY_FLOOR_LIFE_PREFIX: &str = "urn:diode:ipc2581:digikey-floor-life:v1:";
 
 const BOM_NAMESPACES: &[(&str, Option<&[&str]>)] = &[
-    (OFFER_DEFINITION_SOURCE, None),
+    (
+        OFFER_DEFINITION_SOURCE,
+        Some(&[SUPPLIER_ENTERPRISE_REF, SUPPLIER_PART_NUMBER]),
+    ),
     (
         PART_IDENTITY_DEFINITION_SOURCE,
         Some(&[EXTERNAL_PART_IDENTIFIER, MANUFACTURER_PART_NUMBER_ALIAS]),
     ),
     (DIGIKEY_DEFINITION_SOURCE, None),
-    (DIGIKEY_AVL_DEFINITION_SOURCE, None),
+    (
+        DIGIKEY_AVL_DEFINITION_SOURCE,
+        Some(&[AVL_MOISTURE_SENSITIVITY]),
+    ),
 ];
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -81,20 +87,13 @@ impl BomSelection {
 }
 
 #[derive(Debug)]
-pub(crate) struct ResolvedSelection<'a> {
-    pub selection: &'a BomSelection,
-    pub spec_refs: BTreeSet<&'a str>,
-    pub oem_design_number: String,
-    pub item: Node,
-    pub used_refdes_fallback: bool,
+struct ResolvedSelection<'a> {
+    selection: &'a BomSelection,
+    spec_refs: BTreeSet<&'a str>,
+    oem_design_number: String,
+    item: Node,
+    used_refdes_fallback: bool,
     previous_digikey_floor_life: Option<(String, String)>,
-}
-
-pub(crate) fn parse_selections(content: &str) -> Result<Vec<BomSelection>> {
-    let selections: Vec<BomSelection> =
-        serde_json::from_str(content).context("Parse selections JSON")?;
-    validate_selections(&selections)?;
-    Ok(selections)
 }
 
 fn check_text(name: &str, value: &str) -> Result<()> {
@@ -232,7 +231,9 @@ pub(crate) fn bom_edits(
         if let Some((ent, sku)) = &supplier {
             desired.push((OFFER_DEFINITION_SOURCE, SUPPLIER_ENTERPRISE_REF, ent));
             desired.push((OFFER_DEFINITION_SOURCE, SUPPLIER_PART_NUMBER, *sku));
+            ctx.bom_supplier_refs.insert(ent.clone());
         }
+        ctx.replaced_offer_chars.insert(doc.span(chars).start);
         if let Some(id) = &s.external_part_identifier {
             desired.push((
                 PART_IDENTITY_DEFINITION_SOURCE,
@@ -260,7 +261,7 @@ pub(crate) fn bom_edits(
     Ok(resolved.len())
 }
 
-pub(crate) fn resolve_selections<'a>(
+fn resolve_selections<'a>(
     doc: &Doc<'_>,
     selections: &'a [BomSelection],
 ) -> Result<Vec<ResolvedSelection<'a>>> {
