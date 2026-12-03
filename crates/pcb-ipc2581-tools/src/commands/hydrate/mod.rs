@@ -522,11 +522,10 @@ impl LogisticHeaderState {
 
     #[cfg(feature = "cli")]
     pub(crate) fn supplier_enterprise_id(&mut self, name: &str) -> String {
-        if let Some((_, a, _)) = self.entries[ENTERPRISE].iter().find(|(node, a, _)| {
+        if let Some((_, a, _)) = self.entries[ENTERPRISE].iter().find(|(_, a, _)| {
             a.get("id").is_some_and(|id| {
                 !id.starts_with(bom::MANUFACTURER_ENTERPRISE_PREFIX)
-                    && (node.is_none()
-                        || id.starts_with("VENDOR_")
+                    && (id.starts_with("VENDOR_")
                         || !matches!(name, "" | "Manufacturer" | "NONE" | "N/A"))
             }) && a.get("name").map(String::as_str) == Some(name)
         }) {
@@ -1474,22 +1473,49 @@ mod tests {
                 .is_none()
         );
 
-        // 3d. Placeholder distributor names ("NONE") deduplicate and stay idempotent across reruns.
+        // 3d. Placeholder distributor names ("NONE"/"Manufacturer") deduplicate and stay idempotent
+        // even alongside a non-VENDOR provenance enterprise with the same placeholder name.
         let placeholder_dist = serde_json::json!({
             "schema_version": 1,
+            "provenance": {
+                "changedBy": "UNKNOWN",
+                "parties": [{
+                    "role": {"id": "ROLE_MFR", "roleFunction": "BUYER"},
+                    "enterprise": {"id": "MFR", "name": "Manufacturer", "code": "MFR"}
+                }]
+            },
             "bom": [
-                {"path": "Power.R1", "manufacturerId": "550e8400-e29b-41d4-a716-446655440000", "manufacturer": "Yageo", "mpn": "RC0402", "distributor": "NONE", "distributorPartId": "S1"},
-                {"path": "Power.U1", "manufacturerId": "550e8400-e29b-41d4-a716-446655440000", "manufacturer": "Yageo", "mpn": "CC0402", "distributor": "NONE", "distributorPartId": "S2"}
+                {"path": "Power.R1", "manufacturerId": "550e8400-e29b-41d4-a716-446655440000", "manufacturer": "Yageo", "mpn": "RC0402", "distributor": "Manufacturer", "distributorPartId": "S1"},
+                {"path": "Power.U1", "manufacturerId": "550e8400-e29b-41d4-a716-446655440000", "manufacturer": "Yageo", "mpn": "CC0402", "distributor": "Manufacturer", "distributorPartId": "S2"}
             ]
         });
         let dist_once = hydrate_json(BOARD_XML, placeholder_dist.clone())
             .unwrap()
             .xml
             .unwrap();
-        assert_eq!(dist_once.matches(r#"name="NONE""#).count(), 1);
+        ipc2581::validate(&dist_once).unwrap();
         let dist_twice = hydrate_json(&dist_once, placeholder_dist).unwrap();
         assert!(dist_twice.xml.is_none());
         assert!(dist_twice.notes.is_empty());
+
+        // 3e. Rewriting an existing <Avl> that declares its own local namespace prefix preserves it.
+        let (before_avl, avl_tail) = BOARD_XML.split_once("  <Avl name=\"avl\">").unwrap();
+        let (_, after_avl) = avl_tail.split_once("</Avl>").unwrap();
+        let local_avl_ns = format!(
+            "{before_avl}  <a:Avl xmlns:a=\"http://webstds.ipc.org/2581\" name=\"avl\"><a:AvlHeader title=\"parts\" source=\"pcb\" author=\"pcb\" datetime=\"2026-01-01T00:00:00Z\" version=\"1\"/><a:AvlItem OEMDesignNumber=\"part-r\"><a:AvlVmpn chosen=\"true\"><a:AvlMpn name=\"OLD-MPN\"/><a:AvlVendor enterpriseRef=\"diode-mfr-550e8400-e29b-41d4-a716-446655440000\"/></a:AvlVmpn></a:AvlItem></a:Avl>{after_avl}"
+        );
+        let edited_avl = hydrate_json(
+            &local_avl_ns,
+            serde_json::json!({
+                "schema_version": 1,
+                "bom": [{"path": "Power.R1", "manufacturerId": "550e8400-e29b-41d4-a716-446655440000", "manufacturer": "Yageo", "mpn": "RC0402"}]
+            }),
+        )
+        .unwrap()
+        .xml
+        .unwrap();
+        ipc2581::validate(&edited_avl).unwrap();
+        assert!(edited_avl.contains(r#"<a:Avl xmlns:a="http://webstds.ipc.org/2581" name="avl">"#));
 
         // 4. Combined provenance + BOM removing last UNKNOWN supplier ref cleans UNKNOWN in one pass.
         let with_unknown_supplier = BOARD_XML.replace(

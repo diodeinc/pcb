@@ -22,23 +22,41 @@ pub struct Avl {
 impl Avl {
     /// Serialize to an XML fragment (compact; callers reformat the document).
     pub fn to_xml(&self, interner: &Interner) -> String {
-        self.to_xml_with_prefix(interner, "")
+        self.to_xml_with_prefix(interner, "", &[])
     }
 
-    /// Serialize to an XML fragment using `prefix` (or unprefixed when empty).
-    pub fn to_xml_with_prefix(&self, interner: &Interner, prefix: &str) -> String {
+    /// Serialize to an XML fragment using `prefix` (or unprefixed when empty)
+    /// and optional namespace declarations on the opening `<Avl>` element.
+    pub fn to_xml_with_prefix(
+        &self,
+        interner: &Interner,
+        prefix: &str,
+        xmlns: &[(&str, &str)],
+    ) -> String {
         let mut writer = XmlWriter::new();
-        self.write_with_prefix(&mut writer, interner, prefix);
+        self.write_with_prefix(&mut writer, interner, prefix, xmlns);
         writer.into_string()
     }
 
     pub fn write(&self, writer: &mut XmlWriter, interner: &Interner) {
-        self.write_with_prefix(writer, interner, "");
+        self.write_with_prefix(writer, interner, "", &[]);
     }
 
-    pub fn write_with_prefix(&self, writer: &mut XmlWriter, interner: &Interner, prefix: &str) {
+    pub fn write_with_prefix(
+        &self,
+        writer: &mut XmlWriter,
+        interner: &Interner,
+        prefix: &str,
+        xmlns: &[(&str, &str)],
+    ) {
         let tag = qname(prefix, "Avl");
-        writer.start_element(&tag, &[("name", interner.resolve(self.name))]);
+        writer.start_element_with(
+            &tag,
+            xmlns
+                .iter()
+                .copied()
+                .chain([("name", interner.resolve(self.name))]),
+        );
         if let Some(ref header) = self.header {
             header.write_with_prefix(writer, interner, prefix);
         }
