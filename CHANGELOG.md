@@ -24,6 +24,9 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 - The `io()` `default=` deprecation warning has kind `deprecated.io_default`, so `-S` suppresses it, and `pcb fix` rewrites `io(Net, default=NotConnected())` to `io(NotConnected())`.
 - `pcb layout` clears the net of a pad the netlist no longer connects, which `pcb layout --check` reported after every sync.
 - Two instances of a module that brings its own layout no longer land on each other's routing and zones.
+- `pcb layout` keeps one group per module. When a board has several groups named as one module, which older syncs left and KiCad's Duplicate makes, the fullest stays and takes what the others hold; before, the groups traded members and the board was left with half-empty ones.
+- `pcb layout` leaves a footprint in a group the designer made inside its module's group, instead of taking it back out.
+- `pcb layout` puts the group of a module that is inside a module with one child into the nearest group around it, and removes every duplicate footprint and group of what left the netlist in one sync instead of one per sync.
 
 ## [0.4.107] - 2026-11-30
 

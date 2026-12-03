@@ -463,3 +463,259 @@ fn instances_of_a_module_layout_do_not_overlap() -> Result<()> {
     );
     Ok(())
 }
+
+/// The UUIDs that more than one item of `board` has.
+fn repeated_uuids(board: &str) -> Vec<String> {
+    let uuid = regex::Regex::new(r#"\(uuid "([^"]+)"\)"#).unwrap();
+    let mut seen = BTreeSet::new();
+    let uuids = uuid.captures_iter(board).map(|found| found[1].to_string());
+    uuids.filter(|uuid| !seen.insert(uuid.clone())).collect()
+}
+
+/// The schematic of the board source `source`, evaluated next to the fixture's own.
+fn schematic_of(dir: &Path, source: &str) -> Result<Schematic> {
+    fs::write(dir.join("Edited.zen"), source)?;
+    schematic(dir, "Edited")
+}
+
+/// The source of the complex fixture's board without its module M2.
+fn without_m2(dir: &Path) -> Result<String> {
+    let source = fs::read_to_string(dir.join("Board.zen"))?;
+    let kept = source.lines().filter(|line| !line.contains("\"M2\""));
+    Ok(kept.map(|line| format!("{line}\n")).collect())
+}
+
+/// A new item's UUID is a hash of its name, and the board can hold what was
+/// made under that name before: the routing of a module that left the
+/// netlist stays, and a footprint renamed with `moved()` keeps its UUID.
+#[test]
+fn nothing_added_takes_a_uuid_the_board_has() -> Result<()> {
+    let temp = fixture("complex")?;
+    let pcb = layout(temp.path(), "Board")?.pcb_file;
+    let dir = pcb.parent().unwrap();
+    let full = schematic(temp.path(), "Board")?;
+    let less = schematic_of(temp.path(), &without_m2(temp.path())?)?;
+    let (_, left) = plan(&less, &fs::read_to_string(&pcb)?, dir)?;
+    let (ops, back) = plan(&full, &left, dir)?;
+    assert!(ops.contains("LAYOUT_COPY path=M2"), "{ops}");
+    assert_eq!(repeated_uuids(&back), Vec::<String>::new());
+    assert_eq!(plan(&full, &back, dir)?.0, "");
+
+    let temp = fixture("moved")?;
+    layout(temp.path(), "Board")?;
+    let pcb = layout(temp.path(), "Board_renamed")?.pcb_file;
+    let resistor = |name: &str| {
+        format!("Resistor(name=\"{name}\", P1=vcc, P2=gnd, package=\"0603\", value=\"10k\")\n")
+    };
+    let source = format!(
+        "Resistor = Module(\"@stdlib/generics/Resistor.zen\")\n\
+         vcc = Power(\"VCC\")\ngnd = Ground(\"GND\")\n{}{}\
+         Layout(name=\"Board\", path=\"build/\")\n",
+        resistor("NewModule"),
+        resistor("OldModule")
+    );
+    let both = schematic_of(temp.path(), &source)?;
+    let (ops, board) = plan(&both, &fs::read_to_string(&pcb)?, pcb.parent().unwrap())?;
+    assert!(ops.starts_with("FP_ADD path=OldModule.R"), "{ops}");
+    assert_eq!(repeated_uuids(&board), Vec::<String>::new());
+    Ok(())
+}
+
+/// A designer enters a module's group in KiCad and groups one of its
+/// footprints there. The footprint is still inside the module's group, so
+/// sync leaves it in the designer's. A board that lists the footprint in
+/// both groups, which KiCad reads as one of them, gets it in the module's,
+/// and the designer's group, left with nothing, goes as it does in KiCad.
+#[test]
+fn a_group_the_designer_makes_inside_a_module_group_stays() -> Result<()> {
+    let temp = fixture("complex")?;
+    let pcb = layout(temp.path(), "Board")?.pcb_file;
+    let board = fs::read_to_string(&pcb)?;
+    let schematic = schematic(temp.path(), "Board")?;
+    let mut placed = footprints(&board).into_values();
+    let r1 = placed.find(|p| p.path == "M1.S1.R1.R").unwrap().uuid;
+    let r1 = format!("\"{r1}\"");
+    let mine = "\"9c1b2f0e-0000-4000-8000-000000000001\"";
+    let (head, groups) = board.split_at(board.find("\t(group ").unwrap());
+    let made = format!("\t(group \"\"\n\t\t(uuid {mine})\n\t\t(members {r1})\n\t)\n");
+
+    let inside = format!("{head}{made}{}", groups.replace(&r1, mine));
+    let (ops, _) = plan(&schematic, &inside, pcb.parent().unwrap())?;
+    assert_eq!(ops, "");
+
+    let in_both = format!("{head}{made}{groups}");
+    let (ops, text) = plan(&schematic, &in_both, pcb.parent().unwrap())?;
+    assert_eq!(ops, "GR_REMOVE path=\n");
+    let listed = items(&text, &["group"]);
+    let listed: Vec<&String> = listed.iter().filter(|group| group.contains(&r1)).collect();
+    assert!(
+        matches!(listed[..], [group] if group.contains("\"M1.S1\"")),
+        "{listed:?}"
+    );
+    Ok(())
+}
+
+/// A designer duplicates a footprint in KiCad, and later its component
+/// leaves the netlist: both footprints go in one sync.
+#[test]
+fn every_footprint_of_a_component_that_left_goes() -> Result<()> {
+    let temp = fixture("complex")?;
+    let pcb = layout(temp.path(), "Board")?.pcb_file;
+    let board = fs::read_to_string(&pcb)?;
+    let dir = pcb.parent().unwrap();
+    let footprint = items(&board, &["footprint"]);
+    let footprint = footprint.iter().find(|f| f.contains("\"M2.S2.R2.R\""));
+    let footprint = footprint.expect("the footprint of M2.S2.R2");
+    let uuid = regex::Regex::new(r#"\(uuid "[0-9a-f]{8}"#).unwrap();
+    let copy = uuid.replace_all(footprint, "(uuid \"ffffffff");
+    let copied = board.replace(footprint, &format!("{footprint}\n\t{copy}"));
+    assert_eq!(repeated_uuids(&copied), Vec::<String>::new());
+
+    let less = schematic_of(temp.path(), &without_m2(temp.path())?)?;
+    let (ops, text) = plan(&less, &copied, dir)?;
+    assert_eq!(ops.matches("FP_REMOVE path=M2.").count(), 5, "{ops}");
+    assert_eq!(plan(&less, &text, dir)?.0, "");
+    Ok(())
+}
+
+/// A module with one child is not a group, so the group of a module inside
+/// such a wrapper has no group for its parent. It is a member of the nearest
+/// group around it, as the footprints of the wrapper are.
+#[test]
+fn a_group_is_inside_the_nearest_group_around_it() -> Result<()> {
+    let temp = fixture("complex")?;
+    let io = "P1 = io(Net)\nP2 = io(Net)\n";
+    let wrapper = "Submodule = Module(\"Submodule.zen\")\nSubmodule(name=\"S\", P1=P1, P2=P2)\n";
+    fs::write(temp.path().join("Wrapper.zen"), format!("{io}{wrapper}"))?;
+    let outer = "Wrapper = Module(\"Wrapper.zen\")\nWrapper(name=\"W1\", P1=P1, P2=P2)\n\
+                 Wrapper(name=\"W2\", P1=P1, P2=P2)\n";
+    fs::write(temp.path().join("Outer.zen"), format!("{io}{outer}"))?;
+    let source = "Outer = Module(\"Outer.zen\")\nOuter(name=\"M\", P1=Net(\"A\"), P2=Net(\"B\"))\n\
+                  Layout(name=\"Nested\", path=\"build/nested\")\n";
+    fs::write(temp.path().join("Nested.zen"), source)?;
+    let board = fs::read_to_string(layout(temp.path(), "Nested")?.pcb_file)?;
+
+    let groups = items(&board, &["group"]);
+    let group = |name: &str| {
+        let named = format!("(group \"{name}\"");
+        let found = groups.iter().find(|group| group.starts_with(&named));
+        found.unwrap_or_else(|| panic!("no group {name} among {groups:?}"))
+    };
+    assert!(
+        !groups
+            .iter()
+            .any(|group| group.starts_with("(group \"M.W1\""))
+    );
+    let uuid = regex::Regex::new(r#"\(uuid "([^"]+)"\)"#).unwrap();
+    for inner in ["M.W1.S", "M.W2.S"] {
+        let inner = &uuid.captures(group(inner)).unwrap()[1];
+        assert!(group("M").contains(inner), "{}", group("M"));
+    }
+    Ok(())
+}
+
+/// A board can hold two groups named as one module: an older sync made a
+/// second one, or the designer copied the group. The module keeps the one
+/// that holds the most, which takes what the other holds: here a group the
+/// designer made around one of the module's footprints.
+#[test]
+fn groups_named_as_one_module_become_one() -> Result<()> {
+    let temp = fixture("complex")?;
+    let pcb = layout(temp.path(), "Board")?.pcb_file;
+    let board = fs::read_to_string(&pcb)?;
+    let dir = pcb.parent().unwrap();
+    let schematic = schematic(temp.path(), "Board")?;
+    let mut placed = footprints(&board).into_values();
+    let r1 = placed.find(|p| p.path == "M1.S1.R1.R").unwrap().uuid;
+    let r1 = format!("\"{r1}\"");
+    let mine = "\"9c1b2f0e-0000-4000-8000-000000000001\"";
+    let twin = "\"9c1b2f0e-0000-4000-8000-000000000002\"";
+    // The other group also lists something the board no longer has.
+    let gone = "\"9c1b2f0e-0000-4000-8000-000000000003\"";
+    let (head, groups) = board.split_at(board.find("\t(group ").unwrap());
+    let made = format!(
+        "\t(group \"\"\n\t\t(uuid {mine})\n\t\t(members {r1})\n\t)\n\
+         \t(group \"M1.S1\"\n\t\t(uuid {twin})\n\t\t(members {mine} {gone})\n\t)\n"
+    );
+    let groups = groups.replace(&format!("{r1} "), "");
+    let split = format!("{head}{made}{}", groups.replace(&format!(" {r1}"), ""));
+
+    let (ops, text) = plan(&schematic, &split, dir)?;
+    assert_eq!(
+        ops,
+        "GR_REMOVE path=M1.S1\nGR_MEMBERS path=M1.S1 add=1 remove=0\n"
+    );
+    let listed = items(&text, &["group"]);
+    let holds = |uuid: &str| -> Vec<&str> {
+        let holding = listed.iter().filter(|group| group.contains(uuid));
+        holding.map(|group| group.lines().next().unwrap()).collect()
+    };
+    assert_eq!(holds(&r1), ["(group \"\""]);
+    assert_eq!(holds(mine), ["(group \"\"", "(group \"M1.S1\""]);
+    assert!(!text.contains(twin) && !text.contains(gone));
+    assert_eq!(plan(&schematic, &text, dir)?.0, "");
+    Ok(())
+}
+
+/// The group of a module the view puts in no group is the board's. In a
+/// group the designer made inside a module's group it would be inside that
+/// module, and as here, where the outer group is another of its own name
+/// that sync folds into it, inside itself: it leaves the designer's group,
+/// which is left with nothing and goes.
+#[test]
+fn a_module_group_does_not_end_inside_itself() -> Result<()> {
+    let temp = fixture("complex")?;
+    let pcb = layout(temp.path(), "Board")?.pcb_file;
+    let board = fs::read_to_string(&pcb)?;
+    let dir = pcb.parent().unwrap();
+    let schematic = schematic(temp.path(), "Board")?;
+    let groups = items(&board, &["group"]);
+    let m1 = groups
+        .iter()
+        .find(|group| group.starts_with("(group \"M1\""));
+    let uuid = regex::Regex::new(r#"\(uuid ("[^"]+")\)"#).unwrap();
+    let m1 = &uuid.captures(m1.unwrap()).unwrap()[1];
+    let mine = "\"9c1b2f0e-0000-4000-8000-000000000001\"";
+    let twin = "\"9c1b2f0e-0000-4000-8000-000000000002\"";
+    let (head, rest) = board.split_at(board.find("\t(group ").unwrap());
+    let made = format!(
+        "\t(group \"\"\n\t\t(uuid {mine})\n\t\t(members {m1})\n\t)\n\
+         \t(group \"M1\"\n\t\t(uuid {twin})\n\t\t(members {mine})\n\t)\n"
+    );
+
+    let (ops, text) = plan(&schematic, &format!("{head}{made}{rest}"), dir)?;
+    assert_eq!(ops, "GR_REMOVE path=M1\nGR_REMOVE path=\n");
+    let groups = items(&text, &["group"]);
+    let holding = groups.iter().filter(|group| group.contains(m1));
+    assert_eq!(holding.count(), 1, "only the group itself names its UUID");
+    assert_eq!(plan(&schematic, &text, dir)?.0, "");
+    Ok(())
+}
+
+/// KiCad saves a board without the shapes it has twice, and still lists
+/// them in their groups. A group lists only what the board has, and a group
+/// that lists nothing else goes, as both do when KiCad loads the board.
+#[test]
+fn a_group_lists_only_what_the_board_has() -> Result<()> {
+    let temp = fixture("complex")?;
+    let pcb = layout(temp.path(), "Board")?.pcb_file;
+    let board = fs::read_to_string(&pcb)?;
+    let dir = pcb.parent().unwrap();
+    let schematic = schematic(temp.path(), "Board")?;
+    let gone = "\"9c1b2f0e-0000-4000-8000-000000000001\"";
+    let (head, groups) = board.split_at(board.find("\t(group ").unwrap());
+    let made = format!(
+        "\t(group \"\"\n\t\t(uuid \"9c1b2f0e-0000-4000-8000-000000000002\")\n\t\t(members {gone})\n\t)\n"
+    );
+    let listed = groups.replacen("(members ", &format!("(members {gone} "), 1);
+
+    let (ops, text) = plan(&schematic, &format!("{head}{made}{listed}"), dir)?;
+    assert_eq!(ops.lines().count(), 2, "{ops}");
+    assert!(
+        ops.starts_with("GR_REMOVE path=\nGR_MEMBERS path="),
+        "{ops}"
+    );
+    assert!(ops.ends_with(" add=0 remove=1\n"), "{ops}");
+    assert_eq!(text, board);
+    Ok(())
+}

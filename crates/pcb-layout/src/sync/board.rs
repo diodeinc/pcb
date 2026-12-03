@@ -371,7 +371,9 @@ impl<'a> Order<'a> {
     }
 
     /// The layers KiCad counts an item on, in the order of their numbers.
-    fn layers(&self, node: &Node<'_>) -> Vec<u32> {
+    /// `outer` are the groups the item was reached through: a group that is
+    /// inside itself, which KiCad does not write, is on no layer through itself.
+    fn layers(&self, node: &Node<'_>, outer: &[&str]) -> Vec<u32> {
         let list = node.as_list().unwrap_or_default();
         let named = |name: &str| -> Vec<u32> {
             let layers = child_list(list, name);
@@ -403,11 +405,18 @@ impl<'a> Order<'a> {
             Some("group") => {
                 let members = child_list(list, "members");
                 let members = members.map(|members| members[1..].iter().filter_map(Node::as_atom));
+                let uuid = child_text(list, "uuid").unwrap_or("");
+                if outer.contains(&uuid) {
+                    return Vec::new();
+                }
+                let outer = [outer, &[uuid]].concat();
                 let nodes = members
                     .into_iter()
                     .flatten()
                     .filter_map(|uuid| self.by_uuid.get(uuid));
-                nodes.flat_map(|member| self.layers(member)).collect()
+                nodes
+                    .flat_map(|member| self.layers(member, &outer))
+                    .collect()
             }
             _ => [named("layer"), named("layers")].concat(),
         };
@@ -422,7 +431,7 @@ impl<'a> Order<'a> {
         let list = node.as_list()?;
         let kind = tag(node)?;
         let uuid = child_text(list, "uuid").unwrap_or("").to_string();
-        let layers = self.layers(node);
+        let layers = self.layers(node, &[]);
         let layer = layers.first().copied().unwrap_or(u32::MAX);
         let drawing = |kind: u8, shape: Vec<i64>| {
             Some(Slot::Drawing {
@@ -663,7 +672,8 @@ pub struct Alignment {
     /// Footprints that name a component path but whose KIID path is not that
     /// path's, so they are not a footprint sync made.
     pub unexpected: Vec<(usize, String)>,
-    /// More footprints with the path of one already in `managed`.
+    /// More footprints with the path of one already in `managed`: copies
+    /// a designer made, which stay while the component does.
     pub duplicates: Vec<(usize, String)>,
 }
 

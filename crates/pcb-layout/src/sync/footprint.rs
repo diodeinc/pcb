@@ -422,14 +422,30 @@ fn arc_points(start: (f64, f64), mid: (f64, f64), end: (f64, f64)) -> Vec<(f64, 
     points
 }
 
-/// The UUID of a new footprint, the same on every machine.
-pub fn footprint_uuid(path: &str, fpid: &str) -> String {
-    uuid_for_path(&format!("{path}\0{fpid}"))
+/// The UUID of a new footprint, the same on every machine. The board can
+/// still hold the UUID of an earlier footprint of this name, on a footprint
+/// renamed since; `nth` counts past those.
+pub fn footprint_uuid(path: &str, fpid: &str, nth: usize) -> String {
+    uuid_for_path(&format!("{path}\0{fpid}{}", again(nth)))
 }
 
-/// The UUID of a new group.
-pub fn group_uuid(path: &str) -> String {
-    uuid_for_path(&format!("{path}\0"))
+/// The UUID of a new group, with `nth` as for [`footprint_uuid`].
+pub fn group_uuid(path: &str, nth: usize) -> String {
+    uuid_for_path(&format!("{path}\0{}", again(nth)))
+}
+
+fn again(nth: usize) -> String {
+    match nth {
+        0 => String::new(),
+        nth => format!("\0{nth}"),
+    }
+}
+
+/// The UUIDs of the items in `text`.
+pub fn uuids(text: &str) -> impl Iterator<Item = &str> {
+    let open = "(uuid \"";
+    text.match_indices(open)
+        .filter_map(move |(at, _)| text[at + open.len()..].split('"').next())
 }
 
 /// The UUID of something a footprint owns, such as its third pad.

@@ -9,19 +9,19 @@
 use anyhow::{Context, Result, bail};
 use pcb_sexpr::Arena;
 use pcb_sexpr::formatter::{FormatMode, prettify};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::path::Path;
 
-use super::board::{Alignment, Board, Footprint, align, child_list, extract};
+use super::board::{Alignment, Board, Footprint, Group, align, child_list, child_text, extract};
 use super::footprint::{
     Donor, EmbeddedFile, Frame, LibFootprint, Library, Models, Pose, Spot, attr_flags, bbox,
     embedded_file, embedded_names, footprint_uuid, group_uuid, instantiate, outline_bbox,
-    same_file,
+    same_file, uuids,
 };
 use super::fragment::{self, Copy, Fragments};
 use super::hierplace::{self, Rect, merge};
-use super::view::{Flags, View, parent};
+use super::view::{Flags, View};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Op {
@@ -187,7 +187,52 @@ struct Placement<'v> {
     copies: Vec<Op>,
     /// UUIDs of copied items by the board group they join.
     members: BTreeMap<String, Vec<String>>,
+    /// The UUIDs of the new groups whose layouts were copied.
+    groups: BTreeMap<&'v str, String>,
     diagnostics: Vec<Diagnostic>,
+}
+
+/// The UUIDs on the board, so that nothing a sync adds has one of them. A
+/// new item's UUID is a hash of its name, and the board can still hold what
+/// was made under that name before: a footprint renamed since, or the
+/// routing of a module that left the netlist and is back.
+struct Taken<'a> {
+    board: &'a str,
+    /// The board's UUIDs, read when the first item is added.
+    on_board: Option<HashSet<&'a str>>,
+    added: HashSet<String>,
+}
+
+impl<'a> Taken<'a> {
+    fn of(board: &'a str) -> Self {
+        Taken {
+            board,
+            on_board: None,
+            added: HashSet::new(),
+        }
+    }
+
+    /// `make(0)`, or the first `make(nth)` none of whose UUIDs, which `ids`
+    /// lists, is taken.
+    fn fresh<T>(
+        &mut self,
+        mut make: impl FnMut(usize) -> Result<T>,
+        ids: impl Fn(&T) -> Vec<String>,
+    ) -> Result<T> {
+        let on_board = self
+            .on_board
+            .get_or_insert_with(|| uuids(self.board).collect());
+        for nth in 0.. {
+            let made = make(nth)?;
+            let ids = ids(&made);
+            let taken = |id: &String| on_board.contains(id.as_str()) || self.added.contains(id);
+            if !ids.iter().any(taken) {
+                self.added.extend(ids);
+                return Ok(made);
+            }
+        }
+        unreachable!("some UUID is free")
+    }
 }
 
 /// A new instance of a module that starts from the module's own layout.
@@ -202,14 +247,16 @@ struct Seed<'v, 'f> {
     block: Option<Rect>,
 }
 
+/// Place the added footprints clear of `occupied`, the bounding box of
+/// what stays on the board.
 fn place<'v>(
     view: &'v View,
-    board: &Board<'_>,
+    occupied: Option<Rect>,
     library: &Library,
     fragments: &Fragments,
     added: &[&'v str],
     added_groups: &BTreeSet<&'v str>,
-    removed: &BTreeSet<&str>,
+    taken: &mut Taken<'_>,
 ) -> Result<Placement<'v>> {
     let mut placement = Placement::default();
     if added.is_empty() {
@@ -323,16 +370,7 @@ fn place<'v>(
     }
     let groups = added_groups.iter().filter(|group| !covered(group));
     let groups: BTreeSet<String> = groups.map(|group| group.to_string()).collect();
-    let existing = board
-        .footprints
-        .iter()
-        .filter(|footprint| !removed.contains(footprint.uuid))
-        .filter_map(|footprint| {
-            bbox(footprint.items, footprint.pose, Frame::Board).filter(|rect| rect.2 > 0)
-        })
-        .chain(outline_bbox(board.items))
-        .reduce(merge);
-    let corners = hierplace::place(&leaves, &groups, existing);
+    let corners = hierplace::place(&leaves, &groups, occupied);
     for (path, (left, top, _, _)) in boxes {
         let (x, y) = corners
             .get(path)
@@ -389,8 +427,18 @@ fn place<'v>(
             let board = remap.get(local).copied().or(nets.get(local).copied());
             board.map(String::from)
         };
-        let copy = fragment::copy(seed.src, &seed.fragment, &group_uuid(group), (dx, dy), net)
-            .with_context(|| format!("layout of {group}"))?;
+        // The copied items' UUIDs are hashes of the group's.
+        let copy_of = |nth| {
+            let uuid = group_uuid(group, nth);
+            let copy = fragment::copy(seed.src, &seed.fragment, &uuid, (dx, dy), net)
+                .with_context(|| format!("layout of {group}"))?;
+            Ok((uuid, copy))
+        };
+        let (uuid, copy) = taken.fresh(copy_of, |(uuid, copy): &(String, Copy)| {
+            let copied = copy.items.iter().flat_map(|item| uuids(item));
+            copied.chain([uuid.as_str()]).map(String::from).collect()
+        })?;
+        placement.groups.insert(group, uuid);
         for kind in &copy.skipped {
             placement.diagnostics.push(Diagnostic {
                 kind: "layout.sync.fragment",
@@ -451,34 +499,60 @@ pub fn plan(
         |footprint: &Footprint<'_>| footprint.text("Reference").unwrap_or("?").to_string();
 
     for (index, path) in &alignment.duplicates {
-        diagnostics.push(Diagnostic {
-            kind: "layout.sync.duplicate_footprint",
-            message: format!(
-                "Footprint {} is a second footprint for {path}; sync leaves it alone",
-                reference(&board.footprints[*index])
-            ),
-        });
+        if view.footprints.contains_key(path) {
+            diagnostics.push(Diagnostic {
+                kind: "layout.sync.duplicate_footprint",
+                message: format!(
+                    "Footprint {} is a second footprint for {path}; sync leaves it alone",
+                    reference(&board.footprints[*index])
+                ),
+            });
+        }
     }
 
-    // Groups that are no longer modules. Their contents stay on the board.
-    let board_groups: BTreeMap<&str, usize> = board
+    // A group lists only what the board has: KiCad saves a board without
+    // the shapes it has twice, and still lists them in their groups.
+    let on_board = board
+        .items
+        .iter()
+        .filter_map(|item| child_text(item.as_list()?, "uuid"));
+    let on_board: BTreeSet<&str> = on_board.collect();
+    let size = |group: &Group| {
+        let members = group.member_uuids();
+        members
+            .iter()
+            .filter(|uuid| on_board.contains(*uuid))
+            .count()
+    };
+    // A module has one group. Of several with its name, the one that holds
+    // the most stays (of equals, the last) and takes what the others hold.
+    let mut board_groups: BTreeMap<&str, usize> = BTreeMap::new();
+    for (index, group) in board.groups.iter().enumerate() {
+        if group.is_module_group() && view.groups.contains_key(group.name) {
+            let kept = board_groups.entry(group.name).or_insert(index);
+            if size(group) >= size(&board.groups[*kept]) {
+                *kept = index;
+            }
+        }
+    }
+    // Every other group named as a module goes. Its contents stay on the board.
+    let mut removed: BTreeSet<&str> = BTreeSet::new();
+    let mut stale: Vec<&Group> = board
         .groups
         .iter()
         .enumerate()
-        .filter(|(_, group)| group.is_module_group())
-        .rev()
-        .map(|(index, group)| (group.name, index))
+        .filter_map(|(index, group)| {
+            let goes = group.is_module_group() && board_groups.get(group.name) != Some(&index);
+            goes.then_some(group)
+        })
         .collect();
-    let mut removed: BTreeSet<&str> = BTreeSet::new();
-    for (name, index) in &board_groups {
-        if !view.groups.contains_key(*name) {
-            let uuid = board.groups[*index].uuid;
-            removed.insert(uuid);
-            ops.push(Op::RemoveGroup {
-                name: name.to_string(),
-                uuid: uuid.to_string(),
-            });
-        }
+    stale.sort_by_key(|group| (group.name, group.uuid));
+    for group in stale {
+        removed.insert(group.uuid);
+        ops.push(Op::RemoveGroup {
+            name: group.name.to_string(),
+            uuid: group.uuid.to_string(),
+        });
     }
 
     // Footprints that go, and footprints the library replaces.
@@ -487,6 +561,10 @@ pub fn plan(
         .iter()
         .map(|(index, path)| (*index, path.as_str(), Removal::NotManaged))
         .collect();
+    // Every footprint of a component that left the netlist goes with it.
+    let left = alignment.duplicates.iter();
+    let left = left.filter(|(_, path)| !view.footprints.contains_key(path));
+    removals.extend(left.map(|(index, path)| (*index, path.as_str(), Removal::NotInNetlist)));
     // Paths of replaced footprints, with their index on the board.
     let mut replaced: BTreeMap<&str, usize> = BTreeMap::new();
     let mut replacements = Vec::new();
@@ -558,30 +636,48 @@ pub fn plan(
         .filter(|name| !board_groups.contains_key(name.as_str()))
         .map(String::as_str)
         .collect();
+    let occupied = board
+        .footprints
+        .iter()
+        .filter(|footprint| !removed.contains(footprint.uuid))
+        .filter_map(|footprint| {
+            bbox(footprint.items, footprint.pose, Frame::Board).filter(|rect| rect.2 > 0)
+        })
+        .chain(outline_bbox(board.items))
+        .reduce(merge);
+    let mut taken = Taken::of(src);
     let mut placement = place(
         view,
-        board,
+        occupied,
         library,
         fragments,
         &added,
         &added_groups,
-        &removed,
+        &mut taken,
     )?;
+    let mut added_ids: BTreeMap<&str, String> = BTreeMap::new();
     for path in &added {
         let wanted = &view.footprints[*path];
         let (pose, locked, placed) = placement
             .poses
             .remove(path)
             .context("footprint is placed")?;
-        let uuid = footprint_uuid(path, &wanted.fpid);
-        let spot = Spot {
-            uuid: &uuid,
-            pose,
-            locked,
-            board_layers: Some(&board_layers),
+        let footprint = |nth| {
+            let uuid = footprint_uuid(path, &wanted.fpid, nth);
+            let spot = Spot {
+                uuid: &uuid,
+                pose,
+                locked,
+                board_layers: Some(&board_layers),
+            };
+            let text = instantiate(&library[&wanted.fpid], path, wanted, spot, None)
+                .with_context(|| format!("footprint {} for {path}", wanted.fpid))?;
+            Ok((uuid, text))
         };
-        let text = instantiate(&library[&wanted.fpid], path, wanted, spot, None)
-            .with_context(|| format!("footprint {} for {path}", wanted.fpid))?;
+        let (uuid, text) = taken.fresh(footprint, |(_, text): &(String, String)| {
+            uuids(text).map(String::from).collect()
+        })?;
+        added_ids.insert(path, uuid);
         ops.push(Op::AddFootprint {
             path: path.to_string(),
             pose,
@@ -743,24 +839,85 @@ pub fn plan(
         }
     }
 
-    // Group membership: each footprint in its deepest group, each group in its parent.
+    // Group membership: each footprint and each group in the deepest group around it.
     let footprint_id = |path: &str| match alignment.managed.get(path) {
         Some(index) => board.footprints[*index].uuid.to_string(),
-        None => footprint_uuid(path, &view.footprints[path].fpid),
+        None => added_ids[path].clone(),
     };
+    let mut new_groups = std::mem::take(&mut placement.groups);
+    for name in &added_groups {
+        if !new_groups.contains_key(name) {
+            let uuid = taken.fresh(|nth| Ok(group_uuid(name, nth)), |uuid| vec![uuid.clone()])?;
+            new_groups.insert(name, uuid);
+        }
+    }
     let group_id = |name: &str| match board_groups.get(name) {
         Some(index) => board.groups[*index].uuid.to_string(),
-        None => group_uuid(name),
+        None => new_groups[name].clone(),
     };
-    let lens_owned: BTreeSet<&str> = board
-        .footprints
-        .iter()
-        .map(|footprint| footprint.uuid)
-        .chain(board.groups.iter().map(|group| group.uuid))
+
+    // A group holds what the view puts in it. A member the designer has
+    // grouped again inside the group is in it already, and stays where the
+    // designer put it. KiCad gives an item one group, so what a group holds
+    // leaves every other group.
+    let module_groups: BTreeSet<usize> = board_groups.values().copied().collect();
+    let mut listed: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    for (index, group) in board.groups.iter().enumerate() {
+        for uuid in group.member_uuids() {
+            listed.entry(uuid).or_default().push(index);
+        }
+    }
+    // Whether the group at `target`, or another group of its name, lists `uuid`.
+    let lists = |target: usize, uuid: &str| {
+        let name = board.groups[target].name;
+        let mut groups = listed.get(uuid).into_iter().flatten();
+        groups.any(|group| board.groups[*group].name == name)
+    };
+    // The groups the designer made that list `uuid` and stay on the board.
+    let designers = |group: &usize| {
+        !module_groups.contains(group) && !removed.contains(board.groups[*group].uuid)
+    };
+    let designer_groups_of = |uuid: &str| {
+        let groups = listed.get(uuid).into_iter().flatten().copied();
+        groups.filter(designers)
+    };
+    // The module groups that hold `uuid` through groups the designer made.
+    let holds_through = |uuid: &str| {
+        let mut seen: BTreeSet<usize> = designer_groups_of(uuid).collect();
+        let mut queue: Vec<usize> = seen.iter().copied().collect();
+        let mut modules = BTreeSet::new();
+        while let Some(group) = queue.pop() {
+            let group = board.groups[group].uuid;
+            let outer = listed.get(group).into_iter().flatten();
+            let outer = outer.map(|outer| board.groups[*outer].name);
+            modules.extend(outer.filter(|name| board_groups.contains_key(name)));
+            queue.extend(designer_groups_of(group).filter(|outer| seen.insert(*outer)));
+        }
+        modules
+    };
+    let lens_owned: BTreeSet<&str> = alignment
+        .managed
+        .values()
+        .map(|index| board.footprints[*index].uuid)
+        .chain(module_groups.iter().map(|index| board.groups[*index].uuid))
         .collect();
-    let mut kept_groups = BTreeSet::new();
+    let remains = |uuid: &str| on_board.contains(uuid) && !removed.contains(uuid);
+    // What the groups that go for a group of their name hold of the designer's.
+    let mut merged: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for group in &board.groups {
+        if removed.contains(group.uuid) && board_groups.contains_key(group.name) {
+            let mut theirs = group.member_uuids();
+            theirs.retain(|uuid| remains(uuid) && !lens_owned.contains(uuid));
+            let theirs = theirs.into_iter().map(String::from);
+            merged.entry(group.name).or_default().extend(theirs);
+        }
+    }
+    let mut wanted: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
+    // The group that holds a member itself, by the member's UUID. `None` is
+    // the board, which holds what the view puts in no group.
+    let mut holder: BTreeMap<String, Option<&str>> = BTreeMap::new();
     for name in view.groups.keys() {
-        let wanted: BTreeSet<String> = view
+        let members: BTreeSet<String> = view
             .footprints
             .keys()
             .filter(|path| view.group_of(path) == Some(name))
@@ -768,62 +925,107 @@ pub fn plan(
             .chain(
                 view.groups
                     .keys()
-                    .filter(|child| parent(child) == Some(name))
+                    .filter(|child| view.group_of(child) == Some(name))
                     .map(|child| group_id(child)),
             )
             .chain(placement.members.remove(name).unwrap_or_default())
+            .chain(merged.remove(name.as_str()).unwrap_or_default())
             .collect();
-        let Some(index) = board_groups.get(name.as_str()) else {
-            ops.push(Op::AddGroup {
-                name: name.clone(),
-                uuid: group_uuid(name),
-                members: wanted.into_iter().collect(),
+        let on_board = board_groups.get(name.as_str());
+        for uuid in &members {
+            let stays = on_board.is_some_and(|index| {
+                !lists(*index, uuid) && holds_through(uuid).contains(name.as_str())
             });
-            continue;
-        };
-        kept_groups.insert(*index);
-        let group = &board.groups[*index];
-        let existing: BTreeSet<&str> = group.member_uuids().into_iter().collect();
-        // Routing and graphics in the group are the designer's and stay.
-        let add: Vec<String> = wanted
-            .iter()
-            .filter(|uuid| !existing.contains(uuid.as_str()))
-            .cloned()
-            .collect();
-        let remove: Vec<String> = existing
-            .iter()
-            .filter(|uuid| lens_owned.contains(*uuid) && !wanted.contains(**uuid))
-            .map(|uuid| uuid.to_string())
-            .collect();
-        if !add.is_empty() || !remove.is_empty() {
-            ops.push(Op::SetGroupMembers {
-                name: name.clone(),
-                uuid: group.uuid.to_string(),
-                add,
-                remove,
-            });
+            if !stays {
+                holder.insert(uuid.clone(), Some(name));
+            }
+        }
+        wanted.insert(name, members);
+    }
+    // What the board holds stays in a group the designer made on the board,
+    // and leaves one that is inside a module's group.
+    for (path, index) in &alignment.managed {
+        let uuid = board.footprints[*index].uuid;
+        if view.group_of(path).is_none() && !holds_through(uuid).is_empty() {
+            holder.insert(uuid.to_string(), None);
         }
     }
-    // Other groups lose the members that were removed.
+    for (name, index) in &board_groups {
+        let uuid = board.groups[*index].uuid;
+        if view.group_of(name).is_none() && !holds_through(uuid).is_empty() {
+            holder.insert(uuid.to_string(), None);
+        }
+    }
+    // What every group that stays holds after the sync: of what it lists,
+    // what stays on the board and is not another's, and what it takes.
+    // Routing and graphics in a module's group are the designer's and stay.
+    let held = |name: &str| -> Vec<String> {
+        let held = |uuid: &&String| holder.get(*uuid) == Some(&Some(name));
+        wanted[name].iter().filter(held).cloned().collect()
+    };
+    let mut holds: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
     for (index, group) in board.groups.iter().enumerate() {
-        if kept_groups.contains(&index) || removed.contains(group.uuid) {
+        if removed.contains(group.uuid) {
             continue;
         }
-        let remove: Vec<String> = group
-            .member_uuids()
-            .into_iter()
-            .filter(|uuid| removed.contains(uuid))
-            .map(String::from)
-            .collect();
-        if !remove.is_empty() {
-            ops.push(Op::SetGroupMembers {
-                name: group.name.to_string(),
-                uuid: group.uuid.to_string(),
-                add: Vec::new(),
-                remove,
-            });
+        let name = module_groups.contains(&index).then_some(group.name);
+        let mut members = group.member_uuids();
+        members.retain(|uuid| remains(uuid));
+        members.retain(|uuid| match (holder.get(*uuid), name) {
+            (Some(holder), _) => name.is_some() && *holder == name,
+            (None, Some(name)) => !lens_owned.contains(uuid) || wanted[name].contains(*uuid),
+            (None, None) => true,
+        });
+        let members = members.into_iter().map(String::from);
+        let taken = name.into_iter().flat_map(held);
+        holds.insert(index, members.chain(taken).collect());
+    }
+    // KiCad keeps no group without members: one left with nothing goes, and
+    // so can the group that held only it.
+    let emptied = |holds: &BTreeMap<usize, BTreeSet<String>>| {
+        let mut empty = holds.iter().filter(|(_, members)| members.is_empty());
+        empty.next().map(|(index, _)| *index)
+    };
+    while let Some(index) = emptied(&holds) {
+        let group = &board.groups[index];
+        holds.remove(&index);
+        holds.values_mut().for_each(|members| {
+            members.remove(group.uuid);
+        });
+        ops.push(Op::RemoveGroup {
+            name: group.name.to_string(),
+            uuid: group.uuid.to_string(),
+        });
+    }
+    let set_members = |index: usize| {
+        let group = &board.groups[index];
+        let members = holds.get(&index)?;
+        let existing: BTreeSet<&str> = group.member_uuids().into_iter().collect();
+        let add = members
+            .iter()
+            .filter(|uuid| !existing.contains(uuid.as_str()));
+        let add: Vec<String> = add.cloned().collect();
+        let remove = existing.iter().filter(|uuid| !members.contains(**uuid));
+        let remove: Vec<String> = remove.map(|uuid| uuid.to_string()).collect();
+        (!add.is_empty() || !remove.is_empty()).then(|| Op::SetGroupMembers {
+            name: group.name.to_string(),
+            uuid: group.uuid.to_string(),
+            add,
+            remove,
+        })
+    };
+    for name in wanted.keys() {
+        match board_groups.get(name) {
+            Some(index) => ops.extend(set_members(*index)),
+            None => ops.push(Op::AddGroup {
+                name: name.to_string(),
+                uuid: group_id(name),
+                members: held(name),
+            }),
         }
     }
+    let designers = holds.keys().filter(|index| !module_groups.contains(index));
+    ops.extend(designers.filter_map(|index| set_members(*index)));
 
     Ok(Plan {
         ops,
