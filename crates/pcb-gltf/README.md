@@ -1,10 +1,12 @@
 # pcb-gltf
 
-`pcb-gltf` writes a glTF 2.0 binary (GLB) for a `.kicad_pcb` file without
-KiCad or OCCT. It backs `pcb gltf export`:
+`pcb-gltf` writes a glTF 2.0 binary (GLB) for a `.kicad_pcb` board or
+standalone `.kicad_mod` footprint without KiCad or OCCT. It backs
+`pcb gltf export`:
 
 ```bash
 pcb gltf export board.kicad_pcb -o board.glb
+pcb gltf export footprint.kicad_mod -o footprint.glb
 ```
 
 It takes the arguments of `pcb step export`, as `kicad-cli pcb export glb`
@@ -121,9 +123,14 @@ model is. `--proxy-missing-models` draws a box over the pads of each
 footprint with a missing model; `--footprint-only` draws one over every
 footprint and reads no models.
 
-A missing or open `Edge.Cuts` is an error, as manufacturing output needs a
-defined shape. For viewing unfinished boards, `--synthesize-outline` gives
-the body the rounded convex hull of what is on the board, with a warning.
+A missing or open `Edge.Cuts` is an error on a board, as manufacturing
+output needs a defined shape. For viewing unfinished boards,
+`--synthesize-outline` gives the body the rounded convex hull of what is on
+the board, with a warning. Standalone `.kicad_mod` footprints
+(`(footprint ...)` or legacy KiCad 5 `(module ...)`) have no board outline
+and export their pads, drills, paste, silkscreen and 3D models without a
+board body by default; `--synthesize-outline` adds a synthesized body and
+solder mask when requested.
 
 ## Scene manifest
 

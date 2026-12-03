@@ -56,7 +56,7 @@ impl Drawn {
 pub(crate) fn build(
     board: &Board,
     frame: Frame,
-    edge: &BoardEdge,
+    edge: Option<&BoardEdge>,
     silk: bool,
     mask: bool,
     cut_vias: bool,
@@ -719,12 +719,14 @@ fn union_rings(
 }
 
 /// The silkscreen of one side. Drills are cut and the board edge
-/// applied only to the islands they actually meet.
+/// applied only to the islands they actually meet. When there is no board
+/// edge (e.g. a standalone footprint), drills are still cut and every
+/// silkscreen island is kept.
 #[allow(clippy::too_many_arguments)]
 fn silk_drawn(
     board: &Board,
     frame: Frame,
-    edge: &BoardEdge,
+    edge: Option<&BoardEdge>,
     fonts: &Fonts,
     tech: Tech,
     variables: &[(String, String)],
@@ -739,11 +741,13 @@ fn silk_drawn(
     let circles = Circles::of(items.iter().flatten().chain(cutters.iter().map(|(c, _)| c)));
     let islands = nest(union_rings(items, &what, warnings));
     let boxes: Vec<(Vec2, Vec2)> = islands.iter().map(|i| ring_bbox(&i.outer)).collect();
-    let outline = boxes
-        .iter()
-        .any(|b| edge.meets(*b))
-        .then(|| edge.region(warnings))
-        .flatten();
+    let outline = edge.and_then(|edge| {
+        boxes
+            .iter()
+            .any(|b| edge.meets(*b))
+            .then(|| edge.region(warnings))
+            .flatten()
+    });
     let work: Vec<(Nested, (Vec2, Vec2))> = islands.into_iter().zip(boxes).collect();
     let trimmed: Vec<_> = work
         .into_par_iter()
@@ -755,10 +759,13 @@ fn silk_drawn(
                 .filter(|(_, b)| overlaps(*b, bbox))
                 .map(|(c, _)| c.clone())
                 .collect();
-            let outline = outline.as_ref().filter(|_| edge.meets(bbox));
+            let outline = outline
+                .as_ref()
+                .filter(|_| edge.is_some_and(|edge| edge.meets(bbox)));
             if hits.is_empty() && outline.is_none() {
-                // Untouched: wholly on the board, or wholly off it.
-                let on_board = edge.contains(island.outer[0]);
+                // Untouched: wholly on the board, wholly off it, or no board
+                // edge to clip against.
+                let on_board = edge.is_none_or(|edge| edge.contains(island.outer[0]));
                 return (on_board.then_some(island).into_iter().collect(), notes);
             }
             let Some(mut region) = self::region(&island_contours(&island), &what, &mut notes)

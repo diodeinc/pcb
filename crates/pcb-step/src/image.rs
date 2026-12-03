@@ -283,7 +283,7 @@ pub fn board_image(board: &Board, options: &ImageOptions) -> Result<BoardImage, 
     let tech = faces::build(
         board,
         frame,
-        &edge,
+        Some(&edge),
         true,
         true,
         false,

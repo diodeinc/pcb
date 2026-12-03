@@ -579,7 +579,8 @@ pub(crate) fn write(
     });
     if children.is_empty() {
         ensure!(
-            options.outline == OutlinePolicy::Synthesize,
+            options.outline == OutlinePolicy::Synthesize
+                || (board.is_standalone_footprint() && !pcb_step::scene::selects_nothing(options)),
             pcb_step::Error::NothingToExport
         );
         return write_glb(

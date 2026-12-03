@@ -16,10 +16,10 @@ use crate::{Board, ModelResolver, Options, Origin, OutlinePolicy, ProxyMode, Rep
 
 #[derive(clap::Args)]
 pub struct ExportArgs {
-    /// KiCad board file to export
+    /// KiCad board (`.kicad_pcb`) or footprint (`.kicad_mod`) file to export
     #[arg(value_hint = clap::ValueHint::FilePath)]
     board: PathBuf,
-    /// Output file; defaults to the board path with the format's extension
+    /// Output file; defaults to the input path with the format's extension
     #[arg(short, long, value_hint = clap::ValueHint::FilePath)]
     output: Option<PathBuf>,
     /// Exclude the board body

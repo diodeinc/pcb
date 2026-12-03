@@ -10,6 +10,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ### Added
 
+- `pcb gltf export` (and `pcb-step` board loading) accepts standalone `.kicad_mod` footprints (`(footprint ...)` and legacy KiCad 5 `(module ...)`), rendering pads, drills, paste, silkscreen, and embedded or resolved 3D models without requiring `Edge.Cuts` or adding a board body unless `--synthesize-outline` is passed.
 - `pcb ipc fab-drawing` draws a `fab-panel create` fabrication panel as a fab panel: the stock with its margins, layer stack, and every assembly panel outlined, numbered, typed, and placed, then each assembly-panel design's own board, drill, array, and tooling sheets, with fiducial and tooling tags numbered per array.
 - Castellated holes, plated holes a board outline cuts through, are tagged `CastellatedDrill` in drill files and called out on fabrication drawings' board outlines and drill tables.
 - `pcb ipc board-array create --auto` docks a framed SERIAL cell to each side's serial blank, its value left blank for the serial number as human-readable text and declared on the marking layer in a `Set` tagged `diode.marking_area="serial_text"`. The serial blank is placed before the Morse bar; when the cell does not fit, the blank is placed without it.
