@@ -105,6 +105,8 @@ struct RimTile {
     /// The perimeter rim's band clipped to the window, as contours filled
     /// nonzero alongside the wall strokes.
     boundary: std::sync::Arc<Vec<ContourBuf>>,
+    /// The whole band, for uniting wider windows around long voids.
+    band: std::sync::Arc<Option<ContourSet>>,
     /// The wall strokes `union` was built from, as width, start and end.
     strokes: Option<Vec<(i64, Point, Point)>>,
     union: Option<ContourSet>,
@@ -150,57 +152,227 @@ impl RimTile {
         // Stroke outlines all wind counter-clockwise and the band's holes
         // against its outer rings, so filling nonzero unites them in one pass.
         let union = ContourSet::from_contours(&outlines, FillRule::NonZero, resolution.strict())?;
+        let judge = Judge {
+            core: self.core,
+            usable,
+            pitch,
+            min_void_inradius,
+            resolution,
+        };
+        // Holes inside the window are whole there.
         for ring in union.rings() {
-            let sarea = ring_signed_area(ring);
-            if sarea >= 0.0 {
-                continue;
+            if ring_signed_area(ring) < 0.0
+                && strictly_inside(ring_bbox(ring), self.window)
+                && judge.is_sliver(ring)?
+            {
+                self.slivers.push(ring.to_vec());
             }
-            // A hole leaving the window may be closed by strokes beyond it.
-            let hole_bbox = ring_bbox(ring);
-            if !self.core.contains_point(hole_bbox.center())
-                || hole_bbox.min.x <= self.window.min.x
-                || hole_bbox.min.y <= self.window.min.y
-                || hole_bbox.max.x >= self.window.max.x
-                || hole_bbox.max.y >= self.window.max.y
+        }
+        // A void leaving the window may be closed by strokes beyond it. A
+        // sliver centred in the core leaves a thin open part of the window
+        // reaching both the core and the window's edge; voids holding the
+        // sliver disc or the size of a full cell there are no slivers.
+        let w = self.window;
+        let frame = ContourSet::from_rings(
+            vec![vec![
+                [w.min.x, w.min.y],
+                [w.max.x, w.min.y],
+                [w.max.x, w.max.y],
+                [w.min.x, w.max.y],
+            ]],
+            FillRule::NonZero,
+            resolution,
+        )?;
+        let open = frame.difference(&union)?;
+        let inner = w.expand(-1e-6);
+        for piece in open.rings().filter(|ring| ring_signed_area(ring) > 0.0) {
+            let piece_bbox = ring_bbox(piece);
+            if strictly_inside(piece_bbox, inner)
+                || !piece_bbox.intersects(self.core)
+                || judge.is_large(piece, piece_bbox)
+                || centroid_clearance(piece) >= min_void_inradius + SLIVER_PROOF_MARGIN_MM
             {
                 continue;
             }
-            if -sarea > 2.5 * pitch * pitch
-                && hole_bbox.width().min(hole_bbox.height()) > 1.5 * pitch
+            let single =
+                ContourSet::from_rings(vec![piece.to_vec()], FillRule::NonZero, resolution)?;
+            if !single.disk_erode(min_void_inradius)?.is_empty() {
+                continue;
+            }
+            let Some(seed) = interior_point(piece) else {
+                continue;
+            };
+            if let Some(whole) = self.grow_hole(seed, piece_bbox, rim_edges, resolution)?
+                && !self.slivers.contains(&whole)
+                && judge.is_sliver(&whole)?
             {
-                continue;
+                self.slivers.push(whole);
             }
-            // A void holding a disc well past the sliver inradius around its
-            // centroid is no sliver, which saves eroding it.
-            if centroid_clearance(ring) >= min_void_inradius + SLIVER_PROOF_MARGIN_MM {
-                continue;
-            }
-            let mut ccw = ring.to_vec();
-            ccw.reverse();
-            let void_poly = ContourSet::from_rings(vec![ccw], FillRule::NonZero, resolution)?;
-            if void_poly.is_empty() || !void_poly.disk_erode(min_void_inradius)?.is_empty() {
-                continue;
-            }
-            // Skip clearance cutouts that lie outside `usable`.
-            let window = hole_bbox.expand(0.01);
-            let nearby = usable
-                .reaching(window)
-                .rings()
-                .filter_map(|ring| clip_ring(ring, window))
-                .collect::<Vec<_>>();
-            let outside = void_poly.difference(&ContourSet::from_rings(
-                nearby,
-                FillRule::NonZero,
-                resolution,
-            )?)?;
-            if !outside.is_empty() && outside.area() > 0.25 * void_poly.area() {
-                continue;
-            }
-            self.slivers.push(ring.to_vec());
         }
         self.union = Some(union);
         Ok(())
     }
+
+    /// The whole hole holding `seed`, found by uniting ever wider windows
+    /// around it until one holds it.
+    fn grow_hole(
+        &self,
+        seed: Point,
+        mut reach: BBox,
+        rim_edges: &[ClippedEdge],
+        resolution: crate::geom::Resolution,
+    ) -> Result<Option<Vec<[f64; 2]>>, AccuracyError> {
+        let mut window = self.window;
+        let bounds = rim_edges
+            .iter()
+            .map(|edge| edge.bbox(0.5 * edge.width_mm()))
+            .chain(self.band.iter().map(|band| band.bbox))
+            .fold(BBox::empty(), BBox::union);
+        loop {
+            window = window.union(reach.expand(RIM_TILE_MARGIN_MM));
+            let mut outlines = self
+                .band
+                .iter()
+                .flat_map(|band| {
+                    band.reaching(window)
+                        .rings()
+                        .filter_map(|ring| clip_ring(ring, window))
+                        .map(|ring| ring_contour(&ring))
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>();
+            let mut by_width: BTreeMap<i64, Vec<(Point, Point)>> = BTreeMap::new();
+            for edge in rim_edges
+                .iter()
+                .filter(|edge| edge.bbox(0.5 * edge.width_mm()).intersects(window))
+            {
+                by_width
+                    .entry(edge.width_um)
+                    .or_default()
+                    .push((edge.start, edge.end));
+            }
+            for (width_um, segments) in by_width {
+                let contours = chain_segments(&segments)
+                    .iter()
+                    .filter_map(|chain| polyline_contour(chain))
+                    .collect::<Vec<_>>();
+                outlines.extend(stroke_outlines(&contours, width_um as f64 / 1000.0)?);
+            }
+            let union =
+                ContourSet::from_contours(&outlines, FillRule::NonZero, resolution.strict())?;
+            // The innermost hole around the seed.
+            let Some(hole) = union
+                .rings()
+                .filter(|ring| ring_signed_area(ring) < 0.0 && ring_contains(ring, seed))
+                .min_by(|a, b| ring_signed_area(b).total_cmp(&ring_signed_area(a)))
+            else {
+                // Still open: widen by a tile, unless nothing is left to add.
+                if strictly_inside(bounds, window) {
+                    return Ok(None);
+                }
+                reach = window.expand(RIM_TILE_MM);
+                continue;
+            };
+            reach = ring_bbox(hole);
+            if strictly_inside(reach, window) || strictly_inside(bounds, window) {
+                return Ok(Some(hole.to_vec()));
+            }
+        }
+    }
+}
+
+/// The tests a whole void passes to count as a sliver of the tile whose
+/// core holds its centre.
+struct Judge<'a> {
+    core: BBox,
+    usable: &'a ContourSet,
+    pitch: f64,
+    min_void_inradius: f64,
+    resolution: crate::geom::Resolution,
+}
+
+impl Judge<'_> {
+    /// Whether a void spans more than a cell, too large to be a sliver.
+    fn is_large(&self, ring: &[[f64; 2]], bbox: BBox) -> bool {
+        ring_signed_area(ring).abs() > 2.5 * self.pitch * self.pitch
+            && bbox.width().min(bbox.height()) > 1.5 * self.pitch
+    }
+
+    fn is_sliver(&self, ring: &[[f64; 2]]) -> Result<bool, AccuracyError> {
+        let hole_bbox = ring_bbox(ring);
+        if !self.core.contains_point(hole_bbox.center()) || self.is_large(ring, hole_bbox) {
+            return Ok(false);
+        }
+        // A void holding a disc well past the sliver inradius around its
+        // centroid is no sliver, which saves eroding it.
+        if centroid_clearance(ring) >= self.min_void_inradius + SLIVER_PROOF_MARGIN_MM {
+            return Ok(false);
+        }
+        let mut ccw = ring.to_vec();
+        ccw.reverse();
+        let void_poly = ContourSet::from_rings(vec![ccw], FillRule::NonZero, self.resolution)?;
+        if void_poly.is_empty() || !void_poly.disk_erode(self.min_void_inradius)?.is_empty() {
+            return Ok(false);
+        }
+        // Skip clearance cutouts that lie outside `usable`.
+        let window = hole_bbox.expand(0.01);
+        let nearby = self
+            .usable
+            .reaching(window)
+            .rings()
+            .filter_map(|ring| clip_ring(ring, window))
+            .collect::<Vec<_>>();
+        let outside = void_poly.difference(&ContourSet::from_rings(
+            nearby,
+            FillRule::NonZero,
+            self.resolution,
+        )?)?;
+        Ok(outside.is_empty() || outside.area() <= 0.25 * void_poly.area())
+    }
+}
+
+fn strictly_inside(inner: BBox, outer: BBox) -> bool {
+    inner.min.x > outer.min.x
+        && inner.min.y > outer.min.y
+        && inner.max.x < outer.max.x
+        && inner.max.y < outer.max.y
+}
+
+/// Even-odd point-in-ring test.
+fn ring_contains(ring: &[[f64; 2]], p: Point) -> bool {
+    let mut inside = false;
+    for (i, a) in ring.iter().enumerate() {
+        let b = ring[(i + 1) % ring.len()];
+        if (a[1] > p.y) != (b[1] > p.y) && p.x < a[0] + (p.y - a[1]) / (b[1] - a[1]) * (b[0] - a[0])
+        {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+/// A point just inside a counter-clockwise ring, off its longest edge.
+fn interior_point(ring: &[[f64; 2]]) -> Option<Point> {
+    let n = ring.len();
+    let mut edges = (0..n).collect::<Vec<_>>();
+    let length = |i: usize| {
+        let (a, b) = (ring[i], ring[(i + 1) % n]);
+        (b[0] - a[0]).hypot(b[1] - a[1])
+    };
+    edges.sort_by(|&i, &j| length(j).total_cmp(&length(i)));
+    edges.into_iter().take(8).find_map(|i| {
+        let (a, b) = (ring[i], ring[(i + 1) % n]);
+        let len = length(i);
+        if len <= 0.0 {
+            return None;
+        }
+        let nudge = 1e-4;
+        let p = Point::new(
+            0.5 * (a[0] + b[0]) - (b[1] - a[1]) / len * nudge,
+            0.5 * (a[1] + b[1]) + (b[0] - a[0]) / len * nudge,
+        );
+        ring_contains(ring, p).then_some(p)
+    })
 }
 
 struct DraftPass {
@@ -269,7 +441,13 @@ struct WebBuilder<'a> {
     /// Per rim width: whether it pinches a channel.
     pinch_cache: FxHashMap<u64, bool>,
     /// Per rim width: the perimeter rim's band clipped to each tile.
-    boundary_cache: FxHashMap<u64, Vec<std::sync::Arc<Vec<ContourBuf>>>>,
+    boundary_cache: FxHashMap<
+        u64,
+        (
+            std::sync::Arc<Option<ContourSet>>,
+            Vec<std::sync::Arc<Vec<ContourBuf>>>,
+        ),
+    >,
     lattice: DenseCopperLattice,
     site_table: SiteTable,
     site_radii: Vec<f64>,
@@ -675,15 +853,18 @@ impl<'a> WebBuilder<'a> {
                     )
                 })
                 .collect::<Vec<_>>();
-            self.boundary_cache.insert(key, boundaries);
+            self.boundary_cache
+                .insert(key, (std::sync::Arc::new(band), boundaries));
         }
+        let (band, boundaries) = &self.boundary_cache[&key];
         Ok(cores
             .into_iter()
-            .zip(self.boundary_cache[&key].iter())
+            .zip(boundaries)
             .map(|(core, boundary)| RimTile {
                 core,
                 window: core.expand(RIM_TILE_MARGIN_MM),
                 boundary: boundary.clone(),
+                band: band.clone(),
                 strokes: None,
                 union: None,
                 slivers: Vec::new(),
@@ -1828,6 +2009,59 @@ mod tests {
             })
             .collect();
         ContourSet::union_all(res, fills).unwrap()
+    }
+
+    /// A narrow channel longer than a tile's margin, crossing the seam
+    /// between two tiles, leaves both windows; it is still found, once, by
+    /// the tile whose core holds its centre.
+    #[test]
+    fn sliver_crossing_a_tile_seam_is_found_once() {
+        let usable = rect(0.0, 0.0, 24.0, 12.0);
+        let site = DenseCopperLatticeSite { column: 0, row: 0 };
+        // Walls 0.5 mm wide around a 0.15 mm channel from x = 7 to x = 16.
+        let wall = |start: Point, end: Point| ClippedEdge {
+            start,
+            end,
+            width_um: 500,
+            start_on_boundary: false,
+            end_on_boundary: false,
+            interior_cell_edge: false,
+            sites: (site, site),
+        };
+        let corners = [
+            Point::new(7.0, 5.0),
+            Point::new(16.0, 5.0),
+            Point::new(16.0, 5.65),
+            Point::new(7.0, 5.65),
+        ];
+        let walls = (0..4)
+            .map(|i| wall(corners[i], corners[(i + 1) % 4]))
+            .collect::<Vec<_>>();
+        let slivers = [(0.0, 12.0), (12.0, 24.0)].map(|(x0, x1)| {
+            let core = BBox::new(Point::new(x0, 0.0), Point::new(x1, 12.0));
+            let mut tile = RimTile {
+                core,
+                window: core.expand(RIM_TILE_MARGIN_MM),
+                boundary: std::sync::Arc::new(Vec::new()),
+                band: std::sync::Arc::new(None),
+                strokes: None,
+                union: None,
+                slivers: Vec::new(),
+            };
+            tile.refresh(
+                &walls,
+                &usable,
+                V1.pitch_mm,
+                V1.minimum_partial_void_inradius_mm(),
+                usable.resolution,
+            )
+            .unwrap();
+            tile.slivers
+        });
+        assert_eq!(slivers[0].len(), 1, "left tile: {:?}", slivers[0]);
+        assert!(slivers[1].is_empty(), "right tile: {:?}", slivers[1]);
+        let bbox = ring_bbox(&slivers[0][0]);
+        assert!(bbox.min.x < 7.5 && bbox.max.x > 15.5, "{bbox:?}");
     }
 
     /// The closed-form copper of a walled cell matches the measured union of
