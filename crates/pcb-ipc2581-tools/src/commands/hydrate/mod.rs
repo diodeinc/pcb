@@ -104,11 +104,32 @@ impl HydrateContext {
         w.start_element(&q("Spec"), &[("name", spec.name.as_str())]);
         w.start_element(&q("General"), &[("type", "CONFIGURATION")]);
         for (k, v) in &spec.properties {
-            let (attr, val) = match v {
-                PropertyValue::Text(t) => ("text", t.clone()),
-                PropertyValue::Number(n) => ("value", n.to_string()),
-            };
-            w.empty_element(&q("Property"), &[("name", k.as_str()), (attr, &val)]);
+            match v {
+                PropertyValue::Text(t) => {
+                    w.empty_element(&q("Property"), &[("name", k.as_str()), ("text", t)]);
+                }
+                PropertyValue::Number(n) => {
+                    let val = n.to_string();
+                    w.empty_element(&q("Property"), &[("name", k.as_str()), ("value", &val)]);
+                }
+                PropertyValue::Quantity(qty) => {
+                    ensure!(
+                        ipc2581::schema_enumeration("propertyUnitType")
+                            .contains(&qty.unit.as_str()),
+                        "unit {:?} is not an IPC-2581C propertyUnitType",
+                        qty.unit
+                    );
+                    let val = qty.value.to_string();
+                    w.empty_element(
+                        &q("Property"),
+                        &[
+                            ("name", k.as_str()),
+                            ("value", &val),
+                            ("unit", qty.unit.as_str()),
+                        ],
+                    );
+                }
+            }
         }
         w.end_element(&q("General"));
         w.end_element(&q("Spec"));
@@ -1559,5 +1580,174 @@ mod tests {
         ipc2581::validate(&once).unwrap();
         assert!(!once.contains(r#"id="UNKNOWN""#));
         assert!(hydrate(&once, &combined_manifest).unwrap().xml.is_none());
+    }
+
+    #[test]
+    fn spec_property_unit_validates_round_trips_and_tracks_changes() {
+        let with_qty = |qty: serde_json::Value| {
+            serde_json::json!({
+                "schema_version": 1,
+                "provenance": {
+                    "changedBy": "UNKNOWN",
+                    "additionalSpecs": [{
+                        "name": "LOT:A",
+                        "properties": {
+                            "supplier": "Digi-Key",
+                            "diode.allocatedQuantity": qty
+                        }
+                    }]
+                }
+            })
+        };
+
+        let m_item = with_qty(serde_json::json!({"value": 20, "unit": "ITEM"}));
+        let xml = hydrate_json(BOARD_XML, m_item.clone())
+            .unwrap()
+            .xml
+            .unwrap();
+        ipc2581::validate(&xml).unwrap();
+        assert!(
+            xml.contains(r#"<Property name="diode.allocatedQuantity" value="20" unit="ITEM"/>"#)
+        );
+        let ipc = ipc2581::Ipc2581::parse(&xml).unwrap();
+        let prov = crate::accessors::IpcAccessor::new(&ipc).provenance();
+        assert_eq!(
+            prov.specs[0].properties["diode.allocatedQuantity"],
+            PropertyValue::Quantity(crate::accessors::PropertyQuantity {
+                value: 20.into(),
+                unit: "ITEM".into(),
+            })
+        );
+
+        // Re-hydrating with identical value and unit is a no-op.
+        assert!(hydrate_json(&xml, m_item.clone()).unwrap().xml.is_none());
+
+        // Changing unit, dropping unit, and re-adding unit each trigger an update.
+        let xml_mm = hydrate_json(
+            &xml,
+            with_qty(serde_json::json!({"value": 20, "unit": "MM"})),
+        )
+        .unwrap()
+        .xml
+        .expect("unit change must update");
+        ipc2581::validate(&xml_mm).unwrap();
+        assert!(
+            xml_mm.contains(r#"<Property name="diode.allocatedQuantity" value="20" unit="MM"/>"#)
+        );
+
+        let xml_bare = hydrate_json(&xml_mm, with_qty(serde_json::json!(20)))
+            .unwrap()
+            .xml
+            .expect("dropping unit must update");
+        ipc2581::validate(&xml_bare).unwrap();
+        assert!(xml_bare.contains(r#"<Property name="diode.allocatedQuantity" value="20"/>"#));
+        assert!(!xml_bare.contains(r#"unit="MM""#));
+
+        let xml_readded = hydrate_json(&xml_bare, m_item)
+            .unwrap()
+            .xml
+            .expect("adding unit must update");
+        assert!(
+            xml_readded
+                .contains(r#"<Property name="diode.allocatedQuantity" value="20" unit="ITEM"/>"#)
+        );
+
+        // Invalid unit enum or malformed object is rejected.
+        assert!(
+            hydrate_json(
+                BOARD_XML,
+                with_qty(serde_json::json!({"value": 20, "unit": "PCS"}))
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("propertyUnitType")
+        );
+        for bad in [
+            serde_json::json!({"value": 20}),
+            serde_json::json!({"value": "20", "unit": "ITEM"}),
+            serde_json::json!({"value": 20, "unit": "ITEM", "extra": true}),
+        ] {
+            assert!(
+                serde_json::from_value::<HydrateManifest>(with_qty(bad.clone())).is_err(),
+                "should reject {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn bom_internal_part_number_validates_updates_and_preserves_when_omitted() {
+        let bom_manifest = |ipn: Option<&str>| {
+            let mut sel = serde_json::json!({
+                "path": "Power.R1",
+                "manufacturerId": "550e8400-e29b-41d4-a716-446655440000",
+                "manufacturer": "Yageo",
+                "mpn": "RC0402FR-0710KL"
+            });
+            if let Some(ipn) = ipn {
+                sel["internalPartNumber"] = serde_json::json!(ipn);
+            }
+            serde_json::json!({ "schema_version": 1, "bom": [sel] })
+        };
+
+        let xml1 = hydrate_json(BOARD_XML, bom_manifest(Some("part_abc&1")))
+            .unwrap()
+            .xml
+            .unwrap();
+        ipc2581::validate(&xml1).unwrap();
+        let ipc1 = ipc2581::Ipc2581::parse(&xml1).unwrap();
+        assert_eq!(
+            ipc1.bom().unwrap().items[0]
+                .internal_part_number
+                .map(|s| ipc1.resolve(s)),
+            Some("part_abc&1")
+        );
+
+        // Re-hydrating with the same internalPartNumber is a no-op.
+        assert!(
+            hydrate_json(&xml1, bom_manifest(Some("part_abc&1")))
+                .unwrap()
+                .xml
+                .is_none()
+        );
+
+        // Changing internalPartNumber replaces the old attribute.
+        let xml2 = hydrate_json(&xml1, bom_manifest(Some("part_def")))
+            .unwrap()
+            .xml
+            .expect("changed internalPartNumber must update");
+        ipc2581::validate(&xml2).unwrap();
+        let ipc2 = ipc2581::Ipc2581::parse(&xml2).unwrap();
+        assert_eq!(
+            ipc2.bom().unwrap().items[0]
+                .internal_part_number
+                .map(|s| ipc2.resolve(s)),
+            Some("part_def")
+        );
+
+        // Omitting internalPartNumber leaves an existing BomItem@internalPartNumber intact.
+        assert!(
+            hydrate_json(&xml2, bom_manifest(None))
+                .unwrap()
+                .xml
+                .is_none()
+        );
+
+        // Empty/padded values and conflicting OEM selections are rejected.
+        for bad in ["", " part_1 "] {
+            assert!(hydrate_json(BOARD_XML, bom_manifest(Some(bad))).is_err());
+        }
+        assert!(
+            hydrate_json(
+                BOARD_XML,
+                serde_json::json!({
+                    "schema_version": 1,
+                    "bom": [
+                        {"path": "Power.R1", "manufacturerId": "550e8400-e29b-41d4-a716-446655440000", "manufacturer": "Y", "mpn": "M", "internalPartNumber": "part_1"},
+                        {"path": "kicad::R2", "refdes": "R2", "manufacturerId": "550e8400-e29b-41d4-a716-446655440000", "manufacturer": "Y", "mpn": "M", "internalPartNumber": "part_2"}
+                    ]
+                })
+            )
+            .is_err()
+        );
     }
 }

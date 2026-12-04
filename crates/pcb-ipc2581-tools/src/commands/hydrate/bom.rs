@@ -52,6 +52,7 @@ pub struct BomSelection {
     pub manufacturer_id: Uuid,
     pub manufacturer: String,
     pub mpn: String,
+    pub internal_part_number: Option<String>,
     pub distributor: Option<String>,
     pub distributor_part_id: Option<String>,
     pub external_part_library: Option<String>,
@@ -94,6 +95,7 @@ fn validate_selections(selections: &[BomSelection]) -> Result<()> {
             ("refdes", s.refdes.as_deref()),
             ("manufacturer", Some(s.manufacturer.as_str())),
             ("mpn", Some(s.mpn.as_str())),
+            ("internalPartNumber", s.internal_part_number.as_deref()),
             ("distributor", s.distributor.as_deref()),
             ("distributorPartId", s.distributor_part_id.as_deref()),
             ("externalPartLibrary", s.external_part_library.as_deref()),
@@ -202,6 +204,12 @@ pub(crate) fn bom_edits(
             })
             .and_then(|t| doc.attr(t, "textualCharacteristicValue")?.split_once(':'));
         apply_avl(&mut avl, &mut i, &mfr_id, s, oem, prev_fl)?;
+
+        if let Some(ipn) = s.internal_part_number.as_deref()
+            && doc.attr(*item, "internalPartNumber") != Some(ipn)
+        {
+            edits.push(doc.set_attr(*item, "internalPartNumber", ipn));
+        }
 
         let spec_ref_tag = prefixed(tag_prefix(doc.source(*item)), "SpecRef");
         let mut w = XmlWriter::new();
