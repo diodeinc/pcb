@@ -8,6 +8,8 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+## [0.4.108] - 2026-12-04
+
 ### Added
 
 - `pcb gltf export` (and `pcb-step` board loading) accepts standalone `.kicad_mod` footprints (`(footprint ...)` and legacy KiCad 5 `(module ...)`), rendering pads, drills, paste, silkscreen, and embedded or resolved 3D models without requiring `Edge.Cuts` or adding a board body unless `--synthesize-outline` is passed.
@@ -2728,7 +2730,8 @@ Tvs(package="DO-214AA", direction="Unidirectional", reverse_standoff_voltage="24
 - Error on invalid type passed to `io()`
 - Format the auto-generated component .zen files
 
-[Unreleased]: https://github.com/diodeinc/pcb/compare/v0.4.107...HEAD
+[Unreleased]: https://github.com/diodeinc/pcb/compare/v0.4.108...HEAD
+[0.4.108]: https://github.com/diodeinc/pcb/compare/v0.4.107...v0.4.108
 [0.4.107]: https://github.com/diodeinc/pcb/compare/v0.4.106...v0.4.107
 [0.4.106]: https://github.com/diodeinc/pcb/compare/v0.4.105...v0.4.106
 [0.4.105]: https://github.com/diodeinc/pcb/compare/v0.4.104...v0.4.105

@@ -3157,7 +3157,7 @@ dependencies = [
 
 [[package]]
 name = "newstroke"
-version = "0.4.107"
+version = "0.4.108"
 
 [[package]]
 name = "nibble_vec"
@@ -3560,7 +3560,7 @@ dependencies = [
 
 [[package]]
 name = "pcb-command-runner"
-version = "0.4.107"
+version = "0.4.108"
 dependencies = [
  "anyhow",
  "os_pipe",
@@ -3570,7 +3570,7 @@ dependencies = [
 
 [[package]]
 name = "pcb-component-gen"
-version = "0.4.107"
+version = "0.4.108"
 dependencies = [
  "anyhow",
  "deunicode",
@@ -3581,7 +3581,7 @@ dependencies = [
 
 [[package]]
 name = "pcb-diode-api"
-version = "0.4.107"
+version = "0.4.108"
 dependencies = [
  "anstream",
  "anyhow",
@@ -3619,7 +3619,7 @@ dependencies = [
 
 [[package]]
 name = "pcb-diode-uri"
-version = "0.4.107"
+version = "0.4.108"
 dependencies = [
  "thiserror",
  "url",
@@ -3628,7 +3628,7 @@ dependencies = [
 
 [[package]]
 name = "pcb-eda"
-version = "0.4.107"
+version = "0.4.108"
 dependencies = [
  "anyhow",
  "pcb-sexpr",
@@ -3640,7 +3640,7 @@ dependencies = [
 
 [[package]]
 name = "pcb-fmt"
-version = "0.4.107"
+version = "0.4.108"
 dependencies = [
  "anyhow",
  "ruff_formatter",
@@ -3649,7 +3649,7 @@ dependencies = [
 
 [[package]]
 name = "pcb-gltf"
-version = "0.4.107"
+version = "0.4.108"
 dependencies = [
  "anyhow",
  "atomicwrites",
@@ -3689,7 +3689,7 @@ dependencies = [
 
 [[package]]
 name = "pcb-ipc-wasm"
-version = "0.4.107"
+version = "0.4.108"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3709,7 +3709,7 @@ dependencies = [
 
 [[package]]
 name = "pcb-ipc2581-tools"
-version = "0.4.107"
+version = "0.4.108"
 dependencies = [
  "anstream",
  "anyhow",
@@ -3772,7 +3772,7 @@ dependencies = [
 
 [[package]]
 name = "pcb-kicad"
-version = "0.4.107"
+version = "0.4.108"
 dependencies = [
  "anyhow",
  "atomicwrites",
@@ -3791,7 +3791,7 @@ dependencies = [
 
 [[package]]
 name = "pcb-kicad-sch"
-version = "0.4.107"
+version = "0.4.108"
 dependencies = [
  "anyhow",
  "insta",
@@ -3809,7 +3809,7 @@ dependencies = [
 
 [[package]]
 name = "pcb-launcher"
-version = "0.4.107"
+version = "0.4.108"
 dependencies = [
  "anstream",
  "anyhow",
@@ -3824,7 +3824,7 @@ dependencies = [
 
 [[package]]
 name = "pcb-layout"
-version = "0.4.107"
+version = "0.4.108"
 dependencies = [
  "anyhow",
  "assert_fs",
@@ -3853,7 +3853,7 @@ dependencies = [
 
 [[package]]
 name = "pcb-native-dialog"
-version = "0.4.107"
+version = "0.4.108"
 dependencies = [
  "anstream",
  "anyhow",
@@ -3861,7 +3861,7 @@ dependencies = [
 
 [[package]]
 name = "pcb-sch"
-version = "0.4.107"
+version = "0.4.108"
 dependencies = [
  "allocative",
  "anyhow",
@@ -3886,7 +3886,7 @@ dependencies = [
 
 [[package]]
 name = "pcb-sexpr"
-version = "0.4.107"
+version = "0.4.108"
 dependencies = [
  "base64",
  "bumpalo",
@@ -3899,7 +3899,7 @@ dependencies = [
 
 [[package]]
 name = "pcb-sim"
-version = "0.4.107"
+version = "0.4.108"
 dependencies = [
  "anyhow",
  "dirs",
@@ -3911,7 +3911,7 @@ dependencies = [
 
 [[package]]
 name = "pcb-starlark-lsp"
-version = "0.4.107"
+version = "0.4.108"
 dependencies = [
  "anstream",
  "anyhow",
@@ -3934,7 +3934,7 @@ dependencies = [
 
 [[package]]
 name = "pcb-step"
-version = "0.4.107"
+version = "0.4.108"
 dependencies = [
  "anyhow",
  "atomicwrites",
@@ -3956,7 +3956,7 @@ dependencies = [
 
 [[package]]
 name = "pcb-test-utils"
-version = "0.4.107"
+version = "0.4.108"
 dependencies = [
  "assert_cmd",
  "assert_fs",
@@ -3973,7 +3973,7 @@ dependencies = [
 
 [[package]]
 name = "pcb-ui"
-version = "0.4.107"
+version = "0.4.108"
 dependencies = [
  "anyhow",
  "colored",
@@ -3984,7 +3984,7 @@ dependencies = [
 
 [[package]]
 name = "pcb-zen"
-version = "0.4.107"
+version = "0.4.108"
 dependencies = [
  "anstream",
  "anyhow",
@@ -4026,7 +4026,7 @@ dependencies = [
 
 [[package]]
 name = "pcb-zen-core"
-version = "0.4.107"
+version = "0.4.108"
 dependencies = [
  "allocative",
  "anstream",
@@ -4063,7 +4063,7 @@ dependencies = [
 
 [[package]]
 name = "pcb-zen-wasm"
-version = "0.4.107"
+version = "0.4.108"
 dependencies = [
  "console_error_panic_hook",
  "console_log",
@@ -4085,7 +4085,7 @@ dependencies = [
 
 [[package]]
 name = "pcbc"
-version = "0.4.107"
+version = "0.4.108"
 dependencies = [
  "anstream",
  "anyhow",
@@ -4595,7 +4595,7 @@ dependencies = [
 
 [[package]]
 name = "rectify"
-version = "0.4.107"
+version = "0.4.108"
 dependencies = [
  "anstream",
  "anyhow",
