@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use ipc2581::types::Characteristics;
 use serde::{Deserialize, Serialize};
 
-use super::IpcAccessor;
+use super::{DIGIKEY_DEFINITION_SOURCE, IpcAccessor};
 
 /// A manufacturer-qualified alternative from IPC characteristics or AVL data.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -55,7 +55,12 @@ impl<'a> IpcAccessor<'a> {
                 let val_str = self.ipc.resolve(val).to_string();
 
                 match name_lower.as_str() {
-                    "package" | "footprint" => {
+                    // Keep distributor packaging (e.g. Tape & Reel) as an ordinary
+                    // property. It isn't the engineering footprint.
+                    "package" | "footprint"
+                        if textual.definition_source.map(|s| self.ipc.resolve(s))
+                            != Some(DIGIKEY_DEFINITION_SOURCE) =>
+                    {
                         if !val_str.trim().is_empty() {
                             data.package = Some(val_str);
                         }

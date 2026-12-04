@@ -224,10 +224,7 @@ fn stackup_json(board: &Board, stackup: &AuthoredStackup) -> Value {
             let copper_role = (kind == "Copper").then(|| {
                 let idx = board.copper_layers.iter().position(|&c| c == name)?;
                 let role = (*board.copper_layer_roles.get(idx)?)?;
-                Some(normalize_keyword(
-                    role,
-                    &["signal", "power", "mixed", "jumper", "ground"],
-                ))
+                Some(normalize_keyword(role, crate::board::COPPER_ROLES))
             });
             let dielectric_form = (kind == "Dielectric").then(|| {
                 layer

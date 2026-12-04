@@ -17,6 +17,7 @@ if plating:
 
 _mech = plating == Plating("Mechanical")
 P1 = None if _mech else io(Net, optional=True)
+pins = {} if _mech else {"1": P1}
 _size = {"M2": "2.2mm", "M2.5": "2.7mm", "M3": "3.2mm", "M4": "4.3mm", "M5": "5.3mm", "M6": "6.4mm", "M8": "8.4mm"}[
     diameter.value
 ]
@@ -38,7 +39,7 @@ Component(
         + ".kicad_mod"
     ),
     prefix="H",
-    pins={} if _mech else {"1": P1},
+    pins=pins,
     properties=properties,
     skip_bom=True,
     skip_pos=True,

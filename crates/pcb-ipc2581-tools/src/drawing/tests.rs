@@ -234,12 +234,14 @@ fn printed(source: &Source<'_>) -> Vec<(data::FabLayer, bool)> {
 #[test]
 fn a_board_draws_its_outline_its_drill_pattern_then_two_layers_a_sheet() {
     let options = FabDrawingOptions::default();
-    let pdf = draw(BOARD, &options);
+    let board = BOARD.replace("widget", "fab_2_sensor");
+    let pdf = draw(&board, &options);
     assert!(pdf.starts_with(b"%PDF-"));
     // The board, its drill pattern, then five layers two to a sheet.
     assert_eq!(page_count(&pdf), 5);
-    assert_eq!(pdf, draw(BOARD, &options), "a drawing is deterministic");
+    assert_eq!(pdf, draw(&board, &options), "a drawing is deterministic");
     let text = String::from_utf8_lossy(&pdf);
+    assert!(text.contains("fab_2_sensor fabrication drawing"));
     assert!(text.contains("/MediaBox [0 0 841.8898 595.2756]"), "A4");
 }
 

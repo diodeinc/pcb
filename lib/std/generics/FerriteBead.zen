@@ -1,3 +1,50 @@
-load("_tables.zen", "make_ferrite_bead", Mount="SMD_MOUNT", Package="R_PACKAGE")
+load("../io.zen", "io")
+load("../nets.zen", "Net")
+load("../units.zen", "Current", "Frequency", "Impedance", "Resistance")
+load(
+    "_tables.zen",
+    "FB_DEFAULT_FREQUENCY",
+    "FB_DEFAULT_IMPEDANCE",
+    "R_FOOTPRINTS",
+    "SMD",
+    "device_symbol",
+    "fb_spice_args",
+    "format_value",
+    "optional_properties",
+    Mount="SMD_MOUNT",
+    Package="R_PACKAGE",
+)
 
-make_ferrite_bead()
+package = config(Package)
+dcr = config(Resistance, optional=True, help="DC resistance")
+impedance = config("value", Impedance, default=FB_DEFAULT_IMPEDANCE, optional=True, help="Impedance at rated frequency")
+frequency = config(Frequency, default=FB_DEFAULT_FREQUENCY, optional=True, help="Rated frequency for impedance spec")
+mpn = config(str, optional=True, help="Manufacturer Part Number")
+manufacturer = config(str, optional=True, help="Manufacturer")
+mount = config(Mount, default=SMD, optional=True, help="Mounting type")
+current = config(Current, optional=True, help="Maximum rated current")
+if not impedance:
+    error("FerriteBead requires 'value' to be specified")
+
+properties = optional_properties(
+    {"value": format_value(impedance, current, frequency), "package": package, "impedance": impedance},
+    dcr=dcr,
+    frequency=frequency,
+    current=current,
+)
+P1 = io(Net)
+P2 = io(Net)
+if package not in R_FOOTPRINTS:
+    error("Invalid package: " + str(package))
+
+Component(
+    name="FB",
+    part=builtin.Part(mpn=mpn, manufacturer=manufacturer) if mpn and manufacturer else None,
+    symbol=device_symbol("FerriteBead_Small"),
+    footprint=File(R_FOOTPRINTS[package]),
+    prefix="FB",
+    pins={"1": P1, "2": P2},
+    spice_model=SpiceModel("spice/FerriteBead.lib", "FB", nets=[P1, P2], args=fb_spice_args(impedance, frequency, dcr)),
+    properties=properties,
+    type="ferrite_bead",
+)

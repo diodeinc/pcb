@@ -89,15 +89,14 @@ impl BuildEvalState {
                 })
         });
         let pending_linked = spawned_preload.flatten();
-        let has_linked_schematic = pending_linked.is_some()
-            || eval_result
-                .output
-                .as_ref()
-                .and_then(resolve_root_schematic_project_path)
-                .is_some();
         let mut diagnostics = eval_result.diagnostics;
 
         let (eval_output, schematic) = if let Some(eval_output) = eval_result.output {
+            // An unresolved (or malformed) link still needs sch.project diagnostics.
+            let has_linked_schematic = eval_output
+                .sch_module()
+                .properties()
+                .contains_key(pcb_sch::ATTR_SCHEMATIC_PATH);
             let mode = if full_schematic || has_linked_schematic {
                 pcb_zen_core::convert::SchematicBuildMode::Full
             } else {

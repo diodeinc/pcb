@@ -53,8 +53,7 @@ pub struct Scene {
 
 /// A model reference used at one scale.
 pub struct Model {
-    /// The model as the footprint names it, with `kicad-embed://` if so.
-    pub key: String,
+    pub file: crate::ModelFile,
     /// Per-axis, before the model's rotation.
     pub scale: DVec3,
 }
@@ -62,10 +61,11 @@ pub struct Model {
 impl Model {
     /// The model's display name: the file stem of its key.
     pub fn name(&self) -> &str {
-        std::path::Path::new(self.key.rsplit(['/', '\\']).next().unwrap_or(&self.key))
+        let path = &self.file.path;
+        std::path::Path::new(path.rsplit(['/', '\\']).next().unwrap_or(path))
             .file_stem()
             .and_then(|s| s.to_str())
-            .unwrap_or(&self.key)
+            .unwrap_or(path)
     }
 
     pub fn uniform_scale(&self) -> Option<f64> {
@@ -519,18 +519,15 @@ impl Scene {
                     continue;
                 }
                 entry(Status::Rendered, None);
-                let key = model.path();
+                let file = board.model_file(fp, model.path());
                 let index_of = match self
                     .models
                     .iter()
-                    .position(|m| m.key == key && m.scale == scale)
+                    .position(|m| m.file == file && m.scale == scale)
                 {
                     Some(i) => i,
                     None => {
-                        self.models.push(Model {
-                            key: key.into_owned(),
-                            scale,
-                        });
+                        self.models.push(Model { file, scale });
                         self.models.len() - 1
                     }
                 };

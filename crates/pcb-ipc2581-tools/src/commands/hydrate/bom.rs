@@ -15,10 +15,10 @@ use crate::utils::history::{prefixed, tag_prefix};
 
 use super::{HydrateContext, children_named, replace_textual_namespaces};
 
+pub(crate) use crate::accessors::DIGIKEY_DEFINITION_SOURCE;
 pub(crate) const MANUFACTURER_ENTERPRISE_PREFIX: &str = "diode-mfr-";
 const OFFER: &str = "urn:diode:ipc2581:offer:v1";
 const SUPPLIER_REF: &str = "SelectedSupplierEnterpriseRef";
-pub(crate) const DIGIKEY_DEFINITION_SOURCE: &str = "urn:diode:ipc2581:digikey:v1";
 // The Dec 3 nightly stored floor-life ownership on the BOM instead of the AVL part.
 pub(crate) const DIGIKEY_AVL_DEFINITION_SOURCE: &str = "urn:diode:ipc2581:digikey-avl:v1";
 pub(crate) const DIGIKEY_FLOOR_LIFE_PREFIX: &str = "urn:diode:ipc2581:digikey-floor-life:v1:";

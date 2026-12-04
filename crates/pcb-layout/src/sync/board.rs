@@ -433,16 +433,6 @@ impl<'a> Order<'a> {
         let uuid = child_text(list, "uuid").unwrap_or("").to_string();
         let layers = self.layers(node, &[]);
         let layer = layers.first().copied().unwrap_or(u32::MAX);
-        let drawing = |kind: u8, shape: Vec<i64>| {
-            Some(Slot::Drawing {
-                kind,
-                layer,
-                font: String::new(),
-                shape,
-                text: String::new(),
-                uuid: uuid.clone(),
-            })
-        };
         let track = |kind: u8| {
             let net = child_text(list, "net").unwrap_or("");
             // A via sorts by the layer it starts on, the first it names.
@@ -457,11 +447,22 @@ impl<'a> Order<'a> {
         };
         match kind {
             "footprint" => Some(Slot::Footprint { layers, uuid }),
-            "image" => drawing(1, Vec::new()),
-            "gr_text" => {
-                let (font, shape, text) = text_order(list);
+            "segment" => track(0),
+            "via" => track(1),
+            "arc" => track(2),
+            "zone" => Some(Slot::Zone { layers, uuid }),
+            "group" => Some(Slot::Group { layers, uuid }),
+            _ => {
+                let rank = drawing_rank(kind)?;
+                let (font, shape, text) = match kind {
+                    "gr_text" => text_order(list),
+                    _ if rank == 0 => {
+                        (String::new(), shape_order(&kind[3..], list)?, String::new())
+                    }
+                    _ => Default::default(),
+                };
                 Some(Slot::Drawing {
-                    kind: 2,
+                    kind: rank,
                     layer,
                     font,
                     shape,
@@ -469,17 +470,22 @@ impl<'a> Order<'a> {
                     uuid,
                 })
             }
-            "gr_text_box" => drawing(3, Vec::new()),
-            "table" => drawing(4, Vec::new()),
-            "dimension" => drawing(5, Vec::new()),
-            "segment" => track(0),
-            "via" => track(1),
-            "arc" => track(2),
-            "zone" => Some(Slot::Zone { layers, uuid }),
-            "group" => Some(Slot::Group { layers, uuid }),
-            _ => drawing(0, shape_order(kind.strip_prefix("gr_")?, list)?),
         }
     }
+}
+
+/// The drawings a board can receive from a fragment, in KiCad's item order.
+pub(super) fn drawing_rank(kind: &str) -> Option<u8> {
+    Some(match kind {
+        "gr_line" | "gr_rect" | "gr_circle" | "gr_arc" | "gr_poly" | "gr_curve" => 0,
+        "image" => 1,
+        "gr_text" => 2,
+        "gr_text_box" => 3,
+        "table" => 4,
+        "dimension" => 5,
+        "barcode" => 6,
+        _ => return None,
+    })
 }
 
 /// How KiCad compares a board's texts on one layer: by font, size, stroke

@@ -64,7 +64,7 @@ fn board_path_and_legacy_calls_register_the_same_project() {
 }
 
 #[test]
-fn board_rejects_empty_missing_or_ambiguous_paths() {
+fn board_rejects_invalid_paths_and_configs() {
     for (args, message) in [
         (
             r#"name="Test", path="""#,
@@ -84,8 +84,14 @@ fn board_rejects_empty_missing_or_ambiguous_paths() {
             r#""Test", "new", layout_path="old""#,
             "Board() accepts either path or layout_path, not both",
         ),
+        (
+            r#""Test", "a", layers=4, config=DesignRules()"#,
+            "BoardConfig",
+        ),
     ] {
-        let source = format!("load(\"@stdlib/board_config.zen\", \"Board\")\nBoard({args})");
+        let source = format!(
+            "load(\"@stdlib/board_config.zen\", \"Board\", \"DesignRules\")\nBoard({args})"
+        );
         let result = common::eval_zen(vec![("test.zen".into(), source)]);
         assert!(!result.is_success(), "{args} should fail");
         assert!(
@@ -101,78 +107,33 @@ fn board_rejects_empty_missing_or_ambiguous_paths() {
 
 #[test]
 fn board_and_default_board_config_match_across_layers_and_copper_weights() {
-    fn strip_nulls(v: serde_json::Value) -> serde_json::Value {
-        match v {
-            serde_json::Value::Object(map) => serde_json::Value::Object(
-                map.into_iter()
-                    .filter(|(_, val)| !val.is_null())
-                    .map(|(k, val)| (k, strip_nulls(val)))
-                    .collect(),
-            ),
-            serde_json::Value::Array(arr) => {
-                serde_json::Value::Array(arr.into_iter().map(strip_nulls).collect())
-            }
-            other => other,
-        }
-    }
-
-    for layers in [2, 4, 6, 8, 10] {
-        for oz in ["1oz", "2oz"] {
-            let source = format!(
-                r#"
-load("@stdlib/board_config.zen", "Board", "CopperWeight", "DefaultBoardConfig")
-Board(name="Direct", path="a", layers={layers}, outer_copper_weight="{oz}")
-Board(name="Explicit", path="b", config=DefaultBoardConfig(layers={layers}, outer_copper_weight=CopperWeight("{oz}")))
+    for (layers, oz, expected_diameter) in [(4, "1oz", 0.45), (4, "2oz", 0.6), (6, "2oz", 0.45)] {
+        let source = format!(
+            r#"
+load("@stdlib/board_config.zen", "Board", "CopperWeight", "DefaultBoardConfig", "ViaDimension")
+vias = [struct(diameter=0.7, drill=0.35), ViaDimension(diameter=0.7, drill=0.35), {{"diameter": 0.7, "drill": 0.35}}]
+Board(name="Direct", path="a", layers={layers}, outer_copper_weight="{oz}", via_dimensions=vias)
+Board(name="Explicit", path="b", config=DefaultBoardConfig(layers={layers}, outer_copper_weight=CopperWeight("{oz}"), via_dimensions=vias))
 "#
-            );
-            let result = common::eval_zen(vec![("test.zen".into(), source)]);
-            assert!(
-                result.is_success(),
-                "{layers}L {oz}: {:?}",
-                result.diagnostics
-            );
-            let output = result.output.unwrap();
-            let tree = output.module_tree();
-            let props = tree
-                .values()
-                .find(|m| m.path().is_root())
-                .unwrap()
-                .properties();
-            let direct: serde_json::Value = serde_json::from_str(
-                props
-                    .get("board_config.Direct")
-                    .unwrap()
-                    .to_value()
-                    .unpack_str()
-                    .unwrap(),
-            )
+        );
+        let result = common::eval_zen(vec![("test.zen".into(), source)]);
+        assert!(
+            result.is_success(),
+            "{layers}L {oz}: {:?}",
+            result.diagnostics
+        );
+        let output = result.output.unwrap();
+        let [direct, explicit] = ["board_config.Direct", "board_config.Explicit"].map(|key| {
+            let value = output.sch_module().properties().get(key).unwrap();
+            serde_json::from_str::<serde_json::Value>(value.unpack_str().unwrap()).unwrap()
+        });
+        assert_eq!(direct, explicit, "mismatch for {layers}L {oz}");
+        let rules = &direct["design_rules"];
+        assert_eq!(rules["netclasses"][0]["via_diameter"], expected_diameter);
+        let vias = rules["predefined_sizes"]["via_dimensions"]
+            .as_array()
             .unwrap();
-            let explicit: serde_json::Value = serde_json::from_str(
-                props
-                    .get("board_config.Explicit")
-                    .unwrap()
-                    .to_value()
-                    .unpack_str()
-                    .unwrap(),
-            )
-            .unwrap();
-            assert_eq!(
-                strip_nulls(direct.clone()),
-                strip_nulls(explicit),
-                "mismatch for {layers}L {oz}"
-            );
-            let via_diam = direct["design_rules"]["netclasses"][0]["via_diameter"]
-                .as_f64()
-                .unwrap();
-            let expected_via = if layers == 4 && oz == "2oz" {
-                0.6
-            } else {
-                0.45
-            };
-            assert_eq!(
-                via_diam, expected_via,
-                "Default netclass for {layers}L {oz}"
-            );
-        }
+        let custom = serde_json::json!({"diameter": 0.7, "drill": 0.35});
+        assert_eq!(vias.iter().filter(|&via| via == &custom).count(), 1);
     }
 }

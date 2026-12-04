@@ -29,6 +29,8 @@ pub struct Board<'a> {
     pub(crate) vias: Vec<Via>,
     pub(crate) edges: Vec<RawEdge>,
     pub(crate) embedded: Vec<Embedded<'a>>,
+    /// Indices of board-wide files; footprint-local files belong to their footprint only.
+    pub(crate) board_files: Vec<usize>,
     /// Text variables the title block defines: TITLE, REVISION, COMMENT1..
     pub(crate) title_block: Vec<(String, String)>,
     pub(crate) pads: Vec<Pad>,
@@ -86,12 +88,8 @@ impl Tech {
     }
 
     fn of_layer(name: &str, copper: &[&str]) -> Option<Self> {
-        Self::from_layer(name).or_else(|| {
-            copper
-                .iter()
-                .position(|c| *c == name)
-                .map(|i| Self::Copper(i.min(62) as u8))
-        })
+        Self::from_layer(name)
+            .or_else(|| copper_layer_index(copper, name).map(|i| Self::Copper(i.min(62) as u8)))
     }
 
     pub(crate) fn front(self) -> bool {
@@ -280,6 +278,7 @@ pub(crate) struct Footprint<'a> {
     /// Pad bounds in the footprint's own frame.
     pub(crate) extent: Option<(Vec2, Vec2)>,
     pub(crate) models: std::ops::Range<u32>,
+    pub(crate) embedded: std::ops::Range<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -316,10 +315,8 @@ fn parse_front_back<'a>(p: &mut Parser<'a>) -> Result<[Option<bool>; 2], Error> 
 
 /// One 3D model attached to a footprint, with its KiCad placement transform.
 #[derive(Debug, Clone)]
-pub struct FootprintModel<'a> {
-    pub footprint_index: usize,
-    pub reference: Cow<'a, str>,
-    pub path: Cow<'a, str>,
+pub struct FootprintModel {
+    pub file: crate::ModelFile,
     pub hidden: bool,
     pub offset_mm: [f64; 3],
     pub rotate_deg: [f64; 3],
@@ -556,6 +553,7 @@ pub(crate) struct Embedded<'a> {
 }
 
 pub(crate) const DEFAULT_THICKNESS: f64 = 1.6;
+pub(crate) const COPPER_ROLES: &[&str] = &["signal", "power", "mixed", "jumper", "ground"];
 /// First file format version carrying via fill, cap and cover state.
 const VIA_PROTECTION_VERSION: u32 = 20250228;
 const DEFAULT_COPPER_THICKNESS: f64 = 0.035;
@@ -595,24 +593,33 @@ impl<'a> Board<'a> {
         self.standalone_footprint
     }
 
-    /// Every 3D model declared by every footprint on the board, in footprint
-    /// and model declaration order.
-    pub fn footprint_models(&self) -> impl Iterator<Item = FootprintModel<'_>> + '_ {
-        self.footprints
-            .iter()
-            .enumerate()
-            .flat_map(move |(footprint_index, fp)| {
-                let range = fp.models.start as usize..fp.models.end as usize;
-                self.models[range].iter().map(move |model| FootprintModel {
-                    footprint_index,
-                    reference: unescape(fp.reference),
-                    path: model.path(),
-                    hidden: model.hidden,
-                    offset_mm: model.offset.to_array(),
-                    rotate_deg: model.rotate.to_array(),
-                    scale: model.scale.to_array(),
-                })
-            })
+    /// All footprints, including those without a model, in board order and
+    /// in the default export frame (millimetres, y up).
+    pub fn footprint_placements(
+        &self,
+    ) -> impl Iterator<Item = (Cow<'_, str>, [f64; 2], crate::Side)> {
+        let frame = crate::outline::Frame { origin: Vec2::ZERO };
+        self.footprints.iter().map(move |fp| {
+            let side = if fp.back {
+                crate::Side::Back
+            } else {
+                crate::Side::Front
+            };
+            (unescape(fp.reference), frame.point(fp.at).to_array(), side)
+        })
+    }
+
+    /// One footprint's 3D models, in declaration order.
+    pub fn footprint_models(&self, footprint: usize) -> impl Iterator<Item = FootprintModel> {
+        let fp = &self.footprints[footprint];
+        let range = fp.models.start as usize..fp.models.end as usize;
+        self.models[range].iter().map(move |model| FootprintModel {
+            file: self.model_file(fp, model.path()),
+            hidden: model.hidden,
+            offset_mm: model.offset.to_array(),
+            rotate_deg: model.rotate.to_array(),
+            scale: model.scale.to_array(),
+        })
     }
 
     /// Copper layer names from top (`F.Cu`) to bottom (`B.Cu`).
@@ -646,6 +653,7 @@ impl<'a> Board<'a> {
             vias: Vec::new(),
             edges: Vec::new(),
             embedded: Vec::new(),
+            board_files: Vec::new(),
             title_block: Vec::new(),
             pads: Vec::new(),
             primitives: Vec::new(),
@@ -698,7 +706,10 @@ impl<'a> Board<'a> {
                 "general" => board.parse_general(&mut p)?,
                 "layers" => board.parse_layers(&mut p)?,
                 "setup" => board.parse_setup(&mut p)?,
-                "footprint" => board.parse_footprint(&mut p, &mut scratch)?,
+                "footprint" | "module" => {
+                    scratch.legacy = name == "module";
+                    board.parse_footprint(&mut p, &mut scratch)?;
+                }
                 "via" => board.parse_via(&mut p)?,
                 "net" => {
                     let code = p.atom()?.and_then(|c| c.parse().ok());
@@ -709,7 +720,11 @@ impl<'a> Board<'a> {
                 }
                 "segment" | "arc" if copper => board.parse_track(&mut p, name == "arc")?,
                 "zone" if copper => board.parse_zone(&mut p)?,
-                "embedded_files" => board.parse_embedded_files(&mut p)?,
+                "embedded_files" => {
+                    let start = board.embedded.len();
+                    board.parse_embedded_files(&mut p)?;
+                    board.board_files.extend(start..board.embedded.len());
+                }
                 "title_block" if graphics => board.parse_title_block(&mut p)?,
                 "gr_text" if graphics => {
                     let value = p.atom()?.unwrap_or("");
@@ -777,12 +792,13 @@ impl<'a> Board<'a> {
 
     fn parse_layers(&mut self, p: &mut Parser<'a>) -> Result<(), Error> {
         while p.open()?.is_some() {
-            if let Some(layer) = p.atom()?
-                && layer.ends_with(".Cu")
-            {
+            if let Some(layer) = p.atom()? {
                 let role = p.atom()?;
-                self.copper_layers.push(layer);
-                self.copper_layer_roles.push(role);
+                // Older boards name copper layers freely, e.g. Top and Bottom.
+                if layer.ends_with(".Cu") || role.is_some_and(|r| COPPER_ROLES.contains(&r)) {
+                    self.copper_layers.push(layer);
+                    self.copper_layer_roles.push(role);
+                }
             }
             p.skip()?;
         }
@@ -1003,6 +1019,7 @@ impl<'a> Board<'a> {
             nets: Vec::new(),
             extent: None,
             models: self.models.len() as u32..self.models.len() as u32,
+            embedded: self.embedded.len()..self.embedded.len(),
         };
         scratch.holes.clear();
         scratch.edges.clear();
@@ -1028,7 +1045,11 @@ impl<'a> Board<'a> {
                     p.skip()?;
                 }
                 "layer" => {
-                    fp.back = p.atom()?.is_some_and(|l| l.starts_with("B."));
+                    fp.back = p.atom()?.is_some_and(|l| {
+                        l.starts_with("B.")
+                            || (self.copper_layers.len() > 1
+                                && self.copper_layers.last() == Some(&l))
+                    });
                     p.skip()?;
                 }
                 "uuid" | "tstamp" => {
@@ -1278,6 +1299,7 @@ impl<'a> Board<'a> {
             });
         }
         fp.models.end = self.models.len() as u32;
+        fp.embedded.end = self.embedded.len();
         fp.value = std::mem::take(&mut scratch.value);
         self.footprints.push(fp);
         Ok(())
@@ -1456,11 +1478,7 @@ impl<'a> Board<'a> {
     }
 
     fn copper_index(&self, layer: Option<&str>) -> Option<u32> {
-        let layer = layer?;
-        self.copper_layers
-            .iter()
-            .position(|c| *c == layer)
-            .map(|i| i as u32)
+        copper_layer_index(&self.copper_layers, layer?).map(|i| i as u32)
     }
 
     fn parse_embedded_files(&mut self, p: &mut Parser<'a>) -> Result<(), Error> {
@@ -2005,6 +2023,19 @@ fn parse_pad<'a>(
     Ok((hole, pads, net))
 }
 
+/// A legacy copper declaration such as `(0 Top signal)` answers both to
+/// its authored name and to KiCad's canonical name for that side.
+fn copper_layer_index(layers: &[&str], name: &str) -> Option<usize> {
+    layers
+        .iter()
+        .position(|c| *c == name)
+        .or_else(|| match name {
+            "F.Cu" if !layers.is_empty() => Some(0),
+            "B.Cu" if layers.len() > 1 => Some(layers.len() - 1),
+            _ => None,
+        })
+}
+
 /// Copper layers named by one `(layers ...)` entry: a layer name, `*.Cu`
 /// for all of them, or `F&B.Cu` for the outer two.
 fn copper_layer_mask(name: &str, copper_layers: &[&str]) -> u64 {
@@ -2015,10 +2046,7 @@ fn copper_layer_mask(name: &str, copper_layers: &[&str]) -> u64 {
             let last = copper_layers.len().saturating_sub(1).min(63);
             1 | (1u64 << last)
         }
-        _ => copper_layers
-            .iter()
-            .position(|c| *c == name)
-            .map_or(0, |i| 1u64 << i.min(63)),
+        _ => copper_layer_index(copper_layers, name).map_or(0, |i| 1u64 << i.min(63)),
     }
 }
 
@@ -2226,9 +2254,7 @@ fn parse_machining(
                 match field {
                     "size" => size = p.f64("backdrill size")?,
                     "layers" => {
-                        let index = |layer: Option<&str>| {
-                            layer.and_then(|l| copper_layers.iter().position(|c| *c == l))
-                        };
+                        let index = |layer: Option<&str>| copper_layer_index(copper_layers, layer?);
                         layers = (index(p.atom()?), index(p.atom()?));
                     }
                     _ => {}
@@ -2620,6 +2646,19 @@ fn parse_text<'a>(
         },
         dnp: false,
     }))
+}
+
+/// The size of the ink in an unstyled KiCad stroke-font label, in mm.
+pub fn stroke_label_size(text: &str, height: f64) -> Option<(f64, f64)> {
+    let mut style = default_style(0, 0);
+    style.size = Vec2::splat(height);
+    let mut ink = crate::font::strokes(text, Vec2::ZERO, &style)
+        .into_iter()
+        .flatten();
+    let first = ink.next()?;
+    let (min, max) = ink.fold((first, first), |(min, max), p| (min.min(p), max.max(p)));
+    let size = max - min + Vec2::splat(style.pen_width());
+    Some((size.x, size.y))
 }
 
 fn default_style(halign: i8, valign: i8) -> crate::font::TextStyle {

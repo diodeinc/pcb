@@ -38,6 +38,8 @@ pub use stackup::{
 };
 pub(crate) use stackup::{format_ounces, nominal_copper_weight, stated_copper_oz};
 
+pub(crate) const DIGIKEY_DEFINITION_SOURCE: &str = "urn:diode:ipc2581:digikey:v1";
+
 /// Main accessor for IPC-2581 data extraction
 ///
 /// Provides high-level methods to extract and transform IPC-2581 data

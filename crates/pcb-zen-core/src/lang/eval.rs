@@ -305,6 +305,16 @@ impl<K: Eq + std::hash::Hash, V: Clone> CacheMap<K, V> {
     pub(crate) fn insert(&self, key: K, value: V) {
         self.0.write().unwrap().insert(key, value);
     }
+
+    /// Recursive loads may race, but must never wait for another evaluation:
+    /// the other thread may in turn be loading us. Publish one module identity.
+    fn get_or_try_init<E>(&self, key: K, build: impl FnOnce() -> Result<V, E>) -> Result<V, E> {
+        if let Some(value) = self.get(&key) {
+            return Ok(value);
+        }
+        let value = build()?;
+        Ok(self.0.write().unwrap().entry(key).or_insert(value).clone())
+    }
 }
 
 pub(crate) struct SingleFlightCache<K, V>(RwLock<HashMap<K, Arc<OnceLock<V>>>>);
@@ -490,10 +500,9 @@ pub(crate) fn frozen_context(module: &FrozenModule) -> &FrozenContextValue<'_> {
 pub struct EvalCaches {
     pub(crate) source_cache: SingleFlightCache<PathBuf, Result<Arc<ParsedSource>, Box<Diagnostic>>>,
     load_cache: CacheMap<LoadCacheKey, CachedModule>,
-    stdlib_load_cache: SingleFlightCache<PathBuf, Result<CachedModule, Option<Box<Diagnostic>>>>,
     resolve_cache: CacheMap<(Option<String>, PathBuf, String), PathBuf>,
     canonical_cache: CacheMap<PathBuf, PathBuf>,
-    stdlib_roots: OnceLock<(PathBuf, PathBuf)>,
+    stdlib_root: OnceLock<PathBuf>,
     prelude_modules: [OnceLock<FrozenModule>; 4],
     pub(crate) symbol_cache: SingleFlightCache<SymbolCacheKey, Result<SymbolValue, String>>,
     pub(crate) spice_cache: CacheMap<SpiceCacheKey, CachedSpiceModel>,
@@ -936,26 +945,14 @@ impl EvalContext {
     }
 
     fn is_stdlib_canonical(&self, canonical: &Path) -> bool {
-        let (ws_stdlib, root_stdlib) = self.caches.stdlib_roots.get_or_init(|| {
-            let fp = self.file_provider();
-            (
-                canonical_or_self(
-                    &self.config.resolution.workspace_info.workspace_stdlib_dir(),
-                    fp,
-                ),
-                canonical_or_self(
-                    &self.config.resolution.workspace_info.root.join("stdlib"),
-                    fp,
-                ),
-            )
-        });
-        canonical.starts_with(ws_stdlib) || canonical.starts_with(root_stdlib)
+        canonical.starts_with(self.caches.stdlib_root.get_or_init(|| {
+            self.canonical_path(&self.config.resolution.workspace_info.workspace_stdlib_dir())
+        }))
     }
 
-    fn load_cache_key(&self, path: &Path) -> (LoadCacheKey, bool) {
+    fn load_cache_key(&self, path: &Path) -> LoadCacheKey {
         let canonical = self.canonical_path(path);
-        let is_stdlib = self.is_stdlib_canonical(&canonical);
-        let scope = if is_stdlib {
+        let scope = if self.is_stdlib_canonical(&canonical) {
             None
         } else {
             self.config.resolution.load_cache_scope_key_for_file(
@@ -963,21 +960,12 @@ impl EvalContext {
                 self.config.active_root_package.as_deref(),
             )
         };
-        ((scope, canonical), is_stdlib)
-    }
-
-    fn get_cached_module(&self, path: &Path) -> Option<CachedModule> {
-        let (key, is_stdlib) = self.load_cache_key(path);
-        if is_stdlib {
-            self.caches.stdlib_load_cache.get_cloned(&key.1)?.ok()
-        } else {
-            self.caches.load_cache.get(&key)
-        }
+        (scope, canonical)
     }
 
     #[cfg(test)]
     fn cache_module(&self, path: PathBuf, module: CachedModule) {
-        let (key, _) = self.load_cache_key(&path);
+        let key = self.load_cache_key(&path);
         self.caches.load_cache.insert(key, module);
     }
 
@@ -985,39 +973,29 @@ impl EvalContext {
         self,
         canonical_path: &Path,
     ) -> Option<(FrozenModule, Vec<Diagnostic>)> {
-        if let Some(cached) = self.get_cached_module(canonical_path) {
-            return Some((cached.module, cached.warnings));
-        }
         let caches = self.caches.clone();
-        let (key, is_stdlib) = self.load_cache_key(canonical_path);
-        let run = || {
-            let result = self.eval_body_with_prelude(true);
-            if result.diagnostics.iter().any(Diagnostic::is_error) {
-                return Err(None);
-            }
-            let Some(output) = result.output else {
-                return Err(None);
-            };
-            let warnings: Vec<Diagnostic> = result
+        let key = self.load_cache_key(canonical_path);
+        let cached = caches
+            .load_cache
+            .get_or_try_init(key, || self.eval_loaded_module())
+            .ok()?;
+        Some((cached.module, cached.warnings))
+    }
+
+    fn eval_loaded_module(self) -> Result<CachedModule, Option<Box<Diagnostic>>> {
+        let result = self.eval_body_with_prelude(true);
+        if let Some(error) = result.diagnostics.iter().find(|d| d.is_error()) {
+            return Err(Some(Box::new(error.clone())));
+        }
+        Ok(CachedModule {
+            module: result.output.ok_or(None)?.star_module().clone(),
+            warnings: result
                 .diagnostics
                 .iter()
                 .filter(|d| matches!(d.severity, EvalSeverity::Warning))
                 .cloned()
-                .collect();
-            Ok(CachedModule {
-                module: output.star_module().clone(),
-                warnings,
-            })
-        };
-        let cached = if is_stdlib {
-            let slot = caches.stdlib_load_cache.slot(key.1);
-            slot.get_or_init(run).clone().ok()?
-        } else {
-            let cached = run().ok()?;
-            caches.load_cache.insert(key, cached.clone());
-            cached
-        };
-        Some((cached.module, cached.warnings))
+                .collect(),
+        })
     }
 
     fn initialize_context_value<'v>(&self, module: &Module<'v>, positions: Arc<LazyPositions>) {
@@ -1539,7 +1517,7 @@ impl EvalContext {
         };
 
         let canonical_path = self.resolve_path_cached(path, current_file)?;
-        let (cache_key, is_stdlib) = self.load_cache_key(&canonical_path);
+        let cache_key = self.load_cache_key(&canonical_path);
         if self.config.load_chain.iter().any(|p| {
             p == &canonical_path || (p.is_absolute() && self.canonical_path(p) == cache_key.1)
         }) {
@@ -1549,47 +1527,13 @@ impl EvalContext {
             )));
         }
 
-        let load_span = |s: Option<ResolvedSpan>| s.or_else(|| self.resolve_load_span(path));
-        let finish_loaded = |loaded: Result<CachedModule, Option<Box<Diagnostic>>>| match loaded {
-            Ok(cached) => {
-                if !cached.warnings.is_empty() {
-                    self.add_cached_load_warnings(
-                        path,
-                        current_file,
-                        load_span(span),
-                        &cached.warnings,
-                    );
-                }
-                Ok(cached.module)
+        let load_span = || span.or_else(|| self.resolve_load_span(path));
+        let loaded = self.caches.load_cache.get_or_try_init(cache_key, || {
+            if self.config.file_provider.is_directory(&canonical_path) {
+                return Err(starlark::Error::new_other(anyhow!(
+                    "Directory load syntax is no longer supported"
+                )));
             }
-            Err(Some(first_error)) => Err(Diagnostic::new(
-                format!("Error loading module `{path}`"),
-                EvalSeverity::Error,
-                current_file,
-            )
-            .with_span(load_span(span))
-            .with_child(Some(first_error))
-            .into()),
-            Err(None) => Err(Diagnostic::new(
-                format!("Failed to load module `{path}`"),
-                EvalSeverity::Error,
-                current_file,
-            )
-            .with_span(load_span(span))
-            .into()),
-        };
-
-        if !is_stdlib && let Some(cached) = self.caches.load_cache.get(&cache_key) {
-            return finish_loaded(Ok(cached));
-        }
-
-        if self.config.file_provider.is_directory(&canonical_path) {
-            return Err(starlark::Error::new_other(anyhow!(
-                "Directory load syntax is no longer supported"
-            )));
-        }
-
-        let eval_uncached = || -> Result<CachedModule, Option<Box<Diagnostic>>> {
             let name = canonical_path
                 .file_stem()
                 .and_then(|s| s.to_str())
@@ -1599,37 +1543,28 @@ impl EvalContext {
             let child_config = self
                 .config
                 .child_for_load(child_path, canonical_path.clone());
-            let result = Self::from_caches_and_config(self.caches.clone(), child_config)
-                .eval_body_with_prelude(true);
-            let warnings: Vec<Diagnostic> = result
-                .diagnostics
-                .iter()
-                .filter(|d| matches!(d.severity, EvalSeverity::Warning))
-                .cloned()
-                .collect();
-            if let Some(first_error) = result.diagnostics.iter().find(|d| d.is_error()) {
-                return Err(Some(Box::new(first_error.clone())));
-            }
-            match result.output {
-                Some(output) => Ok(CachedModule {
-                    module: output.star_module().clone(),
-                    warnings,
-                }),
-                None => Err(None),
-            }
-        };
-
-        let loaded = if is_stdlib {
-            let slot = self.caches.stdlib_load_cache.slot(cache_key.1);
-            slot.get_or_init(eval_uncached).clone()
-        } else {
-            let loaded = eval_uncached();
-            if let Ok(ref cached) = loaded {
-                self.caches.load_cache.insert(cache_key, cached.clone());
-            }
-            loaded
-        };
-        finish_loaded(loaded)
+            Self::from_caches_and_config(self.caches.clone(), child_config)
+                .eval_loaded_module()
+                .map_err(|cause| {
+                    let msg = if cause.is_some() {
+                        "Error loading"
+                    } else {
+                        "Failed to load"
+                    };
+                    Diagnostic::new(
+                        format!("{msg} module `{path}`"),
+                        EvalSeverity::Error,
+                        current_file,
+                    )
+                    .with_span(load_span())
+                    .with_child(cause)
+                    .into()
+                })
+        })?;
+        if !loaded.warnings.is_empty() {
+            self.add_cached_load_warnings(path, current_file, load_span(), &loaded.warnings);
+        }
+        Ok(loaded.module)
     }
 
     fn add_cached_load_warnings(
@@ -1911,7 +1846,8 @@ mod tests {
         fs::write(real_stdlib.join("b.zen"), "load(\"a.zen\", \"A\")\nB = 2\n")?;
         fs::create_dir_all(root.join(".pcb"))?;
         symlink(&real_stdlib, root.join(".pcb/stdlib"))?;
-        fs::write(root.join("board.zen"), "load(\"@stdlib/a.zen\", \"A\")\n")?;
+        fs::write(root.join("first.zen"), "load(\"@stdlib/a.zen\", \"A\")\n")?;
+        fs::write(root.join("second.zen"), "load(\"@stdlib/b.zen\", \"B\")\n")?;
 
         use crate::resolution::{FrozenPackage, FrozenPackageIdentity, FrozenResolutionMap};
 
@@ -1935,20 +1871,29 @@ mod tests {
             )]),
             HashMap::new(),
         );
-        let result = EvalContext::new(Arc::new(crate::DefaultFileProvider::new()), resolution)
-            .set_inject_prelude(false)
-            .set_source_path(root.join("board.zen"))
-            .eval();
-
-        assert!(
-            result.diagnostics.has_errors(),
-            "expected cyclic load error"
-        );
-        let combined = format!("{:?}", result.diagnostics);
-        assert!(
-            combined.contains("cyclic load detected"),
-            "expected cyclic load diagnostic, got: {combined}"
-        );
+        // Enter the cycle from opposite ends, just like a parallel multi-file build.
+        let session = EvalContext::new(Arc::new(crate::DefaultFileProvider::new()), resolution);
+        let start = Arc::new(std::sync::Barrier::new(2));
+        let (tx, rx) = std::sync::mpsc::channel();
+        for filename in ["first.zen", "second.zen"] {
+            let ctx =
+                EvalContext::from_caches_and_config(session.caches.clone(), session.config.clone())
+                    .set_inject_prelude(false)
+                    .set_source_path(root.join(filename));
+            let (tx, start) = (tx.clone(), start.clone());
+            std::thread::spawn(move || {
+                start.wait();
+                tx.send(ctx.eval().diagnostics).unwrap();
+            });
+        }
+        for _ in 0..2 {
+            let diagnostics = rx.recv_timeout(std::time::Duration::from_secs(10))?;
+            assert!(
+                diagnostics.has_errors()
+                    && format!("{diagnostics:?}").contains("cyclic load detected"),
+                "{diagnostics:?}"
+            );
+        }
         Ok(())
     }
 }
