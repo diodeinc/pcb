@@ -2640,6 +2640,18 @@ fn rail_art_keeps_to_the_frame_and_clear_of_tooling() {
                     (long - 11.4).abs() < 1e-3 && (short - 4.2).abs() < 1e-3
                 })
                 .unwrap_or_else(|| panic!("{case}: no serial blank on {copper}"));
+            // On a side rail of the array as emitted, clear of the clamped
+            // top and bottom: an array packed turned is emitted a quarter
+            // turn round, its packing bottom and top as its sides.
+            let (low, high, extent) = if spec.packed_array_name.is_some() {
+                (blank.min.y, blank.max.y, height)
+            } else {
+                (blank.min.x, blank.max.x, width)
+            };
+            assert!(
+                high <= 5.0 + 1e-6 || low >= extent - 5.0 - 1e-6,
+                "{case}: serial blank on {copper} at {blank:?} is not on a side rail"
+            );
             for (layer, feature) in &art {
                 // Legend and mask layers are named for their side. The
                 // marking layers declare the blank and are not fabricated.
@@ -2823,6 +2835,41 @@ fn auto_mouse_bite_arrays_carry_rail_art_when_asked() {
     let bare = board_fixture_with_top_line_mm();
     let bare = create(&bare, false, Separation::MouseBite, Some(&labels)).unwrap();
     assert!(!bare.xml.contains("Silk"));
+}
+
+/// Long labels on a small array still print every title field: the block
+/// claims its rail before the printed symbol, which then fits elsewhere.
+/// The five fields need about 81 mm of the 94 mm rail; without HASH the
+/// block is 10 mm shorter.
+#[test]
+fn rail_art_keeps_every_title_field_with_long_labels() {
+    let labels = ArrayLabels {
+        part: Some("PCB-PRODUCTION-A".to_string()),
+        order: Some("DO-PRODUCTION-42".to_string()),
+        run: Some("RUN-PROD-0001".to_string()),
+    };
+    let xml = board_fixture_with_legend_mm(40.0, 30.0);
+    let (spec, _) = rail_art_spec(&xml, AutoSheetSize::A7, &labels);
+    for silk in ["F.Silk", "B.Silk"] {
+        // The title block's frame is the longest rule on the side.
+        let longest = spec
+            .generated_geometry
+            .overlays
+            .iter()
+            .filter(|(layer, _)| layer.starts_with(silk))
+            .flat_map(|(_, features)| features)
+            .filter_map(|feature| match feature {
+                SetFeature::Stroke(Stroke {
+                    path: StrokePath::Line(line),
+                    line_desc: Some(LineDescGroup::Inline(pen)),
+                }) if (pen.line_width - 0.15).abs() < 1e-6 => {
+                    Some((line.end.x - line.start.x).hypot(line.end.y - line.start.y))
+                }
+                _ => None,
+            })
+            .fold(0.0, f64::max);
+        assert!(longest > 78.0, "{silk} title block is {longest} mm long");
+    }
 }
 
 /// The layer ladder numbers copper as it is stacked, not as it is declared:

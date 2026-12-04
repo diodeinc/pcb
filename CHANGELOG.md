@@ -8,6 +8,13 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+### Changed
+
+- `pcb ipc board-array create --auto` places the rail artwork's printed Data Matrix and its title block as separate pieces, so a title block that does not fit beside the symbol moves to another rail with all its fields instead of dropping them.
+- The rail artwork's serial blank is placed only on the left or right rail of the array as emitted, clear of the top and bottom rails that conveyors and marking stations clamp, and ahead of the graduation and coupons so its SERIAL text cell keeps its room.
+- The rail artwork's brand tablet is the Diode mark alone on a 3.7 × 3.2 mm copper square, without the wordmark.
+- The rail artwork's graduation keeps its outline inside the room it claims, so no piece sits closer than the 0.35 mm rail clearance to another.
+
 ## [0.4.108] - 2026-12-04
 
 ### Added

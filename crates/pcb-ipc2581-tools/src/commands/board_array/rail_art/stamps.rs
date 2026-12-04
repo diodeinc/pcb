@@ -1,5 +1,5 @@
-//! The pieces a rail carries: the maker's tablet, the title block with its
-//! Data Matrix, the sheet station, the fabrication coupons and the marks
+//! The pieces a rail carries: the maker's mark, the Data Matrix, the title
+//! block, the sheet station, the fabrication coupons and the marks
 //! between them.
 
 use std::f64::consts::{SQRT_2, TAU};
@@ -29,9 +29,6 @@ const DATA_MATRIX_MODULE_MM: f64 = 0.3;
 const DATA_MATRIX_MM: (f64, f64) = (38.0 * DATA_MATRIX_MODULE_MM, 14.0 * DATA_MATRIX_MODULE_MM);
 const COUPON_MM: f64 = 2.4;
 const COUPON_GAP_MM: f64 = 2.2;
-/// Mask left between two openings of one letter is closed when narrower than
-/// twice this: JLCPCB holds no web under 0.1 mm.
-const MASK_WEB_CLOSE_MM: f64 = 0.06;
 
 /// The Diode mark as round-pen strokes in a `LOGO_BOX`, y down.
 const LOGO: [[f64; 4]; 8] = [
@@ -64,68 +61,35 @@ pub(super) struct Legend {
     pub copper_layers: usize,
 }
 
-/// The maker's tablet: one piece of copper under two mask treatments. The
-/// mark is mask left standing on plated copper; the name is cut through the
-/// mask beside it.
+/// The maker's tablet: the mark as mask left standing on a small square of
+/// plated copper.
 pub(super) fn brand(fill: Fill) -> Result<Stamp> {
-    let (h, pad, inset) = (FULL_MM, 0.75, 0.85);
-    let mark_h = h - 2.0 * pad;
+    let (mark_h, pad) = (2.2, 0.5);
     let scale = mark_h / LOGO_BOX[3];
-    let cell = LOGO_BOX[2] * scale + 2.0 * inset;
-    let name = wordmark(fill)?;
-    let mut stamp = Stamp::new(cell + 0.9 + name.w + 1.0, h);
-    let tablet = fill.rounded_rect((0.0, 0.0, stamp.w, h), 0.7)?;
+    let mut stamp = Stamp::new(LOGO_BOX[2] * scale + 2.0 * pad, mark_h + 2.0 * pad);
+    let tablet = fill.rounded_rect((0.0, 0.0, stamp.w, stamp.h), 0.5)?;
     let mark = LOGO
         .map(|[x0, y0, x1, y1]| {
             let at = |x: f64, y: f64| {
                 (
-                    inset + (x - LOGO_BOX[0]) * scale,
+                    pad + (x - LOGO_BOX[0]) * scale,
                     pad + mark_h - (y - LOGO_BOX[1]) * scale,
                 )
             };
             [at(x0, y0), at(x1, y1)]
         })
         .to_vec();
-    // The tablet's rounded end, squared off where the name begins.
-    let opening = tablet.intersection(&fill.rounded_rect((-1.0, -1.0, cell, h + 1.0), 0.0)?)?;
     stamp.area(
         Layer::Mask,
-        opening.difference(&fill.strokes(&mark, LOGO_PEN * scale)?)?,
+        tablet.difference(&fill.strokes(&mark, LOGO_PEN * scale)?)?,
     );
     stamp.area(Layer::Copper, tablet);
-    stamp.place(&name, cell + 0.9, (h - name.h) / 2.0);
     Ok(stamp)
 }
 
-/// The company name as mask openings, justified on two lines.
-fn wordmark(fill: Fill) -> Result<Stamp> {
-    let cut = |text: Text| -> Result<Stamp> {
-        let mut stamp = Stamp::new(text.w, text.cap);
-        stamp.area(
-            Layer::Mask,
-            fill.strokes(&text.lines, text.pen)?
-                .disk_close(MASK_WEB_CLOSE_MM)?,
-        );
-        Ok(stamp)
-    };
-    let (upper, lower) = (1.45, 1.05);
-    let computers = Text::bold("COMPUTERS", lower, 0.06);
-    let track = (computers.w - Text::bold("DIODE", upper, 0.0).w) / 4.0;
-    Ok(stack(
-        &[cut(Text::bold("DIODE", upper, track))?, cut(computers)?],
-        3.0 - upper - lower,
-    ))
-}
-
-/// The Data Matrix docked to a framed row of title-block cells holding
-/// `fields`, each a small caption over its value. The symbol encodes as many
-/// of the legend's words as it holds.
-pub(super) fn title_block(
-    fill: Fill,
-    legend: &Legend,
-    fields: &[(&'static str, String)],
-) -> Result<Stamp> {
-    let symbol = scan_symbol(&legend.scan).context("no label fits the Data Matrix")?;
+/// A framed row of title-block cells holding `fields`, each a small caption
+/// over its value.
+pub(super) fn title_block(fields: &[(&'static str, String)]) -> Stamp {
     let (h, pad_u, half) = (FULL_MM, 0.75, RULE_MM / 2.0);
     let pad_v = (h - CAPTION_MM - VALUE_MM) / 3.0;
     let mut cells = Stamp::new(0.0, h);
@@ -144,10 +108,8 @@ pub(super) fn title_block(
         cells.place(&value, u + pad_u, pad_v);
         cells.w += caption.w.max(value.w) + 2.0 * pad_u;
     }
-    if !fields.is_empty() {
-        cells.frame(Layer::Silk, (half, half, cells.w - half, h - half), RULE_MM);
-    }
-    Ok(row(&[data_matrix(fill, &symbol)?, cells], 0.6))
+    cells.frame(Layer::Silk, (half, half, cells.w - half, h - half), RULE_MM);
+    cells
 }
 
 /// The symbol for as many of `words` as it holds, an earlier word before a
@@ -169,9 +131,11 @@ fn scan_symbol(words: &[String]) -> Option<DataMatrix> {
     symbol
 }
 
-/// An ECC 200 symbol in legend ink: its light modules and one module of
-/// quiet zone printed, its dark modules left open.
-fn data_matrix(fill: Fill, symbol: &DataMatrix) -> Result<Stamp> {
+/// The printed Data Matrix, encoding as many of the legend's words as it
+/// holds: an ECC 200 symbol in legend ink, its light modules and one module
+/// of quiet zone printed, its dark modules left open.
+pub(super) fn data_matrix(fill: Fill, legend: &Legend) -> Result<Stamp> {
+    let symbol = scan_symbol(&legend.scan).context("no label fits the Data Matrix")?;
     let module = DATA_MATRIX_MODULE_MM;
     let bitmap = symbol.bitmap();
     let mut stamp = Stamp::new(DATA_MATRIX_MM.0, DATA_MATRIX_MM.1);
@@ -262,7 +226,12 @@ pub(super) fn graduation(fill: Fill) -> Result<Stamp> {
         let u = (ten as f64 * 10.0 - numeral.w / 2.0).clamp(0.0, w - numeral.w);
         stamp.place(&numeral.stamp(Layer::Silk), u, h + 0.4);
     }
-    Ok(stamp)
+    // The outline is stroked on the scale's true ends; its pen stays inside
+    // the box the stamp claims.
+    let half = RULE_MM / 2.0;
+    let mut padded = Stamp::new(stamp.w + RULE_MM, stamp.h + RULE_MM);
+    padded.place(&stamp, half, half);
+    Ok(padded)
 }
 
 /// DIODE in Morse: one copper bar, its dots and dashes cut through the mask
@@ -479,6 +448,64 @@ pub(super) fn grid_label(fill: Fill, label: &str) -> Result<Stamp> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::board_array::rail_art::shape::Shape;
+    use pcb_ir::geom::{BBox, Point, Resolution};
+
+    /// A rail keeps pieces apart by the boxes they claim, so no piece may
+    /// draw outside its own: ink past the box lands on its neighbour.
+    #[test]
+    fn every_piece_draws_inside_its_box() {
+        let fill = Fill(Resolution::default());
+        let legend = Legend {
+            fields: vec![("PART", "PCB-ETMK3".into()), ("HASH", "FABCDE".into())],
+            scan: vec!["PCB-ETMK3".into(), "FABCDE".into()],
+            sheet: Some("A5"),
+            outline: "148×210".into(),
+            boards: 12,
+            top: true,
+            copper_layers: 4,
+        };
+        let pieces = [
+            ("brand", brand(fill).unwrap()),
+            ("data matrix", data_matrix(fill, &legend).unwrap()),
+            ("title block", title_block(&legend.fields)),
+            ("sheet station", sheet_station(fill, &legend).unwrap()),
+            ("graduation", graduation(fill).unwrap()),
+            ("coupons", coupons(fill, &legend).unwrap()),
+            ("serial blank", serial_blank(fill, true).unwrap()),
+            ("bare serial blank", serial_blank(fill, false).unwrap()),
+            ("morse", morse(fill).unwrap()),
+            ("grid label", grid_label(fill, "A").unwrap()),
+        ];
+        for (name, stamp) in pieces {
+            let mut ink = BBox::empty();
+            // Balance keepouts mark nothing and may reach past the box.
+            let drawn = stamp
+                .marks
+                .iter()
+                .filter(|mark| !matches!(mark.layer, Layer::Keepout | Layer::Clear));
+            for mark in drawn {
+                let t = mark.transform;
+                ink = ink.union(match &mark.shape {
+                    Shape::Line { from, to, width } => {
+                        BBox::spanning(t.transform_point(*from), t.transform_point(*to))
+                            .expand(width / 2.0)
+                    }
+                    Shape::Area(area) => pcb_ir::geom::attachment::transform_region(area, t)
+                        .unwrap()
+                        .bbox(),
+                });
+            }
+            let claimed = BBox::new(Point::new(0.0, 0.0), Point::new(stamp.w, stamp.h));
+            assert!(
+                claimed.expand(1e-6).contains_point(ink.min)
+                    && claimed.expand(1e-6).contains_point(ink.max),
+                "{name} draws at {ink:?}, outside its {}×{} box",
+                stamp.w,
+                stamp.h
+            );
+        }
+    }
 
     /// A word that does not fit is passed over, not the end of the message:
     /// two 16-character labels overflow together, and the hash still fits
