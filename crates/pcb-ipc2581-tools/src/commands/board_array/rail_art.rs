@@ -671,15 +671,16 @@ impl Panel {
         let [identity, data] = self.canvas;
         self.place(&stamps::brand(fill)?, (identity, Start));
         self.place(&stamps::sheet_station(fill, legend)?, (identity, End));
-        // The printed symbol and the title block are placed apart: each goes
-        // wherever it finds room, and the block keeps as many fields as some
-        // place holds, the last dropped first.
-        self.place(&stamps::data_matrix(fill, legend)?, (data, Start));
+        // The title block and the printed symbol are placed apart, each where
+        // it finds room. The block goes first, keeping as many fields as some
+        // place holds, the last dropped first; the short symbol fits behind
+        // it or on another rail.
         for count in (1..=legend.fields.len()).rev() {
             if self.place(&stamps::title_block(&legend.fields[..count]), (data, Start)) {
                 break;
             }
         }
+        self.place(&stamps::data_matrix(fill, legend)?, (data, Start));
         // Before the graduation, the coupons and the Morse bar, which it
         // needs the side-rail room more than. The serial number's text cell
         // is dropped before its symbol. Only on a side rail: the top and
