@@ -216,7 +216,7 @@ fn run_open_sync(case: &OpenCase, interrupt: bool) {
     });
     let mut downloads = Vec::new();
     let resumed = Arc::new(AtomicBool::new(false));
-    // A second editor saved the board and a new footprint while the lease was free.
+    // A second editor saved the board, added a footprint, and deleted the obsolete sheet.
     let mut conflicting_board = server.mock(|when, then| {
         let resumed = resumed.clone();
         when.method(GET)
@@ -243,13 +243,15 @@ fn run_open_sync(case: &OpenCase, interrupt: bool) {
             when.method(GET)
                 .path("/sandbox/fs/read")
                 .query_param("path", &path);
-            then.status(200).json_body(
-                json!({"path": path, "entries": names.iter().map(|name| json!({
+            let resumed = resumed.clone();
+            then.respond_with(move |_| {
+                let entries = names.iter().filter(|&&name| name != "obsolete.kicad_sch" || !resumed.load(Ordering::SeqCst)).map(|name| json!({
                 "name": name.trim_end_matches('/'),
                 "path": format!("/layout/{dir}{}", name.trim_end_matches('/')),
                 "type": if name.ends_with('/') { "directory" } else { "file" }, "mode": "0644",
-            })).collect::<Vec<_>>()}),
-            );
+                })).collect::<Vec<_>>();
+                HttpMockResponse::builder().status(200).body(json!({"path": path,"entries": entries}).to_string()).build()
+            });
         });
         for name in names.iter().filter(|name| !name.ends_with('/')) {
             let relative = format!("{dir}{name}");
@@ -291,6 +293,7 @@ fn run_open_sync(case: &OpenCase, interrupt: bool) {
     let removals: Vec<_> = case
         .removed
         .iter()
+        .filter(|_| !project)
         .map(|name| {
             server.mock(|when, then| {
                 when.method(POST)
@@ -301,6 +304,12 @@ fn run_open_sync(case: &OpenCase, interrupt: bool) {
             })
         })
         .collect();
+    let resurrected_sheet = server.mock(|when, then| {
+        when.method(PUT)
+            .path("/sandbox/fs/write")
+            .query_param("path", "/layout/sheets/obsolete.kicad_sch");
+        then.status(200).json_body(json!({}));
+    });
     let final_save = server.mock(|when, then| {
         when.method(PUT)
             .path("/sandbox/fs/write")
@@ -459,6 +468,10 @@ exit 1
         if project {
             assert_eq!(*board.lock().unwrap(), b"edited board.kicad_pcb");
             fs::write(local.join(board_name), board_name).unwrap(); // Undo the upload that landed.
+            // Also undo a removal that the interrupted batch never submitted.
+            for path in case.removed {
+                fs::write(local.join(path), path).unwrap();
+            }
             resumed.store(true, Ordering::SeqCst);
             let conflict = command.run().unwrap();
             assert!(!conflict.status.success());
@@ -506,6 +519,7 @@ exit 1
     );
     assert_eq!(session_state(local), "complete");
     final_save.assert_calls(1);
+    resurrected_sheet.assert_calls(0);
     remove_library.assert_calls(0);
     for mock in uploads.iter().chain(&removals) {
         mock.assert_calls(1);

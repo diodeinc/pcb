@@ -227,6 +227,17 @@ struct SyncSessionManifest {
 
 type Snapshot = BTreeMap<PathBuf, SyncEntry>;
 
+fn replace_entry(
+    snapshot: &mut Snapshot,
+    path: &Path,
+    next: Option<SyncEntry>,
+) -> Option<SyncEntry> {
+    match next {
+        Some(entry) => snapshot.insert(path.to_owned(), entry),
+        None => snapshot.remove(path),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 enum SyncEntry {
     File(String),
@@ -825,7 +836,7 @@ fn sync_layout_up(
     session: &mut SyncSession,
 ) -> Result<SyncStats> {
     let files = local_sync_files(&local.local_layout_dir, local.document)?;
-    let snapshot: Snapshot = files
+    let mut snapshot: Snapshot = files
         .par_iter()
         .map(|path| -> Result<_> {
             let entry = SyncEntry::read(path, local.document, || {
@@ -861,7 +872,6 @@ fn sync_layout_up(
                 .cloned()
                 .collect()
         });
-    let mut pending_before = BTreeMap::new();
     let mut writes = Vec::new();
     let mut removals = Vec::new();
     for path in files.union(&previous) {
@@ -883,48 +893,53 @@ fn sync_layout_up(
         if current.as_ref() == next {
             continue;
         }
+        // An unacknowledged request may have lost its reply or never reached the sandbox.
+        // If the user changed the target again, only overwrite the last confirmed value.
         ensure!(
-            baseline.is_none() || current.as_ref() == target || prior == Some(&current),
+            baseline.is_none() || current.as_ref() == prior.map_or(target, Option::as_ref),
             "Sync conflict at {remote}: sandbox and local changes differ. Local files are preserved in {}",
             local.local_layout_dir.display()
         );
-        pending_before.insert(path.clone(), current);
-        if next.is_some() {
-            writes.push(path);
+        // Keep the confirmed sandbox state until this particular operation starts.
+        let change = replace_entry(&mut snapshot, path, current);
+        if change.is_some() {
+            writes.push((path, change));
         } else {
-            removals.push(path);
+            removals.push((path, change));
         }
     }
-    // Record both possible outcomes before the first write. A retry or a new
-    // CLI process can then recognize a landed write even if KiCad undid it.
+    let stats = SyncStats {
+        uploaded: writes.len(),
+        removed: removals.len(),
+    };
     session.manifest.baseline = Some(snapshot);
-    session.manifest.pending_before = pending_before;
-    session.save()?;
-    if session.manifest.pending_before.is_empty() {
-        return Ok(SyncStats::default());
-    }
-    let snapshot = session.manifest.baseline.as_ref().unwrap();
-    writes.par_iter().try_for_each(|path| -> Result<()> {
+    session.manifest.pending_before.clear();
+    // One request in flight: checkpoint the preceding acknowledgement and the
+    // next intent together. Unsent paths keep their confirmed baseline on disk.
+    for (path, next) in writes.into_iter().chain(removals.into_iter().rev()) {
         let remote = remote_sync_path(&local.remote_layout_dir, path);
-        if let SyncEntry::File(_) = &snapshot[*path] {
+        let contents = if let Some(SyncEntry::File(_)) = &next {
             let bytes = fs::read(local.local_layout_dir.join(path))?;
             ensure!(
-                SyncEntry::file(&bytes) == snapshot[*path],
+                Some(SyncEntry::file(&bytes)) == next,
                 "File changed during sync: {remote}"
             );
-            client.write_file(&uri.sandbox_id, &remote, &bytes)
+            Some(bytes)
         } else {
+            None
+        };
+        let removing = next.is_none();
+        let before = replace_entry(session.manifest.baseline.as_mut().unwrap(), path, next);
+        session.manifest.pending_before.insert(path.clone(), before);
+        session.save()?;
+        if let Some(bytes) = contents {
+            client.write_file(&uri.sandbox_id, &remote, &bytes)?;
+        } else if !removing {
             client.exec_sync_success(
                 &uri.sandbox_id,
                 ExecSyncRequest::command(format!("mkdir -p -- {}", shell_quote(&remote))),
             )?;
-            Ok(())
-        }
-    })?;
-    // Children first. rmdir leaves libraries with untracked contents alone.
-    for path in removals.iter().rev() {
-        let remote = remote_sync_path(&local.remote_layout_dir, path);
-        if is_footprint_library(path, local.document) {
+        } else if is_footprint_library(path, local.document) {
             client.exec_sync_success(
                 &uri.sandbox_id,
                 ExecSyncRequest::command(format!(
@@ -935,13 +950,10 @@ fn sync_layout_up(
         } else {
             client.remove(&uri.sandbox_id, &remote)?;
         }
+        session.manifest.pending_before.clear();
     }
-    session.manifest.pending_before.clear();
     session.save()?;
-    Ok(SyncStats {
-        uploaded: writes.len(),
-        removed: removals.len(),
-    })
+    Ok(stats)
 }
 
 fn sync_layout_up_with_retry(
