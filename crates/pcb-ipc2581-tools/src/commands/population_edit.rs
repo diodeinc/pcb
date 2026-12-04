@@ -10,6 +10,7 @@ fn manifest(dnp: &[String], populate: &[String]) -> HydrateManifest {
         population: Some(PopulationInput {
             dnp: dnp.to_vec(),
             populate: populate.to_vec(),
+            strict_unknown: true,
         }),
         ..Default::default()
     }

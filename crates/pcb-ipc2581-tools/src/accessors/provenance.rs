@@ -100,12 +100,22 @@ pub struct ConfigurationSpec {
     pub properties: BTreeMap<String, PropertyValue>,
 }
 
-/// A configuration property: `Property@text` or `Property@value`.
+/// A numeric configuration property with an IPC-2581C `propertyUnitType`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PropertyQuantity {
+    pub value: serde_json::Number,
+    pub unit: String,
+}
+
+/// A configuration property: `Property@text`, `Property@value`, or
+/// `Property@value` with `Property@unit`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum PropertyValue {
     Text(String),
     Number(serde_json::Number),
+    Quantity(PropertyQuantity),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -239,10 +249,14 @@ fn configuration_spec(ipc: &Ipc2581, spec: &ipc2581::types::Spec) -> Option<Conf
         .flat_map(|item| &item.properties)
         .filter_map(|property| {
             let name = ipc.resolve(property.name?).to_string();
-            let value = match (property.text, property.value) {
-                (Some(text), _) => PropertyValue::Text(ipc.resolve(text).to_string()),
-                (None, Some(value)) => PropertyValue::Number(json_number(value)?),
-                (None, None) => return None,
+            let value = match (property.text, property.value, property.unit) {
+                (Some(text), _, _) => PropertyValue::Text(ipc.resolve(text).to_string()),
+                (None, Some(value), Some(unit)) => PropertyValue::Quantity(PropertyQuantity {
+                    value: json_number(value)?,
+                    unit: ipc.resolve(unit).to_string(),
+                }),
+                (None, Some(value), None) => PropertyValue::Number(json_number(value)?),
+                (None, None, _) => return None,
             };
             Some((name, value))
         })
