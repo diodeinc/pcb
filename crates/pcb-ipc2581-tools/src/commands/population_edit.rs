@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 
-use super::hydrate::{HYDRATE_SCHEMA_VERSION, HydrateManifest, PopulationInput, hydrate};
+use super::hydrate::{HYDRATE_SCHEMA_VERSION, HydrateManifest, PopulationInput, hydrate_inner};
 
 fn manifest(dnp: &[String], populate: &[String]) -> HydrateManifest {
     HydrateManifest {
@@ -16,7 +16,7 @@ fn manifest(dnp: &[String], populate: &[String]) -> HydrateManifest {
 }
 
 pub fn set_population(xml: &str, dnp: &[String], populate: &[String]) -> Result<Option<String>> {
-    Ok(hydrate(xml, &manifest(dnp, populate))?.xml)
+    Ok(hydrate_inner(xml, &manifest(dnp, populate), true)?.xml)
 }
 
 #[cfg(feature = "cli")]
@@ -26,5 +26,5 @@ pub fn execute(
     populate: &[String],
     output: &std::path::Path,
 ) -> Result<()> {
-    super::hydrate::execute_manifest(file, &manifest(dnp, populate), output)
+    super::hydrate::execute_manifest_inner(file, &manifest(dnp, populate), output, true)
 }

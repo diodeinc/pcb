@@ -156,6 +156,14 @@ impl HydrateContext {
 
 /// Hydrate `xml` according to `manifest` in one parse, apply, and reformat pass.
 pub fn hydrate(xml: &str, manifest: &HydrateManifest) -> Result<HydrateResult> {
+    hydrate_inner(xml, manifest, false)
+}
+
+pub(crate) fn hydrate_inner(
+    xml: &str,
+    manifest: &HydrateManifest,
+    strict_population: bool,
+) -> Result<HydrateResult> {
     ensure!(
         manifest.schema_version == HYDRATE_SCHEMA_VERSION,
         "Unsupported hydrate manifest schema_version {}; expected {HYDRATE_SCHEMA_VERSION}",
@@ -193,7 +201,7 @@ pub fn hydrate(xml: &str, manifest: &HydrateManifest) -> Result<HydrateResult> {
         }
     }
     if let Some(pop) = &manifest.population {
-        population_edits(&doc, &mut ctx, pop, &mut edits)?;
+        population_edits(&doc, &mut ctx, pop, strict_population, &mut edits)?;
     }
     #[cfg(feature = "cli")]
     if let Some(selections) = &manifest.bom {
@@ -299,6 +307,7 @@ fn population_edits(
     doc: &Doc<'_>,
     ctx: &mut HydrateContext,
     input: &PopulationInput,
+    strict_unknown: bool,
     edits: &mut Vec<Edit>,
 ) -> Result<()> {
     let refs: Vec<_> = children_named(doc, doc.root()?, "Bom")
@@ -307,7 +316,19 @@ fn population_edits(
         .filter_map(|r| Some((r, doc.attr(r, "name").filter(|n| !n.is_empty())?)))
         .collect();
     let known: HashSet<&str> = refs.iter().map(|&(_, n)| n).collect();
-    let wanted = requested_population(&input.dnp, &input.populate, &known)?;
+    let (wanted, unknown) = partition_population(&input.dnp, &input.populate, &known)?;
+    if !unknown.is_empty() {
+        ensure!(
+            !strict_unknown,
+            "Designators not in the BOM: {}",
+            unknown.join(", ")
+        );
+        ctx.warnings.push(format!(
+            "skipped {} population designator{} not in the BOM",
+            unknown.len(),
+            if unknown.len() == 1 { "" } else { "s" }
+        ));
+    }
     let (mut dnp, mut pop) = (HashSet::new(), HashSet::new());
     for &(node, name) in &refs {
         let Some(&target) = wanted.get(name) else {
@@ -334,11 +355,11 @@ fn population_edits(
     Ok(())
 }
 
-pub(crate) fn requested_population<'a>(
+fn partition_population<'a>(
     dnp: &'a [String],
     populate: &'a [String],
     known: &HashSet<&str>,
-) -> Result<HashMap<&'a str, bool>> {
+) -> Result<(HashMap<&'a str, bool>, Vec<&'a str>)> {
     let mut wanted = HashMap::new();
     for (names, value) in [(dnp, false), (populate, true)] {
         for name in names {
@@ -353,10 +374,21 @@ pub(crate) fn requested_population<'a>(
         .copied()
         .filter(|n| !known.contains(n))
         .collect();
-    if !unknown.is_empty() {
-        unknown.sort_unstable_by(|a, b| natord::compare(a, b));
-        bail!("Designators not in the BOM: {}", unknown.join(", "));
-    }
+    unknown.sort_unstable_by(|a, b| natord::compare(a, b));
+    Ok((wanted, unknown))
+}
+
+pub(crate) fn requested_population<'a>(
+    dnp: &'a [String],
+    populate: &'a [String],
+    known: &HashSet<&str>,
+) -> Result<HashMap<&'a str, bool>> {
+    let (wanted, unknown) = partition_population(dnp, populate, known)?;
+    ensure!(
+        unknown.is_empty(),
+        "Designators not in the BOM: {}",
+        unknown.join(", ")
+    );
     Ok(wanted)
 }
 
@@ -685,9 +717,19 @@ pub(crate) fn execute_manifest(
     manifest: &HydrateManifest,
     output: &Path,
 ) -> Result<()> {
+    execute_manifest_inner(file, manifest, output, false)
+}
+
+#[cfg(feature = "cli")]
+pub(crate) fn execute_manifest_inner(
+    file: &Path,
+    manifest: &HydrateManifest,
+    output: &Path,
+    strict_population: bool,
+) -> Result<()> {
     let bytes = std::fs::read(file).with_context(|| format!("Failed to read file: {file:?}"))?;
     let content = ipc_text(file, &bytes)?;
-    let result = hydrate(&content, manifest)?;
+    let result = hydrate_inner(&content, manifest, strict_population)?;
     for w in &result.warnings {
         eprintln!("warning: {w}");
     }
@@ -984,24 +1026,54 @@ mod tests {
         assert!(edited.contains("</ipc:RefDes>"));
         assert!(edited.contains(r#"<RefDes name="R3" packageRef="R0402" layerRef="F.Cu"/>"#));
 
+        // Hydrate skips designators missing from the BOM and warns with the count.
+        let skipped = hydrate_json(
+            BOARD_XML,
+            serde_json::json!({"schema_version": 1, "population": {"dnp": ["R10", "C2", "R10"]}}),
+        )
+        .unwrap();
+        assert!(skipped.xml.is_none());
         assert_eq!(
-            hydrate_json(
-                BOARD_XML,
-                serde_json::json!({"schema_version": 1, "population": {"dnp": ["R10", "C2"]}})
-            )
-            .unwrap_err()
-            .to_string(),
+            skipped.warnings,
+            ["skipped 2 population designators not in the BOM"]
+        );
+
+        let mixed = hydrate_json(
+            BOARD_XML,
+            serde_json::json!({"schema_version": 1, "population": {"dnp": ["R1", "R10"]}}),
+        )
+        .unwrap();
+        assert!(
+            mixed
+                .xml
+                .unwrap()
+                .contains(r#"name="R1" packageRef="R0402" populate="false""#)
+        );
+        assert_eq!(
+            mixed.warnings,
+            ["skipped 1 population designator not in the BOM"]
+        );
+
+        // `ipc edit population` keeps rejecting unknown designators.
+        assert_eq!(
+            population_edit::set_population(BOARD_XML, &["R10".into(), "C2".into()], &[])
+                .unwrap_err()
+                .to_string(),
             "Designators not in the BOM: C2, R10"
         );
-        assert_eq!(
-            hydrate_json(
-                BOARD_XML,
-                serde_json::json!({"schema_version": 1, "population": {"dnp": ["R1"], "populate": ["R1"]}})
-            )
-            .unwrap_err()
-            .to_string(),
-            "Designator R1 is listed as both DNP and populated"
-        );
+
+        // Conflicting DNP + populate is still rejected, whether known or not.
+        for bad in ["R1", "R10"] {
+            assert_eq!(
+                hydrate_json(
+                    BOARD_XML,
+                    serde_json::json!({"schema_version": 1, "population": {"dnp": [bad], "populate": [bad]}})
+                )
+                .unwrap_err()
+                .to_string(),
+                format!("Designator {bad} is listed as both DNP and populated")
+            );
+        }
     }
 
     #[test]
