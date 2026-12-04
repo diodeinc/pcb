@@ -39,9 +39,14 @@ const VERTEX_KEY_MM: f64 = 0.001;
 /// Maximum rim void-sliver pruning iterations per calibration pass.
 const MAX_SLIVER_PASSES: usize = 6;
 
-/// How far the chords of a stroked wall's round caps may sag inside them
-/// when the rim is united.
+/// Clearance guard for grazing stroke contacts.
 const STROKE_ACCURACY: GeometryAccuracy = GeometryAccuracy::micrometres(15);
+
+/// Resolve contacts at the vertex-key scale before classifying a pocket.
+/// The area solver's coarser chords can leave a closed cap-to-rim joint open.
+fn rim_resolution(res: crate::geom::Resolution) -> crate::geom::Resolution {
+    res.with_accuracy(res.accuracy.min(GeometryAccuracy::micrometres(1)))
+}
 
 type VertexKey = (i64, i64);
 
@@ -128,6 +133,7 @@ impl RimTile {
     fn refresh(
         &mut self,
         rim_edges: &[ClippedEdge],
+        rim: &RimLine,
         usable: &ContourSet,
         pitch: f64,
         min_void_inradius: f64,
@@ -138,12 +144,11 @@ impl RimTile {
             .filter(|edge| edge.bbox(0.5 * edge.width_mm()).intersects(self.window))
             .map(|edge| (edge.width_um, edge.start, edge.end))
             .collect::<Vec<_>>();
-        // Inscribed chords on round strokes enlarge the polygonal void. A
-        // disk that only just fits that polygon need not fit the emitted web.
-        let min_void_inradius = min_void_inradius + STROKE_ACCURACY.max_error_mm();
         let judge = Judge {
             core: self.core,
             usable,
+            rim,
+            rim_edges,
             pitch,
             min_void_inradius,
             resolution,
@@ -174,7 +179,11 @@ impl RimTile {
         }
         // Stroke outlines all wind counter-clockwise and the band's holes
         // against its outer rings, so filling nonzero unites them in one pass.
-        let union = ContourSet::from_contours(&outlines, FillRule::NonZero, resolution.strict())?;
+        let union = ContourSet::from_contours(
+            &outlines,
+            FillRule::NonZero,
+            rim_resolution(resolution).strict(),
+        )?;
         // Holes inside the window are whole there.
         for ring in union.rings() {
             if ring_signed_area(ring) < 0.0
@@ -215,7 +224,7 @@ impl RimTile {
                 FillRule::NonZero,
                 resolution.strict(),
             )?;
-            if fits_disk(&single, min_void_inradius)? {
+            if fits_disk(&single, min_void_inradius + STROKE_ACCURACY.max_error_mm())? {
                 continue;
             }
             if let Some(seed) = interior_point(piece) {
@@ -290,8 +299,11 @@ impl RimTile {
                     .collect::<Vec<_>>();
                 outlines.extend(stroke_outlines(&contours, width_um as f64 / 1000.0)?);
             }
-            let union =
-                ContourSet::from_contours(&outlines, FillRule::NonZero, resolution.strict())?;
+            let union = ContourSet::from_contours(
+                &outlines,
+                FillRule::NonZero,
+                rim_resolution(resolution).strict(),
+            )?;
             // The innermost hole around the seed.
             let Some(hole) = union
                 .rings()
@@ -317,6 +329,8 @@ impl RimTile {
 struct Judge<'a> {
     core: BBox,
     usable: &'a ContourSet,
+    rim: &'a RimLine,
+    rim_edges: &'a [ClippedEdge],
     pitch: f64,
     min_void_inradius: f64,
     resolution: crate::geom::Resolution,
@@ -351,7 +365,13 @@ impl Judge<'_> {
         // smaller than the area tolerance needs a wall removed to open it.
         let void_poly =
             ContourSet::from_rings(vec![ccw], FillRule::NonZero, self.resolution.strict())?;
-        if void_poly.is_empty() || fits_disk(&void_poly, self.min_void_inradius)? {
+        if void_poly.is_empty()
+            || fits_disk(
+                &void_poly,
+                self.min_void_inradius + STROKE_ACCURACY.max_error_mm(),
+            )?
+            || self.stroke_disk_fits(ring, hole_bbox)
+        {
             return Ok(false);
         }
         // Skip clearance cutouts that lie outside `usable`.
@@ -368,6 +388,102 @@ impl Judge<'_> {
             self.resolution.strict(),
         )?)?;
         Ok(outside.is_empty() || outside.area() <= 0.25 * void_poly.area())
+    }
+
+    /// The chord guard proves a disk fits, but cannot prove it does not fit.
+    /// At the floor, grow each emitted round stroke by the requested radius.
+    /// A bounded gap between these capsules has a vertex where two meet;
+    /// even a single surviving tangent point is a valid disk centre.
+    fn stroke_disk_fits(&self, ring: &[[f64; 2]], bounds: BBox) -> bool {
+        use crate::geom::tol::EPSILON_MM;
+        let radius = self.min_void_inradius;
+        let centers = bounds.expand(-radius + EPSILON_MM);
+        if centers.min.x > centers.max.x || centers.min.y > centers.max.y {
+            return false;
+        }
+        let mut strokes = Vec::new();
+        let mut add = |a: Point, b: Point, half_w: f64| {
+            let reach = radius + half_w;
+            if BBox::spanning(a, b).expand(reach).intersects(centers) {
+                strokes.push((a, b, reach));
+            }
+        };
+        for edge in self.rim_edges {
+            add(edge.start, edge.end, 0.5 * edge.width_mm());
+        }
+        let search = centers.expand(radius);
+        for cell in grid_cells(search.min, search.max, 0.) {
+            if let Some(segments) = self.rim.grid.get(&cell) {
+                for &(a, b) in segments {
+                    // Visit a rim segment once, in its first shared grid cell.
+                    let first = BBox::spanning(a, b).expand(self.rim.half_w).min;
+                    if cell
+                        == (
+                            first.x.max(search.min.x).floor() as i32,
+                            first.y.max(search.min.y).floor() as i32,
+                        )
+                    {
+                        add(a, b, self.rim.half_w);
+                    }
+                }
+            }
+        }
+        let fits = |p| {
+            centers.contains_point(p)
+                && ring_contains(ring, p)
+                && strokes
+                    .iter()
+                    .all(|&(a, b, r)| point_segment_distance(p, a, b) >= r - EPSILON_MM)
+        };
+        if fits(centers.center()) {
+            return true;
+        }
+        // Full supporting lines and circles are enough: the clearance test
+        // rejects intersections on extensions that do not give a valid disk.
+        let mut lines = Vec::new();
+        let mut circles = Vec::new();
+        for &(a, b, r) in &strokes {
+            let d = (b - a) / (b - a).length();
+            let n = Point::new(-d.y, d.x);
+            for origin in [a + n * r, a - n * r] {
+                for &(o, dir) in &lines {
+                    let det = cross(d, dir);
+                    if det != 0. && fits(origin + d * (cross(o - origin, dir) / det)) {
+                        return true;
+                    }
+                }
+                lines.push((origin, d));
+            }
+            circles.extend([(a, r), (b, r)]);
+        }
+        for (i, &(c, r)) in circles.iter().enumerate() {
+            for &(o, d) in &lines {
+                let foot = o + d * dot(c - o, d);
+                let h2 = r * r - dot(c - foot, c - foot);
+                if h2 >= 0.
+                    && [foot + d * h2.sqrt(), foot - d * h2.sqrt()]
+                        .into_iter()
+                        .any(fits)
+                {
+                    return true;
+                }
+            }
+            for &(other, s) in &circles[..i] {
+                let gap = other - c;
+                let dist = gap.length();
+                if dist == 0. || dist > r + s || dist < (r - s).abs() {
+                    continue;
+                }
+                let d = gap / dist;
+                let along = 0.5 * (dist + (r - s) * (r + s) / dist);
+                let foot = c + d * along;
+                let offset = Point::new(-d.y, d.x) * (r * r - along * along).max(0.).sqrt();
+                if fits(foot + offset) || fits(foot - offset) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 }
 
@@ -849,7 +965,16 @@ impl<'a> WebBuilder<'a> {
             let pitch = self.lattice.pitch_mm;
             tiles
                 .par_iter_mut()
-                .map(|tile| tile.refresh(&rim_edges, usable, pitch, min_void_inradius, resolution))
+                .map(|tile| {
+                    tile.refresh(
+                        &rim_edges,
+                        &rim_line,
+                        usable,
+                        pitch,
+                        min_void_inradius,
+                        resolution,
+                    )
+                })
                 .collect::<Vec<_>>()
                 .into_iter()
                 .collect::<Result<(), _>>()?;
@@ -970,7 +1095,7 @@ impl<'a> WebBuilder<'a> {
         }
         Ok(Some(ContourSet::from_filled_contours(
             &outlines,
-            self.usable.resolution,
+            rim_resolution(self.usable.resolution),
         )?))
     }
 
@@ -2232,6 +2357,7 @@ mod tests {
             };
             tile.refresh(
                 &walls,
+                &RimLine::new(&[], 0.),
                 &usable,
                 V1.pitch_mm,
                 V1.minimum_partial_void_inradius_mm(),
@@ -2258,6 +2384,7 @@ mod tests {
         assert_eq!(opened.len(), walls.len() - 1);
         left.refresh(
             &opened,
+            &RimLine::new(&[], 0.),
             &usable,
             V1.pitch_mm,
             V1.minimum_partial_void_inradius_mm(),
@@ -2389,7 +2516,7 @@ mod tests {
         let usable = rect(0., 0., 5., 3.);
         let query = usable.prepare_query();
         let site = DenseCopperLatticeSite { column: 0, row: 0 };
-        for (bottom, kept) in [(0.8993, 0), (0.91, 1), (0.55, 1)] {
+        for (bottom, kept) in [(0.8993, 0), (0.91, 1), (0.695, 0), (0.675, 1), (0.55, 1)] {
             let rim = [
                 (0., 1.),
                 (1., 1.),
@@ -2424,25 +2551,26 @@ mod tests {
         let site = DenseCopperLatticeSite { column: 0, row: 0 };
         // A disk tangent to both caps has its centre on their bisector,
         // sqrt((R+r)²-a²) above the cap centres, where 2a is their spacing.
-        let r = 0.099_f64;
-        let rim_y = 1. + ((0.5 + r).powi(2) - 0.48_f64.powi(2)).sqrt() + r + 0.1;
-        let rim = [(0., rim_y), (4., rim_y), (4., 2.8), (0., 2.8), (0., rim_y)]
-            .map(|(x, y)| Point::new(x, y));
-        let mut edges = [2. - 0.48, 2. + 0.48]
-            .map(|x| ClippedEdge {
-                start: Point::new(x, 0.3),
-                end: Point::new(x, 1.),
-                width_um: 1000,
-                start_on_boundary: true,
-                end_on_boundary: true,
-                interior_cell_edge: false,
-                sites: (site, site),
-            })
-            .to_vec();
-        test_builder(&usable, &query, Point::ZERO)
-            .prune_and_measure_area(&[rim.to_vec()], 0.2, &mut edges)
-            .unwrap();
-        assert_eq!(edges.len(), 1);
+        for (r, kept) in [(0.099_f64, 1), (0.100, 2), (0.101, 2)] {
+            let rim_y = 1. + ((0.5 + r).powi(2) - 0.48_f64.powi(2)).sqrt() + r + 0.1;
+            let rim = [(0., rim_y), (4., rim_y), (4., 2.8), (0., 2.8), (0., rim_y)]
+                .map(|(x, y)| Point::new(x, y));
+            let mut edges = [2. - 0.48, 2. + 0.48]
+                .map(|x| ClippedEdge {
+                    start: Point::new(x, 0.3),
+                    end: Point::new(x, 1.),
+                    width_um: 1000,
+                    start_on_boundary: true,
+                    end_on_boundary: true,
+                    interior_cell_edge: false,
+                    sites: (site, site),
+                })
+                .to_vec();
+            test_builder(&usable, &query, Point::ZERO)
+                .prune_and_measure_area(&[rim.to_vec()], 0.2, &mut edges)
+                .unwrap();
+            assert_eq!(edges.len(), kept, "cap pocket inradius {r}");
+        }
     }
 
     #[test]
