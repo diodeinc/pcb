@@ -26,7 +26,7 @@ use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use ipc2581::edit::{Doc, Edit, Node};
 use ipc2581::write::fmt_num;
-use pcb_step::{Board, FootprintModel, ModelFile, ModelFormat, ModelResolver};
+use pcb_step::{Board, FootprintModel, ModelFile, ModelFormat, ModelResolver, Side};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -272,8 +272,8 @@ fn component_models(
     board: &Board<'_>,
     warnings: &mut Vec<String>,
 ) -> Vec<(Node, Vec<FootprintModel>)> {
-    let mut by_name = HashMap::<String, Vec<(usize, [f64; 2])>>::new();
-    for (index, (reference, at)) in board.footprint_placements().enumerate() {
+    let mut by_name = HashMap::<String, Vec<_>>::new();
+    for (index, (reference, at, side)) in board.footprint_placements().enumerate() {
         if reference.is_empty() {
             continue;
         }
@@ -281,20 +281,32 @@ fn component_models(
             by_name
                 .entry(reference.replace(':', "_"))
                 .or_default()
-                .push((index, at));
+                .push((index, at, side));
         }
         by_name
             .entry(reference.into_owned())
             .or_default()
-            .push((index, at));
+            .push((index, at, side));
     }
-    let units = doc
-        .root()
-        .ok()
-        .and_then(|root| doc.child(root, "Ecad"))
+    let ecad = doc.root().ok().and_then(|root| doc.child(root, "Ecad"));
+    let units = ecad
         .and_then(|ecad| doc.child(ecad, "CadHeader"))
         .and_then(|header| doc.attr(header, "units"))
         .and_then(|s| ipc2581::types::Units::from_ipc(s).ok());
+    let sides: HashMap<_, _> = ecad
+        .and_then(|e| doc.child(e, "CadData"))
+        .into_iter()
+        .flat_map(|data| doc.children(data))
+        .filter(|&node| doc.name(node) == "Layer")
+        .filter_map(|layer| {
+            let side = match doc.attr(layer, "side")? {
+                "TOP" => Side::Front,
+                "BOTTOM" => Side::Back,
+                _ => return None,
+            };
+            Some((doc.attr(layer, "name")?, side))
+        })
+        .collect();
     let mut result = Vec::new();
     for (name, nodes) in components {
         let exact = by_name.get(name).map(Vec::as_slice).unwrap_or_default();
@@ -304,7 +316,7 @@ fn component_models(
             .and_then(|(base, _)| by_name.get(base))
             .map(Vec::as_slice)
             .unwrap_or_default();
-        let matched = match_footprints(doc, &nodes, exact, suffixed, units);
+        let matched = match_footprints(doc, &nodes, exact, suffixed, units, &sides);
         for (node, index) in nodes.into_iter().zip(matched) {
             if index.is_none() && !(exact.is_empty() && suffixed.is_empty()) {
                 warnings.push(format!(
@@ -339,9 +351,10 @@ fn component_models(
 fn match_footprints(
     doc: &Doc<'_>,
     nodes: &[Node],
-    exact: &[(usize, [f64; 2])],
-    suffixed: &[(usize, [f64; 2])],
+    exact: &[(usize, [f64; 2], Side)],
+    suffixed: &[(usize, [f64; 2], Side)],
     units: Option<ipc2581::types::Units>,
+    sides: &HashMap<&str, Side>,
 ) -> Vec<Option<usize>> {
     let ordered_fallback = suffixed.is_empty() && exact.len() == nodes.len();
     if ordered_fallback && exact.len() == 1 {
@@ -361,7 +374,7 @@ fn match_footprints(
         if let Some((x, y)) = coord("x").zip(coord("y")) {
             let mut hits = Vec::new();
             let mut best = f64::INFINITY;
-            for &(id, [fx, fy]) in exact.iter().chain(suffixed) {
+            for &(id, [fx, fy], face) in exact.iter().chain(suffixed) {
                 let delta = (x - fx).abs().max((y - fy).abs());
                 // Allow export rounding but prefer the actual coordinate over
                 // a neighbour that happens to be inside the same tolerance.
@@ -373,8 +386,15 @@ fn match_footprints(
                     best = delta;
                 }
                 if (delta - best).abs() <= EPSILON {
-                    hits.push(id);
+                    hits.push((id, face));
                 }
+            }
+            if hits.len() > 1
+                && let Some(side) = doc
+                    .attr(node, "layerRef")
+                    .and_then(|layer| sides.get(layer))
+            {
+                hits.retain(|(_, face)| face == side);
             }
             if !hits.is_empty() {
                 candidates.push((i, hits, best));
@@ -386,7 +406,10 @@ fn match_footprints(
     candidates
         .sort_by(|(_, a, da), (_, b, db)| a.len().cmp(&b.len()).then_with(|| da.total_cmp(db)));
     for (i, hits, _) in candidates {
-        let mut free = hits.into_iter().filter(|id| !claimed.contains(id));
+        let mut free = hits
+            .into_iter()
+            .map(|(id, _)| id)
+            .filter(|id| !claimed.contains(id));
         if let Some(id) = free.next()
             && (ordered_fallback || free.next().is_none())
         {
@@ -397,7 +420,7 @@ fn match_footprints(
     if ordered_fallback {
         let mut rest = exact
             .iter()
-            .map(|(id, _)| *id)
+            .map(|(id, ..)| *id)
             .filter(|id| !claimed.contains(id));
         for slot in matched.iter_mut().filter(|slot| slot.is_none()) {
             *slot = rest.next();
@@ -838,37 +861,33 @@ mod tests {
 "#;
 
     #[test]
-    fn same_embedded_name_resolves_in_each_footprint_then_the_board() {
-        let file = |bytes: &[u8]| {
-            format!(
-                r#"(embedded_files (file (name "part.step") (type model) (data |{}|)))"#,
-                encode_kicad_embedded(bytes)
+    fn co_located_duplicates_keep_the_model_from_their_own_side_and_scope() {
+        let [a, b] = [SAMPLE_STEP_A, SAMPLE_STEP_B].map(encode_kicad_embedded);
+        let board = format!(
+            r#"(kicad_pcb
+            (footprint "P" (layer "F.Cu") (at 30 40) (property "Reference" "J1")
+                (model "kicad-embed://part.step")
+                (embedded_files (file (name "part.step") (type model) (data |{a}|))
+                                (file (name "front.step") (type model) (data |{a}|))))
+            (footprint "P" (layer "B.Cu") (at 30 40) (property "Reference" "J1")
+                (model "kicad-embed://part.step") (model "kicad-embed://front.step"))
+            (embedded_files (file (name "part.step") (type model) (data |{b}|))))"#
+        );
+        let xml = SAMPLE_IPC
+            .replace(
+                r#"refDes="R1" packageRef="R0402" layerRef="F.Cu""#,
+                r#"refDes="J1" packageRef="R0402" layerRef="underside""#,
             )
-        };
-        let footprint = |reference: &str, files: &str| {
-            format!(
-                r#"(footprint "P" (property "Reference" "{reference}") (model "kicad-embed://part.step") {files})"#
-            )
-        };
-        let r = footprint("R1", &file(SAMPLE_STEP_A));
-        // A sibling's local file is not a board-wide fallback.
-        for (u, global, expected) in [
-            (file(SAMPLE_STEP_B), String::new(), Some(sha(SAMPLE_STEP_B))),
-            (String::new(), file(SAMPLE_STEP_B), Some(sha(SAMPLE_STEP_B))),
-            (String::new(), String::new(), None),
-        ] {
-            let board = format!("(kicad_pcb {global} {r} {})", footprint("U1", &u));
-            let result =
-                embed_models(SAMPLE_IPC, board.as_bytes(), &ModelResolver::default()).unwrap();
-            let extracted = extract_embedded_models(&result.xml).unwrap();
-            assert_eq!(extracted.components["R1"][0].sha256, sha(SAMPLE_STEP_A));
-            assert_eq!(
-                extracted
-                    .components
-                    .get("U1")
-                    .map(|models| &models[0].sha256),
-                expected.as_ref()
-            );
+            .replace("B.Cu", "underside")
+            .replace(r#"refDes="U1""#, r#"refDes="J1_1""#)
+            .replace(r#"x="10" y="-20""#, r#"x="30" y="-40""#);
+        let result = embed_models(&xml, board.as_bytes(), &ModelResolver::default()).unwrap();
+        let extracted = extract_embedded_models(&result.xml).unwrap();
+        for (name, bytes) in [("J1", SAMPLE_STEP_B), ("J1_1", SAMPLE_STEP_A)] {
+            let [model] = extracted.components[name].as_slice() else {
+                panic!("expected one model on {name}")
+            };
+            assert_eq!(model.sha256, sha(bytes));
         }
     }
 

@@ -595,11 +595,18 @@ impl<'a> Board<'a> {
 
     /// All footprints, including those without a model, in board order and
     /// in the default export frame (millimetres, y up).
-    pub fn footprint_placements(&self) -> impl Iterator<Item = (Cow<'_, str>, [f64; 2])> {
+    pub fn footprint_placements(
+        &self,
+    ) -> impl Iterator<Item = (Cow<'_, str>, [f64; 2], crate::Side)> {
         let frame = crate::outline::Frame { origin: Vec2::ZERO };
-        self.footprints
-            .iter()
-            .map(move |fp| (unescape(fp.reference), frame.point(fp.at).to_array()))
+        self.footprints.iter().map(move |fp| {
+            let side = if fp.back {
+                crate::Side::Back
+            } else {
+                crate::Side::Front
+            };
+            (unescape(fp.reference), frame.point(fp.at).to_array(), side)
+        })
     }
 
     /// One footprint's 3D models, in declaration order.
