@@ -8,6 +8,11 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+### Changed
+
+- `pcb open` on a sandbox `.kicad_pcb` or `.kicad_sch` syncs the same KiCad files as a `.kicad_pro`: the sheets, board, libraries, and 3D models under its folder. Pcbnew now gets project-local footprint libraries and models in subfolders. Unrelated files beside a board, such as notes, are no longer downloaded.
+- Recovery sessions saved by pcb 0.4.108 or earlier report a sync conflict for edited files instead of overwriting the sandbox; reconcile them from the local recovery folder.
+
 ## [0.4.109] - 2026-12-04
 
 ### Changed

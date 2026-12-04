@@ -44,101 +44,41 @@ const DIRECTORIES: &[(&str, &[&str])] = &[
     ("main-backups/", &["old.kicad_sch"]),
 ];
 
-struct OpenCase {
-    target: &'static str,
-    editor: &'static str,
-    downloaded: &'static [&'static str],
-    saved: &'static [&'static str],
-    removed: &'static [&'static str],
-}
-
-const BOARD: OpenCase = OpenCase {
-    target: "board.kicad_pcb",
-    editor: "KICAD_PCBNEW",
-    downloaded: &[
-        "board.kicad_pcb",
-        "main.kicad_sch",
-        "main.kicad_pro",
-        "notes.txt",
-    ],
-    saved: &[
-        "board.kicad_pcb",
-        "main.kicad_sch",
-        "main.kicad_pro",
-        "notes.txt",
-    ],
-    removed: &[],
-};
-const SCHEMATIC: OpenCase = OpenCase {
-    target: "main.kicad_sch",
-    editor: "KICAD_EESCHEMA",
-    downloaded: &[
-        "main.kicad_sch",
-        "main.kicad_pro",
-        "sheets/analog/power.kicad_sch",
-        "sheets/analog/local.kicad_sym",
-        "sheets/obsolete.kicad_sch",
-    ],
-    saved: &[
-        "main.kicad_sch",
-        "main.kicad_pro",
-        "sheets/analog/power.kicad_sch",
-        "sheets/analog/local.kicad_sym",
-        "new sheets/new.kicad_sch",
-    ],
-    removed: &["sheets/obsolete.kicad_sch"],
-};
+// Every target downloads and syncs the same project files; only the editor differs.
+const DOWNLOADED: &[&str] = &[
+    "board.kicad_pcb",
+    "main.kicad_sch",
+    "main.kicad_pro",
+    "sheets/analog/power.kicad_sch",
+    "sheets/analog/local.kicad_sym",
+    "sheets/obsolete.kicad_sch",
+];
+const SAVED: &[&str] = &[
+    "main.kicad_pro",
+    "board.kicad_pcb",
+    "main.kicad_sch",
+    "sheets/analog/power.kicad_sch",
+    "new sheets/new.kicad_sch",
+];
+const REMOVED: &[&str] = &["sheets/obsolete.kicad_sch"];
 
 #[test]
-fn open_syncs_kicad_saves_without_parallel_lifecycle_contention() {
-    run_open_sync(&BOARD, false);
-}
-
-#[test]
-fn interrupting_renewal_preserves_local_edits_and_leaves_editor_open() {
-    run_open_sync(&BOARD, true);
-}
-
-#[test]
-fn schematic_syncs_nested_saves_additions_and_deletions() {
-    run_open_sync(&SCHEMATIC, false);
+fn board_syncs_the_project_without_parallel_lifecycle_contention() {
+    run_open_sync("board.kicad_pcb", "KICAD_PCBNEW", false);
 }
 
 #[test]
 fn schematic_resumes_interrupted_sync_without_relaunching_editor() {
-    run_open_sync(&SCHEMATIC, true);
+    run_open_sync("main.kicad_sch", "KICAD_EESCHEMA", true);
 }
 
 #[test]
-fn project_syncs_board_and_nested_sheets_and_resumes_the_manager() {
-    run_open_sync(
-        &OpenCase {
-            target: "main.kicad_pro",
-            editor: "KICAD_MANAGER",
-            downloaded: &[
-                "main.kicad_pro",
-                "board.kicad_pcb",
-                "main.kicad_sch",
-                "sheets/analog/power.kicad_sch",
-                "sheets/analog/local.kicad_sym",
-                "sheets/obsolete.kicad_sch",
-            ],
-            saved: &[
-                "main.kicad_pro",
-                "board.kicad_pcb",
-                "main.kicad_sch",
-                "sheets/analog/power.kicad_sch",
-                "new sheets/new.kicad_sch",
-            ],
-            removed: &["sheets/obsolete.kicad_sch"],
-        },
-        true,
-    );
+fn project_resumes_interrupted_sync_without_relaunching_the_manager() {
+    run_open_sync("main.kicad_pro", "KICAD_MANAGER", true);
 }
 
-fn run_open_sync(case: &OpenCase, interrupt: bool) {
+fn run_open_sync(target: &str, editor_var: &str, interrupt: bool) {
     let server = MockServer::start();
-    let project = case.editor == "KICAD_MANAGER";
     let board_name = "board.kicad_pcb";
     let board = Arc::new(Mutex::new(board_name.as_bytes().to_vec()));
     let maintenance = Arc::new(AtomicBool::new(false));
@@ -193,7 +133,7 @@ fn run_open_sync(case: &OpenCase, interrupt: bool) {
         then.status(200).header("etag", "lock-1");
     });
     // The first project file lands before the rest of the batch hits maintenance.
-    if project {
+    {
         let board = board.clone();
         server.mock(|when, then| {
             when.method(PUT)
@@ -259,7 +199,7 @@ fn run_open_sync(case: &OpenCase, interrupt: bool) {
                 when.method(GET)
                     .path("/sandbox/fs/read")
                     .query_param("path", format!("/layout/{relative}"));
-                if project && relative == board_name {
+                if relative == board_name {
                     let board = board.clone();
                     then.respond_with(move |_| {
                         HttpMockResponse::builder()
@@ -274,11 +214,10 @@ fn run_open_sync(case: &OpenCase, interrupt: bool) {
             downloads.push((relative, download));
         }
     }
-    let uploads: Vec<_> = case
-        .saved
+    let uploads: Vec<_> = SAVED
         .iter()
         .copied()
-        .filter(|&name| !project || name != board_name)
+        .filter(|&name| name != board_name)
         .map(|name| {
             server.mock(|when, then| {
                 when.method(PUT)
@@ -290,10 +229,10 @@ fn run_open_sync(case: &OpenCase, interrupt: bool) {
             })
         })
         .collect();
-    let removals: Vec<_> = case
-        .removed
+    // On resume a second editor has already deleted the obsolete sheet.
+    let removals: Vec<_> = REMOVED
         .iter()
-        .filter(|_| !project)
+        .filter(|_| !interrupt)
         .map(|name| {
             server.mock(|when, then| {
                 when.method(POST)
@@ -344,7 +283,7 @@ fn run_open_sync(case: &OpenCase, interrupt: bool) {
 
     let mut sandbox = Sandbox::new();
     let root = sandbox.root_path().to_owned();
-    let editor = root.join(match case.editor {
+    let editor = root.join(match editor_var {
         "KICAD_EESCHEMA" => "eeschema",
         "KICAD_MANAGER" => "kicad",
         _ => "pcbnew",
@@ -376,11 +315,11 @@ exit 1
     sandbox
         .env("DIODE_API_AUTH", "none")
         .env("NO_PROXY", "127.0.0.1,localhost")
-        .env("RAYON_NUM_THREADS", if project { "1" } else { "4" })
+        .env("RAYON_NUM_THREADS", "1")
         .env("PCB_URL_LAUNCHER", "1")
         .env("KICAD_PCBNEW", "/nonexistent/pcbnew")
         .env("KICAD_EESCHEMA", "/nonexistent/eeschema")
-        .env(case.editor, editor.to_string_lossy())
+        .env(editor_var, editor.to_string_lossy())
         .env("SYNC_TEST_ROOT", root.to_string_lossy())
         .env(
             "PATH",
@@ -389,7 +328,7 @@ exit 1
     let uri = format!(
         "diode://{}/sandboxes/sbx_sync/fs/read?path=/layout/{}",
         server.address(),
-        case.target
+        target
     );
     let command = sandbox
         .run("pcbc", ["open", &uri])
@@ -400,9 +339,9 @@ exit 1
     wait_for("editor launch", || root.join("opened").exists());
     let opened = fs::read_to_string(root.join("opened")).unwrap();
     let local = Path::new(&opened).parent().unwrap();
-    assert_eq!(Path::new(&opened).file_name().unwrap(), case.target);
+    assert_eq!(Path::new(&opened).file_name().unwrap(), target);
     for (name, download) in downloads {
-        if case.downloaded.contains(&name.as_str()) {
+        if DOWNLOADED.contains(&name.as_str()) {
             assert_eq!(fs::read_to_string(local.join(&name)).unwrap(), name);
         } else {
             assert!(!local.join(name).exists());
@@ -411,21 +350,16 @@ exit 1
     }
 
     maintenance.store(interrupt, Ordering::SeqCst);
-    assert_eq!(
-        local.join("Parts.pretty").is_dir(),
-        case.editor != "KICAD_PCBNEW"
-    );
-    if project {
-        fs::create_dir(local.join("New.pretty")).unwrap();
-    }
+    assert!(local.join("Parts.pretty").is_dir());
+    fs::create_dir(local.join("New.pretty")).unwrap();
     // Perform KiCad-style atomic saves while the scripted editor stays open.
-    for name in case.saved {
+    for name in SAVED {
         let path = local.join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path.with_extension("tmp"), format!("edited {name}")).unwrap();
         fs::rename(path.with_extension("tmp"), path).unwrap();
     }
-    for name in case.removed {
+    for name in REMOVED {
         fs::remove_file(local.join(name)).unwrap();
     }
     fs::create_dir_all(local.join("main-backups")).unwrap();
@@ -446,49 +380,35 @@ exit 1
             "sync closed the editor"
         );
         release.assert_calls(0);
-        for name in case.saved {
+        for name in SAVED {
             assert_eq!(
                 fs::read_to_string(local.join(name)).unwrap(),
                 format!("edited {name}")
             );
         }
         maintenance.store(false, Ordering::SeqCst);
-        if !project {
-            // Old board and schematic backups recorded only files, without a baseline.
-            if case.editor == "KICAD_EESCHEMA" {
-                fs::remove_dir(local.join("Parts.pretty")).unwrap();
-            }
-            let path = local.join(".pcb-sync-session.json");
-            let mut manifest: serde_json::Value =
-                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-            manifest.as_object_mut().unwrap().remove("baseline");
-            manifest.as_object_mut().unwrap().remove("pendingBefore");
-            fs::write(path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        assert_eq!(*board.lock().unwrap(), b"edited board.kicad_pcb");
+        fs::write(local.join(board_name), board_name).unwrap(); // Undo the upload that landed.
+        // Also undo a removal that the interrupted batch never submitted.
+        for path in REMOVED {
+            fs::write(local.join(path), path).unwrap();
         }
-        if project {
-            assert_eq!(*board.lock().unwrap(), b"edited board.kicad_pcb");
-            fs::write(local.join(board_name), board_name).unwrap(); // Undo the upload that landed.
-            // Also undo a removal that the interrupted batch never submitted.
-            for path in case.removed {
-                fs::write(local.join(path), path).unwrap();
-            }
-            resumed.store(true, Ordering::SeqCst);
-            let conflict = command.run().unwrap();
-            assert!(!conflict.status.success());
-            assert!(
-                String::from_utf8_lossy(&conflict.stderr)
-                    .contains("Sync conflict at /layout/board.kicad_pcb")
-            );
-            assert_eq!(
-                fs::read_to_string(local.join("board.kicad_pcb")).unwrap(),
-                board_name
-            );
-            for upload in &uploads {
-                upload.assert_calls(0);
-            }
-            // Explicitly resolve the board conflict; the remote-only footprint remains.
-            conflicting_board.delete();
+        resumed.store(true, Ordering::SeqCst);
+        let conflict = command.run().unwrap();
+        assert!(!conflict.status.success());
+        assert!(
+            String::from_utf8_lossy(&conflict.stderr)
+                .contains("Sync conflict at /layout/board.kicad_pcb")
+        );
+        assert_eq!(
+            fs::read_to_string(local.join("board.kicad_pcb")).unwrap(),
+            board_name
+        );
+        for upload in &uploads {
+            upload.assert_calls(0);
         }
+        // Explicitly resolve the board conflict; the remote-only footprint remains.
+        conflicting_board.delete();
         child = command.start().unwrap();
     }
     wait_for("live sync and heartbeat", || {
@@ -524,13 +444,17 @@ exit 1
     for mock in uploads.iter().chain(&removals) {
         mock.assert_calls(1);
     }
-    if project {
-        assert_eq!(*board.lock().unwrap(), board_name.as_bytes());
-        assert!(new_library.calls() > 0);
-    }
-    let sessions = 1 + usize::from(interrupt) + usize::from(project);
+    let board_after: &[u8] = if interrupt {
+        board_name.as_bytes()
+    } else {
+        b"edited board.kicad_pcb"
+    };
+    assert_eq!(*board.lock().unwrap(), board_after);
+    assert!(new_library.calls() > 0);
+    // An interrupted run adds the refused conflicting resume and the final resume.
+    let sessions = 1 + 2 * usize::from(interrupt);
     acquire.assert_calls(sessions);
-    release.assert_calls(1 + usize::from(project));
+    release.assert_calls(1 + usize::from(interrupt));
     mint.assert_calls(sessions);
 }
 
