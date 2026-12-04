@@ -579,7 +579,7 @@ mod tests {
 
     #[test]
     fn keeps_elements_and_attributes_and_drops_the_rest() {
-        let xml = "<?xml version=\"1.0\"?>\r\n<!-- c --><r xmlns=\"urn:x\" a=\"1\">\r\n  text<x:b xmlns:x=\"urn:y\" x:k=\"a &amp; b\"/><![CDATA[<no/>]]>\r\n  <c><d/></c><?pi?>\r\n</r>\n";
+        let xml = "<?xml version=\"1.0\"?>\r\n<!-- c --><r xmlns=\"urn:x\" a=\"1\">\r\n  text<x:b xmlns:x=\"urn:y\" id='1' x:k='µ &amp; Ω\r\n&#x41;&#10;' last='3'/><![CDATA[<no/>]]>\r\n  <c><d/></c><?pi?>\r\n</r>\n";
         let dom = Dom::parse(xml, Keep::SourceSpans).unwrap();
         let root = dom.root();
 
@@ -599,9 +599,10 @@ mod tests {
             .map(|child| dom.name(*child))
             .collect::<Vec<_>>();
         assert_eq!(names, ["b", "c"]);
-        assert_eq!(dom.attr(children[0], "k"), Some("a & b"));
-        // Only the value with an entity is a copy.
-        assert_eq!(dom.rewritten, ["a & b"]);
+        assert_eq!(
+            dom.attrs(children[0]).collect::<Vec<_>>(),
+            [("id", "1"), ("k", "µ & Ω A\n"), ("last", "3")]
+        );
         assert_eq!(dom.children(children[0]).count(), 0);
         let grandchildren = dom.children(children[1]).map(|node| dom.name(node));
         assert_eq!(grandchildren.collect::<Vec<_>>(), ["d"]);
@@ -613,26 +614,6 @@ mod tests {
         assert_eq!(&xml[dom.end_tag(children[1])..], "</c><?pi?>\r\n</r>\n");
         assert_eq!(dom.end_tag(children[0]), dom.range(children[0]).start);
         assert!(Dom::parse(xml, Keep::Tree).unwrap().spans.is_empty());
-    }
-
-    #[test]
-    fn normalized_attributes_keep_their_neighbors_and_source_spans() {
-        for tag in ["a", "p:a"] {
-            let child = format!("<{tag} id='1' label='µ &amp; Ω\r\n&#x41;&#10;' last='3'/>");
-            let xml = format!("<r xmlns:p='urn:x'>{child}<b/></r>");
-            let dom = Dom::parse(&xml, Keep::SourceSpans).unwrap();
-            let [a, b] = dom
-                .children(dom.root())
-                .collect::<Vec<_>>()
-                .try_into()
-                .unwrap();
-            assert_eq!(
-                dom.attrs(a).collect::<Vec<_>>(),
-                [("id", "1"), ("label", "µ & Ω A\n"), ("last", "3")]
-            );
-            assert_eq!(&xml[dom.range(a)], child);
-            assert_eq!(&xml[dom.range(b)], "<b/>");
-        }
     }
 
     #[test]

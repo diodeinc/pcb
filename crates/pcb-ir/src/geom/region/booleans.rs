@@ -403,10 +403,6 @@ fn clip_segment_to_bbox(
 }
 
 impl ContourSet {
-    /// Localize this region for an operation confined to `clip_bbox`, using a
-    /// `boundary` prepared from this region. The result agrees inside the box,
-    /// but may retain whole rings extending outside it. For a geometric clip,
-    /// intersect with [`Self::rectangle`] instead.
     pub fn clip_to_bbox(&self, clip_bbox: BBox, boundary: &PreparedRegion) -> Self {
         if self.is_empty()
             || !self.bbox.intersects(clip_bbox)

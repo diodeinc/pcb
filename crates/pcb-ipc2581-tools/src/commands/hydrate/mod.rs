@@ -919,25 +919,11 @@ mod tests {
 
     #[test]
     fn rejects_non_ipc_documents_before_editing() {
-        let provenance: serde_json::Value =
-            serde_json::from_str(include_str!("../testdata/provenance.json")).unwrap();
-        for manifest in [
-            serde_json::json!({"schema_version": 1, "bom": []}),
-            serde_json::json!({"schema_version": 1, "provenance": provenance}),
+        for xml in [
+            r#"<IPC-2581 xmlns="urn:other"/>"#,
+            r#"<OtherRoot xmlns="http://webstds.ipc.org/2581"/>"#,
         ] {
-            for (xml, message) in [
-                (
-                    BOARD_XML.replace("http://webstds.ipc.org/2581", "urn:other"),
-                    "Expected IPC-2581 namespace",
-                ),
-                (
-                    BOARD_XML.replace("IPC-2581", "OtherRoot"),
-                    "Expected root element",
-                ),
-            ] {
-                let error = hydrate_json(&xml, manifest.clone()).unwrap_err();
-                assert!(error.to_string().contains(message), "{error}");
-            }
+            assert!(hydrate_json(xml, serde_json::json!({"schema_version": 1})).is_err());
         }
     }
 

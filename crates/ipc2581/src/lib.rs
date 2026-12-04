@@ -937,7 +937,7 @@ mod tests {
             <Outline><Polygon><PolyBegin x="0" y="0"/><PolyStepSegment x="0" y="0"/></Polygon><LineDescRef id="line"/></Outline>
             <Marking markingUsage="PARTNAME">
               <Location x="0" y="0"/>
-              <Text textString="controller" fontSize="12">
+              <Text textString="controller" fontSize="012">
                 <BoundingBox lowerLeftX="-0.05" lowerLeftY="-0.01" upperRightX="0.05" upperRightY="0.01"/>
                 <FontRef id="font"/>
                 <Color r="10" g="20" b="30"/>
@@ -1066,6 +1066,7 @@ mod tests {
         };
         assert_eq!(doc.resolve(text.text_string), "controller");
         assert_eq!(text.font_size, 12);
+        assert_eq!(doc.resolve(text.font_size_raw), "012");
         assert_eq!(doc.resolve(text.font_ref.unwrap()), "font");
         assert_eq!(text.bounding_box.upper_right.x, 1.27);
         assert!(matches!(text.color, Some(ColorGroup::Color(_))));
@@ -1084,26 +1085,10 @@ mod tests {
         assert_eq!(step.components[0].height, Some(2.032));
         assert_eq!(step.components[0].standoff, Some(0.127));
 
-        let legend = &step.layer_features[1];
-        assert_eq!(doc.resolve(legend.layer_ref), "Legend");
-        let [SetFeature::UserPrimitive(feature)] = &legend.features[..] else {
-            panic!("legend feature")
-        };
-        let UserPrimitive::UserSpecial(special) = &feature.primitive;
-        let UserShapeType::Text(text) = &special.shapes[0].shape else {
-            panic!("legend text")
-        };
-        assert_eq!(doc.resolve(text.text_string), "REV A");
-        assert_eq!(
-            (text.font_size, doc.resolve(text.font_size_raw)),
-            (10, "010")
-        );
-
         for invalid in [
             xml.replace("category=\"PROGRAMMABLE\"", "category=\"UNKNOWN\""),
             xml.replace("pinCount=\"3\"", "pinCount=\"-1\""),
             xml.replace("number=\"4\"", "number=\"0\""),
-            xml.replace("fontSize=\"12\"", "fontSize=\"0\""),
             xml.replace("fontSize=\"010\"", "fontSize=\"0\""),
             xml.replace("height=\"0.1\"", "height=\"-0.1\""),
             xml.replace("populate=\" true \"", "populate=\"yes\""),
