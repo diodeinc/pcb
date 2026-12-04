@@ -5,6 +5,7 @@ use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use pcb_diode_api::{
     ExecSyncRequest, SandboxClient, SandboxFileUri, SandboxLockGuard, SandboxLockOptions,
 };
+use pcb_kicad::KiCadDocument;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -18,7 +19,6 @@ use uuid::Uuid;
 use crate::layout::{LayoutArgs, LayoutOutputFormat};
 use crate::open::OpenArgs;
 use crate::recovery_dialog::{RecoveryChoice, URL_LAUNCHER_ENV};
-use crate::sandbox_uri::is_kicad_sch_path;
 
 const WATCH_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(150);
@@ -78,9 +78,7 @@ pub fn execute_open(uri: SandboxFileUri, args: OpenArgs) -> Result<()> {
     install_shutdown_handler(&lock)?;
 
     let status = pcb_ui::Spinner::builder("Downloading KiCad files from sandbox...").start();
-    let local = if crate::sandbox_uri::is_remote_kicad_pcb_file(&uri)
-        || is_kicad_sch_path(Path::new(&uri.sandbox_path))
-    {
+    let local = if KiCadDocument::from_path(Path::new(&uri.sandbox_path)).is_some() {
         sync_remote_kicad_file_down(&client, &uri, Some(&status))?
     } else {
         let layout_args = LayoutArgs {
@@ -114,6 +112,7 @@ fn finish_cancelled(lock: SandboxLockGuard, status: pcb_ui::Spinner) -> Result<(
 }
 
 struct LocalLayout {
+    document: KiCadDocument,
     cache_root: PathBuf,
     remote_layout_dir: String,
     local_layout_dir: PathBuf,
@@ -263,11 +262,7 @@ fn open_layout_and_sync(
             pid,
             file: local.pcb_file.clone(),
         },
-        None => match if is_kicad_sch_path(&local.pcb_file) {
-            pcb_kicad::open_eeschema_session(&local.pcb_file)
-        } else {
-            pcb_kicad::open_pcbnew_session(&local.pcb_file)
-        } {
+        None => match local.document.open(&local.pcb_file, true) {
             Ok(session) => EditorSession::Spawned(session),
             Err(err) => {
                 sync_session.mark_complete()?;
@@ -516,6 +511,7 @@ fn sync_layout_down(
         .to_string();
     let cache_root = local_layout_cache_root(uri, &remote_layout_dir)?;
     let relative_pcb = remote_relative_path(&remote_layout_dir, &remote_pcb_file)?;
+    let document = KiCadDocument::from_path(&relative_pcb).context("Unsupported KiCad file")?;
 
     let mut recovered_session = None;
     let mut attached_editor_pid = None;
@@ -556,7 +552,7 @@ fn sync_layout_down(
                 &uri.sandbox_id,
                 &remote_layout_dir,
                 &local_layout_dir,
-                is_kicad_sch_path(&relative_pcb),
+                document,
             )?;
             let pcb_file = local_layout_dir.join(&relative_pcb);
             ensure!(
@@ -577,6 +573,7 @@ fn sync_layout_down(
         };
 
     Ok(Some(LocalLayout {
+        document,
         cache_root,
         remote_layout_dir,
         local_layout_dir,
@@ -619,10 +616,10 @@ fn sync_remote_dir_down(
     sandbox_id: &str,
     remote_dir: &str,
     local_dir: &Path,
-    schematic: bool,
+    document: KiCadDocument,
 ) -> Result<()> {
     fs::create_dir_all(local_dir)?;
-    let files = remote_sync_files(client, sandbox_id, remote_dir, schematic)?;
+    let files = remote_sync_files(client, sandbox_id, remote_dir, document)?;
     files.par_iter().try_for_each(|relative| -> Result<()> {
         let bytes = client.read_file(sandbox_id, &remote_sync_path(remote_dir, relative))?;
         let local_path = local_dir.join(relative);
@@ -632,14 +629,15 @@ fn sync_remote_dir_down(
     })
 }
 
-// Schematic sync is bounded to the selected file's directory, never follows
-// links, and mirrors only KiCad source/settings files. Board sync stays flat.
+// Project and schematic sync stay inside the selected directory and mirror
+// only supported files. Standalone board sync retains its flat inventory.
 fn remote_sync_files(
     client: &SandboxClient,
     sandbox_id: &str,
     root: &str,
-    schematic: bool,
+    document: KiCadDocument,
 ) -> Result<BTreeSet<PathBuf>> {
+    let recursive = document != KiCadDocument::Board;
     let mut files = BTreeSet::new();
     let mut pending = vec![PathBuf::new()];
     let mut entries_seen = 0;
@@ -661,18 +659,18 @@ fn remote_sync_files(
                 entry.path
             );
             check_sync_bounds(&relative, entries_seen)?;
-            if skip_sync_entry(&entry.name, schematic) {
+            if skip_sync_entry(&entry.name, recursive) {
                 continue;
             }
             match entry.kind.as_str() {
-                "directory" if schematic => pending.push(relative),
-                "file" if sync_file_name(&entry.name, schematic) => {
+                "directory" if recursive => pending.push(relative),
+                "file" if sync_file_name(&entry.name, document) => {
                     files.insert(relative);
                 }
                 "file" | "directory" => {}
                 // sandboxd labels symlinks and other non-regular entries "other".
                 // Refuse rather than letting a later upload write through one.
-                _ if schematic => bail!("Cannot sync non-regular sandbox entry: {}", entry.path),
+                _ if recursive => bail!("Cannot sync non-regular sandbox entry: {}", entry.path),
                 _ => {}
             }
         }
@@ -680,14 +678,15 @@ fn remote_sync_files(
     Ok(files)
 }
 
-fn local_sync_files(root: &Path, schematic: bool) -> Result<BTreeSet<PathBuf>> {
+fn local_sync_files(root: &Path, document: KiCadDocument) -> Result<BTreeSet<PathBuf>> {
+    let recursive = document != KiCadDocument::Board;
     let mut files = BTreeSet::new();
     let entries = ignore::WalkBuilder::new(root)
         .standard_filters(false)
         .follow_links(false)
-        .max_depth(Some(if schematic { MAX_SYNC_DEPTH + 1 } else { 1 }))
+        .max_depth(Some(if recursive { MAX_SYNC_DEPTH + 1 } else { 1 }))
         .filter_entry(move |entry| {
-            entry.depth() == 0 || !skip_sync_entry(&entry.file_name().to_string_lossy(), schematic)
+            entry.depth() == 0 || !skip_sync_entry(&entry.file_name().to_string_lossy(), recursive)
         })
         .build();
     for (index, entry) in entries.enumerate() {
@@ -707,11 +706,11 @@ fn local_sync_files(root: &Path, schematic: bool) -> Result<BTreeSet<PathBuf>> {
         check_sync_bounds(relative, index)?;
         let kind = entry.file_type().context("Missing sync file type")?;
         ensure!(
-            !schematic || kind.is_file() || kind.is_dir(),
+            !recursive || kind.is_file() || kind.is_dir(),
             "Cannot sync non-regular local entry: {}",
             entry.path().display()
         );
-        if kind.is_file() && sync_file_name(name, schematic) {
+        if kind.is_file() && sync_file_name(name, document) {
             files.insert(relative.to_path_buf());
         }
     }
@@ -741,18 +740,26 @@ fn check_sync_bounds(path: &Path, entries: usize) -> Result<()> {
     Ok(())
 }
 
-fn skip_sync_entry(name: &str, schematic: bool) -> bool {
+fn skip_sync_entry(name: &str, recursive: bool) -> bool {
     should_skip_sync_name(name)
-        || (schematic && (name.starts_with('.') || name.ends_with("-backups")))
+        || (recursive && (name.starts_with('.') || name.ends_with("-backups")))
 }
 
-fn sync_file_name(name: &str, schematic: bool) -> bool {
-    !schematic
-        || matches!(name, "sym-lib-table" | "fp-lib-table")
-        || matches!(
-            Path::new(name).extension().and_then(|ext| ext.to_str()),
-            Some("kicad_sch" | "kicad_pro" | "kicad_prl" | "kicad_sym" | "kicad_mod" | "kicad_wks")
-        )
+fn sync_file_name(name: &str, document: KiCadDocument) -> bool {
+    if document == KiCadDocument::Board || matches!(name, "sym-lib-table" | "fp-lib-table") {
+        return true;
+    }
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "kicad_sch" | "kicad_pro" | "kicad_sym" | "kicad_mod" | "kicad_wks" => true,
+        "kicad_prl" => document == KiCadDocument::Schematic,
+        "kicad_pcb" | "kicad_dru" | "step" | "stp" | "wrl" => document == KiCadDocument::Project,
+        _ => false,
+    }
 }
 
 fn sync_layout_up(
@@ -760,12 +767,15 @@ fn sync_layout_up(
     uri: &SandboxFileUri,
     local: &LocalLayout,
 ) -> Result<SyncStats> {
-    let schematic = is_kicad_sch_path(&local.pcb_file);
-    let files = local_sync_files(&local.local_layout_dir, schematic)?;
+    let files = local_sync_files(&local.local_layout_dir, local.document)?;
     // Finish both inventories before any mutation: traversal failures must not
     // turn a partial listing into deletions, or write through remote symlinks.
-    let remote_files =
-        remote_sync_files(client, &uri.sandbox_id, &local.remote_layout_dir, schematic)?;
+    let remote_files = remote_sync_files(
+        client,
+        &uri.sandbox_id,
+        &local.remote_layout_dir,
+        local.document,
+    )?;
 
     files.par_iter().try_for_each(|relative| -> Result<()> {
         let local_path = local.local_layout_dir.join(relative);
@@ -1157,14 +1167,16 @@ fn is_editor_process(raw: &str, command: &str, file: &Path) -> bool {
         .next()
         .unwrap_or(name)
         .to_ascii_lowercase();
-    let editor = if is_kicad_sch_path(file) {
-        "eeschema"
-    } else {
-        "pcbnew"
+    let Some(document) = KiCadDocument::from_path(file) else {
+        return false;
     };
+    let editor = document.editor_name();
     let right_editor = name == editor
         || name == format!("{editor}.exe")
-        || (name == "open" && command.contains(&format!("/{editor}.app")));
+        || (name == "open"
+            && command
+                .to_ascii_lowercase()
+                .contains(&format!("/{editor}.app ")));
     right_editor
         && command
             .trim()
@@ -1392,9 +1404,22 @@ mod tests {
     fn matches_editor_kind_and_exact_target() {
         let sch = Path::new("/root.kicad_sch");
         let pcb = Path::new("/root.kicad_pcb");
+        let pro = Path::new("/root.kicad_pro");
         for (name, args, target, expected) in [
             ("eeschema", "eeschema /root.kicad_sch", sch, true),
             ("pcbnew.exe", "pcbnew.exe /root.kicad_pcb", pcb, true),
+            (
+                "open",
+                "open -n -W -a /Applications/KiCad/KiCad.app /root.kicad_pro",
+                pro,
+                true,
+            ),
+            (
+                "open",
+                "open -n -W -a /Applications/KiCad/KiCad.app/Contents/Applications/eeschema.app /root.kicad_pro",
+                pro,
+                false,
+            ),
             (
                 "/usr/bin/open\n",
                 "open -n -W -a /eeschema.app /root.kicad_sch",
@@ -1462,7 +1487,7 @@ mod tests {
             fs::write(path, "test").unwrap();
         }
         assert_eq!(
-            local_sync_files(root.path(), true).unwrap(),
+            local_sync_files(root.path(), KiCadDocument::Schematic).unwrap(),
             [
                 "root.kicad_sch",
                 "root.kicad_pro",
@@ -1473,18 +1498,23 @@ mod tests {
             .map(PathBuf::from)
             .collect()
         );
-        assert_eq!(local_sync_files(root.path(), false).unwrap().len(), 2);
+        assert_eq!(
+            local_sync_files(root.path(), KiCadDocument::Board)
+                .unwrap()
+                .len(),
+            2
+        );
         let at_limit: PathBuf = std::iter::repeat_n("d", MAX_SYNC_DEPTH).collect();
         assert!(check_sync_bounds(&at_limit, MAX_SYNC_ENTRIES).is_ok());
         assert!(check_sync_bounds(&at_limit.join("d"), 1).is_err());
         assert!(check_sync_bounds(Path::new("a"), MAX_SYNC_ENTRIES + 1).is_err());
         // The walker must fail on a missing root or excess depth, not return a
         // partial inventory that could delete remote files.
-        assert!(local_sync_files(&root.path().join("missing"), true).is_err());
+        assert!(local_sync_files(&root.path().join("missing"), KiCadDocument::Schematic).is_err());
         fs::create_dir_all(root.path().join(&at_limit)).unwrap();
-        assert!(local_sync_files(root.path(), true).is_ok());
+        assert!(local_sync_files(root.path(), KiCadDocument::Schematic).is_ok());
         fs::write(root.path().join(&at_limit).join("deep.kicad_sch"), "").unwrap();
-        assert!(local_sync_files(root.path(), true).is_err());
+        assert!(local_sync_files(root.path(), KiCadDocument::Schematic).is_err());
         fs::remove_dir_all(root.path().join("d")).unwrap();
         assert!(remote_relative_path("/layout", "/layout/../other.kicad_sch").is_err());
         assert!(!safe_sync_component("../outside.kicad_sch"));
@@ -1493,7 +1523,7 @@ mod tests {
         {
             std::os::unix::fs::symlink(root.path().join("sheets"), root.path().join("link"))
                 .unwrap();
-            assert!(local_sync_files(root.path(), true).is_err());
+            assert!(local_sync_files(root.path(), KiCadDocument::Schematic).is_err());
         }
     }
 }

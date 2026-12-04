@@ -107,6 +107,34 @@ fn schematic_resumes_interrupted_sync_without_relaunching_editor() {
     run_open_sync(&SCHEMATIC, true);
 }
 
+#[test]
+fn project_syncs_board_and_nested_sheets_and_resumes_the_manager() {
+    run_open_sync(
+        &OpenCase {
+            target: "main.kicad_pro",
+            editor: "KICAD_MANAGER",
+            downloaded: &[
+                "main.kicad_pro",
+                "board.kicad_pcb",
+                "main.kicad_sch",
+                "sheets/analog/power.kicad_sch",
+                "sheets/analog/local.kicad_sym",
+                "sheets/obsolete.kicad_sch",
+            ],
+            saved: &[
+                "main.kicad_pro",
+                "board.kicad_pcb",
+                "main.kicad_sch",
+                "sheets/analog/power.kicad_sch",
+                "sheets/analog/local.kicad_sym",
+                "new sheets/new.kicad_sch",
+            ],
+            removed: &["sheets/obsolete.kicad_sch"],
+        },
+        true,
+    );
+}
+
 fn run_open_sync(case: &OpenCase, interrupt: bool) {
     let server = MockServer::start();
     let maintenance = Arc::new(AtomicBool::new(false));
@@ -242,10 +270,10 @@ fn run_open_sync(case: &OpenCase, interrupt: bool) {
 
     let mut sandbox = Sandbox::new();
     let root = sandbox.root_path().to_owned();
-    let editor = root.join(if case.editor == "KICAD_EESCHEMA" {
-        "eeschema"
-    } else {
-        "pcbnew"
+    let editor = root.join(match case.editor {
+        "KICAD_EESCHEMA" => "eeschema",
+        "KICAD_MANAGER" => "kicad",
+        _ => "pcbnew",
     });
     write_script(
         &editor,
@@ -407,21 +435,15 @@ fn local_open_launches_the_selected_schematic_not_its_companion_project() {
         fs::read_to_string(root.join("opened")).unwrap(),
         target.to_str().unwrap()
     );
-    for unsupported in [
-        project.to_str().unwrap(),
-        "diode://localhost/sandboxes/test/fs/read?path=/layout/selected.kicad_pro",
-    ] {
-        let output = sandbox
-            .run("pcbc", ["open", unsupported])
-            .stderr_capture()
-            .unchecked()
-            .run()
-            .unwrap();
-        assert!(
-            !output.status.success(),
-            ".kicad_pro must not be an open target"
-        );
-    }
+    sandbox.env("KICAD_MANAGER", editor.to_string_lossy());
+    sandbox.env("KICAD_EESCHEMA", "/nonexistent/eeschema");
+    sandbox
+        .run("pcbc", ["open", project.to_str().unwrap()])
+        .run()
+        .unwrap();
+    wait_for("local project manager", || {
+        fs::read_to_string(root.join("opened")).is_ok_and(|path| path == project.to_str().unwrap())
+    });
 }
 
 fn write_script(path: &Path, script: &str) {
