@@ -18,7 +18,7 @@ const DFM_BRIDGE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Args, Debug)]
 pub struct OpenArgs {
-    /// Path to .zen/.kicad_pcb/.kicad_sch/.dfm file or diode:// sandbox URI
+    /// Path to .zen/.kicad_pro/.kicad_pcb/.kicad_sch/.dfm file or diode:// sandbox URI
     #[arg(value_name = "FILE", value_hint = clap::ValueHint::FilePath)]
     pub file: PathBuf,
 
@@ -37,12 +37,8 @@ pub fn execute(args: OpenArgs) -> Result<()> {
         return open_dfm_report(&args.file);
     }
 
-    if crate::sandbox_uri::is_kicad_pcb_path(&args.file) {
-        return open_pcb_file(&args.file);
-    }
-
-    if crate::sandbox_uri::is_kicad_sch_path(&args.file) {
-        return pcb_kicad::open_eeschema(&args.file);
+    if let Some(document) = pcb_kicad::KiCadDocument::from_path(&args.file) {
+        return document.open(&args.file, false).map(|_| ());
     }
 
     crate::file_walker::require_zen_file(&args.file)?;
