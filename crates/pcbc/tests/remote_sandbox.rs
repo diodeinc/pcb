@@ -138,6 +138,9 @@ fn project_syncs_board_and_nested_sheets_and_resumes_the_manager() {
 
 fn run_open_sync(case: &OpenCase, interrupt: bool) {
     let server = MockServer::start();
+    let project = case.editor == "KICAD_MANAGER";
+    let board_name = "board.kicad_pcb";
+    let board = Arc::new(Mutex::new(board_name.as_bytes().to_vec()));
     let maintenance = Arc::new(AtomicBool::new(false));
     let busy = server.mock(|when, then| {
         let maintenance = maintenance.clone();
@@ -189,7 +192,20 @@ fn run_open_sync(case: &OpenCase, interrupt: bool) {
             .header("if-match", "lock-1");
         then.status(200).header("etag", "lock-1");
     });
-    // This precedes the successful uploads, so failed attempts don't count as saves.
+    // The first project file lands before the rest of the batch hits maintenance.
+    if project {
+        let board = board.clone();
+        server.mock(|when, then| {
+            when.method(PUT)
+                .path("/sandbox/fs/write")
+                .query_param("path", "/layout/board.kicad_pcb");
+            then.respond_with(move |request| {
+                *board.lock().unwrap() = request.body_ref().to_vec();
+                HttpMockResponse::builder().status(200).body("{}").build()
+            });
+        });
+    }
+    // This precedes the remaining uploads, so failed attempts don't count as saves.
     server.mock(|when, then| {
         let maintenance = maintenance.clone();
         when.method(PUT)
@@ -241,7 +257,17 @@ fn run_open_sync(case: &OpenCase, interrupt: bool) {
                 when.method(GET)
                     .path("/sandbox/fs/read")
                     .query_param("path", format!("/layout/{relative}"));
-                then.status(200).body(&relative);
+                if project && relative == board_name {
+                    let board = board.clone();
+                    then.respond_with(move |_| {
+                        HttpMockResponse::builder()
+                            .status(200)
+                            .body(board.lock().unwrap().clone())
+                            .build()
+                    });
+                } else {
+                    then.status(200).body(&relative);
+                }
             });
             downloads.push((relative, download));
         }
@@ -249,6 +275,8 @@ fn run_open_sync(case: &OpenCase, interrupt: bool) {
     let uploads: Vec<_> = case
         .saved
         .iter()
+        .copied()
+        .filter(|&name| !project || name != board_name)
         .map(|name| {
             server.mock(|when, then| {
                 when.method(PUT)
@@ -279,6 +307,13 @@ fn run_open_sync(case: &OpenCase, interrupt: bool) {
             .query_param("path", "/layout/last.kicad_sch")
             .body("saved on close");
         then.status(200).json_body(json!({}));
+    });
+    let remove_library = server.mock(|when, then| {
+        when.method(POST)
+            .path("/sandbox/exec")
+            .body_includes("rmdir")
+            .body_includes("/layout/Parts.pretty");
+        then.status(201).header("location", "/exec/done");
     });
     let release = server.mock(|when, then| {
         when.method(POST)
@@ -332,7 +367,7 @@ exit 1
     sandbox
         .env("DIODE_API_AUTH", "none")
         .env("NO_PROXY", "127.0.0.1,localhost")
-        .env("RAYON_NUM_THREADS", "4")
+        .env("RAYON_NUM_THREADS", if project { "1" } else { "4" })
         .env("PCB_URL_LAUNCHER", "1")
         .env("KICAD_PCBNEW", "/nonexistent/pcbnew")
         .env("KICAD_EESCHEMA", "/nonexistent/eeschema")
@@ -367,7 +402,6 @@ exit 1
     }
 
     maintenance.store(interrupt, Ordering::SeqCst);
-    let project = case.editor == "KICAD_MANAGER";
     assert_eq!(
         local.join("Parts.pretty").is_dir(),
         case.editor != "KICAD_PCBNEW"
@@ -410,15 +444,21 @@ exit 1
             );
         }
         maintenance.store(false, Ordering::SeqCst);
-        if case.editor == "KICAD_PCBNEW" {
-            // An interrupted layout from a released CLI has no baseline.
+        if !project {
+            // Old board and schematic backups recorded only files, without a baseline.
+            if case.editor == "KICAD_EESCHEMA" {
+                fs::remove_dir(local.join("Parts.pretty")).unwrap();
+            }
             let path = local.join(".pcb-sync-session.json");
             let mut manifest: serde_json::Value =
                 serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
             manifest.as_object_mut().unwrap().remove("baseline");
+            manifest.as_object_mut().unwrap().remove("pendingBefore");
             fs::write(path, serde_json::to_vec(&manifest).unwrap()).unwrap();
         }
         if project {
+            assert_eq!(*board.lock().unwrap(), b"edited board.kicad_pcb");
+            fs::write(local.join(board_name), board_name).unwrap(); // Undo the upload that landed.
             resumed.store(true, Ordering::SeqCst);
             let conflict = command.run().unwrap();
             assert!(!conflict.status.success());
@@ -428,7 +468,7 @@ exit 1
             );
             assert_eq!(
                 fs::read_to_string(local.join("board.kicad_pcb")).unwrap(),
-                "edited board.kicad_pcb"
+                board_name
             );
             for upload in &uploads {
                 upload.assert_calls(0);
@@ -466,10 +506,12 @@ exit 1
     );
     assert_eq!(session_state(local), "complete");
     final_save.assert_calls(1);
+    remove_library.assert_calls(0);
     for mock in uploads.iter().chain(&removals) {
         mock.assert_calls(1);
     }
     if project {
+        assert_eq!(*board.lock().unwrap(), board_name.as_bytes());
         assert!(new_library.calls() > 0);
     }
     let sessions = 1 + usize::from(interrupt) + usize::from(project);

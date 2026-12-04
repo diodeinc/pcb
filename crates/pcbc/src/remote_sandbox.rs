@@ -212,6 +212,10 @@ struct SyncSessionManifest {
     // Absent in older standalone editor sessions.
     #[serde(default)]
     baseline: Option<Snapshot>,
+    // While a batch is in flight, baseline holds its target. Each pending path
+    // may still have this previous sandbox value (None if it did not exist).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pending_before: BTreeMap<PathBuf, Option<SyncEntry>>,
     state: SyncSessionState,
     stop_reason: Option<RecoverableStopReason>,
     #[serde(default)]
@@ -831,7 +835,8 @@ fn sync_layout_up(
         })
         .collect::<Result<_>>()?;
     let baseline = session.manifest.baseline.as_ref();
-    if baseline == Some(&snapshot) {
+    let pending = &session.manifest.pending_before;
+    if pending.is_empty() && baseline == Some(&snapshot) {
         return Ok(SyncStats::default());
     }
     ensure!(
@@ -846,44 +851,59 @@ fn sync_layout_up(
         local.document,
     )?;
 
-    // Older board/sheet backups predate baselines: retain their explicit full restore.
+    // Older caches mirrored regular files, never empty library directories.
     let previous: BTreeSet<_> = baseline
-        .map(|base| base.keys().cloned().collect())
-        .unwrap_or_else(|| remote_files.clone());
+        .map(|base| base.keys().chain(pending.keys()).cloned().collect())
+        .unwrap_or_else(|| {
+            remote_files
+                .iter()
+                .filter(|p| !is_footprint_library(p, local.document))
+                .cloned()
+                .collect()
+        });
+    let mut pending_before = BTreeMap::new();
     let mut writes = Vec::new();
     let mut removals = Vec::new();
     for path in files.union(&previous) {
         let next = snapshot.get(path);
-        let remote = remote_sync_path(&local.remote_layout_dir, path);
-        if let Some(base) = baseline {
-            let before = base.get(path);
-            if next == before {
-                continue;
-            }
-            let current = remote_files
-                .contains(path)
-                .then(|| {
-                    SyncEntry::read(path, local.document, || {
-                        client.read_file(&uri.sandbox_id, &remote)
-                    })
-                })
-                .transpose()?;
-            // A retry may find that this change already landed.
-            if current.as_ref() == next {
-                continue;
-            }
-            ensure!(
-                current.as_ref() == before,
-                "Sync conflict at {remote}: sandbox and local changes differ. Local files are preserved in {}",
-                local.local_layout_dir.display()
-            );
+        let target = baseline.and_then(|base| base.get(path));
+        let prior = pending.get(path);
+        if baseline.is_some() && prior.is_none() && target == next {
+            continue;
         }
+        let remote = remote_sync_path(&local.remote_layout_dir, path);
+        let current = remote_files
+            .contains(path)
+            .then(|| {
+                SyncEntry::read(path, local.document, || {
+                    client.read_file(&uri.sandbox_id, &remote)
+                })
+            })
+            .transpose()?;
+        if current.as_ref() == next {
+            continue;
+        }
+        ensure!(
+            baseline.is_none() || current.as_ref() == target || prior == Some(&current),
+            "Sync conflict at {remote}: sandbox and local changes differ. Local files are preserved in {}",
+            local.local_layout_dir.display()
+        );
+        pending_before.insert(path.clone(), current);
         if next.is_some() {
             writes.push(path);
         } else {
             removals.push(path);
         }
     }
+    // Record both possible outcomes before the first write. A retry or a new
+    // CLI process can then recognize a landed write even if KiCad undid it.
+    session.manifest.baseline = Some(snapshot);
+    session.manifest.pending_before = pending_before;
+    session.save()?;
+    if session.manifest.pending_before.is_empty() {
+        return Ok(SyncStats::default());
+    }
+    let snapshot = session.manifest.baseline.as_ref().unwrap();
     writes.par_iter().try_for_each(|path| -> Result<()> {
         let remote = remote_sync_path(&local.remote_layout_dir, path);
         if let SyncEntry::File(_) = &snapshot[*path] {
@@ -916,11 +936,8 @@ fn sync_layout_up(
             client.remove(&uri.sandbox_id, &remote)?;
         }
     }
-    let previous = session.manifest.baseline.replace(snapshot);
-    if let Err(err) = session.save() {
-        session.manifest.baseline = previous;
-        return Err(err);
-    }
+    session.manifest.pending_before.clear();
+    session.save()?;
     Ok(SyncStats {
         uploaded: writes.len(),
         removed: removals.len(),
@@ -990,6 +1007,7 @@ impl SyncSession {
                 local_layout_dir,
                 layout_file,
                 baseline: Some(baseline),
+                pending_before: BTreeMap::new(),
                 state: SyncSessionState::Active,
                 stop_reason: None,
                 editor_pid: None,
