@@ -226,7 +226,12 @@ pub(super) fn graduation(fill: Fill) -> Result<Stamp> {
         let u = (ten as f64 * 10.0 - numeral.w / 2.0).clamp(0.0, w - numeral.w);
         stamp.place(&numeral.stamp(Layer::Silk), u, h + 0.4);
     }
-    Ok(stamp)
+    // The outline is stroked on the scale's true ends; its pen stays inside
+    // the box the stamp claims.
+    let half = RULE_MM / 2.0;
+    let mut padded = Stamp::new(stamp.w + RULE_MM, stamp.h + RULE_MM);
+    padded.place(&stamp, half, half);
+    Ok(padded)
 }
 
 /// DIODE in Morse: one copper bar, its dots and dashes cut through the mask
@@ -443,6 +448,64 @@ pub(super) fn grid_label(fill: Fill, label: &str) -> Result<Stamp> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::board_array::rail_art::shape::Shape;
+    use pcb_ir::geom::{BBox, Point, Resolution};
+
+    /// A rail keeps pieces apart by the boxes they claim, so no piece may
+    /// draw outside its own: ink past the box lands on its neighbour.
+    #[test]
+    fn every_piece_draws_inside_its_box() {
+        let fill = Fill(Resolution::default());
+        let legend = Legend {
+            fields: vec![("PART", "PCB-ETMK3".into()), ("HASH", "FABCDE".into())],
+            scan: vec!["PCB-ETMK3".into(), "FABCDE".into()],
+            sheet: Some("A5"),
+            outline: "148×210".into(),
+            boards: 12,
+            top: true,
+            copper_layers: 4,
+        };
+        let pieces = [
+            ("brand", brand(fill).unwrap()),
+            ("data matrix", data_matrix(fill, &legend).unwrap()),
+            ("title block", title_block(&legend.fields)),
+            ("sheet station", sheet_station(fill, &legend).unwrap()),
+            ("graduation", graduation(fill).unwrap()),
+            ("coupons", coupons(fill, &legend).unwrap()),
+            ("serial blank", serial_blank(fill, true).unwrap()),
+            ("bare serial blank", serial_blank(fill, false).unwrap()),
+            ("morse", morse(fill).unwrap()),
+            ("grid label", grid_label(fill, "A").unwrap()),
+        ];
+        for (name, stamp) in pieces {
+            let mut ink = BBox::empty();
+            // Balance keepouts mark nothing and may reach past the box.
+            let drawn = stamp
+                .marks
+                .iter()
+                .filter(|mark| !matches!(mark.layer, Layer::Keepout | Layer::Clear));
+            for mark in drawn {
+                let t = mark.transform;
+                ink = ink.union(match &mark.shape {
+                    Shape::Line { from, to, width } => {
+                        BBox::spanning(t.transform_point(*from), t.transform_point(*to))
+                            .expand(width / 2.0)
+                    }
+                    Shape::Area(area) => pcb_ir::geom::attachment::transform_region(area, t)
+                        .unwrap()
+                        .bbox(),
+                });
+            }
+            let claimed = BBox::new(Point::new(0.0, 0.0), Point::new(stamp.w, stamp.h));
+            assert!(
+                claimed.expand(1e-6).contains_point(ink.min)
+                    && claimed.expand(1e-6).contains_point(ink.max),
+                "{name} draws at {ink:?}, outside its {}×{} box",
+                stamp.w,
+                stamp.h
+            );
+        }
+    }
 
     /// A word that does not fit is passed over, not the end of the message:
     /// two 16-character labels overflow together, and the hash still fits
