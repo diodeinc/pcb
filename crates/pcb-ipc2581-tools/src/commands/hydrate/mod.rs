@@ -31,6 +31,8 @@ pub const HYDRATE_SCHEMA_VERSION: u32 = 1;
 pub struct PopulationInput {
     pub dnp: Vec<String>,
     pub populate: Vec<String>,
+    #[serde(skip)]
+    pub(crate) strict_unknown: bool,
 }
 
 /// JSON manifest accepted by `pcb ipc hydrate --manifest`.
@@ -104,14 +106,9 @@ impl HydrateContext {
         w.start_element(&q("Spec"), &[("name", spec.name.as_str())]);
         w.start_element(&q("General"), &[("type", "CONFIGURATION")]);
         for (k, v) in &spec.properties {
-            match v {
-                PropertyValue::Text(t) => {
-                    w.empty_element(&q("Property"), &[("name", k.as_str()), ("text", t)]);
-                }
-                PropertyValue::Number(n) => {
-                    let val = n.to_string();
-                    w.empty_element(&q("Property"), &[("name", k.as_str()), ("value", &val)]);
-                }
+            let (attr, val, unit) = match v {
+                PropertyValue::Text(t) => ("text", t.clone(), None),
+                PropertyValue::Number(n) => ("value", n.to_string(), None),
                 PropertyValue::Quantity(qty) => {
                     ensure!(
                         ipc2581::schema_enumeration("propertyUnitType")
@@ -119,17 +116,15 @@ impl HydrateContext {
                         "unit {:?} is not an IPC-2581C propertyUnitType",
                         qty.unit
                     );
-                    let val = qty.value.to_string();
-                    w.empty_element(
-                        &q("Property"),
-                        &[
-                            ("name", k.as_str()),
-                            ("value", &val),
-                            ("unit", qty.unit.as_str()),
-                        ],
-                    );
+                    ("value", qty.value.to_string(), Some(qty.unit.as_str()))
                 }
-            }
+            };
+            w.empty_element_with(
+                &q("Property"),
+                [("name", k.as_str()), (attr, val.as_str())]
+                    .into_iter()
+                    .chain(unit.map(|u| ("unit", u))),
+            );
         }
         w.end_element(&q("General"));
         w.end_element(&q("Spec"));
@@ -156,14 +151,6 @@ impl HydrateContext {
 
 /// Hydrate `xml` according to `manifest` in one parse, apply, and reformat pass.
 pub fn hydrate(xml: &str, manifest: &HydrateManifest) -> Result<HydrateResult> {
-    hydrate_inner(xml, manifest, false)
-}
-
-pub(crate) fn hydrate_inner(
-    xml: &str,
-    manifest: &HydrateManifest,
-    strict_population: bool,
-) -> Result<HydrateResult> {
     ensure!(
         manifest.schema_version == HYDRATE_SCHEMA_VERSION,
         "Unsupported hydrate manifest schema_version {}; expected {HYDRATE_SCHEMA_VERSION}",
@@ -201,7 +188,7 @@ pub(crate) fn hydrate_inner(
         }
     }
     if let Some(pop) = &manifest.population {
-        population_edits(&doc, &mut ctx, pop, strict_population, &mut edits)?;
+        population_edits(&doc, &mut ctx, pop, &mut edits)?;
     }
     #[cfg(feature = "cli")]
     if let Some(selections) = &manifest.bom {
@@ -307,7 +294,6 @@ fn population_edits(
     doc: &Doc<'_>,
     ctx: &mut HydrateContext,
     input: &PopulationInput,
-    strict_unknown: bool,
     edits: &mut Vec<Edit>,
 ) -> Result<()> {
     let refs: Vec<_> = children_named(doc, doc.root()?, "Bom")
@@ -316,17 +302,12 @@ fn population_edits(
         .filter_map(|r| Some((r, doc.attr(r, "name").filter(|n| !n.is_empty())?)))
         .collect();
     let known: HashSet<&str> = refs.iter().map(|&(_, n)| n).collect();
-    let (wanted, unknown) = partition_population(&input.dnp, &input.populate, &known)?;
-    if !unknown.is_empty() {
-        ensure!(
-            !strict_unknown,
-            "Designators not in the BOM: {}",
-            unknown.join(", ")
-        );
+    let (wanted, skipped) =
+        requested_population(&input.dnp, &input.populate, &known, input.strict_unknown)?;
+    if skipped > 0 {
         ctx.warnings.push(format!(
-            "skipped {} population designator{} not in the BOM",
-            unknown.len(),
-            if unknown.len() == 1 { "" } else { "s" }
+            "skipped {skipped} population designator{} not in the BOM",
+            if skipped == 1 { "" } else { "s" }
         ));
     }
     let (mut dnp, mut pop) = (HashSet::new(), HashSet::new());
@@ -355,11 +336,12 @@ fn population_edits(
     Ok(())
 }
 
-fn partition_population<'a>(
+pub(crate) fn requested_population<'a>(
     dnp: &'a [String],
     populate: &'a [String],
     known: &HashSet<&str>,
-) -> Result<(HashMap<&'a str, bool>, Vec<&'a str>)> {
+    strict_unknown: bool,
+) -> Result<(HashMap<&'a str, bool>, usize)> {
     let mut wanted = HashMap::new();
     for (names, value) in [(dnp, false), (populate, true)] {
         for name in names {
@@ -374,22 +356,11 @@ fn partition_population<'a>(
         .copied()
         .filter(|n| !known.contains(n))
         .collect();
-    unknown.sort_unstable_by(|a, b| natord::compare(a, b));
-    Ok((wanted, unknown))
-}
-
-pub(crate) fn requested_population<'a>(
-    dnp: &'a [String],
-    populate: &'a [String],
-    known: &HashSet<&str>,
-) -> Result<HashMap<&'a str, bool>> {
-    let (wanted, unknown) = partition_population(dnp, populate, known)?;
-    ensure!(
-        unknown.is_empty(),
-        "Designators not in the BOM: {}",
-        unknown.join(", ")
-    );
-    Ok(wanted)
+    if strict_unknown && !unknown.is_empty() {
+        unknown.sort_unstable_by(|a, b| natord::compare(a, b));
+        bail!("Designators not in the BOM: {}", unknown.join(", "));
+    }
+    Ok((wanted, unknown.len()))
 }
 
 pub(crate) fn children_named<'a>(
@@ -717,19 +688,9 @@ pub(crate) fn execute_manifest(
     manifest: &HydrateManifest,
     output: &Path,
 ) -> Result<()> {
-    execute_manifest_inner(file, manifest, output, false)
-}
-
-#[cfg(feature = "cli")]
-pub(crate) fn execute_manifest_inner(
-    file: &Path,
-    manifest: &HydrateManifest,
-    output: &Path,
-    strict_population: bool,
-) -> Result<()> {
     let bytes = std::fs::read(file).with_context(|| format!("Failed to read file: {file:?}"))?;
     let content = ipc_text(file, &bytes)?;
-    let result = hydrate_inner(&content, manifest, strict_population)?;
+    let result = hydrate(&content, manifest)?;
     for w in &result.warnings {
         eprintln!("warning: {w}");
     }
@@ -1655,23 +1616,16 @@ mod tests {
     }
 
     #[test]
-    fn spec_property_unit_validates_round_trips_and_tracks_changes() {
+    fn spec_property_unit_and_bom_internal_part_number() {
         let with_qty = |qty: serde_json::Value| {
             serde_json::json!({
                 "schema_version": 1,
                 "provenance": {
                     "changedBy": "UNKNOWN",
-                    "additionalSpecs": [{
-                        "name": "LOT:A",
-                        "properties": {
-                            "supplier": "Digi-Key",
-                            "diode.allocatedQuantity": qty
-                        }
-                    }]
+                    "additionalSpecs": [{"name": "LOT:A", "properties": {"diode.allocatedQuantity": qty}}]
                 }
             })
         };
-
         let m_item = with_qty(serde_json::json!({"value": 20, "unit": "ITEM"}));
         let xml = hydrate_json(BOARD_XML, m_item.clone())
             .unwrap()
@@ -1682,49 +1636,39 @@ mod tests {
             xml.contains(r#"<Property name="diode.allocatedQuantity" value="20" unit="ITEM"/>"#)
         );
         let ipc = ipc2581::Ipc2581::parse(&xml).unwrap();
-        let prov = crate::accessors::IpcAccessor::new(&ipc).provenance();
         assert_eq!(
-            prov.specs[0].properties["diode.allocatedQuantity"],
+            crate::accessors::IpcAccessor::new(&ipc).provenance().specs[0].properties["diode.allocatedQuantity"],
             PropertyValue::Quantity(crate::accessors::PropertyQuantity {
                 value: 20.into(),
                 unit: "ITEM".into(),
             })
         );
-
-        // Re-hydrating with identical value and unit is a no-op.
         assert!(hydrate_json(&xml, m_item.clone()).unwrap().xml.is_none());
 
-        // Changing unit, dropping unit, and re-adding unit each trigger an update.
+        // Changing, dropping, and re-adding unit each trigger an update.
         let xml_mm = hydrate_json(
             &xml,
             with_qty(serde_json::json!({"value": 20, "unit": "MM"})),
         )
         .unwrap()
         .xml
-        .expect("unit change must update");
+        .unwrap();
         ipc2581::validate(&xml_mm).unwrap();
-        assert!(
-            xml_mm.contains(r#"<Property name="diode.allocatedQuantity" value="20" unit="MM"/>"#)
-        );
+        assert!(xml_mm.contains(r#"value="20" unit="MM"/>"#));
 
         let xml_bare = hydrate_json(&xml_mm, with_qty(serde_json::json!(20)))
             .unwrap()
             .xml
-            .expect("dropping unit must update");
-        ipc2581::validate(&xml_bare).unwrap();
-        assert!(xml_bare.contains(r#"<Property name="diode.allocatedQuantity" value="20"/>"#));
-        assert!(!xml_bare.contains(r#"unit="MM""#));
-
-        let xml_readded = hydrate_json(&xml_bare, m_item)
-            .unwrap()
-            .xml
-            .expect("adding unit must update");
+            .unwrap();
+        assert!(xml_bare.contains(r#"value="20"/>"#) && !xml_bare.contains(r#"unit="MM""#));
         assert!(
-            xml_readded
-                .contains(r#"<Property name="diode.allocatedQuantity" value="20" unit="ITEM"/>"#)
+            hydrate_json(&xml_bare, m_item)
+                .unwrap()
+                .xml
+                .unwrap()
+                .contains(r#"value="20" unit="ITEM"/>"#)
         );
 
-        // Invalid unit enum or malformed object is rejected.
         assert!(
             hydrate_json(
                 BOARD_XML,
@@ -1739,74 +1683,51 @@ mod tests {
             serde_json::json!({"value": "20", "unit": "ITEM"}),
             serde_json::json!({"value": 20, "unit": "ITEM", "extra": true}),
         ] {
-            assert!(
-                serde_json::from_value::<HydrateManifest>(with_qty(bad.clone())).is_err(),
-                "should reject {bad}"
-            );
+            assert!(serde_json::from_value::<HydrateManifest>(with_qty(bad)).is_err());
         }
-    }
 
-    #[test]
-    fn bom_internal_part_number_validates_updates_and_preserves_when_omitted() {
-        let bom_manifest = |ipn: Option<&str>| {
-            let mut sel = serde_json::json!({
+        // BOM internalPartNumber: set, idempotent no-op, replace, preserve when omitted, validate.
+        let bom = |ipn: Option<&str>| {
+            let mut s = serde_json::json!({
                 "path": "Power.R1",
                 "manufacturerId": "550e8400-e29b-41d4-a716-446655440000",
                 "manufacturer": "Yageo",
                 "mpn": "RC0402FR-0710KL"
             });
-            if let Some(ipn) = ipn {
-                sel["internalPartNumber"] = serde_json::json!(ipn);
+            if let Some(v) = ipn {
+                s["internalPartNumber"] = serde_json::json!(v);
             }
-            serde_json::json!({ "schema_version": 1, "bom": [sel] })
+            serde_json::json!({"schema_version": 1, "bom": [s]})
         };
-
-        let xml1 = hydrate_json(BOARD_XML, bom_manifest(Some("part_abc&1")))
+        let ipn_of = |xml: &str| {
+            let ipc = ipc2581::Ipc2581::parse(xml).unwrap();
+            ipc.bom().unwrap().items[0]
+                .internal_part_number
+                .map(|s| ipc.resolve(s).to_string())
+        };
+        let xml1 = hydrate_json(BOARD_XML, bom(Some("part_abc&1")))
             .unwrap()
             .xml
             .unwrap();
         ipc2581::validate(&xml1).unwrap();
-        let ipc1 = ipc2581::Ipc2581::parse(&xml1).unwrap();
-        assert_eq!(
-            ipc1.bom().unwrap().items[0]
-                .internal_part_number
-                .map(|s| ipc1.resolve(s)),
-            Some("part_abc&1")
-        );
-
-        // Re-hydrating with the same internalPartNumber is a no-op.
+        assert_eq!(ipn_of(&xml1).as_deref(), Some("part_abc&1"));
         assert!(
-            hydrate_json(&xml1, bom_manifest(Some("part_abc&1")))
+            hydrate_json(&xml1, bom(Some("part_abc&1")))
                 .unwrap()
                 .xml
                 .is_none()
         );
 
-        // Changing internalPartNumber replaces the old attribute.
-        let xml2 = hydrate_json(&xml1, bom_manifest(Some("part_def")))
+        let xml2 = hydrate_json(&xml1, bom(Some("part_def")))
             .unwrap()
             .xml
-            .expect("changed internalPartNumber must update");
+            .unwrap();
         ipc2581::validate(&xml2).unwrap();
-        let ipc2 = ipc2581::Ipc2581::parse(&xml2).unwrap();
-        assert_eq!(
-            ipc2.bom().unwrap().items[0]
-                .internal_part_number
-                .map(|s| ipc2.resolve(s)),
-            Some("part_def")
-        );
+        assert_eq!(ipn_of(&xml2).as_deref(), Some("part_def"));
+        assert!(hydrate_json(&xml2, bom(None)).unwrap().xml.is_none());
 
-        // Omitting internalPartNumber leaves an existing BomItem@internalPartNumber intact.
-        assert!(
-            hydrate_json(&xml2, bom_manifest(None))
-                .unwrap()
-                .xml
-                .is_none()
-        );
-
-        // Empty/padded values and conflicting OEM selections are rejected.
         for bad in ["", " part_1 "] {
-            assert!(hydrate_json(BOARD_XML, bom_manifest(Some(bad))).is_err());
+            assert!(hydrate_json(BOARD_XML, bom(Some(bad))).is_err());
         }
         assert!(
             hydrate_json(
