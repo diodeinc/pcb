@@ -169,6 +169,15 @@ impl EditorSession {
             Self::Attached { pid, file } => Ok(editor_process_is_running(*pid, file)),
         }
     }
+
+    /// The exit status of a spawned editor that exited unsuccessfully, such as one the OS
+    /// refused to launch. An attached editor's status is unknown.
+    fn failure(&mut self) -> Result<Option<std::process::ExitStatus>> {
+        match self {
+            Self::Spawned(session) => Ok(session.try_wait()?.filter(|status| !status.success())),
+            Self::Attached { .. } => Ok(None),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -338,6 +347,19 @@ fn open_layout_and_sync(
         SyncOutcome::Clean(stats) => {
             sync_session.mark_complete()?;
             release_lock(lock);
+            // A launch the OS refused looks like an editor closed at once; report it.
+            if let Some(exit) = session.failure()? {
+                status.error(format!(
+                    "{} exited with {exit}",
+                    local.document.editor_name()
+                ));
+                bail!(
+                    "KiCad {} exited with {exit}. Final sync complete ({} uploaded, {} removed).",
+                    local.document.editor_name(),
+                    stats.uploaded,
+                    stats.removed
+                );
+            }
             status.success(format!(
                 "Final sync complete ({} uploaded, {} removed). Local recovery file: {}",
                 stats.uploaded,

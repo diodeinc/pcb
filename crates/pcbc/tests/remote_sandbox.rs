@@ -300,7 +300,7 @@ printf 'launch\n' >> "$SYNC_TEST_ROOT/launches"
 printf '%s' "$1" > "$SYNC_TEST_ROOT/opened.tmp"
 mv "$SYNC_TEST_ROOT/opened.tmp" "$SYNC_TEST_ROOT/opened"
 for i in $(seq 1 600); do
-    if [ -f "$SYNC_TEST_ROOT/close" ]; then printf 'saved on close' > "$(dirname "$1")/last.kicad_sch"; exit 0; fi
+    if [ -f "$SYNC_TEST_ROOT/close" ]; then printf 'saved on close' > "$(dirname "$1")/last.kicad_sch"; exit "${EDITOR_EXIT:-0}"; fi
     if [ -f "$SYNC_TEST_ROOT/interrupt" ] && [ ! -f "$SYNC_TEST_ROOT/interrupted" ]; then
         kill -INT "$PPID"
         touch "$SYNC_TEST_ROOT/interrupted"
@@ -323,6 +323,8 @@ exit 1
         .env("KICAD_EESCHEMA", "/nonexistent/eeschema")
         .env(editor_var, editor.to_string_lossy())
         .env("SYNC_TEST_ROOT", root.to_string_lossy())
+        // The board editor fails, as an editor the OS refuses to launch does.
+        .env("EDITOR_EXIT", if interrupt { "0" } else { "3" })
         .env(
             "PATH",
             format!("{}:{}", root.display(), std::env::var("PATH").unwrap()),
@@ -435,7 +437,12 @@ exit 1
     wait_for("final sync", || child.try_wait().unwrap().is_some());
     let output = child.wait().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(output.status.success(), "{stderr}");
+    assert_eq!(output.status.success(), interrupt, "{stderr}");
+    assert_eq!(
+        stderr.contains("exited with exit status: 3"),
+        !interrupt,
+        "{stderr}"
+    );
     assert_eq!(stderr.contains("Sandbox lock not released"), !interrupt);
     assert_eq!(session_state(local), "complete");
     final_save.assert_calls(1);
