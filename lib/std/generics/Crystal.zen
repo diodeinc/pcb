@@ -41,6 +41,11 @@ _fp = {
 _args = {"FREQ": frequency, "Cm": "10f", "Rm": "50", "Cp": load_capacitance / 5 if load_capacitance else "3p"}
 if _four:
     _args["Ccase"] = "1p"
+    pin_defs = {"XIN": "1", "GND_2": "2", "XOUT": "3", "GND_4": "4"}
+    pins = {"XIN": XIN, "GND_2": GND, "XOUT": XOUT, "GND_4": GND}
+else:
+    pin_defs = {"1": "1", "2": "2"}
+    pins = {"1": XIN, "2": XOUT}
 
 Component(
     name="Y",
@@ -49,7 +54,7 @@ Component(
     symbol=Symbol(
         "../kicad-symbols/Device.kicad_symdir/" + ("Crystal_GND24_Small" if _four else "Crystal_Small") + ".kicad_sym"
     ),
-    pin_defs={"XIN": "1", "GND_2": "2", "XOUT": "3", "GND_4": "4"} if _four else {"1": "1", "2": "2"},
+    pin_defs=pin_defs,
     footprint=File("../kicad-footprints/Crystal.pretty/Crystal_SMD_" + _fp + ".kicad_mod"),
     spice_model=SpiceModel(
         "spice/Crystal.lib",
@@ -57,7 +62,7 @@ Component(
         nets=[XIN, XOUT, GND] if _four else [XIN, XOUT],
         args=_args,
     ),
-    pins={"XIN": XIN, "GND_2": GND, "XOUT": XOUT, "GND_4": GND} if _four else {"1": XIN, "2": XOUT},
+    pins=pins,
     properties=properties,
     type="crystal",
 )

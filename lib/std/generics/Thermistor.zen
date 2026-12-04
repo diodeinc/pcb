@@ -1,6 +1,6 @@
 load("../io.zen", "io")
 load("../nets.zen", "Net")
-load("../units.zen", "Resistance", "Voltage")
+load("../units.zen", "Capacitance", "Inductance", "Resistance", "Voltage")
 load("_tables.zen", "R_CP", "R_ESL", "R_FOOTPRINTS", "R_PACKAGE", "SMD", "format_value", Mount="SMD_MOUNT")
 
 Package = enum("0201", "0402", "0603", "0805")

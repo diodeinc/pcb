@@ -1,3 +1,53 @@
-load("_tables.zen", "make_led", Color="LED_COLOR", Mount="SMD_MOUNT", Package="LED_PACKAGE")
+load("../io.zen", "io")
+load("../nets.zen", "Net")
+load("../units.zen", "Current", "Voltage")
+load(
+    "_tables.zen",
+    "LED_FOOTPRINTS",
+    "LED_INFO",
+    "SMD",
+    "format_value",
+    "optional_properties",
+    Color="LED_COLOR",
+    Mount="SMD_MOUNT",
+    Package="LED_PACKAGE",
+)
 
-make_led()
+package = config(Package)
+color = config(Color)
+mpn = config(str, optional=True, help="Manufacturer Part Number")
+manufacturer = config(str, optional=True, help="Manufacturer")
+mount = config(Mount, default=SMD, optional=True, help="Mounting type")
+forward_voltage = config(Voltage, optional=True, help="Forward voltage drop")
+forward_current = config(Current, optional=True, help="Typical forward current")
+
+properties = optional_properties(
+    {"value": format_value("LED", color.value.upper(), forward_voltage), "package": package, "color": color},
+    forward_voltage=forward_voltage,
+    forward_current=forward_current,
+)
+A = io(Net)
+K = io(Net)
+if package not in LED_FOOTPRINTS:
+    error("Invalid package: " + str(package))
+
+_sym_sfx, _subckt_sfx, _led_is = LED_INFO[color.value]
+Component(
+    name="LED",
+    part=builtin.Part(mpn=mpn, manufacturer=manufacturer) if mpn and manufacturer else None,
+    symbol=Symbol(
+        library="../kicad-symbols/Device.kicad_symdir/LED_Small_Filled.kicad_sym",
+        name="LED_Small_Filled_" + _sym_sfx if _sym_sfx else "LED_Small_Filled",
+    ),
+    footprint=File(LED_FOOTPRINTS[package]),
+    prefix="D",
+    spice_model=SpiceModel(
+        "spice/Led.lib",
+        "LED_" + _subckt_sfx,
+        nets=[A, K],
+        args={"IS": _led_is, "N": "2.0", "RS": "1", "CJO": "10p"},
+    ),
+    pins={"K": K, "A": A},
+    properties=properties,
+    type="led",
+)

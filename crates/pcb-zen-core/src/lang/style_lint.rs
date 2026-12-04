@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use pcb_sexpr::{Span, edit::Edit};
@@ -7,8 +7,8 @@ use starlark::errors::EvalSeverity;
 use starlark::syntax::{
     AstModule,
     ast::{
-        ArgumentP, AssignTargetP, AstArgument, AstExpr, AstLiteral, AstNoPayload, AstStmt, ExprP,
-        LoadArgP, StmtP,
+        ArgumentP, AssignTargetP, AstArgument, AstExpr, AstLiteral, AstNoPayload, AstStmt, ClauseP,
+        ExprP, StmtP,
     },
 };
 use starlark_syntax::syntax::{
@@ -92,41 +92,52 @@ impl DirectStyleCall {
     }
 }
 
+/// Visit writes in one lexical scope, including destructuring and branch/loop bodies,
+/// but not writes inside nested functions.
+fn scope_writes<'a>(stmt: &'a AstStmt, f: &mut impl FnMut(&'a str)) {
+    match &stmt.node {
+        StmtP::Assign(assign) => assign.lhs.visit_lvalue(|id| f(&id.ident)),
+        StmtP::AssignModify(lhs, ..) => lhs.visit_lvalue(|id| f(&id.ident)),
+        StmtP::For(for_) => for_.var.visit_lvalue(|id| f(&id.ident)),
+        StmtP::Load(load) => load.args.iter().for_each(|arg| f(&arg.local.ident)),
+        StmtP::Def(def) => return f(&def.name.ident),
+        _ => {}
+    }
+    stmt.visit_stmt(|child| scope_writes(child, f));
+}
+
+// Only track names whose identity matters for the io deprecation and its edit.
+type IoBindings<'a> = HashMap<&'a str, &'a str>;
+
+fn builtin_io_name<'a>(expr: &AstExpr, bindings: &IoBindings<'a>) -> Option<&'a str> {
+    match &expr.node {
+        ExprP::Identifier(id) => bindings.get(id.ident.as_str()).copied(),
+        ExprP::Dot(obj, attr) if matches!(&obj.node, ExprP::Identifier(id) if bindings.get(id.ident.as_str()) == Some(&"builtin")) => {
+            match attr.node.as_str() {
+                "io" => Some("io"),
+                "not_connected" => Some("NotConnected"),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Style diagnostics of `ast`, with fixes attached when `fixable`.
 pub(crate) fn ast_style_lints(ast: &AstModule, fixable: bool) -> Vec<Diagnostic> {
     let top_level = top_level_stmts(ast.statement());
     let mut interface_names = HashSet::new();
-    // Names a top-level `def`, non-stdlib `load()`, or assignment of anything
-    // but a `builtin.` value rebinds, so calls to them are not the prelude's.
-    let mut shadowed = HashSet::new();
     for stmt in &top_level {
         match &stmt.node {
-            StmtP::Load(load) => {
-                let stdlib = load.module.node.starts_with("@stdlib/");
-                for LoadArgP { local, .. } in &load.args {
-                    if load.module.node.ends_with("interfaces.zen") {
-                        interface_names.insert(local.node.ident.to_owned());
-                    }
-                    if !stdlib {
-                        shadowed.insert(local.node.ident.to_owned());
-                    }
-                }
+            StmtP::Load(load) if load.module.node.ends_with("interfaces.zen") => {
+                interface_names.extend(load.args.iter().map(|arg| arg.local.ident.clone()));
             }
-            StmtP::Def(def) => {
-                shadowed.insert(def.name.ident.to_owned());
-            }
-            StmtP::Assign(assign) if let AssignTargetP::Identifier(ident) = &assign.lhs.node => {
-                if let ExprP::Call(fun, _) = &assign.rhs.node
-                    && let ExprP::Identifier(callee) = &fun.node
-                    && callee.node.ident == "interface"
-                {
-                    interface_names.insert(ident.node.ident.to_owned());
-                }
-                if !matches!(&assign.rhs.node, ExprP::Dot(obj, _)
-                    if matches!(&obj.node, ExprP::Identifier(id) if id.node.ident == "builtin"))
-                {
-                    shadowed.insert(ident.node.ident.to_owned());
-                }
+            StmtP::Assign(assign)
+                if let AssignTargetP::Identifier(ident) = &assign.lhs.node
+                    && let ExprP::Call(fun, _) = &assign.rhs.node
+                    && matches!(&fun.node, ExprP::Identifier(id) if id.ident == "interface") =>
+            {
+                interface_names.insert(ident.ident.clone());
             }
             _ => {}
         }
@@ -137,11 +148,48 @@ pub(crate) fn ast_style_lints(ast: &AstModule, fixable: bool) -> Vec<Diagnostic>
         path: Path::new(ast.codemap().filename()),
         fixable,
         interface_names,
-        shadowed,
         diagnostics: Vec::new(),
     };
-    for stmt in &top_level {
-        linter.lint_stmt(stmt);
+    let mut bindings: IoBindings = ["io", "input", "output", "Net", "NotConnected", "builtin"]
+        .into_iter()
+        .map(|name| (name, name))
+        .collect();
+    let mut writes = HashMap::new();
+    scope_writes(ast.statement(), &mut |name| {
+        bindings.remove(name);
+        *writes.entry(name).or_insert(0) += 1;
+    });
+    for stmt in top_level {
+        // A later assignment is not evidence of what an earlier call invokes.
+        linter.lint_stmt(stmt, &bindings);
+        match &stmt.node {
+            StmtP::Load(load) => {
+                for arg in &load.args {
+                    let name = arg.local.ident.as_str();
+                    let origin = arg.their.node.as_str();
+                    if writes[name] == 1
+                        && matches!(
+                            (load.module.node.as_str(), origin),
+                            ("@stdlib/io.zen", "io" | "input" | "output")
+                                | (
+                                    "@stdlib/nets.zen" | "@stdlib/interfaces.zen",
+                                    "Net" | "NotConnected"
+                                )
+                        )
+                    {
+                        bindings.insert(name, origin);
+                    }
+                }
+            }
+            StmtP::Assign(assign)
+                if let AssignTargetP::Identifier(ident) = &assign.lhs.node
+                    && writes[ident.ident.as_str()] == 1
+                    && let Some(origin) = builtin_io_name(&assign.rhs, &bindings) =>
+            {
+                bindings.insert(&ident.ident, origin);
+            }
+            _ => {}
+        }
     }
     linter.diagnostics
 }
@@ -160,12 +208,11 @@ struct StyleLinter<'a> {
     fixable: bool,
     path: &'a Path,
     interface_names: HashSet<String>,
-    shadowed: HashSet<String>,
     diagnostics: Vec<Diagnostic>,
 }
 
 impl StyleLinter<'_> {
-    fn lint_stmt(&mut self, stmt: &AstStmt) {
+    fn lint_stmt(&mut self, stmt: &AstStmt, bindings: &IoBindings) {
         if let StmtP::Assign(assign) = &stmt.node
             && let AssignTargetP::Identifier(ident) = &assign.lhs.node
             && let Some(call) = DirectStyleCall::classify(&assign.rhs.node, &self.interface_names)
@@ -200,12 +247,22 @@ impl StyleLinter<'_> {
             }
         }
         stmt.visit_children(|child| match child {
-            Visit::Stmt(s) => self.lint_stmt(s),
-            Visit::Expr(e) => self.lint_expr(e),
+            Visit::Stmt(s) if let StmtP::Def(def) = &stmt.node => {
+                let mut locals = bindings.clone();
+                for id in def.params.iter().filter_map(|p| p.ident()) {
+                    locals.remove(id.ident.as_str());
+                }
+                scope_writes(s, &mut |name| {
+                    locals.remove(name);
+                });
+                self.lint_stmt(s, &locals);
+            }
+            Visit::Stmt(s) => self.lint_stmt(s, bindings),
+            Visit::Expr(e) => self.lint_expr(e, bindings),
         });
     }
 
-    fn lint_expr(&mut self, expr: &AstExpr) {
+    fn lint_expr(&mut self, expr: &AstExpr, bindings: &IoBindings) {
         let call = DirectStyleCall::classify(&expr.node, &self.interface_names);
         if let Some(call) = call
             && let Some((arg, explicit_name)) = first_positional_string_arg(&expr.node)
@@ -216,18 +273,49 @@ impl StyleLinter<'_> {
         }
         // Only workspace code can act on a deprecation; packages such as stdlib forward `default=`.
         if self.fixable
-            && let Some(DirectStyleCall::Io) = call
             && let ExprP::Call(fun, call_args) = &expr.node
-            && let ExprP::Identifier(ident) = &fun.node
-            && !self.shadowed.contains(&ident.node.ident)
+            && matches!(
+                builtin_io_name(fun, bindings),
+                Some("io" | "input" | "output")
+            )
         {
-            self.lint_io_default(&call_args.args);
+            self.lint_io_default(&call_args.args, bindings);
         }
-        expr.visit_expr(|child| self.lint_expr(child));
+        let mut locals;
+        let bindings = match &expr.node {
+            ExprP::Lambda(lambda) => {
+                locals = bindings.clone();
+                for param in &lambda.params {
+                    param.visit_expr(|e| self.lint_expr(e, bindings));
+                    if let Some(id) = param.ident() {
+                        locals.remove(id.ident.as_str());
+                    }
+                }
+                return self.lint_expr(&lambda.body, &locals);
+            }
+            ExprP::ListComprehension(_, first, clauses)
+            | ExprP::DictComprehension(_, first, clauses) => {
+                // Conservatively omit a fix anywhere in the comprehension if its target shadows a name.
+                locals = bindings.clone();
+                for for_ in
+                    std::iter::once(&**first).chain(clauses.iter().filter_map(|c| match c {
+                        ClauseP::For(f) => Some(f),
+                        _ => None,
+                    }))
+                {
+                    for_.var.visit_lvalue(|id| {
+                        locals.remove(id.ident.as_str());
+                    });
+                }
+                &locals
+            }
+            _ => bindings,
+        };
+        expr.visit_expr(|child| self.lint_expr(child, bindings));
     }
 
     /// `io(T, default=V)` is the deprecated spelling of `io(V)`.
-    fn lint_io_default(&mut self, args: &[AstArgument]) {
+    fn lint_io_default(&mut self, args: &[AstArgument], bindings: &IoBindings) {
         let Some((index, value)) = args
             .iter()
             .enumerate()
@@ -253,14 +341,10 @@ impl StyleLinter<'_> {
             EvalSeverity::Warning,
         )
         .with_span(Some(span));
-        let open_default = matches!(&value.node, ExprP::Call(callee, _)
-            if matches!(&callee.node, ExprP::Identifier(id) if id.node.ident == "NotConnected"));
-        let fix = if open_default
-            && !["Net", "NotConnected"]
-                .iter()
-                .any(|n| self.shadowed.contains(*n))
+        let fix = if matches!(&value.node, ExprP::Call(callee, _)
+            if builtin_io_name(callee, bindings) == Some("NotConnected"))
         {
-            io_default_fix(self.ast, args, index, value)
+            io_default_fix(self.ast, args, index, value, bindings)
         } else {
             Vec::new()
         };
@@ -278,6 +362,7 @@ fn io_default_fix(
     args: &[AstArgument],
     index: usize,
     value: &AstExpr,
+    bindings: &IoBindings,
 ) -> Vec<Edit> {
     let source = ast.codemap().source();
     let mut positionals = Vec::new();
@@ -294,7 +379,7 @@ fn io_default_fix(
         [typ] if !is_str(typ) => typ,
         _ => return Vec::new(),
     };
-    if !matches!(&typ.node, ExprP::Identifier(id) if id.node.ident == "Net") {
+    if builtin_io_name(typ, bindings) != Some("Net") {
         return Vec::new();
     }
 
@@ -347,4 +432,75 @@ fn argument_deletion(ast: &AstModule, arg: &AstExpr) -> Option<Edit> {
     };
     rest.starts_with([',', ')'])
         .then(|| Edit::delete(Span::new(start, end)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use starlark::syntax::Dialect;
+
+    #[test]
+    fn deprecated_io_checks_the_bindings_of_the_callee_type_and_template() {
+        // None: not our API. Some(false): deprecated but not safe to rewrite.
+        // Some(true): both a diagnostic and a fix.
+        for (source, expected) in [
+            (
+                "def apply(io):\n    return io(Net, default=NotConnected())",
+                None,
+            ),
+            (
+                "def f():\n    io, x = names\n    return io(Net, default=NotConnected())",
+                None,
+            ),
+            (
+                "[io(Net, default=NotConnected()) for io in callbacks]",
+                None,
+            ),
+            ("lambda io: io(Net, default=NotConnected())", None),
+            ("io = builtin.config\nio(Net, default=NotConnected())", None),
+            (
+                "load(\"@stdlib/units.zen\", io=\"Voltage\")\nio(Net, default=NotConnected())",
+                None,
+            ),
+            (
+                "def f(Net):\n    return io(Net, default=NotConnected())",
+                Some(false),
+            ),
+            (
+                "def f(NotConnected):\n    return input(Net, default=NotConnected())",
+                Some(false),
+            ),
+            (
+                "load(\"@stdlib/units.zen\", Net=\"Voltage\")\nio(Net, default=NotConnected())",
+                Some(false),
+            ),
+            (
+                "load(\"@stdlib/nets.zen\", T=\"Net\")\nio(T, default=Net(\"SHARED\"))\nNet = NotConnected",
+                Some(false),
+            ),
+            (
+                "def f():\n    return output(Net, default=NotConnected())",
+                Some(true),
+            ),
+            (
+                "declare = builtin.io\ndeclare(Net, default=NotConnected())",
+                Some(true),
+            ),
+            (
+                "load(\"@stdlib/nets.zen\", T=\"Net\", open_net=\"NotConnected\")\nio(T, default=open_net())",
+                Some(true),
+            ),
+        ] {
+            let ast = AstModule::parse("test.zen", source.to_owned(), &Dialect::Extended).unwrap();
+            let fixes: Vec<_> = ast_style_lints(&ast, true)
+                .into_iter()
+                .filter(|d| {
+                    d.downcast_error_ref::<crate::lang::error::CategorizedDiagnostic>()
+                        .is_some_and(|e| e.kind == IO_DEFAULT_DEPRECATED)
+                })
+                .map(|d| !d.fix.is_empty())
+                .collect();
+            assert_eq!(fixes.as_slice(), expected.as_slice(), "{source}");
+        }
+    }
 }

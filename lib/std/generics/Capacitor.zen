@@ -1,3 +1,73 @@
-load("_tables.zen", "make_capacitor", Dielectric="C_DIELECTRIC", Mount="SMD_MOUNT", Package="C_PACKAGE")
+load("../io.zen", "io")
+load("../nets.zen", "Net")
+load("../units.zen", "Capacitance", "Inductance", "Resistance", "Temperature", "Voltage")
+load(
+    "_tables.zen",
+    "C_DEFAULT_PACKAGE",
+    "C_ESL",
+    "C_ESR",
+    "C_FOOTPRINTS",
+    "SMD",
+    "capacitor_voltage_rating",
+    "device_symbol",
+    "format_value",
+    "optional_properties",
+    Dielectric="C_DIELECTRIC",
+    Mount="SMD_MOUNT",
+    Package="C_PACKAGE",
+)
 
-make_capacitor()
+package = config(Package, default=C_DEFAULT_PACKAGE)
+value = config(Capacitance)
+mpn = config(str, optional=True, help="Manufacturer Part Number")
+manufacturer = config(str, optional=True, help="Manufacturer")
+mount = config(Mount, default=SMD, optional=True, help="Mounting type")
+voltage = config(Voltage, optional=True, help="Maximum operating voltage")
+dielectric = config(Dielectric, optional=True, help="Dielectric material type")
+esr = config(Resistance, optional=True, help="Equivalent series resistance")
+esl = config(Inductance, optional=True, help="Equivalent series inductance")
+t_max = config(Temperature, optional=True, help="Maximum operating temperature")
+t_min = config(Temperature, optional=True, help="Minimum operating temperature")
+skip_bom = config(bool, default=False, help="Skip the BOM generation")
+
+P1 = io(Net)
+P2 = io(Net)
+net_voltage_diff = P1.voltage.diff(P2.voltage) if P1.voltage and P2.voltage else None
+default_voltage = capacitor_voltage_rating(Voltage(net_voltage_diff * 1.5)) if net_voltage_diff != None else None
+if voltage and net_voltage_diff != None and voltage < net_voltage_diff:
+    warn(
+        f"Capacitor voltage rating ({voltage}) should be >= net voltage difference ({net_voltage_diff})",
+        kind="capacitor.voltage_rating",
+    )
+
+effective_voltage = voltage if voltage else default_voltage
+properties = optional_properties(
+    {"value": format_value(value, effective_voltage, dielectric, esr), "package": package, "capacitance": value},
+    voltage=effective_voltage,
+    dielectric=dielectric,
+    esr=esr,
+)
+if mount != SMD or package not in C_FOOTPRINTS:
+    error("Invalid footprint: " + str(mount) + " " + str(package))
+
+Component(
+    name="C",
+    part=builtin.Part(mpn=mpn, manufacturer=manufacturer) if mpn and manufacturer else None,
+    prefix="C",
+    symbol=device_symbol("C_Small"),
+    footprint=File(C_FOOTPRINTS[package]),
+    properties=properties,
+    type="capacitor",
+    pins={"1": P1, "2": P2},
+    spice_model=SpiceModel(
+        "spice/Capacitor.lib",
+        "C",
+        nets=[P1, P2],
+        args={
+            "CVAL": value,
+            "ESR": esr or C_ESR.get(package.value, "50m"),
+            "ESL": esl or C_ESL.get(package.value, "500p"),
+        },
+    ),
+    skip_bom=skip_bom,
+)

@@ -1,3 +1,60 @@
-load("_tables.zen", "make_resistor", Mount="SMD_MOUNT", Package="R_PACKAGE")
+load("../io.zen", "io")
+load("../nets.zen", "Net")
+load("../units.zen", "Capacitance", "Inductance", "Power", "Resistance", "Voltage")
+load(
+    "_tables.zen",
+    "R_CP",
+    "R_DEFAULT_PACKAGE",
+    "R_ESL",
+    "R_FOOTPRINTS",
+    "SMD",
+    "device_symbol",
+    "format_value",
+    "optional_properties",
+    Mount="SMD_MOUNT",
+    Package="R_PACKAGE",
+)
 
-make_resistor()
+package = config(Package, default=R_DEFAULT_PACKAGE)
+value = config(Resistance)
+mpn = config(str, optional=True, help="Manufacturer Part Number")
+manufacturer = config(str, optional=True, help="Manufacturer")
+mount = config(Mount, default=SMD, optional=True, help="Mounting type")
+voltage = config(Voltage, optional=True, help="Maximum operating voltage")
+power = config(Power, optional=True, help="Maximum power dissipation")
+esl = config(Inductance, optional=True, help="Parasitic series inductance (default: 0.5nH)")
+cp = config(Capacitance, optional=True, help="Parasitic parallel capacitance (default: 0.05pF)")
+use_us_symbol = config(bool, default=False, optional=True, help="Use US symbol")
+skip_bom = config(bool, default=False, help="Skip the BOM generation")
+
+properties = optional_properties(
+    {"value": format_value(value, voltage, power), "package": package, "resistance": value},
+    voltage=voltage,
+    power=power,
+)
+P1 = io(Net)
+P2 = io(Net)
+if package not in R_FOOTPRINTS:
+    error("Invalid package: " + str(package))
+
+Component(
+    name="R",
+    part=builtin.Part(mpn=mpn, manufacturer=manufacturer) if mpn and manufacturer else None,
+    symbol=device_symbol("R_Small_US" if use_us_symbol else "R_Small"),
+    footprint=File(R_FOOTPRINTS[package]),
+    prefix="R",
+    pins={"1": P1, "2": P2},
+    spice_model=SpiceModel(
+        "spice/Resistor.lib",
+        "R",
+        nets=[P1, P2],
+        args={
+            "RVAL": value,
+            "ESL": esl or R_ESL.get(package.value, "500p"),
+            "CP": cp or R_CP.get(package.value, "50f"),
+        },
+    ),
+    properties=properties,
+    type="resistor",
+    skip_bom=skip_bom,
+)

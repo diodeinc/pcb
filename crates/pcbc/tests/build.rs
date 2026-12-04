@@ -1147,3 +1147,86 @@ Component(
         serde_json::from_slice(&output.stdout).expect("stdout should be the netlist JSON");
     assert!(!netlist["instances"].as_object().unwrap().is_empty());
 }
+
+#[test]
+fn invalid_schematic_links_are_diagnosed_even_when_preload_cannot_start() {
+    for value in [r#""package://missing/project""#, "42"] {
+        let output = Sandbox::new()
+            .with_workspace()
+            .write(
+                "board.zen",
+                format!("builtin.add_property(\"schematic_path\", {value})"),
+            )
+            .snapshot_run(
+                "pcbc",
+                [
+                    "build",
+                    "--offline",
+                    "-D",
+                    "warnings",
+                    "--diagnostics",
+                    "-",
+                    "board.zen",
+                ],
+            );
+        assert!(
+            output.contains("Exit Code: 1") && output.contains("sch.project"),
+            "{output}"
+        );
+    }
+}
+
+#[test]
+fn workspace_stdlib_directory_gets_the_prelude_and_binding_diagnostics() {
+    let mut sandbox = Sandbox::new().with_workspace();
+    sandbox.write("stdlib/pins.zen", "PIN = Net()\n");
+    let build = sandbox.snapshot_run(
+        "pcbc",
+        ["build", "--offline", "-D", "warnings", "stdlib/pins.zen"],
+    );
+    assert!(build.contains("Exit Code: 0"), "{build}");
+    sandbox.write("stdlib/rebind.zen", "part_value = 1\npart_value = 2\n");
+    let build = sandbox.snapshot_run(
+        "pcbc",
+        [
+            "build",
+            "--offline",
+            "-D",
+            "warnings",
+            "--diagnostics",
+            "-",
+            "stdlib/rebind.zen",
+        ],
+    );
+    assert!(
+        build.contains("Exit Code: 1") && build.contains("binding.rebind"),
+        "{build}"
+    );
+}
+
+#[test]
+fn generic_modules_export_their_parameters_and_pins() {
+    let source = r#"
+common = ["Package", "package", "properties", "mount", "mpn", "manufacturer"]
+for part, attrs in {
+    "Resistor": common + ["P1"], "Capacitor": common + ["P1"], "Led": common + ["A"],
+    "Inductor": common + ["P1"], "FerriteBead": common + ["P1"],
+    "Crystal": ["pins", "pin_defs"], "MountingHole": ["pins"], "SolderJumper": ["pins"],
+    "Thermistor": ["Capacitance", "Inductance"],
+}.items():
+    m = Module("@stdlib/generics/" + part + ".zen")
+    for attr in attrs:
+        check(hasattr(m, attr), part + " missing " + attr)
+Resistor = Module("@stdlib/generics/Resistor.zen")
+package = config(Resistor.Package, default=Resistor.package)
+Resistor(name="R1", value="1kOhm", package=package, P1=Net("A"), P2=Net("B"))
+"#;
+    let build = Sandbox::new()
+        .with_workspace()
+        .write("parent.zen", source)
+        .snapshot_run("pcbc", ["build", "--offline", "parent.zen"]);
+    assert!(
+        build.contains("Exit Code: 0") && build.contains("1 components"),
+        "{build}"
+    );
+}

@@ -100,29 +100,33 @@ fn board_rejects_empty_missing_or_ambiguous_paths() {
 }
 
 #[test]
-fn board_and_default_board_config_match_across_layers_and_copper_weights() {
-    fn strip_nulls(v: serde_json::Value) -> serde_json::Value {
-        match v {
-            serde_json::Value::Object(map) => serde_json::Value::Object(
-                map.into_iter()
-                    .filter(|(_, val)| !val.is_null())
-                    .map(|(k, val)| (k, strip_nulls(val)))
-                    .collect(),
-            ),
-            serde_json::Value::Array(arr) => {
-                serde_json::Value::Array(arr.into_iter().map(strip_nulls).collect())
-            }
-            other => other,
-        }
-    }
+fn board_rejects_bare_design_rules_instead_of_ignoring_them() {
+    let source = r#"
+load("@stdlib/board_config.zen", "Board", "DesignRules", "NetClass")
+Board("Test", "a", layers=4, config=DesignRules(netclasses=[NetClass(name="Fast", track_width=0.5)]))
+"#;
+    let result = common::eval_zen(vec![("test.zen".into(), source.into())]);
+    assert!(!result.is_success());
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.to_string().contains("BoardConfig")),
+        "{:?}",
+        result.diagnostics
+    );
+}
 
+#[test]
+fn board_and_default_board_config_match_across_layers_and_copper_weights() {
     for layers in [2, 4, 6, 8, 10] {
         for oz in ["1oz", "2oz"] {
             let source = format!(
                 r#"
-load("@stdlib/board_config.zen", "Board", "CopperWeight", "DefaultBoardConfig")
-Board(name="Direct", path="a", layers={layers}, outer_copper_weight="{oz}")
-Board(name="Explicit", path="b", config=DefaultBoardConfig(layers={layers}, outer_copper_weight=CopperWeight("{oz}")))
+load("@stdlib/board_config.zen", "Board", "CopperWeight", "DefaultBoardConfig", "ViaDimension")
+vias = [struct(diameter=0.7, drill=0.35), ViaDimension(diameter=0.7, drill=0.35), {{"diameter": 0.7, "drill": 0.35}}]
+Board(name="Direct", path="a", layers={layers}, outer_copper_weight="{oz}", via_dimensions=vias)
+Board(name="Explicit", path="b", config=DefaultBoardConfig(layers={layers}, outer_copper_weight=CopperWeight("{oz}"), via_dimensions=vias))
 "#
             );
             let result = common::eval_zen(vec![("test.zen".into(), source)]);
@@ -156,10 +160,14 @@ Board(name="Explicit", path="b", config=DefaultBoardConfig(layers={layers}, oute
                     .unwrap(),
             )
             .unwrap();
+            assert_eq!(direct, explicit, "mismatch for {layers}L {oz}");
+            let vias = direct["design_rules"]["predefined_sizes"]["via_dimensions"]
+                .as_array()
+                .unwrap();
+            assert_eq!(vias.len(), 6);
             assert_eq!(
-                strip_nulls(direct.clone()),
-                strip_nulls(explicit),
-                "mismatch for {layers}L {oz}"
+                vias.last(),
+                Some(&serde_json::json!({"diameter": 0.7, "drill": 0.35}))
             );
             let via_diam = direct["design_rules"]["netclasses"][0]["via_diameter"]
                 .as_f64()

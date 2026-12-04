@@ -1,3 +1,50 @@
-load("_tables.zen", "make_inductor", Mount="SMD_MOUNT", Package="R_PACKAGE")
+load("../io.zen", "io")
+load("../nets.zen", "Net")
+load("../units.zen", "Capacitance", "Current", "Inductance", "Resistance")
+load(
+    "_tables.zen",
+    "L_FOOTPRINTS",
+    "L_RDC",
+    "SMD",
+    "device_symbol",
+    "format_value",
+    "inductor_cp",
+    "optional_properties",
+    Mount="SMD_MOUNT",
+    Package="R_PACKAGE",
+)
 
-make_inductor()
+package = config(Package)
+value = config(Inductance)
+mpn = config(str, optional=True, help="Manufacturer Part Number")
+manufacturer = config(str, optional=True, help="Manufacturer")
+mount = config(Mount, default=SMD, optional=True, help="Mounting type")
+current = config(Current, optional=True, help="Maximum rated current")
+dcr = config(Resistance, optional=True, help="DC resistance")
+
+properties = optional_properties(
+    {"value": format_value(value, current), "package": package, "inductance": value},
+    current=current,
+    dcr=dcr,
+)
+P1 = io(Net)
+P2 = io(Net)
+if package not in L_FOOTPRINTS:
+    error("Invalid package: " + str(package))
+
+Component(
+    name="L",
+    part=builtin.Part(mpn=mpn, manufacturer=manufacturer) if mpn and manufacturer else None,
+    symbol=device_symbol("L_Small"),
+    footprint=File(L_FOOTPRINTS[package]),
+    prefix="L",
+    pins={"1": P1, "2": P2},
+    spice_model=SpiceModel(
+        "spice/Inductor.lib",
+        "L",
+        nets=[P1, P2],
+        args={"LVAL": value, "RDC": dcr or L_RDC.get(package.value, "300m"), "CP": inductor_cp(value)},
+    ),
+    properties=properties,
+    type="inductor",
+)

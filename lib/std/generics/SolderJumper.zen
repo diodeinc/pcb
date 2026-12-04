@@ -17,6 +17,7 @@ if pin_count != 2 and pin_count != 3:
     error("Unsupported pin count: {}".format(pin_count))
 
 P = [io("P{}".format(i), Net) for i in range(1, pin_count + 1)]
+pins = {str(i + 1): net for i, net in enumerate(P) if net != None}
 _kind = "Open" if style.value == "Open" else ("Bridged" if pin_count == 2 else "Bridged12")
 
 Component(
@@ -26,7 +27,7 @@ Component(
         "../kicad-footprints/Jumper.pretty/SolderJumper-{}_P1.3mm_{}_Pad1.0x1.5mm.kicad_mod".format(pin_count, _kind)
     ),
     prefix="JP",
-    pins={str(i + 1): P[i] for i in range(pin_count) if P[i] != None},
+    pins=pins,
     properties=properties,
     skip_bom=True,
     skip_pos=True,
