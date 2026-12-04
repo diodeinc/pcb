@@ -1,4 +1,4 @@
-//! The pieces a rail carries: the maker's tablet, the Data Matrix, the title
+//! The pieces a rail carries: the maker's mark, the Data Matrix, the title
 //! block, the sheet station, the fabrication coupons and the marks
 //! between them.
 
@@ -29,9 +29,6 @@ const DATA_MATRIX_MODULE_MM: f64 = 0.3;
 const DATA_MATRIX_MM: (f64, f64) = (38.0 * DATA_MATRIX_MODULE_MM, 14.0 * DATA_MATRIX_MODULE_MM);
 const COUPON_MM: f64 = 2.4;
 const COUPON_GAP_MM: f64 = 2.2;
-/// Mask left between two openings of one letter is closed when narrower than
-/// twice this: JLCPCB holds no web under 0.1 mm.
-const MASK_WEB_CLOSE_MM: f64 = 0.06;
 
 /// The Diode mark as round-pen strokes in a `LOGO_BOX`, y down.
 const LOGO: [[f64; 4]; 8] = [
@@ -64,57 +61,30 @@ pub(super) struct Legend {
     pub copper_layers: usize,
 }
 
-/// The maker's tablet: one piece of copper under two mask treatments. The
-/// mark is mask left standing on plated copper; the name is cut through the
-/// mask beside it.
+/// The maker's tablet: the mark as mask left standing on a small square of
+/// plated copper.
 pub(super) fn brand(fill: Fill) -> Result<Stamp> {
-    let (h, pad, inset) = (FULL_MM, 0.75, 0.85);
-    let mark_h = h - 2.0 * pad;
+    let (mark_h, pad) = (2.2, 0.5);
     let scale = mark_h / LOGO_BOX[3];
-    let cell = LOGO_BOX[2] * scale + 2.0 * inset;
-    let name = wordmark(fill)?;
-    let mut stamp = Stamp::new(cell + 0.9 + name.w + 1.0, h);
-    let tablet = fill.rounded_rect((0.0, 0.0, stamp.w, h), 0.7)?;
+    let mut stamp = Stamp::new(LOGO_BOX[2] * scale + 2.0 * pad, mark_h + 2.0 * pad);
+    let tablet = fill.rounded_rect((0.0, 0.0, stamp.w, stamp.h), 0.5)?;
     let mark = LOGO
         .map(|[x0, y0, x1, y1]| {
             let at = |x: f64, y: f64| {
                 (
-                    inset + (x - LOGO_BOX[0]) * scale,
+                    pad + (x - LOGO_BOX[0]) * scale,
                     pad + mark_h - (y - LOGO_BOX[1]) * scale,
                 )
             };
             [at(x0, y0), at(x1, y1)]
         })
         .to_vec();
-    // The tablet's rounded end, squared off where the name begins.
-    let opening = tablet.intersection(&fill.rounded_rect((-1.0, -1.0, cell, h + 1.0), 0.0)?)?;
     stamp.area(
         Layer::Mask,
-        opening.difference(&fill.strokes(&mark, LOGO_PEN * scale)?)?,
+        tablet.difference(&fill.strokes(&mark, LOGO_PEN * scale)?)?,
     );
     stamp.area(Layer::Copper, tablet);
-    stamp.place(&name, cell + 0.9, (h - name.h) / 2.0);
     Ok(stamp)
-}
-
-/// The company name as mask openings, justified on two lines.
-fn wordmark(fill: Fill) -> Result<Stamp> {
-    let cut = |text: Text| -> Result<Stamp> {
-        let mut stamp = Stamp::new(text.w, text.cap);
-        stamp.area(
-            Layer::Mask,
-            fill.strokes(&text.lines, text.pen)?
-                .disk_close(MASK_WEB_CLOSE_MM)?,
-        );
-        Ok(stamp)
-    };
-    let (upper, lower) = (1.45, 1.05);
-    let computers = Text::bold("COMPUTERS", lower, 0.06);
-    let track = (computers.w - Text::bold("DIODE", upper, 0.0).w) / 4.0;
-    Ok(stack(
-        &[cut(Text::bold("DIODE", upper, track))?, cut(computers)?],
-        3.0 - upper - lower,
-    ))
 }
 
 /// A framed row of title-block cells holding `fields`, each a small caption
