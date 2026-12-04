@@ -8,6 +8,10 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+### Changed
+
+- `pcb ipc board-array create --auto` places the rail artwork's printed Data Matrix and its title block as separate pieces, so a title block that does not fit beside the symbol moves to another rail with all its fields instead of dropping them.
+
 ## [0.4.108] - 2026-12-04
 
 ### Added

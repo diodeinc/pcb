@@ -660,11 +660,12 @@ impl Panel {
         let [identity, data] = self.canvas;
         self.place(&stamps::brand(fill)?, (identity, Start));
         self.place(&stamps::sheet_station(fill, legend)?, (identity, End));
-        // The title block stays on its rail, with as many fields as that
-        // holds: the last is dropped first.
-        for count in (0..=legend.fields.len()).rev() {
-            let block = stamps::title_block(fill, legend, &legend.fields[..count])?;
-            if self.put(data, band_depth(&block), &block, Start, PIECE_GAP_MM) {
+        // The printed symbol and the title block are placed apart: each goes
+        // wherever it finds room, and the block keeps as many fields as some
+        // place holds, the last dropped first.
+        self.place(&stamps::data_matrix(fill, legend)?, (data, Start));
+        for count in (1..=legend.fields.len()).rev() {
+            if self.place(&stamps::title_block(&legend.fields[..count]), (data, Start)) {
                 break;
             }
         }

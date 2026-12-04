@@ -1,5 +1,5 @@
-//! The pieces a rail carries: the maker's tablet, the title block with its
-//! Data Matrix, the sheet station, the fabrication coupons and the marks
+//! The pieces a rail carries: the maker's tablet, the Data Matrix, the title
+//! block, the sheet station, the fabrication coupons and the marks
 //! between them.
 
 use std::f64::consts::{SQRT_2, TAU};
@@ -117,15 +117,9 @@ fn wordmark(fill: Fill) -> Result<Stamp> {
     ))
 }
 
-/// The Data Matrix docked to a framed row of title-block cells holding
-/// `fields`, each a small caption over its value. The symbol encodes as many
-/// of the legend's words as it holds.
-pub(super) fn title_block(
-    fill: Fill,
-    legend: &Legend,
-    fields: &[(&'static str, String)],
-) -> Result<Stamp> {
-    let symbol = scan_symbol(&legend.scan).context("no label fits the Data Matrix")?;
+/// A framed row of title-block cells holding `fields`, each a small caption
+/// over its value.
+pub(super) fn title_block(fields: &[(&'static str, String)]) -> Stamp {
     let (h, pad_u, half) = (FULL_MM, 0.75, RULE_MM / 2.0);
     let pad_v = (h - CAPTION_MM - VALUE_MM) / 3.0;
     let mut cells = Stamp::new(0.0, h);
@@ -144,10 +138,8 @@ pub(super) fn title_block(
         cells.place(&value, u + pad_u, pad_v);
         cells.w += caption.w.max(value.w) + 2.0 * pad_u;
     }
-    if !fields.is_empty() {
-        cells.frame(Layer::Silk, (half, half, cells.w - half, h - half), RULE_MM);
-    }
-    Ok(row(&[data_matrix(fill, &symbol)?, cells], 0.6))
+    cells.frame(Layer::Silk, (half, half, cells.w - half, h - half), RULE_MM);
+    cells
 }
 
 /// The symbol for as many of `words` as it holds, an earlier word before a
@@ -169,9 +161,11 @@ fn scan_symbol(words: &[String]) -> Option<DataMatrix> {
     symbol
 }
 
-/// An ECC 200 symbol in legend ink: its light modules and one module of
-/// quiet zone printed, its dark modules left open.
-fn data_matrix(fill: Fill, symbol: &DataMatrix) -> Result<Stamp> {
+/// The printed Data Matrix, encoding as many of the legend's words as it
+/// holds: an ECC 200 symbol in legend ink, its light modules and one module
+/// of quiet zone printed, its dark modules left open.
+pub(super) fn data_matrix(fill: Fill, legend: &Legend) -> Result<Stamp> {
+    let symbol = scan_symbol(&legend.scan).context("no label fits the Data Matrix")?;
     let module = DATA_MATRIX_MODULE_MM;
     let bitmap = symbol.bitmap();
     let mut stamp = Stamp::new(DATA_MATRIX_MM.0, DATA_MATRIX_MM.1);
