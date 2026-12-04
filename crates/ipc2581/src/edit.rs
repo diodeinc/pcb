@@ -59,6 +59,12 @@ impl<'a> Doc<'a> {
         Ok(Node(self.dom.root()))
     }
 
+    /// The document element, requiring the IPC-2581 name and namespace.
+    /// Use [`Doc::root`] instead for arbitrary XML fragments.
+    pub fn ipc_root(&self) -> Result<Node> {
+        self.dom.ipc_root().map(Node)
+    }
+
     /// Local name of an element.
     pub fn name(&self, node: Node) -> &str {
         self.dom.name(node.0)

@@ -146,7 +146,7 @@ pub fn hydrate(xml: &str, manifest: &HydrateManifest) -> Result<HydrateResult> {
     #[cfg(not(feature = "cli"))]
     let doc = Doc::parse(xml)?;
 
-    let root = doc.root()?;
+    let root = doc.ipc_root()?;
     let mut ctx = HydrateContext {
         header: LogisticHeaderState::from_doc(&doc, root),
         cad_header: doc
@@ -915,6 +915,30 @@ mod tests {
     fn hydrate_json(xml: &str, json: serde_json::Value) -> Result<HydrateResult> {
         let manifest: HydrateManifest = serde_json::from_value(json)?;
         hydrate(xml, &manifest)
+    }
+
+    #[test]
+    fn rejects_non_ipc_documents_before_editing() {
+        let provenance: serde_json::Value =
+            serde_json::from_str(include_str!("../testdata/provenance.json")).unwrap();
+        for manifest in [
+            serde_json::json!({"schema_version": 1, "bom": []}),
+            serde_json::json!({"schema_version": 1, "provenance": provenance}),
+        ] {
+            for (xml, message) in [
+                (
+                    BOARD_XML.replace("http://webstds.ipc.org/2581", "urn:other"),
+                    "Expected IPC-2581 namespace",
+                ),
+                (
+                    BOARD_XML.replace("IPC-2581", "OtherRoot"),
+                    "Expected root element",
+                ),
+            ] {
+                let error = hydrate_json(&xml, manifest.clone()).unwrap_err();
+                assert!(error.to_string().contains(message), "{error}");
+            }
+        }
     }
 
     #[test]

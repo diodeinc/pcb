@@ -32,13 +32,7 @@ fn single_feature_offset(locations: &[Point], xform: Option<Xform>) -> Point {
 
 /// Parses the typed model of `doc`.
 pub(crate) fn parse(doc: &Dom) -> Result<Ipc2581> {
-    let parser = Parser {
-        doc,
-        interner: InternerStore::Owned(Interner::new()),
-        ecad_units: None,
-        specs: HashMap::new(),
-    };
-    parser.parse_document()
+    Parser::new(doc).parse_document()
 }
 
 /// Parses only the document's `Avl` section, if present, skipping `Ecad`.
@@ -49,58 +43,30 @@ pub(crate) fn parse_avl(doc: &Dom) -> Result<Option<(Avl, Interner)>> {
     else {
         return Ok(None);
     };
-    let mut parser = Parser {
-        doc,
-        interner: InternerStore::Owned(Interner::new()),
-        ecad_units: None,
-        specs: HashMap::new(),
-    };
+    let mut parser = Parser::new(doc);
     let avl = parser.parse_avl(&node)?;
-    let InternerStore::Owned(interner) = parser.interner else {
-        unreachable!()
-    };
-    Ok(Some((avl, interner)))
+    Ok(Some((avl, parser.interner)))
 }
 
-enum InternerStore<'a, 'b> {
-    Owned(Interner),
-    #[cfg_attr(target_family = "wasm", allow(dead_code))]
-    Shared(&'b std::sync::Mutex<Interner>, HashMap<&'a str, Symbol>),
-}
-
-impl<'a> InternerStore<'a, '_> {
-    fn intern(&mut self, s: &'a str) -> Symbol {
-        match self {
-            Self::Owned(interner) => interner.intern(s),
-            Self::Shared(mutex, local) => *local
-                .entry(s)
-                .or_insert_with(|| mutex.lock().unwrap().intern(s)),
-        }
-    }
-    fn resolve(&self, sym: Symbol) -> &str {
-        let Self::Owned(interner) = self else {
-            unreachable!()
-        };
-        interner.resolve(sym)
-    }
-    fn into_owned(self) -> Interner {
-        let Self::Owned(interner) = self else {
-            unreachable!()
-        };
-        interner
-    }
-}
-
-struct Parser<'a, 'b> {
+struct Parser<'a> {
     doc: &'a Dom<'a>,
-    interner: InternerStore<'a, 'b>,
+    interner: Interner,
     /// `CadHeader` units, which the dimensions of the Ecad section are in.
     ecad_units: Option<Units>,
     /// `CadHeader` specs, for the stackup layers that reference them.
     specs: HashMap<Symbol, Spec>,
 }
 
-impl<'a, 'b> Parser<'a, 'b> {
+impl<'a> Parser<'a> {
+    fn new(doc: &'a Dom<'a>) -> Self {
+        Self {
+            doc,
+            interner: Interner::new(),
+            ecad_units: None,
+            specs: HashMap::new(),
+        }
+    }
+
     fn name(&self, node: &Node) -> &'a str {
         self.doc.name(*node)
     }
@@ -134,13 +100,7 @@ impl<'a, 'b> Parser<'a, 'b> {
     }
 
     fn parse_document(mut self) -> Result<Ipc2581> {
-        let root = self.doc.root();
-        if self.name(&root) != "IPC-2581" {
-            return Err(Ipc2581Error::InvalidStructure(format!(
-                "Expected root element 'IPC-2581', found '{}'",
-                self.name(&root)
-            )));
-        }
+        let root = self.doc.ipc_root()?;
         let revision = self.required_attr(&root, "revision", "IPC-2581")?;
 
         let mut content_node = None;
@@ -166,7 +126,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             self.parse_content(&content_node.ok_or(Ipc2581Error::MissingElement("Content"))?)?;
 
         Ok(Ipc2581 {
-            interner: self.interner.into_owned(),
+            interner: self.interner,
             revision,
             content,
             logistic_header,
@@ -998,8 +958,8 @@ impl<'a, 'b> Parser<'a, 'b> {
         self.attr(node, attr).map(from_ipc).transpose()
     }
 
-    fn parse_ipc_integer(&self, value: Symbol, attr: &str, positive: bool) -> Result<u32> {
-        let source = self.interner.resolve(value).trim();
+    fn parse_ipc_integer(value: &str, attr: &str, positive: bool) -> Result<u32> {
+        let source = value.trim();
         let parsed = source.parse::<u32>().map_err(|_| {
             Ipc2581Error::InvalidAttribute(format!("Invalid integer value for {attr}: {source}"))
         })?;
@@ -1415,7 +1375,6 @@ impl<'a, 'b> Parser<'a, 'b> {
             phy_net_groups: Vec::new(),
             layer_features: Vec::new(),
         };
-        let mut layer_feature_nodes = Vec::new();
         for child in self.element_children(node) {
             match self.name(&child) {
                 "NonstandardAttribute" => step
@@ -1431,38 +1390,9 @@ impl<'a, 'b> Parser<'a, 'b> {
                 "PhyNetGroup" => step.phy_net_groups.push(PhyNetGroup {
                     name: self.required_attr(&child, "name", "PhyNetGroup")?,
                 }),
-                "LayerFeature" => layer_feature_nodes.push(child),
+                "LayerFeature" => step.layer_features.push(self.parse_layer_feature(&child)?),
                 _ => {}
             }
-        }
-        #[cfg(not(target_family = "wasm"))]
-        if layer_feature_nodes.len() >= 2 && matches!(self.interner, InternerStore::Owned(_)) {
-            use rayon::prelude::*;
-            let owned = std::mem::replace(
-                &mut self.interner,
-                InternerStore::Owned(Interner::with_capacity(0)),
-            )
-            .into_owned();
-            let mutex = std::sync::Mutex::new(owned);
-            let (doc, ecad_units) = (self.doc, self.ecad_units);
-            let parsed: Result<Vec<LayerFeature>> = layer_feature_nodes
-                .into_par_iter()
-                .map(|child| {
-                    Parser {
-                        doc,
-                        interner: InternerStore::Shared(&mutex, HashMap::with_capacity(128)),
-                        ecad_units,
-                        specs: HashMap::new(),
-                    }
-                    .parse_layer_feature(&child)
-                })
-                .collect();
-            self.interner = InternerStore::Owned(mutex.into_inner().unwrap());
-            step.layer_features = parsed?;
-            return Ok(step);
-        }
-        for child in layer_feature_nodes {
-            step.layer_features.push(self.parse_layer_feature(&child)?);
         }
         Ok(step)
     }
@@ -1740,14 +1670,13 @@ impl<'a, 'b> Parser<'a, 'b> {
 
     fn parse_text(&mut self, node: &Node, units: Units) -> Result<Text> {
         let text_string = self.required_attr(node, "textString", "Text")?;
-        let font_size_raw = self.required_attr(node, "fontSize", "Text")?;
-        let font_size = self.parse_ipc_integer(font_size_raw, "fontSize", true)?;
+        let font_size = self.required_str(node, "fontSize", "Text")?;
         let xform = self.parse_xform_child(node, units)?;
         let bounding_box = self.required_child(node, "BoundingBox", "BoundingBox in Text")?;
         Ok(Text {
             text_string,
-            font_size,
-            font_size_raw,
+            font_size: Self::parse_ipc_integer(font_size, "fontSize", true)?,
+            font_size_raw: self.interner.intern(font_size),
             xform,
             bounding_box: self.bounding_box(&bounding_box, "BoundingBox", units)?,
             font_ref: self
@@ -2359,16 +2288,16 @@ impl<'a, 'b> Parser<'a, 'b> {
 
     fn parse_bom_item(&mut self, node: &Node) -> Result<BomItem> {
         let oem_design_number_ref = self.required_attr(node, "OEMDesignNumberRef", "BomItem")?;
-        let quantity_raw = self.required_attr(node, "quantity", "BomItem")?;
-        let pin_count_raw = self.optional_attr(node, "pinCount");
+        let quantity = self.required_str(node, "quantity", "BomItem")?;
+        let pin_count = self.attr(node, "pinCount");
         let mut item = BomItem {
             oem_design_number_ref,
-            quantity: self.interner.resolve(quantity_raw).parse().ok(),
-            quantity_raw,
-            pin_count: pin_count_raw
-                .map(|value| self.parse_ipc_integer(value, "pinCount", false))
+            quantity: quantity.parse().ok(),
+            quantity_raw: self.interner.intern(quantity),
+            pin_count: pin_count
+                .map(|value| Self::parse_ipc_integer(value, "pinCount", false))
                 .transpose()?,
-            pin_count_raw,
+            pin_count_raw: pin_count.map(|value| self.interner.intern(value)),
             category: self.opt_enum(node, "category", BomCategory::from_ipc)?,
             internal_part_number: self.optional_attr(node, "internalPartNumber"),
             description: self.optional_attr(node, "description"),
@@ -2438,11 +2367,10 @@ impl<'a, 'b> Parser<'a, 'b> {
     }
 
     fn parse_bom_find_designator(&mut self, node: &Node) -> Result<BomFindDesignator> {
-        let number_raw = self.required_attr(node, "number", "FindDes")?;
-        let number = self.parse_ipc_integer(number_raw, "number", true)?;
+        let number = self.required_str(node, "number", "FindDes")?;
         Ok(BomFindDesignator {
-            number,
-            number_raw,
+            number: Self::parse_ipc_integer(number, "number", true)?,
+            number_raw: self.interner.intern(number),
             layer_ref: self.optional_attr(node, "layerRef"),
             model_ref: self.optional_attr(node, "modelRef"),
         })

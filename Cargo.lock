@@ -2446,7 +2446,6 @@ dependencies = [
  "md-5",
  "memchr",
  "pcb-intern",
- "rayon",
  "thiserror",
  "uppsala",
  "zstd",

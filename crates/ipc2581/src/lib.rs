@@ -129,13 +129,6 @@ impl Ipc2581 {
     /// Parse IPC-2581 from XML string
     pub fn parse(xml: &str) -> Result<Self> {
         let doc = checksum::parse_document(xml, dom::Keep::Tree)?;
-        if doc.root_namespace() != Some("http://webstds.ipc.org/2581") {
-            return Err(Ipc2581Error::InvalidStructure(format!(
-                "Expected IPC-2581 namespace, got {:?}",
-                doc.root_namespace()
-            )));
-        }
-
         parse::parse(&doc)
     }
 
@@ -912,6 +905,7 @@ mod tests {
     <CadHeader units="INCH"><Spec name="assembly-spec"/></CadHeader>
     <CadData>
       <Layer name="TOP" layerFunction="CONDUCTOR" side="TOP" polarity="POSITIVE"/>
+      <Layer name="Legend" layerFunction="LEGEND" side="TOP" polarity="POSITIVE"/>
       <Step name="board" type="BOARD">
         <Datum x="0" y="0"/>
         <Package name="pkg" type="OTHER" pinOne="1" pinOneOrientation="CENTER" height="0.1" negativeBodyExtension="0.01" comment="body">
@@ -963,6 +957,10 @@ mod tests {
         <Component refDes="U1" packageRef="pkg" part="part" layerRef="TOP" mountType="SMT" height="0.08" standoff="0.005">
           <Location x="1" y="2"/>
         </Component>
+        <LayerFeature layerRef="TOP"><Set><Features><Circle diameter="0.02"/></Features></Set></LayerFeature>
+        <LayerFeature layerRef="Legend"><Set><Features>
+          <Text textString="REV A" fontSize="010"><BoundingBox lowerLeftX="0" lowerLeftY="0" upperRightX="1" upperRightY="0.1"/></Text>
+        </Features></Set></LayerFeature>
       </Step>
     </CadData>
   </Ecad>
@@ -1086,11 +1084,27 @@ mod tests {
         assert_eq!(step.components[0].height, Some(2.032));
         assert_eq!(step.components[0].standoff, Some(0.127));
 
+        let legend = &step.layer_features[1];
+        assert_eq!(doc.resolve(legend.layer_ref), "Legend");
+        let [SetFeature::UserPrimitive(feature)] = &legend.features[..] else {
+            panic!("legend feature")
+        };
+        let UserPrimitive::UserSpecial(special) = &feature.primitive;
+        let UserShapeType::Text(text) = &special.shapes[0].shape else {
+            panic!("legend text")
+        };
+        assert_eq!(doc.resolve(text.text_string), "REV A");
+        assert_eq!(
+            (text.font_size, doc.resolve(text.font_size_raw)),
+            (10, "010")
+        );
+
         for invalid in [
             xml.replace("category=\"PROGRAMMABLE\"", "category=\"UNKNOWN\""),
             xml.replace("pinCount=\"3\"", "pinCount=\"-1\""),
             xml.replace("number=\"4\"", "number=\"0\""),
             xml.replace("fontSize=\"12\"", "fontSize=\"0\""),
+            xml.replace("fontSize=\"010\"", "fontSize=\"0\""),
             xml.replace("height=\"0.1\"", "height=\"-0.1\""),
             xml.replace("populate=\" true \"", "populate=\"yes\""),
             xml.replace("lineEnd=\"NONE\"", "lineEnd=\"FLAT\""),
