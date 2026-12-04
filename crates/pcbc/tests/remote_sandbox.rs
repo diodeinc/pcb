@@ -268,7 +268,13 @@ fn run_open_sync(target: &str, editor_var: &str, interrupt: bool) {
             .path("/sandbox/exec")
             .body_includes("rm -f --")
             .body_includes(LOCK);
-        then.status(201).header("location", "/exec/done");
+        // The board run's release hits a platform outage; its finished session still succeeds.
+        if interrupt {
+            then.status(201).header("location", "/exec/done");
+        } else {
+            then.status(503)
+                .json_body(json!({"code": "ROUTING_UNAVAILABLE", "retryable": true}));
+        }
     });
     server.mock(|when, then| {
         when.method(GET).path("/sandbox/exec/done");

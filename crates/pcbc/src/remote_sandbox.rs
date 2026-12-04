@@ -63,7 +63,7 @@ pub fn execute_layout(uri: SandboxFileUri, args: LayoutArgs) -> Result<()> {
         return open_layout_and_sync(&uri, local, lock, status);
     }
 
-    lock.release()?;
+    release_lock(lock);
     status.success(format!(
         "Remote layout synced to {}",
         local.pcb_file.display()
@@ -110,9 +110,17 @@ pub fn execute_open(uri: SandboxFileUri, args: OpenArgs) -> Result<()> {
     open_layout_and_sync(&uri, local, lock, status)
 }
 
+/// Lock cleanup is best effort: an unreleased lease expires on its own, so a
+/// failed release must not turn a finished session into a failure.
+fn release_lock(lock: SandboxLockGuard) {
+    if let Err(err) = lock.release() {
+        log::warn!("Sandbox lock not released; it will expire on its own: {err:#}");
+    }
+}
+
 /// Wind down cleanly after the user cancels the recovery prompt.
 fn finish_cancelled(lock: SandboxLockGuard, status: pcb_ui::Spinner) -> Result<()> {
-    lock.release()?;
+    release_lock(lock);
     status.finish();
     Ok(())
 }
@@ -329,7 +337,7 @@ fn open_layout_and_sync(
     }) {
         SyncOutcome::Clean(stats) => {
             sync_session.mark_complete()?;
-            lock.release()?;
+            release_lock(lock);
             status.success(format!(
                 "Final sync complete ({} uploaded, {} removed). Local recovery file: {}",
                 stats.uploaded,
@@ -346,15 +354,7 @@ fn open_layout_and_sync(
             ));
             // Leave KiCad open so an interrupted sync cannot discard unsaved
             // edits or close another concurrent editor session.
-            let release_result = lock.release();
-            if let Err(release_err) = release_result {
-                return Err(error).with_context(|| {
-                    format!(
-                        "Remote sync stopped. Local recovery file: {}. Also failed to release the sandbox lock: {release_err:#}",
-                        local.pcb_file.display()
-                    )
-                });
-            }
+            release_lock(lock);
             Err(error).with_context(|| {
                 format!(
                     "Remote sync stopped. Local recovery file: {}",
