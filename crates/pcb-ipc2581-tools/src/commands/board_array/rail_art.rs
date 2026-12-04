@@ -638,6 +638,16 @@ impl Panel {
     /// Draw a piece in the band at its home, else at the first spare place
     /// with room: the end of a canvas rail, then the middle of a tooling rail.
     fn place(&mut self, stamp: &Stamp, home: (Rail, Anchor)) -> bool {
+        self.place_on(stamp, home, |_| true)
+    }
+
+    /// [`Panel::place`] on the rails `allowed` takes only.
+    fn place_on(
+        &mut self,
+        stamp: &Stamp,
+        home: (Rail, Anchor),
+        allowed: impl Fn(Rail) -> bool,
+    ) -> bool {
         let [identity, data] = self.canvas;
         let [last, first] = self.tooling;
         [
@@ -648,6 +658,7 @@ impl Panel {
             (last, Anchor::Middle),
         ]
         .into_iter()
+        .filter(|&(rail, _)| allowed(rail))
         .any(|(rail, anchor)| self.put(rail, band_depth(stamp), stamp, anchor, PIECE_GAP_MM))
     }
 
@@ -669,13 +680,16 @@ impl Panel {
                 break;
             }
         }
+        // Before the graduation, the coupons and the Morse bar, which it
+        // needs the side-rail room more than. The serial number's text cell
+        // is dropped before its symbol. Only on a side rail: the top and
+        // bottom rails are clamped while the serial is marked.
+        let side = |rail: Rail| !rail.is_horizontal();
+        if !self.place_on(&stamps::serial_blank(fill, true)?, (data, Start), side) {
+            self.place_on(&stamps::serial_blank(fill, false)?, (data, Start), side);
+        }
         self.place(&stamps::graduation(fill)?, (identity, Start));
         self.place(&stamps::coupons(fill, legend)?, (data, End));
-        // Before the Morse bar, which only decorates. The serial number's
-        // text cell is dropped before its symbol.
-        if !self.place(&stamps::serial_blank(fill, true)?, (data, Start)) {
-            self.place(&stamps::serial_blank(fill, false)?, (data, Start));
-        }
         self.place(&stamps::morse(fill)?, (identity, Middle));
         Ok(())
     }

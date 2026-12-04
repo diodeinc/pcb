@@ -2640,6 +2640,18 @@ fn rail_art_keeps_to_the_frame_and_clear_of_tooling() {
                     (long - 11.4).abs() < 1e-3 && (short - 4.2).abs() < 1e-3
                 })
                 .unwrap_or_else(|| panic!("{case}: no serial blank on {copper}"));
+            // On a side rail of the array as emitted, clear of the clamped
+            // top and bottom: an array packed turned is emitted a quarter
+            // turn round, its packing bottom and top as its sides.
+            let (low, high, extent) = if spec.packed_array_name.is_some() {
+                (blank.min.y, blank.max.y, height)
+            } else {
+                (blank.min.x, blank.max.x, width)
+            };
+            assert!(
+                high <= 5.0 + 1e-6 || low >= extent - 5.0 - 1e-6,
+                "{case}: serial blank on {copper} at {blank:?} is not on a side rail"
+            );
             for (layer, feature) in &art {
                 // Legend and mask layers are named for their side. The
                 // marking layers declare the blank and are not fabricated.
