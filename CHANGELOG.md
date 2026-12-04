@@ -8,6 +8,10 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+### Fixed
+
+- `pcb open` and `pcb layout` no longer fail after a finished sync when releasing the sandbox lock fails, such as during a brief sandbox platform outage. They warn instead; the lock expires on its own within 90 seconds.
+
 ## [0.4.110] - 2026-12-04
 
 ### Changed
