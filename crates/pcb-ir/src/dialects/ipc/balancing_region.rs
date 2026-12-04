@@ -183,23 +183,41 @@ impl ClearanceCertificate {
         obstacles: &ContourSet,
         clearance_mm: f64,
     ) -> Result<Self, AccuracyError> {
+        use rayon::prelude::*;
         let forbidden = [panel_outer.prepare_query(), obstacles.prepare_query()];
-        let nearest_approach = safe_region
+        // Every edge is measured side by side; the minimum is then taken in
+        // edge order, so ties resolve as a sequential scan would.
+        let approaches = safe_region
             .rings
-            .iter()
-            .flat_map(ring_edges)
-            .flat_map(|(start, end)| {
-                forbidden.iter().filter_map(move |boundary| {
-                    boundary.segment_nearest_within(start, end, clearance_mm)
-                })
+            .par_iter()
+            .flat_map_iter(|ring| ring_edges(ring).collect::<Vec<_>>())
+            .flat_map_iter(|(start, end)| {
+                forbidden
+                    .iter()
+                    .filter_map(|boundary| {
+                        boundary.segment_nearest_within(start, end, clearance_mm)
+                    })
+                    .collect::<Vec<_>>()
             })
+            .collect::<Vec<_>>();
+        let nearest_approach = approaches
+            .into_iter()
             .filter(|distance| distance.mm < clearance_mm)
             .min_by(|left, right| left.mm.total_cmp(&right.mm));
+        let (outside_clearance, (outside_panel, obstacle_overlap)) = rayon::join(
+            || safe_region.difference(clearance_safe_region),
+            || {
+                rayon::join(
+                    || safe_region.difference(panel_outer),
+                    || safe_region.intersection(obstacles),
+                )
+            },
+        );
         Ok(Self {
             nearest_approach,
-            safe_outside_clearance_region: safe_region.difference(clearance_safe_region)?,
-            outside_panel: safe_region.difference(panel_outer)?,
-            obstacle_overlap: safe_region.intersection(obstacles)?,
+            safe_outside_clearance_region: outside_clearance?,
+            outside_panel: outside_panel?,
+            obstacle_overlap: obstacle_overlap?,
         })
     }
 
@@ -423,8 +441,11 @@ pub fn board_array_balancing_region(
         ErrorAllocation::ConstructionGuard,
     );
     let construction_clearance_mm = options.clearance_mm + numerical_guard_mm;
-    let panel_keep_in = input.panel_outer.disk_erode(construction_clearance_mm)?;
-    let obstacle_keep_out = raw_obstacles.disk_dilate(construction_clearance_mm)?;
+    let (panel_keep_in, obstacle_keep_out) = rayon::join(
+        || input.panel_outer.disk_erode(construction_clearance_mm),
+        || raw_obstacles.disk_dilate(construction_clearance_mm),
+    );
+    let (panel_keep_in, obstacle_keep_out) = (panel_keep_in?, obstacle_keep_out?);
     let clearance_safe_region = panel_keep_in.difference(&obstacle_keep_out)?;
     let opened_candidates = clearance_safe_region.disk_open(options.regularization_radius_mm)?;
     let removed_by_opening = clearance_safe_region.difference(&opened_candidates)?;
