@@ -14,6 +14,13 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 - The rail artwork's serial blank is placed only on the left or right rail of the array as emitted, clear of the top and bottom rails that conveyors and marking stations clamp, and ahead of the graduation and coupons so its SERIAL text cell keeps its room.
 - The rail artwork's brand tablet is the Diode mark alone on a 3.7 × 3.2 mm copper square, without the wordmark.
 - The rail artwork's graduation keeps its outline inside the room it claims, so no piece sits closer than the 0.35 mm rail clearance to another.
+- `pcb gltf export` groups copper by layer and adds per-vertex `_NET_ID` attributes to copper, pads, and vias. The root node’s `extras.pcb` manifest is now `pcb-scene/2` and includes stackup metadata and board and footprint bounds.
+- `pcb ipc board-array create --copper-balance` generates the honeycomb web faster by measuring interior cells directly and processing the perimeter in parallel.
+
+### Fixed
+
+- Copper balancing checks each rim contact for thin necks. It also opens undersized pockets at rounded wall ends, in shallow rim notches, and across tile boundaries that were missed during pruning.
+- Copper-area estimates include the round ends of wider honeycomb walls where they extend into a neighboring cell.
 
 ## [0.4.108] - 2026-12-04
 
@@ -31,12 +38,10 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 - Every HTTPS connection from `pcb` and `pcbc` offers the post-quantum hybrid key exchange X25519MLKEM768 first, falling back to X25519, P-256, and P-384 for servers without it. TLS now uses the `aws-lc-rs` crypto provider instead of `ring`.
 - `pcb layout` syncs by editing the KiCad board file directly instead of driving KiCad's Python API: a sync is deterministic, writes the board once and only on change, and no longer needs KiCad's Python. Boards are read and written in the KiCad 10 format. `kicad-cli` runs only to upgrade a board from an older KiCad, to convert a module layout older than KiCad 9, or to embed a newly used font; library footprints of any KiCad version are read without it. `layout.log` lists the operations applied; `snapshot.layout.json` is no longer written.
 - `pcb layout --check` also asks the sync what it would change, and warns (`layout.sync.pending`) when the netlists compare equal but a sync would still edit the layout.
-- `pcb ipc board-array create` with copper balancing is about 2x faster, and its honeycomb web no longer leaves sub-micrometre voids where walls meet or graze the perimeter rim.
 
 ### Fixed
 
 - `io(NotConnected(), optional=True)` declares an io that stays not connected when omitted, instead of failing with "requires a Net or interface type, got Net".
-- Copper balancing no longer leaves copper necks thinner than the copper floor where clipped honeycomb walls nearly touch each other or the perimeter rim, which failed `copper.minimum_feature_width` in DFM.
 - The `io()` `default=` deprecation warning has kind `deprecated.io_default`, so `-S` suppresses it, and `pcb fix` rewrites `io(Net, default=NotConnected())` to `io(NotConnected())`.
 - `pcb layout` clears the net of a pad the netlist no longer connects, which `pcb layout --check` reported after every sync.
 - Two instances of a module that brings its own layout no longer land on each other's routing and zones.
