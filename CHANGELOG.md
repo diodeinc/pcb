@@ -8,6 +8,8 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+## [0.4.110] - 2026-12-04
+
 ### Changed
 
 - `pcb open` on a sandbox `.kicad_pcb` or `.kicad_sch` syncs the same KiCad files as a `.kicad_pro`: the sheets, board, libraries, and 3D models under its folder. Pcbnew now gets project-local footprint libraries and models in subfolders. Unrelated files beside a board, such as notes, are no longer downloaded.
@@ -2751,7 +2753,8 @@ Tvs(package="DO-214AA", direction="Unidirectional", reverse_standoff_voltage="24
 - Error on invalid type passed to `io()`
 - Format the auto-generated component .zen files
 
-[Unreleased]: https://github.com/diodeinc/pcb/compare/v0.4.109...HEAD
+[Unreleased]: https://github.com/diodeinc/pcb/compare/v0.4.110...HEAD
+[0.4.110]: https://github.com/diodeinc/pcb/compare/v0.4.109...v0.4.110
 [0.4.109]: https://github.com/diodeinc/pcb/compare/v0.4.108...v0.4.109
 [0.4.108]: https://github.com/diodeinc/pcb/compare/v0.4.107...v0.4.108
 [0.4.107]: https://github.com/diodeinc/pcb/compare/v0.4.106...v0.4.107
