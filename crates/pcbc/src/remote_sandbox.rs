@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail, ensure};
+use atomicwrites::{AtomicFile, OverwriteBehavior};
 use chrono::{DateTime, Utc};
 use inquire::Confirm;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -8,8 +9,10 @@ use pcb_diode_api::{
 use pcb_kicad::KiCadDocument;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
@@ -57,7 +60,7 @@ pub fn execute_layout(uri: SandboxFileUri, args: LayoutArgs) -> Result<()> {
         return finish_cancelled(lock, status);
     };
     if should_open {
-        return open_layout_and_sync(&uri, &local, lock, status);
+        return open_layout_and_sync(&uri, local, lock, status);
     }
 
     lock.release()?;
@@ -78,8 +81,11 @@ pub fn execute_open(uri: SandboxFileUri, args: OpenArgs) -> Result<()> {
     install_shutdown_handler(&lock)?;
 
     let status = pcb_ui::Spinner::builder("Downloading KiCad files from sandbox...").start();
-    let local = if KiCadDocument::from_path(Path::new(&uri.sandbox_path)).is_some() {
-        sync_remote_kicad_file_down(&client, &uri, Some(&status))?
+    let result = if KiCadDocument::from_path(Path::new(&uri.sandbox_path)).is_some() {
+        RemoteLayoutResult {
+            layout_dir: Some(remote_parent_dir(&uri.sandbox_path)?),
+            pcb_file: Some(uri.sandbox_path.clone()),
+        }
     } else {
         let layout_args = LayoutArgs {
             file: PathBuf::from(&uri.sandbox_path),
@@ -95,13 +101,13 @@ pub fn execute_open(uri: SandboxFileUri, args: OpenArgs) -> Result<()> {
         status.set_message("Running pcb layout in sandbox...");
         let result = run_remote_layout(&client, &uri, &layout_args)?;
         status.set_message("Downloading layout from sandbox...");
-        sync_layout_down(&client, &uri, &result, Some(&status))?
+        result
     };
-    let Some(local) = local else {
+    let Some(local) = sync_layout_down(&client, &uri, &result, Some(&status))? else {
         return finish_cancelled(lock, status);
     };
 
-    open_layout_and_sync(&uri, &local, lock, status)
+    open_layout_and_sync(&uri, local, lock, status)
 }
 
 /// Wind down cleanly after the user cancels the recovery prompt.
@@ -203,6 +209,9 @@ struct SyncSessionManifest {
     remote_layout_dir: String,
     local_layout_dir: PathBuf,
     layout_file: PathBuf,
+    // Absent in older standalone editor sessions.
+    #[serde(default)]
+    baseline: Option<Snapshot>,
     state: SyncSessionState,
     stop_reason: Option<RecoverableStopReason>,
     #[serde(default)]
@@ -210,6 +219,32 @@ struct SyncSessionManifest {
     prompt_seen: bool,
     started_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
+}
+
+type Snapshot = BTreeMap<PathBuf, SyncEntry>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+enum SyncEntry {
+    File(String),
+    Library,
+}
+
+impl SyncEntry {
+    fn read(
+        path: &Path,
+        document: KiCadDocument,
+        read_file: impl FnOnce() -> Result<Vec<u8>>,
+    ) -> Result<Self> {
+        Ok(if is_footprint_library(path, document) {
+            Self::Library
+        } else {
+            Self::file(&read_file()?)
+        })
+    }
+
+    fn file(bytes: &[u8]) -> Self {
+        Self::File(hex::encode(Sha256::digest(bytes)))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -235,18 +270,18 @@ fn lock_options(holder: &str, message: &str) -> SandboxLockOptions {
 
 fn open_layout_and_sync(
     uri: &SandboxFileUri,
-    local: &LocalLayout,
+    mut local: LocalLayout,
     lock: SandboxLockGuard,
     status: pcb_ui::Spinner,
 ) -> Result<()> {
     let mut sync_session = local
         .sync_session
-        .clone()
+        .take()
         .context("Remote sync session was not initialized")?;
     // Start watching before recovery upload so saves made in an already-open
     // KiCad window during the upload are queued for the sync loop.
     let watcher = LocalLayoutWatcher::new(&local.local_layout_dir)?;
-    restore_recovered_layout_if_needed(&lock.client(), uri, local, &mut sync_session, &status)
+    restore_recovered_layout_if_needed(&lock.client(), uri, &local, &mut sync_session, &status)
         .with_context(|| {
             format!(
                 "Failed to restore local recovery file {}",
@@ -276,7 +311,10 @@ fn open_layout_and_sync(
         local.local_layout_dir.display()
     ));
 
-    match run_local_sync_loop(uri, local, &lock, &mut session, &watcher, &status) {
+    let client = lock.client();
+    match run_local_sync_loop(&lock, &mut session, &watcher, &status, || {
+        sync_layout_up_with_retry(&client, uri, &local, &mut sync_session)
+    }) {
         SyncOutcome::Clean(stats) => {
             sync_session.mark_complete()?;
             lock.release()?;
@@ -316,14 +354,12 @@ fn open_layout_and_sync(
 }
 
 fn run_local_sync_loop(
-    uri: &SandboxFileUri,
-    local: &LocalLayout,
     lock: &SandboxLockGuard,
     session: &mut EditorSession,
     watcher: &LocalLayoutWatcher,
     status: &pcb_ui::Spinner,
+    mut sync: impl FnMut() -> Result<SyncStats>,
 ) -> SyncOutcome {
-    let client = lock.client();
     loop {
         if lock.is_stopped() {
             return recoverable_outcome(
@@ -348,7 +384,7 @@ fn run_local_sync_loop(
         };
         if changed {
             status.set_message("Syncing local changes to sandbox...");
-            let stats = match sync_layout_up_with_retry(&client, uri, local) {
+            let stats = match sync() {
                 Ok(stats) => stats,
                 Err(err) => return recoverable_outcome(RecoverableStopReason::SyncFailed, err),
             };
@@ -361,7 +397,7 @@ fn run_local_sync_loop(
 
     if lock.is_active() {
         status.set_message("Final sync to sandbox...");
-        match sync_layout_up_with_retry(&client, uri, local) {
+        match sync() {
             Ok(stats) => SyncOutcome::Clean(stats),
             Err(err) => recoverable_outcome(RecoverableStopReason::SyncFailed, err),
         }
@@ -481,18 +517,6 @@ fn parse_remote_layout_result(stdout: &str) -> Result<RemoteLayoutResult> {
     Ok(result)
 }
 
-fn sync_remote_kicad_file_down(
-    client: &SandboxClient,
-    uri: &SandboxFileUri,
-    status: Option<&pcb_ui::Spinner>,
-) -> Result<Option<LocalLayout>> {
-    let result = RemoteLayoutResult {
-        layout_dir: Some(remote_parent_dir(&uri.sandbox_path)?),
-        pcb_file: Some(uri.sandbox_path.clone()),
-    };
-    sync_layout_down(client, uri, &result, status)
-}
-
 fn sync_layout_down(
     client: &SandboxClient,
     uri: &SandboxFileUri,
@@ -546,14 +570,10 @@ fn sync_layout_down(
             (local_layout_dir, pcb_file, Some(session), true)
         } else {
             let local_layout_dir = new_local_layout_session_dir(&cache_root);
-            fs::create_dir_all(&local_layout_dir)?;
-            sync_remote_dir_down(
-                client,
-                &uri.sandbox_id,
-                &remote_layout_dir,
-                &local_layout_dir,
-                document,
-            )?;
+            let files = remote_sync_files(client, &uri.sandbox_id, &remote_layout_dir, document)?;
+            let baseline = download_snapshot(&local_layout_dir, document, &files, |path| {
+                client.read_file(&uri.sandbox_id, &remote_sync_path(&remote_layout_dir, path))
+            })?;
             let pcb_file = local_layout_dir.join(&relative_pcb);
             ensure!(
                 pcb_file.is_file(),
@@ -565,6 +585,7 @@ fn sync_layout_down(
                     &remote_layout_dir,
                     local_layout_dir.clone(),
                     pcb_file.clone(),
+                    baseline,
                 )?)
             } else {
                 None
@@ -598,7 +619,7 @@ fn restore_recovered_layout_if_needed(
         "Restoring local recovery file {} to sandbox...",
         local.pcb_file.display()
     ));
-    let stats = sync_layout_up_with_retry(client, uri, local)?;
+    let stats = sync_layout_up_with_retry(client, uri, local, sync_session)?;
     mark_recoverable_sessions_prompt_seen(
         &local.cache_root,
         local.pcb_file.strip_prefix(&local.local_layout_dir)?,
@@ -611,22 +632,46 @@ fn restore_recovered_layout_if_needed(
     Ok(())
 }
 
-fn sync_remote_dir_down(
-    client: &SandboxClient,
-    sandbox_id: &str,
-    remote_dir: &str,
+fn download_snapshot(
     local_dir: &Path,
     document: KiCadDocument,
-) -> Result<()> {
+    files: &BTreeSet<PathBuf>,
+    read: impl Fn(&Path) -> Result<Vec<u8>> + Sync,
+) -> Result<Snapshot> {
     fs::create_dir_all(local_dir)?;
-    let files = remote_sync_files(client, sandbox_id, remote_dir, document)?;
-    files.par_iter().try_for_each(|relative| -> Result<()> {
-        let bytes = client.read_file(sandbox_id, &remote_sync_path(remote_dir, relative))?;
-        let local_path = local_dir.join(relative);
-        fs::create_dir_all(local_path.parent().context("Sync file has no parent")?)?;
-        fs::write(&local_path, bytes)
-            .with_context(|| format!("Failed to write {}", local_path.display()))
-    })
+    let snapshot = files
+        .par_iter()
+        .map(|relative| -> Result<_> {
+            let local_path = local_dir.join(relative);
+            let entry = if is_footprint_library(relative, document) {
+                fs::create_dir_all(&local_path)?;
+                SyncEntry::Library
+            } else {
+                fs::create_dir_all(local_path.parent().context("Sync file has no parent")?)?;
+                let bytes = read(relative)?;
+                fs::File::create_new(&local_path)
+                    .with_context(|| {
+                        format!("Cannot create distinct cache file {}", local_path.display())
+                    })?
+                    .write_all(&bytes)?;
+                SyncEntry::file(&bytes)
+            };
+            Ok((relative.clone(), entry))
+        })
+        .collect::<Result<_>>()?;
+    // Distinct directory spellings can merge even when their filenames differ.
+    ensure!(
+        &local_sync_files(local_dir, document)? == files,
+        "The cache filesystem cannot represent all sandbox path spellings distinctly"
+    );
+    Ok(snapshot)
+}
+
+fn is_footprint_library(path: &Path, document: KiCadDocument) -> bool {
+    document != KiCadDocument::Board
+        && path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("pretty"))
 }
 
 // Project and schematic sync stay inside the selected directory and mirror
@@ -663,7 +708,12 @@ fn remote_sync_files(
                 continue;
             }
             match entry.kind.as_str() {
-                "directory" if recursive => pending.push(relative),
+                "directory" if recursive => {
+                    if is_footprint_library(&relative, document) {
+                        files.insert(relative.clone());
+                    }
+                    pending.push(relative);
+                }
                 "file" if sync_file_name(&entry.name, document) => {
                     files.insert(relative);
                 }
@@ -710,7 +760,9 @@ fn local_sync_files(root: &Path, document: KiCadDocument) -> Result<BTreeSet<Pat
             "Cannot sync non-regular local entry: {}",
             entry.path().display()
         );
-        if kind.is_file() && sync_file_name(name, document) {
+        if (kind.is_file() && sync_file_name(name, document))
+            || (kind.is_dir() && is_footprint_library(relative, document))
+        {
             files.insert(relative.to_path_buf());
         }
     }
@@ -766,10 +818,27 @@ fn sync_layout_up(
     client: &SandboxClient,
     uri: &SandboxFileUri,
     local: &LocalLayout,
+    session: &mut SyncSession,
 ) -> Result<SyncStats> {
     let files = local_sync_files(&local.local_layout_dir, local.document)?;
-    // Finish both inventories before any mutation: traversal failures must not
-    // turn a partial listing into deletions, or write through remote symlinks.
+    let snapshot: Snapshot = files
+        .par_iter()
+        .map(|path| -> Result<_> {
+            let entry = SyncEntry::read(path, local.document, || {
+                Ok(fs::read(local.local_layout_dir.join(path))?)
+            })?;
+            Ok((path.clone(), entry))
+        })
+        .collect::<Result<_>>()?;
+    let baseline = session.manifest.baseline.as_ref();
+    if baseline == Some(&snapshot) {
+        return Ok(SyncStats::default());
+    }
+    ensure!(
+        baseline.is_some() || local.document != KiCadDocument::Project,
+        "No baseline for this project backup; reconcile {} manually",
+        local.local_layout_dir.display()
+    );
     let remote_files = remote_sync_files(
         client,
         &uri.sandbox_id,
@@ -777,30 +846,84 @@ fn sync_layout_up(
         local.document,
     )?;
 
-    files.par_iter().try_for_each(|relative| -> Result<()> {
-        let local_path = local.local_layout_dir.join(relative);
-        let bytes = fs::read(&local_path).with_context(|| {
-            format!("Failed to read local layout file {}", local_path.display())
-        })?;
-        client.write_file(
-            &uri.sandbox_id,
-            &remote_sync_path(&local.remote_layout_dir, relative),
-            &bytes,
-        )
+    // Older board/sheet backups predate baselines: retain their explicit full restore.
+    let previous: BTreeSet<_> = baseline
+        .map(|base| base.keys().cloned().collect())
+        .unwrap_or_else(|| remote_files.clone());
+    let mut writes = Vec::new();
+    let mut removals = Vec::new();
+    for path in files.union(&previous) {
+        let next = snapshot.get(path);
+        let remote = remote_sync_path(&local.remote_layout_dir, path);
+        if let Some(base) = baseline {
+            let before = base.get(path);
+            if next == before {
+                continue;
+            }
+            let current = remote_files
+                .contains(path)
+                .then(|| {
+                    SyncEntry::read(path, local.document, || {
+                        client.read_file(&uri.sandbox_id, &remote)
+                    })
+                })
+                .transpose()?;
+            // A retry may find that this change already landed.
+            if current.as_ref() == next {
+                continue;
+            }
+            ensure!(
+                current.as_ref() == before,
+                "Sync conflict at {remote}: sandbox and local changes differ. Local files are preserved in {}",
+                local.local_layout_dir.display()
+            );
+        }
+        if next.is_some() {
+            writes.push(path);
+        } else {
+            removals.push(path);
+        }
+    }
+    writes.par_iter().try_for_each(|path| -> Result<()> {
+        let remote = remote_sync_path(&local.remote_layout_dir, path);
+        if let SyncEntry::File(_) = &snapshot[*path] {
+            let bytes = fs::read(local.local_layout_dir.join(path))?;
+            ensure!(
+                SyncEntry::file(&bytes) == snapshot[*path],
+                "File changed during sync: {remote}"
+            );
+            client.write_file(&uri.sandbox_id, &remote, &bytes)
+        } else {
+            client.exec_sync_success(
+                &uri.sandbox_id,
+                ExecSyncRequest::command(format!("mkdir -p -- {}", shell_quote(&remote))),
+            )?;
+            Ok(())
+        }
     })?;
-
-    let stale_remote: Vec<_> = remote_files.difference(&files).collect();
-
-    stale_remote.par_iter().try_for_each(|relative| {
-        client.remove(
-            &uri.sandbox_id,
-            &remote_sync_path(&local.remote_layout_dir, relative),
-        )
-    })?;
-
+    // Children first. rmdir leaves libraries with untracked contents alone.
+    for path in removals.iter().rev() {
+        let remote = remote_sync_path(&local.remote_layout_dir, path);
+        if is_footprint_library(path, local.document) {
+            client.exec_sync_success(
+                &uri.sandbox_id,
+                ExecSyncRequest::command(format!(
+                    "rmdir --ignore-fail-on-non-empty -- {}",
+                    shell_quote(&remote)
+                )),
+            )?;
+        } else {
+            client.remove(&uri.sandbox_id, &remote)?;
+        }
+    }
+    let previous = session.manifest.baseline.replace(snapshot);
+    if let Err(err) = session.save() {
+        session.manifest.baseline = previous;
+        return Err(err);
+    }
     Ok(SyncStats {
-        uploaded: files.len(),
-        removed: stale_remote.len(),
+        uploaded: writes.len(),
+        removed: removals.len(),
     })
 }
 
@@ -808,9 +931,10 @@ fn sync_layout_up_with_retry(
     client: &SandboxClient,
     uri: &SandboxFileUri,
     local: &LocalLayout,
+    session: &mut SyncSession,
 ) -> Result<SyncStats> {
     for attempt in 1..=SYNC_RETRY_ATTEMPTS {
-        match sync_layout_up(client, uri, local) {
+        match sync_layout_up(client, uri, local, session) {
             Ok(stats) => return Ok(stats),
             Err(err) if attempt < SYNC_RETRY_ATTEMPTS => {
                 log::warn!(
@@ -854,16 +978,18 @@ impl SyncSession {
         remote_layout_dir: &str,
         local_layout_dir: PathBuf,
         layout_file: PathBuf,
+        baseline: Snapshot,
     ) -> Result<Self> {
         let now = Utc::now();
         let mut session = Self {
             manifest_path: local_layout_dir.join(SESSION_MANIFEST),
             manifest: SyncSessionManifest {
                 version: 1,
-                uri: sandbox_uri_string(uri),
+                uri: uri.to_read_uri_string(),
                 remote_layout_dir: remote_layout_dir.to_string(),
                 local_layout_dir,
                 layout_file,
+                baseline: Some(baseline),
                 state: SyncSessionState::Active,
                 stop_reason: None,
                 editor_pid: None,
@@ -922,7 +1048,8 @@ impl SyncSession {
     fn save(&mut self) -> Result<()> {
         let bytes = serde_json::to_vec_pretty(&self.manifest)
             .context("Failed to encode local sync session manifest")?;
-        fs::write(&self.manifest_path, bytes)
+        AtomicFile::new(&self.manifest_path, OverwriteBehavior::AllowOverwrite)
+            .write(|file| file.write_all(&bytes))
             .with_context(|| format!("Failed to write {}", self.manifest_path.display()))
     }
 }
@@ -1280,10 +1407,6 @@ fn remote_relative_path(remote_base: &str, remote_path: &str) -> Result<PathBuf>
     Ok(relative.to_path_buf())
 }
 
-fn sandbox_uri_string(uri: &SandboxFileUri) -> String {
-    uri.to_read_uri_string()
-}
-
 fn sanitize_path_component(value: &str) -> String {
     let sanitized: String = value
         .chars()
@@ -1310,7 +1433,7 @@ fn should_skip_sync_path(path: &Path) -> bool {
 
 fn should_skip_sync_name(name: &str) -> bool {
     name == ".DS_Store"
-        || name == SESSION_MANIFEST
+        || name.eq_ignore_ascii_case(SESSION_MANIFEST)
         || name.ends_with('~')
         // KiCad layout logs are disposable, and prod rejects raw GETs for *.log paths.
         || name.ends_with(".log")
@@ -1348,7 +1471,8 @@ mod tests {
             "diode://api.diode.computer/sandboxes/test/fs/read?path=/layout.kicad_pcb",
         )
         .unwrap();
-        let mut session = SyncSession::create(&uri, "/", local_layout_dir, layout_file).unwrap();
+        let mut session =
+            SyncSession::create(&uri, "/", local_layout_dir, layout_file, Snapshot::new()).unwrap();
         session.manifest.state = state;
         session.manifest.editor_pid = editor_pid;
         session.manifest.prompt_seen = prompt_seen;
@@ -1465,6 +1589,35 @@ mod tests {
                 .manifest
                 .prompt_seen
         );
+    }
+
+    #[test]
+    fn download_preserves_distinct_paths_or_rejects_the_project() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("Probe"), "").unwrap();
+        let case_sensitive = !root.path().join("probe").exists();
+        for (i, paths) in [
+            ["lib/Power.kicad_sym", "lib/power.kicad_sym"],
+            ["Lib/a.kicad_sym", "lib/b.kicad_sym"],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let cache = root.path().join(i.to_string());
+            let files: BTreeSet<_> = paths.into_iter().map(PathBuf::from).collect();
+            let result = download_snapshot(&cache, KiCadDocument::Project, &files, |path| {
+                Ok(path.to_string_lossy().as_bytes().to_vec())
+            });
+            assert_eq!(result.is_ok(), case_sensitive);
+            if case_sensitive {
+                for path in files {
+                    assert_eq!(
+                        fs::read_to_string(cache.join(&path)).unwrap(),
+                        path.to_string_lossy()
+                    );
+                }
+            }
+        }
     }
 
     #[test]

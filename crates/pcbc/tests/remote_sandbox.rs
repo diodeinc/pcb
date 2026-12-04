@@ -26,6 +26,7 @@ const DIRECTORIES: &[(&str, &[&str])] = &[
             "main.kicad_pro",
             "notes.txt",
             "sheets/",
+            "Parts.pretty/",
             "main-backups/",
         ],
     ),
@@ -39,6 +40,7 @@ const DIRECTORIES: &[(&str, &[&str])] = &[
         ],
     ),
     ("sheets/analog/", &["power.kicad_sch", "local.kicad_sym"]),
+    ("Parts.pretty/", &[]),
     ("main-backups/", &["old.kicad_sch"]),
 ];
 
@@ -126,7 +128,6 @@ fn project_syncs_board_and_nested_sheets_and_resumes_the_manager() {
                 "board.kicad_pcb",
                 "main.kicad_sch",
                 "sheets/analog/power.kicad_sch",
-                "sheets/analog/local.kicad_sym",
                 "new sheets/new.kicad_sch",
             ],
             removed: &["sheets/obsolete.kicad_sch"],
@@ -198,6 +199,28 @@ fn run_open_sync(case: &OpenCase, interrupt: bool) {
         then.status(503);
     });
     let mut downloads = Vec::new();
+    let resumed = Arc::new(AtomicBool::new(false));
+    // A second editor saved the board and a new footprint while the lease was free.
+    let mut conflicting_board = server.mock(|when, then| {
+        let resumed = resumed.clone();
+        when.method(GET)
+            .path("/sandbox/fs/read")
+            .query_param("path", "/layout/board.kicad_pcb")
+            .is_true(move |_| resumed.load(Ordering::SeqCst));
+        then.status(200).body("new routing");
+    });
+    server.mock(|when, then| {
+        let resumed = resumed.clone();
+        when.method(GET).path("/sandbox/fs/read").query_param("path", "/layout/Parts.pretty")
+            .is_true(move |_| resumed.load(Ordering::SeqCst));
+        then.status(200).json_body(json!({"path":"/layout/Parts.pretty","entries":[{"name":"new.kicad_mod","path":"/layout/Parts.pretty/new.kicad_mod","type":"file","mode":"0644"}]}));
+    });
+    let new_library = server.mock(|when, then| {
+        when.method(POST)
+            .path("/sandbox/exec")
+            .body_includes("mkdir -p -- '/layout/New.pretty'");
+        then.status(201).header("location", "/exec/done");
+    });
     for (dir, names) in DIRECTORIES {
         let path = format!("/layout/{dir}").trim_end_matches('/').to_string();
         server.mock(|when, then| {
@@ -250,6 +273,13 @@ fn run_open_sync(case: &OpenCase, interrupt: bool) {
             })
         })
         .collect();
+    let final_save = server.mock(|when, then| {
+        when.method(PUT)
+            .path("/sandbox/fs/write")
+            .query_param("path", "/layout/last.kicad_sch")
+            .body("saved on close");
+        then.status(200).json_body(json!({}));
+    });
     let release = server.mock(|when, then| {
         when.method(POST)
             .path("/sandbox/exec")
@@ -285,7 +315,7 @@ printf 'launch\n' >> "$SYNC_TEST_ROOT/launches"
 printf '%s' "$1" > "$SYNC_TEST_ROOT/opened.tmp"
 mv "$SYNC_TEST_ROOT/opened.tmp" "$SYNC_TEST_ROOT/opened"
 for i in $(seq 1 600); do
-    if [ -f "$SYNC_TEST_ROOT/close" ]; then exit 0; fi
+    if [ -f "$SYNC_TEST_ROOT/close" ]; then printf 'saved on close' > "$(dirname "$1")/last.kicad_sch"; exit 0; fi
     if [ -f "$SYNC_TEST_ROOT/interrupt" ] && [ ! -f "$SYNC_TEST_ROOT/interrupted" ]; then
         kill -INT "$PPID"
         touch "$SYNC_TEST_ROOT/interrupted"
@@ -337,6 +367,14 @@ exit 1
     }
 
     maintenance.store(interrupt, Ordering::SeqCst);
+    let project = case.editor == "KICAD_MANAGER";
+    assert_eq!(
+        local.join("Parts.pretty").is_dir(),
+        case.editor != "KICAD_PCBNEW"
+    );
+    if project {
+        fs::create_dir(local.join("New.pretty")).unwrap();
+    }
     // Perform KiCad-style atomic saves while the scripted editor stays open.
     for name in case.saved {
         let path = local.join(name);
@@ -372,6 +410,32 @@ exit 1
             );
         }
         maintenance.store(false, Ordering::SeqCst);
+        if case.editor == "KICAD_PCBNEW" {
+            // An interrupted layout from a released CLI has no baseline.
+            let path = local.join(".pcb-sync-session.json");
+            let mut manifest: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            manifest.as_object_mut().unwrap().remove("baseline");
+            fs::write(path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        }
+        if project {
+            resumed.store(true, Ordering::SeqCst);
+            let conflict = command.run().unwrap();
+            assert!(!conflict.status.success());
+            assert!(
+                String::from_utf8_lossy(&conflict.stderr)
+                    .contains("Sync conflict at /layout/board.kicad_pcb")
+            );
+            assert_eq!(
+                fs::read_to_string(local.join("board.kicad_pcb")).unwrap(),
+                "edited board.kicad_pcb"
+            );
+            for upload in &uploads {
+                upload.assert_calls(0);
+            }
+            // Explicitly resolve the board conflict; the remote-only footprint remains.
+            conflicting_board.delete();
+        }
         child = command.start().unwrap();
     }
     wait_for("live sync and heartbeat", || {
@@ -401,49 +465,45 @@ exit 1
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(session_state(local), "complete");
+    final_save.assert_calls(1);
     for mock in uploads.iter().chain(&removals) {
-        assert!(mock.calls() >= 2, "expected live and final sync");
+        mock.assert_calls(1);
     }
-    acquire.assert_calls(1 + usize::from(interrupt));
-    release.assert_calls(1);
-    mint.assert_calls(1 + usize::from(interrupt));
+    if project {
+        assert!(new_library.calls() > 0);
+    }
+    let sessions = 1 + usize::from(interrupt) + usize::from(project);
+    acquire.assert_calls(sessions);
+    release.assert_calls(1 + usize::from(project));
+    mint.assert_calls(sessions);
 }
 
 #[test]
-fn local_open_launches_the_selected_schematic_not_its_companion_project() {
+fn local_open_uses_the_selected_editor_even_with_a_companion_project() {
     let mut sandbox = Sandbox::new();
     let root = sandbox.root_path().to_owned();
-    let target = root.join("selected sheet.kicad_sch");
-    let project = target.with_extension("kicad_pro");
-    fs::write(&target, "schematic").unwrap();
-    fs::write(&project, "{}").unwrap();
-    let editor = root.join("eeschema");
-    write_script(
-        &editor,
-        "#!/bin/sh\n[ \"$#\" -eq 1 ] || exit 1\nprintf '%s' \"$1\" > \"$SYNC_TEST_ROOT/opened\"\n",
-    );
-    sandbox
-        .env("KICAD_EESCHEMA", editor.to_string_lossy())
-        .env("KICAD_PCBNEW", "/nonexistent/pcbnew")
-        .env("SYNC_TEST_ROOT", root.to_string_lossy());
-    sandbox
-        .run("pcbc", ["open", target.to_str().unwrap()])
-        .run()
-        .unwrap();
-    wait_for("local editor", || root.join("opened").exists());
-    assert_eq!(
-        fs::read_to_string(root.join("opened")).unwrap(),
-        target.to_str().unwrap()
-    );
-    sandbox.env("KICAD_MANAGER", editor.to_string_lossy());
-    sandbox.env("KICAD_EESCHEMA", "/nonexistent/eeschema");
-    sandbox
-        .run("pcbc", ["open", project.to_str().unwrap()])
-        .run()
-        .unwrap();
-    wait_for("local project manager", || {
-        fs::read_to_string(root.join("opened")).is_ok_and(|path| path == project.to_str().unwrap())
-    });
+    for (ext, variable) in [
+        ("kicad_pro", "KICAD_MANAGER"),
+        ("kicad_sch", "KICAD_EESCHEMA"),
+        ("kicad_pcb", "KICAD_PCBNEW"),
+    ] {
+        let target = root.join("Main board").with_extension(ext);
+        let editor = root.join(variable);
+        write_script(
+            &editor,
+            "#!/bin/sh\n[ \"$#\" -eq 1 ] && printf '%s' \"$1\" > \"$0.opened\"\n",
+        );
+        sandbox.env(variable, editor.to_string_lossy());
+        fs::write(&target, "").unwrap();
+        sandbox
+            .run("pcbc", ["open", target.to_str().unwrap()])
+            .run()
+            .unwrap();
+        wait_for(variable, || {
+            fs::read_to_string(editor.with_extension("opened"))
+                .is_ok_and(|arg| arg == target.to_str().unwrap())
+        });
+    }
 }
 
 fn write_script(path: &Path, script: &str) {

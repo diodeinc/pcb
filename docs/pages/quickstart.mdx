@@ -110,12 +110,15 @@ through the CI secret store. PCB renews access tokens automatically.
   platform path.
 - Installers register `diode://` links for opening Resin designs in KiCad.
   A `.kicad_pro` opens the project manager: edit the board and schematic sheets
-  there and keep the manager open while editing. `pcb` mirrors saved KiCad
+  there and keep the manager open while editing. `pcb` syncs changes to KiCad
   sources, library tables, design rules and STEP/VRML models under the project
   directory back to the sandbox, including additions and deletions. Files
   referenced outside that directory are not downloaded. Closing the manager
   completes the final sync and releases the sandbox lock. Standalone board and
-  sheet targets still open their respective editors.
+  sheet targets still open their respective editors. If you resume after an
+  interruption and both copies of a file changed, `pcb` stops and prints the
+  local backup path. Close KiCad, open the sandbox version, and reconcile your
+  edits from the backup.
   If opening fails, check `~/.pcb/pcb-launcher.log` (Windows:
   `%USERPROFILE%\.pcb\pcb-launcher.log`). `./install.sh --local` registers the
   local toolchain; release installation or `pcb self update` restores `latest`.
