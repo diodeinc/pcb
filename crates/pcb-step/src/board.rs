@@ -8,14 +8,16 @@ use crate::Error;
 use crate::geom::{
     KICAD_MAX_ERROR, Vec2, Vec3, bezier_point, ccw_sweep, chord_count, circle_center, rotate_kicad,
 };
-use crate::sexpr::{Parser, unescape};
+use crate::sexpr::{Item, Parser, unescape};
 
 pub struct Board<'a> {
     pub(crate) version: u32,
     pub(crate) standalone_footprint: bool,
     pub(crate) thickness: f64,
     pub(crate) copper_layers: Vec<&'a str>,
+    pub(crate) copper_layer_roles: Vec<Option<&'a str>>,
     pub(crate) stackup: Option<Stackup>,
+    pub(crate) authored_stackup: Option<AuthoredStackup<'a>>,
     pub(crate) aux_origin: Vec2,
     pub(crate) grid_origin: Vec2,
     /// Board-wide via fill and cap defaults from `(setup ...)`.
@@ -111,6 +113,8 @@ pub(crate) struct Shape {
     pub(crate) width: f64,
     pub(crate) style: LineStyle,
     pub(crate) filled: bool,
+    /// Net id (`0` = no net) for copper-layer graphics; `0` otherwise.
+    pub(crate) net: u32,
     /// Drawn by a DNP footprint.
     pub(crate) dnp: bool,
 }
@@ -221,16 +225,54 @@ pub(crate) struct StackLayer {
     pub(crate) thickness: f64,
 }
 
+/// Full authored stackup metadata parsed from `(setup (stackup ...))`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AuthoredStackup<'a> {
+    pub(crate) layers: Vec<AuthoredStackupLayer<'a>>,
+    pub(crate) copper_finish: Option<Cow<'a, str>>,
+    pub(crate) dielectric_constraints: Option<bool>,
+    pub(crate) edge_connector: Option<Cow<'a, str>>,
+    pub(crate) castellated_pads: bool,
+    pub(crate) edge_plating: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AuthoredStackupLayer<'a> {
+    pub(crate) name: Cow<'a, str>,
+    pub(crate) sublayer_index: usize,
+    pub(crate) layer_type: Option<Cow<'a, str>>,
+    pub(crate) thickness: Option<f64>,
+    pub(crate) color: Option<Cow<'a, str>>,
+    pub(crate) material: Option<Cow<'a, str>>,
+    pub(crate) epsilon_r: Option<f64>,
+    pub(crate) loss_tangent: Option<f64>,
+}
+
+impl AuthoredStackupLayer<'_> {
+    fn has_no_props(&self) -> bool {
+        self.layer_type.is_none()
+            && self.thickness.is_none()
+            && self.color.is_none()
+            && self.material.is_none()
+            && self.epsilon_r.is_none()
+            && self.loss_tangent.is_none()
+    }
+}
+
 pub(crate) struct Footprint<'a> {
     pub(crate) reference: &'a str,
     pub(crate) lib_id: Cow<'a, str>,
     pub(crate) value: Cow<'a, str>,
     pub(crate) uuid: &'a str,
+    pub(crate) kicad_path: Option<Cow<'a, str>>,
+    pub(crate) description: Option<Cow<'a, str>>,
+    pub(crate) properties: Vec<(Cow<'a, str>, Cow<'a, str>)>,
     pub(crate) at: Vec2,
     pub(crate) rotation: f64,
     pub(crate) back: bool,
     pub(crate) dnp: bool,
     pub(crate) mount: Mount,
+    pub(crate) has_tht_pad: bool,
     pub(crate) exclude_from_bom: bool,
     pub(crate) exclude_from_pos: bool,
     pub(crate) board_only: bool,
@@ -573,6 +615,11 @@ impl<'a> Board<'a> {
             })
     }
 
+    /// Copper layer names from top (`F.Cu`) to bottom (`B.Cu`).
+    pub fn copper_layers(&self) -> &[&str] {
+        &self.copper_layers
+    }
+
     /// Parse a board; with `copper` false, pad copper, tracks and zone
     /// fills are skipped, which is a fifth of the parse time on large
     /// boards and all an export without copper needs; with `graphics`
@@ -586,7 +633,9 @@ impl<'a> Board<'a> {
             standalone_footprint: false,
             thickness: DEFAULT_THICKNESS,
             copper_layers: Vec::new(),
+            copper_layer_roles: Vec::new(),
             stackup: None,
+            authored_stackup: None,
             aux_origin: Vec2::ZERO,
             grid_origin: Vec2::ZERO,
             fill_vias: false,
@@ -630,6 +679,7 @@ impl<'a> Board<'a> {
             Some(root @ ("footprint" | "module")) => {
                 board.standalone_footprint = true;
                 board.copper_layers = vec!["F.Cu", "B.Cu"];
+                board.copper_layer_roles = vec![Some("signal"), Some("signal")];
                 scratch.legacy = root == "module";
                 board.parse_footprint(&mut p, &mut scratch)?;
                 if !p.at_end() {
@@ -672,7 +722,7 @@ impl<'a> Board<'a> {
                 _ => {
                     let mut shapes = (graphics || copper)
                         .then_some((&mut board.shapes, &mut board.shape_points));
-                    parse_graphic(
+                    if let Some(net) = parse_graphic(
                         &mut p,
                         name,
                         "gr_",
@@ -680,7 +730,11 @@ impl<'a> Board<'a> {
                         &board.copper_layers,
                         &mut board.edges,
                         &mut shapes,
-                    )?
+                    )? && copper
+                    {
+                        let id = board.net_id(board.net_name(net));
+                        board.shapes.last_mut().unwrap().net = id;
+                    }
                 }
             }
         }
@@ -726,7 +780,9 @@ impl<'a> Board<'a> {
             if let Some(layer) = p.atom()?
                 && layer.ends_with(".Cu")
             {
+                let role = p.atom()?;
                 self.copper_layers.push(layer);
+                self.copper_layer_roles.push(role);
             }
             p.skip()?;
         }
@@ -799,60 +855,125 @@ impl<'a> Board<'a> {
             core_color: None,
             finish_color: None,
         };
+        let mut authored = AuthoredStackup::default();
         while let Some(name) = p.open()? {
-            if name == "copper_finish" {
-                stackup.finish_color = p.atom()?.and_then(finish_color);
-                p.skip()?;
-                continue;
-            }
-            if name != "layer" {
-                p.skip()?;
-                continue;
-            }
-            let layer_name = p.atom()?.unwrap_or("");
-            let mut kind = "";
-            let mut thickness = 0.0;
-            let mut color = None;
-            while let Some(field) = p.open()? {
-                match field {
-                    "type" => kind = p.atom()?.unwrap_or(""),
-                    "thickness" => thickness += p.f64("stackup thickness")?,
-                    "color" => color = p.atom()?,
-                    _ => {}
+            match name {
+                "copper_finish" => {
+                    let finish = p.atom()?.map(unescape);
+                    stackup.finish_color = finish.as_deref().and_then(finish_color);
+                    authored.copper_finish = finish;
+                    p.skip()?;
                 }
-                p.skip()?;
-            }
-            match kind {
-                "copper" => stackup.layers.push(StackLayer {
-                    copper: true,
-                    thickness,
-                }),
-                "core" | "prepreg" => {
-                    stackup.layers.push(StackLayer {
-                        copper: false,
-                        thickness,
-                    });
-                    if kind == "core"
-                        && let Some(c) = color.and_then(mask_color)
+                "dielectric_constraints" => {
+                    authored.dielectric_constraints = parse_yes_no(p.atom()?);
+                    p.skip()?;
+                }
+                "edge_connector" => {
+                    authored.edge_connector = p.atom()?.map(unescape);
+                    p.skip()?;
+                }
+                "castellated_pads" => {
+                    authored.castellated_pads = parse_yes_no(p.atom()?).unwrap_or(true);
+                    p.skip()?;
+                }
+                "edge_plating" => {
+                    authored.edge_plating = parse_yes_no(p.atom()?).unwrap_or(true);
+                    p.skip()?;
+                }
+                "layer" => {
+                    let Some(first) = p.atom()? else {
+                        p.skip()?;
+                        continue;
+                    };
+                    let layer_name = if first == "dielectric" {
+                        match p.atom()? {
+                            Some(num) => Cow::Owned(format!("dielectric {num}")),
+                            None => Cow::Borrowed(first),
+                        }
+                    } else {
+                        unescape(first)
+                    };
+                    let is_dielectric = is_dielectric_name(&layer_name);
+                    let new_sublayer = |sublayer_index| AuthoredStackupLayer {
+                        name: layer_name.clone(),
+                        sublayer_index,
+                        ..Default::default()
+                    };
+                    let mut sublayers = vec![new_sublayer(0)];
+                    while let Some(item) = p.next_item()? {
+                        match item {
+                            Item::Atom("addsublayer") if is_dielectric => {
+                                sublayers.push(new_sublayer(sublayers.len()));
+                            }
+                            Item::Atom(_) => {}
+                            Item::Open("addsublayer") if is_dielectric => {
+                                p.skip()?;
+                                sublayers.push(new_sublayer(sublayers.len()));
+                            }
+                            Item::Open(field) => {
+                                let cur = sublayers.last_mut().unwrap();
+                                match field {
+                                    "type" => cur.layer_type = p.atom()?.map(unescape),
+                                    "thickness" => {
+                                        cur.thickness = Some(p.f64("stackup thickness")?)
+                                    }
+                                    "color" => cur.color = p.atom()?.map(unescape),
+                                    "material" => cur.material = p.atom()?.map(unescape),
+                                    "epsilon_r" => {
+                                        cur.epsilon_r = Some(p.f64("stackup epsilon_r")?)
+                                    }
+                                    "loss_tangent" => {
+                                        cur.loss_tangent = Some(p.f64("stackup loss_tangent")?)
+                                    }
+                                    _ => {}
+                                }
+                                p.skip()?;
+                            }
+                        }
+                    }
+                    while sublayers.len() > 1
+                        && sublayers
+                            .last()
+                            .is_some_and(AuthoredStackupLayer::has_no_props)
                     {
-                        stackup.core_color = Some(c);
+                        sublayers.pop();
+                    }
+                    for sub in sublayers {
+                        let layer_type = sub.layer_type.as_deref().unwrap_or("");
+                        if layer_type == "copper" {
+                            stackup.layers.push(StackLayer {
+                                copper: true,
+                                thickness: sub.thickness.unwrap_or(0.0),
+                            });
+                        } else if matches!(layer_type, "core" | "prepreg") || is_dielectric {
+                            stackup.layers.push(StackLayer {
+                                copper: false,
+                                thickness: sub.thickness.unwrap_or(0.0),
+                            });
+                            if layer_type == "core"
+                                && let Some(c) = sub.color.as_deref().and_then(mask_color)
+                            {
+                                stackup.core_color = Some(c);
+                            }
+                        } else if let Some(slot) = match layer_name.as_ref() {
+                            "F.Mask" => Some(&mut stackup.front_mask_color),
+                            "B.Mask" => Some(&mut stackup.back_mask_color),
+                            "F.SilkS" => Some(&mut stackup.front_silk_color),
+                            "B.SilkS" => Some(&mut stackup.back_silk_color),
+                            _ => None,
+                        } {
+                            *slot = sub.color.as_deref().and_then(mask_color);
+                        }
+                        authored.layers.push(sub);
                     }
                 }
-                _ => {
-                    let slot = match layer_name {
-                        "F.Mask" => &mut stackup.front_mask_color,
-                        "B.Mask" => &mut stackup.back_mask_color,
-                        "F.SilkS" => &mut stackup.front_silk_color,
-                        "B.SilkS" => &mut stackup.back_silk_color,
-                        _ => continue,
-                    };
-                    *slot = color.and_then(mask_color);
-                }
+                _ => p.skip()?,
             }
         }
         if stackup.layers.iter().any(|l| l.copper) {
             self.stackup = Some(stackup);
         }
+        self.authored_stackup = Some(authored);
         Ok(())
     }
 
@@ -867,11 +988,15 @@ impl<'a> Board<'a> {
             lib_id,
             value: Cow::Borrowed(""),
             uuid: "",
+            kicad_path: None,
+            description: None,
+            properties: Vec::new(),
             at: Vec2::ZERO,
             rotation: 0.0,
             back: false,
             dnp: false,
             mount: Mount::Unspecified,
+            has_tht_pad: false,
             exclude_from_bom: false,
             exclude_from_pos: false,
             board_only: false,
@@ -910,6 +1035,14 @@ impl<'a> Board<'a> {
                     fp.uuid = p.atom()?.unwrap_or("");
                     p.skip()?;
                 }
+                "descr" => {
+                    fp.description = p.atom()?.filter(|s| !s.is_empty()).map(unescape);
+                    p.skip()?;
+                }
+                "path" => {
+                    fp.kicad_path = p.atom()?.filter(|s| !s.is_empty()).map(unescape);
+                    p.skip()?;
+                }
                 "attr" => {
                     while let Some(a) = p.atom()? {
                         match a {
@@ -935,7 +1068,8 @@ impl<'a> Board<'a> {
                     match key {
                         Some("Reference") => fp.reference = value,
                         Some("Value") => scratch.value = unescape(value),
-                        _ => {}
+                        Some(k) => fp.properties.push((unescape(k), unescape(value))),
+                        None => {}
                     }
                     if scratch.graphics {
                         scratch.texts.extend(parse_text(p, value, true)?);
@@ -1001,8 +1135,22 @@ impl<'a> Board<'a> {
                     {
                         fp.nets.push(net);
                     }
+                    let last_bit = 1u64 << self.copper_layers.len().saturating_sub(1).min(63);
                     for pad in &pads {
-                        grow_extent(&mut fp.extent, pad, fp.rotation);
+                        grow_extent(
+                            &mut fp.extent,
+                            pad,
+                            fp.rotation,
+                            &self.primitives,
+                            &self.primitive_points,
+                        );
+                        if pad.kind == PadKind::ThroughHole
+                            || (self.copper_layers.len() > 1
+                                && pad.layers & 1 != 0
+                                && pad.layers & last_bit != 0)
+                        {
+                            fp.has_tht_pad = true;
+                        }
                     }
                     // Pads are copper, and also what opens the mask.
                     if scratch.copper || scratch.graphics {
@@ -1020,7 +1168,7 @@ impl<'a> Board<'a> {
                 _ => {
                     let mut shapes = (scratch.graphics || scratch.copper)
                         .then_some((&mut scratch.shapes, &mut scratch.shape_points));
-                    parse_graphic(
+                    if let Some(net) = parse_graphic(
                         p,
                         name,
                         "fp_",
@@ -1028,7 +1176,11 @@ impl<'a> Board<'a> {
                         &self.copper_layers,
                         &mut scratch.edges,
                         &mut shapes,
-                    )?
+                    )? && scratch.copper
+                    {
+                        let id = self.net_id(self.net_name(net));
+                        scratch.shapes.last_mut().unwrap().net = id;
+                    }
                 }
             }
         }
@@ -1493,6 +1645,13 @@ pub(crate) fn linear_to_srgb(v: f64) -> f64 {
     } else {
         1.055 * v.powf(1.0 / 2.4) - 0.055
     }
+}
+
+pub(crate) fn is_dielectric_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("dielectric")
+        || name
+            .get(..11)
+            .is_some_and(|p| p.eq_ignore_ascii_case("dielectric "))
 }
 
 const ENIG_COLOR: [f64; 3] = [178.0 / 255.0, 156.0 / 255.0, 0.0];
@@ -2092,24 +2251,109 @@ fn parse_machining(
     }
 }
 
-fn grow_extent(extent: &mut Option<(Vec2, Vec2)>, pad: &Pad, footprint_rotation: f64) {
-    let relative = (pad.rotation - footprint_rotation).to_radians();
+fn grow_extent(
+    extent: &mut Option<(Vec2, Vec2)>,
+    pad: &Pad,
+    footprint_rotation: f64,
+    primitives: &[Primitive],
+    primitive_points: &[Vec2],
+) {
+    let relative_deg = pad.rotation - footprint_rotation;
+    let (sin, cos) = relative_deg.to_radians().sin_cos();
     let half = pad.size * 0.5;
-    let (sin, cos) = relative.sin_cos();
-    let hx = (half.x * cos).abs() + (half.y * sin).abs();
-    let hy = (half.x * sin).abs() + (half.y * cos).abs();
-    let center = pad.at + rotate_kicad(pad.offset, relative.to_degrees());
-    let (lo, hi) = (
-        Vec2::new(center.x - hx, center.y - hy),
-        Vec2::new(center.x + hx, center.y + hy),
-    );
-    *extent = Some(match *extent {
-        None => (lo, hi),
-        Some((a, b)) => (
-            Vec2::new(a.x.min(lo.x), a.y.min(lo.y)),
-            Vec2::new(b.x.max(hi.x), b.y.max(hi.y)),
+    let to_fp = |local: Vec2| pad.at + rotate_kicad(local + pad.offset, relative_deg);
+    let mut grow = |p: Vec2, pad_half: Vec2| {
+        let (lo, hi) = (p - pad_half, p + pad_half);
+        *extent = Some(match *extent {
+            None => (lo, hi),
+            Some((a, b)) => (a.min(lo), b.max(hi)),
+        });
+    };
+    grow(
+        to_fp(Vec2::ZERO),
+        Vec2::new(
+            (half.x * cos).abs() + (half.y * sin).abs(),
+            (half.x * sin).abs() + (half.y * cos).abs(),
         ),
-    });
+    );
+    if let PadShape::Trapezoid { delta } = pad.shape {
+        let (dx, dy) = (delta.x * 0.5, delta.y * 0.5);
+        for c in [
+            Vec2::new(-half.x - dy, half.y + dx),
+            Vec2::new(half.x + dy, half.y - dx),
+            Vec2::new(half.x - dy, -half.y + dx),
+            Vec2::new(-half.x + dy, -half.y - dx),
+        ] {
+            grow(to_fp(c), Vec2::ZERO);
+        }
+    }
+    for primitive in &primitives[pad.primitives.start as usize..pad.primitives.end as usize] {
+        match *primitive {
+            Primitive::Line { a, b, width } => {
+                let r = Vec2::splat(width.max(0.0) * 0.5);
+                grow(to_fp(a), r);
+                grow(to_fp(b), r);
+            }
+            Primitive::Arc { a, mid, b, width } => {
+                let r = Vec2::splat(width.max(0.0) * 0.5);
+                let (fa, fm, fb) = (to_fp(a), to_fp(mid), to_fp(b));
+                for pt in [fa, fm, fb] {
+                    grow(pt, r);
+                }
+                if let Some(c) = circle_center(fa, fm, fb) {
+                    let rad = fa.distance(c);
+                    let angle = |p: Vec2| (p.y - c.y).atan2(p.x - c.x);
+                    let (a0, am, a1) = (angle(fa), angle(fm), angle(fb));
+                    let ccw = ccw_sweep(a0, a1);
+                    let (start, sweep) = if ccw_sweep(a0, am) <= ccw {
+                        (a0, ccw)
+                    } else {
+                        (a1, ccw_sweep(a1, a0))
+                    };
+                    for (theta, dir) in [
+                        (0.0, Vec2::X),
+                        (std::f64::consts::FRAC_PI_2, Vec2::Y),
+                        (std::f64::consts::PI, Vec2::NEG_X),
+                        (3.0 * std::f64::consts::FRAC_PI_2, Vec2::NEG_Y),
+                    ] {
+                        if ccw_sweep(start, theta) <= sweep {
+                            grow(c + dir * rad, r);
+                        }
+                    }
+                }
+            }
+            Primitive::Circle {
+                center,
+                radius,
+                width,
+                ..
+            } => grow(
+                to_fp(center),
+                Vec2::splat(radius.abs() + width.max(0.0) * 0.5),
+            ),
+            Primitive::Rect { a, b, width, .. } => {
+                let r = Vec2::splat(width.max(0.0) * 0.5);
+                for c in [a, Vec2::new(b.x, a.y), b, Vec2::new(a.x, b.y)] {
+                    grow(to_fp(c), r);
+                }
+            }
+            Primitive::Poly { points, width, .. } => {
+                let r = Vec2::splat(width.max(0.0) * 0.5);
+                for &p in &primitive_points[points.0 as usize..points.1 as usize] {
+                    grow(to_fp(p), r);
+                }
+            }
+            Primitive::Curve { control, width } => {
+                let r = Vec2::splat(width.max(0.0) * 0.5);
+                for i in 0..=BEZIER_SEGMENTS {
+                    grow(
+                        to_fp(bezier_point(control, i as f64 / BEZIER_SEGMENTS as f64)),
+                        r,
+                    );
+                }
+            }
+        }
+    }
 }
 
 fn parse_model<'a>(p: &mut Parser<'a>) -> Result<Option<ModelRef<'a>>, Error> {
@@ -2154,9 +2398,9 @@ fn parse_model<'a>(p: &mut Parser<'a>) -> Result<Option<ModelRef<'a>>, Error> {
 
 /// One graphic item, appended to `out` as line and arc edges if it lies on
 /// `Edge.Cuts`. `prefix` is `gr_` for board items and `fp_` for footprint
-/// items.
-/// A `gr_*` or `fp_*` graphic: on `Edge.Cuts` it joins `out`; on a
-/// silkscreen or mask layer it joins `shapes` when those are wanted.
+/// items. On silkscreen, mask, paste, or copper layers it joins `shapes` when
+/// those are wanted. Returns the raw `(net ...)` atoms when a copper-layer
+/// shape was appended so the caller can resolve its net id.
 fn parse_graphic<'a>(
     p: &mut Parser<'a>,
     name: &str,
@@ -2165,13 +2409,17 @@ fn parse_graphic<'a>(
     copper_layers: &[&str],
     out: &mut Vec<RawEdge>,
     shapes: &mut Option<(&mut Vec<Shape>, &mut Vec<Vec2>)>,
-) -> Result<(), Error> {
+) -> Result<Option<NetAtoms<'a>>, Error> {
     let Some(kind) = name.strip_prefix(prefix) else {
-        return p.skip();
+        p.skip()?;
+        return Ok(None);
     };
     match kind {
         "line" | "arc" | "circle" | "rect" | "poly" | "curve" => {}
-        _ => return p.skip(),
+        _ => {
+            p.skip()?;
+            return Ok(None);
+        }
     }
     let mut start = Vec2::ZERO;
     let mut mid = None;
@@ -2184,6 +2432,7 @@ fn parse_graphic<'a>(
     let mut style = LineStyle::Solid;
     let mut filled = None;
     let mut radius = 0.0;
+    let mut net = (None, None);
     let mut pts: Vec<PolyPoint> = Vec::new();
     while let Some(field) = p.open()? {
         match field {
@@ -2198,6 +2447,7 @@ fn parse_graphic<'a>(
                 on_edge = layer == "Edge.Cuts";
                 tech = Tech::of_layer(layer, copper_layers);
             }
+            "net" => net = net_atoms(p)?,
             "width" => width = p.f64("width")?,
             "stroke" => {
                 (width, style) = parse_stroke(p)?;
@@ -2221,6 +2471,7 @@ fn parse_graphic<'a>(
     } else {
         Vec2::ZERO
     };
+    let mut copper_net = None;
     if let (Some(layer), Some((shapes, points))) = (tech, shapes.as_mut()) {
         let polygon = |points: &mut Vec<Vec2>, corners: &[Vec2], closed: bool| {
             let first = points.len() as u32;
@@ -2258,11 +2509,15 @@ fn parse_graphic<'a>(
             width,
             style,
             filled,
+            net: 0,
             dnp: false,
         });
+        if matches!(layer, Tech::Copper(_)) && (net.0.is_some() || net.1.is_some()) {
+            copper_net = Some(net);
+        }
     }
     if !on_edge {
-        return Ok(());
+        return Ok(copper_net);
     }
     match kind {
         "line" => out.push(RawEdge::Line { a: start, b: end }),
@@ -2287,7 +2542,7 @@ fn parse_graphic<'a>(
         }
         _ => push_polygon(&pts, out),
     }
-    Ok(())
+    Ok(copper_net)
 }
 
 /// The rest of a text item after its value: position, layer, effects.
@@ -2598,6 +2853,7 @@ fn parse_text_box<'a>(
             width,
             style: LineStyle::Solid,
             filled: false,
+            net: 0,
             dnp: false,
         });
     }

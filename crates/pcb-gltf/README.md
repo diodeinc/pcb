@@ -18,20 +18,25 @@ comes from `pcb-step`'s scene, and every STEP model is tessellated with
 
 ## What is written
 
-- **Board**: one mesh, with a primitive per scene layer: body, copper, pads,
-  vias, solder paste, silkscreen and solder mask in KiCad's colours, read as
-  sRGB as KiCad's VRML export reads them. The mask is translucent (17 %) and
-  the silkscreen and paste opaque, as in that export. Copper is trimmed to
-  the board outline, and vias that reach a surface are bored through the
-  body and the mask, as in that export. Exposed copper, pads included,
-  takes the colour of the stackup's copper finish (ENIG gold when none is named) and
-  is not metallic, so it does not render black without an environment map.
-  The board outline, cutouts and drills are chords within 0.005 mm, other
-  arcs within 0.01 mm, and curved walls carry the
-  exact normal of the arc or cylinder they lie on. Copper is flat, as in
-  KiCad's VRML export: its top and bottom faces without walls, less the
-  faces resting on the body and copper inside it. Every layer but the body
-  is flat, so it is written without normals and loaders shade it flat.
+- **Board**: one mesh, with a primitive per scene layer: body, copper
+  (one primitive per copper layer), pads (one primitive per copper layer plus
+  through-hole pad barrels), vias, solder paste, silkscreen and solder mask in
+  KiCad's colours, read as sRGB as KiCad's VRML export reads them. The mask is
+  translucent (17 %) and the silkscreen and paste opaque, as in that export.
+  Copper is trimmed to the board outline, and vias that reach a surface are
+  bored through the body and the mask, as in that export. Exposed copper, pads
+  included, takes the colour of the stackup's copper finish (ENIG gold when
+  none is named) and is not metallic, so it does not render black without an
+  environment map. The board outline, cutouts and drills are chords within
+  0.005 mm, other arcs within 0.01 mm, and curved walls carry the exact normal
+  of the arc or cylinder they lie on. Copper is flat, as in KiCad's VRML
+  export: its top and bottom faces without walls, less the faces resting on
+  the body (and inner copper unless `--include-inner-copper` is set). Every
+  layer but the body is flat, so it is written without normals and loaders
+  shade it flat. Every copper, pad and via vertex carries a per-vertex
+  `_NET_ID` attribute (`SCALAR`, `UNSIGNED_SHORT` up to 65 535 nets or
+  `UNSIGNED_INT` above, 4-byte strided for `EXT_meshopt_compression`), where
+  `0` is no net and `id ≥ 1` indexes `board.nets[id - 1]` in the manifest.
 - **Models**: one mesh per distinct model payload, with a primitive per
   material, drawn for every footprint that uses it with
   `EXT_mesh_gpu_instancing`; the node's `extras.references` lists the
@@ -134,15 +139,31 @@ solder mask when requested.
 
 ## Scene manifest
 
-The root node's `extras.pcb` holds a manifest, schema `pcb-scene/1`, in the
-scene's millimetres: each footprint's reference, uuid, library id, value,
-side, position, rotation, DNP, mount type, BOM and position-file
-exclusions, nets, whether it has a proxy, and its models' statuses with the
-`instance: {node, index}` that draws each; and the board's thickness,
-copper layers and their heights, and net names. Each model node's
-`extras.references` names the footprint of each instance, so a picked
-`instanceId` maps to a reference. Each board primitive's `extras` names its
-layer and side.
+The root node's `extras.pcb` holds a manifest, schema `pcb-scene/2`, in the
+scene's millimetres:
+
+- `board`: `thickness`, `copperLayers`, `copperZ`, `nets` (1-based for
+  `_NET_ID`: `0` = no net, `id ≥ 1` → `board.nets[id - 1]`),
+  `syntheticOutline`, `bounds` (`{minX, minY, maxX, maxY}`), and authored
+  `stackup` (`layers` with `name`, `sublayerIndex`, `kind`, `side`,
+  `layerType`, `thickness`, `color`, `material`, `epsilonR`, `lossTangent`,
+  `copperRole`, `dielectricForm`; plus `copperFinish`,
+  `dielectricConstraints`, `edgeConnector`, `castellatedPads`, `edgePlating`).
+- Scene bounds: `sceneBounds`, `sceneBoundsWithoutDnp`,
+  `sceneBoundsWithoutComponents`, plus `sceneZRange`,
+  `sceneZRangeWithoutDnp`, and `sceneZRangeWithoutComponents`.
+- `footprints`: each footprint's `reference`, `uuid`, `libId`, `value`,
+  `path`, `description`, custom KiCad `properties` (`[key, value]` pairs),
+  `side`, `at`, `rotation`, `dnp`, `mount`, `excludeFromBom`,
+  `excludeFromPosFiles`, `boardOnly`, `nets`, `proxy`, `componentBounds` (3D
+  AABB of placed model/proxy), `footprintBounds` (3D AABB of pads), and its
+  models' statuses with the `instance: {node, index}` that draws each.
+
+Each model node's `extras.references` names the footprint of each instance,
+so a picked `instanceId` maps to a reference. Each board primitive's `extras`
+names its `layer` and `side`; copper and non-barrel pad primitives also carry
+`copperLayer` and `copperLayerName`, and through-hole pad barrels carry
+`barrel: true`.
 
 ## Depth
 

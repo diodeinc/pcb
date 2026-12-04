@@ -236,6 +236,7 @@ fn step_primitives(
             let primitive = Primitive {
                 positions,
                 normals,
+                net_ids: Vec::new(),
                 indices,
             };
             (

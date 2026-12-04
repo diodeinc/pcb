@@ -292,11 +292,16 @@ ENDSEC;\nDATA;\n",
     scene.resolve(board, options, &outcomes);
     report.coverage = scene.coverage.clone();
 
-    for layer in &scene.layers {
+    // Merge adjacent per-layer Copper/Pads slices back into one STEP part each.
+    for group in scene.layers.chunk_by(|a, b| {
+        matches!(a.kind, LayerKind::Copper { .. } | LayerKind::Pads { .. })
+            && std::mem::discriminant(&a.kind) == std::mem::discriminant(&b.kind)
+    }) {
+        let layer = &group[0];
         let (suffix, occurrence) = match layer.kind {
             LayerKind::Body => ("PCB", "PCB"),
-            LayerKind::Copper => ("copper", "copper"),
-            LayerKind::Pads => ("pad", "pads"),
+            LayerKind::Copper { .. } => ("copper", "copper"),
+            LayerKind::Pads { .. } => ("pad", "pads"),
             LayerKind::Vias => ("via", "vias"),
             LayerKind::Silkscreen { front: true } => ("silkscreen", "Top Silkscreen"),
             LayerKind::Silkscreen { front: false } => ("silkscreen", "Bottom Silkscreen"),
@@ -327,15 +332,22 @@ ENDSEC;\nDATA;\n",
                 w.presentation_representation(&styled, root.geom_context);
                 representation
             }
-            (Shape::Solids(solids), _) => {
+            (Shape::Solids(_), _) => {
+                let solids: Vec<&scene::Prism> = group
+                    .iter()
+                    .flat_map(|l| match &l.shape {
+                        Shape::Solids(solids) => solids.as_slice(),
+                        Shape::Faces { .. } => &[],
+                    })
+                    .collect();
                 let style = w.style_assignment(srgb);
                 let weights: Vec<usize> = solids
                     .iter()
                     .map(|s| loop_edges(&s.solid.outer, &s.solid.holes))
                     .collect();
-                let ids = write_batched(&mut w, sink, &weights, |local, i| {
-                    let s = &solids[i];
-                    local.solid(&format!("{suffix} {}", i + 1), &s.solid, s.z0, s.z1)
+                let ids = write_batched(&mut w, sink, &weights, |local, idx| {
+                    let s = solids[idx];
+                    local.solid(&format!("{suffix} {}", idx + 1), &s.solid, s.z0, s.z1)
                 })?;
                 items.extend(ids);
                 let styled: Vec<u32> = items[1..]
@@ -353,8 +365,8 @@ ENDSEC;\nDATA;\n",
                     .iter()
                     .map(|f| loop_edges(&f.outer, &f.holes))
                     .collect();
-                let ids = write_batched(&mut w, sink, &weights, |local, i| {
-                    let face = &faces[i];
+                let ids = write_batched(&mut w, sink, &weights, |local, idx| {
+                    let face = &faces[idx];
                     local.flat_face(&face.outer, &face.holes, *z, *up)
                 })?;
                 let styled: Vec<u32> = ids.iter().map(|&id| w.styled_item(id, style)).collect();

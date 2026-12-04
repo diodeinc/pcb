@@ -17,6 +17,7 @@ use meshopt_rs::index::buffer::{encode_index_buffer, encode_index_buffer_bound};
 use meshopt_rs::vertex::VertexEncodingVersion;
 use meshopt_rs::vertex::buffer::{encode_vertex_buffer, encode_vertex_buffer_bound};
 use meshopt_rs::vertex::filter::encode_filter_oct_8;
+use pcb_step::manifest::{Aabb3, GeometryBounds};
 use pcb_step::scene::{Layer, LayerKind, Scene};
 use pcb_step::{Board, Options, OutlinePolicy};
 use rayon::prelude::*;
@@ -79,7 +80,7 @@ fn layer_material(layer: &Layer, copper: [f64; 3]) -> Material {
     let (metallic, roughness) = match layer.kind {
         LayerKind::Body => (0.0, 0.8),
         // Not metallic: without an environment map, metal renders black.
-        LayerKind::Copper | LayerKind::Pads | LayerKind::Vias => (0.0, 0.4),
+        LayerKind::Copper { .. } | LayerKind::Pads { .. } | LayerKind::Vias => (0.0, 0.4),
         LayerKind::Silkscreen { .. } => (0.0, 0.9),
         LayerKind::Soldermask { .. } => (0.0, 0.4),
         LayerKind::Paste { .. } => (0.0, 0.7),
@@ -202,8 +203,27 @@ struct Encoded {
     /// Grid bounds of the positions.
     bounds: [[u16; 3]; 2],
     normals: Option<Vec<u8>>,
+    /// Meshopt-encoded 4-byte-strided `_NET_ID` buffer and its glTF componentType.
+    net_ids: Option<(Vec<u8>, u32)>,
     indices: Vec<u8>,
     index_count: usize,
+}
+
+fn encode_net_ids(net_ids: &[u32]) -> (Vec<u8>, u32) {
+    let max_net = net_ids.iter().copied().max().unwrap_or(0);
+    if max_net <= u16::MAX as u32 {
+        let packed: Vec<[u8; 4]> = net_ids
+            .iter()
+            .map(|&n| {
+                let [lo, hi] = (n as u16).to_le_bytes();
+                [lo, hi, 0, 0]
+            })
+            .collect();
+        (encode_vertices(&packed), UNSIGNED_SHORT)
+    } else {
+        let packed: Vec<[u8; 4]> = net_ids.iter().map(|&n| n.to_le_bytes()).collect();
+        (encode_vertices(&packed), UNSIGNED_INT)
+    }
 }
 
 /// Encode `primitive`, with its normals unless it is flat: loaders shade a
@@ -244,6 +264,10 @@ fn encode(primitive: &Primitive, grid: Grid, flat: bool) -> Encoded {
         encode_filter_oct_8(normals.iter_mut(), 8, unit.iter());
         encode_vertices(&normals)
     });
+    let net_ids = (!primitive.net_ids.is_empty()).then(|| {
+        debug_assert_eq!(primitive.net_ids.len(), primitive.positions.len());
+        encode_net_ids(&primitive.net_ids)
+    });
     let mut indices = vec![0; encode_index_buffer_bound(primitive.indices.len(), positions.len())];
     let size = encode_index_buffer(&mut indices, &primitive.indices, IndexEncodingVersion::V1)
         .expect("buffer is at the bound");
@@ -253,6 +277,7 @@ fn encode(primitive: &Primitive, grid: Grid, flat: bool) -> Encoded {
         positions: encode_vertices(&positions),
         bounds,
         normals,
+        net_ids,
         indices,
         index_count: primitive.indices.len(),
     }
@@ -381,6 +406,16 @@ impl Gltf {
                 "type": "VEC3",
             })));
         }
+        if let Some((data, component)) = &encoded.net_ids {
+            let view =
+                self.compressed_view(data, 4, encoded.vertices, "ATTRIBUTES", None, ARRAY_BUFFER);
+            attributes["_NET_ID"] = json!(self.accessor(json!({
+                "bufferView": view,
+                "componentType": component,
+                "count": encoded.vertices,
+                "type": "SCALAR",
+            })));
+        }
         // The largest index value is reserved for primitive restart.
         let (stride, component) = if encoded.vertices <= u16::MAX as usize {
             (2, UNSIGNED_SHORT)
@@ -475,12 +510,13 @@ pub(crate) fn write(
     let mut children = Vec::new();
 
     if !board_layers.is_empty() {
+        let copper_layers = board.copper_layers();
         let primitives: Vec<Value> = board_layers
             .iter()
             .zip(&board_encoded)
             .map(|((layer, _), encoded)| {
                 let mut primitive = gltf.primitive(encoded, layer_material(layer, copper));
-                primitive["extras"] = layer_extras(layer);
+                primitive["extras"] = layer_extras(layer, copper_layers);
                 primitive
             })
             .collect();
@@ -574,9 +610,11 @@ pub(crate) fn write(
         children.push(nodes.len() - 1);
     }
 
-    let manifest = pcb_step::manifest::manifest(board, options, scene, &|coverage| {
-        drawn.get(&coverage).cloned()
-    });
+    let geometry_bounds = compute_geometry_bounds(scene, &board_layers, models);
+    let manifest =
+        pcb_step::manifest::manifest(board, options, scene, &geometry_bounds, &|coverage| {
+            drawn.get(&coverage).cloned()
+        });
     if children.is_empty() {
         ensure!(
             options.outline == OutlinePolicy::Synthesize
@@ -651,18 +689,127 @@ fn write_glb(document: Value, bin: &[u8], sink: &mut dyn Write) -> Result<()> {
     Ok(())
 }
 
-fn layer_extras(layer: &Layer) -> Value {
-    let (kind, side) = match layer.kind {
-        LayerKind::Body => ("body", None),
-        LayerKind::Copper => ("copper", None),
-        LayerKind::Pads => ("pads", None),
-        LayerKind::Vias => ("vias", None),
-        LayerKind::Silkscreen { front } => ("silkscreen", Some(front)),
-        LayerKind::Soldermask { front } => ("soldermask", Some(front)),
-        LayerKind::Paste { front } => ("paste", Some(front)),
+fn compute_geometry_bounds(
+    scene: &Scene,
+    board_layers: &[(&Layer, &Primitive)],
+    models: &Models,
+) -> GeometryBounds {
+    let mut body = None;
+    let mut board_all = None;
+    for (layer, prim) in board_layers {
+        let aabb = Aabb3::from_points(prim.positions.iter().map(|p| p.map(f64::from)));
+        if layer.kind == LayerKind::Body {
+            body = Aabb3::union(body, aabb);
+        }
+        board_all = Aabb3::union(board_all, aabb);
+    }
+
+    let placed: Vec<(usize, Aabb3)> = scene
+        .components
+        .par_iter()
+        .filter_map(|component| {
+            let mesh_idx = models.of_model[component.model]?;
+            let placement =
+                component.transform * DMat4::from_scale(scene.models[component.model].scale);
+            let aabb = Aabb3::from_points(models.meshes[mesh_idx].primitives.iter().flat_map(
+                |(_, prim)| {
+                    prim.positions.iter().map(|p| {
+                        placement
+                            .transform_point3(DVec3::from(p.map(f64::from)))
+                            .to_array()
+                    })
+                },
+            ))?;
+            Some((component.footprint, aabb))
+        })
+        .collect();
+
+    let footprint_count = placed
+        .iter()
+        .map(|(fp, _)| fp + 1)
+        .chain(scene.proxies.iter().map(|p| p.footprint + 1))
+        .max()
+        .unwrap_or(0);
+    let mut components = vec![None; footprint_count];
+    for (fp, aabb) in placed {
+        components[fp] = Aabb3::union(components[fp], Some(aabb));
+    }
+    for proxy in &scene.proxies {
+        let aabb = Aabb3::from_points((0..8).map(|bits| {
+            let corner = DVec3::new(
+                if bits & 1 == 0 { -0.5 } else { 0.5 },
+                if bits & 2 == 0 { -0.5 } else { 0.5 },
+                if bits & 4 == 0 { -0.5 } else { 0.5 },
+            );
+            proxy.transform.transform_point3(corner).to_array()
+        }));
+        components[proxy.footprint] = Aabb3::union(components[proxy.footprint], aabb);
+    }
+
+    GeometryBounds {
+        board: body.or(board_all),
+        board_all,
+        components,
+    }
+}
+
+fn layer_extras(layer: &Layer, copper_layers: &[&str]) -> Value {
+    let copper_extras = |kind: &str, idx: u32| {
+        let name = copper_layers.get(idx as usize).copied();
+        let side = if name == Some("B.Cu") || (idx > 0 && idx as usize + 1 == copper_layers.len()) {
+            Some("back")
+        } else if idx == 0 {
+            Some("front")
+        } else {
+            None
+        };
+        json!({
+            "layer": kind,
+            "side": side,
+            "copperLayer": idx,
+            "copperLayerName": name,
+        })
     };
-    json!({
-        "layer": kind,
-        "side": side.map(|front| if front { "front" } else { "back" }),
-    })
+    let side = |front| if front { "front" } else { "back" };
+    match layer.kind {
+        LayerKind::Copper { layer } => copper_extras("copper", layer),
+        LayerKind::Pads { layer: Some(layer) } => copper_extras("pads", layer),
+        LayerKind::Pads { layer: None } => json!({ "layer": "pads", "side": null, "barrel": true }),
+        LayerKind::Body => json!({ "layer": "body", "side": null }),
+        LayerKind::Vias => json!({ "layer": "vias", "side": null }),
+        LayerKind::Silkscreen { front } => json!({ "layer": "silkscreen", "side": side(front) }),
+        LayerKind::Soldermask { front } => json!({ "layer": "soldermask", "side": side(front) }),
+        LayerKind::Paste { front } => json!({ "layer": "paste", "side": side(front) }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use meshopt_rs::vertex::buffer::decode_vertex_buffer;
+
+    #[test]
+    fn net_id_encoding_uses_u16_up_to_65535_and_u32_above() {
+        let small = vec![0, 1, 1, 42, u16::MAX as u32];
+        let (bytes, component) = encode_net_ids(&small);
+        assert_eq!(component, UNSIGNED_SHORT);
+        let mut decoded = vec![[0u8; 4]; small.len()];
+        decode_vertex_buffer(&mut decoded, &bytes).unwrap();
+        let got: Vec<u32> = decoded
+            .iter()
+            .map(|b| {
+                assert_eq!([b[2], b[3]], [0, 0]);
+                u16::from_le_bytes([b[0], b[1]]) as u32
+            })
+            .collect();
+        assert_eq!(got, small);
+
+        let large = vec![0, 1, u16::MAX as u32, u16::MAX as u32 + 1, 100_000];
+        let (bytes, component) = encode_net_ids(&large);
+        assert_eq!(component, UNSIGNED_INT);
+        let mut decoded = vec![[0u8; 4]; large.len()];
+        decode_vertex_buffer(&mut decoded, &bytes).unwrap();
+        let got: Vec<u32> = decoded.iter().map(|b| u32::from_le_bytes(*b)).collect();
+        assert_eq!(got, large);
+    }
 }

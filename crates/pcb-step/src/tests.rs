@@ -1579,7 +1579,7 @@ fn a_drill_in_a_custom_pad_hole_is_not_a_second_hole() {
     let frames: Vec<_> = scene
         .layers
         .iter()
-        .filter(|l| l.kind == LayerKind::Pads)
+        .filter(|l| matches!(l.kind, LayerKind::Pads { .. }))
         .flat_map(|l| match &l.shape {
             Shape::Solids(prisms) => prisms.iter().collect::<Vec<_>>(),
             Shape::Faces { .. } => Vec::new(),
@@ -2930,7 +2930,10 @@ fn legacy_kicad_5_module_files_parse_into_a_standalone_board() {
         !kinds.contains(&crate::scene::LayerKind::Soldermask { front: true }),
         "{kinds:?}"
     );
-    assert!(kinds.contains(&crate::scene::LayerKind::Pads), "{kinds:?}");
+    assert!(
+        kinds.contains(&crate::scene::LayerKind::Pads { layer: Some(0) }),
+        "{kinds:?}"
+    );
     assert!(
         kinds.contains(&crate::scene::LayerKind::Silkscreen { front: true }),
         "{kinds:?}"
