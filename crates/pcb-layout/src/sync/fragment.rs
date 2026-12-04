@@ -16,9 +16,10 @@ use std::path::{Path, PathBuf};
 
 use super::board::{
     Board, FORMAT_VERSION, Footprint, KICAD_9, child, child_list, child_numbers, child_text,
-    duplicates, format_version, number, tag,
+    drawing_rank, duplicates, format_version, number, tag,
 };
 use super::footprint::{Frame, Pose, bounds, child_uuid, item_bbox, mm, nm};
+use super::geometry::rotate;
 use super::hierplace::{Rect, merge};
 use super::nets::{on_net, propagated};
 
@@ -263,12 +264,13 @@ pub fn extent(fragment: &Board<'_>) -> Option<Rect> {
     let numbers = |list: &[Node<'_>], name: &str| child_numbers(list, name);
     let boxes = fragment.items[1..].iter().filter_map(|item| {
         let list = item.as_list()?;
-        match tag(item).filter(|kind| COPIED.contains(kind))? {
+        match tag(item)? {
             "via" => {
                 let (at, size) = (numbers(list, "at"), numbers(list, "size"));
                 let (x, y, half) = (nm(*at.first()?), nm(*at.get(1)?), nm(*size.first()?) / 2);
                 Some((x - half, y - half, 2 * half, 2 * half))
             }
+            "barcode" => barcode_bounds(list),
             "zone" => {
                 let outlines = list.iter().filter(|part| tag(part) == Some("polygon"));
                 let pts =
@@ -286,24 +288,47 @@ pub fn extent(fragment: &Board<'_>) -> Option<Rect> {
     boxes.reduce(merge)
 }
 
-/// Top-level items a new instance of a module takes from its fragment.
-const COPIED: &[&str] = &[
-    "segment",
-    "arc",
-    "via",
-    "zone",
-    "gr_line",
-    "gr_rect",
-    "gr_circle",
-    "gr_arc",
-    "gr_poly",
-    "gr_curve",
-    "gr_text",
-    "gr_text_box",
-    "dimension",
-    "image",
-    "table",
-];
+/// Reserve room for the symbol and its optional label (1 mm below it),
+/// including the quiet area KiCad plots around an inverted barcode.
+fn barcode_bounds(list: &[Node<'_>]) -> Option<Rect> {
+    let at = child_numbers(list, "at");
+    let size = child_numbers(list, "size");
+    let (x, y, w, h) = (
+        nm(*at.first()?),
+        nm(*at.get(1)?),
+        *size.first()?,
+        *size.get(1)?,
+    );
+    let (mut half_w, mut top, mut bottom) = (w / 2., -h / 2., h / 2.);
+    if child_text(list, "hide") != Some("yes")
+        && let Some(text) = child_text(list, "text")
+        && let Some(&height) = child_numbers(list, "text_height").first()
+        && let Some((tw, th)) = pcb_step::stroke_label_size(text, height)
+    {
+        half_w = half_w.max(tw / 2.);
+        bottom += 1.0 + th;
+    }
+    if child_text(list, "knockout") == Some("yes") {
+        let min = w.min(h).ceil() / 10.;
+        let margins = child_numbers(list, "margins");
+        half_w += min.max(margins.first().copied().unwrap_or(0.));
+        let vertical = min.max(margins.get(1).copied().unwrap_or(0.));
+        top -= vertical;
+        bottom += vertical;
+    }
+    let angle = at.get(2).copied().unwrap_or(0.);
+    let corners = [
+        (-half_w, top),
+        (half_w, top),
+        (-half_w, bottom),
+        (half_w, bottom),
+    ]
+    .map(|(dx, dy)| {
+        let (dx, dy) = rotate((nm(dx), nm(dy)), angle);
+        ((x + dx) as f64, (y + dy) as f64)
+    });
+    Some(bounds(&corners, 0))
+}
 
 /// Top-level items that are left in the fragment, with a warning.
 const NOT_COPIED: &[&str] = &["generated", "target", "point"];
@@ -355,7 +380,7 @@ pub fn copy(
             "segment" | "arc" => copy.tracks += 1,
             "via" => copy.vias += 1,
             "zone" => copy.zones += 1,
-            _ if COPIED.contains(&kind) => copy.graphics += 1,
+            _ if drawing_rank(kind).is_some() => copy.graphics += 1,
             _ => {
                 copy.skipped
                     .extend(NOT_COPIED.contains(&kind).then(|| kind.to_string()));
@@ -731,7 +756,7 @@ mod tests {
     #[test]
     fn copied_items_keep_their_fragment_group() {
         let copy = copied(
-            r#"(gr_line (start 0 0) (end 1 1) (layer "F.SilkS") (uuid "a"))
+            r#"(barcode (at 7 8 90) (size 2 3) (layer "F.SilkS") (text "SERIAL") (uuid "a"))
                (group "Sub" (uuid "g") (members "a"))"#,
             None,
         );
@@ -740,5 +765,8 @@ mod tests {
             vec![child_uuid("group", "fragment", "a")]
         );
         assert_eq!(copy.graphics, 1);
+        assert!(
+            copy.items[0].contains(r#"(at 8 6 90) (size 2 3) (layer "F.SilkS") (text "SERIAL")"#)
+        );
     }
 }

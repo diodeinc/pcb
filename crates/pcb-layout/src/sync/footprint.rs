@@ -27,6 +27,8 @@ use super::view::{Flags, FootprintView};
 /// A library footprint in the KiCad 10 format.
 pub struct LibFootprint {
     pub text: String,
+    /// The side the library geometry is already drawn on.
+    back: bool,
     /// Bounding box around the origin, without the fabrication layers.
     pub bbox: Option<Rect>,
     /// The files the footprint embeds, such as its 3D model, by name.
@@ -93,14 +95,30 @@ impl LibFootprint {
             .iter()
             .filter_map(|file| embedded_file(&text, file))
             .collect();
+        let back = child_text(items, "layer") == Some("B.Cu");
         Ok(Self {
-            bbox: bbox(items, Pose::default(), Frame::Library),
+            bbox: bbox(
+                items,
+                Pose {
+                    back,
+                    ..Pose::default()
+                },
+                Frame::Library,
+            ),
+            back,
             files,
             text,
         })
     }
 
-    /// The bounding box of the footprint placed at `pose`, in board coordinates.
+    /// Transform from the authored side, rather than an assumed front side.
+    fn transform(&self, pose: Pose) -> Pose {
+        Pose {
+            back: pose.back != self.back,
+            ..pose
+        }
+    }
+
     /// The room the footprint takes among others: its bounding box, or for
     /// a footprint of text alone the half-millimetre square that KiCad
     /// gives a footprint with nothing to measure.
@@ -111,7 +129,7 @@ impl LibFootprint {
     pub fn bbox_at(&self, pose: Pose) -> Option<Rect> {
         let arena = Arena::new();
         let root = arena.parse(&self.text).ok()?;
-        bbox(root.as_list()?, pose, Frame::Library)
+        bbox(root.as_list()?, self.transform(pose), Frame::Library)
     }
 }
 
@@ -721,8 +739,9 @@ pub fn instantiate(
         locked,
         board_layers,
     } = spot;
+    let transform = library.transform(pose);
     let turned;
-    let src = if pose.back {
+    let src = if transform.back {
         turned = turned_over(&library.text)?;
         turned.as_ref()
     } else {
@@ -733,7 +752,7 @@ pub fn instantiate(
     let items = root.as_list().context("footprint is not a list")?;
     let placer = Placer {
         src,
-        pose,
+        pose: transform,
         board_layers,
     };
     let raw = |node: &Node<'_>| &src[node.span().start..node.span().end];
@@ -810,15 +829,10 @@ pub fn instantiate(
         replaces: Option<&'a [Node<'a>]>,
     }
     /// What tells the pads at one place apart: a pad's type and copper
-    /// layers, then all its layers, then its size. `back` is for a pad as
-    /// the library has it that goes on the back.
+    /// layers, then all its layers, shape and size.
     type Likeness<'a> = ((Option<&'a str>, Vec<String>), BTreeSet<String>, Vec<i64>);
-    fn likeness<'a>(pad: &'a [Node<'a>], back: bool) -> Likeness<'a> {
+    fn likeness<'a>(pad: &'a [Node<'a>], placed: impl Fn(&str) -> String) -> Likeness<'a> {
         let layers = child_list(pad, "layers").unwrap_or_default();
-        let placed = |layer: &str| match back {
-            true => swap_side(layer),
-            false => layer.to_string(),
-        };
         let layers: BTreeSet<String> = layers
             .iter()
             .filter_map(Node::as_atom)
@@ -841,7 +855,7 @@ pub fn instantiate(
         pads.push(NewPad {
             list,
             number,
-            at: pose.stored(
+            at: transform.stored(
                 at.first().copied().unwrap_or(0.0),
                 at.get(1).copied().unwrap_or(0.0),
             ),
@@ -857,16 +871,18 @@ pub fn instantiate(
             let (Some(x), Some(y)) = (at.first(), at.get(1)) else {
                 continue;
             };
-            let (old_kind, old_layers, old_size) = likeness(old.items, false);
+            let (old_kind, old_layers, old_size) = likeness(old.items, str::to_owned);
             for (j, pad) in pads
                 .iter()
                 .enumerate()
                 .filter(|(_, pad)| pad.number == old.number)
             {
                 let (dx, dy) = ((nm(*x) - pad.at.0) as i128, (nm(*y) - pad.at.1) as i128);
-                let (kind, layers, size) = likeness(pad.list, pose.back);
+                let (kind, layers, size) = likeness(pad.list, |layer| placer.layer(layer));
                 let resized: i64 = old_size.iter().zip(&size).map(|(a, b)| (a - b).abs()).sum();
-                let unlike = (old_kind != kind, old_layers != layers, resized);
+                let same_shape = old.items.get(3).and_then(Node::as_atom)
+                    == pad.list.get(3).and_then(Node::as_atom);
+                let unlike = (old_kind != kind, old_layers != layers, !same_shape, resized);
                 pairs.push((dx * dx + dy * dy, unlike, i, j));
             }
         }
@@ -938,13 +954,7 @@ pub fn instantiate(
             .unwrap_or_default()
             .iter()
             .filter_map(Node::as_str)
-            .map(|layer| {
-                layer_id(&if pose.back {
-                    swap_side(layer)
-                } else {
-                    layer.to_string()
-                })
-            })
+            .map(|layer| layer_id(&placer.layer(layer)))
             .collect();
         layers.sort();
         placed.extend(
@@ -1291,6 +1301,31 @@ impl Placer<'_> {
         !self.pose.back && self.pose.rotation == 0.0
     }
 
+    /// Flipping a footprint reverses the active copper stack as well as
+    /// exchanging front and back technical layers.
+    fn layer(&self, layer: &str) -> String {
+        if self.pose.back {
+            if let Some(rest) = layer.strip_prefix("F.") {
+                return format!("B.{rest}");
+            }
+            if let Some(rest) = layer.strip_prefix("B.") {
+                return format!("F.{rest}");
+            }
+            if let Some(board) = self.board_layers
+                && let Some(n) = inner_layer(layer)
+                && board.contains(layer)
+            {
+                let count = board
+                    .iter()
+                    .filter_map(|l| inner_layer(l))
+                    .max()
+                    .unwrap_or(n);
+                return format!("In{}.Cu", count - n + 1);
+            }
+        }
+        layer.to_string()
+    }
+
     /// A coordinate as the placed footprint stores it: mirrored on the back.
     fn y(&self, node: &Node<'_>) -> String {
         let text = self.raw(node);
@@ -1310,6 +1345,11 @@ impl Placer<'_> {
         let (x, y) = (number(x).unwrap_or(0.0), number(y).unwrap_or(0.0));
         let (x, y) = self.pose.stored(x, y);
         (mm(x), mm(y))
+    }
+
+    fn flips_text(&self, text: &[Node<'_>]) -> bool {
+        self.pose.back
+            && child_text(text, "layer").is_some_and(|l| l.starts_with("F.") || l.starts_with("B."))
     }
 
     /// A text's `(effects ...)` with its `mirror` justification toggled.
@@ -1354,7 +1394,7 @@ impl Placer<'_> {
             "model" => self.raw(node).to_string(),
             "layer" | "layers" if back => {
                 let parts = list.iter().map(|part| match part.as_str() {
-                    Some(layer) => quote_string(&swap_side(layer)),
+                    Some(layer) => quote_string(&self.layer(layer)),
                     None => self.raw(part).to_string(),
                 });
                 format!("({})", parts.collect::<Vec<_>>().join(" "))
@@ -1386,12 +1426,10 @@ impl Placer<'_> {
             }
             "property" | "fp_text" => {
                 // Text on a layer of the back side reads mirrored.
-                let sided =
-                    child_text(list, "layer").is_some_and(|layer| swap_side(layer) != layer);
                 let parts: Result<Vec<String>> = list
                     .iter()
                     .map(|part| match tag(part) {
-                        Some("effects") if back && sided => self.mirrored(part),
+                        Some("effects") if self.flips_text(list) => self.mirrored(part),
                         _ => self.emit(part, Angle::Text),
                     })
                     .collect();
@@ -1463,12 +1501,7 @@ impl Placer<'_> {
     fn graphic(&self, node: &Node<'_>, uuid: String) -> Result<(GraphicKey, String)> {
         let list = node.as_list().unwrap_or_default();
         let kind = tag(node).unwrap_or("");
-        let layer = child_text(list, "layer").unwrap_or("");
-        let layer = if self.pose.back {
-            swap_side(layer)
-        } else {
-            layer.to_string()
-        };
+        let layer = self.layer(child_text(list, "layer").unwrap_or(""));
         let point = |name: &str| {
             let xy = child_numbers(list, name);
             Some((*xy.first()?, *xy.get(1)?))
@@ -1640,7 +1673,6 @@ impl Placer<'_> {
             // KiCad makes the outline a rectangle again.
             bail!("a footprint with a text box at an angle cannot be placed at this rotation yet");
         }
-        let sided = child_text(list, "layer").is_some_and(|layer| swap_side(layer) != layer);
         let mut parts = Vec::new();
         for part in list {
             match tag(part) {
@@ -1662,7 +1694,7 @@ impl Placer<'_> {
                 _ => {}
             }
             parts.push(match tag(part) {
-                Some("effects") if pose.back && sided => self.mirrored(part)?,
+                Some("effects") if self.flips_text(list) => self.mirrored(part)?,
                 _ => self.emit(part, Angle::Keep)?,
             });
         }
@@ -1820,7 +1852,6 @@ impl Placer<'_> {
                 let knee = add(end, resized(sub(end, start), length));
                 angle = upright(heading(sub(position, knee))).round();
             }
-            let sided = child_text(text, "layer").is_some_and(|layer| swap_side(layer) != layer);
             let mut parts = Vec::new();
             for part in text {
                 parts.push(match tag(part) {
@@ -1831,7 +1862,7 @@ impl Placer<'_> {
                         double_text(angle + 0.0)
                     ),
                     Some("uuid") => format!("(uuid \"{uuid}\")"),
-                    Some("effects") if pose.back && sided => self.mirrored(part)?,
+                    Some("effects") if self.flips_text(text) => self.mirrored(part)?,
                     _ => self.emit(part, Angle::Keep)?,
                 });
             }
@@ -1879,10 +1910,7 @@ impl Placer<'_> {
                 let mut layers: Vec<String> = list[1..]
                     .iter()
                     .filter_map(Node::as_str)
-                    .map(|layer| match self.pose.back {
-                        true => swap_side(layer),
-                        false => layer.to_string(),
-                    })
+                    .map(|layer| self.layer(layer))
                     .filter(|layer| {
                         self.board_layers
                             .is_none_or(|board| board.contains(layer.as_str()))
@@ -1935,12 +1963,8 @@ pub(super) fn angle_text(degrees: f64) -> String {
     text.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-fn swap_side(layer: &str) -> String {
-    match (layer.strip_prefix("F."), layer.strip_prefix("B.")) {
-        (Some(rest), _) => format!("B.{rest}"),
-        (_, Some(rest)) => format!("F.{rest}"),
-        _ => layer.to_string(),
-    }
+fn inner_layer(layer: &str) -> Option<u32> {
+    layer.strip_prefix("In")?.strip_suffix(".Cu")?.parse().ok()
 }
 
 /// The layers KiCad 10 numbers one by one. Its inner copper layers and user
@@ -1970,17 +1994,14 @@ pub(super) const FIXED_LAYERS: &[(&str, u32)] = &[
 
 /// KiCad 10's number for a layer, which orders a footprint's graphics.
 pub fn layer_id(name: &str) -> u32 {
-    let numbered = |prefix: &str, suffix: &str| -> Option<u32> {
-        name.strip_prefix(prefix)?
-            .strip_suffix(suffix)?
-            .parse()
-            .ok()
-    };
     if let Some((_, id)) = FIXED_LAYERS.iter().find(|(fixed, _)| *fixed == name) {
         *id
-    } else if let Some(n) = numbered("In", ".Cu") {
+    } else if let Some(n) = inner_layer(name) {
         2 * n + 2
-    } else if let Some(n) = numbered("User.", "") {
+    } else if let Some(n) = name
+        .strip_prefix("User.")
+        .and_then(|s| s.parse::<u32>().ok())
+    {
         37 + 2 * n
     } else {
         u32::MAX
@@ -2094,6 +2115,33 @@ mod tests {
         assert_eq!(mm(146_885_000), "146.885");
         assert_eq!(mm(-500), "-0.0005");
         assert_eq!(mm(20_000_000), "20");
+    }
+
+    #[test]
+    fn a_back_authored_footprint_flips_only_when_placed_on_the_front() {
+        let library = LibFootprint::parse(format!(
+            r#"(footprint "X" (version {FORMAT_VERSION}) (layer "B.Cu")
+            (pad "1" smd rect (at 2 3) (size 1 1) (layers "B.Cu" "In1.Cu")))"#
+        ))
+        .unwrap();
+        let layers = BTreeSet::from(["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"]);
+        for (back, at, copper) in [
+            (true, "2 3", "\"B.Cu\" \"In1.Cu\""),
+            (false, "2 -3", "\"F.Cu\" \"In2.Cu\""),
+        ] {
+            let spot = Spot {
+                board_layers: Some(&layers),
+                ..spot(Pose {
+                    back,
+                    ..Default::default()
+                })
+            };
+            let placed = instantiate(&library, "X", &FootprintView::default(), spot, None).unwrap();
+            assert!(
+                placed.contains(&format!("(at {at}) (size 1 1) (layers {copper})")),
+                "{placed}"
+            );
+        }
     }
 
     /// A custom pad is as large as the shapes it is made of, which are
@@ -2680,13 +2728,14 @@ mod tests {
     #[test]
     fn a_replacement_pairs_concentric_pads_by_what_they_are() {
         let smd = r#"(pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu")"#;
+        let circle = smd.replace("rect", "circle");
         let hole = r#"(pad "1" thru_hole circle (at 0 0) (size 2 2) (drill 1) (layers "*.Cu")"#;
         let library = LibFootprint::parse(format!(
-            r#"(footprint "X" (version {FORMAT_VERSION}) (generator "pcbnew") (layer "F.Cu") {smd}) {hole}))"#
+            r#"(footprint "X" (version {FORMAT_VERSION}) (generator "pcbnew") (layer "F.Cu") {smd}) {circle}) {hole}))"#
         ))
         .unwrap();
         let board = format!(
-            r#"(kicad_pcb (version {FORMAT_VERSION}) (generator "pcbnew") (footprint "lib:X" (layer "F.Cu") (uuid "f") (at 5 5) {hole} (uuid "hole")) {smd} (uuid "smd"))))"#
+            r#"(kicad_pcb (version {FORMAT_VERSION}) (generator "pcbnew") (footprint "lib:X" (layer "F.Cu") (uuid "f") (at 5 5) {hole} (uuid "hole")) {circle} (uuid "circle")) {smd} (uuid "smd"))))"#
         );
         let arena = Arena::new();
         let placed = crate::sync::board::extract(arena.parse(&board).unwrap()).unwrap();
@@ -2700,8 +2749,9 @@ mod tests {
         };
         let pose = placed.footprints[0].pose;
         let text = instantiate(&library, "X", &view, spot(pose), Some(&donor)).unwrap();
+        assert!(text.contains(&format!(r#"{smd} (uuid "smd")"#)), "{text}");
         assert!(
-            text.contains(r#"(size 1 1) (layers "F.Cu") (uuid "smd")"#),
+            text.contains(&format!(r#"{circle} (uuid "circle")"#)),
             "{text}"
         );
         assert!(text.contains(r#"(layers "*.Cu") (uuid "hole")"#), "{text}");

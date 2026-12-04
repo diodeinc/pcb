@@ -2622,6 +2622,19 @@ fn parse_text<'a>(
     }))
 }
 
+/// The size of the ink in an unstyled KiCad stroke-font label, in mm.
+pub fn stroke_label_size(text: &str, height: f64) -> Option<(f64, f64)> {
+    let mut style = default_style(0, 0);
+    style.size = Vec2::splat(height);
+    let mut ink = crate::font::strokes(text, Vec2::ZERO, &style)
+        .into_iter()
+        .flatten();
+    let first = ink.next()?;
+    let (min, max) = ink.fold((first, first), |(min, max), p| (min.min(p), max.max(p)));
+    let size = max - min + Vec2::splat(style.pen_width());
+    Some((size.x, size.y))
+}
+
 fn default_style(halign: i8, valign: i8) -> crate::font::TextStyle {
     crate::font::TextStyle {
         size: Vec2::new(1.0, 1.0),

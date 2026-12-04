@@ -13,9 +13,7 @@
 //! a via that its stroke alone reaches, or that it is wholly within, and
 //! here they are joined, as the copper is. Copper that joins no pad and has
 //! several nets keeps them, where KiCad takes the net of the item that is
-//! first in memory. And a pad or via is the one outline it has on every
-//! layer: layers that have another shape, or only the hole, are not looked
-//! at.
+//! first in memory. Vias use the same outline throughout their span.
 
 use pcb_sexpr::edit::Edit;
 use pcb_sexpr::formatter::quote_string;
@@ -33,11 +31,10 @@ struct Copper {
     /// Where the item starts in the board text.
     at: usize,
     net: i64,
-    /// A bit for each copper layer the item is on.
-    layers: u64,
     /// The box around its shapes.
     bbox: Bbox,
-    shapes: Vec<Shape>,
+    /// Each shape and the layers on which it is actually drawn.
+    shapes: Vec<(u64, Shape)>,
     kind: Kind,
 }
 
@@ -54,13 +51,11 @@ enum Kind {
 
 impl Copper {
     /// The copper of the item at `at` in the text, when it has any.
-    fn new(at: usize, net: i64, layers: u64, shapes: Vec<Shape>, kind: Kind) -> Option<Self> {
-        let boxes = shapes.iter().map(|shape| shape.bbox);
-        let bbox = boxes.reduce(join).filter(|_| layers != 0)?;
+    fn new(at: usize, net: i64, shapes: Vec<(u64, Shape)>, kind: Kind) -> Option<Self> {
+        let bbox = shapes.iter().map(|(_, shape)| shape.bbox).reduce(join)?;
         Some(Copper {
             at,
             net,
-            layers,
             bbox,
             shapes,
             kind,
@@ -73,15 +68,19 @@ impl Copper {
     }
 
     fn touches(&self, other: &Copper) -> bool {
-        if self.layers & other.layers == 0 || apart(&self.bbox, &other.bbox) {
+        if apart(&self.bbox, &other.bbox) {
             return false;
         }
         // KiCad does not join two items that both keep their nets.
         if !self.loose() && !other.loose() && self.net != other.net {
             return false;
         }
-        let mut shapes = self.shapes.iter();
-        shapes.any(|a| other.shapes.iter().any(|b| a.touches(b)))
+        self.shapes.iter().any(|(on, a)| {
+            other
+                .shapes
+                .iter()
+                .any(|(also, b)| on & also != 0 && a.touches(b))
+        })
     }
 }
 
@@ -336,44 +335,88 @@ fn pad(
     numbers: &Numbers<'_>,
 ) -> Option<Copper> {
     let list = pad.as_list()?;
-    let (form, outline) = (list.get(2)?.as_sym()?, list.get(3)?.as_sym()?);
-    let size = xy(list, "size")?;
-    let drill = child_list(list, "drill");
-    let drill = drill.unwrap_or_default();
+    let form = list.get(2)?.as_sym()?;
+    let drill = child_list(list, "drill").unwrap_or_default();
     let hole: Vec<i64> = drill.iter().skip(1).filter_map(number).map(nm).collect();
     let hole = match hole[..] {
         [] => (0, 0),
         [wide] => (wide, wide),
         [wide, high, ..] => (wide, high),
     };
-    let offset = xy(drill, "offset").unwrap_or((0, 0));
-    // A hole without plating that leaves no ring has no copper. KiCad
-    // looks for the ring of a round pad only.
-    let ring = match outline {
-        "circle" => size.0 > hole.0,
-        "oval" => size.0 > hole.0 || size.1 > hole.1,
-        _ => true,
-    };
-    if form == "np_thru_hole" && offset == (0, 0) && !ring {
-        return None;
-    }
     let at = child_numbers(list, "at");
     let local = (nm(*at.first()?), nm(*at.get(1)?));
     // A board has the angle of a pad as it is on the board.
     let angle = at.get(2).copied().unwrap_or(0.0);
-    let centre = add(add(origin, rotate(local, turn)), rotate(offset, angle));
-    let place = |point: Point| add(centre, rotate(point, angle));
-
-    // A custom pad is its anchor and what is drawn around it.
-    let options = child_list(list, "options");
-    let anchor = options.and_then(|options| child_text(options, "anchor"));
-    let (outline, drawn) = match outline {
-        "custom" => (anchor.unwrap_or("circle"), child(list, "primitives")),
-        _ => (outline, None),
+    let centre = add(origin, rotate(local, turn));
+    let mut shapes = Vec::new();
+    let mut land = |on: u64, fields: &[Node<'_>], outline: &str, offset: Point| {
+        let size = xy(fields, "size").unwrap_or_default();
+        if on == 0 || size == (0, 0) {
+            return;
+        }
+        // An unplated hole without an annular ring contributes no copper.
+        let ring = match outline {
+            "circle" => size.0 > hole.0,
+            "oval" => size.0 > hole.0 || size.1 > hole.1,
+            _ => true,
+        };
+        if form == "np_thru_hole" && offset == (0, 0) && !ring {
+            return;
+        }
+        let land_centre = add(centre, rotate(offset, angle));
+        let place = |point| add(land_centre, rotate(point, angle));
+        let anchor = if outline == "custom" {
+            let drawn = child_list(fields, "primitives").unwrap_or_default();
+            shapes.extend(
+                drawn
+                    .iter()
+                    .flat_map(|p| graphic(p, &place))
+                    .map(|s| (on, s)),
+            );
+            child_list(fields, "options")
+                .and_then(|o| child_text(o, "anchor"))
+                .unwrap_or("circle")
+        } else {
+            outline
+        };
+        shapes.extend(pad_outline(fields, anchor, size, &place).map(|s| (on, s)));
     };
-    let mut shapes = Vec::from_iter(pad_outline(list, outline, size, &place));
-    let drawn = drawn.and_then(|drawn| drawn.as_list()).unwrap_or_default();
-    shapes.extend(drawn.iter().flat_map(|shape| graphic(shape, &place)));
+    let mut remaining = named_layers(list, board);
+    let mut inner = None;
+    let mut override_land = |on, fields: &[Node<'_>]| {
+        land(
+            on,
+            fields,
+            child_text(fields, "shape").unwrap_or("circle"),
+            xy(fields, "offset").unwrap_or_default(),
+        );
+    };
+    for layer in child_list(list, "padstack")
+        .unwrap_or_default()
+        .iter()
+        .filter(|p| tag(p) == Some("layer"))
+    {
+        let fields = layer.as_list()?;
+        match fields.get(1)?.as_atom()? {
+            "Inner" => inner = Some(fields),
+            name => {
+                let on = layer_bit(name).unwrap_or(0);
+                override_land(remaining & on, fields);
+                remaining &= !on;
+            }
+        }
+    }
+    if let Some(fields) = inner {
+        // KiCad also uses the inner land on the back when no B.Cu land is given.
+        override_land(remaining & !FRONT, fields);
+        remaining &= FRONT;
+    }
+    land(
+        remaining,
+        list,
+        list.get(3)?.as_sym()?,
+        xy(drill, "offset").unwrap_or_default(),
+    );
 
     // The pad of a pin that may be joined to any net, and is to none yet,
     // has a net of its own that is not one to give.
@@ -384,13 +427,7 @@ fn pad(
     let kind = Kind::Pad {
         counts: net > 0 && !free,
     };
-    Copper::new(
-        pad.span().start,
-        net,
-        named_layers(list, board),
-        shapes,
-        kind,
-    )
+    Copper::new(pad.span().start, net, shapes, kind)
 }
 
 /// The copper of the board of `items`, and the fills of its zones.
@@ -462,13 +499,15 @@ fn read(items: &[Node<'_>], numbers: &Numbers<'_>) -> (Vec<Copper>, Vec<Fill>) {
             ),
             _ => continue,
         };
-        copper.extend(Copper::new(
-            item.span().start,
-            net(list, numbers),
-            layers,
-            shapes,
-            kind,
-        ));
+        if layers != 0 {
+            let shapes = shapes.into_iter().map(|s| (layers, s)).collect();
+            copper.extend(Copper::new(
+                item.span().start,
+                net(list, numbers),
+                shapes,
+                kind,
+            ));
+        }
     }
     (copper, fills)
 }
@@ -508,10 +547,10 @@ fn clusters(copper: &[Copper]) -> Vec<Vec<&Copper>> {
 /// The net that `via`, which touches no other copper, takes from the fills
 /// it is on: the lowest of their nets, unless one of them is of its own net.
 fn net_from_fills(via: &Copper, fills: &[Fill]) -> Option<i64> {
-    let disc = via.shapes.first()?;
+    let (layers, disc) = via.shapes.first()?;
     let touched = fills
         .iter()
-        .filter(|fill| fill.layer & via.layers != 0 && disc.touches(&fill.outline));
+        .filter(|fill| fill.layer & layers != 0 && disc.touches(&fill.outline));
     let nets: BTreeSet<i64> = touched.map(|fill| fill.net).collect();
     nets.first().copied().filter(|_| !nets.contains(&via.net))
 }
@@ -655,6 +694,21 @@ mod tests {
 
     fn change(uuid: &str, net: i64) -> (String, i64) {
         (uuid.to_string(), net)
+    }
+
+    #[test]
+    fn a_track_touches_only_the_land_on_its_layer() {
+        let pad = format!(
+            r#"(pad "1" thru_hole circle (at 0 0) (size 4 4) (drill 0.3) (layers "*.Cu") {VIN}
+            (padstack (mode front_inner_back) (layer "B.Cu" (shape circle) (size 0.8 0.8) (offset -1 0))))"#
+        );
+        let board = [
+            footprint("10 10", pad),
+            track("front", "11.5 10", "20 10", "F.Cu", 1),
+            track("clear", "11.5 10", "20 10", "B.Cu", 1),
+            track("back", "9 10", "8 10", "B.Cu", 1),
+        ];
+        assert_eq!(moved(&board), [change("front", 2), change("back", 2)]);
     }
 
     #[test]

@@ -36,7 +36,7 @@ use crate::geom::{Transform, Vec2};
 use crate::scene::{LayerKind, Scene, Shape};
 use crate::step::{Part, Root, Writer};
 
-pub use board::{Board, FootprintModel};
+pub use board::{Board, FootprintModel, stroke_label_size};
 pub use coverage::{Coverage, ModelCoverage, Status};
 pub use image::{
     BoardImage, ImageKind, ImageOptions, LayerImage, LayerRole, NetId, PhysicalLayer, Side,
