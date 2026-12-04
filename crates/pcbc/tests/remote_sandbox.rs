@@ -438,11 +438,9 @@ exit 1
     fs::write(root.join("close"), "").unwrap();
     wait_for("final sync", || child.try_wait().unwrap().is_some());
     let output = child.wait().unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(stderr.contains("Sandbox lock not released"), !interrupt);
     assert_eq!(session_state(local), "complete");
     final_save.assert_calls(1);
     resurrected_sheet.assert_calls(0);

@@ -114,7 +114,7 @@ pub fn execute_open(uri: SandboxFileUri, args: OpenArgs) -> Result<()> {
 /// failed release must not turn a finished session into a failure.
 fn release_lock(lock: SandboxLockGuard) {
     if let Err(err) = lock.release() {
-        log::warn!("Sandbox lock not released; it will expire on its own: {err:#}");
+        eprintln!("warning: Sandbox lock not released; it will expire on its own: {err:#}");
     }
 }
 
