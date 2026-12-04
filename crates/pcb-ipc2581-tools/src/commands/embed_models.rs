@@ -17,7 +17,6 @@
 //! child sequence per `IPC-2581C.xsd`. Edits are spliced in one pass via
 //! [`ipc2581::edit::Doc`] without rebuilding a DOM.
 
-use std::borrow::Cow;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -27,7 +26,7 @@ use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use ipc2581::edit::{Doc, Edit, Node};
 use ipc2581::write::fmt_num;
-use pcb_step::{Board, FootprintModel, ModelFormat, ModelResolver};
+use pcb_step::{Board, FootprintModel, ModelFile, ModelFormat, ModelResolver};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -121,8 +120,7 @@ pub(crate) fn embed_models_edits(
     let mut deleted_existing = false;
     let mut existing_step_attrs = Vec::new();
     let mut step_anchor = None;
-    let mut components = Vec::new();
-    let mut ipc_refdes = HashSet::new();
+    let mut components = BTreeMap::<_, Vec<_>>::new();
 
     for child in doc.children(board_step) {
         if is_model_attr(doc, child) {
@@ -132,60 +130,29 @@ pub(crate) fn embed_models_edits(
             if doc.name(child) == "Component"
                 && let Some(ref_des) = doc.attr(child, "refDes").filter(|s| !s.is_empty())
             {
-                components.push((child, ref_des));
-                ipc_refdes.insert(ref_des);
+                components.entry(ref_des).or_default().push(child);
             }
         }
     }
 
-    // Group visible footprint models by (reference designator, footprint_index),
-    // keeping only footprints that match a Component in the IPC-2581 board step.
     let mut warnings = Vec::new();
-    let mut footprints_by_ref: HashMap<Cow<'_, str>, Vec<(usize, Vec<FootprintModel<'_>>)>> =
-        HashMap::new();
-    let mut unique_paths: BTreeSet<Cow<'_, str>> = BTreeSet::new();
-
-    for model in board.footprint_models() {
-        if model.hidden
-            || model.reference.is_empty()
-            || !ipc_refdes.contains(model.reference.as_ref())
-        {
-            continue;
-        }
-        if !model.scale.iter().all(|v| v.is_finite() && *v > 0.0) {
-            warnings.push(format!(
-                "{}: skipped 3D model {} with non-positive scale {:?}",
-                model.reference, model.path, model.scale
-            ));
-            continue;
-        }
-        unique_paths.insert(model.path.clone());
-        let entries = footprints_by_ref
-            .entry(model.reference.clone())
-            .or_default();
-        if entries
-            .last()
-            .is_none_or(|(idx, _)| *idx != model.footprint_index)
-        {
-            entries.push((model.footprint_index, Vec::new()));
-        }
-        entries.last_mut().unwrap().1.push(model);
-    }
-
-    // Load, validate, hash, compress, and base64-encode every unique model in parallel.
-    let unique_paths: Vec<Cow<'_, str>> = unique_paths.into_iter().collect();
-    let resolved: Vec<(&str, std::result::Result<EncodedModel, String>)> = unique_paths
-        .par_iter()
-        .map(|path| (path.as_ref(), load_and_encode_model(board, resolver, path)))
+    let components = component_models(doc, components, board, &mut warnings);
+    let files: BTreeSet<_> = components
+        .iter()
+        .flat_map(|(_, models)| models.iter().map(|m| &m.file))
+        .collect();
+    let resolved: Vec<_> = files
+        .into_par_iter()
+        .map(|file| (file, load_and_encode_model(board, resolver, file)))
         .collect();
 
-    let mut path_to_sha: HashMap<&str, String> = HashMap::with_capacity(resolved.len());
+    let mut file_to_sha = HashMap::with_capacity(resolved.len());
     let mut models_by_sha: BTreeMap<String, EncodedModel> = BTreeMap::new();
 
-    for (path, outcome) in resolved {
+    for (file, outcome) in resolved {
         match outcome {
             Ok(encoded) => {
-                path_to_sha.insert(path, encoded.sha256.clone());
+                file_to_sha.insert(file, encoded.sha256.clone());
                 match models_by_sha.entry(encoded.sha256.clone()) {
                     Entry::Vacant(slot) => {
                         slot.insert(encoded);
@@ -221,14 +188,10 @@ pub(crate) fn embed_models_edits(
         deleted_existing = true;
     }
 
-    let mut ref_occurrence: HashMap<&str, usize> = HashMap::new();
     let mut matched_components = 0usize;
 
-    for (comp_node, ref_des) in components {
-        let count = ref_occurrence.entry(ref_des).or_insert(0);
-        let occ = *count;
-        *count += 1;
-
+    for (comp_node, placements) in &components {
+        let comp_node = *comp_node;
         let mut existing_comp_attrs = Vec::new();
         let mut comp_anchor = None;
         for child in doc.children(comp_node) {
@@ -240,46 +203,38 @@ pub(crate) fn embed_models_edits(
         }
 
         let mut desired = Vec::new();
-        if let Some((_, placements)) = footprints_by_ref
-            .get(ref_des)
-            .and_then(|fps| fps.get(occ).or_else(|| fps.first()))
+        for (index, (p, sha256)) in placements
+            .iter()
+            .filter_map(|p| Some((p, file_to_sha.get(&p.file)?)))
+            .enumerate()
         {
-            let mut index = 0usize;
-            for p in placements {
-                let Some(sha256) = path_to_sha.get(p.path.as_ref()) else {
-                    continue;
-                };
-                desired.push((
-                    format!("{MODEL_ATTRIBUTE_PREFIX}{index}.sha256"),
-                    sha256.clone(),
-                ));
-                for (field, val, default) in [
-                    ("offset_mm", p.offset_mm, [0.0; 3]),
-                    ("rotate_deg", p.rotate_deg, [0.0; 3]),
-                    ("scale", p.scale, [1.0; 3]),
-                ] {
-                    if val
-                        .iter()
-                        .zip(default)
-                        .any(|(a, b)| (a - b).abs() > EPSILON)
-                    {
-                        desired.push((
-                            format!("{MODEL_ATTRIBUTE_PREFIX}{index}.{field}"),
-                            format!(
-                                "{},{},{}",
-                                fmt_num(val[0]),
-                                fmt_num(val[1]),
-                                fmt_num(val[2])
-                            ),
-                        ));
-                    }
+            desired.push((
+                format!("{MODEL_ATTRIBUTE_PREFIX}{index}.sha256"),
+                sha256.clone(),
+            ));
+            for (field, val, default) in [
+                ("offset_mm", p.offset_mm, [0.0; 3]),
+                ("rotate_deg", p.rotate_deg, [0.0; 3]),
+                ("scale", p.scale, [1.0; 3]),
+            ] {
+                if val
+                    .iter()
+                    .zip(default)
+                    .any(|(a, b)| (a - b).abs() > EPSILON)
+                {
+                    desired.push((
+                        format!("{MODEL_ATTRIBUTE_PREFIX}{index}.{field}"),
+                        format!(
+                            "{},{},{}",
+                            fmt_num(val[0]),
+                            fmt_num(val[1]),
+                            fmt_num(val[2])
+                        ),
+                    ));
                 }
-                index += 1;
-            }
-            if index > 0 {
-                matched_components += 1;
             }
         }
+        matched_components += usize::from(!desired.is_empty());
 
         if replace_model_attrs(
             doc,
@@ -306,6 +261,149 @@ pub(crate) fn embed_models_edits(
             warnings,
         },
     ))
+}
+
+/// KiCad replaces `:` with `_` in XML names and adds `_<number>` on
+/// conflict. Which footprint got which suffix is the exporter's decision:
+/// use its actual Location rather than recreating its identifier allocator.
+fn component_models(
+    doc: &Doc<'_>,
+    components: BTreeMap<&str, Vec<Node>>,
+    board: &Board<'_>,
+    warnings: &mut Vec<String>,
+) -> Vec<(Node, Vec<FootprintModel>)> {
+    let mut by_name = HashMap::<String, Vec<(usize, [f64; 2])>>::new();
+    for (index, (reference, at)) in board.footprint_placements().enumerate() {
+        if reference.is_empty() {
+            continue;
+        }
+        if reference.contains(':') {
+            by_name
+                .entry(reference.replace(':', "_"))
+                .or_default()
+                .push((index, at));
+        }
+        by_name
+            .entry(reference.into_owned())
+            .or_default()
+            .push((index, at));
+    }
+    let units = doc
+        .root()
+        .ok()
+        .and_then(|root| doc.child(root, "Ecad"))
+        .and_then(|ecad| doc.child(ecad, "CadHeader"))
+        .and_then(|header| doc.attr(header, "units"))
+        .and_then(|s| ipc2581::types::Units::from_ipc(s).ok());
+    let mut result = Vec::new();
+    for (name, nodes) in components {
+        let exact = by_name.get(name).map(Vec::as_slice).unwrap_or_default();
+        let suffixed = name
+            .rsplit_once('_')
+            .filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|(base, _)| by_name.get(base))
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let matched = match_footprints(doc, &nodes, exact, suffixed, units);
+        for (node, index) in nodes.into_iter().zip(matched) {
+            if index.is_none() && !(exact.is_empty() && suffixed.is_empty()) {
+                warnings.push(format!(
+                    "{name}: no unique footprint at exported location; skipped 3D models"
+                ));
+            }
+            let models = index
+                .into_iter()
+                .flat_map(|i| board.footprint_models(i))
+                .filter(|model| {
+                    if model.hidden {
+                        return false;
+                    }
+                    if model.scale.iter().all(|v| v.is_finite() && *v > 0.0) {
+                        return true;
+                    }
+                    warnings.push(format!(
+                        "{name}: skipped 3D model {} with non-positive scale {:?}",
+                        model.file.path, model.scale
+                    ));
+                    false
+                })
+                .collect();
+            result.push((node, models));
+        }
+    }
+    result
+}
+
+/// Match one group of identically named IPC components. Only an equal-sized
+/// group of unsuffixed references has the legacy declaration-order fallback.
+fn match_footprints(
+    doc: &Doc<'_>,
+    nodes: &[Node],
+    exact: &[(usize, [f64; 2])],
+    suffixed: &[(usize, [f64; 2])],
+    units: Option<ipc2581::types::Units>,
+) -> Vec<Option<usize>> {
+    let ordered_fallback = suffixed.is_empty() && exact.len() == nodes.len();
+    if ordered_fallback && exact.len() == 1 {
+        return vec![Some(exact[0].0)];
+    }
+    let mut matched = vec![None; nodes.len()];
+    let mut claimed = HashSet::new();
+    let mut candidates = Vec::new();
+    for (i, &node) in nodes.iter().enumerate() {
+        let loc = doc.child(node, "Location");
+        let coord = |axis| {
+            Some(ipc2581::units::to_mm(
+                doc.attr(loc?, axis)?.parse().ok()?,
+                units?,
+            ))
+        };
+        if let Some((x, y)) = coord("x").zip(coord("y")) {
+            let mut hits = Vec::new();
+            let mut best = f64::INFINITY;
+            for &(id, [fx, fy]) in exact.iter().chain(suffixed) {
+                let delta = (x - fx).abs().max((y - fy).abs());
+                // Allow export rounding but prefer the actual coordinate over
+                // a neighbour that happens to be inside the same tolerance.
+                if delta > 1e-4 {
+                    continue;
+                }
+                if delta < best - EPSILON {
+                    hits.clear();
+                    best = delta;
+                }
+                if (delta - best).abs() <= EPSILON {
+                    hits.push(id);
+                }
+            }
+            if !hits.is_empty() {
+                candidates.push((i, hits, best));
+            }
+        }
+    }
+    // First reserve unambiguous positions. For co-located legacy occurrences,
+    // prefer board order *at that position* before considering unplaced nodes.
+    candidates
+        .sort_by(|(_, a, da), (_, b, db)| a.len().cmp(&b.len()).then_with(|| da.total_cmp(db)));
+    for (i, hits, _) in candidates {
+        let mut free = hits.into_iter().filter(|id| !claimed.contains(id));
+        if let Some(id) = free.next()
+            && (ordered_fallback || free.next().is_none())
+        {
+            matched[i] = Some(id);
+            claimed.insert(id);
+        }
+    }
+    if ordered_fallback {
+        let mut rest = exact
+            .iter()
+            .map(|(id, _)| *id)
+            .filter(|id| !claimed.contains(id));
+        for slot in matched.iter_mut().filter(|slot| slot.is_none()) {
+            *slot = rest.next();
+        }
+    }
+    matched
 }
 
 /// Replace `existing` `diode.model.*` attributes on `parent` with `desired`,
@@ -506,10 +604,11 @@ fn push_attr(out: &mut String, tag: &str, name: &str, value: &str, indent: Optio
 fn load_and_encode_model(
     board: &Board<'_>,
     resolver: &ModelResolver,
-    path: &str,
+    file: &ModelFile,
 ) -> std::result::Result<EncodedModel, String> {
+    let path = &file.path;
     let (loaded, existing_zstd) = board
-        .load_model_with_zstd(resolver, path)
+        .load_model_with_zstd(resolver, file)
         .map_err(|err| format!("skipped 3D model {path}: {err}"))?;
     encode_loaded_model(path, loaded, existing_zstd, pcb_step::MAX_EXTERNAL_BYTES)
 }
@@ -737,6 +836,59 @@ mod tests {
   </Ecad>
 </IPC-2581>
 "#;
+
+    #[test]
+    fn same_embedded_name_resolves_in_each_footprint_then_the_board() {
+        let file = |bytes: &[u8]| {
+            format!(
+                r#"(embedded_files (file (name "part.step") (type model) (data |{}|)))"#,
+                encode_kicad_embedded(bytes)
+            )
+        };
+        let footprint = |reference: &str, files: &str| {
+            format!(
+                r#"(footprint "P" (property "Reference" "{reference}") (model "kicad-embed://part.step") {files})"#
+            )
+        };
+        let r = footprint("R1", &file(SAMPLE_STEP_A));
+        // A sibling's local file is not a board-wide fallback.
+        for (u, global, expected) in [
+            (file(SAMPLE_STEP_B), String::new(), Some(sha(SAMPLE_STEP_B))),
+            (String::new(), file(SAMPLE_STEP_B), Some(sha(SAMPLE_STEP_B))),
+            (String::new(), String::new(), None),
+        ] {
+            let board = format!("(kicad_pcb {global} {r} {})", footprint("U1", &u));
+            let result =
+                embed_models(SAMPLE_IPC, board.as_bytes(), &ModelResolver::default()).unwrap();
+            let extracted = extract_embedded_models(&result.xml).unwrap();
+            assert_eq!(extracted.components["R1"][0].sha256, sha(SAMPLE_STEP_A));
+            assert_eq!(
+                extracted
+                    .components
+                    .get("U1")
+                    .map(|models| &models[0].sha256),
+                expected.as_ref()
+            );
+        }
+    }
+
+    #[test]
+    fn rewritten_refdes_selects_the_footprint_at_the_exported_location() {
+        // Source order is the reverse of IPC order; both references normalize
+        // to TP_1, and the footprint whose name won has no model at all.
+        let board = format!(
+            r#"(kicad_pcb
+            (footprint "P" (at 30 40) (property "Reference" "TP:1") (model "kicad-embed://part.step"))
+            (footprint "P" (at 10 20) (property "Reference" "TP_1"))
+            (embedded_files (file (name "part.step") (type model) (data |{}|))))"#,
+            encode_kicad_embedded(SAMPLE_STEP_A)
+        );
+        let xml = SAMPLE_IPC.replace("R1", "TP_1").replace("U1", "TP_1_1");
+        let result = embed_models(&xml, board.as_bytes(), &ModelResolver::default()).unwrap();
+        let extracted = extract_embedded_models(&result.xml).unwrap();
+        assert!(!extracted.components.contains_key("TP_1"));
+        assert_eq!(extracted.components["TP_1_1"][0].sha256, sha(SAMPLE_STEP_A));
+    }
 
     #[test]
     fn round_trips_models_validates_schema_and_is_idempotent() {
@@ -980,6 +1132,20 @@ mod tests {
         assert_eq!(dup.components["J1"][0].sha256, sha(SAMPLE_STEP_A));
         assert_eq!(dup.components["J1"][1].sha256, sha(SAMPLE_STEP_B));
         assert_eq!(dup.components["J1"][1].offset_mm, [0.0, 0.0, 1.0]);
+
+        // Reverse IPC and footprint order. The second Component identifies
+        // A by Location even when the first Component lacks a usable location.
+        for first in [r#"x="20" y="-10""#, r#"x="90" y="-90""#] {
+            let xml = dup_ipc
+                .replace(r#"x="10" y="-20""#, first)
+                .replace(r#"x="30" y="-40""#, r#"x="10" y="-10""#);
+            let out = embed_models(&xml, dup_pcb.as_bytes(), &ModelResolver::default()).unwrap();
+            let got = extract_embedded_models(&out.xml).unwrap();
+            let refs = &got.components["J1"];
+            assert_eq!(refs[0].sha256, sha(SAMPLE_STEP_B));
+            assert_eq!(refs[0].offset_mm, [0.0, 0.0, 1.0]);
+            assert_eq!(refs[1].sha256, sha(SAMPLE_STEP_A));
+        }
 
         // Decoded STEP payloads above the size cap are rejected before embedding.
         let loaded = || pcb_step::LoadedModel {

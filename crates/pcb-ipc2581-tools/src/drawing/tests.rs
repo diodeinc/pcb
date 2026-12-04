@@ -486,6 +486,13 @@ fn perforations_are_rows_and_holes_apart_are_tooling() {
 }
 
 #[test]
+fn standalone_title_keeps_its_authored_fab_prefix() {
+    with_source(&BOARD.replace("widget", "fab_2_sensor"), |source| {
+        assert_eq!(data::design_name(source), "fab_2_sensor");
+    });
+}
+
+#[test]
 fn a_fab_panel_draws_each_type_of_assembly_panel_as_the_board_array() {
     let xml = fab_panel();
     with_source(&xml, |source| {

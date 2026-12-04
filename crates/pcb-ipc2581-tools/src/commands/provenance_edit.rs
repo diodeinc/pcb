@@ -55,12 +55,17 @@ pub fn name_board(xml: &str, name: &str, revision: &str) -> Result<String> {
             );
         }
     }
-    edits.extend(
-        doc.find_all("BomHeader")
-            .into_iter()
-            .filter(|&h| doc.attr(h, "revision").is_some_and(|v| v.contains("${")))
-            .map(|h| doc.set_attr(h, "revision", revision)),
-    );
+    for header in doc.find_all("BomHeader") {
+        if let Some(template) = doc.attr(header, "revision")
+            && template.contains("${PCB_VERSION}")
+        {
+            edits.push(doc.set_attr(
+                header,
+                "revision",
+                &template.replace("${PCB_VERSION}", revision),
+            ));
+        }
+    }
     let xml = doc.apply(edits)?;
     ipc2581::Ipc2581::parse(&xml).context("IPC-2581 with its board named did not parse")?;
     Ok(xml)
@@ -129,7 +134,7 @@ mod tests {
 
     #[test]
     fn names_the_board_and_expands_its_revision() {
-        let exported = XML.replace(r#"revision="1""#, r#"revision="${PCB_VERSION}""#);
+        let exported = XML.replace(r#"revision="1""#, r#"revision="HW-${PCB_VERSION}-${SITE}""#);
         let named = name_board(&exported, "Mockingbird Feather", "v0.4.0").unwrap();
         ipc2581::validate(&named).unwrap();
         let ipc = ipc2581::Ipc2581::parse(&named).unwrap();
@@ -144,7 +149,7 @@ mod tests {
         assert!(
             !named.contains(r#"Step name="board""#) && !named.contains(r#"StepRef name="board""#)
         );
-        assert!(named.contains(r#"assembly="board" revision="v0.4.0""#));
+        assert!(named.contains(r#"assembly="board" revision="HW-v0.4.0-${SITE}""#));
 
         // A stated revision is the designer's and stays.
         let named = name_board(XML, "Porter", "v1.0.5").unwrap();

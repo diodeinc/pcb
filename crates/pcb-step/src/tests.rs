@@ -125,6 +125,28 @@ fn parses_board_semantics() {
 }
 
 #[test]
+fn legacy_board_uses_declared_copper_names_for_modules_and_vias() {
+    let source = "(kicad_pcb (version 20171130)
+        (layers (0 Top signal) (1 Ground power) (31 Bottom signal) (37 F.SilkS user))
+        (module P (layer Bottom) (at 3 4) (fp_text reference R1) (model part.step))
+        (via (at 1 1) (size 1) (drill 0.5) (layers Top Bottom)))";
+    let board = Board::parse(source.as_bytes()).unwrap();
+    assert_eq!(board.copper_layers(), ["Top", "Ground", "Bottom"]);
+    assert_eq!((board.vias[0].top, board.vias[0].bottom), (0, 2));
+    assert!(board.footprints[0].back);
+    assert_eq!(board.footprints[0].reference, "R1");
+    assert_eq!(
+        board.footprint_models(0).next().unwrap().file.path,
+        "part.step"
+    );
+    let canonical = source.replace("(layers Top Bottom)", "(layers F.Cu B.Cu)");
+    let alternate = Board::parse(canonical.as_bytes()).unwrap();
+    assert_eq!((alternate.vias[0].top, alternate.vias[0].bottom), (0, 2));
+    let bad = source.replace("(layers Top Bottom)", "(layers Top F.SilkS)");
+    assert!(Board::parse(bad.as_bytes()).is_err());
+}
+
+#[test]
 fn stackup_gives_kicad_body_extents() {
     let text = parse("");
     let board = Board::parse(text.as_bytes()).unwrap();

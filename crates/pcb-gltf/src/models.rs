@@ -65,7 +65,7 @@ pub(crate) fn tessellate(
     let loaded: Vec<_> = scene
         .models
         .par_iter()
-        .map(|model| board.load_model(&options.models, &model.key))
+        .map(|model| board.load_model(&options.models, &model.file))
         .collect();
 
     let mut report = Report::default();
@@ -76,7 +76,7 @@ pub(crate) fn tessellate(
     let mut payload_of = Vec::with_capacity(loaded.len());
     for (model, loaded) in scene.models.iter().zip(loaded) {
         if let Err(err) = &loaded {
-            report.model_error(&model.key, err);
+            report.model_error(&model.file.path, err);
         }
         payload_of.push(loaded.map(|loaded| {
             let key = (content_hash(&loaded.bytes), loaded.format);
@@ -117,7 +117,7 @@ pub(crate) fn tessellate(
                     meshes.push(mesh);
                     meshes.len() - 1
                 })
-                .inspect_err(|err| report.model_error(&payloads[i].model.key, err))
+                .inspect_err(|err| report.model_error(&payloads[i].model.file.path, err))
         })
         .collect();
     let (of_model, outcomes) = payload_of
@@ -144,7 +144,7 @@ struct Tessellated {
 /// Tessellate one payload and simplify it within `simplify_error` model
 /// millimetres.
 fn tessellate_one(payload: &Payload, simplify_error: f32, cache: &ModelCache) -> Tessellated {
-    let key = &payload.model.key;
+    let key = &payload.model.file.path;
     let step = match payload.format {
         ModelFormat::Wrl => {
             let mut notes = Vec::new();

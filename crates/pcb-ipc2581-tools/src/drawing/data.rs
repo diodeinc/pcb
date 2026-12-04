@@ -12,7 +12,7 @@ use pcb_ir::dialects::ipc::{
     ArtworkScope, Feature, FeatureKind, FeatureSpan, FiducialKind, PlatingKind,
     ProfileOccurrenceRole, ProfileSet, SimpleShape, profile_occurrences_for,
 };
-use pcb_ir::dialects::ipc::{Design, Document, LayerId, LayoutStepKind};
+use pcb_ir::dialects::ipc::{Design, Document, LayerId, LayoutPurpose, LayoutStep, LayoutStepKind};
 use pcb_ir::dialects::{LayerRole, Side};
 use pcb_ir::geom::{BBox, ContourBuf, Point, Resolution};
 
@@ -979,16 +979,18 @@ impl PanelType {
     }
 }
 
+fn fab_panel_root(layout: &Document) -> Option<&LayoutStep> {
+    let (_, root) = pcb_ir::dialects::ipc::root_panel_step(layout)?;
+    (root.purpose == LayoutPurpose::FabricationPanel).then_some(root)
+}
+
 impl FabPanel {
     pub fn of(source: &Source<'_>) -> Result<Option<Self>> {
         let imported = source.imported;
         let geometry = &imported.geometry;
-        let Some((_, step)) = pcb_ir::dialects::ipc::root_panel_step(geometry) else {
+        let Some(step) = fab_panel_root(geometry) else {
             return Ok(None);
         };
-        if step.purpose != pcb_ir::dialects::ipc::LayoutPurpose::FabricationPanel {
-            return Ok(None);
-        }
         let root_name = imported.resolve(step.source_step_ref);
         let attribute = |name: &str| {
             let steps = source.ipc.ecad()?.cad_data.steps.iter();
@@ -1166,13 +1168,19 @@ pub fn fab_panel_notes(source: &Source<'_>, scored: bool, tabbed: bool) -> Vec<S
 /// The board the drawn layout places, by the name its designer gave it.
 pub fn design_name(source: &Source<'_>) -> String {
     let geometry = &source.imported.geometry;
-    pcb_ir::dialects::ipc::board_step(geometry)
-        .map(|(_, step)| display_name(source.imported.resolve(step.source_step_ref)).to_string())
-        .unwrap_or_else(|| "UNNAMED".to_string())
+    let Some((_, step)) = pcb_ir::dialects::ipc::board_step(geometry) else {
+        return "UNNAMED".to_string();
+    };
+    let name = source.imported.resolve(step.source_step_ref);
+    // Check the original file's root, even when drawing one array out of it.
+    if source.accessor.layout().and_then(fab_panel_root).is_some() {
+        return display_name(name).to_string();
+    }
+    name.to_string()
 }
 
 /// A name without the `fab_N_` prefix `fab-panel create` gives each input's.
-pub fn display_name(name: &str) -> &str {
+fn display_name(name: &str) -> &str {
     let Some(rest) = name.strip_prefix("fab_") else {
         return name;
     };

@@ -179,17 +179,36 @@ impl From<std::io::Error> for Error {
     }
 }
 
+/// A model path resolved in its footprint's scope. Use the whole key to
+/// share work: two footprints can embed different files under the same path.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ModelFile {
+    pub path: String,
+    embedded: Option<usize>,
+}
+
 impl Board<'_> {
-    /// The embedded STEP payload for a model reference. An exact name wins;
-    /// otherwise case is ignored, as it is for files on disk.
-    fn embedded_step(&self, key: &str) -> Option<&[u8]> {
+    fn model_file(&self, fp: &board::Footprint, path: std::borrow::Cow<'_, str>) -> ModelFile {
+        let name = path.strip_prefix("kicad-embed://").unwrap_or(&path);
+        let embedded = self
+            .embedded_named(name, fp.embedded.clone())
+            .or_else(|| self.embedded_named(name, self.board_files.iter().copied()));
+        ModelFile {
+            path: path.into_owned(),
+            embedded,
+        }
+    }
+
+    /// Within one scope an exact name wins, then a case-insensitive match.
+    fn embedded_named(&self, key: &str, files: impl Iterator<Item = usize>) -> Option<usize> {
         let mut fallback = None;
-        for file in &self.embedded {
+        for index in files {
+            let file = &self.embedded[index];
             if file.name == key {
-                return Some(file.data);
+                return Some(index);
             }
             if file.name.eq_ignore_ascii_case(key) {
-                fallback.get_or_insert(file.data);
+                fallback.get_or_insert(index);
             }
         }
         fallback
@@ -198,9 +217,9 @@ impl Board<'_> {
     pub fn load_model(
         &self,
         resolver: &ModelResolver,
-        reference: &str,
+        file: &ModelFile,
     ) -> Result<LoadedModel, ModelError> {
-        self.load_model_with_zstd(resolver, reference)
+        self.load_model_with_zstd(resolver, file)
             .map(|(loaded, _)| loaded)
     }
 
@@ -209,18 +228,19 @@ impl Board<'_> {
     pub fn load_model_with_zstd(
         &self,
         resolver: &ModelResolver,
-        reference: &str,
+        file: &ModelFile,
     ) -> Result<(LoadedModel, Option<Vec<u8>>), ModelError> {
-        let embedded = reference.strip_prefix("kicad-embed://");
-        let name = embedded.unwrap_or(reference);
-        let Some(data) = self.embedded_step(name) else {
-            return match embedded {
-                Some(_) => Err(ModelError::Absent("not embedded in the board".to_owned())),
-                None => resolver.load(reference).map(|loaded| (loaded, None)),
-            };
+        let Some(index) = file.embedded else {
+            if file.path.starts_with("kicad-embed://") {
+                return Err(ModelError::Absent(
+                    "not embedded in the footprint or board".to_owned(),
+                ));
+            }
+            return resolver.load(&file.path).map(|loaded| (loaded, None));
         };
-        let format = ModelFormat::of_path(name).ok_or_else(models::unsupported_format)?;
-        let zstd = base64_decode(data).map_err(|e| ModelError::Failed(e.to_string()))?;
+        let format = ModelFormat::of_path(&file.path).ok_or_else(models::unsupported_format)?;
+        let zstd = base64_decode(self.embedded[index].data)
+            .map_err(|e| ModelError::Failed(e.to_string()))?;
         let bytes = pcb_sexpr::kicad::embedded::decode_zstd_stream(&zstd)
             .map_err(|e| ModelError::Failed(Error::Zstd(e).to_string()))?;
         let reusable = zstd.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]).then_some(zstd);
@@ -515,7 +535,7 @@ fn load_model(
             model.scale
         )));
     }
-    let loaded = board.load_model(resolver, &model.key)?;
+    let loaded = board.load_model(resolver, &model.file)?;
     if loaded.format != ModelFormat::Step {
         return Err(ModelError::Unsupported(
             "VRML models cannot be written to STEP".to_owned(),
@@ -580,7 +600,7 @@ fn export_components(
             let model = &scene.models[index];
             outcomes.push(loaded.as_ref().map(|_| ()).map_err(Clone::clone));
             match loaded {
-                Err(err) => report.model_error(&model.key, &err),
+                Err(err) => report.model_error(&model.file.path, &err),
                 Ok(ready) => {
                     let Ready {
                         hash,
