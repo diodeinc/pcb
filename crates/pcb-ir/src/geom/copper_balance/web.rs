@@ -67,7 +67,7 @@ pub(super) struct BuiltHoneycombWeb {
     pub(super) area_mm2: f64,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct ClippedEdge {
     start: Point,
     end: Point,
@@ -136,20 +136,127 @@ struct Judge<'a> {
     min_void_inradius: f64,
 }
 
+/// Reuse a local union until a stroke in its window changes. A larger window
+/// is needed only when a potentially undersized pocket runs off its edge.
+struct RimWindow {
+    core: BBox,
+    window: BBox,
+    boundary: Option<Vec<ContourBuf>>,
+    walls: Vec<ClippedEdge>,
+    copper: ContourSet,
+    slivers: Vec<Vec<[f64; 2]>>,
+}
+
+impl RimWindow {
+    fn cover(bounds: BBox, resolution: crate::geom::Resolution) -> Vec<Self> {
+        const SIDE: f64 = 12.;
+        let mut tiles = Vec::new();
+        for row in 0..(bounds.height() / SIDE).ceil() as usize {
+            for col in 0..(bounds.width() / SIDE).ceil() as usize {
+                let x = bounds.min.x + col as f64 * SIDE;
+                let y = bounds.min.y + row as f64 * SIDE;
+                let max = Point::new(
+                    (bounds.min.x + (col + 1) as f64 * SIDE).min(bounds.max.x),
+                    (bounds.min.y + (row + 1) as f64 * SIDE).min(bounds.max.y),
+                );
+                tiles.push(Self::new(BBox::new(Point::new(x, y), max), resolution));
+            }
+        }
+        tiles
+    }
+
+    fn new(core: BBox, resolution: crate::geom::Resolution) -> Self {
+        Self {
+            core,
+            window: core.expand(2.),
+            boundary: None,
+            walls: Vec::new(),
+            copper: ContourSet::empty(resolution),
+            slivers: Vec::new(),
+        }
+    }
+
+    fn refresh(&mut self, band: &ContourSet, judge: &Judge<'_>) -> Result<(), AccuracyError> {
+        let resolution = judge.usable.resolution;
+        'grow: loop {
+            let window = self.window;
+            let walls: Vec<_> = judge
+                .rim_edges
+                .iter()
+                .copied()
+                .filter(|e| e.bbox(0.5 * e.width_mm()).intersects(window))
+                .collect();
+            if self.boundary.is_some() && self.walls == walls {
+                return Ok(());
+            }
+            let boundary = self.boundary.get_or_insert_with(|| {
+                band.bounded_rings()
+                    .filter(|(_, bounds)| bounds.intersects(window))
+                    .filter_map(|(r, _)| clip_ring(r, window))
+                    .map(|r| ring_contour(&r))
+                    .collect()
+            });
+            let copper = rim_union(boundary, &walls, resolution)?;
+            let inner = window.expand(-1e-6);
+            let inside = |b: BBox| inner.contains_point(b.min) && inner.contains_point(b.max);
+            if !copper.is_empty() && !inside(judge.usable.bbox) {
+                let open = ContourSet::rectangle(window, resolution).difference(&copper)?;
+                // A partial void which already fits the minimum disk cannot be
+                // an undersized pocket. Otherwise don't guess across the seam.
+                for piece in open.rings() {
+                    let area = ring_signed_area(piece);
+                    if area <= 0. {
+                        continue;
+                    }
+                    let b = ring_bbox(piece);
+                    if !inside(b)
+                        && b.intersects(self.core)
+                        && !judge.large(area, b)
+                        && centroid_clearance(piece)
+                            < judge.min_void_inradius + SLIVER_PROOF_MARGIN_MM
+                    {
+                        let part = ContourSet::from_rings(
+                            vec![piece.to_vec()],
+                            FillRule::NonZero,
+                            resolution.strict(),
+                        )?;
+                        if !fits_disk(
+                            &part,
+                            judge.min_void_inradius + STROKE_ACCURACY.max_error_mm(),
+                        )? {
+                            self.window = window.expand(0.5 * window.width().max(window.height()));
+                            self.boundary = None;
+                            continue 'grow;
+                        }
+                    }
+                }
+            }
+            self.slivers.clear();
+            for (ring, bounds) in copper.bounded_rings() {
+                if !bounds.intersects(self.core) || !inside(bounds) || ring_signed_area(ring) >= 0.
+                {
+                    continue;
+                }
+                // Use an actual vertex: a bent pocket's box center can be
+                // in a core the pocket never enters.
+                let &[x, y] = ring
+                    .iter()
+                    .min_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])))
+                    .unwrap();
+                if self.core.contains_point(Point::new(x, y)) && judge.is_sliver(ring)? {
+                    self.slivers.push(ring.to_vec());
+                }
+            }
+            self.walls = walls;
+            self.copper = copper;
+            return Ok(());
+        }
+    }
+}
+
 impl Judge<'_> {
-    fn slivers<'a>(&self, union: &'a ContourSet) -> Result<Vec<&'a [[f64; 2]]>, AccuracyError> {
-        union
-            .rings
-            .par_iter()
-            .filter_map(|ring| {
-                self.is_sliver(ring)
-                    .map(|sliver| sliver.then_some(ring.as_slice()))
-                    .transpose()
-            })
-            // Report the first geometry error in ring order, not worker order.
-            .collect::<Vec<_>>()
-            .into_iter()
-            .collect()
+    fn large(&self, area: f64, bbox: BBox) -> bool {
+        area > 2.5 * self.pitch * self.pitch && bbox.width().min(bbox.height()) > 1.5 * self.pitch
     }
 
     fn is_sliver(&self, ring: &[[f64; 2]]) -> Result<bool, AccuracyError> {
@@ -158,9 +265,7 @@ impl Judge<'_> {
             return Ok(false); // Only holes wind clockwise.
         }
         let hole_bbox = ring_bbox(ring);
-        if -area > 2.5 * self.pitch * self.pitch
-            && hole_bbox.width().min(hole_bbox.height()) > 1.5 * self.pitch
-        {
+        if self.large(-area, hole_bbox) {
             return Ok(false);
         }
         // A void holding a disc well past the sliver inradius around its
@@ -387,6 +492,7 @@ struct WebBuilder<'a> {
     usable: &'a ContourSet,
     depths: DepthField<'a>,
     rim_cache: FxHashMap<i64, Option<Vec<Vec<Point>>>>,
+    last_perimeter: Option<Perimeter>,
     /// Per rim width: whether it pinches a channel.
     pinch_cache: FxHashMap<u64, bool>,
     lattice: DenseCopperLattice,
@@ -396,6 +502,13 @@ struct WebBuilder<'a> {
     w_min: f64,
     w_max: f64,
     profile: DenseCopperBalanceProfile,
+}
+
+struct Perimeter {
+    width: f64,
+    rings: Vec<Vec<Point>>,
+    band: ContourSet,
+    windows: Vec<RimWindow>,
 }
 
 /// Build the sliver-free all-lines honeycomb web for a perforated balance
@@ -438,6 +551,7 @@ pub(super) fn build_honeycomb_web(
         usable,
         depths: DepthField::new(&prepared_usable),
         rim_cache: FxHashMap::default(),
+        last_perimeter: None,
         pinch_cache: FxHashMap::default(),
         lattice,
         site_table,
@@ -666,11 +780,16 @@ impl<'a> WebBuilder<'a> {
         edges: &mut Vec<ClippedEdge>,
     ) -> Result<f64, AccuracyError> {
         let resolution = self.usable.resolution;
-        let boundary = self
-            .rim_band(boundary_rings, rim_w)?
-            .rings()
-            .map(ring_contour)
-            .collect::<Vec<_>>();
+        let mut perimeter = match self.last_perimeter.take() {
+            Some(p) if p.width == rim_w && p.rings == boundary_rings => p,
+            _ => Perimeter {
+                width: rim_w,
+                rings: boundary_rings.to_vec(),
+                band: self.rim_band(boundary_rings, rim_w)?,
+                windows: RimWindow::cover(self.usable.bbox, resolution),
+            },
+        };
+        let windows = &mut perimeter.windows;
 
         let cell_radius = self.lattice.pitch_mm / SQRT_3;
         let min_copper = self.profile.min_copper_web_mm;
@@ -723,7 +842,6 @@ impl<'a> WebBuilder<'a> {
                     cap_mask.extend(hex_neighbors(edge.sites.0));
                 }
             }
-            let union = rim_union(&boundary, &rim_edges, resolution)?;
             let judge = Judge {
                 usable: self.usable,
                 rim: &rim_line,
@@ -731,15 +849,22 @@ impl<'a> WebBuilder<'a> {
                 pitch: self.lattice.pitch_mm,
                 min_void_inradius: self.profile.minimum_partial_void_inradius_mm(),
             };
+            windows
+                .par_iter_mut()
+                .map(|w| w.refresh(&perimeter.band, &judge))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .collect::<Result<(), _>>()?;
             let wedges = self.rim_wedges(&rim_indices, edges, &rim_line);
 
             if pass + 1 < MAX_SLIVER_PASSES
                 && !rim_edges.is_empty()
                 && let Some(drop_flags) = self.find_sliver_edges_to_drop(
-                    judge
-                        .slivers(&union)?
-                        .into_iter()
-                        .chain(wedges.iter().map(Vec::as_slice)),
+                    windows
+                        .iter()
+                        .flat_map(|w| &w.slivers)
+                        .chain(&wedges)
+                        .map(Vec::as_slice),
                     &rim_indices,
                     edges,
                 )
@@ -754,7 +879,8 @@ impl<'a> WebBuilder<'a> {
                 continue;
             }
 
-            let rim_area_mm2 = self.measure_rim_area(&union, &deep_cells, &cap_mask)?;
+            let rim_area_mm2 = self.measure_rim_area(windows, &deep_cells, &cap_mask)?;
+            self.last_perimeter = Some(perimeter);
             return Ok(deep_area_mm2 + rim_area_mm2);
         }
 
@@ -964,7 +1090,7 @@ impl<'a> WebBuilder<'a> {
     /// Rim copper outside the deep cells, which are counted analytically.
     fn measure_rim_area(
         &self,
-        union: &ContourSet,
+        windows: &[RimWindow],
         deep_cells: &FxHashMap<DenseCopperLatticeSite, f64>,
         cap_mask: &rustc_hash::FxHashSet<DenseCopperLatticeSite>,
     ) -> Result<f64, AccuracyError> {
@@ -987,8 +1113,26 @@ impl<'a> WebBuilder<'a> {
                 hex.iter().map(|&o| [c.x + o.x, c.y + o.y]).collect()
             })
             .collect();
-        let mask = ContourSet::from_rings(border_polys, FillRule::NonZero, self.usable.resolution)?;
-        Ok(union.difference(&mask)?.area())
+        let resolution = self.usable.resolution;
+        windows
+            .par_iter()
+            .map(|w| {
+                if w.copper.is_empty() {
+                    return Ok(0.);
+                }
+                let mask = border_polys
+                    .iter()
+                    .filter(|poly| ring_bbox(poly).intersects(w.core))
+                    .cloned()
+                    .collect();
+                let core = ContourSet::rectangle(w.core, resolution).difference(
+                    &ContourSet::from_rings(mask, FillRule::NonZero, resolution)?,
+                )?;
+                Ok(w.copper.intersection(&core)?.area())
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .sum()
     }
 }
 
@@ -1990,21 +2134,24 @@ mod tests {
         let walls = (0..corners.len())
             .map(|i| wall(corners[i], corners[(i + 1) % corners.len()]))
             .collect::<Vec<_>>();
-        let slivers = |walls: &[ClippedEdge]| {
-            let union = rim_union(&[], walls, usable.resolution).unwrap();
+        let mut windows = RimWindow::cover(usable.bbox, usable.resolution);
+        let mut slivers = |walls: &[ClippedEdge]| {
             let rim = RimLine::new(&[], 0.);
-            Judge {
+            let judge = Judge {
                 usable: &usable,
                 rim: &rim,
                 rim_edges: walls,
                 pitch: V1.pitch_mm,
                 min_void_inradius: V1.minimum_partial_void_inradius_mm(),
+            };
+            for w in &mut windows {
+                w.refresh(&ContourSet::empty(usable.resolution), &judge)
+                    .unwrap();
             }
-            .slivers(&union)
-            .unwrap()
-            .into_iter()
-            .map(<[_]>::to_vec)
-            .collect::<Vec<_>>()
+            windows
+                .iter()
+                .flat_map(|w| w.slivers.iter().cloned())
+                .collect::<Vec<_>>()
         };
         let closed = slivers(&walls);
         assert_eq!(closed.len(), 1);
@@ -2128,6 +2275,7 @@ mod tests {
             },
             profile: V1,
             rim_cache: Default::default(),
+            last_perimeter: None,
             pinch_cache: Default::default(),
             site_table: SiteTable::spanning(std::iter::empty()),
             site_radii: vec![],

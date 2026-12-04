@@ -15,7 +15,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 - The rail artwork's brand tablet is the Diode mark alone on a 3.7 × 3.2 mm copper square, without the wordmark.
 - The rail artwork's graduation keeps its outline inside the room it claims, so no piece sits closer than the 0.35 mm rail clearance to another.
 - `pcb gltf export` groups copper by layer and adds per-vertex `_NET_ID` attributes to copper, pads, and vias. The root node’s `extras.pcb` manifest is now `pcb-scene/2` and includes stackup metadata and board and footprint bounds.
-- `pcb ipc board-array create --copper-balance` measures interior honeycomb cells directly and checks perimeter holes in parallel.
+- `pcb ipc board-array create --copper-balance` measures interior honeycomb cells directly and reuses unchanged sections of the perimeter when pruning narrow pockets.
 
 ### Fixed
 
