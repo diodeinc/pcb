@@ -8,6 +8,8 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+## [0.4.109] - 2026-12-04
+
 ### Changed
 
 - `pcb ipc board-array create --auto` places the rail artwork's printed Data Matrix and its title block as separate pieces, so a title block that does not fit beside the symbol moves to another rail with all its fields instead of dropping them.
@@ -2744,7 +2746,8 @@ Tvs(package="DO-214AA", direction="Unidirectional", reverse_standoff_voltage="24
 - Error on invalid type passed to `io()`
 - Format the auto-generated component .zen files
 
-[Unreleased]: https://github.com/diodeinc/pcb/compare/v0.4.108...HEAD
+[Unreleased]: https://github.com/diodeinc/pcb/compare/v0.4.109...HEAD
+[0.4.109]: https://github.com/diodeinc/pcb/compare/v0.4.108...v0.4.109
 [0.4.108]: https://github.com/diodeinc/pcb/compare/v0.4.107...v0.4.108
 [0.4.107]: https://github.com/diodeinc/pcb/compare/v0.4.106...v0.4.107
 [0.4.106]: https://github.com/diodeinc/pcb/compare/v0.4.105...v0.4.106
