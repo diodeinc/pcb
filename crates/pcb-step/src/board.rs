@@ -606,7 +606,10 @@ impl Physical {
         if self.full.is_some() {
             self.body()
         } else {
-            self.copper_surface()
+            // The copper is outside the core except on a board whose core
+            // fell back to the stated thickness; never sit inside it.
+            let (bottom, top) = self.copper_surface();
+            (bottom.min(0.0), top.max(self.core_top))
         }
     }
 }

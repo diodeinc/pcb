@@ -357,7 +357,15 @@ fn default_stackup_matches_kicad_construction() {
     // Too thin for the default copper and masks: the core falls back to
     // the stated thickness, and the full body must not add them again.
     let thin = text.replace("(thickness 1.6)", "(thickness 0.1)");
-    let physical = Board::parse(thin.as_bytes()).unwrap().physical(true);
+    let thin = Board::parse(thin.as_bytes()).unwrap();
+    // With copper, faces and models clear the fallback core, not the foil
+    // inside it.
+    let (bottom, top) = thin.physical(false).surface();
+    assert!(
+        (bottom + 0.035).abs() < 1e-9 && (top - 0.1).abs() < 1e-9,
+        "{bottom} {top}"
+    );
+    let physical = thin.physical(true);
     let (bottom, top) = physical.body();
     assert!((top - bottom - 0.1).abs() < 1e-9, "{bottom} {top}");
     // Machining is still measured from the front foil at 0.045, inside the
