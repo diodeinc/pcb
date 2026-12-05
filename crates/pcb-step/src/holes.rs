@@ -9,7 +9,7 @@
 //! The body is dielectric plus via fill, so a filled or capped via is not
 //! cut, and mask features (tenting, covering, plugging) leave it alone.
 //! Machining depths are measured from the outer copper surface, as KiCad
-//! measures them.
+//! measures them, and cut through whatever of the body lies outside it.
 
 use crate::board::{Backdrill, Machining, Mouth, Physical, Via};
 use crate::geom::Vec2;
@@ -52,12 +52,13 @@ pub(crate) fn pad_hole(
     machining: Machining,
     physical: &Physical,
 ) -> Option<RoundHole> {
+    let (z_bottom, z_top) = physical.body();
     profile(
         center,
         DrillSpec {
             r,
-            z_top: physical.body_top,
-            z_bottom: 0.0,
+            z_top,
+            z_bottom,
             machining,
         },
         physical,
@@ -91,12 +92,13 @@ pub(crate) fn via_hole(
         }
         return hole;
     }
+    let (body_bottom, body_top) = physical.body();
     let (z_top, z_bottom) = if via.top == 0 && via.bottom == last {
-        (physical.body_top, 0.0)
+        (body_top, body_bottom)
     } else if via.top == 0 {
-        (physical.body_top, physical.copper_z[via.bottom as usize].0)
+        (body_top, physical.copper_z[via.bottom as usize].0)
     } else if via.bottom == last {
-        (physical.copper_z[via.top as usize].1, 0.0)
+        (physical.copper_z[via.top as usize].1, body_bottom)
     } else {
         warnings.push(format!(
             "skipped buried via at ({:.3}, {:.3}) mm; the body has no face to cut it from",
@@ -132,18 +134,19 @@ fn backdrill_pocket(
     } else {
         return None;
     };
-    let floor = floor.clamp(0.0, physical.body_top);
+    let (bottom, top) = physical.body();
+    let floor = floor.clamp(bottom, top);
     let r = backdrill.r;
     let profile = if from_top {
-        if floor <= EPS {
-            vec![(physical.body_top, r), (0.0, r)]
+        if floor <= bottom + EPS {
+            vec![(top, r), (bottom, r)]
         } else {
-            vec![(physical.body_top, r), (floor, r), (floor, 0.0)]
+            vec![(top, r), (floor, r), (floor, 0.0)]
         }
-    } else if floor >= physical.body_top - EPS {
-        vec![(physical.body_top, r), (0.0, r)]
+    } else if floor >= top - EPS {
+        vec![(top, r), (bottom, r)]
     } else {
-        vec![(floor, 0.0), (floor, r), (0.0, r)]
+        vec![(floor, 0.0), (floor, r), (bottom, r)]
     };
     Some(RoundHole {
         center,
@@ -160,10 +163,11 @@ fn profile(
     physical: &Physical,
     warnings: &mut Vec<String>,
 ) -> Option<RoundHole> {
-    let body_top = physical.body_top;
+    let body = physical.body();
+    let surface = physical.copper_surface();
     let last = physical.copper_z.len().saturating_sub(1) as u32;
-    let reaches_top = spec.z_top >= body_top - EPS;
-    let reaches_bottom = spec.z_bottom <= EPS;
+    let reaches_top = spec.z_top >= body.1 - EPS;
+    let reaches_bottom = spec.z_bottom <= body.0 + EPS;
     let mut dropped = |what: &str| {
         warnings.push(format!(
             "drill at ({:.3}, {:.3}) mm: {what}",
@@ -182,12 +186,12 @@ fn profile(
         .copied();
     if reaches_top {
         if let Some(mouth) = spec.machining.front {
-            top = mouth_from_top(mouth, spec.r, body_top, physical.front_copper, &mut dropped);
+            top = mouth_from_top(mouth, spec.r, body, surface.1, &mut dropped);
         } else if let Some(backdrill) = front_backdrill {
-            top = backdrill_from_top(backdrill, spec.r, body_top, physical, &mut dropped);
+            top = backdrill_from_top(backdrill, spec.r, body, physical, &mut dropped);
         }
         if top.is_empty() {
-            top.push((body_top, spec.r));
+            top.push((body.1, spec.r));
         }
     } else {
         top.push((spec.z_top, 0.0));
@@ -205,12 +209,12 @@ fn profile(
         .copied();
     if reaches_bottom {
         if let Some(mouth) = spec.machining.back {
-            bottom = mouth_from_bottom(mouth, spec.r, physical.back_copper, &mut dropped);
+            bottom = mouth_from_bottom(mouth, spec.r, body, surface.0, &mut dropped);
         } else if let Some(backdrill) = back_backdrill {
-            bottom = backdrill_from_bottom(backdrill, spec.r, physical, &mut dropped);
+            bottom = backdrill_from_bottom(backdrill, spec.r, body, physical, &mut dropped);
         }
         if bottom.is_empty() {
-            bottom.push((0.0, spec.r));
+            bottom.push((body.0, spec.r));
         }
     } else {
         bottom.push((spec.z_bottom, spec.r));
@@ -245,14 +249,15 @@ fn profile(
 }
 
 /// Points from the top face down to where the drill radius takes over.
+/// `body` is the body's `(bottom, top)` and `surface` the front copper
+/// surface the depth is measured from.
 fn mouth_from_top(
     mouth: Mouth,
     r: f64,
-    body_top: f64,
-    copper: f64,
+    (bottom, top): (f64, f64),
+    surface: f64,
     dropped: &mut impl FnMut(&str),
 ) -> Vec<(f64, f64)> {
-    let surface = body_top + copper;
     match mouth {
         Mouth::Counterbore { r: bore, depth } => {
             let floor = surface - depth;
@@ -260,13 +265,13 @@ fn mouth_from_top(
                 dropped("counterbore is no wider than the drill; ignored");
                 return Vec::new();
             }
-            if floor >= body_top - EPS {
+            if floor >= top - EPS {
                 return Vec::new();
             }
-            if floor <= EPS {
-                return vec![(body_top, bore), (0.0, bore), (0.0, r)];
+            if floor <= bottom + EPS {
+                return vec![(top, bore), (bottom, bore), (bottom, r)];
             }
-            vec![(body_top, bore), (floor, bore), (floor, r)]
+            vec![(top, bore), (floor, bore), (floor, r)]
         }
         Mouth::Countersink {
             r: sink,
@@ -274,44 +279,53 @@ fn mouth_from_top(
             half_angle,
         } => {
             let slope = half_angle.tan();
-            let r_top = sink - copper * slope;
+            // The cone's radius at height z, `sink` at the copper surface.
+            // Through a full body's mask, above that surface, the hole stays
+            // `sink` wide, as the mask face's opening is.
+            let r_at = |z: f64| (sink - (surface - z) * slope).min(sink);
+            let r_top = r_at(top);
             if r_top <= r + EPS {
                 return Vec::new();
             }
+            let collar = |mut points: Vec<(f64, f64)>| {
+                if top > surface + EPS {
+                    points.insert(1, (surface, sink));
+                }
+                points
+            };
             let depth = depth.unwrap_or(sink / slope);
             let z_floor = surface - depth;
             let r_floor = (sink - depth * slope).max(0.0);
             if r_floor >= r {
                 // The cone ends above the drill radius on a flat shoulder.
-                if z_floor <= EPS {
-                    let r_at_zero = sink - surface * slope;
-                    return vec![(body_top, r_top), (0.0, r_at_zero), (0.0, r)];
+                if z_floor <= bottom + EPS {
+                    return collar(vec![(top, r_top), (bottom, r_at(bottom)), (bottom, r)]);
                 }
-                let mut points = vec![(body_top, r_top), (z_floor, r_floor)];
+                let mut points = vec![(top, r_top), (z_floor, r_floor)];
                 if r_floor > r + EPS {
                     points.push((z_floor, r));
                 }
-                points
+                collar(points)
             } else {
                 let z_meet = surface - (sink - r) / slope;
-                if z_meet <= EPS {
-                    let r_at_zero = sink - surface * slope;
-                    return vec![(body_top, r_top), (0.0, r_at_zero.max(r))];
+                if z_meet <= bottom + EPS {
+                    return collar(vec![(top, r_top), (bottom, r_at(bottom).max(r))]);
                 }
-                vec![(body_top, r_top), (z_meet, r)]
+                collar(vec![(top, r_top), (z_meet, r)])
             }
         }
     }
 }
 
-/// Points from where the drill radius ends down to the bottom face.
+/// Points from where the drill radius ends down to the bottom face, with
+/// the depth measured from the back copper `surface`.
 fn mouth_from_bottom(
     mouth: Mouth,
     r: f64,
-    copper: f64,
+    (bottom, _): (f64, f64),
+    surface: f64,
     dropped: &mut impl FnMut(&str),
 ) -> Vec<(f64, f64)> {
-    let surface = -copper;
     match mouth {
         Mouth::Counterbore { r: bore, depth } => {
             let ceiling = surface + depth;
@@ -319,10 +333,10 @@ fn mouth_from_bottom(
                 dropped("counterbore is no wider than the drill; ignored");
                 return Vec::new();
             }
-            if ceiling <= EPS {
+            if ceiling <= bottom + EPS {
                 return Vec::new();
             }
-            vec![(ceiling, r), (ceiling, bore), (0.0, bore)]
+            vec![(ceiling, r), (ceiling, bore), (bottom, bore)]
         }
         Mouth::Countersink {
             r: sink,
@@ -330,10 +344,17 @@ fn mouth_from_bottom(
             half_angle,
         } => {
             let slope = half_angle.tan();
-            let r_bottom = sink - copper * slope;
+            // As from the top: `sink` wide through a full body's mask.
+            let r_bottom = (sink - (bottom - surface) * slope).min(sink);
             if r_bottom <= r + EPS {
                 return Vec::new();
             }
+            let collar = |mut points: Vec<(f64, f64)>| {
+                if bottom < surface - EPS {
+                    points.insert(points.len() - 1, (surface, sink));
+                }
+                points
+            };
             let depth = depth.unwrap_or(sink / slope);
             let z_ceiling = surface + depth;
             let r_ceiling = (sink - depth * slope).max(0.0);
@@ -343,11 +364,11 @@ fn mouth_from_bottom(
                     points.push((z_ceiling, r));
                 }
                 points.push((z_ceiling, r_ceiling));
-                points.push((0.0, r_bottom));
-                points
+                points.push((bottom, r_bottom));
+                collar(points)
             } else {
                 let z_meet = surface + (sink - r) / slope;
-                vec![(z_meet, r), (0.0, r_bottom)]
+                collar(vec![(z_meet, r), (bottom, r_bottom)])
             }
         }
     }
@@ -356,7 +377,7 @@ fn mouth_from_bottom(
 fn backdrill_from_top(
     backdrill: Backdrill,
     r: f64,
-    body_top: f64,
+    (bottom, top): (f64, f64),
     physical: &Physical,
     dropped: &mut impl FnMut(&str),
 ) -> Vec<(f64, f64)> {
@@ -367,16 +388,17 @@ fn backdrill_from_top(
         dropped("backdrill is no wider than the drill; ignored");
         return Vec::new();
     }
-    let floor = layer.0.clamp(0.0, body_top);
-    if floor <= EPS {
-        return vec![(body_top, backdrill.r), (0.0, backdrill.r), (0.0, r)];
+    let floor = layer.0.clamp(bottom, top);
+    if floor <= bottom + EPS {
+        return vec![(top, backdrill.r), (bottom, backdrill.r), (bottom, r)];
     }
-    vec![(body_top, backdrill.r), (floor, backdrill.r), (floor, r)]
+    vec![(top, backdrill.r), (floor, backdrill.r), (floor, r)]
 }
 
 fn backdrill_from_bottom(
     backdrill: Backdrill,
     r: f64,
+    (bottom, top): (f64, f64),
     physical: &Physical,
     dropped: &mut impl FnMut(&str),
 ) -> Vec<(f64, f64)> {
@@ -387,6 +409,6 @@ fn backdrill_from_bottom(
         dropped("backdrill is no wider than the drill; ignored");
         return Vec::new();
     }
-    let ceiling = layer.1.clamp(0.0, physical.body_top);
-    vec![(ceiling, r), (ceiling, backdrill.r), (0.0, backdrill.r)]
+    let ceiling = layer.1.clamp(bottom, top);
+    vec![(ceiling, r), (ceiling, backdrill.r), (bottom, backdrill.r)]
 }

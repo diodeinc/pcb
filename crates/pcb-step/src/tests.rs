@@ -150,10 +150,12 @@ fn legacy_board_uses_declared_copper_names_for_modules_and_vias() {
 fn stackup_gives_kicad_body_extents() {
     let text = parse("");
     let board = Board::parse(text.as_bytes()).unwrap();
-    let physical = board.physical();
-    assert!((physical.body_top - 1.6162).abs() < 1e-9);
-    assert_eq!(physical.front_copper, 0.035);
-    assert_eq!(physical.back_copper, 0.035);
+    let physical = board.physical(false);
+    assert!((physical.core_top - 1.6162).abs() < 1e-9);
+    assert_eq!(
+        physical.copper_surface(),
+        (-0.035, physical.core_top + 0.035)
+    );
     assert_eq!(physical.copper_z.len(), 4);
     assert_eq!(physical.copper_z[3], (-0.035, 0.0));
     assert!((physical.copper_z[0].0 - 1.6162).abs() < 1e-9);
@@ -162,14 +164,234 @@ fn stackup_gives_kicad_body_extents() {
     assert!((color[0] - 0.2044548).abs() < 1e-5);
 }
 
+/// With no copper exported the body is the board as made, outer copper and
+/// mask included, and the tech faces and models move out to its faces; with
+/// any copper it stays KiCad's dielectric core so the copper sits on it.
+/// Front and back differ so a swapped side shows.
+#[test]
+fn body_spans_full_stackup_unless_copper_is_exported() {
+    use crate::scene::{LayerKind, Scene, Shape};
+    let text = format!(
+        r#"(kicad_pcb (version 20241229) (generator "pcbnew")
+  (general (thickness 1.6))
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user) (37 "F.SilkS" user) (39 "F.Mask" user) (38 "B.Mask" user))
+  (setup (stackup
+    (layer "F.Mask" (type "Top Solder Mask") (thickness 0.02))
+    (layer "F.Cu" (type "copper") (thickness 0.07))
+    (layer "dielectric 1" (type "core") (thickness 1.0))
+    (layer "B.Cu" (type "copper") (thickness 0.035))
+    (layer "B.Mask" (type "Bottom Solder Mask") (thickness 0.01))))
+{}
+(gr_text "X" (at 5 5) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+(segment (start 2 2) (end 8 2) (width 0.5) (layer "F.Cu") (net 0))
+(footprint "Lib:A" (layer "F.Cu") (at 10 10) (property "Reference" "U1")
+  (pad "1" thru_hole circle (at 0 0) (size 1.6 1.6) (drill 0.8) (layers "*.Cu" "*.Mask"))
+  (model "kicad-embed://cube.step" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0))))
+(footprint "Lib:A" (layer "B.Cu") (at 20 10) (property "Reference" "U2")
+  (model "kicad-embed://cube.step" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0))))
+{})"#,
+        rect_outline(0.0, 0.0, 30.0, 20.0),
+        embed("cube.step", &donor_step())
+    );
+    let board = Board::parse(text.as_bytes()).unwrap();
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    let scene = |options: &Options| Scene::build(&board, options, &mut Vec::new()).unwrap();
+    let body = |scene: &Scene| {
+        let layer = scene
+            .layers
+            .iter()
+            .find(|l| l.kind == LayerKind::Body)
+            .unwrap();
+        let Shape::Solids(prisms) = &layer.shape else {
+            panic!()
+        };
+        (prisms[0].z0, prisms[0].z1)
+    };
+    let face_z = |scene: &Scene, kind: LayerKind| {
+        let layer = scene.layers.iter().find(|l| l.kind == kind).unwrap();
+        let Shape::Faces { z, .. } = layer.shape else {
+            panic!()
+        };
+        z
+    };
+    let model_z = |scene: &Scene, reference: &str| {
+        let c = scene
+            .components
+            .iter()
+            .find(|c| c.reference == reference)
+            .unwrap();
+        c.transform.w_axis.z
+    };
+
+    // No copper: 0.01 + 0.035 + 1.0 + 0.07 + 0.02 = 1.135 mm, from the
+    // bottom of B.Mask to the top of F.Mask.
+    let full = scene(&Options::default());
+    let (z0, z1) = body(&full);
+    assert!(near(z0, -0.045) && near(z1, 1.09), "{z0} {z1}");
+    assert!(near(z1 - z0, 1.135));
+    assert!(near(
+        face_z(&full, LayerKind::Soldermask { front: true }),
+        1.09 + 0.015
+    ));
+    assert!(near(
+        face_z(&full, LayerKind::Soldermask { front: false }),
+        -0.045 - 0.015
+    ));
+    assert!(near(
+        face_z(&full, LayerKind::Silkscreen { front: true }),
+        1.09 + 0.04
+    ));
+    assert!(near(model_z(&full, "U1"), 1.09 + 0.05));
+    assert!(near(model_z(&full, "U2"), -0.045 - 0.05));
+
+    // Any copper: KiCad's core, with copper and models where KiCad puts them.
+    let copper = scene(&Options {
+        tracks: true,
+        ..Options::default()
+    });
+    let (z0, z1) = body(&copper);
+    assert!(near(z0, 0.0) && near(z1, 1.0), "{z0} {z1}");
+    assert!(near(
+        face_z(&copper, LayerKind::Soldermask { front: true }),
+        1.07 + 0.015
+    ));
+    assert!(near(
+        face_z(&copper, LayerKind::Soldermask { front: false }),
+        -0.035 - 0.015
+    ));
+    assert!(near(model_z(&copper, "U1"), 1.07 + 0.05));
+    assert!(near(model_z(&copper, "U2"), -0.035 - 0.05));
+    let layer = copper
+        .layers
+        .iter()
+        .find(|l| l.kind == LayerKind::Copper { layer: 0 })
+        .unwrap();
+    let Shape::Solids(prisms) = &layer.shape else {
+        panic!()
+    };
+    assert!(near(prisms[0].z0, 1.0) && near(prisms[0].z1, 1.07));
+
+    // Drills run through the whole body; machining depths stay measured
+    // from the outer copper, 1.07 on top, and cut the mask above it too.
+    let physical = board.physical(true);
+    let bore = crate::holes::pad_hole(
+        Vec2::ZERO,
+        0.4,
+        crate::board::Machining {
+            front: Some(crate::board::Mouth::Counterbore { r: 0.8, depth: 0.5 }),
+            ..Default::default()
+        },
+        &physical,
+    )
+    .unwrap();
+    let expected = [(1.09, 0.8), (0.57, 0.8), (0.57, 0.4), (-0.045, 0.4)];
+    assert_eq!(bore.profile.len(), expected.len(), "{:?}", bore.profile);
+    for (got, want) in bore.profile.iter().zip(expected) {
+        assert!(
+            near(got.0, want.0) && near(got.1, want.1),
+            "{:?}",
+            bore.profile
+        );
+    }
+    // A countersink keeps its own radius through the mask, where the mask
+    // face's opening is, then narrows from the copper surface.
+    let sink = crate::board::Mouth::Countersink {
+        r: 0.8,
+        depth: None,
+        half_angle: 45f64.to_radians(),
+    };
+    for (machining, expected) in [
+        (
+            crate::board::Machining {
+                front: Some(sink),
+                ..Default::default()
+            },
+            [(1.09, 0.8), (1.07, 0.8), (0.67, 0.4), (-0.045, 0.4)],
+        ),
+        (
+            crate::board::Machining {
+                back: Some(sink),
+                ..Default::default()
+            },
+            [(1.09, 0.4), (0.365, 0.4), (-0.035, 0.8), (-0.045, 0.8)],
+        ),
+    ] {
+        let hole = crate::holes::pad_hole(Vec2::ZERO, 0.4, machining, &physical).unwrap();
+        assert_eq!(hole.profile.len(), expected.len(), "{:?}", hole.profile);
+        for (got, want) in hole.profile.iter().zip(expected) {
+            assert!(
+                near(got.0, want.0) && near(got.1, want.1),
+                "{:?}",
+                hole.profile
+            );
+        }
+    }
+    // One copper layer is one foil: the full body counts it once, and the
+    // front surface stays the core's top, not the foil below it.
+    let single = r#"(kicad_pcb (layers (0 "F.Cu" signal) (25 "Edge.Cuts" user))
+  (setup (stackup
+    (layer "F.Mask" (type "Top Solder Mask") (thickness 0.02))
+    (layer "F.Cu" (type "copper") (thickness 0.07))
+    (layer "dielectric 1" (type "core") (thickness 1.0))
+    (layer "B.Mask" (type "Bottom Solder Mask") (thickness 0.01)))))"#;
+    let single = Board::parse(single.as_bytes()).unwrap();
+    let (bottom, top) = single.physical(false).copper_surface();
+    assert!(near(bottom, -0.07) && near(top, 1.0), "{bottom} {top}");
+    let (bottom, top) = single.physical(true).body();
+    assert!(near(top - bottom, 1.1), "{bottom} {top}");
+    let (step, _) = export_text(&text, &bare());
+    assert_closed_shell_topology(&step);
+}
+
 #[test]
 fn default_stackup_matches_kicad_construction() {
     let text =
         r#"(kicad_pcb (general (thickness 1.6)) (layers (0 "F.Cu" signal) (2 "B.Cu" signal)))"#;
     let board = Board::parse(text.as_bytes()).unwrap();
-    let physical = board.physical();
-    assert!((physical.body_top - 1.51).abs() < 1e-9);
-    assert_eq!(physical.front_copper, 0.035);
+    let physical = board.physical(false);
+    assert!((physical.core_top - 1.51).abs() < 1e-9);
+    assert!((physical.copper_surface().1 - 1.545).abs() < 1e-9);
+    // The full body is the board's stated thickness.
+    let (bottom, top) = board.physical(true).body();
+    assert!((bottom + 0.045).abs() < 1e-9 && (top - bottom - 1.6).abs() < 1e-9);
+    // Too thin for the default copper and masks: the core falls back to
+    // the stated thickness, and the full body must not add them again.
+    let thin = text.replace("(thickness 1.6)", "(thickness 0.1)");
+    let thin = Board::parse(thin.as_bytes()).unwrap();
+    // With copper, faces and models clear the fallback core, not the foil
+    // inside it.
+    let (bottom, top) = thin.physical(false).surface();
+    assert!(
+        (bottom + 0.035).abs() < 1e-9 && (top - 0.1).abs() < 1e-9,
+        "{bottom} {top}"
+    );
+    let physical = thin.physical(true);
+    let (bottom, top) = physical.body();
+    assert!((top - bottom - 0.1).abs() < 1e-9, "{bottom} {top}");
+    // Machining is still measured from the front foil at 0.045, inside the
+    // 0.055 body, not from the fallback core's top above it.
+    let bore = crate::holes::pad_hole(
+        Vec2::ZERO,
+        0.2,
+        crate::board::Machining {
+            front: Some(crate::board::Mouth::Counterbore {
+                r: 0.4,
+                depth: 0.03,
+            }),
+            ..Default::default()
+        },
+        &physical,
+    )
+    .unwrap();
+    let expected = [(0.055, 0.4), (0.015, 0.4), (0.015, 0.2), (-0.045, 0.2)];
+    assert_eq!(bore.profile.len(), expected.len(), "{:?}", bore.profile);
+    for (got, want) in bore.profile.iter().zip(expected) {
+        assert!(
+            (got.0 - want.0).abs() < 1e-9 && got.1 == want.1,
+            "{:?}",
+            bore.profile
+        );
+    }
     assert!((board.body_color()[1] - 0.2).abs() < 0.3);
 }
 
@@ -670,9 +892,13 @@ fn components_are_copied_once_and_placed_per_footprint() {
     // The scaled copy has its coordinates doubled.
     assert!(text.contains("CARTESIAN_POINT('',(4.,-4.,"));
 
-    // Front component: z = body top + F.Cu + standoff; rotated 90.
-    let physical = Board::parse(board.as_bytes()).unwrap().physical();
-    let z = physical.body_top + physical.front_copper + 0.05;
+    // Front component: z = body top + standoff; rotated 90. With no
+    // copper exported the body takes in the outer copper and mask.
+    let (bottom, top) = Board::parse(board.as_bytes())
+        .unwrap()
+        .physical(true)
+        .body();
+    let z = top + 0.05;
     let expected = format!("CARTESIAN_POINT('',(10.0,-10.0,{}));", fmt9(z));
     assert!(text.contains(&expected), "{expected}");
     let u1_axis = text
@@ -690,7 +916,7 @@ fn components_are_copied_once_and_placed_per_footprint() {
         .unwrap();
     assert!(x_axis.contains("(0.0,1.0,0.0)"), "{x_axis}");
     // Back component: below the board, flipped.
-    let z = -(physical.back_copper + 0.05 + 1.0);
+    let z = bottom - 0.05 - 1.0;
     let expected = format!("CARTESIAN_POINT('',(20.0,-10.0,{}));", fmt9(z));
     assert!(text.contains(&expected), "{expected}");
 
@@ -982,9 +1208,9 @@ fn machining_becomes_radius_profiles() {
 
     let text = parse("");
     let board = Board::parse(text.as_bytes()).unwrap();
-    let physical = board.physical();
-    let top = physical.body_top;
-    let surface = top + physical.front_copper;
+    let physical = board.physical(false);
+    let top = physical.core_top;
+    let surface = physical.copper_surface().1;
     let c = Vec2::new(5.0, -5.0);
     let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
 
@@ -1025,9 +1251,10 @@ fn machining_becomes_radius_profiles() {
     .unwrap();
     assert_eq!(sink.profile.len(), 3);
     assert_eq!(sink.profile[0], (top, 1.0));
-    let z_meet = -physical.back_copper + (2.0 - 1.0);
+    let back_copper = -physical.copper_surface().0;
+    let z_meet = -back_copper + (2.0 - 1.0);
     assert!(near(sink.profile[1].0, z_meet) && near(sink.profile[1].1, 1.0));
-    assert!(near(sink.profile[2].0, 0.0) && near(sink.profile[2].1, 2.0 - physical.back_copper));
+    assert!(near(sink.profile[2].0, 0.0) && near(sink.profile[2].1, 2.0 - back_copper));
 
     // Machining that does not reach the body is ignored.
     let shallow = pad_hole(
@@ -1169,10 +1396,11 @@ fn machined_holes_are_emitted_as_analytic_faces() {
     assert_closed_shell_topology(&text);
     assert_eq!(count(&text, "MANIFOLD_SOLID_BREP"), 1);
     // Caps and four walls; counterbore: cylinder, shoulder, cylinder;
-    // countersink: cylinder, cone; blind via: cylinder, floor disc.
-    assert_eq!(count(&text, "ADVANCED_FACE"), 2 + 4 + 3 + 2 + 2);
+    // countersink: cylinder, cone, and a cylinder through the full body's
+    // mask; blind via: cylinder, floor disc.
+    assert_eq!(count(&text, "ADVANCED_FACE"), 2 + 4 + 3 + 3 + 2);
     assert_eq!(count(&text, "CONICAL_SURFACE"), 1);
-    assert_eq!(count(&text, "CYLINDRICAL_SURFACE"), 4);
+    assert_eq!(count(&text, "CYLINDRICAL_SURFACE"), 5);
     // Three holes on the top cap, two on the bottom, the counterbore's
     // shoulder ring.
     assert_eq!(count(&text, "FACE_BOUND"), 3 + 2 + 1);
@@ -1801,10 +2029,10 @@ fn silkscreen_and_mask_are_flat_faces() {
     assert!(text.contains("Top Silkscreen") && text.contains("Bottom Soldermask"));
     assert!(count(&text, "SHELL_BASED_SURFACE_MODEL") > 4);
     assert_eq!(count(&text, "SURFACE_STYLE_TRANSPARENT"), 4);
-    // Silk sits 0.04 mm and mask 0.015 mm above the front copper, and
-    // as far below the back copper.
-    let top = 1.6162 + 0.035;
-    for z in [top + 0.04, top + 0.015, -0.035 - 0.04, -0.035 - 0.015] {
+    // With no copper the body is the full stackup; silk sits 0.04 mm and
+    // mask 0.015 mm above its top face, and as far below its bottom.
+    let (top, bottom) = (1.6162 + 0.035 + 0.01, -0.035 - 0.01);
+    for z in [top + 0.04, top + 0.015, bottom - 0.04, bottom - 0.015] {
         assert!(
             text.contains(&format!("CARTESIAN_POINT('',(0.0,0.0,{}))", fmt9(z))),
             "{z}"

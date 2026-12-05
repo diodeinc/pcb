@@ -8,6 +8,10 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+### Changed
+
+- `pcb step export` without `--include-pads`, `--include-tracks` or `--include-zones` makes the board body the board's full manufactured thickness, outer copper and solder mask included, where KiCad's body leaves both out. Silkscreen, solder mask and component models move out to the new surfaces. Exports with copper keep KiCad's layout.
+
 ### Fixed
 
 - `pcb open` reports an error when the KiCad editor it launched exits unsuccessfully, such as a KiCad build that macOS refuses to run, instead of treating it as a normal close. Open in KiCad then shows the failure; edits still get their final sync.
