@@ -152,8 +152,10 @@ fn stackup_gives_kicad_body_extents() {
     let board = Board::parse(text.as_bytes()).unwrap();
     let physical = board.physical(false);
     assert!((physical.core_top - 1.6162).abs() < 1e-9);
-    assert_eq!(physical.front_copper, 0.035);
-    assert_eq!(physical.back_copper, 0.035);
+    assert_eq!(
+        physical.copper_surface(),
+        (-0.035, physical.core_top + 0.035)
+    );
     assert_eq!(physical.copper_z.len(), 4);
     assert_eq!(physical.copper_z[3], (-0.035, 0.0));
     assert!((physical.copper_z[0].0 - 1.6162).abs() < 1e-9);
@@ -291,6 +293,52 @@ fn body_spans_full_stackup_unless_copper_is_exported() {
             bore.profile
         );
     }
+    // A countersink keeps its own radius through the mask, where the mask
+    // face's opening is, then narrows from the copper surface.
+    let sink = crate::board::Mouth::Countersink {
+        r: 0.8,
+        depth: None,
+        half_angle: 45f64.to_radians(),
+    };
+    for (machining, expected) in [
+        (
+            crate::board::Machining {
+                front: Some(sink),
+                ..Default::default()
+            },
+            [(1.09, 0.8), (1.07, 0.8), (0.67, 0.4), (-0.045, 0.4)],
+        ),
+        (
+            crate::board::Machining {
+                back: Some(sink),
+                ..Default::default()
+            },
+            [(1.09, 0.4), (0.365, 0.4), (-0.035, 0.8), (-0.045, 0.8)],
+        ),
+    ] {
+        let hole = crate::holes::pad_hole(Vec2::ZERO, 0.4, machining, &physical).unwrap();
+        assert_eq!(hole.profile.len(), expected.len(), "{:?}", hole.profile);
+        for (got, want) in hole.profile.iter().zip(expected) {
+            assert!(
+                near(got.0, want.0) && near(got.1, want.1),
+                "{:?}",
+                hole.profile
+            );
+        }
+    }
+    // One copper layer is one foil: faces sit on it, and the full body
+    // counts it once.
+    let single = r#"(kicad_pcb (layers (0 "F.Cu" signal) (25 "Edge.Cuts" user))
+  (setup (stackup
+    (layer "F.Mask" (type "Top Solder Mask") (thickness 0.02))
+    (layer "F.Cu" (type "copper") (thickness 0.07))
+    (layer "dielectric 1" (type "core") (thickness 1.0))
+    (layer "B.Mask" (type "Bottom Solder Mask") (thickness 0.01)))))"#;
+    let single = Board::parse(single.as_bytes()).unwrap();
+    let (bottom, top) = single.physical(false).copper_surface();
+    assert!(near(bottom, -0.07) && near(top, 0.0), "{bottom} {top}");
+    let (bottom, top) = single.physical(true).body();
+    assert!(near(top - bottom, 1.1), "{bottom} {top}");
     let (step, _) = export_text(&text, &bare());
     assert_closed_shell_topology(&step);
 }
@@ -302,10 +350,15 @@ fn default_stackup_matches_kicad_construction() {
     let board = Board::parse(text.as_bytes()).unwrap();
     let physical = board.physical(false);
     assert!((physical.core_top - 1.51).abs() < 1e-9);
-    assert_eq!(physical.front_copper, 0.035);
+    assert!((physical.copper_surface().1 - 1.545).abs() < 1e-9);
     // The full body is the board's stated thickness.
     let (bottom, top) = board.physical(true).body();
     assert!((bottom + 0.045).abs() < 1e-9 && (top - bottom - 1.6).abs() < 1e-9);
+    // Too thin for the default copper and masks: the core falls back to
+    // the stated thickness, and the full body must not add them again.
+    let thin = text.replace("(thickness 1.6)", "(thickness 0.1)");
+    let (bottom, top) = Board::parse(thin.as_bytes()).unwrap().physical(true).body();
+    assert!((top - bottom - 0.1).abs() < 1e-9, "{bottom} {top}");
     assert!((board.body_color()[1] - 0.2).abs() < 0.3);
 }
 
@@ -1165,9 +1218,10 @@ fn machining_becomes_radius_profiles() {
     .unwrap();
     assert_eq!(sink.profile.len(), 3);
     assert_eq!(sink.profile[0], (top, 1.0));
-    let z_meet = -physical.back_copper + (2.0 - 1.0);
+    let back_copper = -physical.copper_surface().0;
+    let z_meet = -back_copper + (2.0 - 1.0);
     assert!(near(sink.profile[1].0, z_meet) && near(sink.profile[1].1, 1.0));
-    assert!(near(sink.profile[2].0, 0.0) && near(sink.profile[2].1, 2.0 - physical.back_copper));
+    assert!(near(sink.profile[2].0, 0.0) && near(sink.profile[2].1, 2.0 - back_copper));
 
     // Machining that does not reach the body is ignored.
     let shallow = pad_hole(
@@ -1309,10 +1363,11 @@ fn machined_holes_are_emitted_as_analytic_faces() {
     assert_closed_shell_topology(&text);
     assert_eq!(count(&text, "MANIFOLD_SOLID_BREP"), 1);
     // Caps and four walls; counterbore: cylinder, shoulder, cylinder;
-    // countersink: cylinder, cone; blind via: cylinder, floor disc.
-    assert_eq!(count(&text, "ADVANCED_FACE"), 2 + 4 + 3 + 2 + 2);
+    // countersink: cylinder, cone, and a cylinder through the full body's
+    // mask; blind via: cylinder, floor disc.
+    assert_eq!(count(&text, "ADVANCED_FACE"), 2 + 4 + 3 + 3 + 2);
     assert_eq!(count(&text, "CONICAL_SURFACE"), 1);
-    assert_eq!(count(&text, "CYLINDRICAL_SURFACE"), 4);
+    assert_eq!(count(&text, "CYLINDRICAL_SURFACE"), 5);
     // Three holes on the top cap, two on the bottom, the counterbore's
     // shoulder ring.
     assert_eq!(count(&text, "FACE_BOUND"), 3 + 2 + 1);

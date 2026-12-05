@@ -280,30 +280,38 @@ fn mouth_from_top(
         } => {
             let slope = half_angle.tan();
             // The cone's radius at height z, `sink` at the copper surface.
-            let r_at = |z: f64| sink - (surface - z) * slope;
+            // Through a full body's mask, above that surface, the hole stays
+            // `sink` wide, as the mask face's opening is.
+            let r_at = |z: f64| (sink - (surface - z) * slope).min(sink);
             let r_top = r_at(top);
             if r_top <= r + EPS {
                 return Vec::new();
             }
+            let collar = |mut points: Vec<(f64, f64)>| {
+                if top > surface + EPS {
+                    points.insert(1, (surface, sink));
+                }
+                points
+            };
             let depth = depth.unwrap_or(sink / slope);
             let z_floor = surface - depth;
             let r_floor = (sink - depth * slope).max(0.0);
             if r_floor >= r {
                 // The cone ends above the drill radius on a flat shoulder.
                 if z_floor <= bottom + EPS {
-                    return vec![(top, r_top), (bottom, r_at(bottom)), (bottom, r)];
+                    return collar(vec![(top, r_top), (bottom, r_at(bottom)), (bottom, r)]);
                 }
                 let mut points = vec![(top, r_top), (z_floor, r_floor)];
                 if r_floor > r + EPS {
                     points.push((z_floor, r));
                 }
-                points
+                collar(points)
             } else {
                 let z_meet = surface - (sink - r) / slope;
                 if z_meet <= bottom + EPS {
-                    return vec![(top, r_top), (bottom, r_at(bottom).max(r))];
+                    return collar(vec![(top, r_top), (bottom, r_at(bottom).max(r))]);
                 }
-                vec![(top, r_top), (z_meet, r)]
+                collar(vec![(top, r_top), (z_meet, r)])
             }
         }
     }
@@ -336,10 +344,17 @@ fn mouth_from_bottom(
             half_angle,
         } => {
             let slope = half_angle.tan();
-            let r_bottom = sink - (bottom - surface) * slope;
+            // As from the top: `sink` wide through a full body's mask.
+            let r_bottom = (sink - (bottom - surface) * slope).min(sink);
             if r_bottom <= r + EPS {
                 return Vec::new();
             }
+            let collar = |mut points: Vec<(f64, f64)>| {
+                if bottom < surface - EPS {
+                    points.insert(points.len() - 1, (surface, sink));
+                }
+                points
+            };
             let depth = depth.unwrap_or(sink / slope);
             let z_ceiling = surface + depth;
             let r_ceiling = (sink - depth * slope).max(0.0);
@@ -350,10 +365,10 @@ fn mouth_from_bottom(
                 }
                 points.push((z_ceiling, r_ceiling));
                 points.push((bottom, r_bottom));
-                points
+                collar(points)
             } else {
                 let z_meet = surface + (sink - r) / slope;
-                vec![(z_meet, r), (bottom, r_bottom)]
+                collar(vec![(z_meet, r), (bottom, r_bottom)])
             }
         }
     }
