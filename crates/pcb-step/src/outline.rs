@@ -729,16 +729,23 @@ pub(crate) fn cut_profile<'a>(
     let region = ContourSet::from_contours(&subject, FillRule::NonZero, resolution)?.difference(
         &ContourSet::from_contours(&cutters, FillRule::NonZero, resolution)?,
     )?;
+    // A ring that snaps to nothing was a sliver; it is left out.
+    let snapped = |ring: &[Vec2], ccw: bool| {
+        let edges = snap_ring(ring, &prims, &grid);
+        (!edges.is_empty()).then(|| Loop::new(orient(edges, ccw)))
+    };
     Ok(raw_islands(&region)
         .iter()
-        .map(|island| Solid {
-            outer: Loop::new(orient(snap_ring(&island.outer, &prims, &grid), true)),
-            holes: island
-                .holes
-                .iter()
-                .map(|h| Loop::new(orient(snap_ring(h, &prims, &grid), false)))
-                .collect(),
-            round: Vec::new(),
+        .filter_map(|island| {
+            Some(Solid {
+                outer: snapped(&island.outer, true)?,
+                holes: island
+                    .holes
+                    .iter()
+                    .filter_map(|h| snapped(h, false))
+                    .collect(),
+                round: Vec::new(),
+            })
         })
         .collect())
 }
@@ -976,6 +983,12 @@ fn snap_ring(ring: &[Vec2], prims: &[Prim], grid: &BoxGrid) -> Vec<Edge> {
         && labels.iter().all(|l| *l == Some(k))
         && let Curve::Circle { c, r } = prims[k].curve
     {
+        // A ring that goes round the circle is the whole circle. One that
+        // only lies along a stretch of it is a sliver the boolean left
+        // between coincident edges, with no area to keep.
+        if turned(c, ring.iter().chain(&ring[..1]).copied()).abs() < PI {
+            return Vec::new();
+        }
         let a = c + (ring[0] - c).normalize() * r;
         return vec![Edge::Arc {
             a,
@@ -1032,13 +1045,12 @@ fn snap_ring(ring: &[Vec2], prims: &[Prim], grid: &BoxGrid) -> Vec<Edge> {
                 if a.distance(b) <= 1e-9 {
                     continue;
                 }
-                let ccw = if len >= 2 {
-                    let mid = ring[(s + len / 2) % n];
-                    let from = angle_of(a - c);
-                    ccw_sweep(from, angle_of(mid - c)) < ccw_sweep(from, angle_of(b - c))
-                } else {
-                    (a - c).perp_dot(b - c) > 0.0
-                };
+                // The way the ring turns about the centre over the whole run.
+                // A single vertex cannot decide it: the boolean can fold back
+                // a little where the run meets another edge, leaving a vertex
+                // just outside a..b, and the arc would go the long way round.
+                let path = (1..len).map(|j| ring[(s + j) % n]);
+                let ccw = turned(c, std::iter::once(a).chain(path).chain([b])) > 0.0;
                 edges.push(Edge::Arc { a, b, c, ccw });
             }
             _ => {
@@ -1058,6 +1070,21 @@ fn snap_ring(ring: &[Vec2], prims: &[Prim], grid: &BoxGrid) -> Vec<Edge> {
         }
     }
     edges
+}
+
+/// The signed angle a path turns through about `c`, counter-clockwise
+/// positive.
+fn turned(c: Vec2, path: impl IntoIterator<Item = Vec2>) -> f64 {
+    let mut path = path.into_iter().map(|p| p - c);
+    let Some(mut prev) = path.next() else {
+        return 0.0;
+    };
+    path.map(|v| {
+        let angle = prev.perp_dot(v).atan2(prev.dot(v));
+        prev = v;
+        angle
+    })
+    .sum()
 }
 
 /// Cut a round hole with a depth profile. It must stand clear of the

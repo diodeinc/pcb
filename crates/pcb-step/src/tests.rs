@@ -1841,6 +1841,90 @@ fn silkscreen_and_mask_are_flat_faces() {
 }
 
 #[test]
+fn mask_along_an_outline_arc_stays_on_the_board() {
+    use crate::scene::{LayerKind, Scene, Shape};
+    // A notch arc in the top edge, its centre off the board, and a mask
+    // opening stroked along the edge so its outer side lies on the
+    // outline. The boolean folds back a little where the two meet; the
+    // mask must still keep to the short arcs, not wrap round the notch's
+    // circle off the board.
+    let (r, half, width) = (5.0_f64, 3.0_f64, 1.0_f64);
+    let depth = (r * r - half * half).sqrt();
+    let offset = width / 2.0;
+    let mask_r = r + offset;
+    let mask_half = (mask_r * mask_r - (depth + offset).powi(2)).sqrt();
+    let edges = format!(
+        r#"(gr_line (start 0 0) (end {x0} 0) (layer "Edge.Cuts"))
+(gr_arc (start {x0} 0) (mid 20 {sag}) (end {x1} 0) (layer "Edge.Cuts"))
+(gr_line (start {x1} 0) (end 40 0) (layer "Edge.Cuts"))
+(gr_line (start 40 0) (end 40 30) (layer "Edge.Cuts"))
+(gr_line (start 40 30) (end 0 30) (layer "Edge.Cuts"))
+(gr_line (start 0 30) (end 0 0) (layer "Edge.Cuts"))
+(gr_line (start 2 {offset}) (end {m0} {offset}) (stroke (width {width}) (type solid)) (layer "F.Mask"))
+(gr_arc (start {m0} {offset}) (mid 20 {mask_sag}) (end {m1} {offset}) (stroke (width {width}) (type solid)) (layer "F.Mask"))
+(gr_line (start {m1} {offset}) (end 38 {offset}) (stroke (width {width}) (type solid)) (layer "F.Mask"))
+"#,
+        x0 = 20.0 - half,
+        x1 = 20.0 + half,
+        sag = r - depth,
+        m0 = 20.0 - mask_half,
+        m1 = 20.0 + mask_half,
+        mask_sag = mask_r - depth,
+    );
+    let text = parse(&edges);
+    let board = Board::parse(text.as_bytes()).unwrap();
+    let options = Options {
+        components: false,
+        silkscreen: false,
+        soldermask: true,
+        ..Options::default()
+    };
+    let mut warnings = Vec::new();
+    let scene = Scene::build(&board, &options, &mut warnings).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let points = |l: &Loop| l.polyline(0.001).into_iter().map(|v| v.point);
+    let body: Vec<Vec2> = scene
+        .layers
+        .iter()
+        .filter(|l| l.kind == LayerKind::Body)
+        .flat_map(|l| match &l.shape {
+            Shape::Solids(prisms) => prisms.iter().flat_map(|p| points(&p.solid.outer)).collect(),
+            Shape::Faces { .. } => Vec::new(),
+        })
+        .collect();
+    let lo = body
+        .iter()
+        .fold(Vec2::splat(f64::INFINITY), |m, p| m.min(*p));
+    let hi = body
+        .iter()
+        .fold(Vec2::splat(f64::NEG_INFINITY), |m, p| m.max(*p));
+    let mut mask = 0;
+    for layer in &scene.layers {
+        let (LayerKind::Soldermask { front: true }, Shape::Faces { faces, .. }) =
+            (layer.kind, &layer.shape)
+        else {
+            continue;
+        };
+        for face in faces {
+            for p in std::iter::once(&face.outer)
+                .chain(&face.holes)
+                .flat_map(points)
+            {
+                mask += 1;
+                assert!(
+                    p.x >= lo.x - 1e-6
+                        && p.y >= lo.y - 1e-6
+                        && p.x <= hi.x + 1e-6
+                        && p.y <= hi.y + 1e-6,
+                    "mask point {p:?} off the board {lo:?}..{hi:?}"
+                );
+            }
+        }
+    }
+    assert!(mask > 0);
+}
+
+#[test]
 fn dashed_strokes_follow_kicad_pattern() {
     use crate::board::LineStyle;
     use crate::faces::dashes;
