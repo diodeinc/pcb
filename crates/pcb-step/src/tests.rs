@@ -357,8 +357,33 @@ fn default_stackup_matches_kicad_construction() {
     // Too thin for the default copper and masks: the core falls back to
     // the stated thickness, and the full body must not add them again.
     let thin = text.replace("(thickness 1.6)", "(thickness 0.1)");
-    let (bottom, top) = Board::parse(thin.as_bytes()).unwrap().physical(true).body();
+    let physical = Board::parse(thin.as_bytes()).unwrap().physical(true);
+    let (bottom, top) = physical.body();
     assert!((top - bottom - 0.1).abs() < 1e-9, "{bottom} {top}");
+    // Machining is still measured from the front foil at 0.045, inside the
+    // 0.055 body, not from the fallback core's top above it.
+    let bore = crate::holes::pad_hole(
+        Vec2::ZERO,
+        0.2,
+        crate::board::Machining {
+            front: Some(crate::board::Mouth::Counterbore {
+                r: 0.4,
+                depth: 0.03,
+            }),
+            ..Default::default()
+        },
+        &physical,
+    )
+    .unwrap();
+    let expected = [(0.055, 0.4), (0.015, 0.4), (0.015, 0.2), (-0.045, 0.2)];
+    assert_eq!(bore.profile.len(), expected.len(), "{:?}", bore.profile);
+    for (got, want) in bore.profile.iter().zip(expected) {
+        assert!(
+            (got.0 - want.0).abs() < 1e-9 && got.1 == want.1,
+            "{:?}",
+            bore.profile
+        );
+    }
     assert!((board.body_color()[1] - 0.2).abs() < 0.3);
 }
 
