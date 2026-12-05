@@ -585,12 +585,12 @@ impl Physical {
     /// `(bottom, top)` of the outer copper surfaces, where machining depths
     /// are measured from.
     /// They are where the copper prisms end, so a single copper layer is
-    /// one foil, not one on each side.
+    /// one foil, not one on each side, and never inside the core: a lone
+    /// foil sits below it, leaving the core's top as the front surface.
     pub(crate) fn copper_surface(&self) -> (f64, f64) {
-        match (self.copper_z.first(), self.copper_z.last()) {
-            (Some(front), Some(back)) => (back.0, front.1),
-            _ => (0.0, self.core_top),
-        }
+        let front = self.copper_z.first().map_or(0.0, |z| z.1);
+        let back = self.copper_z.last().map_or(0.0, |z| z.0);
+        (back.min(0.0), front.max(self.core_top))
     }
 
     /// `(bottom, top)` of the body solid.

@@ -326,8 +326,8 @@ fn body_spans_full_stackup_unless_copper_is_exported() {
             );
         }
     }
-    // One copper layer is one foil: faces sit on it, and the full body
-    // counts it once.
+    // One copper layer is one foil: the full body counts it once, and the
+    // front surface stays the core's top, not the foil below it.
     let single = r#"(kicad_pcb (layers (0 "F.Cu" signal) (25 "Edge.Cuts" user))
   (setup (stackup
     (layer "F.Mask" (type "Top Solder Mask") (thickness 0.02))
@@ -336,7 +336,7 @@ fn body_spans_full_stackup_unless_copper_is_exported() {
     (layer "B.Mask" (type "Bottom Solder Mask") (thickness 0.01)))))"#;
     let single = Board::parse(single.as_bytes()).unwrap();
     let (bottom, top) = single.physical(false).copper_surface();
-    assert!(near(bottom, -0.07) && near(top, 0.0), "{bottom} {top}");
+    assert!(near(bottom, -0.07) && near(top, 1.0), "{bottom} {top}");
     let (bottom, top) = single.physical(true).body();
     assert!(near(top - bottom, 1.1), "{bottom} {top}");
     let (step, _) = export_text(&text, &bare());
