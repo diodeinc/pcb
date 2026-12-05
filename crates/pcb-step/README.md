@@ -21,12 +21,24 @@ allowed directory; external models must be regular files no larger than 256 MiB.
 
 The defaults follow KiCad's exporter (`pcbnew/exporters/step/`):
 
-- **Board body**: one solid per `Edge.Cuts` outline, spanning `z ∈ [0, T]`
-  where `T` is the sum of the dielectric and inner copper layers. Outer
-  copper sits outside the body, as in KiCad. Without a `(stackup ...)`
+- **Board body**: one solid per `Edge.Cuts` outline. `z = 0` is the
+  bottom of the lowest dielectric, as in KiCad. Without a `(stackup ...)`
   section the stack is built the way `BOARD_STACKUP::BuildDefaultStackupList`
   does it (35 µm copper, 10 µm masks). Colour is the front mask colour from
-  the stackup, darkened by 0.2 and encoded to sRGB.
+  the stackup, darkened by 0.2 and encoded to sRGB. One deliberate
+  difference: when no copper is exported (none of `--include-pads`,
+  `--include-tracks`, `--include-zones`), the body spans the board's full
+  manufactured thickness, outer copper and solder mask included, so it
+  measures what the stackup adds up to (the board's `(thickness)` without
+  a stackup). KiCad's body is only the dielectrics and inner copper, so
+  its board-only export is short by both copper foils and both masks. The
+  mask and silkscreen faces and the models move out to the new faces with
+  their usual offsets, and drills and machining cut the whole body, with
+  depths still measured from the outer copper surface. When any copper is
+  exported, the body is KiCad's, `z ∈ [0, T]` with `T` the sum of the
+  dielectric and inner copper layers, and outer copper sits outside it, so
+  copper solids never overlap the body. `pcb gltf export` always exports
+  outer copper, so its body is KiCad's too.
 - **Drills**: every pad drill, plated or not, cut clean through. Round
   drills are cylinders; slots are stadiums of two lines and two arcs. Via
   drills are cut only with `--cut-vias-in-body`.
@@ -49,7 +61,8 @@ The defaults follow KiCad's exporter (`pcbnew/exporters/step/`):
   shell instead of failing.
 - **Components**: every `model` with a `.step`/`.stp` name, placed with
   KiCad's transform (position, rotation, bottom flip, model offset, then
-  the model's own rotation, 0.05 mm above the copper). Embedded files are
+  the model's own rotation, 0.05 mm above the copper, or above the full
+  body when no copper is exported). Embedded files are
   read directly; `${VAR}` and relative paths use the opt-in resolver above.
   A file used by several footprints, or embedded twice under different names,
   is copied once and instanced. Uniform scale is baked into the copy. DNP and
@@ -92,8 +105,9 @@ The defaults follow KiCad's exporter (`pcbnew/exporters/step/`):
 
 - **Silkscreen and solder mask**, on by default (`--no-silkscreen` and
   `--no-soldermask` leave them out), as KiCad exports them: flat faces 0.04 mm and
-  0.015 mm above the outer copper (and as far below the back copper),
-  one product per side, coloured from the stackup with KiCad's
+  0.015 mm above the outer copper (and as far below the back copper), or
+  above the full body when no copper is exported, one product per side,
+  coloured from the stackup with KiCad's
   transparency. Silkscreen is the union of the layer's graphics and text
   with the drills, backdrills and counterbores taken out, clipped to the
   board. Text is KiCad's stroke font (the `newstroke` crate, U+0020 to U+FFEE)

@@ -208,6 +208,8 @@ pub(crate) enum Knockout {
 /// Copper and dielectric layers top to bottom, plus the mask colour.
 pub(crate) struct Stackup {
     pub(crate) layers: Vec<StackLayer>,
+    /// Front and back solder mask thickness; zero when not given.
+    pub(crate) mask_thickness: [f64; 2],
     pub(crate) front_mask_color: Option<[f64; 3]>,
     pub(crate) back_mask_color: Option<[f64; 3]>,
     pub(crate) front_silk_color: Option<[f64; 3]>,
@@ -565,14 +567,49 @@ const DEFAULT_MASK_COLOR: [f64; 3] = [0.08, 0.2, 0.14];
 const DEFAULT_CORE_COLOR: [f64; 3] = [0.42, 0.45, 0.29];
 const MASK_DARKEN: f64 = 0.2;
 
-/// Z extents derived from the stackup the way KiCad's exporter derives them.
+/// Z extents derived from the stackup the way KiCad's exporter derives
+/// them: `z = 0` is the bottom of the lowest dielectric, whichever body is
+/// drawn, so copper and models keep their heights in both.
 pub(crate) struct Physical {
-    /// The body spans `[0, body_top]`: dielectrics plus inner copper.
-    pub(crate) body_top: f64,
+    /// Top of the dielectrics plus inner copper, KiCad's body `[0, core_top]`.
+    pub(crate) core_top: f64,
     pub(crate) front_copper: f64,
     pub(crate) back_copper: f64,
+    /// Front and back solder mask thickness.
+    pub(crate) mask: [f64; 2],
+    /// Whether the body also takes in the outer copper and mask, so it is
+    /// as thick as the board is made; only when no copper is drawn.
+    pub(crate) full_body: bool,
     /// `(z_min, z_max)` of each copper layer, top first.
     pub(crate) copper_z: Vec<(f64, f64)>,
+}
+
+impl Physical {
+    /// `(bottom, top)` of the outer copper surfaces, where machining depths
+    /// are measured from.
+    pub(crate) fn copper_surface(&self) -> (f64, f64) {
+        (-self.back_copper, self.core_top + self.front_copper)
+    }
+
+    /// `(bottom, top)` of the body solid.
+    pub(crate) fn body(&self) -> (f64, f64) {
+        if self.full_body {
+            let (bottom, top) = self.copper_surface();
+            (bottom - self.mask[1], top + self.mask[0])
+        } else {
+            (0.0, self.core_top)
+        }
+    }
+
+    /// `(bottom, top)` of the board's outer faces: models sit on them and
+    /// the mask, paste and silkscreen faces are drawn just outside them.
+    pub(crate) fn surface(&self) -> (f64, f64) {
+        if self.full_body {
+            self.body()
+        } else {
+            self.copper_surface()
+        }
+    }
 }
 
 impl<'a> Board<'a> {
@@ -864,6 +901,7 @@ impl<'a> Board<'a> {
     fn parse_stackup(&mut self, p: &mut Parser<'a>) -> Result<(), Error> {
         let mut stackup = Stackup {
             layers: Vec::new(),
+            mask_thickness: [0.0; 2],
             front_mask_color: None,
             back_mask_color: None,
             front_silk_color: None,
@@ -979,6 +1017,11 @@ impl<'a> Board<'a> {
                             _ => None,
                         } {
                             *slot = sub.color.as_deref().and_then(mask_color);
+                        }
+                        if let Some(side) =
+                            ["F.Mask", "B.Mask"].iter().position(|&n| n == layer_name)
+                        {
+                            stackup.mask_thickness[side] = sub.thickness.unwrap_or(0.0);
                         }
                         authored.layers.push(sub);
                     }
@@ -1539,7 +1582,9 @@ impl<'a> Board<'a> {
         self.title_block.iter().chain(extra).cloned().collect()
     }
 
-    pub(crate) fn physical(&self) -> Physical {
+    /// The board's z extents. `full_body` makes the body the whole
+    /// manufactured thickness; see [`Physical::full_body`].
+    pub(crate) fn physical(&self, full_body: bool) -> Physical {
         let layers = self.physical_layers();
         let copper_count = layers.iter().filter(|l| l.copper).count();
         let mut copper_z = Vec::with_capacity(copper_count);
@@ -1563,9 +1608,9 @@ impl<'a> Board<'a> {
             }
         }
         copper_z.reverse();
-        let mut body_top = z;
-        if body_top < 0.01 {
-            body_top = if self.thickness > 0.01 {
+        let mut core_top = z;
+        if core_top < 0.01 {
+            core_top = if self.thickness > 0.01 {
                 self.thickness
             } else {
                 DEFAULT_THICKNESS
@@ -1580,10 +1625,16 @@ impl<'a> Board<'a> {
             .rev()
             .find(|l| l.copper)
             .map_or(0.0, |l| l.thickness);
+        let mask = match &self.stackup {
+            Some(stackup) => stackup.mask_thickness,
+            None => [DEFAULT_MASK_THICKNESS; 2],
+        };
         Physical {
-            body_top,
+            core_top,
             front_copper,
             back_copper,
+            mask,
+            full_body,
             copper_z,
         }
     }

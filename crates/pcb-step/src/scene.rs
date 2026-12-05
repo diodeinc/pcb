@@ -1,6 +1,7 @@
 //! The assembly as geometry: what [`crate::export`] writes as STEP, for
 //! writers of other formats. Coordinates are millimetres in the output
-//! frame (origin applied, y up, z up from the bottom of the board body).
+//! frame (origin applied, y up, z up from the bottom of the lowest
+//! dielectric, as KiCad places it).
 
 use glam::{DMat4, DVec3};
 use rayon::prelude::*;
@@ -19,14 +20,15 @@ pub use crate::geom::{KICAD_MAX_ERROR, chord_count};
 pub use crate::holes::RoundHole;
 pub use crate::outline::{Loop, OutlinePolicy, Solid, Vertex};
 
-/// Standoff KiCad leaves between the copper surface and a model.
+/// Standoff KiCad leaves between the board's surface and a model.
 const MODEL_STANDOFF: f64 = 0.05;
 const PROXY_HEIGHT: f64 = 1.0;
 pub(crate) const PASTE_RGB: [f64; 3] = [0.5; 3];
-/// Heights of the tech layers' faces above the outer copper.
-pub(crate) const MASK_ABOVE_COPPER: f64 = 0.015;
-pub(crate) const PASTE_ABOVE_COPPER: f64 = 0.025;
-pub(crate) const SILK_ABOVE_COPPER: f64 = 0.04;
+/// Heights of the tech layers' faces above the board's surface, so they
+/// stay visible over the copper or the body face they lie on.
+pub(crate) const MASK_ABOVE_SURFACE: f64 = 0.015;
+pub(crate) const PASTE_ABOVE_SURFACE: f64 = 0.025;
+pub(crate) const SILK_ABOVE_SURFACE: f64 = 0.04;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ProxyMode {
@@ -191,7 +193,7 @@ impl Scene {
             board,
             options,
             frame(board, options),
-            &board.physical(),
+            &physical(board, options),
             warnings,
         );
         scene
@@ -204,7 +206,7 @@ impl Scene {
         warnings: &mut Vec<String>,
     ) -> Result<Built, Error> {
         let frame = frame(board, options);
-        let physical = board.physical();
+        let physical = physical(board, options);
         let mut layers = Vec::new();
         let mut synthetic_outline = false;
         let copper_options = copper::CopperOptions {
@@ -343,7 +345,7 @@ impl Scene {
                     color: PASTE_RGB,
                     transparency: None,
                     shape: Shape::Faces {
-                        z: above_copper(&physical, front, PASTE_ABOVE_COPPER),
+                        z: above_surface(&physical, front, PASTE_ABOVE_SURFACE),
                         up: front,
                         faces: drawn.faces(),
                     },
@@ -387,13 +389,13 @@ impl Scene {
                         LayerKind::Silkscreen { front },
                         board.silk_color(front),
                         0.1,
-                        SILK_ABOVE_COPPER,
+                        SILK_ABOVE_SURFACE,
                     ),
                     Tech::FrontMask | Tech::BackMask => (
                         LayerKind::Soldermask { front },
                         board.mask_color(front),
                         0.17,
-                        MASK_ABOVE_COPPER,
+                        MASK_ABOVE_SURFACE,
                     ),
                     Tech::FrontPaste | Tech::BackPaste | Tech::Copper(_) => {
                         unreachable!("faces are built for silkscreen and mask only")
@@ -404,7 +406,7 @@ impl Scene {
                     color,
                     transparency: Some(transparency),
                     shape: Shape::Faces {
-                        z: above_copper(&physical, front, above),
+                        z: above_surface(&physical, front, above),
                         up: front,
                         faces,
                     },
@@ -447,7 +449,7 @@ impl Scene {
                 .iter()
                 .any(|m| m.footprint == fp && m.status == Status::Rendered)
         });
-        let (frame, physical) = (frame(board, options), board.physical());
+        let (frame, physical) = (frame(board, options), physical(board, options));
         self.proxies.extend(
             footprints
                 .into_iter()
@@ -457,7 +459,7 @@ impl Scene {
 
     /// Place every selected footprint's models with KiCad's transform:
     /// position, rotation, bottom flip, model offset, then the model's own
-    /// rotation, `MODEL_STANDOFF` above the copper.
+    /// rotation, `MODEL_STANDOFF` above the board's surface.
     fn place_components(
         &mut self,
         board: &Board,
@@ -466,8 +468,7 @@ impl Scene {
         physical: &Physical,
         warnings: &mut Vec<String>,
     ) {
-        let top = physical.body_top + physical.front_copper;
-        let bottom = -physical.back_copper;
+        let (bottom, top) = physical.surface();
         for (index, fp) in board.footprints.iter().enumerate() {
             let filtered = if !options.components {
                 Some("components are not exported")
@@ -566,10 +567,11 @@ fn proxy(board: &Board, index: usize, frame: Frame, physical: &Physical) -> Opti
     let (lo, hi) = fp.extent?;
     // The footprint's frame has y down; the output's has y up.
     let (lo, hi) = (Vec2::new(lo.x, -hi.y), Vec2::new(hi.x, -lo.y));
+    let (bottom, top) = physical.surface();
     let z0 = if fp.back {
-        -physical.back_copper - PROXY_HEIGHT
+        bottom - PROXY_HEIGHT
     } else {
-        physical.body_top + physical.front_copper + MODEL_STANDOFF
+        top + MODEL_STANDOFF
     };
     let size = DVec3::new((hi.x - lo.x).max(0.1), (hi.y - lo.y).max(0.1), PROXY_HEIGHT);
     let center = ((lo + hi) * 0.5).extend(z0 + PROXY_HEIGHT * 0.5);
@@ -590,15 +592,19 @@ pub fn selects_nothing(options: &Options) -> bool {
         && !(options.silkscreen || options.soldermask)
 }
 
-/// Height of a face `above` the outer copper of one side, below it for
+/// Height of a face `above` the board's surface on one side, below it for
 /// the back.
-pub(crate) fn above_copper(physical: &Physical, front: bool, above: f64) -> f64 {
-    let z = &physical.copper_z;
-    if front {
-        z[0].1 + above
-    } else {
-        z[z.len() - 1].0 - above
-    }
+pub(crate) fn above_surface(physical: &Physical, front: bool, above: f64) -> f64 {
+    let (bottom, top) = physical.surface();
+    if front { top + above } else { bottom - above }
+}
+
+/// The board's z extents for these options. With no copper drawn the body
+/// is the board's full manufactured thickness, outer copper and mask
+/// included; with any, it is KiCad's dielectric core, so the copper solids
+/// sit on it instead of inside it.
+pub(crate) fn physical(board: &Board, options: &Options) -> Physical {
+    board.physical(!(options.pads || options.tracks || options.zones))
 }
 
 pub(crate) fn frame(board: &Board, options: &Options) -> Frame {
@@ -693,8 +699,8 @@ fn body(
             solids
                 .into_iter()
                 .map(|solid| Prism {
-                    z0: 0.0,
-                    z1: physical.body_top,
+                    z0: physical.body().0,
+                    z1: physical.body().1,
                     net: 0,
                     solid,
                 })

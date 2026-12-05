@@ -84,7 +84,7 @@ pub fn manifest(
     instance: &dyn Fn(usize) -> Option<Value>,
 ) -> Value {
     let frame = frame(board, options);
-    let physical = board.physical();
+    let physical = crate::scene::physical(board, options);
     let mut proxy = vec![false; board.footprints.len()];
     for p in &scene.proxies {
         proxy[p.footprint] = true;
@@ -280,15 +280,13 @@ fn footprint_bounds(fp: &Footprint, frame: Frame, physical: &Physical) -> Option
     let (lo, hi) = (Vec2::new(lo.x, -hi.y), Vec2::new(hi.x, -lo.y));
     let placement = Transform::translation(frame.point(fp.at).extend(0.0))
         .then(&Transform::rotation_z(fp.rotation.to_radians()));
+    let (bottom, top) = physical.copper_surface();
     let (z_min, z_max) = if fp.has_tht_pad || fp.mount == Mount::ThroughHole {
-        (
-            -physical.back_copper,
-            physical.body_top + physical.front_copper,
-        )
+        (bottom, top)
     } else if fp.back {
-        (-physical.back_copper, 0.0)
+        (bottom, 0.0)
     } else {
-        (physical.body_top, physical.body_top + physical.front_copper)
+        (physical.core_top, top)
     };
     let corners = [
         Vec2::new(lo.x, lo.y),

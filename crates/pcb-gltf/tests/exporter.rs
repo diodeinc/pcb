@@ -277,7 +277,7 @@ fn non_uniform_scale_follows_rotation_and_the_bottom_side() {
         let e = run.extent("U1");
         near(e[0], 2.0, 0.01);
         near(e[1], 6.0, 0.01);
-        near(e[2], 1.51 * 0.5, 0.01);
+        near(e[2], 1.6 * 0.5, 0.01);
         let (lo, hi) = run.bounds("U1");
         if name == "back" {
             assert!(hi[2] < 0.0, "{lo:?} {hi:?}");
@@ -1805,7 +1805,7 @@ fn manifest_exposes_authored_stackup_footprint_metadata_and_scene_bounds() {
     assert_eq!(r_dnp["description"], "Tall DNP jumper");
     assert_eq!(r_dnp["path"], "/sheet/r_dnp");
     assert_eq!(r_dnp["dnp"], true);
-    // Tall DNP model has Z height 1.51 * 5 = 7.55 mm above front copper, and overhangs Y > 0.
+    // Tall DNP model has Z height 1.6 * 5 = 8 mm above front copper, and overhangs Y > 0.
     assert!(r_dnp["componentBounds"]["max"][2].as_f64().unwrap() > front_z1 + 7.5);
     assert!(r_dnp["componentBounds"]["max"][1].as_f64().unwrap() > 1.9);
 
@@ -1863,7 +1863,8 @@ fn manifest_exposes_authored_stackup_footprint_metadata_and_scene_bounds() {
     let z_no_dnp = manifest["sceneZRangeWithoutDnp"]["maxZ"].as_f64().unwrap();
     let z_all = manifest["sceneZRange"]["maxZ"].as_f64().unwrap();
     assert!(z_no_comp < front_z1 + 0.1);
-    assert!(z_no_dnp > front_z1 + 3.0 && z_no_dnp < front_z1 + 3.15);
+    // U1's block is 2x tall, z -0.045..1.555 in its own frame, plus the standoff.
+    near(z_no_dnp, front_z1 + 1.555 * 2.0 + 0.05, 0.01);
     assert!(z_all > front_z1 + 7.5);
 
     // Filtering DNP or components collapses the corresponding scene bounds.
