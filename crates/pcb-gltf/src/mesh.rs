@@ -109,11 +109,10 @@ impl Primitive {
         self.indices.is_empty()
     }
 
-    /// Weld vertices with the same position and normal, then simplify
-    /// within `error` millimetres. Open borders stay put, so colour
-    /// boundaries do too, and so do the seams between chunks of a large
-    /// primitive.
-    pub(crate) fn simplify(&mut self, error: f32) {
+    /// Weld vertices with the same position and normal. VRML faces each
+    /// have their own vertices; welding joins faces that share smoothed
+    /// normals, so they simplify as one surface.
+    pub(crate) fn weld(&mut self) {
         let has_nets = !self.net_ids.is_empty();
         debug_assert!(!has_nets || self.net_ids.len() == self.positions.len());
         let mut ids = FxHashMap::with_capacity_and_hasher(self.positions.len(), Default::default());
@@ -131,18 +130,27 @@ impl Primitive {
                 })
             })
             .collect();
-        let welded: Vec<u32> = self.indices.iter().map(|&i| remap[i as usize]).collect();
-        let triangles = welded.len() / 3;
+        self.indices = self.indices.iter().map(|&i| remap[i as usize]).collect();
+        self.set_corners(&unique, has_nets);
+    }
+
+    /// Simplify within `error` millimetres. Open borders stay put, so
+    /// colour boundaries do too, and so do the seams between chunks of a
+    /// large primitive. Vertices are not welded first: a STEP face's
+    /// vertices stay its own, so a collapse cannot carry a fillet's
+    /// normals onto the flat faces beside it.
+    pub(crate) fn simplify(&mut self, error: f32) {
+        let corners: Vec<Corner> = self.corners().collect();
+        let triangles = self.indices.len() / 3;
         self.indices = if triangles <= SIMPLIFY_CHUNK {
-            simplify_locked(&welded, &unique, error)
+            simplify_locked(&self.indices, &corners, error)
         } else {
-            chunks(&welded, &unique, triangles.div_ceil(SIMPLIFY_CHUNK))
+            chunks(&self.indices, &corners, triangles.div_ceil(SIMPLIFY_CHUNK))
                 .par_iter()
-                .map(|chunk| simplify_chunk(chunk, &unique, error))
+                .map(|chunk| simplify_chunk(chunk, &corners, error))
                 .flatten_iter()
                 .collect()
         };
-        self.set_corners(&unique, has_nets);
     }
 
     /// Order the triangles for the vertex cache and the vertices by first
@@ -308,6 +316,7 @@ mod tests {
         }
         assert!(sphere.indices.len() / 3 > SIMPLIFY_CHUNK);
 
+        sphere.weld();
         sphere.simplify(0.01);
         sphere.optimize();
         assert!(sphere.indices.len() / 3 < SIMPLIFY_CHUNK);
@@ -325,5 +334,71 @@ mod tests {
         }
         let open = uses.values().filter(|&&n| n != 0).count();
         assert_eq!(open, 0, "{open} edges without a triangle on each side");
+    }
+
+    /// A STEP model's flat faces keep their own normals when the fillet
+    /// between them is narrower than the simplification error: shading a
+    /// face with a fillet's normals lights it like a curved surface.
+    #[test]
+    fn simplification_keeps_flat_faces_flat_beside_a_fillet() {
+        let (rows, arc) = (8, 6);
+        let radius = 0.004;
+        let mut part = Primitive::default();
+        // One face as a grid: `columns` along x for each of `rows` + 1
+        // values of y, each vertex from `at(column, y)`.
+        let mut face = |columns: usize, at: &dyn Fn(usize) -> (DVec3, DVec3)| {
+            let base = part.positions.len() as u32;
+            for i in 0..=rows {
+                for c in 0..columns {
+                    let (p, n) = at(c);
+                    part.vertex(p + DVec3::Y * i as f64 / rows as f64, n);
+                }
+            }
+            let at = |i: usize, c: usize| base + (i * columns + c) as u32;
+            for i in 0..rows {
+                for c in 0..columns - 1 {
+                    let (a, b, cc, d) = (at(i, c), at(i, c + 1), at(i + 1, c + 1), at(i + 1, c));
+                    part.indices.extend([a, b, cc, a, cc, d]);
+                }
+            }
+        };
+        // Top face, the fillet into the side face, and the side face.
+        face(5, &|c| {
+            (DVec3::new(c as f64 * 0.25 - 1.0, 0.0, 0.0), DVec3::Z)
+        });
+        face(arc + 1, &|c| {
+            let t = std::f64::consts::FRAC_PI_2 * c as f64 / arc as f64;
+            let n = DVec3::new(t.sin(), 0.0, t.cos());
+            (DVec3::new(0.0, 0.0, -radius) + n * radius, n)
+        });
+        face(5, &|c| {
+            let p = DVec3::new(radius, 0.0, -radius - c as f64 * 0.25);
+            (p, DVec3::X)
+        });
+
+        part.simplify(0.01);
+
+        // A triangle centred beyond the fillet lies on a flat face.
+        for t in part.indices.as_chunks::<3>().0 {
+            let centre = t
+                .iter()
+                .map(|&i| Vec3::from(part.positions[i as usize]))
+                .sum::<Vec3>()
+                / 3.0;
+            let flat = if centre.x < -0.01 {
+                Vec3::Z
+            } else if centre.z < -0.01 {
+                Vec3::X
+            } else {
+                continue;
+            };
+            for &i in t {
+                let n = Vec3::from(part.normals[i as usize]);
+                assert!(
+                    n.dot(flat) > 0.999,
+                    "a triangle of the face facing {flat} has a vertex normal {n}"
+                );
+            }
+        }
     }
 }

@@ -155,7 +155,10 @@ fn tessellate_one(payload: &Payload, simplify_error: f32, cache: &ModelCache) ->
                     let primitives = parsed
                         .primitives
                         .into_iter()
-                        .map(|(color, p)| (ModelMaterial::color(color), p))
+                        .map(|(color, mut p)| {
+                            p.weld();
+                            (ModelMaterial::color(color), p)
+                        })
                         .collect();
                     simplify_outcome(primitives, simplify_error)
                 }
