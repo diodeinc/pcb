@@ -44,7 +44,7 @@ test -s TB0001.zen
 test -s modules/mod_a/mod_a.zen
 pcb +local build .
 
-# Publish once, then evaluate that same archive through the actual JS/WASM bindings.
+# Exercise bom, layout, and publish against a local workspace fixture.
 git -C "$scratch/workspace" init -q
 git -C "$scratch/workspace" add .
 git -C "$scratch/workspace" -c user.name=CI -c user.email=ci@example.invalid commit -qm Fixture
@@ -55,25 +55,6 @@ pcb +local publish "$board" -S layout.drc.invalid_outline
 bundles=("$scratch/workspace"/.pcb/releases/*.zip)
 test "${#bundles[@]}" -eq 1
 test -s "${bundles[0]}"
-tar -C "$toolchain/lib/std" -cf - . | zstd -q -3 -c > "$scratch/stdlib.tar.zst"
-node "$repo/crates/pcb-zen-wasm/scripts/eval-publish-bundle.mjs" \
-  --bundle "${bundles[0]}" \
-  --stdlib "$scratch/stdlib.tar.zst" \
-  --wasm-bundle "$repo/target/wasm-bundle" > "$scratch/wasm-netlist.json"
-
-# A successful but empty/partial evaluation must not pass the smoke check.
-node --input-type=module - "$scratch/wasm-netlist.json" <<'JS'
-import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
-
-const schematic = JSON.parse(readFileSync(process.argv[2], 'utf8'))
-const components = Object.values(schematic.instances).filter(i => i.kind === 'Component')
-assert.equal(components.length, 5)
-assert.deepEqual(Object.keys(schematic.nets).sort(), [
-  'FILTERED_VCC', 'GND', 'PART_DEMO_NET', 'STATUS1.LED_ANODE', 'VCC_3V3',
-])
-console.log('WASM round trip: 5 components and 5 nets; JS serialization checks passed')
-JS
 
 for project in "${projects[@]}"; do
   echo "--- :kicad: Import, build and layout $(basename "$project")"

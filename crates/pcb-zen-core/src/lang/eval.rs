@@ -26,7 +26,6 @@ use starlark_syntax::syntax::{
     top_level_stmts::top_level_stmts,
 };
 
-#[cfg(all(feature = "native", not(target_arch = "wasm32")))]
 use rayon::prelude::*;
 
 use tracing::{info_span, instrument};
@@ -1172,11 +1171,8 @@ impl EvalContext {
                 .iter()
                 .map(|p| p.info.clone())
                 .collect();
-            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
-            let iter = pending.into_par_iter();
-            #[cfg(not(all(feature = "native", not(target_arch = "wasm32"))))]
-            let iter = pending.into_iter();
-            let children: Vec<_> = iter
+            let children: Vec<_> = pending
+                .into_par_iter()
                 .enumerate()
                 .map(|(index, p)| {
                     Self::from_caches_and_config(
@@ -1463,14 +1459,11 @@ impl EvalContext {
             let res = ctx.resolve_and_eval_module(module_path, None);
             (i, module_path, symbols, res, ctx.take_load_diagnostics())
         };
-        #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
         let loaded: Vec<_> = if missing.len() > 1 {
             missing.par_iter().map(load_one).collect()
         } else {
             missing.iter().map(load_one).collect()
         };
-        #[cfg(not(all(feature = "native", not(target_arch = "wasm32"))))]
-        let loaded: Vec<_> = missing.iter().map(load_one).collect();
 
         for (i, module_path, symbols, res, extra_diags) in loaded {
             let had_extra = !extra_diags.is_empty();
@@ -1789,7 +1782,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(all(unix, feature = "native"))]
+    #[cfg(unix)]
     fn set_source_path_handles_symlinked_stdlib() -> anyhow::Result<()> {
         use std::{fs, os::unix::fs::symlink};
 
@@ -1834,7 +1827,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(all(unix, feature = "native"))]
+    #[cfg(unix)]
     fn symlinked_stdlib_cyclic_load_reports_error_instead_of_hanging() -> anyhow::Result<()> {
         use std::{fs, os::unix::fs::symlink};
 

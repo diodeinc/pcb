@@ -6,18 +6,14 @@
 //! caller lays out.
 
 pub mod composite;
-#[cfg(not(target_family = "wasm"))]
 mod pdf;
 mod png;
 mod svg;
-#[cfg(not(target_family = "wasm"))]
 mod term;
 
-#[cfg(not(target_family = "wasm"))]
 pub use pdf::{artwork_pdf_form, deflate};
 pub use png::artwork_png;
 pub use svg::{artwork_svg, svg_path_data};
-#[cfg(not(target_family = "wasm"))]
 pub use term::{artwork_to_terminal, can_render_to_terminal};
 
 use crate::dialects::LayerRole;

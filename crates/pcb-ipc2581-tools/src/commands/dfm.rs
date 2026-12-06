@@ -38,38 +38,17 @@ fn par_join<A: Send, B: Send>(
     a: impl FnOnce() -> A + Send,
     b: impl FnOnce() -> B + Send,
 ) -> (A, B) {
-    #[cfg(not(target_family = "wasm"))]
-    {
-        rayon::join(a, b)
-    }
-    #[cfg(target_family = "wasm")]
-    {
-        (a(), b())
-    }
+    rayon::join(a, b)
 }
 
 fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync + Send) -> Vec<R> {
-    #[cfg(not(target_family = "wasm"))]
-    {
-        use rayon::prelude::*;
-        items.par_iter().map(f).collect()
-    }
-    #[cfg(target_family = "wasm")]
-    {
-        items.iter().map(f).collect()
-    }
+    use rayon::prelude::*;
+    items.par_iter().map(f).collect()
 }
 
 fn par_into_map<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> R + Sync + Send) -> Vec<R> {
-    #[cfg(not(target_family = "wasm"))]
-    {
-        use rayon::prelude::*;
-        items.into_par_iter().map(f).collect()
-    }
-    #[cfg(target_family = "wasm")]
-    {
-        items.into_iter().map(f).collect()
-    }
+    use rayon::prelude::*;
+    items.into_par_iter().map(f).collect()
 }
 
 #[derive(Debug, Clone, Copy)]

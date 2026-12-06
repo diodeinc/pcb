@@ -33,32 +33,24 @@ Resistor(name = "R1", value = "10kOhm", package = "0603", P1 = Net("A"), P2 = Ne
                 "capabilities": {}, "rootUri": root_uri
             }}),
             json!({"method": "initialized", "params": {}}),
-            // Exercise the uncached viewer-state fallback before didOpen.
-            json!({"id": 2, "method": "viewer/getState", "params": {"uri": uri}}),
             json!({"method": "textDocument/didOpen", "params": {"textDocument": {
                 "uri": uri, "languageId": "starlark", "version": 1, "text": source
             }}}),
-            json!({"id": 3, "method": "zener/evaluate", "params": {"uri": uri, "inputs": {}}}),
-            // didOpen populates the cached viewer state.
-            json!({"id": 4, "method": "viewer/getState", "params": {"uri": uri}}),
+            json!({"id": 2, "method": "zener/evaluate", "params": {"uri": uri}}),
             json!({"method": "textDocument/didChange", "params": {
                 "textDocument": {"uri": uri, "version": 2},
                 "contentChanges": [{"text": changed_source}]
             }}),
-            json!({"id": 5, "method": "zener/evaluate", "params": {"uri": uri, "inputs": {}}}),
-            json!({"id": 6, "method": "shutdown", "params": null}),
+            json!({"id": 3, "method": "zener/evaluate", "params": {"uri": uri}}),
+            json!({"id": 4, "method": "shutdown", "params": null}),
             json!({"method": "exit", "params": null}),
         ];
         let responses = run_lsp(&mut sandbox, args, messages);
-        for id in [2, 3, 4, 5] {
+        for id in [2, 3] {
             let response = responses.iter().find(|r| r["id"] == id).unwrap();
             assert!(response.get("error").is_none(), "{response}");
-            let schematic = if id == 2 || id == 4 {
-                &response["result"]["state"]
-            } else {
-                assert_eq!(response["result"]["success"], true, "{response}");
-                &response["result"]["schematic"]
-            };
+            assert_eq!(response["result"]["success"], true, "{response}");
+            let schematic = &response["result"]["schematic"];
             assert!(!schematic["instances"].as_object().unwrap().is_empty());
         }
         network.assert_calls(0);

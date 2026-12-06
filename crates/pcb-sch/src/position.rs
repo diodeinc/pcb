@@ -76,95 +76,24 @@ fn parse_position_comment(trimmed: &str) -> Option<(String, Position)> {
     ))
 }
 
-fn format_position_comment(element_id: &NaturalString, position: &Position) -> String {
-    let mirror_suffix = position
-        .mirror
-        .map(|axis| format!(" mirror={}", axis.as_comment_value()))
-        .unwrap_or_default();
-
-    format!(
-        "# pcb:sch {} x={:.4} y={:.4} rot={:.0}{}\n",
-        element_id, position.x, position.y, position.rotation, mirror_suffix
-    )
-}
-
-pub fn parse_position_comments(content: &str) -> (BTreeMap<NaturalString, Position>, usize) {
+pub fn parse_position_comments(content: &str) -> BTreeMap<NaturalString, Position> {
     let mut positions = BTreeMap::new();
-    let mut block_start = content.len();
 
-    // Walk backwards through lines, tracking byte position
     for line in content.rsplit_terminator('\n') {
-        let line_start = block_start.saturating_sub(line.len() + 1); // +1 for '\n'
-
         match line.trim() {
-            "" => {
-                // Empty line - still in position block
-                block_start = line_start;
-            }
+            "" => {}
             trimmed if trimmed.starts_with("# pcb:sch ") => {
-                // Position comment - parse it
                 if let Some((element_id, position)) = parse_position_comment(trimmed) {
                     positions.insert(NaturalString::from(element_id), position);
                 } else {
                     log::warn!("Malformed pcb:sch comment: {}", line.trim());
                 }
-                block_start = line_start; // Extend block upward
             }
-            _ => {
-                // First non-position line - stop parsing
-                break;
-            }
+            _ => break,
         }
     }
 
-    (positions, block_start)
-}
-
-/// Apply position updates and deletions after parsing the position block once.
-/// Updates take precedence when the same symbol appears in both collections.
-pub fn edit_position_comments(
-    content: &str,
-    new_positions: &BTreeMap<String, Position>,
-    symbol_ids_to_remove: &[String],
-) -> (usize, String) {
-    let (mut positions, block_start) = parse_position_comments(content);
-
-    for symbol_id in symbol_ids_to_remove {
-        positions.remove(&NaturalString::from(symbol_id.clone()));
-    }
-    for (element_id, position) in new_positions {
-        positions.insert(NaturalString::from(element_id.clone()), position.clone());
-    }
-
-    let content_before = &content[..block_start];
-    let mut position_comments = String::new();
-    if !positions.is_empty() {
-        if !content_before.is_empty() && !content_before.ends_with("\n\n") {
-            position_comments.push_str(if content_before.ends_with('\n') {
-                "\n"
-            } else {
-                "\n\n"
-            });
-        }
-
-        for (element_id, position) in &positions {
-            position_comments.push_str(&format_position_comment(element_id, position));
-        }
-    }
-
-    (block_start, position_comments)
-}
-
-/// Convert a stable symbol ID (e.g. "comp:R1" or "sym:NET#2") to the
-/// comment key used in `# pcb:sch` lines (e.g. "R1" or "NET.2").
-pub fn symbol_id_to_comment_key(symbol_id: &str) -> Option<String> {
-    if let Some(component_name) = symbol_id.strip_prefix("comp:") {
-        Some(component_name.to_string())
-    } else {
-        symbol_id
-            .strip_prefix("sym:")
-            .map(|net_symbol| net_symbol.replace('#', "."))
-    }
+    positions
 }
 
 #[cfg(test)]
@@ -181,7 +110,7 @@ load("@stdlib/interfaces.zen", "Power")
 # pcb:sch R_PULLUP.R x=723.9000 y=88.9000 rot=180
 "#;
 
-        let (positions, _block_start) = parse_position_comments(content);
+        let positions = parse_position_comments(content);
 
         assert_eq!(positions.len(), 3);
         assert_eq!(positions["AD7171"].x, 241.3000);
@@ -192,36 +121,6 @@ load("@stdlib/interfaces.zen", "Power")
     }
 
     #[test]
-    fn test_update_existing_positions_no_extra_blank_line() {
-        let original_content = r#"load("@stdlib/interfaces.zen", "Power")
-
-# pcb:sch EXISTING_ELEMENT x=100.0000 y=200.0000 rot=90"#;
-
-        let mut positions = std::collections::BTreeMap::new();
-        positions.insert(
-            "NEW_ELEMENT".to_string(),
-            Position {
-                x: 300.0,
-                y: 400.0,
-                rotation: 45.0,
-                mirror: None,
-            },
-        );
-
-        let (truncate_pos, position_comments) =
-            edit_position_comments(original_content, &positions, &[]);
-        let updated_content = format!("{}{}", &original_content[..truncate_pos], position_comments);
-
-        // Should not add extra blank lines when updating existing position comments
-        let blank_lines = updated_content.matches("\n\n").count();
-        assert_eq!(blank_lines, 1); // Only one blank line after load statement
-
-        // Should preserve existing position comment (merge behavior)
-        assert!(updated_content.contains("EXISTING_ELEMENT"));
-        assert!(updated_content.contains("NEW_ELEMENT"));
-    }
-
-    #[test]
     fn test_parse_element_ids_with_spaces_ignored() {
         let content = r#"
 # pcb:sch CAN_TERM_SW.Can Termination Switch.JS202011SCQN.JS202011SCQN x=123.4 y=567.8 rot=90
@@ -229,13 +128,10 @@ load("@stdlib/interfaces.zen", "Power")
 # pcb:sch Another Element With Spaces x=300.0 y=400.0 rot=180
 "#;
 
-        let (positions, _block_start) = parse_position_comments(content);
+        let positions = parse_position_comments(content);
 
-        // Only elements without spaces should parse successfully
         assert_eq!(positions.len(), 1);
         assert_eq!(positions["NORMAL_ELEMENT"].x, 100.0);
-
-        // Elements with spaces should be ignored (IDs must be a single token)
         assert!(
             !positions.contains_key("CAN_TERM_SW.Can Termination Switch.JS202011SCQN.JS202011SCQN")
         );
@@ -249,7 +145,7 @@ load("@stdlib/interfaces.zen", "Power")
 # pcb:sch J15.2309413-1@U2 x=2768.6000 y=381.0000 rot=0
 "#;
 
-        let (positions, _block_start) = parse_position_comments(content);
+        let positions = parse_position_comments(content);
 
         assert_eq!(positions.len(), 2);
         assert_eq!(positions["J15.2309413-1@U1"].x, 558.8);
@@ -257,105 +153,15 @@ load("@stdlib/interfaces.zen", "Power")
     }
 
     #[test]
-    fn test_malformed_lines_ignored_and_removed() {
-        let original_content = r#"load("@stdlib/interfaces.zen", "Power")
+    fn test_malformed_lines_ignored() {
+        let content = r#"load("@stdlib/interfaces.zen", "Power")
 
-# Valid position comment  
-# pcb:sch VALID_ELEMENT x=100.0 y=200.0 rot=0
-
-# Malformed position comments at end (backward parsing will find these)
+# Malformed position comments at end
 # pcb:sch CAN_TERM_SW.Can Termination Switch.JS202011SCQN x=123.0 y=456.0 rot=90
 # pcb:sch MISSING_ROTATION x=300.0 y=400.0
 # pcb:sch INVALID_NUMBER x=not_a_number y=500.0 rot=0"#;
 
-        // Test 1: Backward parsing should ignore malformed block at end
-        let (final_block_positions, _block_start) = parse_position_comments(original_content);
-        assert_eq!(final_block_positions.len(), 0); // No valid positions in malformed final block
-
-        // Test 2: Full file scan should find valid positions anywhere
-        let mut new_positions = std::collections::BTreeMap::new();
-        new_positions.insert(
-            "NEW_ELEMENT".to_string(),
-            Position {
-                x: 700.0,
-                y: 800.0,
-                rotation: 45.0,
-                mirror: None,
-            },
-        );
-
-        // Test 3: Update function should preserve valid positions and add new ones
-        let (truncate_pos, position_comments) =
-            edit_position_comments(original_content, &new_positions, &[]);
-        let updated_content = format!("{}{}", &original_content[..truncate_pos], position_comments);
-
-        // Should preserve valid positions from anywhere in file
-        assert!(updated_content.contains("VALID_ELEMENT")); // From early in file
-        assert!(updated_content.contains("NEW_ELEMENT")); // Newly added
-
-        // Should remove malformed position comments (they're truncated away)
-        assert!(!updated_content.contains("CAN_TERM_SW.Can Termination"));
-        assert!(!updated_content.contains("MISSING_ROTATION"));
-        assert!(!updated_content.contains("INVALID_NUMBER"));
-
-        // Should preserve original code
-        assert!(updated_content.contains("load(\"@stdlib/interfaces.zen\""));
-
-        // Should have exactly two pcb:sch lines (VALID_ELEMENT + NEW_ELEMENT)
-        let pcb_sch_count = updated_content.matches("# pcb:sch ").count();
-        assert_eq!(pcb_sch_count, 2);
-    }
-
-    #[test]
-    fn test_merge_preserves_existing_positions() {
-        let original_content = r#"load("@stdlib/interfaces.zen", "Power")
-
-# pcb:sch EXISTING_A x=100.0 y=200.0 rot=90
-# pcb:sch EXISTING_B x=300.0 y=400.0 rot=180"#;
-
-        let mut new_positions = std::collections::BTreeMap::new();
-        new_positions.insert(
-            "EXISTING_A".to_string(),
-            Position {
-                x: 150.0,
-                y: 250.0,
-                rotation: 45.0,
-                mirror: None,
-            },
-        ); // Override A
-        new_positions.insert(
-            "NEW_C".to_string(),
-            Position {
-                x: 500.0,
-                y: 600.0,
-                rotation: 270.0,
-                mirror: None,
-            },
-        ); // Add C
-
-        let (content_before, position_comments) =
-            edit_position_comments(original_content, &new_positions, &[]);
-        let updated_content = format!("{content_before}{position_comments}");
-
-        // Should have 3 elements: updated A, preserved B, new C
-        let pcb_sch_count = updated_content.matches("# pcb:sch ").count();
-        assert_eq!(pcb_sch_count, 3);
-
-        // EXISTING_A should be overridden
-        assert!(updated_content.contains("# pcb:sch EXISTING_A x=150.0000 y=250.0000 rot=45"));
-
-        // EXISTING_B should be preserved
-        assert!(updated_content.contains("# pcb:sch EXISTING_B x=300.0000 y=400.0000 rot=180"));
-
-        // NEW_C should be added
-        assert!(updated_content.contains("# pcb:sch NEW_C x=500.0000 y=600.0000 rot=270"));
-
-        // Should be sorted alphabetically
-        let positions_section = updated_content.split("\n\n").last().unwrap();
-        let lines: Vec<&str> = positions_section.lines().collect();
-        assert!(lines[0].contains("EXISTING_A"));
-        assert!(lines[1].contains("EXISTING_B"));
-        assert!(lines[2].contains("NEW_C"));
+        assert!(parse_position_comments(content).is_empty());
     }
 
     #[test]
@@ -366,98 +172,38 @@ load("@stdlib/interfaces.zen", "Power")
 # pcb:sch VALID_B x=300.0 y=400.0 rot=0
 # pcb:sch VALID_C x=500.0 y=600.0 rot=0"#;
 
-        let (positions, block_start) = parse_position_comments(content);
+        let positions = parse_position_comments(content);
 
-        // Should only parse the bottom 2 positions (stops at regular comment)
         assert_eq!(positions.len(), 2);
-        assert!(positions.contains_key("VALID_B")); // In position block
-        assert!(positions.contains_key("VALID_C")); // In position block
-
-        // Block start should be at VALID_B line
-        assert!(content[block_start..].contains("VALID_B"));
-        assert!(!content[block_start..].contains("regular comment"));
+        assert!(positions.contains_key("VALID_B"));
+        assert!(positions.contains_key("VALID_C"));
     }
 
     #[test]
     fn test_interleaved_pcb_sch_comments() {
-        // Test content with pcb:sch comments scattered throughout
         let content = r#"load("@stdlib/interfaces.zen", "Power")
 
 # Early position comment (should be ignored by backward parsing)
 # pcb:sch EARLY_ELEMENT x=100.0 y=200.0 rot=0
 
 Resistor = Module("@stdlib/generics/Resistor.zen")
-vcc = Power("VCC")
-gnd = Ground("GND")
 
 # Position comment in the middle (should be ignored)
 # pcb:sch MIDDLE_ELEMENT x=300.0 y=400.0 rot=90
 
 Resistor("R1", "10kOhm", "0603", P1=vcc.NET, P2=gnd.NET)
 
-# Some final comment before positions
-# This line should stop the backward parsing
-
 # Final position block (only these should be parsed)
-# pcb:sch FINAL_A x=500.0 y=600.0 rot=180  
+# pcb:sch FINAL_A x=500.0 y=600.0 rot=180
 # pcb:sch FINAL_B x=700.0 y=800.0 rot=270"#;
 
-        let (positions, block_start) = parse_position_comments(content);
+        let positions = parse_position_comments(content);
 
-        // Should only parse the final position block (2 elements)
         assert_eq!(positions.len(), 2);
-        assert!(!positions.contains_key("EARLY_ELEMENT")); // Above non-position content
-        assert!(!positions.contains_key("MIDDLE_ELEMENT")); // Above non-position content
-        assert!(positions.contains_key("FINAL_A")); // In final block
-        assert!(positions.contains_key("FINAL_B")); // In final block
-
-        // Block start should be at beginning of final block
-        let content_from_block = &content[block_start..];
-        assert!(content_from_block.contains("FINAL_A"));
-        assert!(content_from_block.contains("FINAL_B"));
-        assert!(!content_from_block.contains("This line should stop"));
-        assert!(!content_from_block.contains("EARLY_ELEMENT"));
-        assert!(!content_from_block.contains("MIDDLE_ELEMENT"));
-
-        // Test that merge preserves the final block positions
-        let mut new_positions = std::collections::BTreeMap::new();
-        new_positions.insert(
-            "FINAL_A".to_string(),
-            Position {
-                x: 999.0,
-                y: 888.0,
-                rotation: 45.0,
-                mirror: None,
-            },
-        ); // Override
-        new_positions.insert(
-            "NEW_ELEMENT".to_string(),
-            Position {
-                x: 111.0,
-                y: 222.0,
-                rotation: 0.0,
-                mirror: None,
-            },
-        ); // Add
-
-        let (truncate_pos, position_comments) =
-            edit_position_comments(content, &new_positions, &[]);
-        let updated_content = format!("{}{}", &content[..truncate_pos], position_comments);
-
-        // Should preserve all scattered positions + new ones (5 total: EARLY, MIDDLE, FINAL_A, FINAL_B, NEW)
-        assert_eq!(updated_content.matches("# pcb:sch ").count(), 5);
-        assert!(updated_content.contains("# pcb:sch FINAL_A x=999.0000 y=888.0000 rot=45")); // Overridden
-        assert!(updated_content.contains("# pcb:sch FINAL_B x=700.0000 y=800.0000 rot=270")); // Preserved
-        assert!(updated_content.contains("# pcb:sch NEW_ELEMENT x=111.0000 y=222.0000 rot=0")); // Added
-
-        // Should now contain the scattered positions (preserved in merge)
-        assert!(updated_content.contains("EARLY_ELEMENT"));
-        assert!(updated_content.contains("MIDDLE_ELEMENT"));
-
-        // Should preserve all the original code
-        assert!(updated_content.contains("load(\"@stdlib/interfaces.zen\""));
-        assert!(updated_content.contains("Resistor(\"R1\""));
-        assert!(updated_content.contains("This line should stop"));
+        assert!(!positions.contains_key("EARLY_ELEMENT"));
+        assert!(!positions.contains_key("MIDDLE_ELEMENT"));
+        assert!(positions.contains_key("FINAL_A"));
+        assert!(positions.contains_key("FINAL_B"));
     }
 
     #[test]
@@ -465,10 +211,9 @@ Resistor("R1", "10kOhm", "0603", P1=vcc.NET, P2=gnd.NET)
         let content = r#"# pcb:sch A x=100.0 y=200.0 rot=0
 # pcb:sch B x=300.0 y=400.0 rot=90"#;
 
-        let (positions, block_start) = parse_position_comments(content);
+        let positions = parse_position_comments(content);
 
         assert_eq!(positions.len(), 2);
-        assert_eq!(block_start, 0); // Block starts at beginning
         assert!(positions.contains_key("A"));
         assert!(positions.contains_key("B"));
     }
@@ -479,10 +224,7 @@ Resistor("R1", "10kOhm", "0603", P1=vcc.NET, P2=gnd.NET)
 
 Resistor = Module("@stdlib/generics/Resistor.zen")"#;
 
-        let (positions, block_start) = parse_position_comments(content);
-
-        assert_eq!(positions.len(), 0);
-        assert_eq!(block_start, content.len()); // Block start at end (no positions found)
+        assert!(parse_position_comments(content).is_empty());
     }
 
     #[test]
@@ -490,7 +232,7 @@ Resistor = Module("@stdlib/generics/Resistor.zen")"#;
         let content = r#"# pcb:sch NEG_COORDS x=-123.4567 y=-987.6543 rot=0
 # pcb:sch DECIMAL_ROT x=100.0 y=200.0 rot=45.5"#;
 
-        let (positions, _) = parse_position_comments(content);
+        let positions = parse_position_comments(content);
 
         assert_eq!(positions.len(), 2);
         assert_eq!(positions["NEG_COORDS"].x, -123.4567);
@@ -504,7 +246,7 @@ Resistor = Module("@stdlib/generics/Resistor.zen")"#;
 # pcb:sch MIRROR_Y x=300.0 y=400.0 rot=180 mirror=y
 # pcb:sch NO_MIRROR x=500.0 y=600.0 rot=270"#;
 
-        let (positions, _) = parse_position_comments(content);
+        let positions = parse_position_comments(content);
 
         assert_eq!(positions.len(), 3);
         assert_eq!(positions["MIRROR_X"].mirror, Some(MirrorAxis::X));
@@ -515,36 +257,7 @@ Resistor = Module("@stdlib/generics/Resistor.zen")"#;
     #[test]
     fn test_malformed_mirror_ignored() {
         let content = r#"# pcb:sch BAD_MIRROR x=10.0 y=20.0 rot=0 mirror=z"#;
-        let (positions, _) = parse_position_comments(content);
-        assert_eq!(positions.len(), 0);
-    }
-
-    #[test]
-    fn test_edit_position_comments_writes_mirror() {
-        let content = "";
-        let mut positions = std::collections::BTreeMap::new();
-        positions.insert(
-            "MIRRORED".to_string(),
-            Position {
-                x: 1.0,
-                y: 2.0,
-                rotation: 90.0,
-                mirror: Some(MirrorAxis::X),
-            },
-        );
-        positions.insert(
-            "PLAIN".to_string(),
-            Position {
-                x: 3.0,
-                y: 4.0,
-                rotation: 180.0,
-                mirror: None,
-            },
-        );
-
-        let (_, position_comments) = edit_position_comments(content, &positions, &[]);
-        assert!(position_comments.contains("# pcb:sch MIRRORED x=1.0000 y=2.0000 rot=90 mirror=x"));
-        assert!(position_comments.contains("# pcb:sch PLAIN x=3.0000 y=4.0000 rot=180\n"));
+        assert!(parse_position_comments(content).is_empty());
     }
 
     #[test]
@@ -553,38 +266,8 @@ Resistor = Module("@stdlib/generics/Resistor.zen")"#;
 		# pcb:sch TABS x=300.0 y=400.0 rot=90
 #pcb:sch NO_SPACE x=500.0 y=600.0 rot=180"#;
 
-        let (positions, _) = parse_position_comments(content);
-
-        // Backward parsing stops early due to malformed final line
-        assert_eq!(positions.len(), 0); // NO_SPACE line is malformed and stops parsing
-        assert!(!positions.contains_key("INDENTED")); // Above stopping point
-        assert!(!positions.contains_key("TABS")); // Above stopping point
-        assert!(!positions.contains_key("NO_SPACE")); // Malformed
-    }
-
-    #[test]
-    fn test_file_ending_without_newline() {
-        let content = "load(\"test\")\n# pcb:sch ELEMENT x=100.0 y=200.0 rot=0";
-
-        let mut new_positions = std::collections::BTreeMap::new();
-        new_positions.insert(
-            "NEW".to_string(),
-            Position {
-                x: 300.0,
-                y: 400.0,
-                rotation: 90.0,
-                mirror: None,
-            },
-        );
-
-        let (truncate_pos, position_comments) =
-            edit_position_comments(content, &new_positions, &[]);
-        let updated_content = format!("{}{}", &content[..truncate_pos], position_comments);
-
-        // Should handle file without trailing newline
-        assert!(updated_content.contains("load(\"test\")"));
-        assert!(updated_content.contains("NEW"));
-        assert!(updated_content.contains("ELEMENT")); // Preserved from merge
+        // Backward parsing stops early due to malformed final line without space after '#'
+        assert!(parse_position_comments(content).is_empty());
     }
 
     #[test]
@@ -597,137 +280,20 @@ Resistor = Module("@stdlib/generics/Resistor.zen")"#;
 
 "#;
 
-        let (positions, block_start) = parse_position_comments(content);
+        let positions = parse_position_comments(content);
 
         assert_eq!(positions.len(), 1);
         assert!(positions.contains_key("ELEMENT"));
-
-        // Block should include the position comment
-        let content_from_block = &content[block_start..];
-        assert!(content_from_block.contains("# pcb:sch ELEMENT"));
     }
 
     #[test]
     fn test_multiple_blank_lines_and_mixed_whitespace() {
         let content = "load(\"test\")\n\n\n# pcb:sch A x=1.0 y=2.0 rot=0\n\n# pcb:sch B x=3.0 y=4.0 rot=90\n\n\n";
 
-        let (positions, block_start) = parse_position_comments(content);
+        let positions = parse_position_comments(content);
 
         assert_eq!(positions.len(), 2);
         assert!(positions.contains_key("A"));
         assert!(positions.contains_key("B"));
-
-        // Block should start at first position comment
-        assert!(content[block_start..].contains("pcb:sch A"));
-    }
-
-    #[test]
-    fn test_newline_insertion() {
-        // Test file ending with code (no newline) - should add blank line before positions
-        let content = r#"load("@stdlib/interfaces.zen", "Power")
-Resistor("R1", "10kOhm", "0603", P1=vcc.NET, P2=gnd.NET)"#;
-
-        let mut new_positions = std::collections::BTreeMap::new();
-        new_positions.insert(
-            "NEW_ELEMENT".to_string(),
-            Position {
-                x: 100.0,
-                y: 200.0,
-                rotation: 0.0,
-                mirror: None,
-            },
-        );
-
-        let (truncate_pos, position_comments) =
-            edit_position_comments(content, &new_positions, &[]);
-        let updated_content = format!("{}{}", &content[..truncate_pos], position_comments);
-
-        println!("Updated content: '{updated_content}'");
-
-        // Should have blank line between code and position comments
-        assert!(updated_content.contains("P2=gnd.NET)\n\n# pcb:sch NEW_ELEMENT"));
-        assert!(!updated_content.contains("P2=gnd.NET)\n# pcb:sch NEW_ELEMENT"));
-        // No missing blank line
-    }
-
-    #[test]
-    fn test_natural_numeric_sorting() {
-        let content = "";
-        let mut positions = std::collections::BTreeMap::new();
-        positions.insert(
-            "v3v3_VCC.10".to_string(),
-            Position {
-                x: 100.0,
-                y: 200.0,
-                rotation: 0.0,
-                mirror: None,
-            },
-        );
-        positions.insert(
-            "v3v3_VCC.2".to_string(),
-            Position {
-                x: 300.0,
-                y: 400.0,
-                rotation: 0.0,
-                mirror: None,
-            },
-        );
-        positions.insert(
-            "v3v3_VCC.9".to_string(),
-            Position {
-                x: 500.0,
-                y: 600.0,
-                rotation: 0.0,
-                mirror: None,
-            },
-        );
-        positions.insert(
-            "v3v3_VCC.11".to_string(),
-            Position {
-                x: 700.0,
-                y: 800.0,
-                rotation: 0.0,
-                mirror: None,
-            },
-        );
-
-        let (_, position_comments) = edit_position_comments(content, &positions, &[]);
-        println!("Position comments order:\n{position_comments}");
-
-        // Should sort numerically: 2, 9, 10, 11
-        let lines: Vec<&str> = position_comments
-            .lines()
-            .filter(|l| l.contains("pcb:sch"))
-            .collect();
-        assert!(lines[0].contains("v3v3_VCC.2"));
-        assert!(lines[1].contains("v3v3_VCC.9"));
-        assert!(lines[2].contains("v3v3_VCC.10"));
-        assert!(lines[3].contains("v3v3_VCC.11"));
-    }
-
-    #[test]
-    fn test_edit_position_comments_removes_positions() {
-        let content = r#"load("@stdlib/interfaces.zen", "Power")
-
-# pcb:sch R1 x=100.0 y=200.0 rot=0
-# pcb:sch C1 x=300.0 y=400.0 rot=90
-# pcb:sch R2 x=700.0 y=800.0 rot=180"#;
-
-        let (block_start, position_comments) =
-            edit_position_comments(content, &BTreeMap::new(), &["C1".to_string()]);
-        let updated = format!("{}{}", &content[..block_start], position_comments);
-
-        assert!(updated.contains("R1"));
-        assert!(updated.contains("R2"));
-        assert!(!updated.contains("C1"));
-
-        // Removing every position leaves no trailing block (and no stray blank line).
-        let (block_start, position_comments) = edit_position_comments(
-            content,
-            &BTreeMap::new(),
-            &["R1".to_string(), "C1".to_string(), "R2".to_string()],
-        );
-        assert!(position_comments.is_empty());
-        assert!(!content[..block_start].contains("# pcb:sch"));
     }
 }

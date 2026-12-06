@@ -2245,7 +2245,6 @@ mod tests {
     use lsp_types::request::HoverRequest;
     use lsp_types::{FileChangeType, FileEvent, notification::PublishDiagnostics};
     use starlark::codemap::ResolvedSpan;
-    use starlark::wasm::is_wasm;
     use textwrap::dedent;
     use url::Url;
 
@@ -2491,10 +2490,6 @@ mod tests {
 
     #[test]
     fn sends_empty_goto_definition_on_nonexistent_file() -> anyhow::Result<()> {
-        if is_wasm() {
-            return Ok(());
-        }
-
         let mut server = TestServer::new()?;
         let req = goto_definition_request(&mut server, temp_file_uri("nonexistent"), 0, 0);
 
@@ -2511,10 +2506,6 @@ mod tests {
 
     #[test]
     fn malformed_hover_and_did_open_do_not_crash_the_server() -> anyhow::Result<()> {
-        if is_wasm() {
-            return Ok(());
-        }
-
         let uri = temp_file_uri("protocol.star");
         let mut server = TestServer::new()?;
         server.open_file(
@@ -2553,10 +2544,6 @@ mod tests {
 
     #[test]
     fn lsp_session_handles_diagnostics_completion_and_hover() -> anyhow::Result<()> {
-        if is_wasm() {
-            return Ok(());
-        }
-
         let uri = temp_file_uri("protocol.star");
         let mut server = TestServer::new()?;
         server.open_file(
@@ -2599,10 +2586,6 @@ mod tests {
 
     #[test]
     fn load_symbol_completion_after_emoji_preserves_quotes() -> anyhow::Result<()> {
-        if is_wasm() {
-            return Ok(());
-        }
-
         let exported_uri = temp_file_uri("😀.star");
         let main_uri = temp_file_uri("emoji_load.star");
         let source = "load(\"😀.star\", \"ans\")\nx = ans\n";
@@ -2651,10 +2634,6 @@ mod tests {
 
     #[test]
     fn sends_empty_goto_definition_on_non_access_symbol() -> anyhow::Result<()> {
-        if is_wasm() {
-            return Ok(());
-        }
-
         let uri = temp_file_uri("file.star");
 
         let mut server = TestServer::new()?;
@@ -2676,10 +2655,6 @@ mod tests {
 
     #[test]
     fn watched_file_change_revalidates_open_docs() -> anyhow::Result<()> {
-        if is_wasm() {
-            return Ok(());
-        }
-
         let uri = temp_file_uri("file.star");
         let kicad_uri = temp_file_uri("symbols.kicad_sym");
 
@@ -2704,10 +2679,6 @@ mod tests {
 
     #[test]
     fn watched_file_change_revalidates_open_docs_without_cached_parse() -> anyhow::Result<()> {
-        if is_wasm() {
-            return Ok(());
-        }
-
         let uri = temp_file_uri("file.star");
         let kicad_uri = temp_file_uri("symbols.kicad_sym");
 
@@ -2750,10 +2721,6 @@ mod tests {
 
     #[test]
     fn did_save_revalidates_document() -> anyhow::Result<()> {
-        if is_wasm() {
-            return Ok(());
-        }
-
         let uri = temp_file_uri("file.star");
         let mut server = TestServer::new()?;
         server.open_file(uri.clone(), "x = 1\n".to_owned())?;
@@ -2778,10 +2745,6 @@ mod tests {
 
     #[test]
     fn did_save_does_not_republish_changed_document_netlist() -> anyhow::Result<()> {
-        if is_wasm() {
-            return Ok(());
-        }
-
         let uri = temp_file_uri("file.star");
         let mut server = TestServer::new()?;
         server.open_file(uri.clone(), "x = 1\n".to_owned())?;
@@ -2825,10 +2788,6 @@ mod tests {
 
     #[test]
     fn did_save_revalidates_other_open_documents() -> anyhow::Result<()> {
-        if is_wasm() {
-            return Ok(());
-        }
-
         let save_uri = temp_file_uri("save.star");
         let other_uri = temp_file_uri("other.star");
         let mut server = TestServer::new()?;
@@ -2872,10 +2831,6 @@ mod tests {
 
     #[test]
     fn goes_to_definition() -> anyhow::Result<()> {
-        if is_wasm() {
-            return Ok(());
-        }
-
         let uri = temp_file_uri("file.star");
         let expected_location = expected_location_link(uri.clone(), 3, 6, 13, 1, 4, 11);
 
@@ -2894,10 +2849,6 @@ mod tests {
 
     #[test]
     fn returns_old_definitions_if_current_file_does_not_parse() -> anyhow::Result<()> {
-        if is_wasm() {
-            return Ok(());
-        }
-
         let uri = temp_file_uri("file.star");
         let expected_location = expected_location_link(uri.clone(), 3, 6, 13, 1, 4, 11);
 
@@ -2917,10 +2868,6 @@ mod tests {
 
     #[test]
     fn jumps_to_definition_from_opened_loaded_file() -> anyhow::Result<()> {
-        if is_wasm() {
-            return Ok(());
-        }
-
         let foo_uri = temp_file_uri("foo.star");
         let bar_uri = temp_file_uri("bar.star");
 
@@ -2966,10 +2913,6 @@ mod tests {
 
     #[test]
     fn jumps_to_definition_from_closed_loaded_file() -> anyhow::Result<()> {
-        if is_wasm() {
-            return Ok(());
-        }
-
         let foo_uri = temp_file_uri("foo.star");
         let bar_uri = temp_file_uri("bar.star");
 
@@ -3013,10 +2956,6 @@ mod tests {
 
     #[test]
     fn passes_cwd_for_relative_loads() -> anyhow::Result<()> {
-        if is_wasm() {
-            return Ok(());
-        }
-
         let foo_uri = temp_file_uri("foo.star");
         let bar_uri = temp_file_uri("bar.star");
 
@@ -3058,10 +2997,6 @@ mod tests {
 
     #[test]
     fn does_not_jump_to_definition_if_invalid_file() -> anyhow::Result<()> {
-        if is_wasm() {
-            return Ok(());
-        }
-
         let foo_uri = temp_file_uri("foo.star");
 
         let foo_contents = dedent(
@@ -3099,10 +3034,6 @@ mod tests {
 
     #[test]
     fn does_not_jump_to_definition_if_symbol_not_found() -> anyhow::Result<()> {
-        if is_wasm() {
-            return Ok(());
-        }
-
         let foo_uri = temp_file_uri("foo.star");
         let bar_uri = temp_file_uri("bar.star");
 
@@ -3144,10 +3075,6 @@ mod tests {
 
     #[test]
     fn jumps_to_definition_in_load_statement() -> anyhow::Result<()> {
-        if is_wasm() {
-            return Ok(());
-        }
-
         let foo_uri = temp_file_uri("foo.star");
         let bar_uri = temp_file_uri("bar.star");
 
@@ -3190,10 +3117,6 @@ mod tests {
 
     #[test]
     fn does_not_jump_to_definition_in_load_statement_if_not_found() -> anyhow::Result<()> {
-        if is_wasm() {
-            return Ok(());
-        }
-
         let foo_uri = temp_file_uri("foo.star");
         let bar_uri = temp_file_uri("bar.star");
 
@@ -3235,10 +3158,6 @@ mod tests {
 
     #[test]
     fn jumps_to_file_in_load_statement() -> anyhow::Result<()> {
-        if is_wasm() {
-            return Ok(());
-        }
-
         let foo_uri = temp_file_uri("foo.star");
         let bar_uri = temp_file_uri("bar.star");
         let load_path = bar_uri
@@ -3299,10 +3218,6 @@ mod tests {
 
     #[test]
     fn jumps_to_definitions_in_strings() -> anyhow::Result<()> {
-        if is_wasm() {
-            return Ok(());
-        }
-
         let foo_uri = temp_file_uri("foo.star");
         let bar_uri = temp_file_uri("bar.star");
 
@@ -3463,10 +3378,6 @@ mod tests {
 
     #[test]
     fn handles_paths_that_are_not_starlark() -> anyhow::Result<()> {
-        if is_wasm() {
-            return Ok(());
-        }
-
         let foo_uri = temp_file_uri("foo.star");
         let bar_uri = temp_file_uri("bar.star");
         let baz_uri = temp_file_uri("baz");
@@ -3580,10 +3491,6 @@ mod tests {
 
     #[test]
     fn disables_goto_definition() -> anyhow::Result<()> {
-        if is_wasm() {
-            return Ok(());
-        }
-
         let server = TestServer::new_with_settings(Some(LspServerSettings {
             enable_goto_definition: false,
         }))?;
@@ -3614,10 +3521,6 @@ mod tests {
 
     #[test]
     fn reports_startup_information() -> anyhow::Result<()> {
-        if is_wasm() {
-            return Ok(());
-        }
-
         let mut server = TestServer::new()?;
         let messages = [
             server.get_notification::<LogMessage>()?.message,
@@ -3638,10 +3541,6 @@ mod tests {
 
     #[test]
     fn returns_starlark_file_contents() -> anyhow::Result<()> {
-        if is_wasm() {
-            return Ok(());
-        }
-
         let mut server = TestServer::new()?;
 
         let uri = LspUri::try_from(Url::parse("starlark:/native/builtin.bzl")?)?;
@@ -3667,10 +3566,6 @@ mod tests {
 
     #[test]
     fn jumps_to_original_member_definition() -> anyhow::Result<()> {
-        if is_wasm() {
-            return Ok(());
-        }
-
         let foo_uri = temp_file_uri("foo.star");
         let bar_uri = temp_file_uri("bar.star");
 
@@ -3773,10 +3668,6 @@ mod tests {
 
     #[test]
     fn notification_error_does_not_stop_server() -> anyhow::Result<()> {
-        if starlark::wasm::is_wasm() {
-            return Ok(());
-        }
-
         struct EchoRequest;
         impl lsp_types::request::Request for EchoRequest {
             type Params = String;
@@ -3805,10 +3696,6 @@ mod tests {
 
     #[test]
     fn unknown_requests_return_method_not_found() -> anyhow::Result<()> {
-        if is_wasm() {
-            return Ok(());
-        }
-
         let mut server = TestServer::new()?;
         for (id, method) in [
             (RequestId::from(6), "pcb/unknownSmokeMethod"),

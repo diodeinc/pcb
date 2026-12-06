@@ -54,7 +54,6 @@ fn collect_zen_files(
     Ok(())
 }
 
-#[cfg(feature = "native")]
 pub mod native {
     use anyhow::{Context, Result};
     use std::path::{Path, PathBuf};
