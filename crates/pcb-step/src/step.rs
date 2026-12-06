@@ -1015,9 +1015,11 @@ impl Writer {
                     Edge::Line { a, b } => self.line(vertices[i].0, (b - a).extend(0.0)),
                     Edge::Arc { c, ccw, .. } => self.circle(c, z, edge.radius(), ccw),
                 };
+                // The loop is already walked the way the face needs, so
+                // every edge runs along it, facing up or down.
                 loop_edges.push((
                     self.edge_curve(vertices[i].1, vertices[(i + 1) % n].1, curve),
-                    up,
+                    true,
                 ));
             }
             bounds.push(loop_edges);

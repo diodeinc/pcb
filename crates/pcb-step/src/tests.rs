@@ -733,6 +733,56 @@ fn assert_closed_shell_topology(text: &str) {
     assert!(shells > 0);
 }
 
+/// Every `EDGE_LOOP` is a path: each oriented edge, taken the way it is
+/// used, ends at the vertex where the next one starts.
+fn assert_edge_loops_connect(text: &str) {
+    use std::collections::BTreeMap;
+
+    let entities: BTreeMap<u32, &str> = text
+        .lines()
+        .filter_map(|line| {
+            let (id, body) = line.strip_prefix('#')?.split_once(" = ")?;
+            Some((id.parse().unwrap(), body.trim_end_matches(';')))
+        })
+        .collect();
+    let refs = |body: &str| -> Vec<u32> {
+        body.split('#')
+            .skip(1)
+            .map(|s| {
+                let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+                s[..end].parse().unwrap()
+            })
+            .collect()
+    };
+    let mut loops = 0;
+    for (&id, body) in &entities {
+        if !body.starts_with("EDGE_LOOP(") {
+            continue;
+        }
+        loops += 1;
+        let ends: Vec<(u32, u32)> = refs(body)
+            .into_iter()
+            .map(|oriented| {
+                let oriented = entities[&oriented];
+                let edge = refs(entities[&refs(oriented)[0]]);
+                if oriented.ends_with(",.T.)") {
+                    (edge[0], edge[1])
+                } else {
+                    (edge[1], edge[0])
+                }
+            })
+            .collect();
+        for i in 0..ends.len() {
+            assert_eq!(
+                ends[i].1,
+                ends[(i + 1) % ends.len()].0,
+                "EDGE_LOOP #{id} breaks after its edge {i}"
+            );
+        }
+    }
+    assert!(loops > 0);
+}
+
 #[test]
 fn board_body_is_one_closed_solid() {
     let edges = format!(
@@ -2059,6 +2109,7 @@ fn silkscreen_and_mask_are_flat_faces() {
     };
     let (text, report) = export_text(&parse(&edges), &options);
     assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    assert_edge_loops_connect(&text);
     // Two silkscreen and two mask products, each a set of flat faces.
     assert_eq!(text.matches("PRODUCT('board_silkscreen'").count(), 2);
     assert_eq!(text.matches("PRODUCT('board_soldermask'").count(), 2);
