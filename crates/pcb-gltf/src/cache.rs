@@ -12,7 +12,7 @@ use crate::mesh::Primitive;
 use crate::models::ModelMaterial;
 
 const MAGIC: &[u8; 8] = b"PCBGLTF\0";
-const FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = 2;
 const CACHE_SUBDIR: &str = "gltf-models-v1";
 const ENV_VAR: &str = "PCB_GLTF_MODEL_CACHE_DIR";
 const DIGEST_LEN: usize = 32;
