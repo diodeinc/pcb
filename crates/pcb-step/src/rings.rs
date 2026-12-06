@@ -386,6 +386,71 @@ pub(crate) fn fit(island: &Nested, known: &Circles) -> (Loop, Vec<Loop>) {
     (outer, loops.collect())
 }
 
+/// `l` with each arc between two lines replaced by the lines' corner
+/// wherever that moves the outline no further than KiCad's maximum
+/// error. Two strokes meeting at a shallow angle round their joint with
+/// such an arc, an edge and a circle the corner saves while looking the
+/// same.
+pub(crate) fn miter_joints(l: &Loop) -> Loop {
+    let e = &l.edges;
+    let n = e.len();
+    // How far the segment from `p` to `q` comes inside the circle about
+    // `c` of radius `r`.
+    let inside = |c: Vec2, r: f64, p: Vec2, q: Vec2| {
+        let d = q - p;
+        let t = ((c - p).dot(d) / d.length_squared().max(1e-24)).clamp(0.0, 1.0);
+        r - c.distance(p + d * t)
+    };
+    // The corner of each arc mitered.
+    let corners: Vec<Option<Vec2>> = (0..n)
+        .map(|i| {
+            let (prev, next) = (e[(i + n - 1) % n], e[(i + 1) % n]);
+            let (Edge::Arc { a, b, c, ccw }, Edge::Line { a: p, .. }, Edge::Line { b: q, .. }) =
+                (e[i], prev, next)
+            else {
+                return None;
+            };
+            if n < 3 || e[i].sweep().abs() >= PI / 2.0 {
+                return None;
+            }
+            let (d0, d1) = (a - p, q - b);
+            let den = d0.perp_dot(d1);
+            if den.abs() < 1e-12 {
+                return None;
+            }
+            let x = p + d0 * ((b - p).perp_dot(d1) / den);
+            // The lines only grow to meet at the corner, and it lies within
+            // the arc's span. Old and new outline then sweep that span in
+            // order, so how far the new one strays from the arc's circle
+            // is how far the outline moves.
+            let turn = if ccw { 1.0 } else { -1.0 };
+            let r = e[i].radius();
+            let within = (x - a).dot(d0) >= 0.0
+                && (b - x).dot(d1) >= 0.0
+                && turn * (a - c).perp_dot(x - c) >= 0.0
+                && turn * (x - c).perp_dot(b - c) >= 0.0;
+            let moved = (x.distance(c) - r)
+                .max(inside(c, r, a, x))
+                .max(inside(c, r, x, b));
+            (within && moved <= KICAD_MAX_ERROR).then_some(x)
+        })
+        .collect();
+    if corners.iter().all(Option::is_none) {
+        return l.clone();
+    }
+    let edges = (0..n)
+        .filter(|&i| corners[i].is_none())
+        .map(|i| match e[i] {
+            Edge::Line { a, b } => Edge::Line {
+                a: corners[(i + n - 1) % n].unwrap_or(a),
+                b: corners[(i + 1) % n].unwrap_or(b),
+            },
+            arc => arc,
+        })
+        .collect();
+    Loop::new(edges)
+}
+
 /// Drop vertices that lie within `SIMPLIFY_TOLERANCE` of the line through
 /// their neighbours, as KiCad's `SimplifyOutlines` does before it refits
 /// arcs. The tolerance is the boolean's own resolution: a flattened arc

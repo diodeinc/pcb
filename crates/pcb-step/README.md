@@ -110,8 +110,12 @@ The defaults follow KiCad's exporter (`pcbnew/exporters/step/`):
   coloured from the stackup with KiCad's
   transparency. Silkscreen is the union of the layer's graphics and text
   with the drills, backdrills and counterbores taken out, clipped to the
-  board. Text is KiCad's stroke font (the `newstroke` crate, U+0020 to U+FFEE)
-  laid out with KiCad's spacing, justification, italic tilt and markup;
+  board. Where strokes meet at so shallow an angle that the corner of
+  their edges lies within KiCad's 5 µm maximum error of the round
+  joint, the joint is drawn as that corner. Each side's faces share one
+  plane and are one surface model with one style. Text is KiCad's
+  stroke font (the `newstroke` crate, U+0020 to U+FFEE) laid out
+  with KiCad's spacing, justification, italic tilt and markup;
   `${NAME}` variables come from the project file beside the board, and
   `${REFERENCE}`/`${VALUE}` from the footprint. The mask is the board
   minus every opening: pads on the mask layer grown by their margin (pad,

@@ -20,6 +20,9 @@ pub(crate) struct Writer {
     /// has needed one. A board's edges run in few directions, and every
     /// edge would otherwise write its own.
     directions: HashMap<[i64; 3], (u32, Option<u32>)>,
+    /// The `PLANE` written for each height and facing of a flat face, by
+    /// the height's nine decimals: a layer's faces all lie on one.
+    planes: HashMap<(i64, bool), u32>,
 }
 
 /// The four ids an `AXIS2_PLACEMENT_3D` occupies.
@@ -135,6 +138,7 @@ impl Writer {
             buf: Vec::new(),
             next_id,
             directions: HashMap::new(),
+            planes: HashMap::new(),
         }
     }
 
@@ -991,8 +995,8 @@ impl Writer {
     }
 
     /// A flat face at height `z` bounded by `outer` and `holes`, facing up
-    /// or down, as a shell-based surface model. A downward face walks its
-    /// loops the other way round.
+    /// or down, as an open shell on the writer's one plane at that height
+    /// and facing. A downward face walks its loops the other way round.
     pub(crate) fn flat_face(&mut self, outer: &Loop, holes: &[Loop], z: f64, up: bool) -> u32 {
         let mut bounds: Vec<Vec<(u32, bool)>> = Vec::with_capacity(1 + holes.len());
         for l in std::iter::once(outer).chain(holes) {
@@ -1022,11 +1026,19 @@ impl Writer {
             }
             bounds.push(loop_edges);
         }
-        let plane = self.plane(
-            Vec3::new(0.0, 0.0, z),
-            if up { Vec3::Z } else { Vec3::NEG_Z },
-            Vec3::X,
-        );
+        let key = ((z * 1e9).round() as i64, up);
+        let plane = match self.planes.get(&key) {
+            Some(&plane) => plane,
+            None => {
+                let plane = self.plane(
+                    Vec3::new(0.0, 0.0, z),
+                    if up { Vec3::Z } else { Vec3::NEG_Z },
+                    Vec3::X,
+                );
+                self.planes.insert(key, plane);
+                plane
+            }
+        };
         let refs: Vec<&[(u32, bool)]> = bounds.iter().map(Vec::as_slice).collect();
         let face = self.face(&refs, plane, true);
         let shell = self.open("OPEN_SHELL");
@@ -1034,9 +1046,15 @@ impl Writer {
         self.reference(face);
         self.text(")");
         self.end();
+        shell
+    }
+
+    /// One surface model of `shells`: a layer's faces are disjoint, so
+    /// each is its own open shell, and the layer is styled once.
+    pub(crate) fn surface_model(&mut self, shells: &[u32]) -> u32 {
         let model = self.open("SHELL_BASED_SURFACE_MODEL");
         self.text("'',(");
-        self.reference(shell);
+        self.refs(shells);
         self.text(")");
         self.end();
         model

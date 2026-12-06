@@ -106,7 +106,7 @@ impl Edge {
     }
 
     /// Signed angular sweep: positive counter-clockwise.
-    fn sweep(&self) -> f64 {
+    pub(crate) fn sweep(&self) -> f64 {
         match *self {
             Edge::Line { .. } => 0.0,
             Edge::Arc { a, b, c, ccw } => {

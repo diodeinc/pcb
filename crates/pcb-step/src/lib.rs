@@ -385,15 +385,16 @@ ENDSEC;\nDATA;\n",
                     .iter()
                     .map(|f| loop_edges(&f.outer, &f.holes))
                     .collect();
-                let ids = write_batched(&mut w, sink, &weights, |local, idx| {
+                let shells = write_batched(&mut w, sink, &weights, |local, idx| {
                     let face = &faces[idx];
                     local.flat_face(&face.outer, &face.holes, *z, *up)
                 })?;
-                let styled: Vec<u32> = ids.iter().map(|&id| w.styled_item(id, style)).collect();
-                items.extend(ids);
+                let model = w.surface_model(&shells);
+                let styled = w.styled_item(model, style);
+                items.push(model);
                 let representation = w.id();
                 w.shape_representation(representation, &items, root.geom_context);
-                w.presentation_representation(&styled, root.geom_context);
+                w.presentation_representation(&[styled], root.geom_context);
                 representation
             }
         };
@@ -429,7 +430,7 @@ ENDSEC;\nDATA;\n",
 /// size; `emit` writes one item and returns its id. Returns the ids as
 /// they stand in the file.
 ///
-/// The items of a batch share one writer and so its directions, which
+/// The items of a batch share one writer and so its directions and planes, which
 /// makes the text depend on where the batches are cut: by weight alone,
 /// never by the number of threads.
 fn write_batched<W: Write + ?Sized>(
