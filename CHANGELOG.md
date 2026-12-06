@@ -19,6 +19,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 - `pcb step export` no longer adds near-full arcs or stray discs to the solder mask where mask openings meet or run along curved `Edge.Cuts` edges. Such mask faces reached off the board and gave CAD tools unbounded extents.
 - `pcb step export` winds every solder mask face the right way round. Thin slivers bounded by short arcs, such as where a mask ring meets a round pad, could come out inside out and fail OCCT's shape check, and their mask openings could leave stray mask behind.
 - `pcb gltf export` keeps the flat faces of STEP models flat-shaded beside small fillets, such as on chip resistor and capacitor terminals. Simplification gave those faces the fillets' normals, which lit them with streaks of glare. Cached models are tessellated again once.
+- `pcb step export` writes each back silkscreen and solder mask face boundary as a connected path, every edge ending where the next begins, as STEP requires. Their edges ran the opposite way to the loop.
 
 ## [0.4.110] - 2026-12-04
 
