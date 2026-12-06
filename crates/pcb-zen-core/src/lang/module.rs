@@ -236,7 +236,6 @@ pub fn parse_positions(content: &str) -> PositionMap {
         return PositionMap::new();
     }
     pcb_sch::position::parse_position_comments(content)
-        .0
         .into_iter()
         .map(|(k, v)| {
             (

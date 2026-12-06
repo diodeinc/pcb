@@ -1,13 +1,12 @@
 pub mod signature;
 
-use log::{debug, info};
+use log::debug;
 use lsp_server::ResponseError;
 use lsp_types::{
     DiagnosticRelatedInformation, DiagnosticSeverity, Hover, HoverContents, Location,
     MarkupContent, MarkupKind, Position as LspPosition, Range as LspRange, ServerCapabilities,
     SignatureHelpOptions, WorkDoneProgressOptions,
 };
-use pcb_sch::position::{Position, edit_position_comments, symbol_id_to_comment_key};
 use pcb_starlark_lsp::server::{
     self, CompletionMeta, LspContext, LspEvalResult, LspUri, Response, StringLiteralResult,
 };
@@ -15,7 +14,6 @@ use pcb_zen_core::config::find_workspace_root;
 use pcb_zen_core::file_extensions::is_kicad_symbol_file;
 use pcb_zen_core::lang::module::ModuleLoader;
 use pcb_zen_core::lang::symbol::invalidate_symbol_library;
-use pcb_zen_core::lang::type_info::ParameterInfo;
 use pcb_zen_core::resolution::ResolutionResult;
 use pcb_zen_core::{
     DefaultFileProvider, EvalContext, EvalContextConfig, FileProvider, FileProviderError,
@@ -25,14 +23,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value as JsonValue, json};
 use starlark::docs::DocModule;
 use starlark::errors::EvalSeverity;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use url::Url;
 
-const INVALID_PARAMS: i32 = -32602;
 const INTERNAL_ERROR: i32 = -32603;
-const CONTENT_MODIFIED: i32 = -32801;
 
 /// Save-time simulation runs inside `didSave` and blocks the language server until ngspice exits.
 const SIM_ON_SAVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -40,17 +36,6 @@ const SIM_ON_SAVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 fn content_hash(content: &str) -> String {
     use sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(content.as_bytes()))
-}
-
-fn offset_to_lsp_position(content: &str, offset: usize) -> LspPosition {
-    let prefix = &content[..offset];
-    let line = prefix.bytes().filter(|&b| b == b'\n').count() as u32;
-    let line_start = prefix.rfind('\n').map_or(0, |i| i + 1);
-    let character = prefix[line_start..]
-        .chars()
-        .map(|c| c.len_utf16() as u32)
-        .sum();
-    LspPosition::new(line, character)
 }
 
 fn span_to_range(span: &starlark::codemap::ResolvedSpan) -> LspRange {
@@ -92,7 +77,7 @@ pub struct LspEvalContext {
     resolution_cache: RwLock<HashMap<PathBuf, Arc<ResolutionResult>>>,
     workspace_root_cache: RwLock<HashMap<PathBuf, PathBuf>>,
     open_files: Arc<RwLock<HashMap<PathBuf, String>>>,
-    netlist_subscriptions: Arc<RwLock<HashMap<PathBuf, HashMap<String, JsonValue>>>>,
+    netlist_subscriptions: Arc<RwLock<HashSet<PathBuf>>>,
     last_schematics: Arc<RwLock<HashMap<PathBuf, pcb_sch::Schematic>>>,
     custom_request_handler: Option<Arc<CustomRequestHandler>>,
 }
@@ -296,19 +281,18 @@ impl LspEvalContext {
             .unwrap_or_else(|_| path.to_path_buf())
     }
 
-    fn set_netlist_subscription(&self, path: &Path, inputs: &HashMap<String, JsonValue>) {
+    fn subscribe_netlist(&self, path: &Path) {
         self.netlist_subscriptions
             .write()
             .unwrap()
-            .insert(self.normalize_path(path), inputs.clone());
+            .insert(self.normalize_path(path));
     }
 
-    fn get_netlist_inputs(&self, path: &Path) -> Option<HashMap<String, JsonValue>> {
+    fn is_netlist_subscribed(&self, path: &Path) -> bool {
         self.netlist_subscriptions
             .read()
             .unwrap()
-            .get(&self.normalize_path(path))
-            .cloned()
+            .contains(&self.normalize_path(path))
     }
 
     fn get_last_schematic(&self, path: &Path) -> Option<pcb_sch::Schematic> {
@@ -319,11 +303,7 @@ impl LspEvalContext {
             .cloned()
     }
 
-    fn evaluate_with_inputs(
-        &self,
-        path: &Path,
-        inputs: &HashMap<String, JsonValue>,
-    ) -> ZenerEvaluateResponse {
+    fn evaluate(&self, path: &Path) -> ZenerEvaluateResponse {
         let maybe_contents = self
             .get_load_contents(&LspUri::File(path.to_path_buf()))
             .ok()
@@ -334,24 +314,18 @@ impl LspEvalContext {
         if let Some(contents) = maybe_contents {
             ctx = ctx.set_source_contents(contents);
         }
-        if !inputs.is_empty() {
-            ctx.set_json_inputs(starlark::collections::SmallMap::from_iter(inputs.clone()));
-        }
 
         let eval_result = ctx.eval();
-        let parameters = eval_result.output.as_ref().map(|o| o.signature.clone());
         let schematic_result = eval_result.and_then(|o| o.to_schematic_with_diagnostics());
-        Self::evaluation_response(parameters, schematic_result, evaluated_content_hash)
+        Self::evaluation_response(schematic_result, evaluated_content_hash)
     }
 
     fn evaluation_response(
-        parameters: Option<Vec<ParameterInfo>>,
         schematic_result: pcb_zen_core::WithDiagnostics<pcb_sch::Schematic>,
         content_hash: Option<String>,
     ) -> ZenerEvaluateResponse {
         ZenerEvaluateResponse {
             success: schematic_result.is_success(),
-            parameters,
             // Return the schematic even with error diagnostics so viewers can still render it.
             schematic: schematic_result
                 .output
@@ -534,45 +508,6 @@ impl LspEvalContext {
         }
     }
 
-    fn position_block_edit(
-        &self,
-        file_path: &str,
-        base_hash: &str,
-        rewrite: impl FnOnce(&str) -> (usize, String),
-    ) -> Result<PcbPositionEditResponse, ResponseError> {
-        let content = match self.get_load_contents(&LspUri::File(PathBuf::from(file_path))) {
-            Ok(Some(c)) => c,
-            Ok(None) => {
-                return Err(rpc_err(
-                    INVALID_PARAMS,
-                    format!("File not found: {file_path}"),
-                ));
-            }
-            Err(e) => return Err(rpc_err(INTERNAL_ERROR, format!("Failed to read file: {e}"))),
-        };
-        let actual_hash = content_hash(&content);
-        if actual_hash != base_hash {
-            return Err(rpc_err(
-                CONTENT_MODIFIED,
-                format!("Document content changed (expected {base_hash}, found {actual_hash})"),
-            ));
-        }
-
-        let (block_start, new_block) = rewrite(&content);
-        let result_hash = content_hash(&format!("{}{}", &content[..block_start], new_block));
-        Ok(PcbPositionEditResponse {
-            edit: lsp_types::TextEdit {
-                range: LspRange::new(
-                    offset_to_lsp_position(&content, block_start),
-                    offset_to_lsp_position(&content, content.len()),
-                ),
-                new_text: new_block,
-            },
-            base_hash: actual_hash,
-            result_hash,
-        })
-    }
-
     fn dispatch_custom_request(
         &self,
         req: &server::Request,
@@ -621,32 +556,6 @@ impl LspEvalContext {
                 };
                 to_json(&sig_help)
             })()),
-            "viewer/getState" => Some((|| {
-                let params: ViewerGetStateParams =
-                    parse_params(&req.params, 0, "Failed to parse params")?;
-                let state = match &params.uri {
-                    LspUri::File(path) => self
-                        .get_last_schematic(path)
-                        .and_then(|s| serde_json::to_value(&s).ok())
-                        .or_else(|| {
-                            let mut ctx = EvalContext::from_caches_and_config(
-                                Default::default(),
-                                self.config_for(path),
-                            );
-                            if let Some(contents) =
-                                self.get_load_contents(&params.uri).ok().flatten()
-                            {
-                                ctx = ctx.set_source_contents(contents);
-                            }
-                            ctx.eval()
-                                .output
-                                .and_then(|fmv| fmv.to_schematic().ok())
-                                .and_then(|s| serde_json::to_value(&s).ok())
-                        }),
-                    _ => None,
-                };
-                to_json(&ViewerGetStateResponse { state })
-            })()),
             "zener/evaluate" => Some((|| {
                 let params: ZenerEvaluateParams =
                     parse_params(&req.params, 0, "Failed to parse params")?;
@@ -656,42 +565,9 @@ impl LspEvalContext {
                         "Evaluation failed: Only file URIs are supported",
                     ));
                 };
-                let response = self.evaluate_with_inputs(path, &params.inputs);
-                self.set_netlist_subscription(path, &params.inputs);
+                let response = self.evaluate(path);
+                self.subscribe_netlist(path);
                 to_json(&response)
-            })()),
-            "pcb/savePositions" => Some((|| {
-                info!("Received pcb/savePositions request");
-                let params: PcbSavePositionsParams = parse_params(
-                    &req.params,
-                    INVALID_PARAMS,
-                    "Invalid pcb/savePositions params",
-                )?;
-                info!(
-                    "Saving {} position updates and {} deletions to file: {}",
-                    params.symbol_positions.len(),
-                    params.deleted_symbol_ids.len(),
-                    params.file_path
-                );
-                let to_key = |id: &str| {
-                    symbol_id_to_comment_key(id).ok_or_else(|| {
-                        rpc_err(INVALID_PARAMS, format!("Invalid symbol ID format: {id}"))
-                    })
-                };
-                let flat_positions = params
-                    .symbol_positions
-                    .into_iter()
-                    .map(|(id, pos)| Ok((to_key(&id)?, pos)))
-                    .collect::<Result<BTreeMap<_, _>, _>>()?;
-                let deleted_names = params
-                    .deleted_symbol_ids
-                    .into_iter()
-                    .map(|id| to_key(&id))
-                    .collect::<Result<Vec<_>, _>>()?;
-                let res = self.position_block_edit(&params.file_path, &params.base_hash, |c| {
-                    edit_position_comments(c, &flat_positions, &deleted_names)
-                })?;
-                to_json(&res)
             })()),
             _ => self.custom_request_handler.as_ref().and_then(|handler| {
                 match handler(&req.method, &req.params) {
@@ -850,32 +726,22 @@ impl LspContext for LspEvalContext {
             .map(|d| self.diagnostic_to_lsp(d))
             .collect();
         let ast = result.output.as_ref().map(|o| o.ast.clone());
-        let parameters = result.output.as_ref().map(|o| o.signature.clone());
 
         let converted = result
             .output
             .map(|o| o.to_schematic_with_diagnostics())
             .unwrap_or_default();
         let key = self.normalize_path(path);
-        let netlist_update = self.get_netlist_inputs(path).map(|inputs| {
-            let path = path.clone();
+        let netlist_update = self.is_netlist_subscribed(path).then(|| {
             let uri = uri.clone();
             let mut schematic_result = converted.clone();
             schematic_result.diagnostics.extend(result.diagnostics);
             Box::new(move || {
-                let response = if inputs.is_empty() {
-                    Self::evaluation_response(
-                        parameters,
-                        schematic_result,
-                        Some(evaluated_content_hash),
-                    )
-                } else {
-                    self.evaluate_with_inputs(&path, &inputs)
-                };
+                let response =
+                    Self::evaluation_response(schematic_result, Some(evaluated_content_hash));
                 serde_json::to_value(ZenerNetlistUpdateParams {
                     uri,
                     result: response,
-                    inputs: (!inputs.is_empty()).then_some(inputs),
                 })
                 .expect("netlist update contains JSON-serializable data")
             }) as Box<dyn FnOnce() -> JsonValue>
@@ -1146,31 +1012,16 @@ fn diagnostic_to_info(diag: &pcb_zen_core::Diagnostic) -> DiagnosticInfo {
     }
 }
 
-#[derive(Debug, PartialEq, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-struct ViewerGetStateParams {
-    uri: LspUri,
-}
-
-#[derive(Debug, PartialEq, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-struct ViewerGetStateResponse {
-    state: Option<JsonValue>,
-}
-
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 struct ZenerEvaluateParams {
     uri: LspUri,
-    inputs: HashMap<String, JsonValue>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 struct ZenerEvaluateResponse {
     success: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    parameters: Option<Vec<ParameterInfo>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     schematic: Option<JsonValue>,
     diagnostics: Vec<DiagnosticInfo>,
@@ -1183,8 +1034,6 @@ struct ZenerEvaluateResponse {
 struct ZenerNetlistUpdateParams {
     uri: LspUri,
     result: ZenerEvaluateResponse,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    inputs: Option<HashMap<String, JsonValue>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1199,23 +1048,6 @@ struct DiagnosticInfo {
     child: Option<Box<DiagnosticInfo>>,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-struct PcbSavePositionsParams {
-    file_path: String,
-    symbol_positions: BTreeMap<String, Position>,
-    deleted_symbol_ids: Vec<String>,
-    base_hash: String,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-struct PcbPositionEditResponse {
-    edit: lsp_types::TextEdit,
-    base_hash: String,
-    result_hash: String,
-}
-
 #[cfg(test)]
 mod tests {
     use super::{LspContext, LspEvalContext, LspUri};
@@ -1225,13 +1057,11 @@ mod tests {
     use serde_json::json;
     use starlark::analysis::EvalSeverity;
     use starlark::codemap::ResolvedSpan;
-    use std::collections::HashMap;
     use std::fs;
     use std::path::Path;
 
     #[test]
-    fn subscribed_validation_reuses_default_evaluation_and_preserves_custom_inputs()
-    -> anyhow::Result<()> {
+    fn subscribed_validation_reuses_default_evaluation() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path().canonicalize()?;
         fs::write(
@@ -1244,7 +1074,7 @@ mod tests {
         fs::write(&path, source)?;
         let ctx = LspEvalContext::default().set_offline(true);
         ctx.did_change_file_contents(&uri, source);
-        ctx.set_netlist_subscription(&path, &HashMap::new());
+        ctx.subscribe_netlist(&path);
 
         let mut previous_id = None;
         for _ in 0..2 {
@@ -1253,12 +1083,10 @@ mod tests {
             let update: super::ZenerNetlistUpdateParams =
                 serde_json::from_value(result.netlist_update.unwrap()())?;
             assert!(update.result.success);
-            assert!(update.inputs.is_none());
             assert_eq!(
                 update.result.content_hash,
                 Some(super::content_hash(source))
             );
-            assert_eq!(update.result.parameters.unwrap()[0].name, "label");
             let schematic: pcb_sch::Schematic =
                 serde_json::from_value(update.result.schematic.unwrap())?;
             let id = schematic.nets["DEFAULT"].id;
@@ -1272,27 +1100,6 @@ mod tests {
             previous_id = Some(id);
         }
 
-        let inputs = HashMap::from([("label".to_string(), json!("CUSTOM"))]);
-        ctx.set_netlist_subscription(&path, &inputs);
-        drop(ctx.parse_file_with_contents(&uri, source.to_string()));
-        let result = ctx.parse_file_with_contents(&uri, source.to_string());
-        let update: super::ZenerNetlistUpdateParams =
-            serde_json::from_value(result.netlist_update.unwrap()())?;
-        assert!(result.diagnostics.is_empty());
-        assert_eq!(update.inputs, Some(inputs));
-        assert!(update.result.success);
-        let schematic: pcb_sch::Schematic =
-            serde_json::from_value(update.result.schematic.unwrap())?;
-        assert!(schematic.nets.contains_key("CUSTOM"));
-        assert!(!schematic.nets.contains_key("DEFAULT"));
-        assert!(
-            ctx.get_last_schematic(&path)
-                .unwrap()
-                .nets
-                .contains_key("DEFAULT")
-        );
-
-        ctx.set_netlist_subscription(&path, &HashMap::new());
         let broken = "fail(\"broken edit\")\n";
         ctx.did_change_file_contents(&uri, broken);
         let result = ctx.parse_file_with_contents(&uri, broken.to_string());
@@ -1465,12 +1272,12 @@ mod tests {
         let path = std::env::temp_dir().join("subscribed.zen");
         let uri = LspUri::File(path.clone());
 
-        ctx.set_netlist_subscription(&path, &HashMap::new());
-        assert_eq!(ctx.get_netlist_inputs(&path), Some(HashMap::new()));
+        ctx.subscribe_netlist(&path);
+        assert!(ctx.is_netlist_subscribed(&path));
 
         ctx.did_close_file(&uri);
 
-        assert_eq!(ctx.get_netlist_inputs(&path), None);
+        assert!(!ctx.is_netlist_subscribed(&path));
     }
 
     #[test]
@@ -1826,164 +1633,6 @@ pcb-version = "0.4"
             result.diagnostics.is_empty(),
             "expected diagnostics to clear after closing edited library"
         );
-
-        Ok(())
-    }
-
-    /// Convert an LSP position (line + UTF-16 character) back to a byte
-    /// offset, mirroring how a client would apply the returned edit.
-    fn lsp_position_to_offset(content: &str, position: lsp_types::Position) -> usize {
-        let mut offset = 0;
-        for _ in 0..position.line {
-            offset += content[offset..].find('\n').map(|i| i + 1).unwrap();
-        }
-        let mut character = position.character;
-        for c in content[offset..].chars() {
-            if character == 0 {
-                break;
-            }
-            character -= c.len_utf16() as u32;
-            offset += c.len_utf8();
-        }
-        offset
-    }
-
-    fn apply_text_edit(content: &str, edit: &lsp_types::TextEdit) -> String {
-        let start = lsp_position_to_offset(content, edit.range.start);
-        let end = lsp_position_to_offset(content, edit.range.end);
-        format!("{}{}{}", &content[..start], edit.new_text, &content[end..])
-    }
-
-    fn save_positions_request(id: i32, path: &std::path::Path, base_hash: &str) -> Request {
-        let params = json!({
-            "filePath": path.to_str().unwrap(),
-            "baseHash": base_hash,
-            "symbolPositions": {
-                "comp:R1": { "x": 12.5, "y": 30.0, "rotation": 90.0 }
-            },
-            "deletedSymbolIds": ["comp:C1"],
-        });
-        Request {
-            id: RequestId::from(id),
-            method: "pcb/savePositions".to_string(),
-            params,
-        }
-    }
-
-    #[test]
-    fn save_positions_with_base_hash_returns_edit_without_writing() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let zen_path = dir.path().canonicalize()?.join("main.zen");
-        let disk_contents = "x = 1\n";
-        // Buffer diverges from disk: the edit must be computed from the buffer.
-        // No trailing newline exercises combined edits without reparsing a
-        // regenerated position block at a different byte offset.
-        let buffer_contents =
-            "x = 1\n\n# pcb:sch C1 x=1.0000 y=2.0000 rot=0\n# pcb:sch C2 x=3.0000 y=4.0000 rot=0";
-        fs::write(&zen_path, disk_contents)?;
-
-        let ctx = LspEvalContext::default();
-        ctx.did_change_file_contents(&LspUri::File(zen_path.clone()), buffer_contents);
-
-        let base_hash = super::content_hash(buffer_contents);
-        let response = ctx
-            .handle_custom_request(
-                &save_positions_request(1, &zen_path, &base_hash),
-                &lsp_types::InitializeParams::default(),
-            )
-            .expect("request should be handled");
-
-        let result = response.response_result.expect("request should succeed");
-        assert_eq!(result["baseHash"], json!(base_hash));
-
-        let edit: lsp_types::TextEdit = serde_json::from_value(result["edit"].clone())?;
-        let updated = apply_text_edit(buffer_contents, &edit);
-        assert!(updated.contains("# pcb:sch R1 x=12.5000 y=30.0000 rot=90"));
-        assert!(!updated.contains("# pcb:sch C1"));
-        assert!(updated.contains("# pcb:sch C2 x=3.0000 y=4.0000 rot=0"));
-        assert_eq!(result["resultHash"], json!(super::content_hash(&updated)));
-
-        // Neither disk nor the overlay was touched.
-        assert_eq!(fs::read_to_string(&zen_path)?, disk_contents);
-        assert_eq!(
-            ctx.open_file_contents(&zen_path).as_deref(),
-            Some(buffer_contents)
-        );
-
-        Ok(())
-    }
-
-    #[test]
-    fn save_positions_with_stale_base_hash_returns_content_modified() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let zen_path = dir.path().canonicalize()?.join("main.zen");
-        fs::write(&zen_path, "x = 1\n")?;
-
-        let ctx = LspEvalContext::default();
-        let response = ctx
-            .handle_custom_request(
-                &save_positions_request(1, &zen_path, &super::content_hash("stale")),
-                &lsp_types::InitializeParams::default(),
-            )
-            .expect("request should be handled");
-
-        let error = response
-            .response_result
-            .expect_err("stale hash should be rejected");
-        assert_eq!(error.code, super::CONTENT_MODIFIED);
-        // The file was not modified.
-        assert_eq!(fs::read_to_string(&zen_path)?, "x = 1\n");
-
-        Ok(())
-    }
-
-    #[test]
-    fn save_positions_without_deleted_symbol_ids_is_rejected() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let zen_path = dir.path().canonicalize()?.join("main.zen");
-        let contents = "x = 1\n\n# pcb:sch C1 x=1.0000 y=2.0000 rot=0\n";
-        fs::write(&zen_path, contents)?;
-
-        let ctx = LspEvalContext::default();
-        let mut request = save_positions_request(1, &zen_path, &super::content_hash(contents));
-        request
-            .params
-            .as_object_mut()
-            .unwrap()
-            .remove("deletedSymbolIds");
-        let response = ctx
-            .handle_custom_request(&request, &lsp_types::InitializeParams::default())
-            .expect("request should be handled");
-
-        let error = response
-            .response_result
-            .expect_err("missing deletedSymbolIds should fail");
-        assert_eq!(error.code, super::INVALID_PARAMS);
-        assert_eq!(fs::read_to_string(&zen_path)?, contents);
-
-        Ok(())
-    }
-
-    #[test]
-    fn save_positions_without_base_hash_is_rejected() -> anyhow::Result<()> {
-        let dir = tempfile::tempdir()?;
-        let zen_path = dir.path().canonicalize()?.join("main.zen");
-        let contents = "x = 1\n";
-        fs::write(&zen_path, contents)?;
-
-        let ctx = LspEvalContext::default();
-        let mut request = save_positions_request(1, &zen_path, "unused");
-        let params = request.params.as_object_mut().unwrap();
-        params.remove("baseHash");
-        let response = ctx
-            .handle_custom_request(&request, &lsp_types::InitializeParams::default())
-            .expect("request should be handled");
-
-        let error = response
-            .response_result
-            .expect_err("missing baseHash should fail");
-        assert_eq!(error.code, super::INVALID_PARAMS);
-        assert_eq!(fs::read_to_string(&zen_path)?, contents);
 
         Ok(())
     }
