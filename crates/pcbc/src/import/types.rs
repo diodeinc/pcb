@@ -96,7 +96,8 @@ impl From<String> for KiCadLibId {
 #[derive(Args, Debug, Clone)]
 #[command(about = "Import KiCad schematics or projects into a Zener board repository")]
 pub struct ImportArgs {
-    /// Path to a KiCad schematic (.kicad_sch) or project (.kicad_pro)
+    /// Path to a KiCad schematic (.kicad_sch) or project (.kicad_pro), or a directory holding
+    /// exactly one project
     #[arg(value_name = "KICAD_INPUT", value_hint = clap::ValueHint::AnyPath)]
     pub kicad_input: PathBuf,
 
@@ -107,12 +108,19 @@ pub struct ImportArgs {
     /// Overwrite generated files if the board repository already exists
     #[arg(long = "force")]
     pub force: bool,
+
+    /// Skip KiCad DRC and schematic/PCB parity checks of the source board, which can take
+    /// a long time on large boards. Their findings never block import.
+    #[arg(long = "skip-drc")]
+    pub skip_drc: bool,
 }
 
 pub(super) struct ImportPaths {
     pub(super) workspace_root: PathBuf,
     pub(super) kicad_project_root: PathBuf,
     pub(super) kicad_input_abs: PathBuf,
+    /// The `[board] path` of an existing board repository, which import replaces.
+    pub(super) manifest_board_zen: Option<PathBuf>,
 }
 
 impl ImportPaths {
@@ -120,6 +128,13 @@ impl ImportPaths {
     pub(super) fn project_dir(&self) -> PathBuf {
         self.workspace_root
             .join(crate::codegen::board::BOARD_PROJECT_DIR)
+    }
+
+    /// The generated board: the repository's own board, or one named after the KiCad project.
+    pub(super) fn board_zen(&self, board_name: &str) -> PathBuf {
+        self.manifest_board_zen
+            .clone()
+            .unwrap_or_else(|| self.workspace_root.join(format!("{board_name}.zen")))
     }
 }
 
@@ -631,12 +646,15 @@ pub(super) struct KicadDiscoveredFiles {
 #[derive(Debug, Serialize, Clone)]
 pub(super) struct ImportValidation {
     pub(super) selected: SelectedKicadFiles,
-    pub(super) schematic_parity_ok: bool,
+    /// `None` when parity was not checked (`--skip-drc`).
+    pub(super) schematic_parity_ok: Option<bool>,
     pub(super) schematic_parity_violations: usize,
     pub(super) erc_errors: usize,
     pub(super) erc_warnings: usize,
     pub(super) drc_errors: usize,
     pub(super) drc_warnings: usize,
+    /// DRC and parity were not run (`--skip-drc`); their counts are zero and parity is unknown.
+    pub(super) drc_skipped: bool,
 }
 
 #[derive(Debug, Serialize, Clone)]

@@ -1,9 +1,9 @@
-//! Render backends for artwork and composed mask documents.
+//! Render backends for artwork documents.
 //!
-//! Artwork renders keep the source's structure: apertures stay shared, so
-//! repeated geometry stays repeated and polarity runs paint sequentially.
-//! Mask renders take an already-composed image. Both take a [`RenderOptions`].
-//! The PDF backend writes artwork into a document its caller lays out.
+//! Renders keep the source's structure: apertures stay shared, so repeated
+//! geometry stays repeated and polarity runs paint sequentially. Each takes
+//! a [`RenderOptions`]. The PDF backend writes artwork into a document its
+//! caller lays out.
 
 pub mod composite;
 #[cfg(not(target_family = "wasm"))]
@@ -15,10 +15,10 @@ mod term;
 
 #[cfg(not(target_family = "wasm"))]
 pub use pdf::{artwork_pdf_form, deflate};
-pub use png::{artwork_png, png};
-pub use svg::{artwork_svg, svg, svg_path_data};
+pub use png::artwork_png;
+pub use svg::{artwork_svg, svg_path_data};
 #[cfg(not(target_family = "wasm"))]
-pub use term::{artwork_to_terminal, can_render_to_terminal, write_kitty_png};
+pub use term::{artwork_to_terminal, can_render_to_terminal};
 
 use crate::dialects::LayerRole;
 use crate::dialects::artwork::{self, Geometry};

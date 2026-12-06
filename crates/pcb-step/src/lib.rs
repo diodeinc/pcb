@@ -36,7 +36,7 @@ use crate::geom::{Transform, Vec2};
 use crate::scene::{LayerKind, Scene, Shape};
 use crate::step::{Part, Root, Writer};
 
-pub use board::Board;
+pub use board::{Board, FootprintModel, stroke_label_size};
 pub use coverage::{Coverage, ModelCoverage, Status};
 pub use image::{
     BoardImage, ImageKind, ImageOptions, LayerImage, LayerRole, NetId, PhysicalLayer, Side,
@@ -179,17 +179,36 @@ impl From<std::io::Error> for Error {
     }
 }
 
+/// A model path resolved in its footprint's scope. Use the whole key to
+/// share work: two footprints can embed different files under the same path.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ModelFile {
+    pub path: String,
+    embedded: Option<usize>,
+}
+
 impl Board<'_> {
-    /// The embedded STEP payload for a model reference. An exact name wins;
-    /// otherwise case is ignored, as it is for files on disk.
-    fn embedded_step(&self, key: &str) -> Option<&[u8]> {
+    fn model_file(&self, fp: &board::Footprint, path: std::borrow::Cow<'_, str>) -> ModelFile {
+        let name = path.strip_prefix("kicad-embed://").unwrap_or(&path);
+        let embedded = self
+            .embedded_named(name, fp.embedded.clone())
+            .or_else(|| self.embedded_named(name, self.board_files.iter().copied()));
+        ModelFile {
+            path: path.into_owned(),
+            embedded,
+        }
+    }
+
+    /// Within one scope an exact name wins, then a case-insensitive match.
+    fn embedded_named(&self, key: &str, files: impl Iterator<Item = usize>) -> Option<usize> {
         let mut fallback = None;
-        for file in &self.embedded {
+        for index in files {
+            let file = &self.embedded[index];
             if file.name == key {
-                return Some(file.data);
+                return Some(index);
             }
             if file.name.eq_ignore_ascii_case(key) {
-                fallback.get_or_insert(file.data);
+                fallback.get_or_insert(index);
             }
         }
         fallback
@@ -198,19 +217,34 @@ impl Board<'_> {
     pub fn load_model(
         &self,
         resolver: &ModelResolver,
-        reference: &str,
+        file: &ModelFile,
     ) -> Result<LoadedModel, ModelError> {
-        let embedded = reference.strip_prefix("kicad-embed://");
-        let name = embedded.unwrap_or(reference);
-        let Some(data) = self.embedded_step(name) else {
-            return match embedded {
-                Some(_) => Err(ModelError::Absent("not embedded in the board".to_owned())),
-                None => resolver.load(reference),
-            };
+        self.load_model_with_zstd(resolver, file)
+            .map(|(loaded, _)| loaded)
+    }
+
+    /// Load a model like [`Board::load_model`], also returning its verified
+    /// Zstandard stream when the board already embedded it as one.
+    pub fn load_model_with_zstd(
+        &self,
+        resolver: &ModelResolver,
+        file: &ModelFile,
+    ) -> Result<(LoadedModel, Option<Vec<u8>>), ModelError> {
+        let Some(index) = file.embedded else {
+            if file.path.starts_with("kicad-embed://") {
+                return Err(ModelError::Absent(
+                    "not embedded in the footprint or board".to_owned(),
+                ));
+            }
+            return resolver.load(&file.path).map(|loaded| (loaded, None));
         };
-        let format = ModelFormat::of_path(name).ok_or_else(models::unsupported_format)?;
-        let bytes = decode_embedded(data).map_err(|e| ModelError::Failed(e.to_string()))?;
-        Ok(LoadedModel { bytes, format })
+        let format = ModelFormat::of_path(&file.path).ok_or_else(models::unsupported_format)?;
+        let zstd = base64_decode(self.embedded[index].data)
+            .map_err(|e| ModelError::Failed(e.to_string()))?;
+        let bytes = pcb_sexpr::kicad::embedded::decode_zstd_stream(&zstd)
+            .map_err(|e| ModelError::Failed(Error::Zstd(e).to_string()))?;
+        let reusable = zstd.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]).then_some(zstd);
+        Ok((LoadedModel { bytes, format }, reusable))
     }
 }
 
@@ -232,7 +266,10 @@ pub fn export(
     sink: &mut dyn Write,
     report: &mut Report,
 ) -> Result<(), Error> {
-    let mut scene = Scene::build(board, options, &mut report.warnings)?;
+    if scene::selects_nothing(options) {
+        return Err(Error::NothingToExport);
+    }
+    let mut scene = Scene::components(board, options, &mut report.warnings);
 
     let mut w = Writer::new(1);
     let root = Root::reserve(&mut w);
@@ -247,24 +284,44 @@ FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\n\
 ENDSEC;\nDATA;\n",
     );
     let mut placements: Vec<u32> = Vec::new();
-    let outcomes = export_components(
-        board,
-        options,
-        &scene,
-        &root,
-        &mut w,
-        sink,
-        report,
-        &mut placements,
-    )?;
+    // The models need only the components, so they are copied while the
+    // layers are built. The layers' warnings still come first.
+    let before_models = report.warnings.len();
+    let mut layer_warnings = Vec::new();
+    let mut built = None;
+    let outcomes = rayon::in_place_scope(|scope| {
+        scope.spawn(|_| built = Some(Scene::layers(board, options, &mut layer_warnings)));
+        export_components(
+            board,
+            options,
+            &scene,
+            &root,
+            &mut w,
+            sink,
+            report,
+            &mut placements,
+        )
+    });
+    report
+        .warnings
+        .splice(before_models..before_models, layer_warnings);
+    let built = built.expect("the scope runs what it spawned")?;
+    let outcomes = outcomes?;
+    scene.layers = built.layers;
+    scene.synthetic_outline = built.synthetic_outline;
     scene.resolve(board, options, &outcomes);
     report.coverage = scene.coverage.clone();
 
-    for layer in &scene.layers {
+    // Merge adjacent per-layer Copper/Pads slices back into one STEP part each.
+    for group in scene.layers.chunk_by(|a, b| {
+        matches!(a.kind, LayerKind::Copper { .. } | LayerKind::Pads { .. })
+            && std::mem::discriminant(&a.kind) == std::mem::discriminant(&b.kind)
+    }) {
+        let layer = &group[0];
         let (suffix, occurrence) = match layer.kind {
             LayerKind::Body => ("PCB", "PCB"),
-            LayerKind::Copper => ("copper", "copper"),
-            LayerKind::Pads => ("pad", "pads"),
+            LayerKind::Copper { .. } => ("copper", "copper"),
+            LayerKind::Pads { .. } => ("pad", "pads"),
             LayerKind::Vias => ("via", "vias"),
             LayerKind::Silkscreen { front: true } => ("silkscreen", "Top Silkscreen"),
             LayerKind::Silkscreen { front: false } => ("silkscreen", "Bottom Silkscreen"),
@@ -295,15 +352,22 @@ ENDSEC;\nDATA;\n",
                 w.presentation_representation(&styled, root.geom_context);
                 representation
             }
-            (Shape::Solids(solids), _) => {
+            (Shape::Solids(_), _) => {
+                let solids: Vec<&scene::Prism> = group
+                    .iter()
+                    .flat_map(|l| match &l.shape {
+                        Shape::Solids(solids) => solids.as_slice(),
+                        Shape::Faces { .. } => &[],
+                    })
+                    .collect();
                 let style = w.style_assignment(srgb);
                 let weights: Vec<usize> = solids
                     .iter()
                     .map(|s| loop_edges(&s.solid.outer, &s.solid.holes))
                     .collect();
-                let ids = write_batched(&mut w, sink, &weights, |local, i| {
-                    let s = &solids[i];
-                    local.solid(&format!("{suffix} {}", i + 1), &s.solid, s.z0, s.z1)
+                let ids = write_batched(&mut w, sink, &weights, |local, idx| {
+                    let s = solids[idx];
+                    local.solid(&format!("{suffix} {}", idx + 1), &s.solid, s.z0, s.z1)
                 })?;
                 items.extend(ids);
                 let styled: Vec<u32> = items[1..]
@@ -321,8 +385,8 @@ ENDSEC;\nDATA;\n",
                     .iter()
                     .map(|f| loop_edges(&f.outer, &f.holes))
                     .collect();
-                let ids = write_batched(&mut w, sink, &weights, |local, i| {
-                    let face = &faces[i];
+                let ids = write_batched(&mut w, sink, &weights, |local, idx| {
+                    let face = &faces[idx];
                     local.flat_face(&face.outer, &face.holes, *z, *up)
                 })?;
                 let styled: Vec<u32> = ids.iter().map(|&id| w.styled_item(id, style)).collect();
@@ -364,6 +428,10 @@ ENDSEC;\nDATA;\n",
 /// product. `weights` are the items' edge counts, a proxy for their text
 /// size; `emit` writes one item and returns its id. Returns the ids as
 /// they stand in the file.
+///
+/// The items of a batch share one writer and so its directions, which
+/// makes the text depend on where the batches are cut: by weight alone,
+/// never by the number of threads.
 fn write_batched<W: Write + ?Sized>(
     w: &mut Writer,
     sink: &mut W,
@@ -374,7 +442,7 @@ fn write_batched<W: Write + ?Sized>(
     w.buf.clear();
     let mut ids = Vec::with_capacity(weights.len());
     let threads = rayon::current_num_threads();
-    for wave in batches_of(weights, threads * 4).chunks(threads) {
+    for wave in batches_of(weights).chunks(threads) {
         let written: Vec<_> = wave
             .par_iter()
             .map(|range| {
@@ -407,17 +475,16 @@ fn write_batched<W: Write + ?Sized>(
     Ok(ids)
 }
 
-/// Split items into at most `count` contiguous batches of similar
-/// weight, so emission threads finish together.
-fn batches_of(weights: &[usize], count: usize) -> Vec<std::ops::Range<usize>> {
-    let total: usize = weights.iter().sum();
-    let target = total.div_ceil(count.max(1)).max(1);
+/// Split items into contiguous batches of about `BATCH_EDGES` edges, a
+/// megabyte or so of text each.
+fn batches_of(weights: &[usize]) -> Vec<std::ops::Range<usize>> {
+    const BATCH_EDGES: usize = 4096;
     let mut batches = Vec::new();
     let mut start = 0;
     let mut sum = 0;
     for (i, weight) in weights.iter().enumerate() {
         sum += weight;
-        if sum >= target {
+        if sum >= BATCH_EDGES {
             batches.push(start..i + 1);
             start = i + 1;
             sum = 0;
@@ -468,7 +535,7 @@ fn load_model(
             model.scale
         )));
     }
-    let loaded = board.load_model(resolver, &model.key)?;
+    let loaded = board.load_model(resolver, &model.file)?;
     if loaded.format != ModelFormat::Step {
         return Err(ModelError::Unsupported(
             "VRML models cannot be written to STEP".to_owned(),
@@ -533,7 +600,7 @@ fn export_components(
             let model = &scene.models[index];
             outcomes.push(loaded.as_ref().map(|_| ()).map_err(Clone::clone));
             match loaded {
-                Err(err) => report.model_error(&model.key, &err),
+                Err(err) => report.model_error(&model.file.path, &err),
                 Ok(ready) => {
                     let Ready {
                         hash,
@@ -574,29 +641,28 @@ fn export_components(
                 if job.base == 0 {
                     return Ok(None);
                 }
-                let mut local = Writer::new(job.base);
                 let name = scene.models[job.index].name();
-                let part = job
-                    .analysis
-                    .emit(&job.donor, &mut local, root, name, job.scale)?;
-                debug_assert_eq!(local.next_id, job.base + job.analysis.id_budget());
-                Ok(Some((local.buf, part)))
+                job.analysis
+                    .emit(&job.donor, job.base, root, name, job.scale)
+                    .map(Some)
             })
             .collect();
 
         sink.write_all(&w.buf)?;
         w.buf.clear();
         for (job, result) in jobs.iter().zip(emitted) {
-            let Some((buf, part)) = result? else {
+            let Some(emitted) = result? else {
                 parts[job.index] = parts_by_content
                     .iter()
                     .find(|(h, s, _)| *h == job.hash && *s == job.scale)
                     .map(|(_, _, part)| *part);
                 continue;
             };
-            sink.write_all(&buf)?;
-            parts_by_content.push((job.hash, job.scale, part));
-            parts[job.index] = Some(part);
+            for text in &emitted.text {
+                sink.write_all(text)?;
+            }
+            parts_by_content.push((job.hash, job.scale, emitted.part));
+            parts[job.index] = Some(emitted.part);
         }
     }
 
@@ -618,6 +684,20 @@ fn export_components(
 
 /// Cheap content fingerprint for deduplicating identical model payloads.
 pub fn content_hash(data: &[u8]) -> u64 {
+    /// A payload longer than this is hashed in pieces in parallel, and
+    /// the hashes of the pieces hashed in turn.
+    const PIECE: usize = 1 << 20;
+    if data.len() <= PIECE {
+        return hash_bytes(data);
+    }
+    let pieces: Vec<u8> = data
+        .par_chunks(PIECE)
+        .flat_map_iter(|piece| hash_bytes(piece).to_le_bytes())
+        .collect();
+    hash_bytes(&pieces)
+}
+
+fn hash_bytes(data: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325 ^ data.len() as u64;
     let (chunks, rest) = data.as_chunks::<8>();
     for chunk in chunks {
@@ -662,61 +742,37 @@ fn glob_match(pattern: &str, text: &str) -> bool {
 /// frame, skips skippable frames, and checks each frame's content size and
 /// checksum when present.
 pub(crate) fn decode_embedded(text: &[u8]) -> Result<Vec<u8>, Error> {
-    use ruzstd::decoding::StreamingDecoder;
-    use ruzstd::decoding::errors::{FrameDecoderError, ReadFrameHeaderError};
-    use std::io::Read;
     let compressed = base64_decode(text)?;
-    let zstd_error = |err: &dyn std::fmt::Display| Error::Zstd(err.to_string());
-    let mut input = compressed.as_slice();
-    let mut out = Vec::new();
-    let mut decoded = false;
-    while !decoded || !input.is_empty() {
-        let header = input;
-        let mut decoder = match StreamingDecoder::new(&mut input) {
-            Ok(decoder) => decoder,
-            Err(FrameDecoderError::ReadFrameHeaderError(ReadFrameHeaderError::SkipFrame {
-                length,
-                ..
-            })) => {
-                input = input
-                    .get(length as usize..)
-                    .ok_or_else(|| Error::Zstd("truncated skippable frame".to_owned()))?;
-                continue;
-            }
-            Err(err) => return Err(zstd_error(&err)),
-        };
-        // content_size() is zero both for an absent and an empty size; the
-        // descriptor's size flag or single-segment bit says one is present.
-        let expected = (header[4] & 0xe0 != 0).then(|| decoder.decoder.content_size());
-        let start = out.len();
-        // The size is untrusted, so one that cannot be reserved is ignored.
-        let _ = out.try_reserve_exact(expected.unwrap_or(0) as usize);
-        decoder.read_to_end(&mut out).map_err(|e| zstd_error(&e))?;
-        if expected.is_some_and(|size| size != (out.len() - start) as u64) {
-            return Err(Error::Zstd("content size mismatch".to_owned()));
-        }
-        let frame = &decoder.decoder;
-        if frame
-            .get_checksum_from_data()
-            .is_some_and(|sum| frame.get_calculated_checksum() != Some(sum))
-        {
-            return Err(Error::Zstd("checksum mismatch".to_owned()));
-        }
-        decoded = true;
-    }
-    Ok(out)
+    pcb_sexpr::kicad::embedded::decode_zstd_stream(&compressed).map_err(Error::Zstd)
 }
+
+/// Characters per parallel piece of base64 text; a multiple of four, so
+/// every piece but the last decodes on its own without padding.
+const BASE64_CHUNK: usize = 1 << 18;
 
 fn base64_decode(text: &[u8]) -> Result<Vec<u8>, Error> {
     use base64::Engine;
-    // Copy the runs between line breaks whole, not byte by byte.
-    let mut compact = Vec::with_capacity(text.len());
-    for run in text.split(u8::is_ascii_whitespace) {
-        compact.extend_from_slice(run);
-    }
-    base64::engine::general_purpose::STANDARD
-        .decode(compact)
-        .map_err(|_| Error::Base64)
+    use rayon::prelude::*;
+    let compact: Vec<u8> = text
+        .par_chunks(BASE64_CHUNK)
+        .flat_map_iter(|chunk| chunk.iter().copied().filter(|b| !b.is_ascii_whitespace()))
+        .collect();
+    let pieces = compact.len().div_ceil(BASE64_CHUNK);
+    let decoded = compact
+        .par_chunks(BASE64_CHUNK)
+        .enumerate()
+        .map(|(index, chunk)| {
+            // Padding ends the text, so it is an error anywhere earlier,
+            // as it is when the text is decoded in one piece.
+            if index + 1 < pieces && chunk.contains(&b'=') {
+                return Err(Error::Base64);
+            }
+            base64::engine::general_purpose::STANDARD
+                .decode(chunk)
+                .map_err(|_| Error::Base64)
+        })
+        .collect::<Result<Vec<_>, Error>>()?;
+    Ok(decoded.concat())
 }
 
 #[cfg(test)]

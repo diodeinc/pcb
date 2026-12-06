@@ -129,13 +129,6 @@ impl Ipc2581 {
     /// Parse IPC-2581 from XML string
     pub fn parse(xml: &str) -> Result<Self> {
         let doc = checksum::parse_document(xml, dom::Keep::Tree)?;
-        if doc.root_namespace() != Some("http://webstds.ipc.org/2581") {
-            return Err(Ipc2581Error::InvalidStructure(format!(
-                "Expected IPC-2581 namespace, got {:?}",
-                doc.root_namespace()
-            )));
-        }
-
         parse::parse(&doc)
     }
 
@@ -912,6 +905,7 @@ mod tests {
     <CadHeader units="INCH"><Spec name="assembly-spec"/></CadHeader>
     <CadData>
       <Layer name="TOP" layerFunction="CONDUCTOR" side="TOP" polarity="POSITIVE"/>
+      <Layer name="Legend" layerFunction="LEGEND" side="TOP" polarity="POSITIVE"/>
       <Step name="board" type="BOARD">
         <Datum x="0" y="0"/>
         <Package name="pkg" type="OTHER" pinOne="1" pinOneOrientation="CENTER" height="0.1" negativeBodyExtension="0.01" comment="body">
@@ -943,7 +937,7 @@ mod tests {
             <Outline><Polygon><PolyBegin x="0" y="0"/><PolyStepSegment x="0" y="0"/></Polygon><LineDescRef id="line"/></Outline>
             <Marking markingUsage="PARTNAME">
               <Location x="0" y="0"/>
-              <Text textString="controller" fontSize="12">
+              <Text textString="controller" fontSize="012">
                 <BoundingBox lowerLeftX="-0.05" lowerLeftY="-0.01" upperRightX="0.05" upperRightY="0.01"/>
                 <FontRef id="font"/>
                 <Color r="10" g="20" b="30"/>
@@ -963,6 +957,10 @@ mod tests {
         <Component refDes="U1" packageRef="pkg" part="part" layerRef="TOP" mountType="SMT" height="0.08" standoff="0.005">
           <Location x="1" y="2"/>
         </Component>
+        <LayerFeature layerRef="TOP"><Set><Features><Circle diameter="0.02"/></Features></Set></LayerFeature>
+        <LayerFeature layerRef="Legend"><Set><Features>
+          <Text textString="REV A" fontSize="010"><BoundingBox lowerLeftX="0" lowerLeftY="0" upperRightX="1" upperRightY="0.1"/></Text>
+        </Features></Set></LayerFeature>
       </Step>
     </CadData>
   </Ecad>
@@ -1068,6 +1066,7 @@ mod tests {
         };
         assert_eq!(doc.resolve(text.text_string), "controller");
         assert_eq!(text.font_size, 12);
+        assert_eq!(doc.resolve(text.font_size_raw), "012");
         assert_eq!(doc.resolve(text.font_ref.unwrap()), "font");
         assert_eq!(text.bounding_box.upper_right.x, 1.27);
         assert!(matches!(text.color, Some(ColorGroup::Color(_))));
@@ -1090,7 +1089,7 @@ mod tests {
             xml.replace("category=\"PROGRAMMABLE\"", "category=\"UNKNOWN\""),
             xml.replace("pinCount=\"3\"", "pinCount=\"-1\""),
             xml.replace("number=\"4\"", "number=\"0\""),
-            xml.replace("fontSize=\"12\"", "fontSize=\"0\""),
+            xml.replace("fontSize=\"010\"", "fontSize=\"0\""),
             xml.replace("height=\"0.1\"", "height=\"-0.1\""),
             xml.replace("populate=\" true \"", "populate=\"yes\""),
             xml.replace("lineEnd=\"NONE\"", "lineEnd=\"FLAT\""),
@@ -1198,6 +1197,25 @@ mod tests {
             xml.replace("</NetShort>", r#"<Location x="0" y="0"/></NetShort>"#),
         ] {
             assert!(Ipc2581::parse(&malformed).is_err());
+        }
+    }
+
+    #[test]
+    fn rejects_duplicate_and_misplaced_xml_declarations() {
+        let body = r#"<IPC-2581 revision="C" xmlns="http://webstds.ipc.org/2581"><Content roleRef="owner"><FunctionMode mode="FABRICATION"/></Content></IPC-2581>"#;
+        assert!(
+            Ipc2581::parse(&format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>{body}")).is_ok()
+        );
+        assert!(Ipc2581::parse(&format!("\u{feff}<?xml version=\"1.0\"?>{body}")).is_ok());
+        for bad in [
+            format!("<?xml version=\"1.0\"?><?xml version=\"1.0\"?>{body}"),
+            format!(" <?xml version=\"1.0\"?>{body}"),
+            format!("{body}<?xml version=\"1.0\"?>"),
+        ] {
+            assert!(
+                matches!(Ipc2581::parse(&bad), Err(Ipc2581Error::XmlParse(_))),
+                "{bad}"
+            );
         }
     }
 }

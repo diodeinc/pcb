@@ -79,7 +79,6 @@ pub fn stroke_to_fill(
     Ok((!out.is_empty()).then_some(out))
 }
 
-/// One continuous run of segments, and whether it returns to its start.
 struct Subpath {
     segments: Vec<Segment>,
     closed: bool,
@@ -294,22 +293,49 @@ fn sector_outline(
     let on = |spoke: Point, distance: f64| center + spoke * distance;
 
     if inner <= 0.0 {
-        let sector = ContourBuf::new(vec![
-            PathCmd::move_to(center),
-            PathCmd::line_to(on(from, outer)),
-            PathCmd::arc_to(on(to, outer), center, false),
-            PathCmd::close(),
-        ]);
-        let disk = |spoke: Point, end: End| {
-            (end == End::Round)
-                .then(|| shapes::circle(2.0 * half))
-                .flatten()
-                .map(|disk| disk.transformed(Affine2::translation(on(spoke, radius))))
+        // The pen crosses the centre: it sweeps this sector out to the far
+        // edge, and the opposite sector as far as it reaches past the centre.
+        let pie = |from: Point, to: Point, reach: f64| {
+            (reach > 0.0).then(|| {
+                ContourBuf::new(vec![
+                    PathCmd::move_to(center),
+                    PathCmd::line_to(on(from, reach)),
+                    PathCmd::arc_to(on(to, reach), center, false),
+                    PathCmd::close(),
+                ])
+            })
         };
-        return [Some(sector), disk(from, start), disk(to, end)]
-            .into_iter()
-            .flatten()
-            .collect();
+        // A round end is the whole pen; a flat one extends the pen's full
+        // width along `direction`, away from the sector.
+        let finish = |spoke: Point, end: End, direction: f64| match end {
+            End::Round => shapes::circle(2.0 * half)
+                .map(|disk| disk.transformed(Affine2::translation(on(spoke, radius)))),
+            End::Flat { extension } if extension > 0.0 => {
+                let push = tangent(spoke) * (direction * extension);
+                let (near, far) = if direction > 0.0 {
+                    (outer, inner)
+                } else {
+                    (inner, outer)
+                };
+                Some(ContourBuf::new(vec![
+                    PathCmd::move_to(on(spoke, near)),
+                    PathCmd::line_to(on(spoke, near) + push),
+                    PathCmd::line_to(on(spoke, far) + push),
+                    PathCmd::line_to(on(spoke, far)),
+                    PathCmd::close(),
+                ]))
+            }
+            End::Flat { .. } => None,
+        };
+        return [
+            pie(from, to, outer),
+            pie(from * -1.0, to * -1.0, -inner),
+            finish(from, start, -1.0),
+            finish(to, end, 1.0),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
     }
 
     let mut cmds = vec![
@@ -469,6 +495,28 @@ mod tests {
     }
 
     #[test]
+    fn a_wide_stroke_keeps_its_flat_caps_on_a_tight_arc() {
+        // A quarter turn of radius 0.1 under a stroke 1.0 wide: the pen
+        // reaches 0.6 outside the arc and 0.4 past its centre.
+        let quarter = || {
+            [ContourBuf::new(vec![
+                PathCmd::move_to(Point::new(0.1, 0.0)),
+                PathCmd::arc_to(Point::new(0.0, 0.1), Point::ZERO, false),
+            ])]
+        };
+        let butt = image(&quarter(), StrokeStyle::new(1.0, LineCap::Butt));
+        assert_area(&butt, PI / 4.0 * (0.36 + 0.16));
+        assert!(butt.contains_point(Point::new(-0.2, -0.2)));
+        assert!(!butt.contains_point(Point::new(-0.2, 0.2)));
+
+        // Each square cap is a 1.0 × 0.5 rectangle; both cover the sector
+        // past the centre and share its 0.4 × 0.4 corner.
+        let square = image(&quarter(), StrokeStyle::new(1.0, LineCap::Square));
+        assert_area(&square, PI / 4.0 * 0.36 + 2.0 * 0.5 - 0.16);
+        assert_eq!(square.bbox.min, Point::new(-0.5, -0.5));
+    }
+
+    #[test]
     fn a_stroke_of_no_length_images_its_cap() {
         let at = Point::new(1.0, 2.0);
         let source = [polyline(&[(at.x, at.y), (at.x, at.y)])];
@@ -516,16 +564,10 @@ mod tests {
 
     #[test]
     fn patterned_strokes_flatten_curves_within_budget() {
-        let ellipse = crate::geom::shapes::circle(4.0)
-            .unwrap()
-            .transformed(Affine2 {
-                m00: 2.0,
-                m01: 0.0,
-                m02: 0.0,
-                m10: 0.0,
-                m11: 1.0,
-                m12: 0.0,
-            });
+        let ellipse = shapes::circle(4.0).unwrap().transformed(Affine2 {
+            m00: 2.0,
+            ..Affine2::IDENTITY
+        });
         assert!(ellipse.cmds.iter().any(|cmd| cmd.op == PathOp::EllipseTo));
         let mut style = StrokeStyle::new(0.2, LineCap::Round);
         style.pattern = LinePattern::Dashed;

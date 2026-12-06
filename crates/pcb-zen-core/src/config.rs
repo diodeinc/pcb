@@ -7,54 +7,27 @@ use serde::{Deserialize, Serialize};
 
 use crate::FileProvider;
 
-/// Top-level pcb.toml configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PcbToml {
-    /// Workspace configuration section
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<WorkspaceConfig>,
-
-    /// Board configuration section
     #[serde(skip_serializing_if = "Option::is_none")]
     pub board: Option<Board>,
-
-    /// Code package dependencies.
     #[serde(default, skip_serializing_if = "DependencyTable::is_empty")]
     pub dependencies: DependencyTable,
-
-    /// Patches for local development.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub patch: BTreeMap<String, PatchSpec>,
-
-    /// Parts associated with symbols in this package.
-    ///
-    /// Each entry maps a symbol (relative `.kicad_sym` path within the package)
-    /// to a manufacturer part (MPN + manufacturer).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parts: Vec<ManifestPart>,
-
-    /// Access control configuration section
     #[serde(skip_serializing_if = "Option::is_none")]
     pub access: Option<AccessConfig>,
 }
 
-/// Dependency tables stored under `[dependencies]` and `[dependencies.indirect]`.
-///
-/// Existing runtime behavior only consumes the direct dependency map. The nested
-/// indirect table is hydrated by `pcb sync`. Direct keys stay bare module paths;
-/// indirect keys may be lane-qualified as `<module>@<lane>`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DependencyTable {
-    /// Direct dependencies under `[dependencies]`.
     #[serde(flatten)]
     pub direct: BTreeMap<String, DependencySpec>,
-
-    /// Tool-managed transitive dependency closure under `[dependencies.indirect]`.
-    ///
-    /// `pcb sync` writes exact version entries here, but we reuse
-    /// `DependencySpec` so both dependency tables share the same manifest
-    /// encoding.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub indirect: BTreeMap<String, DependencySpec>,
 }
@@ -63,57 +36,49 @@ impl DependencyTable {
     pub fn is_empty(&self) -> bool {
         self.direct.is_empty() && self.indirect.is_empty()
     }
-
-    fn remove_kicad_library_dependencies(&mut self) {
-        self.direct
-            .retain(|path, _| !crate::is_kicad_library_package(path));
-        self.indirect
-            .retain(|key, _| !crate::is_kicad_library_dependency_key(key));
-    }
 }
 
-/// Parse a `pcb-version` string into its `(major, minor)` pair.
-///
-/// `pcb-version` is always written and compared as `major.minor`.
+/// Parse a `pcb-version` string into `(major, minor)`.
 pub fn parse_pcb_version(s: &str) -> Option<(u32, u32)> {
     let (major, minor) = s.split_once('.')?;
-    if minor.contains('.') {
-        return None;
-    }
-    Some((major.parse().ok()?, minor.parse().ok()?))
+    (!minor.contains('.'))
+        .then(|| Some((major.parse().ok()?, minor.parse().ok()?)))
+        .flatten()
 }
 
-fn current_pcb_version() -> (u32, u32) {
-    let version = env!("CARGO_PKG_VERSION");
-    let mut parts = version.split('.');
-    let major = parts
-        .next()
-        .and_then(|part| part.parse().ok())
-        .expect("CARGO_PKG_VERSION must be valid semver");
-    let minor = parts
-        .next()
-        .and_then(|part| part.parse().ok())
-        .expect("CARGO_PKG_VERSION must be valid semver");
-    (major, minor)
-}
-
-/// Format the running pcb binary version as a `major.minor` string.
+/// Format the running pcb binary version as `major.minor`.
 pub fn pcb_version_from_cargo() -> String {
-    let (major, minor) = current_pcb_version();
-    format!("{major}.{minor}")
+    let mut parts = env!("CARGO_PKG_VERSION").split('.');
+    format!(
+        "{}.{}",
+        parts.next().expect("CARGO_PKG_VERSION major"),
+        parts.next().expect("CARGO_PKG_VERSION minor"),
+    )
 }
 
-/// Whether `current` is older than `required`, comparing only `major.minor`.
+/// Whether `current` is older than `required`, comparing `major.minor`.
 pub fn pcb_version_is_older(current: &str, required: &str) -> Option<bool> {
-    let current = parse_pcb_version(current)?;
-    let required = parse_pcb_version(required)?;
-    Some(current < required)
+    Some(parse_pcb_version(current)? < parse_pcb_version(required)?)
 }
 
 impl PcbToml {
     fn finish_parse(mut self) -> Result<Self> {
-        self.dependencies.remove_kicad_library_dependencies();
-        self.validate_pcb_version()?;
+        self.dependencies
+            .direct
+            .retain(|path, _| !crate::is_kicad_library_package(path));
+        self.dependencies
+            .indirect
+            .retain(|key, _| !crate::is_kicad_library_dependency_key(key));
+        if let Some(version) = self
+            .workspace
+            .as_ref()
+            .and_then(|w| w.pcb_version.as_deref())
+            && parse_pcb_version(version).is_none()
+        {
+            anyhow::bail!(
+                "invalid `pcb-version`: expected \"major.minor\" like \"0.4\", got \"{version}\""
+            );
+        }
         if self.patch.contains_key(crate::STDLIB_MODULE_PATH) {
             anyhow::bail!(
                 "[patch] stdlib is no longer supported; remove it from pcb.toml to use the toolchain stdlib"
@@ -122,124 +87,80 @@ impl PcbToml {
         Ok(self)
     }
 
-    /// Apply package-identity migrations without other parse finalization.
     pub fn canonicalize_package_references(&mut self) -> Result<()> {
         canonicalize_map_keys(&mut self.dependencies.direct, "direct dependency")?;
         canonicalize_map_keys(&mut self.dependencies.indirect, "indirect dependency")?;
         canonicalize_map_keys(&mut self.patch, "patch")?;
-
         if let Some(workspace) = &mut self.workspace {
-            if let Some(repository) = &mut workspace.repository {
-                *repository =
-                    crate::package_url::canonicalize_package_reference(repository).into_owned();
+            if let Some(repo) = &mut workspace.repository {
+                *repo = crate::package_url::canonicalize_package_reference(repo).into_owned();
             }
-
             for pattern in &mut workspace.vendor {
                 *pattern = crate::package_url::canonicalize_package_reference(pattern).into_owned();
             }
         }
-
         Ok(())
     }
 
-    fn validate_pcb_version(&self) -> Result<()> {
-        if let Some(version) = self
-            .workspace
-            .as_ref()
-            .and_then(|workspace| workspace.pcb_version.as_deref())
-            && parse_pcb_version(version).is_none()
-        {
-            anyhow::bail!(
-                "invalid `pcb-version`: expected \"major.minor\" like \"0.4\", got \"{}\"",
-                version
-            );
-        }
-
-        Ok(())
-    }
-
-    /// Parse from TOML string
     pub fn parse(content: &str) -> Result<Self> {
-        let parsed: Self = toml::from_str(content).map_err(|e| anyhow::anyhow!("{e}"))?;
-        parsed.finish_parse()
+        toml::from_str::<Self>(content)
+            .map_err(|e| anyhow::anyhow!("{e}"))?
+            .finish_parse()
     }
 
-    /// Parse from file, rendering errors with ariadne-style diagnostics
     pub fn from_file(file_provider: &dyn FileProvider, path: &Path) -> Result<Self> {
         let content = file_provider
             .read_file(path)
             .with_context(|| format!("failed to read {}", path.display()))?;
-
         Self::parse_with_path(&content, path)
     }
 
-    /// Parse from a local filesystem path.
     pub fn from_path(path: &Path) -> Result<Self> {
         let content = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read {}", path.display()))?;
         Self::parse_with_path(&content, path)
     }
 
-    /// Parse TOML content with path context for error reporting
     pub fn parse_with_path(content: &str, path: &Path) -> Result<Self> {
         let parsed: Self = toml::from_str(content).map_err(|e| {
-            if let Some(span) = e.span() {
-                let path_str = path.display().to_string();
-                let mut buf = Vec::new();
-                let _ = Report::<(&str, std::ops::Range<usize>)>::build(
-                    ReportKind::Error,
-                    (path_str.as_str(), span.clone()),
-                )
-                .with_message(format!("failed to parse {}", path.display()))
-                .with_label(
-                    Label::new((path_str.as_str(), span))
-                        .with_message(e.message())
-                        .with_color(ariadne::Color::Red),
-                )
-                .finish()
-                .write((path_str.as_str(), Source::from(content)), &mut buf);
-                anyhow::anyhow!("{}", String::from_utf8_lossy(&buf).trim())
-            } else {
-                anyhow::anyhow!("failed to parse {}: {e}", path.display())
-            }
+            let Some(span) = e.span() else {
+                return anyhow::anyhow!("failed to parse {}: {e}", path.display());
+            };
+            let path_str = path.display().to_string();
+            let mut buf = Vec::new();
+            let _ = Report::<(&str, std::ops::Range<usize>)>::build(
+                ReportKind::Error,
+                (path_str.as_str(), span.clone()),
+            )
+            .with_message(format!("failed to parse {}", path.display()))
+            .with_label(
+                Label::new((path_str.as_str(), span))
+                    .with_message(e.message())
+                    .with_color(ariadne::Color::Red),
+            )
+            .finish()
+            .write((path_str.as_str(), Source::from(content)), &mut buf);
+            anyhow::anyhow!("{}", String::from_utf8_lossy(&buf).trim())
         })?;
         parsed
             .finish_parse()
             .map_err(|e| anyhow::anyhow!("failed to parse {}: {e}", path.display()))
     }
 
-    /// Extract and parse inline pcb.toml from .zen file content
-    ///
-    /// Looks for a block in leading comments like:
-    /// ```text
-    /// # ```pcb
-    /// # [workspace]
-    /// # pcb-version = "0.4"
-    /// # ```
-    /// ```
-    ///
-    /// Returns `Some(Ok(config))` if inline manifest found and parsed successfully,
-    /// `Some(Err(...))` if found but failed to parse,
-    /// `None` if no inline manifest block found.
     pub fn from_zen_content(zen_content: &str) -> Option<Result<Self>> {
         extract_inline_manifest(zen_content).map(|toml| Self::parse(&toml))
     }
 
-    /// Check if this configuration represents a workspace
     pub fn is_workspace(&self) -> bool {
         self.workspace.is_some()
     }
 
-    /// Check if this configuration represents a board
     pub fn is_board(&self) -> bool {
         self.board.is_some()
     }
 }
 
-fn canonicalize_map_keys<T>(map: &mut BTreeMap<String, T>, label: &str) -> Result<()>
-where
-    T: PartialEq,
-{
+fn canonicalize_map_keys<T: PartialEq>(map: &mut BTreeMap<String, T>, label: &str) -> Result<()> {
     let mut canonical = BTreeMap::new();
     for (raw_key, value) in std::mem::take(map) {
         let key = crate::package_url::canonicalize_package_reference(&raw_key).into_owned();
@@ -257,56 +178,27 @@ where
     Ok(())
 }
 
-/// Workspace configuration
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceConfig {
-    /// Optional Diode workspace name override.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-
-    /// Repository URL for workspace (V2 only, required for V2 multi-package workspaces)
-    /// Example: "code.diode.computer/diode/registry"
     #[serde(skip_serializing_if = "Option::is_none")]
     pub repository: Option<String>,
-
-    /// Optional subpath within repository (V2 only)
-    /// Only needed if workspace root is not at repository root
-    /// Example: "hardware/boards" for nested workspaces in monorepos
-    /// Member package paths are inferred as: repository + "/" + path + "/" + relative_dir
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-
-    /// Minimum compatible toolchain release series (e.g., "0.4")
-    /// V2 only. Indicates breaking changes requiring newer compiler.
     #[serde(skip_serializing_if = "Option::is_none", rename = "pcb-version")]
     pub pcb_version: Option<String>,
-
-    /// Base host used for Diode app/API URLs in this workspace.
-    /// Example: "diode.computer" -> app/api hosts resolve under this domain.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub endpoint: Option<String>,
-
-    /// Obsolete BOM matching table, accepted so existing manifests still parse.
     #[serde(default, skip_serializing, deserialize_with = "ignore")]
     pub bom: (),
-
-    /// Default board name to use
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_board: Option<String>,
-
-    /// Patterns for dependencies to auto-vendor during build (supports globs)
-    /// Example: ["code.diode.computer/diode/registry/*"]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub vendor: Vec<String>,
-
-    /// Workspace-relative package paths that should be highlighted as preferred.
-    /// Example: ["components/RP2350A", "reference/RP2350A"]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub preferred: Vec<String>,
-
-    /// Patterns to exclude from workspace package discovery (supports globs)
-    /// Example: ["modules/deprecated/*", "boards/test-*"]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude: Vec<String>,
 }
@@ -315,221 +207,129 @@ fn ignore<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<(), D::Er
     serde::de::IgnoredAny::deserialize(deserializer).map(|_| ())
 }
 
-/// Access control configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccessConfig {
-    /// Access control list (email patterns)
     #[serde(default)]
     pub allow: Vec<String>,
 }
 
-/// Board configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Board {
-    /// Board name
     pub name: String,
-
-    /// Path to the .zen file for this board (relative to pcb.toml)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-
-    /// Optional description of the board
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
 }
 
-/// Board configuration (used for compatibility with external crates expecting BoardConfig name)
 pub type BoardConfig = Board;
 
-/// V2 Dependency specification
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum DependencySpec {
-    /// Simple version string (e.g., "0.3.2", "^0.3.2", "0")
     Version(String),
-
-    /// Detailed specification with additional options
     Detailed(DependencyDetail),
 }
 
-/// V2 Detailed dependency specification
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DependencyDetail {
-    /// Specific version requirement
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
-
-    /// Git branch
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
-
-    /// Git revision (commit hash)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rev: Option<String>,
-
-    /// Local path dependency
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
 }
 
-/// V2 Patch specification for local development or branch overrides
-///
-/// Patches can override dependencies with:
-/// - A local path: `{ path = "../stdlib" }`
-/// - A git branch: `{ branch = "feature-branch" }`
-/// - A git revision: `{ rev = "abc123" }`
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PatchSpec {
-    /// Local path to use as replacement
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-
-    /// Git branch to use instead of the declared version
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
-
-    /// Git revision (commit hash) to use instead of the declared version
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rev: Option<String>,
 }
 
-/// A manufacturer part associated with a symbol in a package manifest.
-///
-/// Declared in `pcb.toml` as:
-/// ```toml
-/// parts = [
-///   { mpn = "PESD3V3L1ULSYL", symbol = "C7472904.kicad_sym", symbol_name = "PESD3V3L1ULSYL", manufacturer = "Nexperia USA Inc.", qualifications = ["AEC-Q101"] },
-/// ]
-/// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestPart {
-    /// Manufacturer part number.
     pub mpn: String,
-    /// Relative path to the `.kicad_sym` file within the package.
     pub symbol: String,
-    /// Optional symbol name inside the `.kicad_sym` file for multi-symbol libraries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub symbol_name: Option<String>,
-    /// Manufacturer name.
     pub manufacturer: String,
-    /// Optional qualification tags for this part.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub qualifications: Vec<String>,
-    /// Optional datasheet URL or path for this part.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub datasheet: Option<String>,
 }
 
-/// Extract inline pcb.toml manifest from .zen file content
-///
-/// Looks for a comment block in the leading comments like:
-/// ```text
-/// # ```pcb
-/// # [workspace]
-/// # pcb-version = "0.4"
-/// # ```
-/// ```
-///
-/// Returns the TOML content (with comment prefixes stripped) if found.
+/// Extract leading `# ```pcb ... # ``` ` inline manifest from `.zen` content.
 pub fn extract_inline_manifest(zen_content: &str) -> Option<String> {
     let mut in_block = false;
     let mut toml_lines = Vec::new();
 
     for line in zen_content.lines() {
         let trimmed = line.trim();
-
-        // Stop scanning once we hit non-comment, non-empty, non-shebang content
-        if !trimmed.is_empty() && !trimmed.starts_with('#') {
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some(after_hash) = trimmed.strip_prefix('#') else {
             break;
-        }
-
-        // Check for opening marker: # ```pcb
-        if !in_block && trimmed.starts_with('#') {
-            let after_hash = trimmed.strip_prefix('#').unwrap().trim();
-            if after_hash == "```pcb" {
+        };
+        if !in_block {
+            if after_hash.trim() == "```pcb" {
                 in_block = true;
-                continue;
             }
-        }
-
-        // Check for closing marker: # ```
-        if in_block && trimmed.starts_with('#') {
-            let after_hash = trimmed.strip_prefix('#').unwrap().trim();
-            if after_hash == "```" {
-                // Found complete block
-                return Some(toml_lines.join("\n"));
-            }
-
-            // Strip "# " prefix and collect TOML content
-            let content = trimmed
-                .strip_prefix('#')
-                .unwrap()
-                .strip_prefix(' ')
-                .unwrap_or(trimmed.strip_prefix('#').unwrap());
-            toml_lines.push(content.to_string());
+        } else if after_hash.trim() == "```" {
+            return Some(toml_lines.join("\n"));
+        } else {
+            toml_lines.push(after_hash.strip_prefix(' ').unwrap_or(after_hash));
         }
     }
-
     None
 }
 
-/// Find the workspace root by walking up from `start`.
-///
-/// Resolution order:
-/// 1. First pcb.toml with explicit `[workspace]` section wins
-/// 2. If no explicit workspace found, first pcb.toml encountered
-/// 3. If no pcb.toml found, the start directory (or parent if start is a file)
-///
-/// A path through a link in `<dir>/.pcb` (the stdlib and cache links) starts
-/// the walk at `<dir>`: the link belongs to that workspace, not to wherever it
-/// points.
-///
-/// Returns an error if a pcb.toml file exists but fails to parse.
-/// Always returns a canonicalized absolute path on success.
+/// Find workspace root walking up from `start` (prefers explicit `[workspace]`, else first `pcb.toml`).
 pub fn find_workspace_root(file_provider: &dyn FileProvider, start: &Path) -> Result<PathBuf> {
     let start = start
         .ancestors()
-        .find(|path| {
-            path.parent().and_then(Path::file_name) == Some(".pcb".as_ref())
-                && file_provider.is_symlink(path)
+        .find(|p| {
+            p.parent().and_then(Path::file_name) == Some(".pcb".as_ref())
+                && file_provider.is_symlink(p)
         })
         .and_then(|link| link.parent()?.parent())
         .unwrap_or(start);
     let abs_start = file_provider
         .canonicalize(start)
         .unwrap_or_else(|_| start.to_path_buf());
-
     let start_dir = if file_provider.is_directory(&abs_start) {
         abs_start
     } else {
         abs_start.parent().unwrap_or(&abs_start).to_path_buf()
     };
 
-    // Collect all pcb.toml locations walking up, failing on parse errors
-    let mut candidates = Vec::new();
-    for dir in std::iter::successors(Some(start_dir.as_path()), |dir| dir.parent()) {
+    let mut first_toml = None;
+    let mut explicit_ws = None;
+    for dir in start_dir.ancestors() {
         let pcb_toml = dir.join("pcb.toml");
         if !file_provider.exists(&pcb_toml) {
             continue;
         }
-
-        // Fail early if pcb.toml exists but can't be parsed
         let config = PcbToml::from_file(file_provider, &pcb_toml).map_err(|error| {
             crate::workspace::DiscoveryError {
                 path: pcb_toml,
                 error: format!("{error:#}"),
             }
         })?;
-        candidates.push((dir.to_path_buf(), config.is_workspace()));
+        first_toml.get_or_insert_with(|| dir.to_path_buf());
+        if config.is_workspace() && explicit_ws.is_none() {
+            explicit_ws = Some(dir.to_path_buf());
+        }
     }
-
-    // Prefer explicit [workspace], otherwise first pcb.toml
-    Ok(candidates
-        .iter()
-        .find(|(_, is_explicit)| *is_explicit)
-        .or_else(|| candidates.first())
-        .map(|(path, _)| path.clone())
-        .unwrap_or(start_dir))
+    Ok(explicit_ws.or(first_toml).unwrap_or(start_dir))
 }
 
 #[cfg(test)]

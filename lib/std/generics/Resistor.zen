@@ -1,15 +1,25 @@
 load("../io.zen", "io")
-load("../interfaces.zen", "Net")
-load("../units.zen", "Capacitance", "Inductance", "Resistance", "Voltage", "Power")
-load("../utils.zen", "format_value")
+load("../nets.zen", "Net")
+load("../units.zen", "Capacitance", "Inductance", "Power", "Resistance", "Voltage")
+load(
+    "_tables.zen",
+    "R_CP",
+    "R_DEFAULT_PACKAGE",
+    "R_ESL",
+    "R_FOOTPRINTS",
+    "SMD",
+    "device_symbol",
+    "format_value",
+    "optional_properties",
+    Mount="SMD_MOUNT",
+    Package="R_PACKAGE",
+)
 
-Package = enum("0201", "0402", "0603", "0805", "1206", "1210", "2010", "2512")
-Mount = enum("SMD")
-package = config(Package, default=Package("0603"))
+package = config(Package, default=R_DEFAULT_PACKAGE)
 value = config(Resistance)
 mpn = config(str, optional=True, help="Manufacturer Part Number")
 manufacturer = config(str, optional=True, help="Manufacturer")
-mount = config(Mount, default=Mount("SMD"), optional=True, help="Mounting type")
+mount = config(Mount, default=SMD, optional=True, help="Mounting type")
 voltage = config(Voltage, optional=True, help="Maximum operating voltage")
 power = config(Power, optional=True, help="Maximum power dissipation")
 esl = config(Inductance, optional=True, help="Parasitic series inductance (default: 0.5nH)")
@@ -17,100 +27,32 @@ cp = config(Capacitance, optional=True, help="Parasitic parallel capacitance (de
 use_us_symbol = config(bool, default=False, optional=True, help="Use US symbol")
 skip_bom = config(bool, default=False, help="Skip the BOM generation")
 
-# Properties – combined and normalized
-properties = {
-    "value": format_value(value, voltage, power),
-    "package": package,
-    "resistance": value,
-}
-
-if voltage:
-    properties["voltage"] = voltage
-if power:
-    properties["power"] = power
-
+properties = optional_properties(
+    {"value": format_value(value, voltage, power), "package": package, "resistance": value},
+    voltage=voltage,
+    power=power,
+)
 P1 = io(Net)
 P2 = io(Net)
-
-
-def _symbol(mount: Mount, package: Package, use_us_symbol: bool):
-    if use_us_symbol:
-        name = "R_Small_US"
-    else:
-        name = "R_Small"
-
-    return "../kicad-symbols/Device.kicad_symdir/" + name + ".kicad_sym"
-
-
-def _footprint(mount: Mount, package: Package):
-    kicad_footprints = {
-        Package("0201"): "../kicad-footprints/Resistor_SMD.pretty/R_0201_0603Metric.kicad_mod",
-        Package("0402"): "../kicad-footprints/Resistor_SMD.pretty/R_0402_1005Metric.kicad_mod",
-        Package("0603"): "../kicad-footprints/Resistor_SMD.pretty/R_0603_1608Metric.kicad_mod",
-        Package("0805"): "../kicad-footprints/Resistor_SMD.pretty/R_0805_2012Metric.kicad_mod",
-        Package("1206"): "../kicad-footprints/Resistor_SMD.pretty/R_1206_3216Metric.kicad_mod",
-        Package("1210"): "../kicad-footprints/Resistor_SMD.pretty/R_1210_3225Metric.kicad_mod",
-        Package("2010"): "../kicad-footprints/Resistor_SMD.pretty/R_2010_5025Metric.kicad_mod",
-        Package("2512"): "../kicad-footprints/Resistor_SMD.pretty/R_2512_6332Metric.kicad_mod",
-    }
-
-    if package not in kicad_footprints:
-        error("Invalid package: " + str(package))
-
-    return kicad_footprints[package]
-
-
-def _spice_args(value, package, esl=None, cp=None):
-    """Derive resistor model parameters including HF parasitics.
-
-    ESL and Cp are estimated from package size.  For most DC/low-frequency
-    work these are negligible, but they matter for filter and high-speed sims.
-    """
-
-    esl_table = {
-        Package("0201"): Inductance("0.15nH"),
-        Package("0402"): Inductance("0.3nH"),
-        Package("0603"): Inductance("0.5nH"),
-        Package("0805"): Inductance("0.7nH"),
-        Package("1206"): Inductance("1.0nH"),
-        Package("1210"): Inductance("1.0nH"),
-        Package("2010"): Inductance("1.5nH"),
-        Package("2512"): Inductance("2.0nH"),
-    }
-
-    cp_table = {
-        Package("0201"): Capacitance("0.02pF"),
-        Package("0402"): Capacitance("0.04pF"),
-        Package("0603"): Capacitance("0.05pF"),
-        Package("0805"): Capacitance("0.08pF"),
-        Package("1206"): Capacitance("0.1pF"),
-        Package("1210"): Capacitance("0.12pF"),
-        Package("2010"): Capacitance("0.15pF"),
-        Package("2512"): Capacitance("0.2pF"),
-    }
-
-    return {
-        "RVAL": value,
-        "ESL": esl or esl_table.get(package, Inductance("0.5nH")),
-        "CP": cp or cp_table.get(package, Capacitance("0.05pF")),
-    }
-
+if package not in R_FOOTPRINTS:
+    error("Invalid package: " + str(package))
 
 Component(
     name="R",
     part=builtin.Part(mpn=mpn, manufacturer=manufacturer) if mpn and manufacturer else None,
-    symbol=Symbol(_symbol(mount, package, use_us_symbol)),
-    footprint=File(_footprint(mount, package)),
+    symbol=device_symbol("R_Small_US" if use_us_symbol else "R_Small"),
+    footprint=File(R_FOOTPRINTS[package]),
     prefix="R",
-    pins={
-        "1": P1,
-        "2": P2,
-    },
+    pins={"1": P1, "2": P2},
     spice_model=SpiceModel(
         "spice/Resistor.lib",
         "R",
         nets=[P1, P2],
-        args=_spice_args(value, package, esl, cp),
+        args={
+            "RVAL": value,
+            "ESL": esl or R_ESL.get(package.value, "500p"),
+            "CP": cp or R_CP.get(package.value, "50f"),
+        },
     ),
     properties=properties,
     type="resistor",

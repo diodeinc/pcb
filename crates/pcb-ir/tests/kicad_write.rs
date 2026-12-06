@@ -143,10 +143,6 @@ fn sample() -> Document {
 #[test]
 fn writes_a_parseable_board() {
     let text = kicad::write(&sample());
-    // For validating against real KiCad tooling out of band.
-    if let Some(path) = std::env::var_os("KICAD_WRITE_DUMP") {
-        std::fs::write(path, &text).unwrap();
-    }
     let root = pcb_sexpr::parse(&text).expect("writer output parses as s-expressions");
 
     let SexprKind::List(items) = &root.kind else {
@@ -177,7 +173,6 @@ fn output_is_deterministic_and_kicad_shaped() {
     let text = kicad::write(&sample());
     assert_eq!(text, kicad::write(&sample()));
 
-    // Spot-check the exact shapes pcbnew expects.
     assert!(text.starts_with("(kicad_pcb\n\t(version 20260206)\n"));
     // Nets are written by name where they are used; pcbnew keeps net numbers
     // to itself, and an unconnected pad says nothing.

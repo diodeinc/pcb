@@ -1,138 +1,94 @@
-//! Minimum hole-to-hole clearance.
-//!
-//! Holes are closed disks `Dᵢ = D(cᵢ, rᵢ)`. For two disks the Euclidean set
-//! distance has the closed form
-//!
-//! ```text
-//! dist(Dᵢ, Dⱼ) = max(0, ‖cᵢ − cⱼ‖ − rᵢ − rⱼ),
-//! ```
-//!
-//! attained along the center line, which also yields the two boundary
-//! witness points ([`pcb_ir::geom::dfm::disk_clearance`]). The check
-//! requires `dist(Dᵢ, Dⱼ) ≥ L` for every unordered pair whose drill spans
-//! overlap in the copper stackup — holes that share no board depth cannot
-//! interact, so blind and buried vias on disjoint spans are exempt, as are
-//! vias stacked on a shared terminal layer (L1–L2 over L2–L3).
-//!
-//! Enumeration is a plane sweep: with holes sorted by their bounds' minimum
-//! x, the inner scan stops at the first hole separated from the current one
-//! by at least `L` along x, and an axis-aligned y-interval gap test prunes
-//! the rest, so only genuinely close pairs are measured. A pruned pair is
-//! thereby *proven* clear, not left unexamined, so `checked` counts the
-//! Step's own holes entering the sweep: every hole is decided against every
-//! other, a pair inside one placement in that placement's own design.
-
 use pcb_ir::geom::dfm::{circular_region, disk_clearance};
 
+use super::{COMPARISON_EPSILON_MM, Evaluation, Measured, MeasuredSite, hole_subject, layers};
 use crate::commands::dfm::design::{Design, HoleClass, spans};
 use crate::commands::dfm::report::{Evidence, MeasurementKind};
 
-use super::{COMPARISON_EPSILON_MM, Evaluation, Measured, MeasuredSite, hole_subject, layers};
-
 pub(super) fn evaluate(
     limit_mm: f64,
-    first_class: HoleClass,
-    second_class: HoleClass,
+    c1: HoleClass,
+    c2: HoleClass,
     design: &Design,
 ) -> anyhow::Result<Evaluation> {
-    let holes = design
+    let holes: Vec<_> = design
         .holes
         .iter()
-        .filter(|hole| hole.class == first_class || hole.class == second_class)
-        .collect::<Vec<_>>();
-    let reach = limit_mm - COMPARISON_EPSILON_MM;
-    let measured = holes
-        .iter()
-        .enumerate()
-        .map(|(index, first)| {
-            Ok::<_, anyhow::Error>(
-                holes[index + 1..]
-                    .iter()
-                    .take_while(move |second| second.bbox.min.x - first.bbox.max.x < reach)
-                    .filter(move |second| {
-                        let classes_match = (first.class == first_class
-                            && second.class == second_class)
-                            || (first.class == second_class && second.class == first_class);
-                        let y_gap = (second.bbox.min.y - first.bbox.max.y)
-                            .max(first.bbox.min.y - second.bbox.max.y)
-                            .max(0.0);
-                        classes_match
-                            && y_gap < reach
-                            && spans(first.branch, second.branch)
-                            && first.drill_span.overlaps(&second.drill_span)
-                    })
-                    .map(move |second| {
-                        let distance = disk_clearance(
-                            first.center,
-                            first.diameter_mm / 2.0,
-                            second.center,
-                            second.diameter_mm / 2.0,
-                        );
-                        let mut site_evidence = vec![
-                            Evidence::circle("first_hole", first.center, first.diameter_mm),
-                            Evidence::circle("second_hole", second.center, second.diameter_mm),
-                        ];
-                        site_evidence.push(Evidence::circle(
-                            "required_hole_separation",
-                            first.center,
-                            first.diameter_mm + 2.0 * limit_mm,
-                        ));
-                        let overlap = first.center.distance_to(second.center)
-                            < (first.diameter_mm + second.diameter_mm) / 2.0;
-                        if overlap {
-                            let overlap_region = circular_region(
-                                first.center,
-                                first.diameter_mm / 2.0,
-                                design.resolution,
-                            )?
-                            .intersection(&circular_region(
-                                second.center,
-                                second.diameter_mm / 2.0,
-                                design.resolution,
-                            )?)?;
-                            site_evidence.push(Evidence::region("overlap_region", &overlap_region));
-                        }
-                        let mut site = MeasuredSite::new(
-                            distance,
-                            first.bbox.expand(limit_mm).union(second.bbox),
-                            layers([&first.layer, &second.layer]),
-                            site_evidence,
-                            if distance.mm == 0.0 {
-                                MeasurementKind::Overlap
-                            } else {
-                                MeasurementKind::Clearance
-                            },
-                        );
-                        if overlap {
-                            site.note = Some(
-                                "Drilled regions overlap; the edge clearance is zero.".to_owned(),
-                            );
-                        } else if distance.mm == 0.0 {
-                            site.note = Some(
-                                "Drilled regions touch; the edge clearance is zero.".to_owned(),
-                            );
-                        }
-                        Ok::<_, anyhow::Error>(Measured {
-                            distance,
-                            bbox: first.bbox.union(second.bbox),
-                            layers: layers([&first.layer, &second.layer]),
-                            subjects: vec![
-                                hole_subject(design, first, "first"),
-                                hole_subject(design, second, "second"),
-                            ],
-                            sites: vec![site],
-                        })
-                    })
-                    .collect::<anyhow::Result<Vec<_>>>()?
-                    .into_iter(),
-            )
+        .filter(|h| {
+            let c = h.class.against_neighbours();
+            c == c1 || c == c2
         })
-        .collect::<anyhow::Result<Vec<_>>>()?
-        .into_iter()
-        .flatten()
         .collect();
+    let reach = limit_mm - COMPARISON_EPSILON_MM;
+    let mut measured = Vec::new();
+    for (i, a) in holes.iter().enumerate() {
+        for b in holes[i + 1..]
+            .iter()
+            .take_while(|b| b.bbox.min.x - a.bbox.max.x < reach)
+        {
+            let cs = (a.class.against_neighbours(), b.class.against_neighbours());
+            let y_gap = (b.bbox.min.y - a.bbox.max.y)
+                .max(a.bbox.min.y - b.bbox.max.y)
+                .max(0.0);
+            if (cs != (c1, c2) && cs != (c2, c1))
+                || y_gap >= reach
+                || !spans(a.branch, b.branch)
+                || !a.drill_span.overlaps(&b.drill_span)
+            {
+                continue;
+            }
+            let d = disk_clearance(a.center, a.diameter_mm / 2.0, b.center, b.diameter_mm / 2.0);
+            let mut ev = vec![
+                Evidence::circle("first_hole", a.center, a.diameter_mm),
+                Evidence::circle("second_hole", b.center, b.diameter_mm),
+                Evidence::circle(
+                    "required_hole_separation",
+                    a.center,
+                    a.diameter_mm + 2.0 * limit_mm,
+                ),
+            ];
+            let overlap = a.center.distance_to(b.center) < (a.diameter_mm + b.diameter_mm) / 2.0;
+            if overlap {
+                let ov = circular_region(a.center, a.diameter_mm / 2.0, design.resolution)?
+                    .intersection(&circular_region(
+                        b.center,
+                        b.diameter_mm / 2.0,
+                        design.resolution,
+                    )?)?;
+                ev.push(Evidence::region("overlap_region", &ov));
+            }
+            let fl = layers([&a.layer, &b.layer]);
+            let mut site = MeasuredSite::new(
+                d,
+                a.bbox.expand(limit_mm).union(b.bbox),
+                fl.clone(),
+                ev,
+                if d.mm == 0.0 {
+                    MeasurementKind::Overlap
+                } else {
+                    MeasurementKind::Clearance
+                },
+            );
+            site.note = if overlap {
+                Some("Drilled regions overlap; the edge clearance is zero.".to_owned())
+            } else if d.mm == 0.0 {
+                Some("Drilled regions touch; the edge clearance is zero.".to_owned())
+            } else {
+                None
+            };
+            measured.push(Measured {
+                distance: d,
+                bbox: a.bbox.union(b.bbox),
+                layers: fl,
+                subjects: vec![
+                    hole_subject(design, a, "first"),
+                    hole_subject(design, b, "second"),
+                ],
+                sites: vec![site],
+            });
+        }
+    }
     Ok(Evaluation {
-        checked: holes.iter().filter(|hole| hole.branch.is_none()).count(),
+        checked: holes.iter().filter(|h| h.branch.is_none()).count(),
         measured,
     })
 }

@@ -37,92 +37,68 @@ impl ManifestLoader {
         if let Some(loaded) = self.cache.get(&key) {
             return Ok(loaded.clone());
         }
-
-        let loaded =
-            load_manifest_for_module_version(workspace, module_path, version, self.offline)?;
+        let vendor_toml = package_version_root(workspace.root.join("vendor"), module_path, version)
+            .join("pcb.toml");
+        let toml_path = if vendor_toml.exists() {
+            vendor_toml
+        } else if self.offline {
+            package_version_root(workspace.workspace_cache_dir(), module_path, version)
+                .join("pcb.toml")
+        } else {
+            crate::resolve::ensure_package_manifest_in_cache(module_path, version)?
+        };
+        let content = std::fs::read_to_string(&toml_path)
+            .with_context(|| format!("Failed to read {}", toml_path.display()))?;
+        let mut manifest = pcb_zen_core::config::PcbToml::parse(&content)
+            .with_context(|| format!("Failed to parse {}", toml_path.display()))?;
+        if pcb_zen_core::package_url::is_canonical_registry_reference(module_path) {
+            manifest.canonicalize_package_references()?;
+        }
+        let has_indirect = toml::from_str::<toml::Value>(&content)?
+            .get("dependencies")
+            .and_then(|d| d.get("indirect"))
+            .is_some();
+        let indirect = if has_indirect {
+            manifest
+                .dependencies
+                .indirect
+                .into_iter()
+                .map(|(raw_key, spec)| {
+                    let dep_id = parse_lane_qualified_key(&raw_key)?;
+                    let DependencySpec::Version(raw_ver) = spec else {
+                        anyhow::bail!(
+                            "Indirect dependency {} must be an exact version string",
+                            dep_id.indirect_key()
+                        );
+                    };
+                    let ver = pcb_zen_core::parse_relaxed_version(&raw_ver).with_context(|| {
+                        format!(
+                            "Indirect dependency {} has invalid version '{raw_ver}'",
+                            dep_id.indirect_key()
+                        )
+                    })?;
+                    let expected_lane = compatibility_lane(&ver);
+                    anyhow::ensure!(
+                        dep_id.lane == expected_lane,
+                        "Indirect dependency {} resolved to lane {}, not {}",
+                        dep_id.path,
+                        expected_lane,
+                        dep_id.lane
+                    );
+                    Ok((dep_id, ver))
+                })
+                .collect::<Result<_>>()?
+        } else {
+            BTreeMap::new()
+        };
+        let loaded = ManifestRequirements {
+            direct: manifest.dependencies.direct,
+            indirect,
+            parts: manifest.parts,
+        };
         self.cache.insert(key, loaded.clone());
         Ok(loaded)
     }
-}
-
-fn load_manifest_for_module_version(
-    workspace: &crate::WorkspaceInfo,
-    module_path: &str,
-    version: &Version,
-    offline: bool,
-) -> Result<ManifestRequirements> {
-    let vendor_toml_path =
-        package_version_root(workspace.root.join("vendor"), module_path, version).join("pcb.toml");
-    let pcb_toml_path = if vendor_toml_path.exists() {
-        vendor_toml_path
-    } else if offline {
-        package_version_root(workspace.workspace_cache_dir(), module_path, version).join("pcb.toml")
-    } else {
-        crate::resolve::ensure_package_manifest_in_cache(module_path, version)?
-    };
-    let content = std::fs::read_to_string(&pcb_toml_path)
-        .with_context(|| format!("Failed to read {}", pcb_toml_path.display()))?;
-    let mut manifest = pcb_zen_core::config::PcbToml::parse(&content)
-        .with_context(|| format!("Failed to parse {}", pcb_toml_path.display()))?;
-    if pcb_zen_core::package_url::is_canonical_registry_reference(module_path) {
-        manifest.canonicalize_package_references()?;
-    }
-    let has_indirect_table = manifest_has_indirect_table(&content)?;
-
-    let indirect = if has_indirect_table {
-        manifest
-            .dependencies
-            .indirect
-            .into_iter()
-            .map(|(raw_key, spec)| parse_indirect_dependency(&raw_key, spec))
-            .collect::<Result<BTreeMap<_, _>>>()?
-    } else {
-        BTreeMap::new()
-    };
-
-    Ok(ManifestRequirements {
-        direct: manifest.dependencies.direct,
-        indirect,
-        parts: manifest.parts,
-    })
-}
-
-fn parse_indirect_dependency(
-    raw_key: &str,
-    spec: DependencySpec,
-) -> Result<(ResolvedDepId, Version)> {
-    let dep_id = parse_lane_qualified_key(raw_key)?;
-    let DependencySpec::Version(raw_version) = spec else {
-        anyhow::bail!(
-            "Indirect dependency {} must be an exact version string",
-            dep_id.indirect_key()
-        );
-    };
-    let version = pcb_zen_core::parse_relaxed_version(&raw_version).ok_or_else(|| {
-        anyhow::anyhow!(
-            "Indirect dependency {} has invalid version '{}'",
-            dep_id.indirect_key(),
-            raw_version
-        )
-    })?;
-    let expected_lane = compatibility_lane(&version);
-    if dep_id.lane != expected_lane {
-        anyhow::bail!(
-            "Indirect dependency {} resolved to lane {}, not {}",
-            dep_id.path,
-            expected_lane,
-            dep_id.lane
-        );
-    }
-    Ok((dep_id, version))
-}
-
-fn manifest_has_indirect_table(content: &str) -> Result<bool> {
-    let value: toml::Value = toml::from_str(content)?;
-    Ok(value
-        .get("dependencies")
-        .and_then(|deps| deps.get("indirect"))
-        .is_some())
 }
 
 pub(crate) fn package_version_root(

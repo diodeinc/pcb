@@ -6,7 +6,8 @@ use ipc2581::{
 };
 use pcb_ir::{
     dialects::ipc::{
-        ArtworkScope, LayoutStepKind, PlatingKind, ProfileSet, profile_occurrences_for,
+        ArtworkScope, Design, LayerId, LayoutStepKind, PlatingKind, ProfileSet,
+        layout_steps_by_kind, profile_occurrences_for, root_step,
     },
     geom::{
         BBox, ContourBuf, ContourSet, FillRule, PathCmd, PathOp, Resolution, Segment,
@@ -16,17 +17,14 @@ use pcb_ir::{
         },
         region::ring_signed_area,
     },
-    import::ipc2581::{ImportedDesign, LayerId, import_design},
+    import::ipc2581::import_design,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 /// The board's material: every board outline less its cutouts. Empty when
 /// the board has no Profile.
-pub(crate) fn board_substrate(
-    imported: &ImportedDesign,
-    resolution: Resolution,
-) -> Result<ContourSet> {
+pub(crate) fn board_substrate(imported: &Design, resolution: Resolution) -> Result<ContourSet> {
     let doc = &imported.geometry;
     let mut substrate = ContourSet::empty(resolution);
     for occurrence in profile_occurrences_for(doc, ProfileSet::BoardOutlines) {
@@ -77,8 +75,7 @@ struct CourtyardGroup {
 
 /// Analyze one canonical board, including profile cutouts. No coverage is
 /// inferred for unexported keep-outs, and no manufacturing allowances are
-/// selected here. Multiple board definitions and unresolved courtyard
-/// references are unsupported.
+/// selected here. Unresolved courtyard references are unsupported.
 pub fn analyze(xml: &str, footprint: OutlineFootprint, resolution: Resolution) -> Result<Value> {
     let ipc = Ipc2581::parse(xml).context("Failed to parse IPC-2581 input")?;
     let mut report = prepare(&ipc, footprint, resolution)?.report();
@@ -101,15 +98,8 @@ pub(super) fn prepare(
     let resolution = resolution.strict();
     let imported = import_design(ipc, resolution)?;
     let doc = &imported.geometry;
-    // Both BoardOutlines and ArtworkScope::Board must select the same board.
-    // Do not resolve mixed-board panels in this analysis-only phase.
-    if doc
-        .layout
-        .steps
-        .iter()
-        .filter(|step| step.kind == LayoutStepKind::Board)
-        .count()
-        != 1
+    if !root_step(doc).is_some_and(|(_, step)| step.kind == LayoutStepKind::Board)
+        && layout_steps_by_kind(doc, LayoutStepKind::Board).count() != 1
     {
         bail!("unsupported input: outline eligibility requires exactly one board definition");
     }
@@ -209,7 +199,7 @@ impl Prepared {
 }
 
 fn courtyard_evidence(
-    imported: &ImportedDesign,
+    imported: &Design,
     resolution: Resolution,
 ) -> Result<(Vec<Evidence>, Vec<String>)> {
     let mut evidence = Vec::new();
@@ -329,7 +319,7 @@ const STAMP_HOLE_CLEARANCE_MM: f64 = 1.0;
 /// touches it still counts: the outline check treats touching as contact,
 /// and this filter must not decide otherwise.
 fn edge_plating_evidence(
-    imported: &ImportedDesign,
+    imported: &Design,
     substrate: &ContourSet,
     inward_mm: f64,
     resolution: Resolution,
@@ -381,6 +371,10 @@ fn edge_plating_evidence(
 // including nested shapes without diagnostics. Check source evidence first:
 // a surviving sibling must not make an incomplete courtyard appear complete.
 fn validate_courtyard_references(ipc: &Ipc2581) -> Result<()> {
+    let layout = crate::geometry::extract_layout(ipc)?;
+    let (_, board) = layout_steps_by_kind(&layout, LayoutStepKind::Board)
+        .next()
+        .context("IPC-2581 primary step has no board definition")?;
     let cad = &ipc
         .ecad()
         .context("IPC-2581 file has no ECAD section")?
@@ -388,6 +382,7 @@ fn validate_courtyard_references(ipc: &Ipc2581) -> Result<()> {
     let mut features = cad
         .steps
         .iter()
+        .filter(|step| step.name == board.source_step_ref)
         .flat_map(|step| &step.layer_features)
         .filter(|features| {
             cad.layers.iter().any(|layer| {

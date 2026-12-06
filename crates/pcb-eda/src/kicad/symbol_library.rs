@@ -2,15 +2,15 @@ use crate::Symbol;
 use anyhow::{Result, anyhow};
 use pcb_sexpr::kicad::symbol::property_name_value;
 use pcb_sexpr::{Sexpr, SexprKind, parse};
-use regex::Regex;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use tracing::{instrument, warn};
 
 use super::symbol::{KicadSymbol, description_from_properties, parse_symbol};
+use super::symbol_check::SymbolIssue;
 
 /// Location of a symbol in the source file
 #[derive(Debug, Clone)]
@@ -32,9 +32,8 @@ pub struct KicadSymbolLibrary {
     symbol_locations: BTreeMap<String, SymbolLocation>,
     /// Cache of already-parsed and resolved symbols
     resolved_cache: RwLock<HashMap<String, Arc<KicadSymbol>>>,
-    /// Symbol definitions as written, before `extends` resolution. Spans are
-    /// relative to the start of the definition.
-    definition_cache: RwLock<HashMap<String, Arc<Sexpr>>>,
+    /// What KiCad refuses to load in the library, checked once.
+    pub(super) unloadable: OnceLock<Vec<SymbolIssue>>,
     /// The `(version ...)` stamp from the library header, if declared.
     format_version: Option<i32>,
 }
@@ -77,7 +76,7 @@ impl KicadSymbolLibrary {
             sources,
             symbol_locations,
             resolved_cache: RwLock::new(HashMap::new()),
-            definition_cache: RwLock::new(HashMap::new()),
+            unloadable: OnceLock::new(),
             format_version,
         })
     }
@@ -112,29 +111,30 @@ impl KicadSymbolLibrary {
     }
 
     /// Symbol `name` as written: its source index, its byte offset in that
-    /// source, and its parse, which symbol loading and checking share.
+    /// source, and a fresh parse, whose spans are relative to that offset.
+    /// Only what loading resolves is cached, so checking every symbol of the
+    /// library leaves none of them parsed.
     pub(super) fn definition(&self, name: &str) -> Result<Option<(usize, usize, Arc<Sexpr>)>> {
         let Some(location) = self.symbol_locations.get(name) else {
             return Ok(None);
         };
-        let at = |node| Some((location.source_idx, location.range.start, node));
-        let cached = self
-            .definition_cache
-            .read()
-            .map_err(|e| anyhow!("Cache read lock poisoned: {}", e))?
-            .get(name)
-            .cloned();
-        if let Some(node) = cached {
-            return Ok(at(node));
+        if let Ok(cache) = self.resolved_cache.read()
+            && let Some(cached) = cache.get(name)
+            && cached.extends().is_none()
+            && let Some(raw) = &cached.raw_sexp
+        {
+            return Ok(Some((
+                location.source_idx,
+                location.range.start,
+                Arc::clone(raw),
+            )));
         }
-        let node = Arc::new(parse(
-            &self.sources[location.source_idx][location.range.clone()],
-        )?);
-        self.definition_cache
-            .write()
-            .map_err(|e| anyhow!("Cache write lock poisoned: {}", e))?
-            .insert(name.to_string(), Arc::clone(&node));
-        Ok(at(node))
+        let text = &self.sources[location.source_idx][location.range.clone()];
+        Ok(Some((
+            location.source_idx,
+            location.range.start,
+            Arc::new(parse(text)?),
+        )))
     }
 
     /// Check if a symbol exists in this library
@@ -182,7 +182,7 @@ impl KicadSymbolLibrary {
         let Some((_, _, definition)) = self.definition(name)? else {
             return Ok(None);
         };
-        let base_symbol = parse_symbol(&definition)?;
+        let base_symbol = parse_symbol(definition)?;
 
         // Check for circular extends
         if chain.contains(name) {
@@ -399,10 +399,6 @@ fn push_child_item(items: &mut Vec<(String, Sexpr)>, key: String, item: Sexpr) {
     }
 }
 
-/// `(symbol` as a keyword: followed by whitespace, or by `)` when it has no name.
-static SYMBOL_REGEX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\(symbol[\s)]").expect("Invalid regex"));
-
 /// The files of a library: the file itself, or the sorted `.kicad_sym` files
 /// of a split `.kicad_symdir` directory.
 pub fn library_paths(path: &Path) -> Result<Vec<PathBuf>> {
@@ -423,116 +419,47 @@ pub fn library_paths(path: &Path) -> Result<Vec<PathBuf>> {
 /// Scan content for symbol locations without parsing S-expressions.
 ///
 /// Returns a map from symbol name to its byte range.
-/// Uses containment-based filtering: symbols whose range is fully contained
-/// within another symbol's range are considered sub-symbols and excluded.
 #[instrument(name = "scan_symbols", skip(content), fields(content_len = content.len()))]
 fn scan_symbol_locations(
     content: &str,
     source_idx: usize,
 ) -> Result<BTreeMap<String, SymbolLocation>> {
     let bytes = content.as_bytes();
-
     let mut locations = BTreeMap::new();
-    let mut current_top_end = 0;
-    // KiCad reads nothing after the root list.
-    let root_end = content.find('(').map_or(0, |root| {
-        find_matching_paren(bytes, root).unwrap_or(bytes.len())
-    });
 
-    for mat in SYMBOL_REGEX.find_iter(&content[..root_end]) {
-        let symbol_start = mat.start();
-        if symbol_start < current_top_end {
+    for range in pcb_sexpr::scan::children(content) {
+        if pcb_sexpr::scan::head(content, range.start) != "symbol" {
             continue;
         }
-
-        // Skip the whitespace between the keyword and the name
-        let mut name_start = mat.end() - 1;
-        while name_start < bytes.len() && bytes[name_start].is_ascii_whitespace() {
+        let mut name_start = range.start + "(symbol".len();
+        while name_start < range.end && bytes[name_start].is_ascii_whitespace() {
             name_start += 1;
         }
-
-        if name_start >= bytes.len() {
+        if name_start >= range.end {
             continue;
         }
-
-        // Parse the symbol name (either quoted "Name" or unquoted Name)
-        let (name, _name_end) = if bytes.get(name_start) == Some(&b'"') {
-            // Quoted name
+        let name = if bytes[name_start] == b'"' {
             let start = name_start + 1;
             let mut end = start;
-            while end < bytes.len() && bytes[end] != b'"' {
-                if bytes[end] == b'\\' && end + 1 < bytes.len() {
-                    end += 2; // Skip escaped char
+            while end < range.end && bytes[end] != b'"' {
+                end += if bytes[end] == b'\\' && end + 1 < range.end {
+                    2
                 } else {
-                    end += 1;
-                }
+                    1
+                };
             }
-            let name = String::from_utf8_lossy(&bytes[start..end]).to_string();
-            (name, end + 1)
+            content[start..end].to_string()
         } else {
-            // Unquoted name
-            let start = name_start;
-            let mut end = start;
-            while end < bytes.len() && !bytes[end].is_ascii_whitespace() && bytes[end] != b')' {
+            let mut end = name_start;
+            while end < range.end && !bytes[end].is_ascii_whitespace() && bytes[end] != b')' {
                 end += 1;
             }
-            let name = String::from_utf8_lossy(&bytes[start..end]).to_string();
-            (name, end)
+            content[name_start..end].to_string()
         };
-
-        // Find the end of this symbol by counting parentheses
-        let symbol_end = match find_matching_paren(bytes, symbol_start) {
-            Ok(end) => end,
-            Err(_) => continue, // Skip malformed symbols
-        };
-
-        current_top_end = symbol_end;
-        locations.insert(
-            name,
-            SymbolLocation {
-                source_idx,
-                range: symbol_start..symbol_end,
-            },
-        );
+        locations.insert(name, SymbolLocation { source_idx, range });
     }
 
     Ok(locations)
-}
-
-/// Find the matching closing paren for the opening paren at `start`
-fn find_matching_paren(bytes: &[u8], start: usize) -> Result<usize> {
-    let mut depth = 0;
-    let mut pos = start;
-    let mut in_string = false;
-
-    while pos < bytes.len() {
-        let b = bytes[pos];
-
-        if in_string {
-            if b == b'\\' && pos + 1 < bytes.len() {
-                pos += 2; // Skip escaped char
-                continue;
-            }
-            if b == b'"' {
-                in_string = false;
-            }
-        } else {
-            match b {
-                b'"' => in_string = true,
-                b'(' => depth += 1,
-                b')' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Ok(pos + 1);
-                    }
-                }
-                _ => {}
-            }
-        }
-        pos += 1;
-    }
-
-    Err(anyhow!("Unmatched parenthesis at position {}", start))
 }
 
 /// Merge parent and child symbols (child overrides parent)
@@ -600,7 +527,7 @@ fn merge_symbols(parent: &KicadSymbol, child: &KicadSymbol) -> KicadSymbol {
 
     // Merge raw S-expressions if both have them
     if let (Some(parent_sexp), Some(child_sexp)) = (&parent.raw_sexp, &child.raw_sexp) {
-        merged.raw_sexp = Some(merge_symbol_sexprs(parent_sexp, child_sexp));
+        merged.raw_sexp = Some(Arc::new(merge_symbol_sexprs(parent_sexp, child_sexp)));
     } else if child.raw_sexp.is_some() {
         merged.raw_sexp = child.raw_sexp.clone();
     }
@@ -613,7 +540,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn definitions_keep_symbol_relative_spans_and_are_shared() {
+    fn definitions_keep_symbol_relative_spans() {
         let source = r#"(kicad_symbol_lib (version 20241209)
             (symbol "Base" (property "Value" "(symbol not-a-definition)"))
             (symbol "Child" (extends "Base")))"#;
@@ -628,10 +555,6 @@ mod tests {
             &source[offset + parent.span.start..offset + parent.span.end],
             "\"Base\""
         );
-        assert!(Arc::ptr_eq(
-            &definition,
-            &library.definition("Child").unwrap().unwrap().2
-        ));
         let child = library.get_symbol_lazy("Child").unwrap().unwrap();
         assert_eq!(
             child.metadata().primary.value.as_deref(),

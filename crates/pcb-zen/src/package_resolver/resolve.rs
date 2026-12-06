@@ -34,26 +34,25 @@ enum PackageNode {
 
 pub fn target_package_urls_for_path(workspace: &WorkspaceInfo, path: &Path) -> Result<Vec<String>> {
     let path = path.canonicalize()?;
-    // The stdlib is linked into the workspace tree but is never a
-    // workspace package; resolve it as the stdlib root.
     if path.starts_with(canonicalize(&workspace.workspace_stdlib_dir())) {
         return Ok(vec![STDLIB_MODULE_PATH.to_string()]);
     }
-
     if workspace.packages.is_empty() {
         return Ok(vec![STANDALONE_PACKAGE_URL.to_string()]);
     }
-
     if path.is_file() {
         return package_url_for_zen(workspace, &path).map(|url| vec![url]);
     }
-
     if path == workspace.root.canonicalize()? {
         return Ok(workspace.packages.keys().cloned().collect());
     }
-
-    if let Some(package_url) = package_url_for_package_dir(workspace, &path) {
-        return Ok(vec![package_url]);
+    if let Some(url) = workspace
+        .packages
+        .iter()
+        .find(|(url, pkg)| workspace_package_dir(workspace, url, pkg) == path)
+        .map(|(url, _)| url.clone())
+    {
+        return Ok(vec![url]);
     }
 
     let mut package_urls = BTreeSet::new();
@@ -71,10 +70,14 @@ pub fn build_frozen_resolution_maps(
     let mut builder = FrozenResolutionBuilder::new(workspace, offline)?;
     let mut resolutions = FrozenResolutionSet::new();
     for package_url in package_urls {
-        // The stdlib has no manifest to hydrate; its resolution is the
-        // stdlib package alone.
         let resolution = if is_stdlib_module_path(&package_url) {
-            stdlib_resolution_map(workspace)
+            FrozenResolutionMap {
+                selected_remote: BTreeMap::new(),
+                packages: BTreeMap::from([(
+                    canonicalize(&workspace.workspace_stdlib_dir()),
+                    stdlib_frozen_package(),
+                )]),
+            }
         } else {
             builder
                 .build(&package_url)
@@ -93,52 +96,27 @@ fn stdlib_frozen_package() -> FrozenPackage {
     }
 }
 
-fn stdlib_resolution_map(workspace: &WorkspaceInfo) -> FrozenResolutionMap {
-    FrozenResolutionMap {
-        selected_remote: BTreeMap::new(),
-        packages: BTreeMap::from([(
-            canonicalize(&workspace.workspace_stdlib_dir()),
-            stdlib_frozen_package(),
-        )]),
-    }
-}
-
 pub fn resolve_workspace_dependencies(
-    workspace_info: WorkspaceInfo,
+    mut workspace_info: WorkspaceInfo,
     path: &Path,
     offline: bool,
 ) -> Result<ResolutionResult> {
     let package_urls = target_package_urls_for_path(&workspace_info, path)?;
-    if package_urls.is_empty() {
-        bail!(
-            "No workspace package target found for {}; run this command from a package or workspace",
-            path.display()
-        );
-    }
-    resolve_frozen(workspace_info, package_urls, offline)
-}
-
-fn resolve_frozen(
-    mut workspace_info: WorkspaceInfo,
-    package_urls: Vec<String>,
-    offline: bool,
-) -> Result<ResolutionResult> {
+    anyhow::ensure!(
+        !package_urls.is_empty(),
+        "No workspace package target found for {}; run this command from a package or workspace",
+        path.display()
+    );
     crate::cache_index::ensure_workspace_stdlib_symlink(&workspace_info.root)?;
-
     let resolution_set = build_frozen_resolution_maps(&workspace_info, package_urls, offline)?;
-    // Package roots are canonical, so the cache prefix that maps them back
-    // into the workspace must be too. The cache exists by now.
     workspace_info.cache_dir = canonicalize(&workspace_info.cache_dir);
-    // The root table lists every workspace package. Build it once: a table per
-    // map makes resolving a whole workspace quadratic.
     let package_roots = build_package_roots(
         &workspace_info,
         resolution_set
             .values()
-            .flat_map(|resolution| resolution.packages.values())
-            .map(|package| &package.deps),
+            .flat_map(|r| r.packages.values())
+            .map(|p| &p.deps),
     );
-
     let mut symbol_parts = HashMap::new();
     for resolution in resolution_set.values() {
         symbol_parts.extend(crate::resolve::build_frozen_symbol_parts(
@@ -146,7 +124,6 @@ fn resolve_frozen(
             resolution,
         )?);
     }
-
     Ok(ResolutionResult::frozen(
         workspace_info,
         resolution_set,
@@ -158,20 +135,18 @@ fn collect_workspace_zen_files(
     path: &Path,
     workspace_info: &WorkspaceInfo,
 ) -> Result<Vec<PathBuf>> {
-    let mut builder = WalkBuilder::new(path);
-    builder
+    let mut zen_files = Vec::new();
+    for entry in WalkBuilder::new(path)
         .hidden(true)
         .git_ignore(true)
         .git_exclude(true)
         .git_global(true)
-        .filter_entry(crate::ast_utils::skip_vendor);
-
-    let mut zen_files = Vec::new();
-    for result in builder.build() {
-        let entry = result?;
-        let path = entry.path();
-        if path.is_file() && file_extensions::is_starlark_file(path.extension()) {
-            zen_files.push(path.to_path_buf());
+        .filter_entry(crate::ast_utils::skip_vendor)
+        .build()
+    {
+        let p = entry?.into_path();
+        if p.is_file() && file_extensions::is_starlark_file(p.extension()) {
+            zen_files.push(p);
         }
     }
     if !workspace_info.packages.is_empty() {
@@ -182,15 +157,15 @@ fn collect_workspace_zen_files(
                 .any(|pkg| p.starts_with(pkg.dir(&workspace_info.root)))
         });
     }
-    if zen_files.is_empty() {
-        bail!("No .zen source files found in {}", path.display());
-    }
+    anyhow::ensure!(
+        !zen_files.is_empty(),
+        "No .zen source files found in {}",
+        path.display()
+    );
     zen_files.sort();
     Ok(zen_files)
 }
 
-/// Builds resolution maps keyed by canonical package roots, the form evaluation
-/// looks files up by.
 struct FrozenResolutionBuilder<'a> {
     workspace: &'a WorkspaceInfo,
     offline: bool,
@@ -219,47 +194,34 @@ impl<'a> FrozenResolutionBuilder<'a> {
 
     fn build(&mut self, package_url: &str) -> Result<FrozenResolutionMap> {
         self.selected_remote = selected_remote_from_hydrated_manifest(self.workspace, package_url)
-            .with_context(|| format!("while reading resolved closure for {}", package_url))?;
+            .with_context(|| format!("while reading resolved closure for {package_url}"))?;
 
-        self.materialize_selected_remote()?;
+        let pending: BTreeMap<_, _> = self
+            .selected_remote
+            .iter()
+            .filter(|&(id, v)| !self.materialized_remote.contains(&(id.clone(), v.clone())))
+            .map(|(id, v)| (id.clone(), v.clone()))
+            .collect();
+        if !pending.is_empty() {
+            materialize_selected(self.workspace, pending.iter(), self.offline)?;
+            self.materialized_remote.extend(pending);
+        }
+
         self.packages.clear();
-
         let mut queue = VecDeque::from([PackageNode::Workspace(package_url.to_string())]);
         let mut seen = BTreeSet::new();
         while let Some(node) = queue.pop_front() {
-            if !seen.insert(node.clone()) {
-                continue;
+            if seen.insert(node.clone()) {
+                self.resolve_package_node(node, &mut queue)?;
             }
-            self.resolve_package_node(node, &mut queue)?;
         }
         self.packages
             .insert(self.stdlib_root.clone(), stdlib_frozen_package());
 
         Ok(FrozenResolutionMap {
-            selected_remote: self.selected_remote.clone().into_iter().collect(),
+            selected_remote: self.selected_remote.clone(),
             packages: std::mem::take(&mut self.packages),
         })
-    }
-
-    fn materialize_selected_remote(&mut self) -> Result<()> {
-        let pending: BTreeMap<_, _> = self
-            .selected_remote
-            .iter()
-            .filter(|(dep_id, version)| {
-                !self
-                    .materialized_remote
-                    .contains(&((*dep_id).clone(), (*version).clone()))
-            })
-            .map(|(dep_id, version)| (dep_id.clone(), version.clone()))
-            .collect();
-
-        if pending.is_empty() {
-            return Ok(());
-        }
-
-        materialize_selected(self.workspace, pending.iter(), self.offline)?;
-        self.materialized_remote.extend(pending);
-        Ok(())
     }
 
     fn resolve_package_node(
@@ -282,7 +244,7 @@ impl<'a> FrozenResolutionBuilder<'a> {
                 let manifest = self
                     .manifest_loader
                     .load(self.workspace, &dep_id.path, &version)
-                    .with_context(|| format!("Failed to load {}@{}", dep_id.path, version))?;
+                    .with_context(|| format!("Failed to load {}@{version}", dep_id.path))?;
                 (
                     FrozenPackageIdentity::Remote { dep_id, version },
                     package_root,
@@ -311,33 +273,35 @@ impl<'a> FrozenResolutionBuilder<'a> {
         queue: &mut VecDeque<PackageNode>,
     ) -> Result<BTreeMap<String, PathBuf>> {
         let mut resolved = BTreeMap::new();
-
         for (dep_url, spec) in direct_deps {
             if is_stdlib_module_path(dep_url) {
                 continue;
             }
-
-            if let Some(path) = local_path_dependency_root(package_root, spec) {
-                resolved.insert(dep_url.clone(), canonicalize(&path));
+            if let DependencySpec::Detailed(d) = spec
+                && let Some(path) = &d.path
+            {
+                resolved.insert(dep_url.clone(), canonicalize(&package_root.join(path)));
                 continue;
             }
-
             if let Some(workspace_root) = self.workspace_dep_root(dep_url) {
                 resolved.insert(dep_url.clone(), workspace_root);
                 queue.push_back(PackageNode::Workspace(dep_url.clone()));
                 continue;
             }
-
-            let requested_version = exact_manifest_version(dep_url, spec)?;
-            let dep_id = ResolvedDepId::for_version(dep_url.clone(), &requested_version);
-            let selected_version = self.selected_remote.get(&dep_id).cloned().ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Resolved closure is missing {}@{} required by {}",
-                    dep_id.path,
-                    dep_id.lane,
-                    package_root.display()
-                )
-            })?;
+            let requested = exact_manifest_version(dep_url, spec)?;
+            let dep_id = ResolvedDepId::for_version(dep_url.clone(), &requested);
+            let selected_version =
+                self.selected_remote
+                    .get(&dep_id)
+                    .cloned()
+                    .with_context(|| {
+                        format!(
+                            "Resolved closure is missing {}@{} required by {}",
+                            dep_id.path,
+                            dep_id.lane,
+                            package_root.display()
+                        )
+                    })?;
             let dep_root = self.remote_package_root(&dep_id.path, &selected_version)?;
             resolved.insert(dep_url.clone(), dep_root);
             queue.push_back(PackageNode::Remote {
@@ -345,30 +309,28 @@ impl<'a> FrozenResolutionBuilder<'a> {
                 version: selected_version,
             });
         }
-
         Ok(resolved)
     }
 
     fn workspace_manifest(&self, package_url: &str) -> Result<(PathBuf, PcbToml)> {
         if self.workspace.packages.is_empty() && package_url == STANDALONE_PACKAGE_URL {
-            let config = self.workspace.config.clone().unwrap_or_default();
-            return Ok((self.workspace.root.clone(), config));
+            return Ok((
+                self.workspace.root.clone(),
+                self.workspace.config.clone().unwrap_or_default(),
+            ));
         }
-
         if let Some(pkg) = self.workspace.packages.get(package_url) {
             return Ok((
                 workspace_package_dir(self.workspace, package_url, pkg),
                 pkg.config.clone(),
             ));
         }
-
         if self.workspace.workspace_base_url().as_deref() == Some(package_url)
             && let Some(config) = self.workspace.config.clone()
         {
             return Ok((self.workspace.root.clone(), config));
         }
-
-        bail!("Unknown workspace package {}", package_url)
+        bail!("Unknown workspace package {package_url}")
     }
 
     fn workspace_dep_root(&self, dep_url: &str) -> Option<PathBuf> {
@@ -384,7 +346,6 @@ impl<'a> FrozenResolutionBuilder<'a> {
         if let Some(root) = self.remote_roots.get(&key) {
             return Ok(root.clone());
         }
-
         let vendor_root =
             package_version_root(self.workspace.root.join("vendor"), module_path, version);
         let root = if vendor_root.exists() {
@@ -395,16 +356,13 @@ impl<'a> FrozenResolutionBuilder<'a> {
             if !cache_root.join("pcb.toml").exists() {
                 if self.offline {
                     bail!(
-                        "{}@{} is not cached. Run `pcb build` once online to fetch it.",
-                        module_path,
-                        version
+                        "{module_path}@{version} is not cached. Run `pcb build` once online to fetch it."
                     );
                 }
                 ensure_package_manifest_in_cache(module_path, version)?;
             }
             cache_root
         };
-        // The workspace cache is a symlink into the global one.
         let root = canonicalize(&root);
         self.remote_roots.insert(key, root.clone());
         Ok(root)
@@ -418,36 +376,17 @@ fn canonicalize(path: &Path) -> PathBuf {
 fn package_url_for_zen(workspace: &WorkspaceInfo, path: &Path) -> Result<String> {
     workspace
         .package_url_for_zen(path)
-        .ok_or_else(|| anyhow::anyhow!("No workspace package contains {}", path.display()))
+        .with_context(|| format!("No workspace package contains {}", path.display()))
 }
 
-/// Canonical directory of a workspace package. Discovery walks real directories
-/// down from the canonical workspace root, so only a fork patched in by path
-/// can sit behind `..` or a symlink.
 fn workspace_package_dir(workspace: &WorkspaceInfo, url: &str, pkg: &WorkspacePackage) -> PathBuf {
     let dir = pkg.dir(&workspace.root);
     let patched_in = workspace
         .config
         .as_ref()
-        .and_then(|config| config.patch.get(url))
-        .is_some_and(|patch| patch.path.is_some());
+        .and_then(|c| c.patch.get(url))
+        .is_some_and(|p| p.path.is_some());
     if patched_in { canonicalize(&dir) } else { dir }
-}
-
-/// The package whose directory is the canonical `path`.
-fn package_url_for_package_dir(workspace: &WorkspaceInfo, path: &Path) -> Option<String> {
-    workspace
-        .packages
-        .iter()
-        .find(|(url, pkg)| workspace_package_dir(workspace, url, pkg) == path)
-        .map(|(url, _)| url.clone())
-}
-
-fn local_path_dependency_root(package_root: &Path, spec: &DependencySpec) -> Option<PathBuf> {
-    let DependencySpec::Detailed(detail) = spec else {
-        return None;
-    };
-    detail.path.as_ref().map(|path| package_root.join(path))
 }
 
 #[cfg(test)]

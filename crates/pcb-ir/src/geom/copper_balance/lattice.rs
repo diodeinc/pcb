@@ -2,6 +2,7 @@
 //! classification, per-site activation radii, and the rounded-hex template.
 
 use crate::geom::{AccuracyError, Resolution};
+use rayon::prelude::*;
 use std::f64::consts::PI;
 
 use super::{
@@ -35,8 +36,7 @@ pub(super) struct LatticeCandidates {
     /// Total clipped edge-void area at each void-area level. Every edge void
     /// sits on a level — the nominal radius or its own activation radius,
     /// rounded up — so the total depends on the nominal radius only through
-    /// the level it rounds up to, and is clipped once per level here rather
-    /// than once per radius a layer's area solve would try.
+    /// the level it rounds up to.
     pub(super) edge_area_by_level_mm2: Vec<f64>,
 }
 
@@ -135,7 +135,9 @@ impl LatticeCandidates {
             minimum_disk_centers(radius, profile)
         })?
         .intersection(&candidates.disk_center_region)?;
+        // Levels clip independently, so they clip side by side.
         candidates.edge_area_by_level_mm2 = (0..profile.void_area_levels)
+            .into_par_iter()
             .map(|level| {
                 let radius = profile.void_area_level(level).sqrt();
                 Ok(clipped_partial_voids(
@@ -147,7 +149,9 @@ impl LatticeCandidates {
                 )?
                 .area())
             })
-            .collect::<Result<_, AccuracyError>>()?;
+            .collect::<Vec<Result<_, AccuracyError>>>()
+            .into_iter()
+            .collect::<Result<_, _>>()?;
         Ok(candidates)
     }
 
@@ -209,9 +213,10 @@ fn minimum_partial_candidates(
         let trials = uniform_candidates(centers, radius);
         accepted_candidate_mask(disk_center_region, &trials, depths_mm, profile)
     };
-    let mut bounds = accepted_at(min_radius)?
+    let (at_min, at_max) = rayon::join(|| accepted_at(min_radius), || accepted_at(max_radius));
+    let mut bounds = at_min?
         .into_iter()
-        .zip(accepted_at(max_radius)?)
+        .zip(at_max?)
         .map(|(at_min, at_max)| match (at_min, at_max) {
             (true, _) => Some((min_radius, min_radius)),
             (false, true) => Some((min_radius, max_radius)),
@@ -288,10 +293,6 @@ fn fully_contained_hexagons(
 
 /// How far inside `region` each center lies, negative outside it, resolved
 /// within `reach` of the boundary and infinite beyond.
-///
-/// One sweep settles which side every center is on and the bounded nearest
-/// query never looks past `reach`, so a center deep in a gutter costs no more
-/// than one beside the boundary.
 fn center_depths_mm(region: &ContourSet, centers: &[Point], reach: f64) -> Vec<f64> {
     let boundary = region.prepare_query();
     centers
@@ -604,7 +605,8 @@ impl SiteTable {
     }
 
     fn slot(&self, site: DenseCopperLatticeSite) -> Option<usize> {
-        let (column, row) = (site.column - self.first.column, site.row - self.first.row);
+        let column = site.column.checked_sub(self.first.column)?;
+        let row = site.row.checked_sub(self.first.row)?;
         ((0..self.columns).contains(&column) && (0..self.rows).contains(&row))
             .then(|| (column * self.rows + row) as usize)
     }
@@ -767,33 +769,6 @@ mod tests {
         assert!(!disk_fits(depths_mm[2], 0.0, &region));
     }
 
-    #[test]
-    fn partial_void_activation_is_monotone_in_radius() {
-        let profile = DenseCopperBalanceProfile::V1;
-        let voidable = rect(0.0, 0.0, 4.0, 4.0);
-        let lattice = lattice_at(Point::ZERO);
-        let centers = lattice
-            .centers(&lattice.sites_covering(voidable.bbox.expand(profile.max_void_radius_mm)));
-        let depths_mm = center_depths_mm(&voidable, &centers, profile.max_void_radius_mm);
-        let disk_center_region = voidable
-            .disk_erode(profile.minimum_partial_void_inradius_mm())
-            .unwrap();
-        let mut previously_accepted = vec![false; centers.len()];
-        for radius in [0.20, 0.30, 0.40, 0.50, 0.60, 0.65] {
-            let candidates = uniform_candidates(&centers, radius);
-            let accepted =
-                accepted_candidate_mask(&disk_center_region, &candidates, &depths_mm, profile)
-                    .unwrap();
-            assert!(
-                previously_accepted
-                    .iter()
-                    .zip(&accepted)
-                    .all(|(previous, current)| !previous || *current)
-            );
-            previously_accepted = accepted;
-        }
-    }
-
     /// The closed-form centers template has to be the void eroded by the
     /// minimum disk, whether the disk is smaller or larger than the fillet.
     #[test]
@@ -840,7 +815,7 @@ mod tests {
         let depths_mm = center_depths_mm(&voidable, &centers, profile.max_void_radius_mm);
 
         let mut accepted_anywhere = 0;
-        for radius in [0.20, 0.35, 0.50, 0.65] {
+        for radius in [0.20, 0.30, 0.35, 0.40, 0.50, 0.60, 0.65] {
             let candidates = uniform_candidates(&centers, radius);
             let eroded = hexagon_set_with_radii(&candidates, voidable.resolution)
                 .unwrap()

@@ -1,54 +1,67 @@
 #![allow(clippy::needless_lifetimes)]
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fmt, fs,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock, Weak},
+};
 
-use tracing::instrument;
-
-use crate::lang::component::FrozenComponentValue;
-use crate::lang::electrical_check::FrozenElectricalCheck;
-use crate::lang::r#enum::{EnumType, EnumValue};
-use crate::lang::io_direction::IoDirection;
-use crate::lang::test_bench::FrozenTestBenchValue;
-use crate::lang::type_conversion::try_implicit_type_conversion;
 use allocative::Allocative;
+use anyhow::anyhow;
 use pcb_sch::physical::PhysicalValueType;
+use regex::Regex;
 use serde::Serialize;
-use starlark::environment::FrozenModule;
-use starlark::values::typing::{TypeCompiled, TypeType};
-use starlark::values::{Heap, UnpackValue, ValueLifetimeless};
 use starlark::{
     any::ProvidesStaticType,
+    codemap::{CodeMap, Pos, ResolvedSpan, Span},
     collections::SmallMap,
-    environment::GlobalsBuilder,
-    eval::{Arguments, Evaluator},
-    starlark_complex_value, starlark_complex_values, starlark_module, starlark_simple_value,
+    environment::{FrozenModule, GlobalsBuilder, MethodsBuilder},
+    errors::{EvalMessage, EvalSeverity},
+    eval::{Arguments, CallStack, Evaluator},
+    starlark_complex_value, starlark_module, starlark_simple_value,
     values::{
-        Coerce, Freeze, FrozenValue, NoSerialize, StarlarkValue, Trace, Value, ValueLike,
-        float::StarlarkFloat, list::ListRef, starlark_value, tuple::TupleRef,
+        Freeze, Heap, NoSerialize, StarlarkValue, Trace, UnpackValue, Value, ValueTyped,
+        dict::{AllocDict, StarlarkDict},
+        float::StarlarkFloat,
+        list::{AllocList, StarlarkList},
+        starlark_value,
+        tuple::StarlarkTuple,
+        typing::{TypeCompiled, TypeType},
+    },
+};
+use thiserror::Error;
+
+use crate::{
+    Diagnostic,
+    graph::{CircuitGraph, PortPath, starlark::ModuleGraphValue},
+    lang::{
+        component::{ComponentValue, FrozenComponentValue},
+        context::PendingChild,
+        context::PendingChildInfo,
+        electrical_check::ElectricalCheck,
+        r#enum::{EnumType, EnumValue},
+        eval::{EvalCaches, EvalContext, EvalContextConfig, frozen_context},
+        evaluator_ext::EvaluatorExt,
+        interface::{InstancePrefix, InterfaceFactory, InterfaceValue, instantiate_interface},
+        io_direction::IoDirection,
+        net::{
+            NetId, NetType, NetValue, generate_net_id, instantiate_generated_net,
+            net_kind_requires_name, net_matches_type_name, net_type_name_from_value,
+        },
+        param_decl::invoke_config,
+        test_bench::TestBenchValue,
+        type_conversion::try_implicit_type_conversion,
+        validation::validate_identifier_name,
     },
 };
 
-use crate::graph::starlark::ModuleGraphValueGen;
-use crate::lang::context::{ContextValue, PendingChild};
-use crate::lang::evaluator_ext::EvaluatorExt;
-use crate::lang::interface::{
-    FrozenInterfaceFactory, FrozenInterfaceValue, InterfaceFactory, InterfaceValue,
-};
-use crate::lang::param_decl::invoke_config;
-use crate::lang::validation::validate_identifier_name;
-use regex::Regex;
-use starlark::codemap::{CodeMap, Pos, ResolvedSpan, Span};
-use starlark::values::dict::{AllocDict, DictRef};
-use std::fs;
-
-/// Helper macro for frozen module downcasting to reduce repetition
 #[macro_export]
 macro_rules! downcast_frozen_module {
     ($module:expr) => {
         $module
             .to_value()
-            .downcast_ref::<FrozenModuleValue>()
+            .downcast_ref::<$crate::lang::module::ModuleValue<'_>>()
             .ok_or_else(|| {
                 starlark::Error::new_other(anyhow::anyhow!(
                     "Module methods only work on frozen modules"
@@ -57,18 +70,13 @@ macro_rules! downcast_frozen_module {
     };
 }
 
-use super::net::{
-    FrozenNetType, FrozenNetValue, NetId, NetType, NetValue, generate_net_id,
-    net_kind_requires_name, net_matches_type_name, net_type_name_from_value,
-};
-use crate::lang::context::FrozenContextValue;
-use starlark::errors::EvalMessage;
+fn err(msg: impl fmt::Display) -> starlark::Error {
+    starlark::Error::new_other(anyhow!("{msg}"))
+}
 
-/// Info about a net introduced by this module
 #[derive(Clone, Debug, Trace, Allocative, Freeze)]
 pub struct IntroducedNet {
     pub name: IntroducedNetName,
-    /// Starlark net kind introduced by this module.
     pub kind: String,
 }
 
@@ -82,24 +90,22 @@ pub enum IntroducedNetName {
 impl IntroducedNetName {
     pub fn as_str(&self) -> &str {
         match self {
-            IntroducedNetName::Named(name) | IntroducedNetName::PendingInference(name) => name,
-            IntroducedNetName::Unnamed => "",
+            Self::Named(n) | Self::PendingInference(n) => n,
+            Self::Unnamed => "",
         }
     }
-
     pub fn is_pending_inference(&self) -> bool {
-        matches!(self, IntroducedNetName::PendingInference(_))
+        matches!(self, Self::PendingInference(_))
     }
-
     pub fn named(&self) -> Option<&str> {
         match self {
-            IntroducedNetName::Named(name) => Some(name),
-            IntroducedNetName::PendingInference(_) | IntroducedNetName::Unnamed => None,
+            Self::Named(n) => Some(n),
+            _ => None,
         }
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Hash, Allocative, Freeze, Serialize)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Allocative, Freeze, Serialize)]
 pub struct ModulePath {
     pub segments: Vec<String>,
 }
@@ -109,61 +115,42 @@ impl ModulePath {
         self.segments
             .last()
             .cloned()
-            .unwrap_or("<root>".to_string())
+            .unwrap_or_else(|| "<root>".to_string())
     }
-
     pub fn root() -> Self {
-        ModulePath { segments: vec![] }
+        Self { segments: vec![] }
     }
-
     pub fn is_root(&self) -> bool {
         self.segments.is_empty()
     }
-
     pub fn push<S: Into<String>>(&mut self, segment: S) {
         self.segments.push(segment.into());
     }
-
     pub fn parent(&self) -> Option<ModulePath> {
-        if self.segments.is_empty() {
-            None
-        } else {
-            Some(ModulePath {
-                segments: self.segments[..self.segments.len() - 1].to_vec(),
-            })
-        }
+        (!self.segments.is_empty()).then(|| Self {
+            segments: self.segments[..self.segments.len() - 1].to_vec(),
+        })
     }
-
-    /// Check if this path starts with the given base path
     pub fn starts_with(&self, base: &ModulePath) -> bool {
         self.segments.starts_with(&base.segments)
     }
-
-    /// Strip the base path prefix, returning the relative path
     pub fn strip_prefix(&self, base: &ModulePath) -> Option<ModulePath> {
-        if self.starts_with(base) {
-            Some(ModulePath {
-                segments: self.segments[base.segments.len()..].to_vec(),
-            })
-        } else {
-            None
-        }
+        self.starts_with(base).then(|| Self {
+            segments: self.segments[base.segments.len()..].to_vec(),
+        })
     }
-
-    /// Convert to a relative string path (relative to base)
     pub fn to_rel_string(&self, base: &ModulePath) -> Option<String> {
         self.strip_prefix(base).map(|p| p.segments.join("."))
     }
 }
 
-impl std::fmt::Display for ModulePath {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for ModulePath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.segments.join("."))
     }
 }
-
-impl std::fmt::Debug for ModulePath {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for ModulePath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.segments.is_empty() {
             f.write_str("<root>")
         } else {
@@ -171,67 +158,44 @@ impl std::fmt::Debug for ModulePath {
         }
     }
 }
-
 impl From<&str> for ModulePath {
     fn from(s: &str) -> Self {
-        ModulePath {
-            segments: s.split('.').map(|s| s.to_string()).collect(),
+        Self {
+            segments: s.split('.').map(str::to_string).collect(),
         }
     }
 }
-
 impl From<String> for ModulePath {
     fn from(s: String) -> Self {
-        ModulePath::from(s.as_str())
+        Self::from(s.as_str())
     }
 }
 
-impl PartialOrd for ModulePath {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for ModulePath {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.segments.cmp(&other.segments)
-    }
-}
-
-/// Position data from pcb:sch comments  
-#[derive(Clone, Debug, ProvidesStaticType, NoSerialize, Allocative)]
+#[derive(Clone, Debug, ProvidesStaticType, NoSerialize, Allocative, Freeze)]
 pub struct Position {
+    #[freeze(identity)]
     pub x: f64,
+    #[freeze(identity)]
     pub y: f64,
+    #[freeze(identity)]
     pub rotation: f64,
     pub mirror: Option<String>,
 }
 
-impl std::fmt::Display for Position {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if let Some(mirror) = &self.mirror {
-            write!(
+impl fmt::Display for Position {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.mirror {
+            Some(m) => write!(
                 f,
-                "Position({:.1}, {:.1}, {:.0}, mirror={})",
-                self.x, self.y, self.rotation, mirror
-            )
-        } else {
-            write!(
+                "Position({:.1}, {:.1}, {:.0}, mirror={m})",
+                self.x, self.y, self.rotation
+            ),
+            None => write!(
                 f,
                 "Position({:.1}, {:.1}, {:.0})",
                 self.x, self.y, self.rotation
-            )
+            ),
         }
-    }
-}
-
-impl starlark::values::Freeze for Position {
-    type Frozen = Position;
-    fn freeze(
-        self,
-        _: &starlark::values::Freezer,
-    ) -> Result<Self::Frozen, starlark::values::FreezeError> {
-        Ok(self)
     }
 }
 
@@ -241,8 +205,36 @@ impl<'v> StarlarkValue<'v> for Position {}
 
 pub type PositionMap = SmallMap<String, Position>;
 
-/// Parse position data from pcb:sch comments in file content  
+#[derive(Default)]
+pub struct LazyPositions {
+    raw: Option<String>,
+    parsed: std::sync::OnceLock<PositionMap>,
+}
+
+impl LazyPositions {
+    pub fn from_source(content: &str) -> Self {
+        Self {
+            raw: content.contains("# pcb:sch").then(|| content.to_owned()),
+            parsed: std::sync::OnceLock::new(),
+        }
+    }
+
+    pub fn from_map(map: PositionMap) -> Self {
+        let parsed = std::sync::OnceLock::new();
+        let _ = parsed.set(map);
+        Self { raw: None, parsed }
+    }
+
+    pub fn get(&self) -> &PositionMap {
+        self.parsed
+            .get_or_init(|| self.raw.as_deref().map(parse_positions).unwrap_or_default())
+    }
+}
+
 pub fn parse_positions(content: &str) -> PositionMap {
+    if !content.contains("# pcb:sch") {
+        return PositionMap::new();
+    }
     pcb_sch::position::parse_position_comments(content)
         .0
         .into_iter()
@@ -253,14 +245,12 @@ pub fn parse_positions(content: &str) -> PositionMap {
                     x: v.x,
                     y: v.y,
                     rotation: v.rotation,
-                    mirror: v.mirror.map(|axis| axis.to_string()),
+                    mirror: v.mirror.map(|a| a.to_string()),
                 },
             )
         })
         .collect()
 }
-use std::sync::Arc;
-use thiserror::Error;
 
 #[derive(Debug, Error)]
 #[error("Input '{name}' is required but was not provided")]
@@ -274,79 +264,33 @@ impl From<MissingInputError> for starlark::Error {
     }
 }
 
-/// Metadata for a module parameter (from io() or config() calls)
 #[derive(Clone, Debug, Trace, Allocative, Freeze)]
-pub struct ParameterMetadataGen<V: ValueLifetimeless> {
-    /// Parameter name
+pub struct ParameterMetadata<'v> {
     pub name: String,
-    /// Type value (e.g., Net, str, int, etc.)
-    pub type_value: V,
-    /// Whether the parameter is optional
+    pub type_value: Value<'v>,
     pub optional: bool,
-    /// Default value if provided
-    pub default_value: Option<V>,
-    /// Finite set of allowed values if provided
-    pub allowed_values: Option<Vec<V>>,
-    /// Whether this is a config parameter (vs io parameter)
+    pub default_value: Option<Value<'v>>,
+    pub allowed_values: Option<Vec<Value<'v>>>,
     pub is_config: bool,
-    /// Help text describing the parameter
     pub help: Option<String>,
-    /// Optional direction metadata for io() parameters.
     pub direction: Option<IoDirection>,
-    /// The actual value returned by io() or config()
-    pub actual_value: Option<V>,
-    /// Source span for the `io()`/`config()` declaration when available.
+    pub actual_value: Option<Value<'v>>,
     #[freeze(identity)]
     #[allocative(skip)]
     pub declaration_span: Option<ResolvedSpan>,
-    /// Call stack at the time the parameter was declared, for rich diagnostics.
     #[freeze(identity)]
     #[allocative(skip)]
-    pub declaration_call_stack: starlark::eval::CallStack,
+    pub declaration_call_stack: CallStack,
 }
 
-impl<'v, V: ValueLike<'v>> ParameterMetadataGen<V> {
-    #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        name: String,
-        type_value: V,
-        optional: bool,
-        default_value: Option<V>,
-        allowed_values: Option<Vec<V>>,
-        is_config: bool,
-        help: Option<String>,
-        direction: Option<IoDirection>,
-        declaration_span: Option<ResolvedSpan>,
-        declaration_call_stack: starlark::eval::CallStack,
-    ) -> Self {
-        Self {
-            name,
-            type_value,
-            optional,
-            default_value,
-            allowed_values,
-            is_config,
-            help,
-            direction,
-            actual_value: None,
-            declaration_span,
-            declaration_call_stack,
-        }
-    }
-
+impl<'v> ParameterMetadata<'v> {
     pub fn default_display(&self) -> Option<String> {
-        self.default_value
-            .as_ref()
-            .map(|value| value.to_value().to_repr())
+        self.default_value.map(Value::to_repr)
     }
-
     pub fn allowed_display(&self) -> Option<Vec<String>> {
-        self.allowed_values.as_ref().map(|values| {
-            values
-                .iter()
-                .map(|value| value.to_value().to_repr())
-                .collect()
-        })
+        self.allowed_values
+            .as_ref()
+            .map(|vs| vs.iter().copied().map(Value::to_repr).collect())
     }
 }
 
@@ -361,7 +305,7 @@ pub(crate) struct DeclarationSite {
     #[allocative(skip)]
     pub(crate) span: Option<ResolvedSpan>,
     #[allocative(skip)]
-    pub(crate) call_stack: starlark::eval::CallStack,
+    pub(crate) call_stack: CallStack,
 }
 
 pub(crate) struct ParameterMetadataInput<'v> {
@@ -383,206 +327,271 @@ pub(crate) fn current_declaration_site(eval: &Evaluator<'_, '_, '_>) -> Declarat
     DeclarationSite {
         path,
         span,
-        call_stack: eval.call_stack().clone(),
+        call_stack: CallStack::default(),
     }
 }
 
 pub(crate) fn record_parameter_metadata<'v>(
     name: &str,
-    metadata: ParameterMetadataInput<'v>,
-    declaration_site: &DeclarationSite,
+    m: ParameterMetadataInput<'v>,
+    site: &DeclarationSite,
     eval: &mut Evaluator<'v, '_, '_>,
 ) {
     if let Some(ctx) = eval.context_value() {
         let mut module = ctx.module_mut();
-        module.add_parameter_metadata(
-            name.to_owned(),
-            metadata.typ,
-            metadata.optional,
-            metadata.default,
-            metadata.allowed_values,
-            metadata.is_config,
-            metadata.help.clone(),
-            metadata.direction,
-            Some(metadata.actual_value),
-            declaration_site.span,
-            declaration_site.call_stack.clone(),
-        );
+        if !module.signature.iter().any(|p| p.name == name) {
+            module.signature.push(ParameterMetadata {
+                name: name.to_owned(),
+                type_value: m.typ,
+                optional: m.optional,
+                default_value: m.default,
+                allowed_values: m.allowed_values,
+                is_config: m.is_config,
+                help: m.help,
+                direction: m.direction,
+                actual_value: Some(m.actual_value),
+                declaration_span: site.span,
+                declaration_call_stack: site.call_stack.clone(),
+            });
+        }
     }
 }
 
 pub(crate) fn io_declaration_site(eval: &Evaluator<'_, '_, '_>) -> DeclarationSite {
-    let original_call_stack = eval.call_stack().clone();
-    let mut declaration_call_stack = original_call_stack.clone();
-    declaration_call_stack.frames.retain(|frame| {
-        frame
-            .location
+    let mut call_stack = eval.call_stack();
+    call_stack.frames.retain(|f| {
+        f.location
             .as_ref()
-            .map(|loc| !is_io_wrapper_path(loc.file.filename()))
-            .unwrap_or(true)
+            .is_none_or(|loc| !is_io_wrapper_path(loc.file.filename()))
     });
-
-    let declaration_location = declaration_call_stack
+    let loc = call_stack
         .frames
         .iter()
-        .find_map(|frame| frame.location.as_ref().cloned())
-        .or_else(|| {
-            original_call_stack.frames.iter().find_map(|frame| {
-                frame
-                    .location
-                    .as_ref()
-                    .and_then(|loc| (!is_io_wrapper_path(loc.file.filename())).then(|| loc.clone()))
-            })
-        })
+        .find_map(|f| f.location.clone())
         .or_else(|| {
             eval.call_stack_top_location()
-                .filter(|loc| !is_io_wrapper_path(loc.file.filename()))
+                .filter(|l| !is_io_wrapper_path(l.file.filename()))
         });
-
-    let path = declaration_location
+    let path = loc
         .as_ref()
-        .map(|loc| loc.file.filename().to_string())
+        .map(|l| l.file.filename().to_string())
         .unwrap_or_else(|| eval.source_path().unwrap_or_default());
-    let span = declaration_location.map(|loc| loc.resolve_span());
-
     DeclarationSite {
         path,
-        span,
-        call_stack: declaration_call_stack,
+        span: loc.map(|l| l.resolve_span()),
+        call_stack,
     }
 }
 
 #[derive(Clone, Trace, ProvidesStaticType, NoSerialize, Allocative, Freeze)]
-pub struct ModuleValueGen<V: ValueLifetimeless> {
+pub struct ModuleValue<'v> {
     path: ModulePath,
     source_path: String,
-    inputs: SmallMap<String, V>,
-    properties: SmallMap<String, V>,
-    signature: Vec<ParameterMetadataGen<V>>,
-    /// Nets that are introduced (created) by this module. Map of `net id → net info`.
+    inputs: SmallMap<String, Value<'v>>,
+    properties: SmallMap<String, Value<'v>>,
+    signature: Vec<ParameterMetadata<'v>>,
     introduced_nets: SmallMap<NetId, IntroducedNet>,
-    /// Local name → net id, to enforce uniqueness of names within a module.
     net_name_to_id: SmallMap<String, NetId>,
-    /// Parsed position data from pcb:sch comments in this module's source file
-    positions: PositionMap,
-    /// Path movement directives from moved() calls. Map of `old path → (new path, auto_generated)`.
+    #[freeze(identity)]
+    #[trace(unsafe_ignore)]
+    #[allocative(skip)]
+    positions: Arc<LazyPositions>,
     moved_directives: SmallMap<String, (String, bool)>,
-    /// Local values (components, electrical checks, testbenches). Child modules are in module_tree.
-    children: Vec<V>,
-    /// Component modifier functions registered via builtin.add_component_modifier().
-    /// These are called in order on every component created in THIS module only (not children).
-    /// Applied BEFORE parent modifiers to maintain bottom-up execution order:
-    /// child's own → parent's → grandparent's, etc.
-    component_modifiers: Vec<V>,
-    /// Component modifier functions inherited from parent and ancestor modules.
-    /// Collected during module instantiation by combining parent.component_modifiers() +
-    /// parent.parent_component_modifiers(), creating the full ancestor chain.
-    /// Applied AFTER the module's own modifiers.
-    parent_component_modifiers: Vec<V>,
-    /// Where the parent instantiated this module; `None` for the root.
+    children: Vec<Value<'v>>,
+    component_modifiers: Vec<Value<'v>>,
+    parent_component_modifiers: Vec<Value<'v>>,
     #[freeze(identity)]
     #[allocative(skip)]
     pub(crate) call_site: Option<(String, ResolvedSpan)>,
 }
 
-pub type ModuleValue<'v> = ModuleValueGen<Value<'v>>;
-pub type FrozenModuleValue = ModuleValueGen<FrozenValue>;
-starlark_complex_values!(ModuleValue);
+starlark_complex_value!(pub ModuleValue);
 
-#[starlark_value(type = "Module")]
-impl<'v, V: ValueLike<'v>> StarlarkValue<'v> for ModuleValueGen<V>
-where
-    Self: ProvidesStaticType<'v>,
-    <Self as ProvidesStaticType<'v>>::StaticType: Send,
-{
-    fn get_attr(&self, attr: &str, heap: Heap<'v>) -> Option<Value<'v>> {
-        let module_value = heap.alloc_complex(self.clone()).to_value();
-
-        match attr {
-            "nets" => {
-                let callable = NetsCallableGen {
-                    module: module_value,
-                };
-                Some(heap.alloc_complex(callable))
-            }
-            "components" => {
-                let callable = ComponentsCallableGen {
-                    module: module_value,
-                };
-                Some(heap.alloc_complex(callable))
-            }
-            "graph" => {
-                let callable = GraphCallableGen {
-                    module: module_value,
-                };
-                Some(heap.alloc_complex(callable))
-            }
-            _ => None,
+#[starlark_value(type = "Module", methods = module_methods)]
+impl<'v> StarlarkValue<'v> for ModuleValue<'v> {
+    #[allow(non_snake_case)]
+    #[starlark(constructor)]
+    fn Module(
+        #[starlark(require = pos)] path: Value<'v>,
+        #[starlark(kwargs)] _kwargs: Value<'v>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<ModuleLoader> {
+        let path = path
+            .unpack_str()
+            .ok_or_else(|| err("Module path must be a string"))?;
+        let parent = eval.eval_context().expect("expected eval context");
+        let current_file = parent.get_source_path().ok_or_else(|| {
+            err(format!(
+                "Cannot resolve module path '{path}' without a current file context"
+            ))
+        })?;
+        let canonical = parent.resolve_path_cached(path, current_file)?;
+        if parent.config().load_chain.contains(&canonical) || canonical == current_file {
+            return Err(err(format!(
+                "cyclic load detected while loading `{}`",
+                canonical.display()
+            )));
         }
-    }
+        if parent.file_provider().is_directory(&canonical) {
+            return Err(err("Directory load syntax is no longer supported"));
+        }
 
-    fn has_attr(&self, attr: &str, _heap: Heap<'v>) -> bool {
-        matches!(attr, "nets" | "components" | "graph")
-    }
-
-    fn dir_attr(&self) -> Vec<String> {
-        vec![
-            "nets".to_string(),
-            "components".to_string(),
-            "graph".to_string(),
-        ]
+        let name = canonical
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        let mut child_path = parent.module_path().clone();
+        child_path.push(&name);
+        let lazy_config = parent
+            .config()
+            .child_for_load(child_path, canonical.clone());
+        let caller_span = eval.call_stack_top_location().map(|loc| loc.resolve_span());
+        Ok(ModuleLoader::new(
+            name,
+            canonical.to_string_lossy().into_owned(),
+            lazy_config,
+            parent.caches_weak(),
+            path.to_owned(),
+            current_file.to_path_buf(),
+            caller_span,
+            parent.introspection_warnings_weak(),
+        ))
     }
 }
 
-impl<'v, V: ValueLike<'v>> std::fmt::Display for ModuleValueGen<V> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+#[starlark_module]
+fn module_methods(methods: &mut MethodsBuilder) {
+    fn nets<'v>(
+        this: &ModuleValue<'v>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<Value<'v>> {
+        let heap = eval.heap();
+        let mut net_to_ports: HashMap<String, Vec<Value<'v>>> = HashMap::new();
+        for (comp_path, comp_val) in eval.collect_components(this.path()) {
+            if let Some(comp) = comp_val.downcast_ref::<FrozenComponentValue>() {
+                for (pin, net_val) in comp.connections().iter() {
+                    if let Some(net) = net_val.downcast_ref::<NetValue<'_>>() {
+                        let pair = heap
+                            .alloc((heap.alloc(comp_path.to_string()), heap.alloc(pin.as_str())));
+                        net_to_ports
+                            .entry(net.name().to_string())
+                            .or_default()
+                            .push(pair.to_value());
+                    }
+                }
+            }
+        }
+        Ok(heap
+            .alloc(AllocDict(
+                net_to_ports
+                    .into_iter()
+                    .map(|(n, ps)| {
+                        (
+                            heap.alloc(n).to_value(),
+                            heap.alloc(AllocList(ps)).to_value(),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            ))
+            .to_value())
+    }
+
+    fn components<'v>(
+        this: &ModuleValue<'v>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<Value<'v>> {
+        let heap = eval.heap();
+        let base = this.path();
+        Ok(heap
+            .alloc(AllocDict(
+                eval.collect_components(base)
+                    .into_iter()
+                    .map(|(p, v)| {
+                        (
+                            heap.alloc(p.to_rel_string(base).unwrap_or_default())
+                                .to_value(),
+                            v,
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            ))
+            .to_value())
+    }
+
+    fn graph<'v>(
+        this: ValueTyped<'v, ModuleValue<'v>>,
+        eval: &mut Evaluator<'v, '_, '_>,
+    ) -> starlark::Result<Value<'v>> {
+        let mut net_to_ports: HashMap<String, Vec<PortPath>> = HashMap::new();
+        let mut component_pins: HashMap<ModulePath, Vec<String>> = HashMap::new();
+        for (comp_path, comp_val) in eval.collect_components(this.path()) {
+            if let Some(comp) = comp_val.downcast_ref::<FrozenComponentValue>() {
+                let mut pins = Vec::new();
+                for (pin, net_val) in comp.connections().iter() {
+                    if let Some(net) = net_val.downcast_ref::<NetValue<'_>>() {
+                        pins.push(pin.clone());
+                        net_to_ports
+                            .entry(net.name().to_string())
+                            .or_default()
+                            .push(PortPath::new(comp_path.clone(), pin.clone()));
+                    }
+                }
+                if !pins.is_empty() {
+                    component_pins.insert(comp_path, pins);
+                }
+            }
+        }
+        let mut public_nets = HashSet::new();
+        for param in this.signature().iter().filter(|p| !p.is_config) {
+            if let Some(actual) = param.actual_value {
+                public_nets.extend(ModuleValue::extract_nets_from_value(actual));
+            }
+        }
+        let graph = CircuitGraph::new(net_to_ports, component_pins, public_nets)
+            .map_err(|e| err(format!("Failed to create circuit graph: {e}")))?;
+        Ok(eval
+            .heap()
+            .alloc(ModuleGraphValue {
+                module: this.to_value(),
+                graph: Arc::new(graph),
+            })
+            .to_value())
+    }
+}
+
+impl<'v> fmt::Display for ModuleValue<'v> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Module({})", self.path)
     }
 }
 
-impl<'v, V: ValueLike<'v>> std::fmt::Debug for ModuleValueGen<V> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<'v> fmt::Debug for ModuleValue<'v> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut debug = f.debug_struct("Module");
-        debug.field("path", &self.path);
-        debug.field("source", &self.source_path);
-
-        // Hide inputs from Debug output (internal implementation detail)
-        // Inputs are copied values from parent - showing them creates snapshot noise
-
-        // Sort properties for deterministic output
+        debug
+            .field("path", &self.path)
+            .field("source", &self.source_path);
         if !self.properties.is_empty() {
-            let mut props: Vec<_> = self.properties.iter().collect();
-            props.sort_by_key(|(k, _)| k.as_str());
-            let props_map: BTreeMap<_, _> = props
-                .into_iter()
+            let props: BTreeMap<_, _> = self
+                .properties
+                .iter()
                 .map(|(k, v)| (k.as_str(), format!("{v:?}")))
                 .collect();
-            debug.field("properties", &props_map);
+            debug.field("properties", &props);
         }
-
-        // Print children (components, electrical checks, testbenches)
         if !self.children.is_empty() {
             debug.field("children", &self.children);
         }
-
         debug.finish()
     }
 }
 
-impl<'v, V: ValueLike<'v>> ModuleValueGen<V> {
-    pub(crate) fn add_property(&mut self, name: String, value: V) {
-        self.properties.insert(name, value);
-    }
-
-    pub(crate) fn add_input(&mut self, name: String, value: V) {
-        self.inputs.insert(name, value);
-    }
-
-    pub fn new(path: ModulePath, source_path: &Path, positions: PositionMap) -> Self {
-        let source_path = source_path.to_string_lossy().into_owned();
-        ModuleValueGen {
+impl<'v> ModuleValue<'v> {
+    pub fn new(path: ModulePath, source_path: &Path, positions: Arc<LazyPositions>) -> Self {
+        Self {
             path,
-            source_path,
+            source_path: source_path.to_string_lossy().into_owned(),
             inputs: SmallMap::new(),
             properties: SmallMap::new(),
             signature: Vec::new(),
@@ -597,166 +606,94 @@ impl<'v, V: ValueLike<'v>> ModuleValueGen<V> {
         }
     }
 
+    pub(crate) fn add_property(&mut self, name: String, value: Value<'v>) {
+        self.properties.insert(name, value);
+    }
+    pub(crate) fn add_input(&mut self, name: String, value: Value<'v>) {
+        self.inputs.insert(name, value);
+    }
     pub fn source_path(&self) -> &str {
         &self.source_path
     }
-
     pub fn positions(&self) -> &PositionMap {
-        &self.positions
+        self.positions.get()
     }
-
     pub fn path(&self) -> &ModulePath {
         &self.path
     }
-
-    pub fn inputs(&self) -> &SmallMap<String, V> {
+    pub fn inputs(&self) -> &SmallMap<String, Value<'v>> {
         &self.inputs
     }
-
-    /// Return a reference to the custom property map attached to this Module.
-    pub fn properties(&self) -> &SmallMap<String, V> {
+    pub fn properties(&self) -> &SmallMap<String, Value<'v>> {
         &self.properties
     }
-
-    /// Get the component modifiers registered for this module.
-    pub fn component_modifiers(&self) -> &Vec<V> {
+    pub fn component_modifiers(&self) -> &Vec<Value<'v>> {
         &self.component_modifiers
     }
-
-    /// Add a component modifier function to this module.
-    pub fn add_component_modifier(&mut self, modifier_fn: V) {
-        let modifier_value = modifier_fn.to_value();
-
-        // Board()/Layout()/Simulation() can register the same function more than once.
-        if self
-            .component_modifiers
-            .iter()
-            .any(|existing| existing.to_value().ptr_eq(modifier_value))
-        {
-            return;
-        }
-
-        self.component_modifiers.push(modifier_fn);
-    }
-
-    /// Get the component modifiers inherited from parent modules.
-    pub fn parent_component_modifiers(&self) -> &Vec<V> {
+    pub fn parent_component_modifiers(&self) -> &Vec<Value<'v>> {
         &self.parent_component_modifiers
     }
-
-    /// Set the component modifiers inherited from parent modules.
-    pub fn set_parent_component_modifiers(&mut self, modifiers: Vec<V>) {
+    pub fn set_parent_component_modifiers(&mut self, modifiers: Vec<Value<'v>>) {
         self.parent_component_modifiers = modifiers;
     }
-
-    /// Collect all component modifiers (own + inherited) as unfrozen Values.
-    /// This is used when passing modifiers to child modules via PendingChild.
-    pub fn collect_all_component_modifiers_as_values(&self) -> Vec<Value<'v>> {
-        let mut result = Vec::new();
-        for modifier in self.component_modifiers.iter() {
-            result.push(modifier.to_value());
-        }
-        for modifier in self.parent_component_modifiers.iter() {
-            result.push(modifier.to_value());
-        }
-        result
-    }
-
-    /// Add a parameter to the module's signature with full metadata.
-    #[allow(clippy::too_many_arguments)]
-    pub fn add_parameter_metadata(
-        &mut self,
-        name: String,
-        type_value: V,
-        optional: bool,
-        default_value: Option<V>,
-        allowed_values: Option<Vec<V>>,
-        is_config: bool,
-        help: Option<String>,
-        direction: Option<IoDirection>,
-        actual_value: Option<V>,
-        declaration_span: Option<ResolvedSpan>,
-        declaration_call_stack: starlark::eval::CallStack,
-    ) {
-        // Check if this parameter already exists
-        if !self.signature.iter().any(|p| p.name == name) {
-            let mut param = ParameterMetadataGen::new(
-                name,
-                type_value,
-                optional,
-                default_value,
-                allowed_values,
-                is_config,
-                help,
-                direction,
-                declaration_span,
-                declaration_call_stack,
-            );
-            param.actual_value = actual_value;
-            self.signature.push(param);
-        }
-    }
-
-    /// Get the module's signature.
-    pub fn signature(&self) -> &Vec<ParameterMetadataGen<V>> {
+    pub fn signature(&self) -> &Vec<ParameterMetadata<'v>> {
         &self.signature
     }
-
-    /// Add a child value (component, electrical check, or testbench) to this module
-    pub fn add_child(&mut self, child: V) {
+    pub fn add_child(&mut self, child: Value<'v>) {
         self.children.push(child);
     }
-
-    /// Check if a component with the given name exists in this module.
-    pub fn has_component(&self, name: &str) -> bool {
-        use crate::lang::component::ComponentValue;
-
-        for child in self.children.iter() {
-            if let Some(comp) = child.to_value().downcast_ref::<ComponentValue>()
-                && comp.name() == name
-            {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Get all children (components, electrical checks, testbenches) in this module
-    pub fn children(&self) -> &Vec<V> {
+    pub fn children(&self) -> &Vec<Value<'v>> {
         &self.children
     }
-
-    /// Get all electrical checks registered in this module (requires downcasting)
-    pub fn electrical_checks<'a>(&'a self) -> impl Iterator<Item = &'a FrozenElectricalCheck> + 'a
-    where
-        V: 'a,
-        'v: 'a,
-    {
-        self.children
-            .iter()
-            .filter_map(move |child| child.downcast_ref::<FrozenElectricalCheck>())
+    pub fn introduced_nets(&self) -> &SmallMap<NetId, IntroducedNet> {
+        &self.introduced_nets
+    }
+    pub fn add_moved_directive(&mut self, old: String, new: String, auto_generated: bool) {
+        self.moved_directives.insert(old, (new, auto_generated));
+    }
+    pub fn moved_directives(&self) -> &SmallMap<String, (String, bool)> {
+        &self.moved_directives
     }
 
-    /// Get all components created in this module (requires downcasting)
-    pub fn components<'a>(&'a self) -> impl Iterator<Item = &'a FrozenComponentValue> + 'a
-    where
-        V: 'a,
-        'v: 'a,
-    {
-        self.children
+    pub fn add_component_modifier(&mut self, modifier_fn: Value<'v>) {
+        if !self
+            .component_modifiers
             .iter()
-            .filter_map(move |child| child.downcast_ref::<FrozenComponentValue>())
+            .any(|e| e.ptr_eq(modifier_fn))
+        {
+            self.component_modifiers.push(modifier_fn);
+        }
     }
 
-    /// Get all testbenches created in this module (requires downcasting)
-    pub fn testbenches<'a>(&'a self) -> impl Iterator<Item = &'a FrozenTestBenchValue> + 'a
-    where
-        V: 'a,
-        'v: 'a,
-    {
+    pub fn collect_all_component_modifiers_as_values(&self) -> Vec<Value<'v>> {
+        self.component_modifiers
+            .iter()
+            .chain(&self.parent_component_modifiers)
+            .copied()
+            .collect()
+    }
+
+    pub fn has_component(&self, name: &str) -> bool {
+        self.children.iter().any(|c| {
+            c.downcast_ref::<ComponentValue>()
+                .is_some_and(|comp| comp.name() == name)
+        })
+    }
+
+    pub fn electrical_checks(&self) -> impl Iterator<Item = &'v ElectricalCheck<'v>> + '_ {
         self.children
             .iter()
-            .filter_map(move |child| child.downcast_ref::<FrozenTestBenchValue>())
+            .filter_map(|c| c.downcast_ref::<ElectricalCheck<'v>>())
+    }
+    pub fn components(&self) -> impl Iterator<Item = &'v FrozenComponentValue<'v>> + '_ {
+        self.children
+            .iter()
+            .filter_map(|c| c.downcast_ref::<FrozenComponentValue<'v>>())
+    }
+    pub fn testbenches(&self) -> impl Iterator<Item = &'v TestBenchValue<'v>> + '_ {
+        self.children
+            .iter()
+            .filter_map(|c| c.downcast_ref::<TestBenchValue<'v>>())
     }
 
     fn record_net_name(
@@ -766,24 +703,17 @@ impl<'v, V: ValueLike<'v>> ModuleValueGen<V> {
         assignment_inferable: bool,
         kind: &str,
     ) -> anyhow::Result<()> {
-        if !net_kind_requires_name(kind) {
+        if !net_kind_requires_name(kind) || assignment_inferable {
             return Ok(());
         }
-
-        if assignment_inferable {
-            return Ok(());
-        }
-
         if base_name.trim().is_empty() {
             anyhow::bail!("Net is unnamed");
         }
-
-        if let Some(existing_id) = self.net_name_to_id.get(base_name)
-            && *existing_id != id
+        if let Some(&existing_id) = self.net_name_to_id.get(base_name)
+            && existing_id != id
         {
             anyhow::bail!("Duplicate net name: {base_name}");
         }
-
         self.net_name_to_id.insert(base_name.to_string(), id);
         Ok(())
     }
@@ -798,7 +728,6 @@ impl<'v, V: ValueLike<'v>> ModuleValueGen<V> {
         }
     }
 
-    /// Record that this module introduced a net with `id` and `local_name`.
     pub fn register_net(
         &mut self,
         id: NetId,
@@ -806,45 +735,28 @@ impl<'v, V: ValueLike<'v>> ModuleValueGen<V> {
         assignment_inferable: bool,
         kind: String,
     ) -> anyhow::Result<String> {
-        let base_name = local_name;
-
-        if let Some(existing) = self.introduced_nets.get(&id).cloned() {
-            let has_name_evidence = assignment_inferable || !base_name.trim().is_empty();
-            if !has_name_evidence {
+        let kind = if let Some(existing) = self.introduced_nets.get(&id) {
+            if !assignment_inferable && local_name.trim().is_empty() {
                 return Ok(existing.name.as_str().to_string());
             }
-
-            self.record_net_name(id, &base_name, assignment_inferable, &existing.kind)?;
-            let name = Self::registration_name(&base_name, assignment_inferable);
-
-            self.introduced_nets.insert(
-                id,
-                IntroducedNet {
-                    name,
-                    kind: existing.kind,
-                },
-            );
-            return Ok(base_name);
-        }
-
-        self.record_net_name(id, &base_name, assignment_inferable, &kind)?;
-        let name = Self::registration_name(&base_name, assignment_inferable);
+            existing.kind.clone()
+        } else {
+            kind
+        };
+        self.record_net_name(id, &local_name, assignment_inferable, &kind)?;
+        let name = Self::registration_name(&local_name, assignment_inferable);
         self.introduced_nets
             .insert(id, IntroducedNet { name, kind });
-        Ok(base_name)
+        Ok(local_name)
     }
 
-    /// Rename a net that was provisionally created before its assigned variable
-    /// name was known.
     pub fn infer_net_name(&mut self, id: NetId, inferred_name: String) -> anyhow::Result<String> {
         let Some(existing) = self.introduced_nets.get(&id).cloned() else {
             return Ok(inferred_name);
         };
-
         if !existing.name.is_pending_inference() {
             return Ok(existing.name.as_str().to_string());
         }
-
         self.record_net_name(id, &inferred_name, false, &existing.kind)?;
         self.introduced_nets.insert(
             id,
@@ -853,415 +765,339 @@ impl<'v, V: ValueLike<'v>> ModuleValueGen<V> {
                 kind: existing.kind,
             },
         );
-
         Ok(inferred_name)
     }
 
-    /// Return the map of nets introduced by this module.
-    pub fn introduced_nets(&self) -> &starlark::collections::SmallMap<NetId, IntroducedNet> {
-        &self.introduced_nets
-    }
-
-    /// Add a moved directive to this module.
-    pub fn add_moved_directive(
-        &mut self,
-        old_path: String,
-        new_path: String,
-        auto_generated: bool,
-    ) {
-        self.moved_directives
-            .insert(old_path, (new_path, auto_generated));
-    }
-
-    /// Return the map of moved directives for this module.
-    pub fn moved_directives(&self) -> &starlark::collections::SmallMap<String, (String, bool)> {
-        &self.moved_directives
-    }
-
-    /// Extract all net names from a value recursively.
-    /// This handles Net types directly and recursively extracts nets from Interface types.
-    pub fn extract_nets_from_value(value: starlark::values::Value<'_>) -> HashSet<String> {
-        use crate::lang::interface::{FrozenInterfaceValue, InterfaceValue};
-        use crate::lang::net::{FrozenNetValue, NetValue};
-
+    pub fn extract_nets_from_value(value: Value<'_>) -> HashSet<String> {
         let mut nets = HashSet::new();
-
-        // Check if it's a Net
         if let Some(net) = value.downcast_ref::<NetValue>() {
             nets.insert(net.name().to_string());
-        } else if let Some(net) = value.downcast_ref::<FrozenNetValue>() {
-            nets.insert(net.name().to_string());
-        }
-        // Check if it's an Interface
-        else if let Some(iface) = value.downcast_ref::<InterfaceValue>() {
-            // Recursively extract nets from all interface fields
-            for (_field_name, field_value) in iface.fields().iter() {
-                nets.extend(Self::extract_nets_from_value(*field_value));
-            }
-        } else if let Some(iface) = value.downcast_ref::<FrozenInterfaceValue>() {
-            // Recursively extract nets from all interface fields
-            for (_field_name, field_value) in iface.fields().iter() {
-                nets.extend(Self::extract_nets_from_value(field_value.to_value()));
+        } else if let Some(iface) = value.downcast_ref::<InterfaceValue>() {
+            for v in iface.fields().values() {
+                nets.extend(Self::extract_nets_from_value(*v));
             }
         }
-
         nets
     }
 
-    /// Remove a previously registered net from this module. Intended for
-    /// cases where a `Net()` value was used as a template (e.g., inside
-    /// `interface(...)`) and should not count as an introduced net for the
-    /// enclosing module.
     pub fn unregister_net(&mut self, id: NetId) {
-        // Find the name associated with this id (if any)
-        let mut name_to_remove: Option<String> = None;
-        let mut found = false;
-        for (nid, info) in self.introduced_nets.iter() {
-            if *nid == id {
-                found = true;
-                name_to_remove = info.name.named().map(str::to_string);
-                break;
-            }
-        }
-
-        if !found {
-            return;
-        }
-
-        // Rebuild introduced_nets without the given id
-        let mut rebuilt_nets = starlark::collections::SmallMap::new();
-        for (nid, info) in self.introduced_nets.iter() {
-            if *nid != id {
-                rebuilt_nets.insert(*nid, info.clone());
-            }
-        }
-        self.introduced_nets = rebuilt_nets;
-
-        if let Some(name) = name_to_remove {
-            // Rebuild net_name_to_id without the given name
-            let mut rebuilt_lookup = starlark::collections::SmallMap::new();
-            for (k, v) in self.net_name_to_id.iter() {
-                if k != &name {
-                    rebuilt_lookup.insert(k.clone(), *v);
-                }
-            }
-            self.net_name_to_id = rebuilt_lookup;
+        if let Some(info) = self.introduced_nets.shift_remove(&id)
+            && let Some(name) = info.name.named()
+        {
+            self.net_name_to_id.shift_remove(name);
         }
     }
 }
 
-#[derive(Clone, Debug, Trace, ProvidesStaticType, NoSerialize, Allocative, Freeze)]
+struct LazyModuleState {
+    config: EvalContextConfig,
+    caches: Weak<EvalCaches>,
+    load_spec: String,
+    caller_path: PathBuf,
+    caller_span: Option<ResolvedSpan>,
+    parent_warnings: Weak<Mutex<Vec<Diagnostic>>>,
+    frozen: OnceLock<Option<FrozenModule>>,
+}
+
+#[derive(Clone, Trace, ProvidesStaticType, NoSerialize, Allocative, Freeze)]
 pub struct ModuleLoader {
     pub name: String,
     pub source_path: String,
-    /// List of placeholder names (io()/config()) declared by the module.  Populated lazily
-    /// when the loader is constructed by evaluating the target file once with an empty
-    /// input map so that signature help can surface them later without re-parsing.
-    pub params: Vec<String>,
-
-    /// Map of parameter names to their type information (e.g., "param_name" -> "Net")
-    /// Extracted from diagnostics during the introspection pass.
-    pub param_types: SmallMap<String, String>,
-
     #[freeze(identity)]
-    pub frozen_module: FrozenModule,
+    #[trace(unsafe_ignore)]
+    #[allocative(skip)]
+    lazy: Arc<LazyModuleState>,
 }
+
+impl fmt::Debug for ModuleLoader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ModuleLoader")
+            .field("name", &self.name)
+            .field("source_path", &self.source_path)
+            .finish()
+    }
+}
+
+impl ModuleLoader {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        name: String,
+        source_path: String,
+        config: EvalContextConfig,
+        caches: Weak<EvalCaches>,
+        load_spec: String,
+        caller_path: PathBuf,
+        caller_span: Option<ResolvedSpan>,
+        parent_warnings: Weak<Mutex<Vec<Diagnostic>>>,
+    ) -> Self {
+        Self {
+            name,
+            source_path,
+            lazy: Arc::new(LazyModuleState {
+                config,
+                caches,
+                load_spec,
+                caller_path,
+                caller_span,
+                parent_warnings,
+                frozen: OnceLock::new(),
+            }),
+        }
+    }
+
+    pub fn frozen_module(&self) -> Option<&FrozenModule> {
+        self.lazy
+            .frozen
+            .get_or_init(|| {
+                let caches = self.lazy.caches.upgrade().unwrap_or_default();
+                let ctx = EvalContext::from_caches_and_config(caches, self.lazy.config.clone());
+                let (module, warnings) =
+                    ctx.eval_for_introspection(self.lazy.config.source_path.as_deref()?)?;
+                if !warnings.is_empty()
+                    && let Some(sink) = self.lazy.parent_warnings.upgrade()
+                    && let Ok(mut out) = sink.lock()
+                {
+                    for diag in warnings {
+                        out.push(
+                            Diagnostic::new(
+                                format!("Warning from `{}`", self.lazy.load_spec),
+                                diag.severity,
+                                &self.lazy.caller_path,
+                            )
+                            .with_span(self.lazy.caller_span)
+                            .with_child(Some(Box::new(diag))),
+                        );
+                    }
+                }
+                Some(module)
+            })
+            .as_ref()
+    }
+
+    pub fn params(&self) -> Vec<String> {
+        let mut params = vec!["name".to_string(), "properties".to_string()];
+        if let Some(frozen) = self.frozen_module() {
+            params.extend(
+                frozen_context(frozen)
+                    .module
+                    .signature()
+                    .iter()
+                    .map(|p| p.name.clone()),
+            );
+        }
+        params
+    }
+}
+
 starlark_simple_value!(ModuleLoader);
 
-impl std::fmt::Display for ModuleLoader {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for ModuleLoader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "<ModuleLoader {}>", self.name)
     }
 }
 
 #[starlark_value(type = "ModuleLoader")]
-impl<'v> StarlarkValue<'v> for ModuleLoader
-where
-    Self: ProvidesStaticType<'v>,
-{
-    #[instrument(name = "module_instantiate", skip_all, fields(module = %self.name))]
+impl<'v> StarlarkValue<'v> for ModuleLoader {
     fn invoke(
-        &self,
-        _me: Value<'v>,
+        this: &Self,
         args: &Arguments<'v, '_>,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<Value<'v>> {
+        let _span = tracing::info_span!("module_instantiate", module = %this.name).entered();
         let heap = eval.heap();
-        // Only allow named arguments
-        let positions_iter = args.positions(heap)?;
-        if positions_iter.count() > 0 {
-            return Err(starlark::Error::new_other(anyhow::anyhow!(
-                "ModuleLoader only supports named arguments"
-            )));
+        if args.positions(heap)?.next().is_some() {
+            return Err(err("ModuleLoader only supports named arguments"));
         }
 
-        // Collect parent values temporarily
-        let mut parent_values: SmallMap<String, Value<'v>> = SmallMap::new();
-        let mut provided_names: HashSet<String> = HashSet::new();
-        let mut override_name: Option<String> = None;
-        // Optional map of properties passed via `properties = {...}`.
+        let mut parent_values = SmallMap::new();
+        let mut provided_names = HashSet::new();
+        let mut override_name = None;
         let mut properties_override: Option<SmallMap<String, Value<'v>>> = None;
+        let mut dnp = None;
+        let mut schematic = None;
 
         for (arg_name, value) in args.names_map()? {
-            if arg_name.as_str() == "name" {
-                // Ensure `name` is a string.
-                let name_str = value
-                    .unpack_str()
-                    .ok_or_else(|| {
-                        starlark::Error::new_other(anyhow::anyhow!(
-                            "name parameter must be a string"
-                        ))
-                    })?
-                    .to_string();
-
-                // Validate the module name
-                validate_identifier_name(&name_str, "Module name")?;
-
-                override_name = Some(name_str);
-                // Do *not* add `name` to the input map.
-                continue;
-            }
-
-            if arg_name.as_str() == "properties" {
-                // Expect a dict {str: any}
-                let dict = DictRef::from_value(value).ok_or_else(|| {
-                    starlark::Error::new_other(anyhow::anyhow!(
-                        "properties parameter must be a dict"
-                    ))
-                })?;
-
-                let mut map = SmallMap::new();
-                for (k, v) in dict.iter() {
-                    let key_str = k.unpack_str().ok_or_else(|| {
-                        starlark::Error::new_other(anyhow::anyhow!("property keys must be strings"))
-                    })?;
-                    map.insert(key_str.to_string(), v);
+            match arg_name.as_str() {
+                "name" => {
+                    let s = value
+                        .unpack_str()
+                        .ok_or_else(|| err("name parameter must be a string"))?
+                        .to_string();
+                    validate_identifier_name(&s, "Module name")?;
+                    override_name = Some(s);
                 }
-
-                properties_override = Some(map);
-                // Do *not* treat `properties` as an input placeholder.
-                continue;
-            }
-
-            if arg_name.as_str() == "dnp" {
-                properties_override
-                    .get_or_insert_with(SmallMap::new)
-                    .insert("dnp".to_string(), value.to_value());
-                continue;
-            }
-
-            if arg_name.as_str() == "schematic" {
-                let schematic_str = value.unpack_str().ok_or_else(|| {
-                    starlark::Error::new_other(anyhow::anyhow!(
-                        "schematic parameter must be a string (\"collapse\" or \"embed\")"
-                    ))
-                })?;
-
-                let props = properties_override.get_or_insert_with(SmallMap::new);
-                match schematic_str {
-                    "collapse" => {
-                        props.insert("collapse".to_string(), heap.alloc(true));
+                "properties" => {
+                    let dict = StarlarkDict::from_value(value)
+                        .ok_or_else(|| err("properties parameter must be a dict"))?;
+                    let mut map = SmallMap::new();
+                    for (k, v) in dict.entries() {
+                        let ks = k
+                            .unpack_str()
+                            .ok_or_else(|| err("property keys must be strings"))?;
+                        map.insert(ks.to_string(), v);
                     }
-                    "embed" => {
-                        props.insert("embed".to_string(), heap.alloc(true));
-                    }
-                    _ => {
-                        return Err(starlark::Error::new_other(anyhow::anyhow!(
-                            "schematic parameter must be \"collapse\" or \"embed\", got {:?}",
-                            schematic_str
+                    properties_override = Some(map);
+                }
+                "dnp" => {
+                    dnp = Some(
+                        value
+                            .unpack_bool()
+                            .ok_or_else(|| err("dnp parameter must be a bool"))?,
+                    );
+                }
+                "schematic" => {
+                    let s = value.unpack_str().ok_or_else(|| {
+                        err("schematic parameter must be a string (\"collapse\" or \"embed\")")
+                    })?;
+                    if !matches!(s, "collapse" | "embed") {
+                        return Err(err(format!(
+                            "schematic parameter must be \"collapse\" or \"embed\", got {s:?}"
                         )));
                     }
+                    schematic = Some(s);
                 }
-                continue;
+                other => {
+                    provided_names.insert(other.to_string());
+                    parent_values.insert(other.to_string(), value);
+                }
             }
-
-            provided_names.insert(arg_name.as_str().to_string());
-            // Store parent value temporarily (will copy to child heap before eval)
-            parent_values.insert(arg_name.as_str().to_string(), value.to_value());
         }
-        // `name` is required when instantiating a module via its loader.  If the
-        // caller omitted it, emit a *soft* diagnostic (non-fatal) and fall back
-        // to the loaderʼs default name so evaluation can continue.
-        let final_name = if let Some(n) = override_name {
-            n
-        } else {
-            if let Some(call_site) = eval.call_stack_top_location() {
-                let msg = format!(
-                    "Missing required argument `name` when instantiating module {}",
-                    self.name
-                );
-                let mut diag = EvalMessage::from_any_error(Path::new(call_site.filename()), &msg);
-                diag.span = Some(call_site.resolve_span());
-                eval.add_diagnostic(diag);
-            } else {
-                let msg = format!(
-                    "Missing required argument `name` when instantiating module {}",
-                    self.name
-                );
-                eval.add_diagnostic(EvalMessage::from_any_error(
-                    Path::new(&self.source_path),
-                    &msg,
-                ));
-            }
 
-            // Use the file-stem derived name from the loader as a fallback.
-            self.name.clone()
-        };
+        if let Some(dnp) = dnp {
+            properties_override
+                .get_or_insert_with(SmallMap::new)
+                .insert("dnp".to_string(), heap.alloc(dnp).to_value());
+        }
+        if let Some(mode) = schematic {
+            let props = properties_override.get_or_insert_with(SmallMap::new);
+            props.shift_remove("collapse");
+            props.shift_remove("embed");
+            props.insert(mode.to_string(), heap.alloc(true).to_value());
+        }
+
+        let final_name = override_name.unwrap_or_else(|| {
+            let msg = format!(
+                "Missing required argument `name` when instantiating module {}",
+                this.name
+            );
+            let mut diag = match eval.call_stack_top_location() {
+                Some(loc) => {
+                    let mut d = EvalMessage::from_any_error(Path::new(loc.filename()), &msg);
+                    d.span = Some(loc.resolve_span());
+                    d
+                }
+                None => EvalMessage::from_any_error(Path::new(&this.source_path), &msg),
+            };
+            let _ = &mut diag;
+            eval.add_diagnostic(diag);
+            this.name.clone()
+        });
 
         let context = eval
-            .module()
-            .extra_value()
-            .and_then(|extra| extra.downcast_ref::<ContextValue>())
-            .ok_or_else(|| {
-                starlark::Error::new_other(anyhow::anyhow!(
-                    "unexpected context - ContextValue not found",
-                ))
-            })?;
-
+            .context_value()
+            .ok_or_else(|| err("unexpected context - ContextValue not found"))?;
         let call_site = eval
             .call_stack_top_location()
             .expect("Module instantiation requires a call site");
 
-        let call_site_path = call_site.filename().to_string();
-        let call_site_span = call_site.resolve_span();
-        let call_stack = eval.call_stack().clone();
-
-        let provided_names: Vec<String> = provided_names.into_iter().collect();
-
-        // Inherit dnp from parent module (parent dnp=True dominates child)
         let parent_module = context.module();
         let parent_dnp = parent_module
             .properties()
             .get("dnp")
             .and_then(|v| v.unpack_bool())
             .unwrap_or(false);
-
         let child_dnp = properties_override
             .as_ref()
             .and_then(|m| m.get("dnp"))
             .and_then(|v| v.unpack_bool())
             .unwrap_or(false);
-
         if parent_dnp || child_dnp {
             properties_override
                 .get_or_insert_with(SmallMap::new)
-                .insert("dnp".to_string(), eval.heap().alloc(true).to_value());
+                .insert("dnp".to_string(), heap.alloc(true).to_value());
         }
-
-        // Collect parent modifiers (parent's own + parent's ancestors)
-        let combined_modifiers = parent_module.collect_all_component_modifiers_as_values();
+        let component_modifiers = parent_module.collect_all_component_modifiers_as_values();
         drop(parent_module);
 
         context.enqueue_child(PendingChild {
-            loader: self.clone(),
-            final_name,
+            info: PendingChildInfo {
+                loader: this.clone(),
+                final_name,
+                provided_names: provided_names.into_iter().collect(),
+                call_site_path: call_site.filename().to_string(),
+                call_site_span: call_site.resolve_span(),
+                call_stack: eval.call_stack(),
+            },
             inputs: parent_values,
             properties: properties_override,
-            component_modifiers: combined_modifiers,
-            provided_names,
-            call_site_path,
-            call_site_span,
-            call_stack,
+            component_modifiers,
         });
-
-        // Return `None` – in line with other factory functions like Component.
         Ok(Value::new_none())
     }
 
-    fn eval_type(&self) -> Option<starlark::typing::Ty> {
+    fn eval_type(_this: &Self) -> Option<starlark::typing::Ty> {
         Some(<ModuleLoader as StarlarkValue>::get_type_starlark_repr())
     }
 
-    // Expose exports from the target module as attributes on the loader so users can refer to
-    // them via the familiar dot-notation (e.g. `Sub.Component`).  We lazily evaluate the target
-    // file with an *empty* input map – mirroring the lightweight introspection pass in
-    // `Module()` – and then access the owned frozen value through the current heap so the
-    // heap records the upstream frozen-module dependency.
-    fn get_attr(&self, attr: &str, heap: Heap<'v>) -> Option<Value<'v>> {
-        // Fast-path: ignore private/internal names.
+    fn get_attr(this: &Self, attr: &str, heap: Heap<'v>) -> Option<Value<'v>> {
         if attr.starts_with("__") {
             return None;
         }
-
-        self.frozen_module
+        this.frozen_module()?
             .get_option(attr)
             .ok()
             .flatten()
-            .map(|owned| heap.access_owned_frozen_value(&owned))
+            .map(|owned| owned.add_to_heap(heap))
     }
 }
 
-// Helper: given a Starlark `typ` value build a sensible default instance of that type.
 pub(crate) fn default_for_type<'v>(
     eval: &mut Evaluator<'v, '_, '_>,
     typ: Value<'v>,
 ) -> anyhow::Result<Value<'v>> {
     let heap = eval.heap();
-
-    if let Some(enum_type) = typ.downcast_ref::<EnumType>() {
-        if let Ok(first_variant) = enum_type.at(heap.alloc(0), heap) {
-            return Ok(first_variant.to_value());
-        } else {
-            return Err(anyhow::anyhow!(
-                "EnumType provided to config/io() has no variants"
-            ));
-        }
+    if typ.downcast_ref::<EnumType>().is_some() {
+        return typ
+            .at(heap.alloc(0i32).to_value(), heap)
+            .map_err(|_| anyhow!("EnumType provided to config/io() has no variants"));
     }
-
-    // Our EnumType is a simple value (no separate Frozen version)
-    // It's already handled above, so this block is no longer needed
-
-    // Check if it's a TypeType (like str, int, float constructors)
     if TypeType::unpack_value_opt(typ).is_some() {
-        // Use the string representation to determine the type
-        let type_str = typ.to_string();
-        match type_str.as_str() {
+        match typ.to_string().as_str() {
             "str" => return Ok(heap.alloc("").to_value()),
             "int" => return Ok(heap.alloc(0i32).to_value()),
             "float" => return Ok(heap.alloc(StarlarkFloat(0.0)).to_value()),
-            _ => {
-                // Fall through to try calling it as a constructor
-            }
+            _ => {}
         }
     }
-
-    // Handle PhysicalValueType - create default 0 value
     if typ.downcast_ref::<PhysicalValueType>().is_some() {
-        let zero = heap.alloc(0i32);
         return eval
-            .eval_function(typ, &[zero], &[])
-            .map_err(|e| anyhow::anyhow!(e.to_string()));
+            .eval_function(typ, &[heap.alloc(0i32).to_value()], &[])
+            .map_err(|e| anyhow!("{e}"));
     }
-
-    // Try to call it as a constructor with no arguments
     if typ
         .check_callable_with([], [], None, None, &starlark::typing::Ty::any())
         .is_ok()
     {
         return typ
-            .invoke(&starlark::eval::Arguments::default(), eval)
-            .map_err(|e| anyhow::anyhow!(e.to_string()));
+            .invoke(&Arguments::default(), eval)
+            .map_err(|e| anyhow!("{e}"));
     }
-
-    // Handle special types by their runtime type
-    let default = match typ.get_type() {
-        "NetType" => heap
+    match typ.get_type() {
+        "NetType" => Ok(heap
             .alloc(NetValue::new(
                 generate_net_id(),
                 String::new(),
                 SmallMap::new(),
             ))
-            .to_value(),
+            .to_value()),
         "InterfaceFactory" => typ
-            .invoke(&starlark::eval::Arguments::default(), eval)
-            .map_err(|e| anyhow::anyhow!(e.to_string()))?,
-        other => {
-            return Err(anyhow::anyhow!(
-                "config/io() only accepts Net, Interface, Enum, str, int, or float types, got {other}"
-            ));
-        }
-    };
-    Ok(default)
+            .invoke(&Arguments::default(), eval)
+            .map_err(|e| anyhow!("{e}")),
+        other => Err(anyhow!(
+            "config/io() only accepts Net, Interface, Enum, str, int, or float types, got {other}"
+        )),
+    }
 }
 
 pub(crate) fn find_moved_span(
@@ -1269,39 +1105,27 @@ pub(crate) fn find_moved_span(
     target_old_path: &str,
     target_new_path: &str,
     highlight_new_path: bool,
-) -> Option<starlark::codemap::ResolvedSpan> {
-    if let Ok(content) = fs::read_to_string(source_path) {
-        // Flexible regex to match moved("old", "new") calls across multiple lines
-        let re = Regex::new(r#"(?s)moved\s*\(\s*"([^"]+)"\s*,\s*"([^"]+)"\s*\)"#).unwrap();
-
-        for captures in re.captures_iter(&content) {
-            let old_path = captures.get(1).unwrap().as_str();
-            let new_path = captures.get(2).unwrap().as_str();
-
-            // Check if this is the specific moved() call we're looking for
-            if old_path == target_old_path && new_path == target_new_path {
-                // Choose which argument to highlight based on the flag
-                let target_match = if highlight_new_path {
-                    captures.get(2).unwrap() // Second argument (new path)
-                } else {
-                    captures.get(1).unwrap() // First argument (old path)
-                };
-                let target_start = target_match.start() - 1; // Include opening quote
-                let target_end = target_match.end() + 1; // Include closing quote
-
-                let codemap = CodeMap::new(source_path.to_string(), content);
-                let start = Pos::new(target_start as u32);
-                let end = Pos::new(target_end as u32);
-                let span = Span::new(start, end);
-                return Some(codemap.file_span(span).resolve_span());
-            }
-        }
-    }
-
-    None
+) -> Option<ResolvedSpan> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let content = fs::read_to_string(source_path).ok()?;
+    let re = RE
+        .get_or_init(|| Regex::new(r#"(?s)moved\s*\(\s*"([^"]+)"\s*,\s*"([^"]+)"\s*\)"#).unwrap());
+    let span_range = re.captures_iter(&content).find_map(|caps| {
+        (&caps[1] == target_old_path && &caps[2] == target_new_path).then(|| {
+            let m = caps.get(if highlight_new_path { 2 } else { 1 }).unwrap();
+            Span::new(
+                Pos::new((m.start() - 1) as u32),
+                Pos::new((m.end() + 1) as u32),
+            )
+        })
+    })?;
+    Some(
+        CodeMap::new(source_path.to_string(), content)
+            .file_span(span_range)
+            .resolve_span(),
+    )
 }
 
-// Helper: validate that `value` matches the requested `typ` value.
 fn validate_type<'v>(
     name: &str,
     value: Value<'v>,
@@ -1311,70 +1135,39 @@ fn validate_type<'v>(
     if typ.downcast_ref::<EnumType>().is_some() && value.downcast_ref::<EnumValue>().is_some() {
         return Ok(());
     }
-
-    // Open intent is orthogonal to net type: an open net satisfies any net-shaped type.
-    if let Some(expected_type_name) = typ
-        .downcast_ref::<NetType>()
-        .map(|nt| &nt.type_name)
-        .or_else(|| {
-            typ.downcast_ref::<FrozenNetType>()
-                .map(|fnt| &fnt.type_name)
-        })
-        && let Some(matches) = net_matches_type_name(value, expected_type_name)
+    if let Some(expected) = typ.downcast_ref::<NetType>().map(|nt| &nt.type_name)
+        && let Some(matches) = net_matches_type_name(value, expected)
     {
         if matches {
             return Ok(());
         }
-
-        let actual_type_name =
-            net_type_name_from_value(value).expect("net match implies a net value");
-        anyhow::bail!(
-            "Input '{name}' has wrong net type: expected {expected_type_name}, got {actual_type_name}"
-        );
+        let actual = net_type_name_from_value(value).expect("net match implies a net value");
+        anyhow::bail!("Input '{name}' has wrong net type: expected {expected}, got {actual}");
     }
-
-    // InterfaceFactory validation
-    if (typ.downcast_ref::<InterfaceFactory>().is_some()
-        || typ.downcast_ref::<FrozenInterfaceFactory>().is_some())
-        && (value.downcast_ref::<InterfaceValue>().is_some()
-            || value.downcast_ref::<FrozenInterfaceValue>().is_some())
+    if typ.downcast_ref::<InterfaceFactory>().is_some()
+        && value.downcast_ref::<InterfaceValue>().is_some()
     {
         return Ok(());
     }
-
     if TypeType::unpack_value_opt(typ).is_some() {
-        let tc = TypeCompiled::new(typ, heap)?;
-        if tc.matches(value) {
+        if TypeCompiled::new(typ, heap)?.matches(value) {
             return Ok(());
         }
-
-        let rendered_value = format!("{value}").replace("FrozenValue(", "Value(");
-
+        let rendered = format!("{value}").replace("FrozenValue(", "Value(");
         anyhow::bail!(
-            "Input '{name}' (type) has wrong type for this placeholder: expected {typ}, got {rendered_value}"
+            "Input '{name}' (type) has wrong type for this placeholder: expected {typ}, got {rendered}"
         );
     }
-
-    let simple_type = typ.get_type();
-
-    match simple_type {
-        "str" | "string" | "String" if value.unpack_str().is_some() => {
-            return Ok(());
-        }
-        "int" | "Int" if value.unpack_i32().is_some() => {
-            return Ok(());
-        }
-        "float" | "Float" if value.downcast_ref::<StarlarkFloat>().is_some() => {
-            return Ok(());
-        }
+    match typ.get_type() {
+        "str" | "string" | "String" if value.unpack_str().is_some() => return Ok(()),
+        "int" | "Int" if value.unpack_i32().is_some() => return Ok(()),
+        "float" | "Float" if value.downcast_ref::<StarlarkFloat>().is_some() => return Ok(()),
         _ => {}
     }
-
-    let rendered_value = format!("{value}").replace("FrozenValue(", "Value(");
-
+    let rendered = format!("{value}").replace("FrozenValue(", "Value(");
     anyhow::bail!(
-        "Input '{name}' has wrong type for this placeholder: expected {typ}, got {rendered_value}"
-    );
+        "Input '{name}' has wrong type for this placeholder: expected {typ}, got {rendered}"
+    )
 }
 
 pub(crate) fn validate_or_convert<'v>(
@@ -1383,32 +1176,15 @@ pub(crate) fn validate_or_convert<'v>(
     typ: Value<'v>,
     eval: &mut Evaluator<'v, '_, '_>,
 ) -> anyhow::Result<Value<'v>> {
-    // First, try a direct type match.
     if validate_type(name, value, typ, eval.heap()).is_ok() {
         return Ok(value);
     }
-
     if let Some(converted) = try_implicit_type_conversion(value, typ, eval)? {
         validate_type(name, converted, typ, eval.heap())?;
         return Ok(converted);
     }
-
-    // None of the conversion paths worked – propagate the original validation error.
     validate_type(name, value, typ, eval.heap())?;
-    unreachable!();
-}
-
-fn config_allowed_type_supported<'v>(typ: Value<'v>) -> bool {
-    if typ.downcast_ref::<EnumType>().is_some() || typ.downcast_ref::<PhysicalValueType>().is_some()
-    {
-        return true;
-    }
-
-    let type_name = typ.to_string();
-    matches!(
-        type_name.as_str(),
-        "str" | "string" | "String" | "int" | "Int" | "float" | "Float" | "bool" | "Bool"
-    )
+    unreachable!()
 }
 
 pub(crate) fn normalize_allowed_values<'v>(
@@ -1420,47 +1196,42 @@ pub(crate) fn normalize_allowed_values<'v>(
     let Some(allowed) = allowed else {
         return Ok(None);
     };
-
-    if !config_allowed_type_supported(typ) {
+    let supported = typ.downcast_ref::<EnumType>().is_some()
+        || typ.downcast_ref::<PhysicalValueType>().is_some()
+        || matches!(
+            typ.to_string().as_str(),
+            "str" | "string" | "String" | "int" | "Int" | "float" | "Float" | "bool" | "Bool"
+        );
+    if !supported {
         anyhow::bail!(
             "config `{name}` uses unsupported type for `allowed`: expected str, int, float, bool, enum, or physical value type"
         );
     }
 
-    let mut normalized = Vec::new();
+    let candidates: Vec<Value<'v>> = if let Some(list) = StarlarkList::from_value(allowed) {
+        list.values().collect()
+    } else if let Some(tuple) = StarlarkTuple::from_value(allowed) {
+        tuple.values().collect()
+    } else if let Some(dict) = StarlarkDict::from_value(allowed) {
+        dict.entries().map(|(k, _)| k).collect()
+    } else {
+        anyhow::bail!("config `{name}` expects `allowed` to be a list, tuple, or dict");
+    };
+
+    let mut normalized = Vec::with_capacity(candidates.len());
     let mut seen = HashSet::new();
-    for candidate in allowed_candidates(name, allowed)? {
+    for candidate in candidates {
         let value = validate_or_convert(name, candidate, typ, eval)?;
         let key = value.to_repr();
-
         if !seen.insert(key.clone()) {
             anyhow::bail!("duplicate allowed value for config `{name}`: {key}");
         }
-
         normalized.push(value);
     }
-
     if normalized.is_empty() {
         anyhow::bail!("config `{name}` expects `allowed` to be non-empty");
     }
-
     Ok(Some(normalized))
-}
-
-fn allowed_candidates<'v>(name: &str, allowed: Value<'v>) -> anyhow::Result<Vec<Value<'v>>> {
-    if let Some(list) = ListRef::from_value(allowed) {
-        return Ok(list.iter().collect());
-    }
-
-    if let Some(tuple) = TupleRef::from_value(allowed) {
-        return Ok(tuple.iter().collect());
-    }
-
-    if let Some(dict) = DictRef::from_value(allowed) {
-        return Ok(dict.iter().map(|(key, _)| key).collect());
-    }
-
-    anyhow::bail!("config `{name}` expects `allowed` to be a list, tuple, or dict");
 }
 
 pub(crate) fn validate_allowed_config_value<'v>(
@@ -1471,21 +1242,15 @@ pub(crate) fn validate_allowed_config_value<'v>(
     let Some(allowed_values) = allowed_values else {
         return Ok(());
     };
-
     let got = value.to_repr();
-    let expected = allowed_values
-        .iter()
-        .map(|allowed| allowed.to_repr())
-        .collect::<Vec<_>>();
-
-    if expected.iter().any(|allowed| allowed == &got) {
+    let expected: Vec<_> = allowed_values.iter().copied().map(Value::to_repr).collect();
+    if expected.iter().any(|a| a == &got) {
         return Ok(());
     }
-
     anyhow::bail!(
         "invalid value for config `{name}`: got {got}; expected one of {}",
         expected.join(", ")
-    );
+    )
 }
 
 pub(crate) fn normalize_config_default<'v>(
@@ -1498,384 +1263,81 @@ pub(crate) fn normalize_config_default<'v>(
     let Some(default) = default else {
         return Ok(None);
     };
-
     let default = validate_or_convert(name, default, typ, eval)?;
     validate_allowed_config_value(name, default, allowed_values)?;
     Ok(Some(default))
 }
 
-/// Generate default value for io() parameters, optionally registering nets
 pub(crate) fn io_generated_default<'v>(
     eval: &mut Evaluator<'v, '_, '_>,
     typ: Value<'v>,
     name: &str,
     for_metadata_only: bool,
 ) -> starlark::Result<Value<'v>> {
-    let heap = eval.heap();
-
     match typ.get_type() {
         "NetType" => {
-            use crate::lang::net::instantiate_generated_net;
             instantiate_generated_net(typ, name.to_owned(), !for_metadata_only, false, eval)
         }
-        "InterfaceFactory" => {
-            // Use internal instantiation path with explicit registration control
-            use crate::lang::interface::{InstancePrefix, instantiate_interface};
-            instantiate_interface(
-                typ,
-                &InstancePrefix::from_root(name),
-                !for_metadata_only,
-                heap,
-                eval,
-            )
-        }
+        "InterfaceFactory" => instantiate_interface(
+            typ,
+            &InstancePrefix::from_root(name),
+            !for_metadata_only,
+            eval.heap(),
+            eval,
+        ),
         _ => default_for_type(eval, typ).map_err(starlark::Error::from),
     }
 }
 
-/// Run check functions on a value
 pub(crate) fn run_checks<'v>(
     eval: &mut Evaluator<'v, '_, '_>,
     checks: Option<Value<'v>>,
     value: Value<'v>,
 ) -> starlark::Result<()> {
-    if let Some(checks_value) = checks {
-        if let Some(checks_list) = ListRef::from_value(checks_value) {
-            // It's a list - iterate through all check functions
-            for check_fn in checks_list.iter() {
-                eval.eval_function(check_fn, &[value], &[])?;
-            }
-        } else {
-            // It's a single function - call it directly
-            eval.eval_function(checks_value, &[value], &[])?;
+    let Some(checks) = checks else {
+        return Ok(());
+    };
+    if let Some(list) = StarlarkList::from_value(checks) {
+        for check_fn in list.values() {
+            eval.eval_function(check_fn, &[value], &[])?;
         }
+    } else {
+        eval.eval_function(checks, &[value], &[])?;
     }
     Ok(())
 }
 
-/// Callable wrapper for nets() method on modules
-#[derive(Clone, Debug, Coerce, Trace, ProvidesStaticType, NoSerialize, Allocative, Freeze)]
-#[repr(C)]
-pub struct NetsCallableGen<V: ValueLifetimeless> {
-    module: V,
-}
-
-starlark_complex_value!(pub NetsCallable);
-
-impl<V: ValueLifetimeless> std::fmt::Display for NetsCallableGen<V> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Module.nets")
-    }
-}
-
-#[starlark_value(type = "function")]
-impl<'v, V: ValueLike<'v>> StarlarkValue<'v> for NetsCallableGen<V>
-where
-    Self: ProvidesStaticType<'v>,
-{
-    fn invoke(
-        &self,
-        _me: Value<'v>,
-        args: &Arguments<'v, '_>,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Result<Value<'v>> {
-        // Nets method takes no arguments
-        if args.len()? != 0 {
-            return Err(starlark::Error::new_other(anyhow::anyhow!(
-                "nets() takes no arguments"
-            )));
-        }
-
-        let heap = eval.heap();
-
-        // Get the module and collect its components
-        let module_ref = downcast_frozen_module!(self.module);
-        let components = eval.collect_components(module_ref.path());
-
-        // Build reverse mapping: net_name -> list of (comp_path, pin_name) tuples
-        let mut net_to_ports: HashMap<String, Vec<Value<'v>>> = HashMap::new();
-
-        for (comp_path, component_val) in components.iter() {
-            if let Some(component) = component_val.downcast_ref::<FrozenComponentValue>() {
-                for (pin_name, net_val) in component.connections().iter() {
-                    if let Some(net) = net_val.downcast_ref::<FrozenNetValue>() {
-                        let port_tuple = heap.alloc((
-                            heap.alloc_str(comp_path.to_string().as_str()),
-                            heap.alloc_str(pin_name),
-                        ));
-                        net_to_ports
-                            .entry(net.name().to_string())
-                            .or_default()
-                            .push(port_tuple.to_value());
-                    }
-                }
-            }
-        }
-
-        // Convert to starlark dict format
-        let nets_dict: Vec<_> = net_to_ports
-            .into_iter()
-            .map(|(net_name, port_tuples)| {
-                (
-                    heap.alloc_str(&net_name).to_value(),
-                    heap.alloc(port_tuples),
-                )
-            })
-            .collect();
-
-        Ok(heap.alloc(AllocDict(nets_dict)))
-    }
-}
-
-/// Callable wrapper for components() method on modules
-#[derive(Clone, Debug, Coerce, Trace, ProvidesStaticType, NoSerialize, Allocative, Freeze)]
-#[repr(C)]
-pub struct ComponentsCallableGen<V: ValueLifetimeless> {
-    module: V,
-}
-
-/// Callable wrapper for graph() method on modules
-#[derive(Clone, Debug, Coerce, Trace, ProvidesStaticType, NoSerialize, Allocative, Freeze)]
-#[repr(C)]
-pub struct GraphCallableGen<V: ValueLifetimeless> {
-    module: V,
-}
-
-starlark_complex_value!(pub ComponentsCallable);
-starlark_complex_value!(pub GraphCallable);
-
-impl<V: ValueLifetimeless> std::fmt::Display for ComponentsCallableGen<V> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Module.components")
-    }
-}
-
-#[starlark_value(type = "function")]
-impl<'v, V: ValueLike<'v>> StarlarkValue<'v> for ComponentsCallableGen<V>
-where
-    Self: ProvidesStaticType<'v>,
-{
-    fn invoke(
-        &self,
-        _me: Value<'v>,
-        args: &Arguments<'v, '_>,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Result<Value<'v>> {
-        // Components method takes no arguments
-        if args.len()? != 0 {
-            return Err(starlark::Error::new_other(anyhow::anyhow!(
-                "components() takes no arguments"
-            )));
-        }
-
-        let heap = eval.heap();
-
-        // Get the module and collect its components
-        let module_ref = downcast_frozen_module!(self.module);
-        let base_path = module_ref.path();
-        let components = eval.collect_components(base_path);
-
-        Ok(heap.alloc(AllocDict(
-            components
-                .iter()
-                .map(|(path, comp_val)| {
-                    let key = path.to_rel_string(base_path).unwrap_or_default();
-                    (heap.alloc_str(&key).to_value(), comp_val.to_value())
-                })
-                .collect::<Vec<_>>(),
-        )))
-    }
-}
-
-impl<V: ValueLifetimeless> std::fmt::Display for GraphCallableGen<V> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Module.graph")
-    }
-}
-
-#[starlark_value(type = "function")]
-impl<'v, V: ValueLike<'v>> StarlarkValue<'v> for GraphCallableGen<V>
-where
-    Self: ProvidesStaticType<'v>,
-{
-    fn invoke(
-        &self,
-        _me: Value<'v>,
-        args: &Arguments<'v, '_>,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Result<Value<'v>> {
-        // Graph method takes no arguments
-        if args.len()? != 0 {
-            return Err(starlark::Error::new_other(anyhow::anyhow!(
-                "graph() takes no arguments"
-            )));
-        }
-
-        let heap = eval.heap();
-
-        // Get the module and collect its components
-        let module_ref = downcast_frozen_module!(self.module);
-        let components = eval.collect_components(module_ref.path());
-
-        // Collect all component connections to build nets using proper types
-        use crate::graph::PortPath;
-        let mut net_to_ports: HashMap<String, Vec<PortPath>> = HashMap::new();
-        let mut component_pins: HashMap<ModulePath, Vec<String>> = HashMap::new();
-
-        for (comp_path, component_val) in components.iter() {
-            if let Some(component) = component_val.downcast_ref::<FrozenComponentValue>() {
-                let mut pins = Vec::new();
-                for (pin_name, net_val) in component.connections().iter() {
-                    if let Some(net) = net_val.downcast_ref::<crate::FrozenNetValue>() {
-                        let port_path = PortPath::new(comp_path.clone(), pin_name.clone());
-                        pins.push(pin_name.clone());
-
-                        net_to_ports
-                            .entry(net.name().to_string())
-                            .or_default()
-                            .push(port_path);
-                    }
-                }
-                if !pins.is_empty() {
-                    component_pins.insert(comp_path.clone(), pins);
-                }
-            }
-        }
-
-        // Collect public nets from module signature (io() parameters)
-        let mut public_nets = HashSet::new();
-        for param in module_ref.signature().iter() {
-            if !param.is_config {
-                // This is an io() parameter - extract nets from it
-                if let Some(actual_value) = &param.actual_value {
-                    public_nets.extend(ModuleValueGen::<V>::extract_nets_from_value(
-                        actual_value.to_value(),
-                    ));
-                }
-            }
-        }
-
-        // Build the CircuitGraph directly from the collected data
-        let graph = crate::graph::CircuitGraph::new(net_to_ports, component_pins, public_nets)
-            .map_err(|e| {
-                starlark::Error::new_other(anyhow::anyhow!("Failed to create circuit graph: {}", e))
-            })?;
-
-        // Create and return ModuleGraph object
-        let module_graph = ModuleGraphValueGen {
-            module: self.module.to_value(),
-            graph: Arc::new(graph),
-        };
-
-        Ok(heap.alloc_complex(module_graph))
-    }
-}
-
-/// ModuleType is used for type annotations (like ComponentType)
-#[derive(Debug, Trace, ProvidesStaticType, NoSerialize, Allocative, Freeze)]
-#[repr(C)]
-pub struct ModuleType;
-
-starlark_simple_value!(ModuleType);
-
-#[starlark_value(type = "Module")]
-impl<'v> StarlarkValue<'v> for ModuleType
-where
-    Self: ProvidesStaticType<'v>,
-{
-    fn invoke(
-        &self,
-        _me: Value<'v>,
-        args: &Arguments<'v, '_>,
-        eval: &mut Evaluator<'v, '_, '_>,
-    ) -> starlark::Result<Value<'v>> {
-        // Extract path parameter - Module only takes one positional argument
-        let path = args.positional1(eval.heap())?;
-
-        let path = path
-            .unpack_str()
-            .ok_or_else(|| {
-                starlark::Error::new_other(anyhow::anyhow!("Module path must be a string"))
-            })?
-            .to_string();
-
-        // Get the parent context from the evaluator's ContextValue if available
-        let parent_context = eval.eval_context().expect("expected eval context");
-        let span = eval.call_stack_top_location().unwrap().resolve_span();
-        let frozen_module = parent_context.resolve_and_eval_module(&path, Some(span))?;
-        let mut params: Vec<String> = vec!["name".to_string(), "properties".to_string()];
-        let mut param_types: SmallMap<String, String> = SmallMap::new();
-
-        let extra = frozen_module
-            .extra_value()
-            .and_then(|e| e.downcast_ref::<FrozenContextValue>())
-            .unwrap();
-        for param in extra.module.signature().iter() {
-            params.push(param.name.clone());
-            param_types.insert(param.name.clone(), param.type_value.to_string());
-        }
-        let loader = ModuleLoader {
-            name: extra.module.path.name().clone(),
-            source_path: extra.module.source_path.clone(),
-            params,
-            param_types,
-            frozen_module,
-        };
-
-        Ok(eval.heap().alloc(loader))
-    }
-
-    fn eval_type(&self) -> Option<starlark::typing::Ty> {
-        Some(<FrozenModuleValue as StarlarkValue>::get_type_starlark_repr())
-    }
-}
-
-impl std::fmt::Display for ModuleType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "<Module>")
-    }
-}
-
-/// Legacy property keys used to mark a module DNP. The endorsed path is the
-/// typed `dnp=` kwarg on `Module(...)`.
 pub(crate) const LEGACY_MODULE_DNP_KEYS: &[&str] =
     &["do_not_populate", "Do_not_populate", "DNP", "dnp"];
 
-fn warn_deprecated_module_property(eval: &Evaluator<'_, '_, '_>, message: String) {
-    let (path, span) = eval
-        .call_stack_top_location()
-        .map(|loc| (loc.file.filename().to_string(), Some(loc.resolve_span())))
-        .unwrap_or_else(|| (eval.source_path().unwrap_or_default(), None));
+fn warn_deprecated(eval: &Evaluator<'_, '_, '_>, kind: &str, message: &str) {
+    let site = current_declaration_site(eval);
     eval.add_diagnostic(
-        crate::Diagnostic::categorized(
-            &path,
-            &message,
-            "deprecated.module_property",
-            starlark::errors::EvalSeverity::Warning,
-        )
-        .with_span(span)
-        .with_call_stack(Some(eval.call_stack())),
+        Diagnostic::categorized(&site.path, message, kind, EvalSeverity::Warning)
+            .with_span(site.span)
+            .with_call_stack(Some(eval.call_stack())),
     );
 }
 
 pub(crate) fn warn_legacy_module_dnp_add_property(eval: &Evaluator<'_, '_, '_>, key: &str) {
-    if !LEGACY_MODULE_DNP_KEYS.contains(&key) {
-        return;
+    if LEGACY_MODULE_DNP_KEYS.contains(&key) {
+        warn_deprecated(
+            eval,
+            "deprecated.module_property",
+            &format!(
+                "`add_property(\"{key}\", ...)` is deprecated; pass `dnp=True` to Module() instead"
+            ),
+        );
     }
-    warn_deprecated_module_property(
-        eval,
-        format!(
-            "`add_property(\"{key}\", ...)` is deprecated; pass `dnp=True` to Module() instead"
-        ),
-    );
+}
+
+pub fn module_globals(builder: &mut GlobalsBuilder) {
+    builder.type_symbol::<ModuleValue>();
+    module_global_fns(builder);
 }
 
 #[starlark_module]
-pub fn module_globals(builder: &mut GlobalsBuilder) {
-    const Module: ModuleType = ModuleType;
-
-    /// Declare a configuration value requirement. Works analogously to `io()` but typically
-    /// used for primitive types coming from user configuration.
+fn module_global_fns(builder: &mut GlobalsBuilder) {
     fn config<'v>(
         args: &Arguments<'v, '_>,
         eval: &mut Evaluator<'v, '_, '_>,
@@ -1883,28 +1345,18 @@ pub fn module_globals(builder: &mut GlobalsBuilder) {
         invoke_config(args, eval)
     }
 
-    /// Deprecated. Record a path movement directive for refactoring support.
     fn moved<'v>(
-        #[starlark(require = pos)] old_path: String,
-        #[starlark(require = pos)] new_path: String,
+        #[starlark(require = pos)] old_path: &str,
+        #[starlark(require = pos)] new_path: &str,
         eval: &mut Evaluator<'v, '_, '_>,
     ) -> anyhow::Result<Value<'v>> {
-        let (path, span) = eval
-            .call_stack_top_location()
-            .map(|loc| (loc.file.filename().to_string(), Some(loc.resolve_span())))
-            .unwrap_or_else(|| (eval.source_path().unwrap_or_default(), None));
-        eval.add_diagnostic(
-            crate::Diagnostic::categorized(
-                &path,
-                "`moved()` is deprecated and will be removed in a future release",
-                "deprecated.moved",
-                starlark::errors::EvalSeverity::Warning,
-            )
-            .with_span(span)
-            .with_call_stack(Some(eval.call_stack())),
+        warn_deprecated(
+            eval,
+            "deprecated.moved",
+            "`moved()` is deprecated and will be removed in a future release",
         );
         if let Some(ctx) = eval.context_value() {
-            ctx.add_moved_directive(old_path, new_path, false);
+            ctx.add_moved_directive(old_path.to_owned(), new_path.to_owned(), false);
         }
         Ok(Value::new_none())
     }

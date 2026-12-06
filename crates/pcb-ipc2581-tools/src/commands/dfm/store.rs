@@ -1,16 +1,6 @@
-//! The DFM report as a single SQLite database. Every distinct layer, subject,
-//! role, note and shape is stored once and referenced by id; coordinates are
-//! integer nanometres. A finding's or site's short lists are JSON arrays in
-//! its own row, readable with SQLite's JSON functions. Comments inside each
-//! `CREATE` statement document its columns: SQLite keeps them, so readers see
-//! them in `.schema`.
-//!
-//! Findings say what is wrong and where; their sites hold the geometry. The
-//! scene is the checked material they are drawn over: each layer's shapes,
-//! in the frame of the Step that paints them, drawn wherever it is placed.
-
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::fmt::Write;
 use std::hash::Hash;
 
 use anyhow::{Context, Result};
@@ -19,14 +9,13 @@ use serde::Serialize;
 use serde_json::json;
 
 use super::report::{
-    DfmReport, LayerRef, REPORT_SCHEMA_VERSION, ReportBBox, ReportPoint, Shape, Subject,
-    to_nanometre,
+    DfmReport, LayerRef, MeasurementKind, REPORT_SCHEMA_VERSION, ReportBBox, ReportPoint, Shape,
+    SourceLocator, Subject, to_nanometre,
 };
+use super::{par_join, par_map};
 
-/// `DFMR`; `user_version` is the report schema version.
 const APPLICATION_ID: i32 = 0x4446_4d52;
 
-// Plain SQL and `json_extract`, which readers back to SQLite 3.9 parse.
 const SCHEMA: &str = "
 CREATE TABLE report ( -- report-level metadata; see key 'coordinate_system'
     key TEXT PRIMARY KEY,
@@ -135,36 +124,44 @@ SELECT
 FROM findings f JOIN rules r ON r.id = f.rule;
 ";
 
-/// The report's database file, byte for byte the same for the same report.
 pub(super) fn database(report: &DfmReport) -> Result<Vec<u8>> {
-    write(|connection| Writer::new(connection)?.report(report))
+    let cap = report
+        .scene
+        .as_ref()
+        .map_or(0, |s| s.passes.iter().map(|p| p.shapes.len()).sum());
+    write(|c| Writer::new(c, cap)?.report(c, report))
 }
 
-/// A report that could not be built: its metadata alone.
 pub(super) fn incomplete_database(report: &serde_json::Value) -> Result<Vec<u8>> {
-    write(|connection| {
-        let mut insert = connection.prepare("INSERT INTO report VALUES (?, ?)")?;
-        for (key, value) in report.as_object().into_iter().flatten() {
-            insert.execute(params![key, text(value)])?;
+    write(|c| {
+        let mut ins = c.prepare("INSERT INTO report VALUES (?, ?)")?;
+        for (k, v) in report.as_object().into_iter().flatten() {
+            ins.execute(params![k, text(v)])?;
         }
         Ok(())
     })
 }
 
-/// Fill a fresh in-memory database in one transaction. The same inserts in
-/// the same order lay out the same pages, so the file is reproducible.
 fn write(fill: impl FnOnce(&Connection) -> Result<()>) -> Result<Vec<u8>> {
-    let connection = Connection::open_in_memory()?;
-    connection.pragma_update(None, "application_id", APPLICATION_ID)?;
-    connection.pragma_update(None, "user_version", REPORT_SCHEMA_VERSION)?;
-    connection.execute_batch(SCHEMA)?;
-    let transaction = connection.unchecked_transaction()?;
-    fill(&transaction)?;
-    transaction.commit()?;
-    Ok(connection.serialize("main")?.to_vec())
+    let mut c = Connection::open_in_memory()?;
+    c.execute_batch(&format!(
+        "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF; PRAGMA temp_store=MEMORY; \
+         PRAGMA locking_mode=EXCLUSIVE; PRAGMA application_id={APPLICATION_ID}; \
+         PRAGMA user_version={REPORT_SCHEMA_VERSION}; {SCHEMA}"
+    ))?;
+    let tx = c.unchecked_transaction()?;
+    fill(&tx)?;
+    tx.commit()?;
+    Ok(c.serialize("main")?.to_vec())
 }
 
-/// A shape row, keyed by its stored values.
+fn prep<'a>(c: &'a Connection, table: &str, cols: usize) -> rusqlite::Result<Statement<'a>> {
+    c.prepare(&format!(
+        "INSERT INTO {table} VALUES ({})",
+        vec!["?"; cols].join(", ")
+    ))
+}
+
 #[derive(PartialEq, Eq, Hash)]
 struct Row {
     kind: &'static str,
@@ -178,355 +175,302 @@ struct Row {
 }
 
 impl Row {
-    fn new(shape: &Shape) -> Self {
+    fn new(s: &Shape) -> Self {
         Self {
-            kind: shape.kind,
-            center: shape.center.map(nanometres),
-            diameter: shape.diameter.map(f64::to_bits),
-            start: shape.start.map(nanometres),
-            end: shape.end.map(nanometres),
-            bounds: shape.bounding_box.map(bounds),
-            paths: (!shape.paths.is_empty()).then(|| encode(&shape.paths)),
-            width_mm: shape.width_mm.map(f64::to_bits),
+            kind: s.kind,
+            center: s.center.map(nanometres),
+            diameter: s.diameter.map(f64::to_bits),
+            start: s.start.map(nanometres),
+            end: s.end.map(nanometres),
+            bounds: s.bounding_box.map(bounds),
+            paths: (!s.paths.is_empty()).then(|| encode(&s.paths)),
+            width_mm: s.width_mm.map(f64::to_bits),
         }
     }
 }
 
-/// The ids of rows stored once, by content.
-struct Interned<K> {
-    ids: HashMap<K, i64>,
-}
+struct Interned<'a, K>(HashMap<K, i64>, Statement<'a>);
 
-impl<K: Eq + Hash> Interned<K> {
-    fn new() -> Self {
-        Self {
-            ids: HashMap::new(),
-        }
+impl<'a, K: Eq + Hash> Interned<'a, K> {
+    fn new(c: &'a Connection, table: &str, cols: usize, cap: usize) -> rusqlite::Result<Self> {
+        Ok(Self(HashMap::with_capacity(cap), prep(c, table, cols)?))
     }
 
-    /// The id of `key`'s row, inserted under the next id the first time.
     fn id(
         &mut self,
         key: K,
-        insert: impl FnOnce(&K, i64) -> rusqlite::Result<usize>,
+        ins: impl FnOnce(&mut Statement<'a>, &K, i64) -> rusqlite::Result<usize>,
     ) -> Result<i64> {
-        let next = self.ids.len() as i64;
-        Ok(match self.ids.entry(key) {
-            Entry::Occupied(entry) => *entry.get(),
-            Entry::Vacant(entry) => {
-                insert(entry.key(), next)?;
-                *entry.insert(next)
+        let next = self.0.len() as i64;
+        Ok(match self.0.entry(key) {
+            Entry::Occupied(e) => *e.get(),
+            Entry::Vacant(e) => {
+                ins(&mut self.1, e.key(), next)?;
+                *e.insert(next)
             }
         })
     }
 }
 
-struct Writer<'a> {
-    report: Statement<'a>,
-    rule: Statement<'a>,
-    unresolved: Statement<'a>,
-    layer: Statement<'a>,
-    role: Statement<'a>,
-    note: Statement<'a>,
-    subject: Statement<'a>,
-    shape: Statement<'a>,
-    finding: Statement<'a>,
-    site: Statement<'a>,
-    scene: Statement<'a>,
-    draw: Statement<'a>,
-    layers: Interned<String>,
-    roles: Interned<&'static str>,
-    notes: Interned<String>,
-    subjects: Interned<String>,
-    shapes: Interned<Row>,
+type SubjectKey<'a> = (
+    &'static str,
+    &'static str,
+    [Option<&'a str>; 5],
+    [Option<&'a SourceLocator>; 2],
+    Option<(u16, u16, &'static str)>,
+);
+
+struct Writer<'a, 'r> {
+    layers: Interned<'a, (&'r str, &'r str, Option<&'static str>)>,
+    roles: Interned<'a, &'static str>,
+    notes: Interned<'a, &'r str>,
+    subjects: Interned<'a, SubjectKey<'r>>,
+    shapes: Interned<'a, Row>,
 }
 
-impl<'a> Writer<'a> {
-    fn new(connection: &'a Connection) -> Result<Self> {
-        let insert = |table: &str, columns: usize| {
-            connection.prepare(&format!(
-                "INSERT INTO {table} VALUES ({})",
-                vec!["?"; columns].join(", ")
-            ))
-        };
+macro_rules! exec {
+    ($st:expr; $($p:expr),+ $(,)?) => { $st.execute(params![$($p),+])? };
+}
+
+impl<'a, 'r> Writer<'a, 'r> {
+    fn new(c: &'a Connection, shape_cap: usize) -> Result<Self> {
         Ok(Self {
-            report: insert("report", 2)?,
-            rule: insert("rules", 19)?,
-            unresolved: insert("unresolved", 7)?,
-            layer: insert("layers", 4)?,
-            role: insert("roles", 2)?,
-            note: insert("notes", 2)?,
-            subject: insert("subjects", 10)?,
-            shape: insert("shapes", 15)?,
-            finding: insert("findings", 14)?,
-            site: insert("sites", 15)?,
-            scene: insert("scene", 5)?,
-            draw: connection.prepare("INSERT OR IGNORE INTO draws VALUES (?, ?, ?)")?,
-            layers: Interned::new(),
-            roles: Interned::new(),
-            notes: Interned::new(),
-            subjects: Interned::new(),
-            shapes: Interned::new(),
+            layers: Interned::new(c, "layers", 4, 0)?,
+            roles: Interned::new(c, "roles", 2, 0)?,
+            notes: Interned::new(c, "notes", 2, 0)?,
+            subjects: Interned::new(c, "subjects", 10, 0)?,
+            shapes: Interned::new(c, "shapes", 15, shape_cap)?,
         })
     }
 
-    fn report(&mut self, report: &DfmReport) -> Result<()> {
+    fn report(&mut self, c: &'a Connection, report: &'r DfmReport) -> Result<()> {
         let scene = report
             .scene
             .as_ref()
             .context("a DFM database needs the report's scene")?;
-        let metadata = [
-            ("schema_version", text(&report.schema_version)),
-            ("generated_at", text(&report.generated_at)),
-            ("verdict", text(&report.verdict)),
-            ("tool", text(&report.tool)),
-            ("input", text(&report.input)),
-            ("pdk", text(&report.pdk)),
-            ("layout_target", text(&report.layout_target)),
-            ("coordinate_system", text(&report.coordinate_system)),
-            ("layout", text(&report.layout)),
-            ("summary", text(&report.summary)),
-            ("frames", text(&report.frames)),
-            ("scene", text(&json!({ "bounds": scene.bounds }))),
+        let serde_json::Value::Object(printed) = serde_json::to_value(report.summary_record())?
+        else {
+            unreachable!("a report summary serializes as an object");
+        };
+        let mut st_report = prep(c, "report", 2)?;
+        let saved = [
+            ("coordinate_system", json!(report.coordinate_system)),
+            ("layout", json!(report.layout)),
+            ("frames", json!(report.frames)),
+            ("scene", json!({ "bounds": scene.bounds })),
         ];
-        for (key, value) in metadata {
-            self.report.execute(params![key, value])?;
+        for (k, v) in printed
+            .into_iter()
+            .filter(|(k, _)| k != "rules")
+            .chain(saved.map(|(k, v)| (k.to_owned(), v)))
+        {
+            exec!(st_report; k, text(&v));
         }
+        let (mut st_rule, mut st_unres) = (prep(c, "rules", 19)?, prep(c, "unresolved", 7)?);
         let mut rules = HashMap::new();
-        for (rule, id) in report.rules.iter().zip(0_i64..) {
-            self.rule.execute(params![
-                id,
-                rule.id,
-                rule.title,
-                rule.finding_title,
-                label(&rule.severity),
-                rule.tier,
-                label(&rule.status),
-                rule.comparison,
-                rule.limit.normalized_value,
-                rule.limit.normalized_unit,
-                rule.limit.pdk_value,
-                rule.subject,
-                rule.quantity,
-                rule.method,
-                rule.checked as i64,
-                rule.finding_count as i64,
-                rule.skip_reason,
-                text(&rule.assumptions),
-                text(&rule.view),
-            ])?;
-            for unresolved in &rule.unresolved {
-                let [x, y] = nanometres(unresolved.point);
-                self.unresolved.execute(params![
-                    id,
-                    unresolved.frame,
-                    to_nanometre(unresolved.actual_mm),
-                    to_nanometre(unresolved.uncertainty_mm),
-                    x,
-                    y,
-                    text(&unresolved.layers),
-                ])?;
+        for (r, id) in report.rules.iter().zip(0_i64..) {
+            exec!(st_rule; id, r.id, r.title, r.finding_title, label(&r.severity), r.tier, label(&r.status), r.comparison, r.limit.normalized_value, r.limit.normalized_unit, r.limit.pdk_value, r.subject, r.quantity, r.method, r.checked as i64, r.finding_count as i64, r.skip_reason, text(&r.assumptions), text(&r.view));
+            for u in &r.unresolved {
+                let [x, y] = nanometres(u.point);
+                exec!(st_unres; id, u.frame, to_nanometre(u.actual_mm), to_nanometre(u.uncertainty_mm), x, y, text(&u.layers));
             }
-            rules.insert(rule.id.as_str(), id);
+            rules.insert(r.id.as_str(), id);
         }
-        for (finding, id) in report.findings.iter().zip(0_i64..) {
+        let (finding_pre, pass_rows) = par_join(
+            || {
+                par_map(&report.findings, |f| {
+                    let sites: Vec<_> = f
+                        .sites
+                        .iter()
+                        .map(|s| {
+                            let ev: Vec<_> = s
+                                .evidence
+                                .iter()
+                                .map(|it| {
+                                    let mut sh = it.shape.clone();
+                                    sh.simplify();
+                                    Row::new(&sh)
+                                })
+                                .collect();
+                            (text(&s.measurement), ev)
+                        })
+                        .collect();
+                    (text(&f.measurement), sites)
+                })
+            },
+            || {
+                par_map(&scene.passes, |p| {
+                    par_map(&p.shapes, |(_, sh)| Row::new(sh))
+                })
+            },
+        );
+        let (mut st_finding, mut st_site) = (prep(c, "findings", 14)?, prep(c, "sites", 15)?);
+        for ((f, (f_meas, site_pre)), id) in report.findings.iter().zip(finding_pre).zip(0_i64..) {
             let rule = rules
-                .get(finding.rule_id.as_str())
+                .get(f.rule_id.as_str())
                 .expect("checks create every finding from a configured rule");
-            let point = finding.location.point.map(nanometres);
-            let bbox = finding.location.bounding_box.map(bounds);
-            let layers = self.layers(&finding.layers)?;
-            let subjects = self.subjects(&finding.subjects)?;
-            self.finding.execute(params![
-                id,
-                finding.id,
-                rule,
-                finding.frame,
-                text(&finding.measurement),
-                finding.message,
-                point.map(|[x, _]| x),
-                point.map(|[_, y]| y),
-                bbox.map(|bbox| bbox[0]),
-                bbox.map(|bbox| bbox[1]),
-                bbox.map(|bbox| bbox[2]),
-                bbox.map(|bbox| bbox[3]),
-                layers,
-                subjects,
-            ])?;
-            for (site, position) in finding.sites.iter().zip(0_i64..) {
-                let [min_x, min_y, max_x, max_y] = bounds(site.bounding_box);
-                let layers = self.layers(&site.layers)?;
-                let subjects = self.subjects(&site.subjects)?;
-                let witnesses = site
-                    .witnesses
-                    .iter()
-                    .map(|witness| {
-                        let [x, y] = nanometres(witness.point);
-                        Ok((self.role(witness.role)?, x, y))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let evidence = site
-                    .evidence
-                    .iter()
-                    .map(|item| {
-                        // Vertices finer than the simplification tolerance
-                        // only bloat the stored evidence.
-                        let mut shape = item.shape.clone();
-                        shape.simplify();
-                        Ok((self.role(item.role)?, self.shape(&shape)?))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let note = site.note.as_ref().map(|note| self.note(note)).transpose()?;
-                self.site.execute(params![
-                    id,
-                    position,
-                    site.id,
-                    text(&site.measurement),
-                    label(&site.measurement_kind),
-                    to_nanometre(site.uncertainty_mm),
-                    min_x,
-                    min_y,
-                    max_x,
-                    max_y,
-                    note,
-                    layers,
-                    subjects,
-                    text(&witnesses),
-                    text(&evidence),
-                ])?;
+            let (pt, bb) = (
+                f.location.point.map(nanometres),
+                f.location.bounding_box.map(bounds),
+            );
+            let (layers, subjects) = (self.layers(&f.layers)?, self.subjects(&f.subjects)?);
+            exec!(st_finding; id, f.id, rule, f.frame, f_meas, f.message, pt.map(|p| p[0]), pt.map(|p| p[1]), bb.map(|b| b[0]), bb.map(|b| b[1]), bb.map(|b| b[2]), bb.map(|b| b[3]), layers, subjects);
+            for ((s, (s_meas, rows)), pos) in f.sites.iter().zip(site_pre).zip(0_i64..) {
+                let [x0, y0, x1, y1] = bounds(s.bounding_box);
+                let (layers, subjects) = (self.layers(&s.layers)?, self.subjects(&s.subjects)?);
+                let witnesses = json_array(&s.witnesses, |w, out| {
+                    let [x, y] = nanometres(w.point);
+                    let role = self
+                        .roles
+                        .id(w.role, |st, _, id| st.execute(params![id, w.role]))?;
+                    let _ = write!(out, "[{role},{x},{y}]");
+                    Ok(())
+                })?;
+                let evidence = json_array(s.evidence.iter().zip(rows), |(it, row), out| {
+                    let role = self
+                        .roles
+                        .id(it.role, |st, _, id| st.execute(params![id, it.role]))?;
+                    let shape = self.shape_row(row)?;
+                    let _ = write!(out, "[{role},{shape}]");
+                    Ok(())
+                })?;
+                let note = s
+                    .note
+                    .as_deref()
+                    .map(|n| self.notes.id(n, |st, _, id| st.execute(params![id, n])))
+                    .transpose()?;
+                exec!(st_site; id, pos, s.id, s_meas, measurement_kind_label(s.measurement_kind), to_nanometre(s.uncertainty_mm), x0, y0, x1, y1, note, layers, subjects, witnesses, evidence);
             }
         }
-        for (pass, id) in scene.passes.iter().zip(0_i64..) {
-            self.scene.execute(params![
-                id,
-                pass.label,
-                pass.feature,
-                pass.layer,
-                pass.color
-            ])?;
-            for (frame, shape) in &pass.shapes {
-                let shape = self.shape(shape)?;
-                self.draw.execute(params![id, frame, shape])?;
+        let (mut st_scene, mut st_draw) = (prep(c, "scene", 5)?, prep(c, "draws", 3)?);
+        for ((p, rows), id) in scene.passes.iter().zip(pass_rows).zip(0_i64..) {
+            exec!(st_scene; id, p.label, p.feature, p.layer, p.color);
+            let mut draws: Vec<_> = p
+                .shapes
+                .iter()
+                .zip(rows)
+                .map(|((f, _), r)| Ok((*f, self.shape_row(r)?)))
+                .collect::<Result<_>>()?;
+            draws.sort_unstable();
+            draws.dedup();
+            for (frame, shape) in draws {
+                exec!(st_draw; id, frame, shape);
             }
         }
         Ok(())
     }
 
-    /// The ids of `layers`, as a JSON array.
-    fn layers(&mut self, layers: &[LayerRef]) -> Result<String> {
-        let ids = layers
-            .iter()
-            .map(|layer| {
-                self.layers.id(text(layer), |_, id| {
-                    self.layer
-                        .execute(params![id, layer.name, layer.function, layer.side])
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(text(&ids))
-    }
-
-    fn role(&mut self, role: &'static str) -> Result<i64> {
-        self.roles
-            .id(role, |_, id| self.role.execute(params![id, role]))
-    }
-
-    fn note(&mut self, note: &str) -> Result<i64> {
-        self.notes.id(note.to_owned(), |_, id| {
-            self.note.execute(params![id, note])
+    fn layers(&mut self, layers: &'r [LayerRef]) -> Result<String> {
+        json_array(layers, |l, out| {
+            let id = self
+                .layers
+                .id((&l.name, &l.function, l.side), |st, _, id| {
+                    st.execute(params![id, l.name, l.function, l.side])
+                })?;
+            let _ = write!(out, "{id}");
+            Ok(())
         })
     }
 
-    /// The ids of `subjects`, as a JSON array.
-    fn subjects(&mut self, subjects: &[Subject]) -> Result<String> {
-        let ids = subjects
-            .iter()
-            .map(|subject| {
-                self.subjects.id(text(subject), |_, id| {
-                    self.subject.execute(params![
-                        id,
-                        subject.role,
-                        subject.kind,
-                        subject.name,
-                        subject.reference_designator,
-                        subject.pin,
-                        subject.net,
-                        subject.padstack_ref,
-                        subject
-                            .provenance
-                            .as_ref()
-                            .or(subject.source.as_ref())
-                            .map(text),
-                        subject.drill_span.as_ref().map(text),
-                    ])
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(text(&ids))
-    }
-
-    fn shape(&mut self, shape: &Shape) -> Result<i64> {
-        self.shapes.id(Row::new(shape), |shape, id| {
-            let x = |point: Option<[i64; 2]>| point.map(|[x, _]| x);
-            let y = |point: Option<[i64; 2]>| point.map(|[_, y]| y);
-            self.shape.execute(params![
-                id,
-                shape.kind,
-                x(shape.center),
-                y(shape.center),
-                shape.diameter.map(f64::from_bits),
-                x(shape.start),
-                y(shape.start),
-                x(shape.end),
-                y(shape.end),
-                shape.bounds.map(|bounds| bounds[0]),
-                shape.bounds.map(|bounds| bounds[1]),
-                shape.bounds.map(|bounds| bounds[2]),
-                shape.bounds.map(|bounds| bounds[3]),
-                shape.paths,
-                shape.width_mm.map(f64::from_bits),
-            ])
+    fn subjects(&mut self, subjects: &'r [Subject]) -> Result<String> {
+        json_array(subjects, |s, out| {
+            let key = (
+                s.role,
+                s.kind,
+                [
+                    s.name.as_deref(),
+                    s.reference_designator.as_deref(),
+                    s.pin.as_deref(),
+                    s.net.as_deref(),
+                    s.padstack_ref.as_deref(),
+                ],
+                [s.source.as_ref(), s.provenance.as_ref()],
+                s.drill_span
+                    .as_ref()
+                    .map(|d| (d.first_copper_index, d.last_copper_index, d.interpretation)),
+            );
+            let id = self.subjects.id(key, |st, _, id| {
+                Ok(exec!(st; id, s.role, s.kind, s.name, s.reference_designator, s.pin, s.net, s.padstack_ref, s.provenance.as_ref().or(s.source.as_ref()).map(text), s.drill_span.as_ref().map(text)))
+            })?;
+            let _ = write!(out, "{id}");
+            Ok(())
         })
     }
+
+    fn shape_row(&mut self, row: Row) -> Result<i64> {
+        self.shapes.id(row, |st, s, id| {
+            let xy = |p: Option<[i64; 2]>| (p.map(|p| p[0]), p.map(|p| p[1]));
+            let ((cx, cy), (sx, sy), (ex, ey)) = (xy(s.center), xy(s.start), xy(s.end));
+            Ok(exec!(st; id, s.kind, cx, cy, s.diameter.map(f64::from_bits), sx, sy, ex, ey, s.bounds.map(|b| b[0]), s.bounds.map(|b| b[1]), s.bounds.map(|b| b[2]), s.bounds.map(|b| b[3]), s.paths, s.width_mm.map(f64::from_bits)))
+        })
+    }
+}
+
+fn json_array<I: IntoIterator>(
+    items: I,
+    mut fmt: impl FnMut(I::Item, &mut String) -> Result<()>,
+) -> Result<String> {
+    let mut out = String::from("[");
+    for (i, item) in items.into_iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        fmt(item, &mut out)?;
+    }
+    out.push(']');
+    Ok(out)
 }
 
 fn text(value: &impl Serialize) -> String {
     serde_json::to_string(value).expect("report records serialize")
 }
-
-/// A unit enum as its bare snake_case name.
 fn label(value: &impl Serialize) -> String {
     text(value).trim_matches('"').to_owned()
 }
 
-fn nanometres(point: ReportPoint) -> [i64; 2] {
-    [point.x, point.y].map(|millimetres| (millimetres * 1e6).round() as i64)
+fn measurement_kind_label(kind: MeasurementKind) -> &'static str {
+    match kind {
+        MeasurementKind::Diameter => "diameter",
+        MeasurementKind::AspectRatio => "aspect_ratio",
+        MeasurementKind::NominalWidth => "nominal_width",
+        MeasurementKind::InscribedWidth => "inscribed_width",
+        MeasurementKind::Clearance => "clearance",
+        MeasurementKind::RadialEnclosure => "radial_enclosure",
+        MeasurementKind::Overlap => "overlap",
+        MeasurementKind::OutsideBoard => "outside_board",
+        MeasurementKind::MissingCopper => "missing_copper",
+    }
 }
 
-fn bounds(bbox: ReportBBox) -> [i64; 4] {
-    let [min_x, min_y] = nanometres(bbox.min);
-    let [max_x, max_y] = nanometres(bbox.max);
-    [min_x, min_y, max_x, max_y]
+fn nanometres(p: ReportPoint) -> [i64; 2] {
+    [(p.x * 1e6).round() as i64, (p.y * 1e6).round() as i64]
+}
+fn bounds(b: ReportBBox) -> [i64; 4] {
+    let ([x0, y0], [x1, y1]) = (nanometres(b.min), nanometres(b.max));
+    [x0, y0, x1, y1]
 }
 
 fn encode(paths: &[Vec<ReportPoint>]) -> Vec<u8> {
+    let npts: usize = paths.iter().map(Vec::len).sum();
+    let mut bytes = Vec::with_capacity(1 + paths.len() * 2 + npts * 6);
+    let push = |bytes: &mut Vec<u8>, v: i64| {
+        let mut z = ((v << 1) ^ (v >> 63)) as u64;
+        while z >= 0x80 {
+            bytes.push(z as u8 | 0x80);
+            z >>= 7;
+        }
+        bytes.push(z as u8);
+    };
+    push(&mut bytes, paths.len() as i64);
+    for p in paths {
+        push(&mut bytes, p.len() as i64);
+    }
     let mut last = [0, 0];
-    let deltas = paths.iter().flatten().flat_map(|&point| {
-        let point = nanometres(point);
-        let delta = [point[0] - last[0], point[1] - last[1]];
-        last = point;
-        delta
-    });
-    std::iter::once(paths.len() as i64)
-        .chain(paths.iter().map(|path| path.len() as i64))
-        .chain(deltas)
-        .fold(Vec::new(), |mut bytes, value| {
-            let mut zigzag = ((value << 1) ^ (value >> 63)) as u64;
-            while zigzag >= 0x80 {
-                bytes.push(zigzag as u8 | 0x80);
-                zigzag >>= 7;
-            }
-            bytes.push(zigzag as u8);
-            bytes
-        })
+    for p in paths.iter().flatten() {
+        let pt = nanometres(*p);
+        push(&mut bytes, pt[0] - last[0]);
+        push(&mut bytes, pt[1] - last[1]);
+        last = pt;
+    }
+    bytes
 }

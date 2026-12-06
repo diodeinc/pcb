@@ -8,9 +8,239 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
-### Removed
+### Changed
 
+- `pcb step export` without `--include-pads`, `--include-tracks` or `--include-zones` makes the board body the board's full manufactured thickness, outer copper and solder mask included, where KiCad's body leaves both out. Silkscreen, solder mask and component models move out to the new surfaces. Exports with copper keep KiCad's layout.
+
+### Fixed
+
+- `pcb open` reports an error when the KiCad editor it launched exits unsuccessfully, such as a KiCad build that macOS refuses to run, instead of treating it as a normal close. Open in KiCad then shows the failure; edits still get their final sync.
+- `pcb open` and `pcb layout` no longer fail after a finished sync when releasing the sandbox lock fails, such as during a brief sandbox platform outage. They warn instead; the lock expires on its own within 90 seconds.
+- `pcb step export` no longer adds near-full arcs or stray discs to the solder mask where mask openings meet or run along curved `Edge.Cuts` edges. Such mask faces reached off the board and gave CAD tools unbounded extents.
+
+## [0.4.110] - 2026-12-04
+
+### Changed
+
+- `pcb open` on a sandbox `.kicad_pcb` or `.kicad_sch` syncs the same KiCad files as a `.kicad_pro`: the sheets, board, libraries, and 3D models under its folder. Pcbnew now gets project-local footprint libraries and models in subfolders. Unrelated files beside a board, such as notes, are no longer downloaded.
+- Recovery sessions saved by pcb 0.4.108 or earlier report a sync conflict for edited files instead of overwriting the sandbox; reconcile them from the local recovery folder.
+
+## [0.4.109] - 2026-12-04
+
+### Changed
+
+- `pcb ipc board-array create --auto` places the rail artwork's printed Data Matrix and its title block as separate pieces, so a title block that does not fit beside the symbol moves to another rail with all its fields instead of dropping them.
+- The rail artwork's serial blank is placed only on the left or right rail of the array as emitted, clear of the top and bottom rails that conveyors and marking stations clamp, and ahead of the graduation and coupons so its SERIAL text cell keeps its room.
+- The rail artwork's brand tablet is the Diode mark alone on a 3.7 × 3.2 mm copper square, without the wordmark.
+- The rail artwork's graduation keeps its outline inside the room it claims, so no piece sits closer than the 0.35 mm rail clearance to another.
+- `pcb gltf export` groups copper by layer and adds per-vertex `_NET_ID` attributes to copper, pads, and vias. The root node’s `extras.pcb` manifest is now `pcb-scene/2` and includes stackup metadata and board and footprint bounds.
+- `pcb ipc board-array create --copper-balance` measures interior honeycomb cells directly and reuses unchanged sections of the perimeter when pruning narrow pockets.
+
+### Fixed
+
+- Copper balancing checks each rim contact for thin necks and opens undersized pockets at rounded wall ends, in shallow rim notches, and along extended stretches of the perimeter.
+- Copper-area estimates include the round ends of wider honeycomb walls where they extend into a neighboring cell.
+
+## [0.4.108] - 2026-12-04
+
+### Added
+
+- `pcb gltf export` (and `pcb-step` board loading) accepts standalone `.kicad_mod` footprints (`(footprint ...)` and legacy KiCad 5 `(module ...)`), rendering pads, drills, paste, silkscreen, and embedded or resolved 3D models without requiring `Edge.Cuts` or adding a board body unless `--synthesize-outline` is passed.
+- `pcb ipc fab-drawing` draws a `fab-panel create` fabrication panel as a fab panel: the stock with its margins, layer stack, and every assembly panel outlined, numbered, typed, and placed, then each assembly-panel design's own board, drill, array, and tooling sheets, with fiducial and tooling tags numbered per array.
+- Castellated holes, plated holes a board outline cuts through, are tagged `CastellatedDrill` in drill files and called out on fabrication drawings' board outlines and drill tables.
+- `pcb ipc board-array create --auto` docks a framed SERIAL cell to each side's serial blank, its value left blank for the serial number as human-readable text and declared on the marking layer in a `Set` tagged `diode.marking_area="serial_text"`. The serial blank is placed before the Morse bar; when the cell does not fit, the blank is placed without it.
+
+### Changed
+
+- `pcb release` names the board step of its IPC-2581 file after the board (`Porter`) instead of the layout file (`layout`), and writes the release version where KiCad left the BOM revision as `${PCB_VERSION}`, so fabrication drawings, board arrays, and fab panels made from a release carry its name and version.
+- Fabrication-panel Gerber exports have one profile: `Fab_Panel_Outline.gm1` now carries the cutouts formerly in `Board_Cutouts.gm1`, and `Assembly_Panel_Outlines.gm1` is an `ArrayDrawing` instead of a second `Profile`, so `pcb gerber render` and CAM no longer take the assembly panels for openings.
+- Every HTTPS connection from `pcb` and `pcbc` offers the post-quantum hybrid key exchange X25519MLKEM768 first, falling back to X25519, P-256, and P-384 for servers without it. TLS now uses the `aws-lc-rs` crypto provider instead of `ring`.
+- `pcb layout` syncs by editing the KiCad board file directly instead of driving KiCad's Python API: a sync is deterministic, writes the board once and only on change, and no longer needs KiCad's Python. Boards are read and written in the KiCad 10 format. `kicad-cli` runs only to upgrade a board from an older KiCad, to convert a module layout older than KiCad 9, or to embed a newly used font; library footprints of any KiCad version are read without it. `layout.log` lists the operations applied; `snapshot.layout.json` is no longer written.
+- `pcb layout --check` also asks the sync what it would change, and warns (`layout.sync.pending`) when the netlists compare equal but a sync would still edit the layout.
+
+### Fixed
+
+- `io(NotConnected(), optional=True)` declares an io that stays not connected when omitted, instead of failing with "requires a Net or interface type, got Net".
+- The `io()` `default=` deprecation warning has kind `deprecated.io_default`, so `-S` suppresses it, and `pcb fix` rewrites `io(Net, default=NotConnected())` to `io(NotConnected())`.
+- `pcb layout` clears the net of a pad the netlist no longer connects, which `pcb layout --check` reported after every sync.
+- Two instances of a module that brings its own layout no longer land on each other's routing and zones.
+- `pcb layout` keeps one group per module. When a board has several groups named as one module, which older syncs left and KiCad's Duplicate makes, the fullest stays and takes what the others hold; before, the groups traded members and the board was left with half-empty ones.
+- `pcb layout` leaves a footprint in a group the designer made inside its module's group, instead of taking it back out.
+- `pcb layout` puts the group of a module that is inside a module with one child into the nearest group around it, and removes every duplicate footprint and group of what left the netlist in one sync instead of one per sync.
+
+## [0.4.107] - 2026-11-30
+
+### Added
+
+- `pcb ipc board-array create --auto` declares each side's serial blank on a `DOCUMENT` layer (`Board_Array_Marking_Top`, `Board_Array_Marking_Bottom`) in a `Set` tagged `diode.marking_area="serial_data_matrix"`, with the symbol (`ecc200_12x36`) and module size it is sized for, so marking tooling can find it.
+
+### Changed
+
+- `pcb build` is over 2x faster.
+- `pcb layout` and `pcb import` parse, patch, format, and write KiCad files faster.
+- Duplicate child names in a module (`module.duplicate_child_name`) are an error instead of a warning.
+- `pcb ipc gerber` and `pcb gerber normalize`/`compare` warn about source geometry a layer cannot carry.
+- `pcb-ir`: the imported IPC-2581 design is `dialects::ipc::Design` and its physical view is `dialects::physical`; Step-graph artwork and board-array fabrication profiles moved in from `pcb-ipc2581-tools`; the `mask` dialect is removed in favour of `artwork::compose_layer_image`.
+
+### Fixed
+
+- `pcb apply schematic` no longer adds scalar sheet pins for ports a bus-alias sheet pin already carries.
+- `pcb layout` no longer warns `layout.sync.stale_footprint` for unchanged embedded 3D models saved by KiCad 9.
+- `pcb ipc gerber` numbers copper layers and blind/buried drill spans by the stackup, not declaration order.
+- `pcb ipc cpl` takes population from the BOM the design references, so variant BOMs that disagree no longer fail.
+- `pcb ipc interposer` handles nested or rotated packing Steps and no longer drills mouse-bite perforations.
+- `pcb ipc dfm` reports a feature's Set number as it is in its own Step.
+- IPC-2581 rendering keeps butt and square caps on strokes wider than their arc, and PNG output skips zero-width strokes.
+- IPC-2581 import warns about holes and slots on layers that cannot image them, skipped user-primitive text, and StepRepeats on non-panel Steps.
+
+## [0.4.106] - 2026-11-29
+
+### Added
+
+- `pcb fmt` accepts multiple file and directory paths.
+- `pcb ipc board-array create --auto` draws frame rail artwork (Diode mark, Data Matrix, title block, labels, and coupons); pass `--no-rail-art` to omit it.
+
+### Changed
+
+- `pcb ipc` copper balancing emits a dark-only hexagonal line web instead of perforated solid planes with negative voids.
+- Missing BOM part info (`bom.unspecified`, `bom.underspecified`) warns in `pcb build`, `pcb bom`, `pcb layout`, and the LSP, while remaining an error in `pcb publish` and release checks.
+- `pcb publish --check` runs in place instead of copying the workspace into `/tmp`, and `pcb publish` evaluates Zener once instead of twice.
+- Updated `starlark-rust` to latest upstream for faster evaluation and lower peak memory.
+
+### Fixed
+
+- `pcb apply schematic` keeps sheet pins in sync with module interfaces, places new parts on their module's primary page, stops stacking redundant global labels on sheet-pin nets, and reports `unchanged` on byte-identical outputs.
+- `pcb layout` preserves pad UUIDs on footprint updates when same-number pads share a center.
+- Starlark LSP go-to-definition and completion edits use UTF-16 columns, fixing positions on lines with non-ASCII characters (e.g., `10kΩ`).
+- `builtin.add_component_modifier()` accepts callbacks typed as `Component`.
+- Nix builds bundle embedded `pcbc` assets.
+
+## [0.4.105] - 2026-11-23
+
+### Added
+
+- DFM `stackup_template` includes its build: `board_thickness_mm`, `outer_copper_oz`, `inner_copper_oz`.
+
+### Fixed
+
+- DFM picks a stackup template only from a build the PDK's board-thickness rule allows for the board. The JLCPCB PDK drops 11 builds that rule rejects.
+
+## [0.4.104] - 2026-11-23
+
+### Added
+
+- DFM reports name the PDK stackup template the fab builds the board on, as `stackup_template`: the closest to its dielectric gaps, including when a `PROPOSED` stackup matches none. The JLCPCB PDK's templates carry JLCPCB's order `code` and `lamination_fee` flag, refreshed from JLCPCB.
+- `advanced` DFM PDK (`pcb dfm --pdk advanced`) for 1-8 layer, 1 oz, through-hole boards that a fine-line fab prices without a manual quote: 0.091 mm copper spacing, 0.074 mm via rings, 6 mil plated holes, 4 mil traces and an 8.5 aspect ratio.
+
+### Fixed
+
+- `pcb ipc info` reports `outer_copper_nominal_oz` and `inner_copper_nominal_oz` only when every layer names that standard weight, as DFM judges each layer. A 30 µm and a 29 µm inner layer no longer report 1 oz.
+
+## [0.4.103] - 2026-11-19
+
+### Changed
+
+- `pcb bom` sends the signed-in user's token and the workspace named in `pcb.toml`, so workspace members also see their workspace's own stock. It still works without signing in.
+- `pcb bom` shows the selected source in its table and labels workspace-owned stock `Diode (Reserve)` in table and JSON output, distinct from shared `Diode` stock. Alternative stock counts keep these inventory pools separate.
+- `Component()` errors when `mpn` or `manufacturer` is not a string, instead of silently ignoring it.
+
+### Fixed
+
+- Gerber X2 attribute values escape `#`, `&`, `[` and `]` as `\uXXXX`, so net and component names containing them stay readable to CAM systems.
+- Gerber filled regions sit on a 1 µm grid, so CAM systems that read coordinates at a coarser resolution (such as ODB++/Genesis at 2.5 nm) no longer see self-intersecting polygons and refuse to import plane layers. Region edges can sit up to 0.5 µm from the traces and pads they meet.
+- stdlib `TestPoint` Keystone variants carry their Keystone Electronics part (5005–5009 by color), so boards that use them build instead of failing with missing part information.
+- When the API rejects a saved login's refresh token, `pcb` removes the login and asks you to run `pcb auth login`, instead of resending the dead token on every command.
+- `pcb layout` writes each netclass impedance target to the `.kicad_pro` as a KiCad tuning profile of the netclass's name, assigned to it, so KiCad and the layout viewer show it. A class with both targets gets the differential one. `pcb import` reads the targets back into the generated `NetClass`.
+- `pcb ipc2581 dfm check` measures a hole or slot drilled through several lands of one pad instead of reporting its rules as not evaluated.
+- `pcb ipc2581 assembly` links a hole to the termination of its own padstack, and no longer warns `ambiguous_hole_termination` when the terminations it overlaps are one pad.
+
+## [0.4.102] - 2026-11-13
+
+### Changed
+
+- `pcb step export` writes smaller files and is faster on boards with large models.
+- JLCPCB and standard DFM PDKs: PTH-to-PTH drill spacing warns below 0.45 mm, fails below 0.40 mm.
+- JLCPCB DFM PDK: PTH-to-copper clearance warns below 0.35 mm (outer) / 0.30 mm (inner), fails below 0.24 mm.
+- `pcb layout` syncs solder mask clearance and minimum width from the `.zen`, overwriting KiCad values.
+- `pcb ipc2581 gerber` tags board array tab perforations as `MechanicalDrill,Breakout`.
+
+### Fixed
+
+- `pcb layout` and `pcb import` store solder mask settings in the `.kicad_pcb` instead of the `.kicad_pro`.
+- `pcb ipc2581 dfm check` checks board array tab perforations as mouse bites, so default tab arrays pass. Recreate existing arrays.
+
+## [0.4.101] - 2026-11-11
+
+### Fixed
+
+- `pcb build` and `pcb publish --check` no longer keep every symbol of each KiCad symbol library they load parsed in memory, which ran a large workspace out of memory. A full-workspace check of a registry with 1,920 boards now peaks at 610 MiB instead of 3.9 GiB.
+
+## [0.4.100] - 2026-11-09
+
+### Fixed
+
+- `pcb layout` takes the new embedded 3D model when a footprint's FPID (version) changes, even when the model keeps its STEP filename, instead of keeping the old model on the new footprint. A sync that would give a footprint keeping its board copy a different model under the same filename now fails and names both footprints, and a footprint that keeps its board copy while its library model changed gets a warning.
+- `pcb bom` and `pcb ipc2581 bom` read supplier prices as `amountMicros`, the API's current money format, so BOMs get offers, stock, and prices again.
+- `pcb bom` and `pcb ipc2581 bom` fail with an error when availability cannot be fetched, instead of printing a BOM without sourcing data and exiting 0. Pass `--offline` for a BOM without sourcing data.
+
+## [0.4.99] - 2026-11-09
+
+### Changed
+
+- `pcb import` accepts a project directory, such as an extracted zip, and writes into an existing board repository's own board instead of beside it.
+
+### Fixed
+
+- `pcb import` rejects layout-only KiCad projects (a board but no schematic) with an error that says so, instead of reporting a missing top-level schematic.
+- DFM dielectric gaps apply only to `SPECIFIED` stackups.
+- DFM measures netless copper touching one net as that net's copper.
+- `pcb layout` reaches a fixed point in one sync: a second sync no longer adds text thickness to new footprint fields or reorders board properties, the stackup, or the title block.
+- `pcb import` keeps the source's predefined track and via sizes, even when it has none, instead of adding the stdlib defaults.
+- `pcb import` keeps each part's source MPN, manufacturer, designator, and BOM membership, so imported boards build without `bom.unspecified` and layout sync no longer renumbers footprints.
+- `pcb import` accepts a sheet file used by several sheet instances. The instances share one module and keep their reference designators; the persistent schematic gives each instance its own copy of the sheet.
+
+## [0.4.98] - 2026-11-07
+
+### Fixed
+
+- `json.encode` and `Board()` configs nested more than 32 levels deep now fail with an error instead of crashing.
+- `pcb import` reads the MPN from Altium's `Manufacturer Part` symbol field.
+- `pcb build --netlist` and the LSP's `zener/evaluate` return the netlist even when the build has errors; the build still fails.
+- The JLCPCB DFM PDK fails odd copper layer counts with `profile.support.even_copper_layers`; a 5-layer board no longer passes for want of a stackup template.
+- DFM judges the copper of unpopulated parts with no net, and text touching one net, under the warning-level `.text` rules.
+- DFM judges a plated hole of at most 0.5 mm that only drills `SURFACE` pin pads as a via.
+
+## [0.4.97] - 2026-11-01
+
+### Fixed
+
+- Linux builds no longer fail every `Board()` with "nested too deeply to serialize to JSON".
+
+## [0.4.96] - 2026-11-01
+
+### Added
+
+- DFM PDK profiles list the blind and buried spans they drill with `support.drill_spans`.
+- `pcb import --skip-drc` skips KiCad DRC and schematic/PCB parity checks of the source board.
+- The JLCPCB DFM PDK accepts 2.5–4.5 mm boards from 12 layers and recommends a 0.45 mm NPTH annular ring.
+
+### Changed
+
+- Board arrays default to tabs; use `--v-score` for V-cuts.
+- DFM reports isolated `TEXT` copper under warning-level `.text` width and clearance rules.
+- DFM stackup template mismatches fail only `SPECIFIED` stackups.
+- DFM copper-width findings name their consequence: severed connection, narrowed conductor or lost detail.
+- `str()` of a float prints the shortest decimal that round-trips, e.g. `str(12e-12 / 5)` is `2.4000000000000003e-12`.
 - `pcb quote --route global`: Diode now assembles every order in the US; quote `global-us` or `us`. BOM matching still covers US and global offers.
+
+### Fixed
+
+- `pcb import` keeps power symbols with real references, such as a PWR_FLAG named `FLG1`, schematic-only instead of failing its consistency check.
+- `pcb import` rejects KiCad nightly schematics and boards before running KiCad, naming the file, its version, and the supported versions.
+- A failed `pcb import` restores the output directory instead of leaving partial output.
+- DFM recognizes NPTH lands anchored off the hole.
+- DFM hole clearance honours `NetShort` ties for vias inside the tied pad.
+- Crystal, TVS, and Zener SPICE models pass their parameters as physical values, so netlists read `Cp=2.4p` and `FREQ=16meg` instead of float strings.
 
 ## [0.4.95] - 2026-10-29
 
@@ -2533,7 +2763,22 @@ Tvs(package="DO-214AA", direction="Unidirectional", reverse_standoff_voltage="24
 - Error on invalid type passed to `io()`
 - Format the auto-generated component .zen files
 
-[Unreleased]: https://github.com/diodeinc/pcb/compare/v0.4.95...HEAD
+[Unreleased]: https://github.com/diodeinc/pcb/compare/v0.4.110...HEAD
+[0.4.110]: https://github.com/diodeinc/pcb/compare/v0.4.109...v0.4.110
+[0.4.109]: https://github.com/diodeinc/pcb/compare/v0.4.108...v0.4.109
+[0.4.108]: https://github.com/diodeinc/pcb/compare/v0.4.107...v0.4.108
+[0.4.107]: https://github.com/diodeinc/pcb/compare/v0.4.106...v0.4.107
+[0.4.106]: https://github.com/diodeinc/pcb/compare/v0.4.105...v0.4.106
+[0.4.105]: https://github.com/diodeinc/pcb/compare/v0.4.104...v0.4.105
+[0.4.104]: https://github.com/diodeinc/pcb/compare/v0.4.103...v0.4.104
+[0.4.103]: https://github.com/diodeinc/pcb/compare/v0.4.102...v0.4.103
+[0.4.102]: https://github.com/diodeinc/pcb/compare/v0.4.101...v0.4.102
+[0.4.101]: https://github.com/diodeinc/pcb/compare/v0.4.100...v0.4.101
+[0.4.100]: https://github.com/diodeinc/pcb/compare/v0.4.99...v0.4.100
+[0.4.99]: https://github.com/diodeinc/pcb/compare/v0.4.98...v0.4.99
+[0.4.98]: https://github.com/diodeinc/pcb/compare/v0.4.97...v0.4.98
+[0.4.97]: https://github.com/diodeinc/pcb/compare/v0.4.96...v0.4.97
+[0.4.96]: https://github.com/diodeinc/pcb/compare/v0.4.95...v0.4.96
 [0.4.95]: https://github.com/diodeinc/pcb/compare/v0.4.94...v0.4.95
 [0.4.94]: https://github.com/diodeinc/pcb/compare/v0.4.93...v0.4.94
 [0.4.93]: https://github.com/diodeinc/pcb/compare/v0.4.92...v0.4.93

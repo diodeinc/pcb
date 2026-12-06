@@ -1,19 +1,17 @@
 use std::collections::{BTreeMap, HashSet};
 
-use anyhow::{Result, bail};
-use serde::Deserialize;
+use anyhow::{Result, bail, ensure};
+use serde::{Deserialize, Serialize, Serializer};
 
 use crate::accessors::nominal_copper_weight;
 
-/// The report rule id of the board-outline check every PDK runs.
 pub const BOARD_OUTLINE_RULE_ID: &str = "board.outline";
 
-/// The report rule ids the engine emits itself, reserved from authored
-/// rules: the board-outline check and what `profile.support` lowers to.
 pub const RESERVED_RULE_IDS: &[&str] = &[
     BOARD_OUTLINE_RULE_ID,
     "profile.support.copper_layers.minimum",
     "profile.support.copper_layers.maximum",
+    "profile.support.even_copper_layers",
     "profile.support.outer_copper_weight",
     "profile.support.inner_copper_weight",
     "profile.support.board_thickness",
@@ -21,410 +19,492 @@ pub const RESERVED_RULE_IDS: &[&str] = &[
     "profile.support.soldermask_color",
 ];
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Pdk {
-    pub schema_version: u32,
-    pub pdk: PdkIdentity,
-    pub default_profile: String,
-    pub profiles: BTreeMap<String, Profile>,
-    #[serde(default)]
-    pub sources: BTreeMap<String, SourceReference>,
-    #[serde(default)]
-    pub rules: Rules,
-    /// The fab's stackup templates, by build, that
-    /// `rules.stackup.dielectric_gaps` matches designs against.
-    #[serde(default)]
-    pub stackup_builds: Vec<StackupBuild>,
+macro_rules! toml_struct {
+    ($($(#[$m:meta])* pub struct $name:ident { $($(#[$fm:meta])* pub $f:ident : $t:ty),* $(,)? })+) => {
+        $(#[derive(Debug, Clone, Deserialize)] #[serde(deny_unknown_fields)] $(#[$m])* pub struct $name { $($(#[$fm])* pub $f: $t),* })+
+    };
+}
+
+macro_rules! toml_default_struct {
+    ($($(#[$m:meta])* pub struct $name:ident { $($(#[$fm:meta])* pub $f:ident : $t:ty),* $(,)? })+) => {
+        $(#[derive(Debug, Clone, Default, Deserialize)] #[serde(default, deny_unknown_fields)] $(#[$m])* pub struct $name { $($(#[$fm])* pub $f: $t),* })+
+    };
+}
+
+macro_rules! serde_enum {
+    ($($(#[$m:meta])* pub enum $name:ident { $($var:ident),+ $(,)? })+) => {
+        $(#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)] #[serde(rename_all = "snake_case")] $(#[$m])* pub enum $name { $($var),+ })+
+    };
+}
+
+macro_rules! labeled_enum {
+    ($($(#[$m:meta])* pub enum $name:ident { $($(#[$vm:meta])* $var:ident => $label:literal),+ $(,)? })+) => {
+        $(
+            #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+            $(#[$m])*
+            pub enum $name { $($(#[$vm])* $var),+ }
+            impl $name {
+                pub fn label(self) -> &'static str { match self { $(Self::$var => $label),+ } }
+            }
+        )+
+    };
+}
+
+toml_struct! {
+    pub struct Pdk {
+        pub schema_version: u32,
+        pub pdk: PdkIdentity,
+        pub default_profile: String,
+        pub profiles: BTreeMap<String, Profile>,
+        #[serde(default)] pub sources: BTreeMap<String, SourceReference>,
+        #[serde(default)] pub rules: Rules,
+        #[serde(default)] pub stackup_builds: Vec<StackupBuild>,
+    }
+}
+
+pub(super) type RuleParts<'a, L> = (&'a RuleMetadata, Option<&'a L>, &'a [Case<L>]);
+
+pub(super) trait RuleEntry {
+    type Limit;
+    fn parts(&self) -> RuleParts<'_, Self::Limit>;
+}
+
+impl<L> RuleEntry for PropertyRule<L> {
+    type Limit = L;
+    fn parts(&self) -> RuleParts<'_, L> {
+        (&self.metadata, self.limit.as_ref(), &self.cases)
+    }
+}
+
+impl<S, L> RuleEntry for SelectingRule<S, L> {
+    type Limit = L;
+    fn parts(&self) -> RuleParts<'_, L> {
+        (&self.metadata, self.limit.as_ref(), &self.cases)
+    }
 }
 
 impl Pdk {
     pub fn parse(source: &str) -> Result<Self> {
         let pdk: Self = toml::from_str(source)?;
-        if pdk.schema_version != 2 {
-            bail!(
-                "unsupported PDK schema_version {}; expected 2",
-                pdk.schema_version
+        ensure!(
+            pdk.schema_version == 2,
+            "unsupported PDK schema_version {}; expected 2",
+            pdk.schema_version
+        );
+        ensure!(
+            pdk.profiles.contains_key(&pdk.default_profile),
+            "default_profile '{}' does not name a profile in [profiles]",
+            pdk.default_profile
+        );
+        for (name, p) in &pdk.profiles {
+            ensure!(
+                !p.name.trim().is_empty(),
+                "profile '{name}' must have a non-empty name"
             );
-        }
-        if !pdk.profiles.contains_key(&pdk.default_profile) {
-            bail!(
-                "default_profile '{}' does not name a profile in [profiles]",
-                pdk.default_profile
+            ensure!(
+                p.performance_class.is_none_or(|c| (1..=3).contains(&c)),
+                "profile '{name}' performance_class must be 1, 2, or 3"
             );
-        }
-        for (name, profile) in &pdk.profiles {
-            if profile.name.trim().is_empty() {
-                bail!("profile '{name}' must have a non-empty name");
-            }
-            if let Some(class) = profile.performance_class
-                && !(1..=3).contains(&class)
-            {
-                bail!("profile '{name}' performance_class must be 1, 2, or 3");
-            }
-            if let Some(source) = profile.source.as_deref()
-                && !pdk.sources.contains_key(source)
-            {
-                bail!("profile '{name}' cites unknown source '{source}'");
-            }
-            profile.support.validate(name)?;
-        }
-        for (id, source) in &pdk.sources {
-            if source.title.trim().is_empty() || source.url.trim().is_empty() {
-                bail!("source '{id}' requires a non-empty title and URL");
-            }
-        }
-        for build in &pdk.stackup_builds {
-            let gaps = build.copper_layers.saturating_sub(1) as usize;
-            let valid = |template: &StackupTemplate| {
-                let mm = &template.dielectric_gaps_mm;
-                mm.len() == gaps && mm.iter().all(|gap| gap.is_finite() && *gap > 0.0)
-            };
-            if build.copper_layers < 3
-                || build.templates.is_empty()
-                || !build.templates.iter().all(valid)
-            {
-                bail!(
-                    "{}-layer stackup build: builds need inner layers and templates of {gaps} positive dielectric gaps",
-                    build.copper_layers
+            if let Some(src) = p.source.as_deref() {
+                ensure!(
+                    pdk.sources.contains_key(src),
+                    "profile '{name}' cites unknown source '{src}'"
                 );
             }
+            p.support.validate(name)?;
         }
-        if !pdk.rules.stackup.dielectric_gaps.is_empty() && pdk.stackup_builds.is_empty() {
-            bail!("rules.stackup.dielectric_gaps requires [[stackup_builds]] to match against");
+        for (id, src) in &pdk.sources {
+            ensure!(
+                !src.title.trim().is_empty() && !src.url.trim().is_empty(),
+                "source '{id}' requires a non-empty title and URL"
+            );
         }
+        for b in &pdk.stackup_builds {
+            let gaps = b.copper_layers.saturating_sub(1) as usize;
+            let ok = |t: &StackupTemplate| {
+                t.dielectric_gaps_mm.len() == gaps
+                    && t.dielectric_gaps_mm
+                        .iter()
+                        .all(|g| g.is_finite() && *g > 0.0)
+            };
+            ensure!(
+                b.copper_layers >= 3 && !b.templates.is_empty() && b.templates.iter().all(ok),
+                "{}-layer stackup build: builds need inner layers and templates of {gaps} positive dielectric gaps",
+                b.copper_layers
+            );
+        }
+        ensure!(
+            pdk.rules.stackup.dielectric_gaps.is_empty() || !pdk.stackup_builds.is_empty(),
+            "rules.stackup.dielectric_gaps requires [[stackup_builds]] to match against"
+        );
         Ok(pdk)
     }
 
     pub fn selected_profile(&self, profile: Option<&str>) -> Result<(&str, &Profile)> {
         let name = profile.unwrap_or(&self.default_profile);
-        let (name, selected) = self
+        let (k, v) = self
             .profiles
             .get_key_value(name)
             .ok_or_else(|| anyhow::anyhow!("PDK has no profile '{name}'"))?;
-        Ok((name.as_str(), selected))
+        Ok((k.as_str(), v))
     }
 
     pub fn validate_rule_references(&self) -> Result<()> {
-        let mut authored_ids = HashSet::new();
-        let mut configured_ids = RESERVED_RULE_IDS
-            .iter()
-            .map(|id| (*id).to_owned())
-            .collect::<HashSet<_>>();
-        for rule in self.rules.all() {
-            let metadata = rule.metadata;
-            if metadata.id.trim().is_empty() {
-                bail!("PDK rule ids must not be empty");
-            }
-            if !authored_ids.insert(metadata.id.clone()) {
-                bail!("duplicate PDK rule id '{}'", metadata.id);
-            }
-            for profile in &metadata.profiles {
-                if !self.profiles.contains_key(profile) {
-                    bail!("rule '{}' selects unknown profile '{profile}'", metadata.id);
-                }
-            }
-            if let Some(source) = metadata.source.as_deref()
-                && !self.sources.contains_key(source)
-            {
-                bail!("rule '{}' cites unknown source '{source}'", metadata.id);
-            }
-            rule.validate()?;
-            for id in rule.configured_ids() {
-                if !configured_ids.insert(id.clone()) {
-                    bail!("duplicate lowered PDK rule id '{id}'");
-                }
-            }
+        let mut v = RuleValidator {
+            pdk: self,
+            authored_ids: HashSet::new(),
+            configured_ids: RESERVED_RULE_IDS.iter().map(|&id| id.to_owned()).collect(),
+        };
+        let r = &self.rules;
+        for rule in &r.assembly.diagnostic {
+            v.check_meta(&rule.metadata)?;
+            v.check_id(rule.metadata.id.clone())?;
         }
+        macro_rules! check_lens {
+            ($c:expr; $($e:expr),+) => { $(v.check_lengths(&$e, $c)?;)+ };
+        }
+        check_lens!(false; r.drilling.hole_diameter, r.drilling.slot_width, r.drilling.hole_to_hole_clearance, r.drilling.hole_to_board_edge_clearance, r.drilling.slot_to_board_edge_clearance, r.soldermask.web, r.panelization.board_spacing);
+        check_lens!(true; r.copper.plated_slot_enclosure, r.copper.annular_ring, r.copper.hole_clearance, r.copper.slot_clearance, r.copper.feature_width, r.copper.clearance, r.copper.board_edge_clearance, r.copper.vscore_clearance);
+        v.check_single(&r.drilling.hole_aspect_ratio, |_, _| Ok(()))?;
+        v.check_single(&r.stackup.board_thickness, |l, id| {
+            l.validate(&format!("rule '{id}' limit"))
+        })?;
+        v.check_single(&r.stackup.copper_weight, |l, id| {
+            validate_copper_weights(&l.allowed, &format!("rule '{id}' limit.allowed"))
+        })?;
+        v.check_single(&r.stackup.dielectric_gaps, |_, _| Ok(()))?;
+        v.check_single(&r.board.surface_finish, allowed)?;
+        v.check_single(&r.board.soldermask_color, allowed)?;
+        v.check_single(&r.board.size, SizeLimit::validate)?;
         Ok(())
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PdkIdentity {
-    pub id: String,
-    pub name: String,
-    pub revision: String,
-    #[serde(default)]
-    pub manufacturer: Option<String>,
-    #[serde(default)]
-    pub process: Option<String>,
+struct RuleValidator<'a> {
+    pdk: &'a Pdk,
+    authored_ids: HashSet<String>,
+    configured_ids: HashSet<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Profile {
-    pub name: String,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub status: ProfileStatus,
-    #[serde(default)]
-    pub performance_class: Option<u8>,
-    #[serde(default)]
-    pub producibility_level: Option<ProducibilityLevel>,
-    #[serde(default)]
-    pub technologies: Vec<Technology>,
-    #[serde(default)]
-    pub coverage: Vec<String>,
-    #[serde(default)]
-    pub support: ProfileSupport,
-    #[serde(default)]
-    pub defaults: ProfileDefaults,
-    #[serde(default)]
-    pub source: Option<String>,
+impl RuleValidator<'_> {
+    fn check_meta(&mut self, m: &RuleMetadata) -> Result<()> {
+        ensure!(!m.id.trim().is_empty(), "PDK rule ids must not be empty");
+        ensure!(
+            self.authored_ids.insert(m.id.clone()),
+            "duplicate PDK rule id '{}'",
+            m.id
+        );
+        for p in &m.profiles {
+            ensure!(
+                self.pdk.profiles.contains_key(p),
+                "rule '{}' selects unknown profile '{p}'",
+                m.id
+            );
+        }
+        if let Some(s) = m.source.as_deref() {
+            ensure!(
+                self.pdk.sources.contains_key(s),
+                "rule '{}' cites unknown source '{s}'",
+                m.id
+            );
+        }
+        Ok(())
+    }
+
+    fn check_id(&mut self, id: String) -> Result<()> {
+        ensure!(
+            self.configured_ids.insert(id.clone()),
+            "duplicate lowered PDK rule id '{id}'"
+        );
+        Ok(())
+    }
+
+    fn check_entries<E: RuleEntry>(
+        &mut self,
+        entries: &[E],
+        copper: bool,
+        validate: impl Fn(&E::Limit, &str) -> Result<()>,
+        ids_for: impl Fn(&E::Limit, &str) -> Vec<String>,
+    ) -> Result<()> {
+        for entry in entries {
+            let (meta, limit, cases) = entry.parts();
+            self.check_meta(meta)?;
+            match (limit, cases.is_empty()) {
+                (Some(l), true) => {
+                    validate(l, &meta.id)?;
+                    for id in ids_for(l, &meta.id) {
+                        self.check_id(id)?;
+                    }
+                }
+                (None, false) => {
+                    let mut ids = HashSet::new();
+                    for (i, c) in cases.iter().enumerate() {
+                        let cid = format!("{}.{}", meta.id, c.id);
+                        validate(&c.limit, &cid)?;
+                        ensure!(
+                            !c.id.trim().is_empty(),
+                            "rule '{}': case ids must not be empty",
+                            meta.id
+                        );
+                        ensure!(
+                            ids.insert(&c.id),
+                            "rule '{}': duplicate case id '{}'",
+                            meta.id,
+                            c.id
+                        );
+                        if let Some(r) = &c.when.copper_layers {
+                            r.validate(&format!("rule '{cid}' when.copper_layers"))?;
+                        }
+                        ensure!(
+                            copper || c.when.copper.is_none(),
+                            "rule '{cid}': when.copper is supported only for copper rules"
+                        );
+                        for r in &cases[i + 1..] {
+                            ensure!(
+                                !c.when.overlaps(&r.when),
+                                "rule '{}': cases '{}' and '{}' overlap",
+                                meta.id,
+                                c.id,
+                                r.id
+                            );
+                        }
+                        for id in ids_for(&c.limit, &cid) {
+                            self.check_id(id)?;
+                        }
+                    }
+                }
+                (Some(_), false) => {
+                    bail!("rule '{}': limit and cases are mutually exclusive", meta.id)
+                }
+                (None, true) => bail!("rule '{}': requires limit or cases", meta.id),
+            }
+        }
+        Ok(())
+    }
+
+    fn check_lengths<E: RuleEntry<Limit = LengthLimit>>(
+        &mut self,
+        entries: &[E],
+        copper: bool,
+    ) -> Result<()> {
+        self.check_entries(entries, copper, LengthLimit::validate, LengthLimit::ids)
+    }
+
+    fn check_single<E: RuleEntry>(
+        &mut self,
+        entries: &[E],
+        validate: impl Fn(&E::Limit, &str) -> Result<()>,
+    ) -> Result<()> {
+        self.check_entries(entries, false, validate, |_, id| vec![id.to_owned()])
+    }
 }
 
-/// Hard, measurable bounds a design must satisfy to use a profile. A kit
-/// selects among its profiles by these bounds.
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProfileSupport {
-    #[serde(default)]
-    pub copper_layers: Option<CountRange>,
-    #[serde(default)]
-    pub outer_copper_weight: Option<Vec<CopperWeight>>,
-    #[serde(default)]
-    pub inner_copper_weight: Option<Vec<CopperWeight>>,
-    #[serde(default)]
-    pub board_thickness: Option<ThicknessLimit>,
-    #[serde(default)]
-    pub surface_finish: Option<Vec<SurfaceFinish>>,
-    #[serde(default)]
-    pub soldermask_color: Option<Vec<SoldermaskColor>>,
+toml_struct! {
+    #[derive(Serialize)]
+    pub struct PdkIdentity { pub id: String, pub name: String, pub revision: String, #[serde(default)] pub manufacturer: Option<String>, #[serde(default)] pub process: Option<String> }
+    pub struct Profile {
+        pub name: String, #[serde(default)] pub description: Option<String>, #[serde(default)] pub status: ProfileStatus,
+        #[serde(default)] pub performance_class: Option<u8>, #[serde(default)] pub producibility_level: Option<ProducibilityLevel>,
+        #[serde(default)] pub technologies: Vec<Technology>, #[serde(default)] pub coverage: Vec<String>,
+        #[serde(default)] pub support: ProfileSupport, #[serde(default)] pub defaults: ProfileDefaults, #[serde(default)] pub source: Option<String>,
+    }
+    #[derive(PartialEq)] pub struct ThicknessLimit { pub nominal: Vec<Length>, #[serde(default)] pub tolerance: Option<Length>, #[serde(default)] pub tolerance_percent: Option<f64> }
+    #[derive(PartialEq)] pub struct DielectricGapLimit { pub tolerance: Length }
+    #[derive(PartialEq)] pub struct StackupBuild { pub copper_layers: u32, pub board_thickness: Length, pub outer_copper_weight: CopperWeight, pub inner_copper_weight: CopperWeight, pub templates: Vec<StackupTemplate> }
+    #[derive(PartialEq, Serialize)] pub struct StackupTemplate { pub name: String, #[serde(default, skip_serializing_if = "Option::is_none")] pub code: Option<String>, #[serde(default)] pub default: bool, #[serde(default)] pub lamination_fee: bool, pub dielectric_gaps_mm: Vec<f64> }
+    #[derive(PartialEq)] pub struct SizeLimit { #[serde(default)] pub minimum: Option<[Length; 2]>, #[serde(default)] pub maximum: Option<[Length; 2]> }
+    #[derive(Serialize)] pub struct SourceReference { pub title: String, pub url: String, #[serde(default)] pub revision: Option<String>, #[serde(default)] pub accessed: Option<String>, #[serde(default)] pub note: Option<String> }
+    pub struct AssemblyDiagnosticRule { #[serde(flatten)] pub metadata: RuleMetadata, pub select: AssemblyDiagnosticSelector }
+    pub struct AssemblyDiagnosticSelector { pub diagnostic: AssemblyDiagnostic }
+    pub struct PositionSelector { pub position: LayerPosition }
+    pub struct RuleMetadata { pub id: String, #[serde(default)] pub profiles: Vec<String>, #[serde(default)] pub source: Option<String> }
+    pub struct CopperCondition { pub position: LayerPosition, #[serde(default)] pub weight: Option<CopperWeight> }
+    pub struct RatioLimit { pub maximum: Ratio }
+    pub struct SlotSelector { pub plating: SlotPlating }
+    pub struct HolePairSelector { pub first_hole: HoleKind, pub second_hole: HoleKind }
+}
+
+toml_default_struct! {
+    #[derive(Serialize)]
+    pub struct ProfileSupport {
+        pub copper_layers: Option<CountRange>, pub even_copper_layers: bool,
+        pub outer_copper_weight: Option<Vec<CopperWeight>>, pub inner_copper_weight: Option<Vec<CopperWeight>>,
+        pub board_thickness: Option<ThicknessLimit>, pub surface_finish: Option<Vec<SurfaceFinish>>,
+        pub soldermask_color: Option<Vec<SoldermaskColor>>, #[serde(skip_serializing)] pub drill_spans: Vec<PartialDepth>,
+    }
+    #[derive(Serialize)] pub struct CountRange { pub exact: Option<u32>, pub minimum: Option<u32>, pub maximum: Option<u32> }
+    #[derive(Serialize)] pub struct ProfileDefaults { pub material: Option<String>, pub board_thickness: Option<Length>, pub outer_copper_weight: Option<CopperWeight>, pub inner_copper_weight: Option<CopperWeight>, pub soldermask_color: Option<String> }
+    pub struct Rules { pub assembly: AssemblyRules, pub drilling: DrillingRules, pub copper: CopperRules, pub soldermask: SoldermaskRules, pub panelization: PanelizationRules, pub stackup: StackupRules, pub board: BoardRules }
+    pub struct AssemblyRules { pub diagnostic: Vec<AssemblyDiagnosticRule> }
+    pub struct DrillingRules {
+        pub hole_diameter: Vec<SelectingRule<HoleSelector<DrilledHoleKind>>>,
+        pub hole_aspect_ratio: Vec<SelectingRule<HoleSelector<PlatedHoleKind>, RatioLimit>>,
+        pub slot_width: Vec<SelectingRule<SlotSelector>>,
+        pub hole_to_hole_clearance: Vec<SelectingRule<HolePairSelector>>,
+        pub hole_to_board_edge_clearance: Vec<SelectingRule<HoleSelector>>,
+        pub slot_to_board_edge_clearance: Vec<SelectingRule<SlotSelector>>,
+    }
+    pub struct CopperRules {
+        pub plated_slot_enclosure: Vec<LengthRule>, pub annular_ring: Vec<SelectingRule<HoleSelector>>,
+        pub hole_clearance: Vec<SelectingRule<HoleSelector>>, pub slot_clearance: Vec<SelectingRule<SlotSelector>>,
+        pub feature_width: Vec<LengthRule>, pub clearance: Vec<LengthRule>,
+        pub board_edge_clearance: Vec<LengthRule>, pub vscore_clearance: Vec<LengthRule>,
+    }
+    pub struct SoldermaskRules { pub web: Vec<LengthRule> }
+    pub struct PanelizationRules { pub board_spacing: Vec<LengthRule> }
+    pub struct StackupRules { pub board_thickness: Vec<PropertyRule<ThicknessLimit>>, pub copper_weight: Vec<SelectingRule<PositionSelector, AllowedLimit<CopperWeight>>>, pub dielectric_gaps: Vec<PropertyRule<DielectricGapLimit>> }
+    pub struct BoardRules { pub surface_finish: Vec<PropertyRule<AllowedLimit<SurfaceFinish>>>, pub soldermask_color: Vec<PropertyRule<AllowedLimit<SoldermaskColor>>>, pub size: Vec<PropertyRule<SizeLimit>> }
+    pub struct RuleConditions { pub copper_layers: Option<CountRange>, pub copper: Option<CopperCondition> }
+    pub struct LengthLimit { pub minimum: Option<Length>, pub preferred: Option<Length> }
 }
 
 impl ProfileSupport {
     fn validate(&self, profile: &str) -> Result<()> {
-        let context = |field: &str| format!("profile '{profile}' support.{field}");
-        if let Some(range) = &self.copper_layers {
-            range.validate(&context("copper_layers"))?;
+        let ctx = |f: &str| format!("profile '{profile}' support.{f}");
+        if let Some(r) = &self.copper_layers {
+            r.validate(&ctx("copper_layers"))?;
         }
-        for (field, weights) in [
+        for (f, ws) in [
             ("outer_copper_weight", &self.outer_copper_weight),
             ("inner_copper_weight", &self.inner_copper_weight),
         ] {
-            if let Some(weights) = weights {
-                validate_copper_weights(weights, &context(field))?;
+            if let Some(ws) = ws {
+                validate_copper_weights(ws, &ctx(f))?;
             }
         }
-        if let Some(thickness) = &self.board_thickness {
-            thickness.validate(&context("board_thickness"))?;
+        if let Some(t) = &self.board_thickness {
+            t.validate(&ctx("board_thickness"))?;
         }
-        if let Some(finishes) = &self.surface_finish {
-            validate_allowed(finishes, &context("surface_finish"))?;
+        if let Some(fs) = &self.surface_finish {
+            validate_allowed(fs, &ctx("surface_finish"))?;
         }
-        if let Some(colors) = &self.soldermask_color {
-            validate_allowed(colors, &context("soldermask_color"))?;
+        if let Some(cs) = &self.soldermask_color {
+            validate_allowed(cs, &ctx("soldermask_color"))?;
         }
         Ok(())
     }
-}
-
-/// A finished-board thickness the fab produces: one of its nominal
-/// thicknesses, within the larger of an absolute and a relative tolerance.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ThicknessLimit {
-    pub nominal: Vec<Length>,
-    #[serde(default)]
-    pub tolerance: Option<Length>,
-    #[serde(default)]
-    pub tolerance_percent: Option<f64>,
 }
 
 impl ThicknessLimit {
-    fn validate(&self, context: &str) -> Result<()> {
-        validate_allowed(&self.nominal, context)?;
-        if let Some(percent) = self.tolerance_percent
-            && !(percent.is_finite() && percent > 0.0 && percent < 100.0)
-        {
-            bail!("{context}: tolerance_percent must be a positive number below 100");
-        }
+    fn validate(&self, ctx: &str) -> Result<()> {
+        validate_allowed(&self.nominal, ctx)?;
+        ensure!(
+            self.tolerance_percent
+                .is_none_or(|p| p.is_finite() && p > 0.0 && p < 100.0),
+            "{ctx}: tolerance_percent must be a positive number below 100"
+        );
         Ok(())
     }
 
-    /// The allowed deviation from one nominal thickness, in millimeters.
     pub fn tolerance_mm(&self, nominal_mm: f64) -> f64 {
-        let absolute = self.tolerance.as_ref().map_or(0.0, Length::millimeters);
-        let relative = self.tolerance_percent.unwrap_or(0.0) / 100.0 * nominal_mm;
-        absolute.max(relative)
+        let abs = self.tolerance.as_ref().map_or(0.0, Length::millimeters);
+        abs.max(self.tolerance_percent.unwrap_or(0.0) / 100.0 * nominal_mm)
     }
 
     pub fn describe(&self) -> String {
-        let nominal = self
+        let nom = self
             .nominal
             .iter()
             .map(Length::original)
             .collect::<Vec<_>>()
             .join(", ");
-        let tolerance = match (&self.tolerance, self.tolerance_percent) {
-            (Some(absolute), Some(percent)) => {
-                format!(" ± the larger of {} and {percent}%", absolute.original())
-            }
-            (Some(absolute), None) => format!(" ± {}", absolute.original()),
-            (None, Some(percent)) => format!(" ± {percent}%"),
+        let tol = match (&self.tolerance, self.tolerance_percent) {
+            (Some(a), Some(p)) => format!(" ± the larger of {} and {p}%", a.original()),
+            (Some(a), None) => format!(" ± {}", a.original()),
+            (None, Some(p)) => format!(" ± {p}%"),
             (None, None) => String::new(),
         };
-        format!("{nominal}{tolerance}")
+        format!("{nom}{tol}")
     }
 }
 
-/// Every copper-to-copper dielectric gap within `tolerance` of some stackup
-/// template's for the design's build.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DielectricGapLimit {
-    pub tolerance: Length,
-}
-
-/// The stackup templates a fab offers for one build: a copper layer count,
-/// a nominal finished thickness, and one outer and one inner copper weight.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StackupBuild {
-    pub copper_layers: u32,
-    pub board_thickness: Length,
-    pub outer_copper_weight: CopperWeight,
-    pub inner_copper_weight: CopperWeight,
-    pub templates: Vec<StackupTemplate>,
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StackupTemplate {
-    pub name: String,
-    /// The fab uses this template when an order names none.
-    #[serde(default)]
-    pub default: bool,
-    /// Dielectric thickness between each pair of adjacent copper layers,
-    /// top to bottom.
-    pub dielectric_gaps_mm: Vec<f64>,
-}
-
-/// The board's extents, compared side for side after ordering each pair from
-/// long to short, so a board may be rotated to fit.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SizeLimit {
-    #[serde(default)]
-    pub minimum: Option<[Length; 2]>,
-    #[serde(default)]
-    pub maximum: Option<[Length; 2]>,
+impl Serialize for ThicknessLimit {
+    fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_str(&self.describe())
+    }
 }
 
 impl SizeLimit {
     fn validate(&self, id: &str) -> Result<()> {
-        if self.minimum.is_none() && self.maximum.is_none() {
-            bail!("rule '{id}': size limit requires a minimum, maximum, or both");
-        }
-        if let (Some(minimum), Some(maximum)) = (self.minimum(), self.maximum())
-            && (minimum[0] > maximum[0] || minimum[1] > maximum[1])
-        {
-            bail!("rule '{id}': minimum size must not exceed maximum size");
+        ensure!(
+            self.minimum.is_some() || self.maximum.is_some(),
+            "rule '{id}': size limit requires a minimum, maximum, or both"
+        );
+        if let (Some(lo), Some(hi)) = (self.minimum(), self.maximum()) {
+            ensure!(
+                lo[0] <= hi[0] && lo[1] <= hi[1],
+                "rule '{id}': minimum size must not exceed maximum size"
+            );
         }
         Ok(())
     }
 
-    /// Long side first.
-    fn ordered(extents: &Option<[Length; 2]>) -> Option<[f64; 2]> {
-        let [first, second] = extents.as_ref()?;
-        let (first, second) = (first.millimeters(), second.millimeters());
-        Some([first.max(second), first.min(second)])
+    fn ordered(ext: &Option<[Length; 2]>) -> Option<[f64; 2]> {
+        let [a, b] = ext.as_ref()?;
+        let (a, b) = (a.millimeters(), b.millimeters());
+        Some([a.max(b), a.min(b)])
     }
 
     pub fn minimum(&self) -> Option<[f64; 2]> {
         Self::ordered(&self.minimum)
     }
-
     pub fn maximum(&self) -> Option<[f64; 2]> {
         Self::ordered(&self.maximum)
     }
 
     pub fn describe(&self) -> String {
-        let pair = |extents: &[Length; 2]| {
-            format!("{} × {}", extents[0].original(), extents[1].original())
-        };
         [("minimum", &self.minimum), ("maximum", &self.maximum)]
             .into_iter()
-            .filter_map(|(label, extents)| Some(format!("{label} {}", pair(extents.as_ref()?))))
+            .filter_map(|(k, e)| {
+                e.as_ref()
+                    .map(|[a, b]| format!("{k} {} × {}", a.original(), b.original()))
+            })
             .collect::<Vec<_>>()
             .join(", ")
     }
 }
 
-/// The values a categorical board property may take.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[serde(bound(deserialize = "T: Deserialize<'de>"))]
+#[serde(deny_unknown_fields, bound(deserialize = "T: Deserialize<'de>"))]
 pub struct AllowedLimit<T> {
     pub allowed: Vec<T>,
 }
 
-/// A surface finish, by the family a fab quotes. IPC-6012 finish codes map
-/// onto these in [`SurfaceFinish::from_ipc`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SurfaceFinish {
-    /// Tin-lead hot-air solder leveling.
-    Hasl,
-    LeadFreeHasl,
-    Enig,
-    Enepig,
-    ImmersionGold,
-    ImmersionSilver,
-    ImmersionTin,
-    Osp,
-    HardGold,
-    Nickel,
-    BareCopper,
+labeled_enum! {
+    #[derive(Serialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum SurfaceFinish {
+        Hasl => "hasl", LeadFreeHasl => "lead_free_hasl", Enig => "enig", Enepig => "enepig",
+        ImmersionGold => "immersion_gold", ImmersionSilver => "immersion_silver",
+        ImmersionTin => "immersion_tin", Osp => "osp", HardGold => "hard_gold",
+        Nickel => "nickel", BareCopper => "bare_copper",
+    }
+    #[derive(Default)] #[serde(rename_all = "snake_case")] pub enum ProfileStatus { #[default] Executable => "executable", MetadataOnly => "metadata_only" }
+    pub enum ProducibilityLevel { A => "A", B => "B", C => "C" }
+    #[serde(rename_all = "snake_case")] pub enum Technology { Rigid => "rigid", Flex => "flex", RigidFlex => "rigid_flex", Hdi => "hdi" }
+    #[serde(rename_all = "snake_case")] pub enum PartialDepth { Blind => "blind", Buried => "buried" }
 }
 
 impl SurfaceFinish {
-    /// The family of an IPC-2581 `SurfaceFinish` type. `None` for `OTHER`,
-    /// and for `S`: solder leveling that does not state its lead content.
     pub fn from_ipc(finish: ipc2581::types::FinishType) -> Option<Self> {
-        use ipc2581::types::FinishType;
+        use ipc2581::types::FinishType as F;
         Some(match finish {
-            FinishType::S | FinishType::Other => return None,
-            FinishType::T | FinishType::X | FinishType::TLU => Self::Hasl,
-            FinishType::EnigN | FinishType::EnigG => Self::Enig,
-            FinishType::EnepigN | FinishType::EnepigG | FinishType::EnepigP => Self::Enepig,
-            FinishType::Dig => Self::ImmersionGold,
-            FinishType::IAg => Self::ImmersionSilver,
-            FinishType::ISn => Self::ImmersionTin,
-            FinishType::Osp | FinishType::HtOsp => Self::Osp,
-            FinishType::G
-            | FinishType::GS
-            | FinishType::GwbOneG
-            | FinishType::GwbOneN
-            | FinishType::GwbTwoG
-            | FinishType::GwbTwoN => Self::HardGold,
-            FinishType::N | FinishType::NB => Self::Nickel,
-            FinishType::C => Self::BareCopper,
+            F::S | F::Other => return None,
+            F::T | F::X | F::TLU => Self::Hasl,
+            F::EnigN | F::EnigG => Self::Enig,
+            F::EnepigN | F::EnepigG | F::EnepigP => Self::Enepig,
+            F::Dig => Self::ImmersionGold,
+            F::IAg => Self::ImmersionSilver,
+            F::ISn => Self::ImmersionTin,
+            F::Osp | F::HtOsp => Self::Osp,
+            F::G | F::GS | F::GwbOneG | F::GwbOneN | F::GwbTwoG | F::GwbTwoN => Self::HardGold,
+            F::N | F::NB => Self::Nickel,
+            F::C => Self::BareCopper,
         })
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Hasl => "hasl",
-            Self::LeadFreeHasl => "lead_free_hasl",
-            Self::Enig => "enig",
-            Self::Enepig => "enepig",
-            Self::ImmersionGold => "immersion_gold",
-            Self::ImmersionSilver => "immersion_silver",
-            Self::ImmersionTin => "immersion_tin",
-            Self::Osp => "osp",
-            Self::HardGold => "hard_gold",
-            Self::Nickel => "nickel",
-            Self::BareCopper => "bare_copper",
-        }
     }
 }
 
-/// A soldermask colour name, compared without regard to case or spacing.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(try_from = "String")]
 pub struct SoldermaskColor(String);
 
@@ -437,7 +517,6 @@ impl SoldermaskColor {
                 .to_lowercase(),
         )
     }
-
     pub fn name(&self) -> &str {
         &self.0
     }
@@ -445,461 +524,86 @@ impl SoldermaskColor {
 
 impl TryFrom<String> for SoldermaskColor {
     type Error = String;
-
-    fn try_from(value: String) -> std::result::Result<Self, Self::Error> {
-        let color = Self::new(&value);
-        if color.0.is_empty() {
-            return Err("soldermask colour must not be empty".to_owned());
+    fn try_from(value: String) -> std::result::Result<Self, String> {
+        let c = Self::new(&value);
+        if c.0.is_empty() {
+            Err("soldermask colour must not be empty".into())
+        } else {
+            Ok(c)
         }
-        Ok(color)
     }
 }
 
-fn validate_allowed<T: PartialEq>(values: &[T], context: &str) -> Result<()> {
-    if values.is_empty() {
-        bail!("{context} must list at least one value");
-    }
-    for (index, value) in values.iter().enumerate() {
-        if values[..index].contains(value) {
-            bail!("{context} lists a value more than once");
-        }
+fn validate_allowed<T: PartialEq>(values: &[T], ctx: &str) -> Result<()> {
+    ensure!(!values.is_empty(), "{ctx} must list at least one value");
+    for (i, v) in values.iter().enumerate() {
+        ensure!(
+            !values[..i].contains(v),
+            "{ctx} lists a value more than once"
+        );
     }
     Ok(())
-}
-
-/// Weights are listed as the standard weights they name, so two entries
-/// naming the same one are a duplicate.
-fn validate_copper_weights(weights: &[CopperWeight], context: &str) -> Result<()> {
-    let nominal = weights.iter().map(CopperWeight::ounces).collect::<Vec<_>>();
-    validate_allowed(&nominal, context)
-}
-
-/// An inclusive positive-integer range. `exact` is shorthand for equal bounds.
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CountRange {
-    #[serde(default)]
-    pub exact: Option<u32>,
-    #[serde(default)]
-    pub minimum: Option<u32>,
-    #[serde(default)]
-    pub maximum: Option<u32>,
-}
-
-impl CountRange {
-    fn validate(&self, context: &str) -> Result<()> {
-        if self.exact.is_none() && self.minimum.is_none() && self.maximum.is_none() {
-            bail!("{context} requires exact, minimum, or maximum");
-        }
-        if self.exact.is_some() && (self.minimum.is_some() || self.maximum.is_some()) {
-            bail!("{context} exact cannot be combined with minimum or maximum");
-        }
-        for (name, count) in [
-            ("exact", self.exact),
-            ("minimum", self.minimum),
-            ("maximum", self.maximum),
-        ] {
-            if count == Some(0) {
-                bail!("{context} {name} must be a positive integer");
-            }
-        }
-        if let (Some(minimum), Some(maximum)) = (self.minimum, self.maximum)
-            && minimum > maximum
-        {
-            bail!("{context} minimum ({minimum}) must not exceed maximum ({maximum})");
-        }
-        Ok(())
-    }
-
-    pub fn minimum(&self) -> Option<u32> {
-        self.exact.or(self.minimum)
-    }
-
-    pub fn maximum(&self) -> Option<u32> {
-        self.exact.or(self.maximum)
-    }
-
-    fn overlaps(&self, other: &Self) -> bool {
-        self.minimum().unwrap_or(1) <= other.maximum().unwrap_or(u32::MAX)
-            && other.minimum().unwrap_or(1) <= self.maximum().unwrap_or(u32::MAX)
-    }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProfileStatus {
-    #[default]
-    Executable,
-    MetadataOnly,
-}
-
-impl ProfileStatus {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Executable => "executable",
-            Self::MetadataOnly => "metadata_only",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-pub enum ProducibilityLevel {
-    A,
-    B,
-    C,
-}
-
-impl ProducibilityLevel {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::A => "A",
-            Self::B => "B",
-            Self::C => "C",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Technology {
-    Rigid,
-    Flex,
-    RigidFlex,
-    Hdi,
-}
-
-impl Technology {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Rigid => "rigid",
-            Self::Flex => "flex",
-            Self::RigidFlex => "rigid_flex",
-            Self::Hdi => "hdi",
-        }
-    }
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProfileDefaults {
-    #[serde(default)]
-    pub material: Option<String>,
-    #[serde(default)]
-    pub board_thickness: Option<Length>,
-    #[serde(default)]
-    pub outer_copper_weight: Option<CopperWeight>,
-    #[serde(default)]
-    pub inner_copper_weight: Option<CopperWeight>,
-    #[serde(default)]
-    pub soldermask_color: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SourceReference {
-    pub title: String,
-    pub url: String,
-    #[serde(default)]
-    pub revision: Option<String>,
-    #[serde(default)]
-    pub accessed: Option<String>,
-    #[serde(default)]
-    pub note: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Rules {
-    #[serde(default)]
-    pub assembly: AssemblyRules,
-    #[serde(default)]
-    pub drilling: DrillingRules,
-    #[serde(default)]
-    pub copper: CopperRules,
-    #[serde(default)]
-    pub soldermask: SoldermaskRules,
-    #[serde(default)]
-    pub panelization: PanelizationRules,
-    #[serde(default)]
-    pub stackup: StackupRules,
-    #[serde(default)]
-    pub board: BoardRules,
-}
-
-impl Rules {
-    fn all(&self) -> impl Iterator<Item = RuleDefinition<'_>> {
-        fn selecting<'a, Select: 'a>(
-            rules: &'a [SelectingRule<Select>],
-            copper_conditions: bool,
-        ) -> impl Iterator<Item = RuleDefinition<'a>> {
-            rules.iter().map(move |rule| RuleDefinition {
-                metadata: &rule.metadata,
-                limits: Limits::Length(rule.limit.as_ref(), &rule.cases),
-                copper_conditions,
-            })
-        }
-        fn lengths(
-            rules: &[LengthRule],
-            copper_conditions: bool,
-        ) -> impl Iterator<Item = RuleDefinition<'_>> {
-            rules.iter().map(move |rule| RuleDefinition {
-                metadata: &rule.metadata,
-                limits: Limits::Length(rule.limit.as_ref(), &rule.cases),
-                copper_conditions,
-            })
-        }
-        let (drilling, copper) = (&self.drilling, &self.copper);
-        self.assembly
-            .diagnostic
-            .iter()
-            .map(|rule| RuleDefinition {
-                metadata: &rule.metadata,
-                limits: Limits::Categorical,
-                copper_conditions: false,
-            })
-            .chain(selecting(&drilling.hole_diameter, false))
-            .chain(
-                drilling
-                    .hole_aspect_ratio
-                    .iter()
-                    .map(|rule| RuleDefinition {
-                        metadata: &rule.metadata,
-                        limits: Limits::Ratio(rule.limit.as_ref(), &rule.cases),
-                        copper_conditions: false,
-                    }),
-            )
-            .chain(selecting(&drilling.slot_width, false))
-            .chain(selecting(&drilling.hole_to_hole_clearance, false))
-            .chain(selecting(&drilling.hole_to_board_edge_clearance, false))
-            .chain(selecting(&drilling.slot_to_board_edge_clearance, false))
-            .chain(lengths(&copper.plated_slot_enclosure, true))
-            .chain(selecting(&copper.annular_ring, true))
-            .chain(selecting(&copper.hole_clearance, true))
-            .chain(selecting(&copper.slot_clearance, true))
-            .chain(lengths(&copper.feature_width, true))
-            .chain(lengths(&copper.clearance, true))
-            .chain(lengths(&copper.board_edge_clearance, true))
-            .chain(lengths(&copper.vscore_clearance, true))
-            .chain(lengths(&self.soldermask.web, false))
-            .chain(lengths(&self.panelization.board_spacing, false))
-            .chain(properties(&self.stackup.board_thickness, |limit, id| {
-                limit.validate(&format!("rule '{id}' limit"))
-            }))
-            .chain(self.stackup.copper_weight.iter().map(|rule| {
-                property(
-                    &rule.metadata,
-                    rule.limit.as_ref(),
-                    &rule.cases,
-                    |limit, id| {
-                        validate_copper_weights(
-                            &limit.allowed,
-                            &format!("rule '{id}' limit.allowed"),
-                        )
-                    },
-                )
-            }))
-            .chain(properties(&self.stackup.dielectric_gaps, |_, _| Ok(())))
-            .chain(properties(&self.board.surface_finish, allowed))
-            .chain(properties(&self.board.soldermask_color, allowed))
-            .chain(properties(&self.board.size, SizeLimit::validate))
-    }
 }
 
 fn allowed<T: PartialEq>(limit: &AllowedLimit<T>, id: &str) -> Result<()> {
     validate_allowed(&limit.allowed, &format!("rule '{id}' limit.allowed"))
 }
 
-fn properties<Limit>(
-    rules: &[PropertyRule<Limit>],
-    validate: impl Fn(&Limit, &str) -> Result<()> + Copy,
-) -> impl Iterator<Item = RuleDefinition<'_>> {
-    rules
-        .iter()
-        .map(move |rule| property(&rule.metadata, rule.limit.as_ref(), &rule.cases, validate))
+fn validate_copper_weights(weights: &[CopperWeight], ctx: &str) -> Result<()> {
+    validate_allowed(
+        &weights.iter().map(CopperWeight::ounces).collect::<Vec<_>>(),
+        ctx,
+    )
 }
 
-/// A board-property rule, validated as it is read: its limits are of many
-/// kinds, but each lowers to one rule under its id or each case's.
-fn property<'a, Limit>(
-    metadata: &'a RuleMetadata,
-    limit: Option<&Limit>,
-    cases: &[Case<Limit>],
-    validate: impl Fn(&Limit, &str) -> Result<()>,
-) -> RuleDefinition<'a> {
-    let ids = match limit {
-        Some(_) => vec![metadata.id.clone()],
-        None => cases
-            .iter()
-            .map(|case| format!("{}.{}", metadata.id, case.id))
-            .collect(),
-    };
-    let validated = validate_limits(metadata, limit, cases, false, validate)
-        .map_err(|error| format!("{error:#}"));
-    RuleDefinition {
-        metadata,
-        limits: Limits::Property(validated, ids),
-        copper_conditions: false,
-    }
-}
-
-/// What validation reads of any authored rule, whatever its kind.
-struct RuleDefinition<'a> {
-    metadata: &'a RuleMetadata,
-    limits: Limits<'a>,
-    /// Whether cases may condition on the copper layer measured.
-    copper_conditions: bool,
-}
-
-enum Limits<'a> {
-    Categorical,
-    Length(Option<&'a LengthLimit>, &'a [LengthCase]),
-    Ratio(Option<&'a RatioLimit>, &'a [RatioCase]),
-    /// A board-property rule's validation outcome and the ids it lowers to.
-    Property(std::result::Result<(), String>, Vec<String>),
-}
-
-impl RuleDefinition<'_> {
-    fn validate(&self) -> Result<()> {
-        let (metadata, copper) = (self.metadata, self.copper_conditions);
-        match self.limits {
-            Limits::Categorical => Ok(()),
-            Limits::Length(limit, cases) => {
-                validate_limits(metadata, limit, cases, copper, LengthLimit::validate)
-            }
-            Limits::Ratio(limit, cases) => {
-                validate_limits(metadata, limit, cases, copper, |_, _| Ok(()))
-            }
-            Limits::Property(ref validated, _) => validated.clone().map_err(anyhow::Error::msg),
+impl CountRange {
+    fn validate(&self, ctx: &str) -> Result<()> {
+        ensure!(
+            self.exact.is_some() || self.minimum.is_some() || self.maximum.is_some(),
+            "{ctx} requires exact, minimum, or maximum"
+        );
+        ensure!(
+            self.exact.is_none() || (self.minimum.is_none() && self.maximum.is_none()),
+            "{ctx} exact cannot be combined with minimum or maximum"
+        );
+        for (k, v) in [
+            ("exact", self.exact),
+            ("minimum", self.minimum),
+            ("maximum", self.maximum),
+        ] {
+            ensure!(v != Some(0), "{ctx} {k} must be a positive integer");
         }
-    }
-
-    fn configured_ids(&self) -> Vec<String> {
-        let id = &self.metadata.id;
-        let case_id = |case: &str| format!("{id}.{case}");
-        match self.limits {
-            Limits::Categorical => vec![id.clone()],
-            Limits::Length(Some(limit), _) => limit.ids(id),
-            Limits::Length(None, cases) => cases
-                .iter()
-                .flat_map(|case| case.limit.ids(&case_id(&case.id)))
-                .collect(),
-            Limits::Ratio(Some(_), _) => vec![id.clone()],
-            Limits::Ratio(None, cases) => cases.iter().map(|case| case_id(&case.id)).collect(),
-            Limits::Property(_, ref ids) => ids.clone(),
+        if let (Some(lo), Some(hi)) = (self.minimum, self.maximum) {
+            ensure!(
+                lo <= hi,
+                "{ctx} minimum ({lo}) must not exceed maximum ({hi})"
+            );
         }
+        Ok(())
+    }
+    pub fn minimum(&self) -> Option<u32> {
+        self.exact.or(self.minimum)
+    }
+    pub fn maximum(&self) -> Option<u32> {
+        self.exact.or(self.maximum)
+    }
+    fn overlaps(&self, other: &Self) -> bool {
+        self.minimum().unwrap_or(1) <= other.maximum().unwrap_or(u32::MAX)
+            && other.minimum().unwrap_or(1) <= self.maximum().unwrap_or(u32::MAX)
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AssemblyRules {
-    #[serde(default)]
-    pub diagnostic: Vec<AssemblyDiagnosticRule>,
+serde_enum! {
+    pub enum AssemblyDiagnostic { MissingPopulation, ConflictingPopulation, MissingReferenceDesignator, MissingPackage, MissingPhysicalTerminations, NonstandardBottomRotation }
+    pub enum LayerPosition { Outer, Inner }
+    pub enum HoleKind { Via, Pth, Npth }
+    pub enum DrilledHoleKind { Via, Pth, Npth, MouseBite }
+    pub enum PlatedHoleKind { Via, Pth }
+    pub enum SlotPlating { Plated, Nonplated }
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AssemblyDiagnosticRule {
-    #[serde(flatten)]
-    pub metadata: RuleMetadata,
-    pub select: AssemblyDiagnosticSelector,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AssemblyDiagnosticSelector {
-    pub diagnostic: AssemblyDiagnostic,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AssemblyDiagnostic {
-    MissingPopulation,
-    ConflictingPopulation,
-    MissingReferenceDesignator,
-    MissingPackage,
-    MissingPhysicalTerminations,
-    NonstandardBottomRotation,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DrillingRules {
-    #[serde(default)]
-    pub hole_diameter: Vec<SelectingRule<HoleSelector>>,
-    #[serde(default)]
-    pub hole_aspect_ratio: Vec<SelectingRule<PlatedHoleSelector, RatioLimit>>,
-    #[serde(default)]
-    pub slot_width: Vec<SelectingRule<SlotSelector>>,
-    #[serde(default)]
-    pub hole_to_hole_clearance: Vec<SelectingRule<HolePairSelector>>,
-    #[serde(default)]
-    pub hole_to_board_edge_clearance: Vec<SelectingRule<HoleSelector>>,
-    #[serde(default)]
-    pub slot_to_board_edge_clearance: Vec<SelectingRule<SlotSelector>>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CopperRules {
-    #[serde(default)]
-    pub plated_slot_enclosure: Vec<LengthRule>,
-    #[serde(default)]
-    pub annular_ring: Vec<SelectingRule<PlatedHoleSelector>>,
-    #[serde(default)]
-    pub hole_clearance: Vec<SelectingRule<HoleSelector>>,
-    #[serde(default)]
-    pub slot_clearance: Vec<SelectingRule<SlotSelector>>,
-    #[serde(default)]
-    pub feature_width: Vec<LengthRule>,
-    #[serde(default)]
-    pub clearance: Vec<LengthRule>,
-    #[serde(default)]
-    pub board_edge_clearance: Vec<LengthRule>,
-    #[serde(default)]
-    pub vscore_clearance: Vec<LengthRule>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SoldermaskRules {
-    #[serde(default)]
-    pub web: Vec<LengthRule>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PanelizationRules {
-    #[serde(default)]
-    pub board_spacing: Vec<LengthRule>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StackupRules {
-    #[serde(default)]
-    pub board_thickness: Vec<PropertyRule<ThicknessLimit>>,
-    #[serde(default)]
-    pub copper_weight: Vec<SelectingRule<PositionSelector, AllowedLimit<CopperWeight>>>,
-    #[serde(default)]
-    pub dielectric_gaps: Vec<PropertyRule<DielectricGapLimit>>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct BoardRules {
-    #[serde(default)]
-    pub surface_finish: Vec<PropertyRule<AllowedLimit<SurfaceFinish>>>,
-    #[serde(default)]
-    pub soldermask_color: Vec<PropertyRule<AllowedLimit<SoldermaskColor>>>,
-    #[serde(default)]
-    pub size: Vec<PropertyRule<SizeLimit>>,
-}
-
-/// A rule over one property of the whole board.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[serde(bound(deserialize = "Limit: Deserialize<'de>"))]
+#[serde(deny_unknown_fields, bound(deserialize = "Limit: Deserialize<'de>"))]
 pub struct PropertyRule<Limit> {
     #[serde(flatten)]
     pub metadata: RuleMetadata,
@@ -909,104 +613,51 @@ pub struct PropertyRule<Limit> {
     pub cases: Vec<Case<Limit>>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PositionSelector {
-    pub position: LayerPosition,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RuleMetadata {
-    pub id: String,
-    #[serde(default)]
-    pub profiles: Vec<String>,
-    #[serde(default)]
-    pub source: Option<String>,
-}
+pub type LengthRule = PropertyRule<LengthLimit>;
 
 impl RuleMetadata {
     pub fn applies_to(&self, profile: &str) -> bool {
-        self.profiles.is_empty() || self.profiles.iter().any(|candidate| candidate == profile)
+        self.profiles.is_empty() || self.profiles.iter().any(|p| p == profile)
     }
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RuleConditions {
-    #[serde(default)]
-    pub copper_layers: Option<CountRange>,
-    #[serde(default)]
-    pub copper: Option<CopperCondition>,
 }
 
 impl RuleConditions {
-    fn validate(&self, id: &str) -> Result<()> {
-        if let Some(range) = &self.copper_layers {
-            range.validate(&format!("rule '{id}' when.copper_layers"))?;
-        }
-        Ok(())
-    }
-
     fn overlaps(&self, other: &Self) -> bool {
-        let layers_overlap = match (&self.copper_layers, &other.copper_layers) {
-            (Some(left), Some(right)) => left.overlaps(right),
-            _ => true,
-        };
-        let copper_overlap = match (&self.copper, &other.copper) {
-            (Some(left), Some(right)) => left.overlaps(right),
-            _ => true,
-        };
-        layers_overlap && copper_overlap
+        self.copper_layers
+            .as_ref()
+            .zip(other.copper_layers.as_ref())
+            .is_none_or(|(l, r)| l.overlaps(r))
+            && self
+                .copper
+                .as_ref()
+                .zip(other.copper.as_ref())
+                .is_none_or(|(l, r)| l.overlaps(r))
     }
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CopperCondition {
-    pub position: LayerPosition,
-    #[serde(default)]
-    pub weight: Option<CopperWeight>,
 }
 
 impl CopperCondition {
     fn overlaps(&self, other: &Self) -> bool {
         self.position == other.position
-            && match (&self.weight, &other.weight) {
-                (Some(left), Some(right)) => left.ounces() == right.ounces(),
-                _ => true,
-            }
+            && self
+                .weight
+                .as_ref()
+                .zip(other.weight.as_ref())
+                .is_none_or(|(a, b)| a.ounces() == b.ounces())
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LayerPosition {
-    Outer,
-    Inner,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct LengthLimit {
-    #[serde(default)]
-    pub minimum: Option<Length>,
-    #[serde(default)]
-    pub preferred: Option<Length>,
 }
 
 impl LengthLimit {
     fn validate(&self, id: &str) -> Result<()> {
-        if self.minimum.is_none() && self.preferred.is_none() {
-            bail!("rule '{id}': limit requires a minimum, preferred, or both");
-        }
-        if let (Some(minimum), Some(preferred)) = (&self.minimum, &self.preferred)
-            && preferred.millimeters() <= minimum.millimeters()
-        {
-            bail!(
+        ensure!(
+            self.minimum.is_some() || self.preferred.is_some(),
+            "rule '{id}': limit requires a minimum, preferred, or both"
+        );
+        if let (Some(min), Some(pref)) = (&self.minimum, &self.preferred) {
+            ensure!(
+                pref.millimeters() > min.millimeters(),
                 "rule '{id}': preferred limit {} must exceed the minimum {}",
-                preferred.original(),
-                minimum.original()
+                pref.original(),
+                min.original()
             );
         }
         Ok(())
@@ -1021,7 +672,6 @@ impl LengthLimit {
     }
 }
 
-/// One named conditional limit of a rule.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Case<Limit> {
@@ -1031,76 +681,11 @@ pub struct Case<Limit> {
     pub limit: Limit,
 }
 
-pub type LengthCase = Case<LengthLimit>;
-pub type RatioCase = Case<RatioLimit>;
-
 #[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RatioLimit {
-    pub maximum: Ratio,
-}
-
-/// A rule states one limit or named cases; `validate` checks each limit
-/// under the id it lowers to.
-fn validate_limits<Limit>(
-    metadata: &RuleMetadata,
-    limit: Option<&Limit>,
-    cases: &[Case<Limit>],
-    allow_copper_conditions: bool,
-    validate: impl Fn(&Limit, &str) -> Result<()>,
-) -> Result<()> {
-    match (limit, cases.is_empty()) {
-        (Some(limit), true) => return validate(limit, &metadata.id),
-        (None, false) => {}
-        (Some(_), false) => {
-            bail!(
-                "rule '{}': limit and cases are mutually exclusive",
-                metadata.id
-            )
-        }
-        (None, true) => bail!("rule '{}': requires limit or cases", metadata.id),
-    }
-
-    for case in cases {
-        validate(&case.limit, &format!("{}.{}", metadata.id, case.id))?;
-    }
-    let mut ids = HashSet::new();
-    for Case { id, when, .. } in cases {
-        if id.trim().is_empty() {
-            bail!("rule '{}': case ids must not be empty", metadata.id);
-        }
-        if !ids.insert(id) {
-            bail!("rule '{}': duplicate case id '{}'", metadata.id, id);
-        }
-        when.validate(&format!("{}.{}", metadata.id, id))?;
-        if when.copper.is_some() && !allow_copper_conditions {
-            bail!(
-                "rule '{}.{}': when.copper is supported only for copper rules",
-                metadata.id,
-                id
-            );
-        }
-    }
-    for (index, left) in cases.iter().enumerate() {
-        for right in &cases[index + 1..] {
-            if left.when.overlaps(&right.when) {
-                bail!(
-                    "rule '{}': cases '{}' and '{}' overlap",
-                    metadata.id,
-                    left.id,
-                    right.id
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
-/// A rule over the subjects it selects: what every selecting rule kind
-/// states, whatever it selects and however it is limited.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[serde(bound(deserialize = "Select: Deserialize<'de>, Limit: Deserialize<'de>"))]
+#[serde(
+    deny_unknown_fields,
+    bound(deserialize = "Select: Deserialize<'de>, Limit: Deserialize<'de>")
+)]
 pub struct SelectingRule<Select, Limit = LengthLimit> {
     #[serde(flatten)]
     pub metadata: RuleMetadata,
@@ -1113,63 +698,10 @@ pub struct SelectingRule<Select, Limit = LengthLimit> {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct LengthRule {
-    #[serde(flatten)]
-    pub metadata: RuleMetadata,
-    #[serde(default)]
-    pub limit: Option<LengthLimit>,
-    #[serde(default)]
-    pub cases: Vec<LengthCase>,
+pub struct HoleSelector<Kind = HoleKind> {
+    pub hole: Kind,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HoleSelector {
-    pub hole: HoleKind,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SlotSelector {
-    pub plating: SlotPlating,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct HolePairSelector {
-    pub first_hole: HoleKind,
-    pub second_hole: HoleKind,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PlatedHoleSelector {
-    pub hole: PlatedHoleKind,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HoleKind {
-    Via,
-    Pth,
-    Npth,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PlatedHoleKind {
-    Via,
-    Pth,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SlotPlating {
-    Plated,
-    Nonplated,
-}
-
-/// A positive finite unitless PDK ratio.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(try_from = "f64")]
 pub struct Ratio(f64);
@@ -1182,122 +714,73 @@ impl Ratio {
 
 impl TryFrom<f64> for Ratio {
     type Error = String;
-
-    fn try_from(value: f64) -> std::result::Result<Self, Self::Error> {
-        if value.is_finite() && value > 0.0 {
-            Ok(Self(value))
+    fn try_from(v: f64) -> std::result::Result<Self, String> {
+        if v.is_finite() && v > 0.0 {
+            Ok(Self(v))
         } else {
-            Err("ratio must be a positive finite unitless number".to_owned())
+            Err("ratio must be a positive finite unitless number".into())
         }
     }
 }
 
-/// A dimensional PDK value with its source spelling retained for auditability.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(try_from = "String")]
-pub struct Length {
-    original: String,
-    millimeters: f64,
+fn parse_quantity(value: &str) -> Option<(f64, String)> {
+    let mut it = value.split_whitespace();
+    let n: f64 = it.next()?.parse().ok()?;
+    let u = it.next()?;
+    (it.next().is_none() && n.is_finite() && n > 0.0).then(|| (n, u.to_ascii_lowercase()))
 }
 
-impl Length {
-    pub fn original(&self) -> &str {
-        &self.original
-    }
-
-    pub fn millimeters(&self) -> f64 {
-        self.millimeters
-    }
-
-    fn parse(value: &str) -> std::result::Result<Self, String> {
-        let mut pieces = value.split_whitespace();
-        let number = pieces
-            .next()
-            .ok_or_else(|| Self::expected(value))?
-            .parse::<f64>()
-            .map_err(|_| Self::expected(value))?;
-        let unit = pieces.next().ok_or_else(|| Self::expected(value))?;
-        if pieces.next().is_some() || !(number.is_finite() && number > 0.0) {
-            return Err(Self::expected(value));
+macro_rules! quantity_type {
+    ($name:ident, $getter:ident, |$v:ident, $n:ident, $u:ident| $parse:expr) => {
+        #[derive(Debug, Clone, PartialEq, Deserialize)]
+        #[serde(try_from = "String")]
+        pub struct $name {
+            original: String,
+            value: f64,
         }
-        let millimeters = match unit.to_ascii_lowercase().as_str() {
-            "mm" => number,
-            "mil" | "mils" => number * pcb_ir::geom::Unit::MM_PER_INCH / 1000.0,
-            "um" => number * 0.001,
-            _ => return Err(Self::expected(value)),
-        };
-        Ok(Self {
-            original: value.trim().to_owned(),
-            millimeters,
-        })
-    }
-
-    fn expected(value: &str) -> String {
-        format!(
-            "length '{value}' must be a positive '<number> mm', '<number> mil', or '<number> um' value"
-        )
-    }
-}
-
-impl TryFrom<String> for Length {
-    type Error = String;
-
-    fn try_from(value: String) -> std::result::Result<Self, Self::Error> {
-        Self::parse(&value)
-    }
-}
-
-/// A standard copper weight in ounces per square foot, as written and as the
-/// nominal weight it names.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(try_from = "String")]
-pub struct CopperWeight {
-    original: String,
-    ounces: f64,
-}
-
-impl CopperWeight {
-    pub fn original(&self) -> &str {
-        &self.original
-    }
-
-    pub fn ounces(&self) -> f64 {
-        self.ounces
-    }
-}
-
-impl TryFrom<String> for CopperWeight {
-    type Error = String;
-
-    fn try_from(value: String) -> std::result::Result<Self, Self::Error> {
-        let mut pieces = value.split_whitespace();
-        let number = pieces
-            .next()
-            .ok_or_else(|| copper_weight_error(&value))?
-            .parse::<f64>()
-            .map_err(|_| copper_weight_error(&value))?;
-        let unit = pieces.next().ok_or_else(|| copper_weight_error(&value))?;
-        if pieces.next().is_some()
-            || !(number.is_finite() && number > 0.0)
-            || !matches!(
-                unit.to_ascii_lowercase().as_str(),
-                "oz" | "oz/ft2" | "oz/ft²"
-            )
-        {
-            return Err(copper_weight_error(&value));
+        impl $name {
+            pub fn original(&self) -> &str {
+                &self.original
+            }
+            pub fn $getter(&self) -> f64 {
+                self.value
+            }
         }
-        let ounces = nominal_copper_weight(number, false)
-            .ok_or_else(|| format!("copper weight '{value}' names no standard weight"))?;
-        Ok(Self {
-            original: value.trim().to_owned(),
-            ounces,
-        })
-    }
+        impl Serialize for $name {
+            fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+                s.serialize_str(&self.original)
+            }
+        }
+        impl TryFrom<String> for $name {
+            type Error = String;
+            fn try_from($v: String) -> std::result::Result<Self, String> {
+                let value = (|$n: f64, $u: &str| -> std::result::Result<f64, String> { $parse });
+                let (n, u) = parse_quantity(&$v).ok_or_else(|| value(0.0, "").unwrap_err())?;
+                Ok(Self {
+                    original: $v.trim().to_owned(),
+                    value: value(n, &u)?,
+                })
+            }
+        }
+    };
 }
 
-fn copper_weight_error(value: &str) -> String {
-    format!("copper weight '{value}' must be a positive '<number> oz' value")
-}
+quantity_type!(Length, millimeters, |v, n, u| match u {
+    "mm" => Ok(n),
+    "mil" | "mils" => Ok(n * pcb_ir::geom::Unit::MM_PER_INCH / 1000.0),
+    "um" => Ok(n * 0.001),
+    _ => Err(format!(
+        "length '{v}' must be a positive '<number> mm', '<number> mil', or '<number> um' value"
+    )),
+});
+
+quantity_type!(CopperWeight, ounces, |v, n, u| match u {
+    "oz" | "oz/ft2" | "oz/ft²" => nominal_copper_weight(n, false)
+        .ok_or_else(|| format!("copper weight '{v}' names no standard weight")),
+    _ => Err(format!(
+        "copper weight '{v}' must be a positive '<number> oz' value"
+    )),
+});
 
 #[cfg(test)]
 mod tests {
@@ -1504,6 +987,18 @@ limit = { minimum = "300 mil" }
                 "",
             ),
             (VIA_RATIO, "hole = \"via\"\nmaximum = 8.0", ""),
+            // Only a hole-diameter rule selects mouse bites.
+            (
+                "select = { hole = \"npth\" }",
+                "select = { hole = \"mouse_bite\" }",
+                "",
+            ),
+            (
+                VIA_COPPER,
+                "select = { hole = \"mouse_bite\" }\nlimit = { minimum = \"0.2 mm\" }",
+                "",
+            ),
+            ("second_hole = \"via\"", "second_hole = \"mouse_bite\"", ""),
             ("maximum = 8.0", "maximum = 0.0", ""),
             ("maximum = 8.0", "maximum = -1.0", ""),
             ("maximum = 8.0", "maximum = inf", ""),

@@ -32,15 +32,43 @@ impl LoadedProject {
     }
 }
 
+/// A sheet placed in its parent whose schematic file does not exist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissingSchematic {
+    pub sheet_id: String,
+    /// Project-relative POSIX path of the missing file.
+    pub file: String,
+}
+
 /// Load a project through `read`, which returns `None` for a missing file.
 ///
 /// KiCad 10 flat projects list their roots in `schematic.top_level_sheets`;
 /// other projects use KiCad's legacy same-stem root file. Like KiCad, a missing
-/// project file is an empty project.
+/// project file is an empty project. A placed sheet whose schematic is missing
+/// is an error; see [`load_available_project`] to show the rest.
 pub fn load_project(
     project_file: &str,
-    mut read: impl FnMut(&str) -> Result<Option<String>>,
+    read: impl FnMut(&str) -> Result<Option<String>>,
 ) -> Result<LoadedProject> {
+    Ok(load(project_file, read, true)?.0)
+}
+
+/// Like [`load_project`], but a placed sheet whose schematic is missing is
+/// dropped from its parent and reported instead of failing the whole project,
+/// so the rest stays a consistent, analyzable document. For viewers that show
+/// what exists; anything that writes the project must use [`load_project`].
+pub fn load_available_project(
+    project_file: &str,
+    read: impl FnMut(&str) -> Result<Option<String>>,
+) -> Result<(LoadedProject, Vec<MissingSchematic>)> {
+    load(project_file, read, false)
+}
+
+fn load(
+    project_file: &str,
+    mut read: impl FnMut(&str) -> Result<Option<String>>,
+    strict: bool,
+) -> Result<(LoadedProject, Vec<MissingSchematic>)> {
     let project: Value = serde_json::from_str(&read(project_file)?.unwrap_or_else(|| "{}".into()))
         .with_context(|| format!("failed to parse {project_file}"))?;
     let roots = project_roots(project_file, &project)?;
@@ -58,47 +86,64 @@ pub fn load_project(
 
     let mut pages = Vec::new();
     let mut root_page_ids = Vec::new();
-    let mut index = 0;
-    while index < queue.len() {
-        let path = queue[index].0.clone();
-        let content = std::mem::take(&mut queue[index].1);
-        let mut page = parse_kicad_sch_page(Some(&path), &content)
-            .with_context(|| format!("failed to parse {path}"))?;
-        index += 1;
-        if let Some((_, id)) = roots.iter().find(|(root, _)| *root == path) {
-            if let Some(id) = id {
-                page.id.clone_from(id);
+    let mut missing = Vec::new();
+    while !queue.is_empty() {
+        let wave = std::mem::take(&mut queue);
+        let parsed: Result<Vec<_>> = {
+            use rayon::prelude::*;
+            wave.into_par_iter()
+                .map(|(path, content)| {
+                    let mut page = parse_kicad_sch_page(Some(&path), &content)
+                        .with_context(|| format!("failed to parse {path}"))?;
+                    if let Some((_, Some(id))) = roots.iter().find(|(root, _)| *root == path) {
+                        page.id.clone_from(id);
+                    }
+                    restore_sheet_placements(&mut page, &project)
+                        .with_context(|| format!("failed to restore sheet metadata for {path}"))?;
+                    Ok((path, page))
+                })
+                .collect()
+        };
+        for (path, mut page) in parsed? {
+            if roots.iter().any(|(root, _)| *root == path) {
+                root_page_ids.push(page.id.clone());
             }
-            root_page_ids.push(page.id.clone());
-        }
-        restore_sheet_placements(&mut page, &project)
-            .with_context(|| format!("failed to restore sheet metadata for {path}"))?;
-        let mut removed_sheets = BTreeSet::new();
-        for sheet in page.items.iter().filter_map(|item| match item {
-            SchItem::Sheet(sheet) => Some(sheet),
-            _ => None,
-        }) {
-            let child = sheet_file(&path, sheet.file_name())?;
-            if seen.contains(&child) {
-                continue;
-            }
-            match read(&child)? {
-                Some(content) => {
-                    seen.insert(child.clone());
-                    queue.push((child, content));
+            let mut removed_sheets = BTreeSet::new();
+            for sheet in page.items.iter().filter_map(|item| match item {
+                SchItem::Sheet(sheet) => Some(sheet),
+                _ => None,
+            }) {
+                let child = sheet_file(&path, sheet.file_name())?;
+                if seen.contains(&child) {
+                    continue;
                 }
-                // Files are authoritative: a removed child invalidates retained
-                // placement metadata. Reconciliation can recreate its content.
-                None if !sheet.placed => {
-                    removed_sheets.insert(sheet.id.clone());
+                match read(&child)? {
+                    Some(content) => {
+                        seen.insert(child.clone());
+                        queue.push((child, content));
+                    }
+                    // Files are authoritative: a removed child invalidates retained
+                    // placement metadata. Reconciliation can recreate its content.
+                    None if !sheet.placed => {
+                        removed_sheets.insert(sheet.id.clone());
+                    }
+                    None if strict => {
+                        bail!("sheet {} references missing schematic {child}", sheet.id)
+                    }
+                    None => {
+                        removed_sheets.insert(sheet.id.clone());
+                        missing.push(MissingSchematic {
+                            sheet_id: sheet.id.to_string(),
+                            file: child,
+                        });
+                    }
                 }
-                None => bail!("sheet {} references missing schematic {child}", sheet.id),
             }
+            page.items.retain(
+                |item| !matches!(item, SchItem::Sheet(sheet) if removed_sheets.contains(&sheet.id)),
+            );
+            pages.push(page);
         }
-        page.items.retain(
-            |item| !matches!(item, SchItem::Sheet(sheet) if removed_sheets.contains(&sheet.id)),
-        );
-        pages.push(page);
     }
 
     let bus_aliases = project
@@ -107,15 +152,18 @@ pub fn load_project(
         .transpose()
         .context("schematic.bus_aliases must map alias names to member lists")?
         .unwrap_or_default();
-    Ok(LoadedProject {
-        document: SchDocument {
-            pages,
-            root_page_ids,
-            bus_aliases,
-            project_name: file_stem(project_file),
+    Ok((
+        LoadedProject {
+            document: SchDocument {
+                pages,
+                root_page_ids,
+                bus_aliases,
+                project_name: file_stem(project_file),
+            },
+            project,
         },
-        project,
-    })
+        missing,
+    ))
 }
 
 pub(crate) fn file_stem(path: &str) -> String {
@@ -212,7 +260,7 @@ pub fn sheet_file(parent: &str, child: &str) -> Result<String> {
 mod tests {
     use std::collections::BTreeMap;
 
-    use super::{load_project, sheet_file};
+    use super::{MissingSchematic, load_available_project, load_project, sheet_file};
     use crate::connectivity::ConnectivityGraph;
 
     #[test]
@@ -256,6 +304,44 @@ mod tests {
             ]
         );
         ConnectivityGraph::from_kicad(&project.document).unwrap();
+
+        // One missing child fails a strict load but leaves the rest viewable.
+        let mut partial = files.clone();
+        partial.remove("leaf.kicad_sch");
+        let error = load_project("demo.kicad_pro", |path| Ok(partial.get(path).cloned()))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "sheet s-child-0 references missing schematic leaf.kicad_sch"
+        );
+        let (available, missing) =
+            load_available_project("demo.kicad_pro", |path| Ok(partial.get(path).cloned()))
+                .unwrap();
+        assert_eq!(
+            available.schematic_files().collect::<Vec<_>>(),
+            ["demo.kicad_sch", "sub/child.kicad_sch", "other.kicad_sch"]
+        );
+        assert_eq!(
+            missing,
+            [MissingSchematic {
+                sheet_id: "s-child-0".into(),
+                file: "leaf.kicad_sch".into(),
+            }]
+        );
+        // The sheet is dropped from its parent, so the rest stays analyzable.
+        assert_eq!(available.document.pages[1].items.len(), 1);
+        ConnectivityGraph::from_kicad(&available.document).unwrap();
+
+        // Strict loading stops at the missing sheet before parsing later pages.
+        partial.insert("other.kicad_sch", "(".to_string());
+        let error = load_project("demo.kicad_pro", |path| Ok(partial.get(path).cloned()))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "sheet s-child-0 references missing schematic leaf.kicad_sch"
+        );
         assert!(sheet_file("demo.kicad_sch", r"C:\other\x.kicad_sch").is_err());
         assert_eq!(
             sheet_file("demo.kicad_sch", "rev:/x.kicad_sch").unwrap(),

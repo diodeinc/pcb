@@ -1,0 +1,6 @@
+---
+source: crates/pcb-layout/tests/layout_generation.rs
+expression: summary(& board)
+---
+footprint R2 path=R2.R fpid=stdlib_kicad-footprints_Resistor_SMD:R_0603_1608Metric value=10k at=(148.5 103.49) layer="F.Cu" attr=(smd) pads=[1=GND 2=R1.NC_R_2]
+footprint R1 path=R1.R fpid=stdlib_kicad-footprints_Resistor_SMD:R_0603_1608Metric value=10k at=(148.5 105) layer="F.Cu" attr=(smd) pads=[1=VCC 2=R1.NC_R_2]

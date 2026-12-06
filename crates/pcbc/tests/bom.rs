@@ -1,7 +1,9 @@
 #![cfg(not(target_os = "windows"))]
 
+use httpmock::prelude::*;
 use pcb_test_utils::assert_snapshot;
 use pcb_test_utils::sandbox::Sandbox;
+use serde_json::{Value, json};
 
 const LED_MODULE_ZEN: &str = r#"
 load("@stdlib/interfaces.zen", "Gpio")
@@ -227,9 +229,9 @@ gnd = Ground("GND")
 # Normal module - components should NOT be DNP
 Resistor(name = "R1", value = "1kOhm", package = "0603", P1 = vcc, P2 = gnd)
 
-# Module with dnp=True - all child components should be DNP
-Resistor(name = "R2_DNP", value = "10kOhm", package = "0603", P1 = vcc, P2 = gnd, dnp = True)
-Capacitor(name = "C1_DNP", value = "100nF", package = "0402", P1 = vcc, P2 = gnd, dnp = True)
+# Module with dnp=True - properties must not erase DNP in either argument order
+Resistor(name = "R2_DNP", value = "10kOhm", package = "0603", P1 = vcc, P2 = gnd, dnp = True, properties = {})
+Capacitor(name = "C1_DNP", value = "100nF", package = "0402", P1 = vcc, P2 = gnd, properties = {}, dnp = True)
 
 # Normal module again - should NOT be DNP
 Capacitor(name = "C2", value = "10uF", package = "0805", P1 = vcc, P2 = gnd)
@@ -247,7 +249,10 @@ fn test_bom_json_format() {
         .write("modules/LedModule.zen", LED_MODULE_ZEN)
         .write("boards/TestBoard.zen", TEST_BOARD_ZEN)
         .sync()
-        .snapshot_run("pcbc", ["bom", "boards/TestBoard.zen", "-f", "json"]);
+        .snapshot_run(
+            "pcbc",
+            ["bom", "boards/TestBoard.zen", "--offline", "-f", "json"],
+        );
     assert_snapshot!("bom_json", output);
 }
 
@@ -280,8 +285,193 @@ fn test_bom_table_format() {
         .write("modules/LedModule.zen", LED_MODULE_ZEN)
         .write("boards/TestBoard.zen", TEST_BOARD_ZEN)
         .sync()
-        .snapshot_run("pcbc", ["bom", "boards/TestBoard.zen", "-f", "table"]);
+        .snapshot_run(
+            "pcbc",
+            ["bom", "boards/TestBoard.zen", "--offline", "-f", "table"],
+        );
     assert_snapshot!("bom_table", output);
+}
+
+#[test]
+fn bom_fails_when_availability_cannot_be_fetched() {
+    // The sandbox routes HTTP through a dead proxy, so the BOM match request fails.
+    let mut sandbox = Sandbox::new();
+    sandbox
+        .write("pcb.toml", WORKSPACE_TOML)
+        .write("boards/SimpleResistors.zen", SIMPLE_RESISTOR_BOARD_ZEN);
+    for format in ["json", "table"] {
+        let output = sandbox
+            .run("pcbc", ["bom", "boards/SimpleResistors.zen", "-f", format])
+            .stdout_capture()
+            .stderr_capture()
+            .unchecked()
+            .run()
+            .expect("BOM command should run");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{format}: expected failure");
+        assert!(output.stdout.is_empty(), "{format}: printed a BOM anyway");
+        assert!(
+            stderr.contains("Failed to fetch availability data") && stderr.contains("--offline"),
+            "{format}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn bom_uses_workspace_inventory_when_signed_in_and_still_works_anonymously() {
+    for (workspace_config, signed_in, disable_auth, selected_offer) in [
+        ("name = \"acme\"", true, false, "reserve"),
+        (
+            "repository = \"https://github.com/acme/boards.git\"",
+            true,
+            false,
+            "market",
+        ),
+        ("name = \"acme\"", true, false, "shared"),
+        ("name = \"acme\"", false, false, "shared"),
+        ("name = \"acme\"", true, true, "shared"),
+    ] {
+        let server = MockServer::start();
+        let authenticated = signed_in && !disable_auth;
+        let mut offers = serde_json::Map::new();
+        for (id, supplier, seller, stock) in [
+            ("market", "digikey", "DigiKey", 5000),
+            ("shared", "diode", "Diode", 41),
+            ("reserve", "diode-dw-example", "Diode", 176),
+        ] {
+            if id == "reserve" && !authenticated {
+                continue;
+            }
+            offers.insert(id.to_string(), json!({
+                "id": id,
+                "supplier": supplier,
+                "geography": "US",
+                "sellerName": seller,
+                "mpn": "R-1K",
+                "marketStock": stock,
+                "priceBreaks": [{"quantity": 1, "unitPrice": {"amountMicros": 250_000, "currency": "USD"}}]
+            }));
+        }
+        let ranked = std::iter::once(selected_offer)
+            .chain(
+                offers
+                    .keys()
+                    .map(String::as_str)
+                    .filter(|id| *id != selected_offer),
+            )
+            .map(|id| json!({"offerId": id, "stockClass": "PLENTY"}))
+            .collect::<Vec<_>>();
+        let bom_match = server.mock(|when, then| {
+            let when = when
+                .method(POST)
+                .path("/api/boms/match")
+                .json_body_includes(r#"{"workspace":"acme","regions":["US","GLOBAL"]}"#);
+            if authenticated {
+                when.header("authorization", "Bearer workspace-member-token");
+            } else {
+                when.header_missing("authorization");
+            }
+            then.status(200).json_body(json!({
+                "lines": (["R1.R", "R2.R", "R3.R"].map(|path| json!({
+                    "designEntry": {"path": path},
+                    "match": "MATCH_COMPATIBLE",
+                    "ranked": {"US": ranked}
+                }))),
+                "offers": offers,
+            }));
+        });
+        let mut sandbox = Sandbox::new();
+        sandbox
+            .env("DIODE_API_URL", server.base_url())
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .write(
+                "pcb.toml",
+                format!("{WORKSPACE_TOML}\n{workspace_config}\n"),
+            )
+            .write("boards/SimpleResistors.zen", SIMPLE_RESISTOR_BOARD_ZEN);
+        if signed_in {
+            let auth_file = sandbox
+                .home
+                .join(format!(".pcb/auth/http_127_0_0_1_{}.toml", server.port()));
+            sandbox.write(
+                auth_file,
+                "access_token = \"workspace-member-token\"\nrefresh_token = \"refresh\"\nexpires_at = 4102444800\n",
+            );
+        }
+        if disable_auth {
+            sandbox.env("DIODE_API_AUTH", "none");
+        }
+        let output = sandbox
+            .run("pcbc", ["bom", "boards/SimpleResistors.zen", "-f", "json"])
+            .stdout_capture()
+            .stderr_capture()
+            .unchecked()
+            .run()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let groups: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            groups
+                .iter()
+                .map(|group| group["quantity"].as_u64().unwrap())
+                .sum::<u64>(),
+            3
+        );
+        let (stock, alt_stock, source) = match selected_offer {
+            "reserve" => (176, 5041, "Diode (Reserve)"),
+            "market" => (5000, 217, "DigiKey"),
+            "shared" if authenticated => (41, 5176, "Diode"),
+            "shared" => (41, 5000, "Diode"),
+            _ => unreachable!(),
+        };
+        for group in &groups {
+            let availability = &group["availability"];
+            assert_eq!(availability["selected_offer_id"], selected_offer);
+            assert_eq!(availability["us"]["stock"], stock);
+            assert_eq!(availability["us"]["alt_stock"], alt_stock);
+            assert_eq!(availability["us"]["price"], 0.25);
+            let offers = availability["offers"].as_array().unwrap();
+            assert_eq!(offers.len(), if authenticated { 3 } else { 2 });
+            for offer in offers {
+                let expected = match offer["id"].as_str().unwrap() {
+                    "reserve" => "Diode (Reserve)",
+                    "shared" => "Diode",
+                    "market" => "DigiKey",
+                    _ => unreachable!(),
+                };
+                assert_eq!(offer["distributor"], expected);
+            }
+        }
+        let output = sandbox
+            .run("pcbc", ["bom", "boards/SimpleResistors.zen"])
+            .stdout_capture()
+            .stderr_capture()
+            .unchecked()
+            .run()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let table = String::from_utf8(output.stdout).unwrap();
+        assert!(table.contains("Selected source"), "{table}");
+        assert!(table.contains(source), "{table}");
+        assert_eq!(
+            table.contains("Diode (Reserve)"),
+            selected_offer == "reserve",
+            "{table}"
+        );
+        assert!(
+            table.contains(&format!("{stock} (+{alt_stock})")),
+            "{table}"
+        );
+        bom_match.assert_calls(2);
+    }
 }
 
 #[test]
@@ -290,7 +480,16 @@ fn test_bom_simple_resistors() {
         .write("pcb.toml", WORKSPACE_TOML)
         .write("boards/SimpleResistors.zen", SIMPLE_RESISTOR_BOARD_ZEN)
         .sync()
-        .snapshot_run("pcbc", ["bom", "boards/SimpleResistors.zen", "-f", "json"]);
+        .snapshot_run(
+            "pcbc",
+            [
+                "bom",
+                "boards/SimpleResistors.zen",
+                "--offline",
+                "-f",
+                "json",
+            ],
+        );
     assert_snapshot!("bom_simple_resistors_json", output);
 }
 
@@ -300,7 +499,10 @@ fn test_bom_capacitors_with_dielectric() {
         .write("pcb.toml", WORKSPACE_TOML)
         .write("boards/Capacitors.zen", CAPACITOR_BOARD_ZEN)
         .sync()
-        .snapshot_run("pcbc", ["bom", "boards/Capacitors.zen", "-f", "json"]);
+        .snapshot_run(
+            "pcbc",
+            ["bom", "boards/Capacitors.zen", "--offline", "-f", "json"],
+        );
     assert_snapshot!("bom_capacitors_json", output);
 }
 
@@ -311,8 +513,34 @@ fn test_bom_skip_bom_filtering() {
         .write("pcb.toml", WORKSPACE_TOML)
         .write("boards/SkipBom.zen", SKIP_BOM_BOARD_ZEN)
         .sync()
-        .snapshot_run("pcbc", ["bom", "boards/SkipBom.zen", "-f", "json"]);
+        .snapshot_run(
+            "pcbc",
+            ["bom", "boards/SkipBom.zen", "--offline", "-f", "json"],
+        );
     assert_snapshot!("bom_skip_bom_json", output);
+}
+
+#[test]
+fn test_bom_keystone_test_points_carry_part() {
+    // Keystone test points are real parts; bare-pad variants stay out of the BOM.
+    let output = Sandbox::new()
+        .write("pcb.toml", WORKSPACE_TOML)
+        .write(
+            "boards/TestPoints.zen",
+            r#"
+TestPoint = Module("@stdlib/generics/TestPoint.zen")
+
+TestPoint(name = "TP1", variant = "Keystone_5005-5009_Compact", color = "Red", P1 = Net("A"))
+TestPoint(name = "TP2", variant = "Keystone_5005-5009_Compact", color = "Yellow", P1 = Net("B"))
+TestPoint(name = "TP3", variant = "Pad_D1.0mm", P1 = Net("C"))
+"#,
+        )
+        .sync()
+        .snapshot_run(
+            "pcbc",
+            ["bom", "boards/TestPoints.zen", "--offline", "-f", "json"],
+        );
+    assert_snapshot!("bom_keystone_test_points_json", output);
 }
 
 #[test]
@@ -322,7 +550,10 @@ fn test_bom_dnp_components() {
         .write("pcb.toml", WORKSPACE_TOML)
         .write("boards/DnpBoard.zen", DNP_BOARD_ZEN)
         .sync()
-        .snapshot_run("pcbc", ["bom", "boards/DnpBoard.zen", "-f", "json"]);
+        .snapshot_run(
+            "pcbc",
+            ["bom", "boards/DnpBoard.zen", "--offline", "-f", "json"],
+        );
     assert_snapshot!("bom_dnp_json", output);
 }
 
@@ -333,7 +564,10 @@ fn test_bom_module_dnp_propagation() {
         .write("pcb.toml", WORKSPACE_TOML)
         .write("boards/ModuleDnp.zen", MODULE_DNP_BOARD_ZEN)
         .sync()
-        .snapshot_run("pcbc", ["bom", "boards/ModuleDnp.zen", "-f", "json"]);
+        .snapshot_run(
+            "pcbc",
+            ["bom", "boards/ModuleDnp.zen", "--offline", "-f", "json"],
+        );
     assert_snapshot!("bom_module_dnp_json", output);
 }
 
@@ -369,7 +603,7 @@ Component(
         .write("TCXO.zen", BOARD);
 
     let output = sandbox
-        .run("pcbc", ["bom", "TCXO.zen", "-f", "json"])
+        .run("pcbc", ["bom", "TCXO.zen", "--offline", "-f", "json"])
         .stdout_capture()
         .stderr_capture()
         .unchecked()

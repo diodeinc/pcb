@@ -22,7 +22,7 @@ one canonical board. See the [assembly report contract](docs/assembly-report.md)
 
 `edit bom` applies path-based manufacturer, MPN, and supplier selections from
 JSON. Both `--selections` and `--output` are required; see the
-[selection format](src/commands/bom_edit.rs).
+[selection format](src/commands/hydrate/bom.rs).
 
 ```bash
 pcb ipc edit bom design.xml --selections selections.json --output selected.xml
@@ -64,6 +64,12 @@ host a viewer.
 
 ## Panels and copper balancing
 
+Automatic board arrays (`--auto` or `--sheet`) keep the best packing, then
+orient the complete emitted panel toward a 210 mm height: A7, A6, and A5 are
+portrait; A4 and A3 are landscape. This rigid rotation preserves boards,
+spacing, rails, tooling, routed slots, and balanced copper. Manual arrays keep
+their specified orientation.
+
 Board-array creation balances copper by default; use `--no-copper-balance`
 to disable it. Fabrication-panel creation requires `--copper-balance` to enable
 balancing. Both commands accept either flag, but not both together. See the
@@ -77,8 +83,11 @@ sheet that orders the least array area, excluding A3 whenever a smaller sheet
 fits the board. Ties favor the smaller sheet. `--format json` writes the same
 report as JSON.
 
-`board-array create --mouse-bite` uses routed slots and perforated tabs instead
-of V-scores; `--mouse-bite-placement` only analyzes placement and writes JSON.
+`board-array create` uses routed slots and perforated tabs by default;
+`--v-score` selects V-scores. `--mouse-bite-placement` only analyzes placement and writes JSON.
+The tab perforations are declared mouse bites, which [DFM](docs/dfm.md#rule-semantics)
+holds to their own diameter limit and does not measure to the board edge. The
+drill file tags their tool `MechanicalDrill,Breakout`.
 The [experimental tab geometry and physical-acceptance limits](../pcb-ir/src/geom/mouse_bite/README.md)
 apply even when manufacturing files are generated.
 
@@ -104,16 +113,30 @@ profile bounding boxes; it does not validate rounded-rectangle shape or winding,
 nor does accepting a profile establish manufacturing qualification.
 
 The generated panel applies the fabrication projection by default. Gerber
-manufacturing export separates profile geometry by purpose:
+manufacturing export writes one profile and a drawing of the assembly panels:
 
-- `Fab_Panel_Outline.gm1` contains the emitted panel outline: the stock panel by
-  default, or its usable packing area with `--emit-usable-area`.
-- `Assembly_Panel_Outlines.gm1` contains nominal assembly-panel outlines.
-- `Board_Cutouts.gm1` contains assembly-panel and board profile cutouts plus
-  generated routing reliefs.
+- `Fab_Panel_Outline.gm1` (`Profile,NP`) contains the emitted panel outline,
+  the stock panel by default or its usable packing area with
+  `--emit-usable-area`, with the assembly-panel and board profile cutouts and
+  generated routing reliefs as its openings.
+- `Assembly_Panel_Outlines.gm1` (`ArrayDrawing`) contains the nominal
+  assembly-panel outlines, where the fabricator routs each assembly panel out.
+  It is not a second profile, so readers do not take the panels for openings.
 
 The outline files do not apply cutter compensation. Drill and route features
-remain in their XNC files.
+remain in their XNC files. A plated hole that a board's outline cuts through is
+tagged `CastellatedDrill`.
+
+`fab-drawing` draws a fabrication panel from `fab-panel create` as a fab
+panel: a first sheet with the stock, its process margins, every assembly panel
+outlined with its placement ID (`P1`, `P2`, …) and type letter, the
+specification, layer stack, and a note to rout out and deliver the assembly
+panels with the frame as scrap. The assembly panel types and their placements
+follow. Each distinct assembly panel then gets the sheets of a board array as if
+it were the file: its board outline and drill table, the array, and its own
+tooling holes and fiducials. The layers follow at fab-panel scale, which is what
+the fabricator images. Castellated holes are called out on the board outline and
+in the drill table.
 
 The command supports up to 32 assembly panels and fails without writing an
 output when it cannot find a layout.

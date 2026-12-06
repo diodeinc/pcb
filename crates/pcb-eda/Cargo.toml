@@ -12,7 +12,6 @@ anyhow = { workspace = true }
 serde = { workspace = true }
 pcb-sexpr = { workspace = true }
 tracing = { workspace = true }
-regex = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

@@ -1,6 +1,6 @@
-//! Disk offsets, opening, and closing within the region's budget.
+//! Offsets, opening, and closing within the region's budget.
 
-use super::simplification::{positive_winding, resolve_groups, untagged};
+use super::simplification::{positive_winding, untagged};
 use super::{ContourSet, PreparedRegion, Ring, decimate_rings_inward, edges_of, signed_area_of};
 use crate::geom::accuracy::numerical_error;
 use crate::geom::{AccuracyError, Point};
@@ -80,20 +80,23 @@ impl ContourSet {
             })
             .map(|(ring, _)| (ring.to_vec(), ()))
             .collect();
-        let mut added: f64 = 0.0;
-        let rings = resolve_groups(kept, offset.abs(), |group| {
-            let (rings, sag) = offset_group(
-                &untagged(group),
-                offset,
-                merge,
-                join_angle,
-                remaining,
-                numeric,
-                self.resolution.tolerance_mm,
-            );
-            added = added.max(sag);
-            rings
-        });
+        let (rings, added) = super::simplification::resolve_groups_with(
+            kept,
+            offset.abs(),
+            |group| {
+                offset_group(
+                    &untagged(group),
+                    offset,
+                    merge,
+                    join_angle,
+                    remaining,
+                    numeric,
+                    self.resolution.tolerance_mm,
+                )
+            },
+            0.0_f64,
+            f64::max,
+        );
         // Decimating within `numeric` moves the boundary by less than the
         // rounding the overlay already charged.
         Self::from_regularized(
@@ -125,36 +128,86 @@ fn offset_group(
     numeric: f64,
     tolerance: f64,
 ) -> (Vec<Ring>, f64) {
-    let offset_rings = |direct: bool| {
-        let (mut raw, mut sag, mut crossed) = (Vec::with_capacity(rings.len()), 0.0, false);
-        for ring in rings {
-            let (ring, ring_sag, ring_crossed) =
-                raw_offset(ring, offset, merge, join_angle, direct);
-            raw.push(ring);
-            sag = f64::max(sag, ring_sag);
-            crossed |= ring_crossed;
-        }
-        (positive_winding(&raw), sag, crossed)
+    use rayon::prelude::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let ring_raws: Vec<_> = if rings.len() >= 64 {
+        rings
+            .par_iter()
+            .map(|r| raw_offset(r, offset, merge, join_angle, Some(allowance)))
+            .collect()
+    } else {
+        rings
+            .iter()
+            .map(|r| raw_offset(r, offset, merge, join_angle, Some(allowance)))
+            .collect()
     };
-    let (result, sag, crossed) = offset_rings(true);
+    let (mut sag, mut crossed) = (0.0_f64, false);
+    let raw_rings: Vec<Ring> = ring_raws
+        .iter()
+        .map(|(r, s, c)| {
+            sag = sag.max(*s);
+            crossed |= *c;
+            r.clone()
+        })
+        .collect();
+    let result = positive_winding(&raw_rings);
     if !crossed {
         return (result, sag);
     }
     let boundary =
-        PreparedRegion::from_segments(rings.iter().flat_map(|ring| edges_of(ring)).collect(), 0.0);
-    let shortfall = result
-        .iter()
-        .filter(|ring| signed_area_of(ring).abs() > tolerance * tolerance)
-        .flat_map(|ring| edges_of(ring))
-        .filter_map(|(start, end)| boundary.segment_nearest_within(start, end, offset.abs()))
-        .map(|nearest| offset.abs() - nearest.mm - 2.0 * numeric)
-        .fold(sag, f64::max);
-    if shortfall > allowance.max(sag) {
-        let (result, sag, _) = offset_rings(false);
-        (result, sag)
+        PreparedRegion::from_segments(rings.iter().flat_map(|r| edges_of(r)).collect(), 0.0);
+    let max_ok = allowance.max(sag);
+    let exceeded = AtomicBool::new(false);
+    let check_ring = |ring: &Ring| -> f64 {
+        let mut shortfall = sag;
+        if signed_area_of(ring).abs() <= tolerance * tolerance {
+            return shortfall;
+        }
+        for (start, end) in edges_of(ring) {
+            if exceeded.load(Ordering::Relaxed) {
+                return f64::INFINITY;
+            }
+            let search_limit = offset.abs() - shortfall - 2.0 * numeric;
+            if search_limit <= 0.0 {
+                break;
+            }
+            if let Some(nearest) = boundary.segment_nearest_within(start, end, search_limit) {
+                let s = offset.abs() - nearest.mm - 2.0 * numeric;
+                if s > shortfall {
+                    shortfall = s;
+                }
+                if s > max_ok {
+                    exceeded.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+        }
+        shortfall
+    };
+    let shortfall = if result.len() >= 16 {
+        result.par_iter().map(check_ring).reduce(|| sag, f64::max)
     } else {
-        (result, shortfall)
+        result.iter().map(check_ring).fold(sag, f64::max)
+    };
+    if shortfall <= max_ok {
+        return (result, shortfall);
     }
+    let recompute = |i: usize| {
+        if ring_raws[i].2 {
+            let (r, s, _) = raw_offset(&rings[i], offset, merge, join_angle, None);
+            (r, s)
+        } else {
+            (ring_raws[i].0.clone(), ring_raws[i].1)
+        }
+    };
+    let full_raws: Vec<_> = if rings.len() >= 16 {
+        (0..rings.len()).into_par_iter().map(recompute).collect()
+    } else {
+        (0..rings.len()).map(recompute).collect()
+    };
+    let full_sag = full_raws.iter().map(|(_, s)| *s).fold(0.0_f64, f64::max);
+    let raw_only: Vec<Ring> = full_raws.into_iter().map(|(r, _)| r).collect();
+    (positive_winding(&raw_only), full_sag)
 }
 
 /// The sharpest turn a flattened curve takes at one vertex, even at a coarse
@@ -182,7 +235,7 @@ fn raw_offset(
     offset: f64,
     merge: f64,
     join_angle: f64,
-    direct: bool,
+    direct_allowance: Option<f64>,
 ) -> (Ring, f64, bool) {
     let mut corners: Vec<Point> = Vec::with_capacity(ring.len());
     for &[x, y] in ring {
@@ -235,12 +288,19 @@ fn raw_offset(
                 );
             }
             push(corner + next_normal);
-        } else if direct && turn.abs() <= SMOOTH_TURN {
-            crossed = true;
+        } else if let Some(allowance) = direct_allowance
+            && turn.abs() <= SMOOTH_TURN
+        {
             if offset.abs() * (turn / 2.0).tan().abs() <= length.min(next_length) {
+                crossed = true;
                 push(corner + (normal + next_normal) / (1.0 + dot));
+            } else if offset.abs() * (1.0 - (turn / 2.0).cos()) <= allowance {
+                crossed = true;
+                push(corner + normal);
+                push(corner + next_normal);
             } else {
                 push(corner + normal);
+                push(corner);
                 push(corner + next_normal);
             }
         } else {

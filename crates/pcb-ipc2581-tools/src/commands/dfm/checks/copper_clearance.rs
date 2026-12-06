@@ -1,151 +1,133 @@
-//! Minimum clearance between electrically distinct final copper conductors.
-//!
-//! Copper ownership is resolved while ordered artwork is composed. Each
-//! owner therefore carries exactly the material that survives polarity,
-//! clear features, and final cutouts. Clearance compares connected regions
-//! belonging to different owners; self-notches and disconnected islands of
-//! one owner are deliberately outside this quantity. Touching, overlapping,
-//! or contained distinct-owner regions measure zero.
-
-#[cfg(not(target_family = "wasm"))]
-use rayon::prelude::*;
+use std::collections::HashSet;
+use std::sync::OnceLock;
 
 use pcb_ir::dialects::ipc::FeatureKind;
 use pcb_ir::geom::BBox;
 use pcb_ir::geom::dfm::{region_clearance_sites_with_index, region_clearance_within};
-use std::collections::HashSet;
-
-use crate::commands::dfm::design::{
-    ConductorId, CopperLayer, Design, NET_SHORT_LOCATION_TOLERANCE_MM, component_copper, spans,
-};
-use crate::commands::dfm::report::{SourceLocator, Subject};
-use crate::commands::dfm::rules::Conditions;
 
 use super::{Evaluation, Measured, linework_clearance, violates};
+use crate::commands::dfm::design::{
+    ConductorId, ConductorKind, CopperLayer, Design, NET_SHORT_LOCATION_TOLERANCE_MM,
+    component_copper, spans,
+};
+use crate::commands::dfm::par_into_map;
+use crate::commands::dfm::report::{SourceLocator, Subject};
+use crate::commands::dfm::rules::{Conditions, CopperUse};
 
 struct Piece {
     conductor_index: usize,
     region: pcb_ir::geom::ContourSet,
+    whole: bool,
 }
 
 pub(super) fn evaluate(
     limit_mm: f64,
+    copper: CopperUse,
     conditions: &Conditions,
     design: &Design,
 ) -> anyhow::Result<Evaluation> {
     let measure = |layer: &CopperLayer| {
-        let conductors = &layer.conductors;
+        let cs = &layer.conductors;
+        if copper == CopperUse::Text && cs.iter().filter(|c| c.id.is_text()).count() < 2 {
+            return Ok(Vec::new());
+        }
         let ties = TiePermissions::of(design, layer)?;
-        let permitted = |first: ConductorId, second: ConductorId| {
-            first.electrical() == second.electrical()
-                || ties.graphic_meets(first, second)
-                || ties.graphic_meets(second, first)
-                || ties.pad_pairs.contains(&(first, second))
-                || ties.pad_pairs.contains(&(second, first))
+        let permitted = |a: ConductorId, b: ConductorId| {
+            (a.is_text() && b.is_text()) != (copper == CopperUse::Text)
+                || a.electrical() == b.electrical()
+                || ties.graphic_meets(a, b)
+                || ties.graphic_meets(b, a)
+                || ties.pad_pairs.contains(&(a, b))
+                || ties.pad_pairs.contains(&(b, a))
         };
-        // A conductor whose bounds come within the limit of no other's is
-        // proven clear whole; only the rest are taken apart into pieces.
-        let mut by_x = (0..conductors.len()).collect::<Vec<_>>();
-        by_x.sort_by(|&left, &right| {
-            let bounds = |index: usize| conductors[index].image.bbox;
-            bounds(left).min.x.total_cmp(&bounds(right).min.x)
-        });
-        let mut near = vec![false; conductors.len()];
-        for (position, &left_index) in by_x.iter().enumerate() {
-            let left = &conductors[left_index];
-            for &right_index in by_x[position + 1..].iter().take_while(|&&right_index| {
-                conductors[right_index].image.bbox.min.x - left.image.bbox.max.x < limit_mm
-            }) {
-                let right = &conductors[right_index];
-                if spans(left.branch, right.branch)
-                    && left.image.bbox.distance_to(right.image.bbox) < limit_mm
+        let mut by_x: Vec<_> = (0..cs.len()).collect();
+        by_x.sort_by(|&a, &b| cs[a].image.bbox.min.x.total_cmp(&cs[b].image.bbox.min.x));
+        let mut near = vec![false; cs.len()];
+        for (pos, &li) in by_x.iter().enumerate() {
+            let l = &cs[li];
+            for &ri in by_x[pos + 1..]
+                .iter()
+                .take_while(|&&ri| cs[ri].image.bbox.min.x - l.image.bbox.max.x < limit_mm)
+            {
+                let r = &cs[ri];
+                if !permitted(l.id, r.id)
+                    && spans(l.branch, r.branch)
+                    && l.image.bbox.distance_to(r.image.bbox) < limit_mm
                 {
-                    near[left_index] = true;
-                    near[right_index] = true;
+                    near[li] = true;
+                    near[ri] = true;
                 }
             }
         }
-        let components = conductors
-            .iter()
-            .zip(near)
-            .map(|(conductor, near)| match near {
-                true => conductor.image.connected_components(),
-                false => Vec::new(),
-            })
-            .collect::<Vec<_>>();
-        let mut pieces = components
-            .into_iter()
-            .enumerate()
-            .flat_map(|(conductor_index, components)| {
-                components.into_iter().map(move |region| Piece {
-                    conductor_index,
-                    region,
-                })
-            })
-            .collect::<Vec<_>>();
-        pieces.sort_by(|left, right| {
-            left.region
+        let mut pieces: Vec<_> = par_into_map(
+            cs.iter()
+                .zip(near)
+                .enumerate()
+                .filter_map(|(ci, (c, n))| n.then_some((ci, c)))
+                .collect(),
+            |(ci, c)| {
+                let comps = c.image.connected_components();
+                let whole = comps.len() == 1;
+                comps
+                    .into_iter()
+                    .map(move |region| Piece {
+                        conductor_index: ci,
+                        region,
+                        whole,
+                    })
+                    .collect::<Vec<_>>()
+            },
+        )
+        .into_iter()
+        .flatten()
+        .collect();
+        pieces.sort_by(|a, b| {
+            a.region
                 .bbox
                 .min
                 .x
-                .total_cmp(&right.region.bbox.min.x)
-                .then_with(|| left.region.bbox.min.y.total_cmp(&right.region.bbox.min.y))
+                .total_cmp(&b.region.bbox.min.x)
+                .then_with(|| a.region.bbox.min.y.total_cmp(&b.region.bbox.min.y))
         });
-
-        let boundaries = pieces
-            .iter()
-            .map(|piece| piece.region.prepare_query())
-            .collect::<Vec<_>>();
-        // The pairs the bounds cannot separate, in sweep order along x.
-        let pairs = pieces
+        let lazy_bounds: Vec<OnceLock<pcb_ir::geom::PreparedRegion>> =
+            (0..pieces.len()).map(|_| OnceLock::new()).collect();
+        let boundary_of = |i: usize| -> &pcb_ir::geom::PreparedRegion {
+            let p = &pieces[i];
+            if p.whole {
+                cs[p.conductor_index].boundary()
+            } else {
+                lazy_bounds[i].get_or_init(|| p.region.prepare_query())
+            }
+        };
+        let pairs: Vec<_> = pieces
             .iter()
             .enumerate()
-            .flat_map(|(left_index, left)| {
-                pieces[left_index + 1..]
+            .flat_map(|(li, l)| {
+                pieces[li + 1..]
                     .iter()
                     .enumerate()
-                    .take_while(move |(_, right)| {
-                        right.region.bbox.min.x - left.region.bbox.max.x < limit_mm
+                    .take_while(move |(_, r)| r.region.bbox.min.x - l.region.bbox.max.x < limit_mm)
+                    .filter(move |(_, r)| {
+                        let (lc, rc) = (&cs[l.conductor_index], &cs[r.conductor_index]);
+                        !permitted(lc.id, rc.id)
+                            && spans(lc.branch, rc.branch)
+                            && l.region.bbox.distance_to(r.region.bbox) < limit_mm
                     })
-                    .filter(move |(_, right)| {
-                        !permitted(
-                            conductors[left.conductor_index].id,
-                            conductors[right.conductor_index].id,
-                        ) && spans(
-                            conductors[left.conductor_index].branch,
-                            conductors[right.conductor_index].branch,
-                        ) && left.region.bbox.distance_to(right.region.bbox) < limit_mm
-                    })
-                    .map(move |(offset, _)| (left_index, left_index + 1 + offset))
+                    .map(move |(off, _)| (li, li + 1 + off))
             })
-            .collect::<Vec<_>>();
-
-        let measure_pair = |(left_index, right_index): (usize, usize)| {
-            let (left, right) = (&pieces[left_index], &pieces[right_index]);
-            let right_boundary = &boundaries[right_index];
-            let Some(distance) = region_clearance_within(
-                &left.region,
-                &boundaries[left_index],
-                &right.region,
-                right_boundary,
-                limit_mm,
-            ) else {
+            .collect();
+        par_into_map(pairs, |(li, ri)| {
+            let (l, r) = (&pieces[li], &pieces[ri]);
+            let (lb, rb) = (boundary_of(li), boundary_of(ri));
+            let Some(distance) = region_clearance_within(&l.region, lb, &r.region, rb, limit_mm)
+            else {
                 return Ok(None);
             };
-
-            let left_id = conductors[left.conductor_index].id;
-            let right_id = conductors[right.conductor_index].id;
-            let enters_pad = |target, incoming: ConductorId, point| {
-                ties.enters_pad(
-                    layer,
-                    target,
-                    |entry| entry.electrical() == incoming.electrical(),
-                    point,
-                )
+            let (lid, rid) = (cs[l.conductor_index].id, cs[r.conductor_index].id);
+            let enters = |t, inc: ConductorId, pt| {
+                ties.enters_pad(layer, t, |e| e.electrical() == inc.electrical(), pt)
             };
-            if enters_pad(left_id, right_id, distance.first)
-                || enters_pad(right_id, left_id, distance.second)
-            {
+            if enters(lid, rid, distance.first) || enters(rid, lid, distance.second) {
                 return Ok(None);
             }
             Ok::<_, anyhow::Error>(Some(Measured {
@@ -153,17 +135,12 @@ pub(super) fn evaluate(
                 bbox: BBox::spanning(distance.first, distance.second),
                 layers: vec![layer.layer.clone()],
                 subjects: vec![
-                    conductor_subject(design, left_id, "first_conductor", &layer.layer.name),
-                    conductor_subject(design, right_id, "second_conductor", &layer.layer.name),
+                    conductor_subject(design, lid, "first_conductor", &layer.layer.name),
+                    conductor_subject(design, rid, "second_conductor", &layer.layer.name),
                 ],
                 sites: if violates(&distance, limit_mm) {
-                    let sites = region_clearance_sites_with_index(
-                        &left.region,
-                        &boundaries[left_index],
-                        &right.region,
-                        right_boundary,
-                        limit_mm,
-                    )?;
+                    let sites =
+                        region_clearance_sites_with_index(&l.region, lb, &r.region, rb, limit_mm)?;
                     linework_clearance::report_sites(
                         sites,
                         std::slice::from_ref(&layer.layer),
@@ -173,106 +150,73 @@ pub(super) fn evaluate(
                     Vec::new()
                 },
             }))
-        };
-        #[cfg(not(target_family = "wasm"))]
-        let pairs = pairs.into_par_iter();
-        #[cfg(target_family = "wasm")]
-        let pairs = pairs.into_iter();
-        pairs.map(measure_pair).collect::<anyhow::Result<Vec<_>>>()
+        })
+        .into_iter()
+        .collect::<anyhow::Result<Vec<_>>>()
     };
-
-    // Layers are independent, and so are the pairs on one.
-    #[cfg(not(target_family = "wasm"))]
-    let layers = design.copper_layers.par_iter();
-    #[cfg(target_family = "wasm")]
-    let layers = design.copper_layers.iter();
-    let measured = layers
-        .filter(|layer| conditions.applies_to_layer(layer))
-        .map(measure)
+    let active: Vec<_> = design
+        .copper_layers
+        .iter()
+        .filter(|l| conditions.applies_to_layer(l))
+        .collect();
+    let checked = active.iter().map(|l| l.piece_pairs).sum();
+    let measured = par_into_map(active, measure)
+        .into_iter()
         .collect::<anyhow::Result<Vec<_>>>()?
         .into_iter()
         .flatten()
         .flatten()
         .collect();
-    Ok(Evaluation {
-        // Every pair of connected pieces of two conductors is decided, those
-        // inside one placement in that placement's own design.
-        checked: design
-            .copper_layers
-            .iter()
-            .filter(|layer| conditions.applies_to_layer(layer))
-            .map(|layer| layer.piece_pairs)
-            .sum(),
-        measured,
-    })
+    Ok(Evaluation { checked, measured })
 }
 
-/// What one layer's NetShort declarations permit. Like KiCad, a tied graphic
-/// may meet the group's other net, and a pad-only tie permits just the pad
-/// pair; the nets themselves are never merged.
 pub(super) struct TiePermissions {
-    /// A tied graphic's conductor and the partner pad it is tied to, whose
-    /// net the graphic may meet.
     graphics: HashSet<(ConductorId, ConductorId)>,
     pad_pairs: HashSet<(ConductorId, ConductorId)>,
 }
 
 impl TiePermissions {
     pub(super) fn of(design: &Design, layer: &CopperLayer) -> anyhow::Result<Self> {
-        let conductors = &layer.conductors;
-        let mut graphics = HashSet::new();
-        let mut pad_pairs = HashSet::new();
+        let (mut graphics, mut pad_pairs) = (HashSet::new(), HashSet::new());
         for short in &layer.net_shorts {
             let objects = short.nets.map(|net| {
-                conductors
+                layer
+                    .conductors
                     .iter()
-                    .filter_map(|conductor| {
-                        let ConductorId::Net {
-                            object: Some(object),
-                            ..
-                        } = conductor.id
-                        else {
+                    .filter_map(|c| {
+                        let ConductorKind::Net(_, Some(obj)) = c.id.kind else {
                             return None;
                         };
-                        if conductor.id.electrical() != net {
-                            return None;
-                        }
-                        let distance = conductor
-                            .image
-                            .prepare_query()
-                            .signed_distance(short.location)?;
-                        if distance.mm
-                            > conductor.image.uncertainty_mm + NET_SHORT_LOCATION_TOLERANCE_MM
+                        if c.id.electrical() != net
+                            || c.image.prepare_query().signed_distance(short.location)?.mm
+                                > c.image.uncertainty_mm + NET_SHORT_LOCATION_TOLERANCE_MM
                         {
                             return None;
                         }
-                        let feature = design.imported.feature_definition(object.feature)?;
+                        let feat = design.imported.feature_definition(obj.feature)?;
                         Some((
-                            conductor.id,
-                            component_copper(&design.imported.geometry, feature)?,
-                            feature.kind,
+                            c.id,
+                            component_copper(&design.imported.geometry, feat)?,
+                            feat.kind,
                         ))
                     })
                     .collect::<Vec<_>>()
             });
             let mut matched = false;
-            for &(first, component, first_kind) in &objects[0] {
-                for &(second, other_component, second_kind) in &objects[1] {
-                    if component != other_component {
+            for &(a, ca, ka) in &objects[0] {
+                for &(b, cb, kb) in &objects[1] {
+                    if ca != cb {
                         continue;
                     }
-                    match (
-                        first_kind == FeatureKind::Padstack,
-                        second_kind == FeatureKind::Padstack,
-                    ) {
+                    match (ka == FeatureKind::Padstack, kb == FeatureKind::Padstack) {
                         (false, true) => {
-                            graphics.insert((first, second));
+                            graphics.insert((a, b));
                         }
                         (true, false) => {
-                            graphics.insert((second, first));
+                            graphics.insert((b, a));
                         }
                         (true, true) => {
-                            pad_pairs.insert((first, second));
+                            pad_pairs.insert((a, b));
                         }
                         (false, false) => continue,
                     }
@@ -291,23 +235,18 @@ impl TiePermissions {
         })
     }
 
-    /// Whether `graphic` is a tied graphic that may meet `net`'s copper.
     pub(super) fn graphic_meets(&self, graphic: ConductorId, net: ConductorId) -> bool {
         self.graphic_pads(graphic)
-            .any(|pad| pad.electrical() == net.electrical())
+            .any(|p| p.electrical() == net.electrical())
     }
 
-    /// The pads the tied graphic `graphic` is tied to.
     pub(super) fn graphic_pads(&self, graphic: ConductorId) -> impl Iterator<Item = ConductorId> {
         self.graphics
             .iter()
-            .filter(move |(tied, _)| *tied == graphic)
-            .map(|&(_, pad)| pad)
+            .filter(move |(t, _)| *t == graphic)
+            .map(|&(_, p)| p)
     }
 
-    /// Whether copper meeting the tied pad `target` at `point` enters it
-    /// through its partner pad, one that `entry` accepts. This is a
-    /// pad-position exception, not permission for the incoming net.
     pub(super) fn enters_pad(
         &self,
         layer: &CopperLayer,
@@ -315,11 +254,11 @@ impl TiePermissions {
         entry: impl Fn(ConductorId) -> bool,
         point: pcb_ir::geom::Point,
     ) -> bool {
-        self.pad_pairs.iter().any(|&(first, second)| {
-            let partner = if first == target {
-                second
-            } else if second == target {
-                first
+        self.pad_pairs.iter().any(|&(a, b)| {
+            let partner = if a == target {
+                b
+            } else if b == target {
+                a
             } else {
                 return false;
             };
@@ -327,17 +266,11 @@ impl TiePermissions {
                 && layer
                     .conductors
                     .iter()
-                    .find(|conductor| conductor.id == partner)
-                    .and_then(|conductor| {
-                        conductor
-                            .image
-                            .prepare_query()
-                            .signed_distance(point)
-                            .map(|distance| {
-                                distance.mm
-                                    <= conductor.image.uncertainty_mm
-                                        + NET_SHORT_LOCATION_TOLERANCE_MM
-                            })
+                    .find(|c| c.id == partner)
+                    .and_then(|c| {
+                        c.image.prepare_query().signed_distance(point).map(|d| {
+                            d.mm <= c.image.uncertainty_mm + NET_SHORT_LOCATION_TOLERANCE_MM
+                        })
                     })
                     .unwrap_or(false)
         })
@@ -350,75 +283,62 @@ pub(super) fn conductor_subject(
     role: &'static str,
     layer: &str,
 ) -> Subject {
-    let (kind, name, set_index, feature_index) = match id {
-        ConductorId::Net {
-            object: Some(object),
-            ..
-        } => {
-            let source = design
-                .imported
-                .feature_definition(object.feature)
-                .expect("net-tie object must reference its imported definition")
-                .source;
-            (
-                "electrical_net",
-                None,
-                Some(source.set_index),
-                Some(source.feature_index),
-            )
-        }
-        ConductorId::Net { .. } => ("electrical_net", None, None, None),
-        ConductorId::Isolated { occurrence, .. } => {
-            let source = design
-                .imported
-                .feature_definition(occurrence.feature)
-                .expect("isolated pad must reference its imported definition")
-                .source;
-            (
-                "auxiliary_copper",
-                Some("isolated pad".to_owned()),
-                Some(source.set_index),
-                Some(source.feature_index),
-            )
-        }
-        ConductorId::Auxiliary {
-            source_set_index, ..
-        } => (
+    let def_src = |feat| {
+        let s = design
+            .imported
+            .feature_definition(feat)
+            .expect("conductor definition")
+            .source;
+        (Some(s.set_index), Some(s.feature_index))
+    };
+    let (kind, name, (set_index, feature_index)) = match id.kind {
+        ConductorKind::Net(_, Some(o)) => ("electrical_net", None, def_src(o.feature)),
+        ConductorKind::Net(_, None) => ("electrical_net", None, (None, None)),
+        ConductorKind::Isolated(occ) => (
             "auxiliary_copper",
-            Some("auxiliary copper".to_owned()),
-            Some(source_set_index),
-            None,
+            Some("isolated pad"),
+            def_src(occ.feature),
         ),
-        ConductorId::Unattributed {
-            source_set_index,
-            source_feature_index,
-            ..
+        ConductorKind::Auxiliary(si) => (
+            "auxiliary_copper",
+            Some("auxiliary copper"),
+            (Some(si), None),
+        ),
+        ConductorKind::Island {
+            occurrence, text, ..
         } => (
-            "unattributed_copper",
-            Some("functional copper without net attribution".to_owned()),
-            Some(source_set_index),
-            Some(source_feature_index),
+            if text {
+                "copper_text"
+            } else {
+                "unattributed_copper"
+            },
+            Some(if text {
+                "netless text"
+            } else {
+                "functional copper without net attribution"
+            }),
+            def_src(occurrence.feature),
         ),
+        ConductorKind::Unattributed(_, si, fi) => (
+            "unattributed_copper",
+            Some("functional copper without net attribution"),
+            (Some(si), Some(fi)),
+        ),
+    };
+    let loc = SourceLocator {
+        step: design.resolve(id.step),
+        layer: Some(layer.to_owned()),
+        set_index,
+        feature_index,
+        instance_index: id.instance,
     };
     Subject {
         role,
         kind,
-        name,
+        name: name.map(str::to_owned),
         net: design.resolve(id.net()),
-        source: Some(SourceLocator {
-            step: design.resolve(id.step()),
-            layer: Some(layer.to_owned()),
-            set_index,
-            feature_index,
-            instance_index: id.instance(),
-        }),
-        provenance: matches!(id, ConductorId::Net { .. }).then(|| SourceLocator {
-            step: design.resolve(id.step()),
-            layer: Some(layer.to_owned()),
-            set_index,
-            feature_index,
-            instance_index: id.instance(),
-        }),
+        provenance: matches!(id.kind, ConductorKind::Net(..)).then(|| loc.clone()),
+        source: Some(loc),
         ..Subject::default()
     }
 }
@@ -427,7 +347,8 @@ pub(super) fn conductor_subject(
 mod tests {
     use std::collections::BTreeSet;
 
-    use crate::commands::dfm::{checks, design::Design, fixtures, report::RuleStatus};
+    use crate::commands::dfm::report::{RuleStatus, Severity};
+    use crate::commands::dfm::{checks, design::Design, fixtures};
     use ipc2581::Ipc2581;
     use pcb_ir::dialects::ipc::ArtworkScope;
     use pcb_ir::geom::Resolution;
@@ -496,6 +417,298 @@ mod tests {
     fn run(xml: &str) -> checks::Results {
         let rule = "[[rules.copper.clearance]]\nid = \"copper-clearance\"\nlimit = { minimum = \"0.15 mm\" }";
         fixtures::run_board(xml, &fixtures::pdk(rule))
+    }
+
+    fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> String {
+        format!(
+            r#"<Contour><Polygon><PolyBegin x="{x0}" y="{y0}"/><PolyStepSegment x="{x1}" y="{y0}"/>
+            <PolyStepSegment x="{x1}" y="{y1}"/><PolyStepSegment x="{x0}" y="{y1}"/>
+            <PolyStepSegment x="{x0}" y="{y0}"/></Polygon></Contour>"#
+        )
+    }
+
+    /// A board with netless LOGO1 and U1, whose pad is on N1, plus `sets`.
+    fn declared_components(sets: &str) -> String {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<IPC-2581 revision="C" xmlns="http://webstds.ipc.org/2581">
+  <Content roleRef="owner"><FunctionMode mode="FABRICATION"/><StepRef name="board"/><LayerRef name="TOP"/>
+    <DictionaryStandard units="MILLIMETER"><EntryStandard id="pad"><RectCenter width="1" height="1"/></EntryStandard></DictionaryStandard>
+  </Content>
+  <Ecad><CadHeader units="MILLIMETER"/><CadData>
+    <Layer name="TOP" layerFunction="SIGNAL" side="TOP" polarity="POSITIVE"/>
+    <Step name="board" type="BOARD">
+      <Profile><Polygon><PolyBegin x="-50" y="-50"/><PolyStepSegment x="50" y="-50"/><PolyStepSegment x="50" y="50"/><PolyStepSegment x="-50" y="50"/><PolyStepSegment x="-50" y="-50"/></Polygon></Profile>
+      <PadStackDef name="padstack"><PadstackPadDef layerRef="TOP" padUse="REGULAR"><Location x="0" y="0"/><StandardPrimitiveRef id="pad"/></PadstackPadDef></PadStackDef>
+      <Component refDes="LOGO1" packageRef="logo" layerRef="TOP" mountType="OTHER" part="logo"><Location x="0" y="0"/></Component>
+      <Component refDes="U1" packageRef="ic" layerRef="TOP" mountType="SMT" part="ic"><Location x="20" y="0"/></Component>
+      <LayerFeature layerRef="TOP">
+        <Set net="N1"><Pad padstackDefRef="padstack"><Location x="20" y="0"/><StandardPrimitiveRef id="pad"/><PinRef componentRef="U1" pin="1"/></Pad></Set>
+        {sets}
+      </LayerFeature>
+    </Step>
+  </CadData></Ecad>
+</IPC-2581>"#
+        )
+    }
+
+    #[test]
+    fn only_declared_text_and_artwork_is_judged_as_text() {
+        let pdk = fixtures::pdk(
+            r#"[[rules.copper.feature_width]]
+id = "width"
+limit = { minimum = "0.10 mm" }
+
+[[rules.copper.clearance]]
+id = "gap"
+limit = { minimum = "0.15 mm" }"#,
+        );
+        // Two islands 0.1 mm apart, the first with a 0.05 mm spur.
+        let shapes = format!(
+            "{}{}{}",
+            rect(0.0, 0.0, 1.0, 1.0),
+            rect(1.0, 0.475, 2.0, 0.525),
+            rect(0.0, 1.1, 1.0, 2.1)
+        );
+        let judge = |xml: &str| {
+            let report = fixtures::report(xml, &pdk, crate::LayoutTarget::Board);
+            let mut findings = report
+                .findings
+                .iter()
+                .map(|finding| (finding.rule_id.clone(), finding.severity))
+                .collect::<Vec<_>>();
+            findings.sort_by(|left, right| left.0.cmp(&right.0));
+            let incomplete = report
+                .rules
+                .iter()
+                .filter(|rule| rule.status == RuleStatus::Incomplete)
+                .map(|rule| rule.id.clone())
+                .collect::<Vec<_>>();
+            (findings, incomplete)
+        };
+        let judged = |sets: &str| judge(&declared_components(sets));
+        let set = |usage: &str, component: &str, shapes: &str| {
+            format!(
+                r#"<Set geometryUsage="{usage}" componentRef="{component}"><Features>{shapes}</Features></Set>"#
+            )
+            .replace(r#" componentRef="""#, "")
+        };
+        let found = |findings: &[(&str, Severity)]| {
+            findings
+                .iter()
+                .map(|(id, severity)| (id.to_string(), *severity))
+                .collect::<Vec<_>>()
+        };
+        let (error, warning) = (Severity::Error, Severity::Warning);
+        // Each functional island is its own conductor.
+        let functional = (found(&[("gap", error), ("width", error)]), Vec::new());
+        let text = (
+            found(&[("gap.text", warning), ("width.text", warning)]),
+            Vec::new(),
+        );
+
+        for component in ["", "LOGO1"] {
+            assert_eq!(
+                judged(&set("TEXT", component, &shapes)),
+                text,
+                "{component}"
+            );
+        }
+        // A graphic, even an isolated terminal-free one, stays functional.
+        for component in ["LOGO1", "", "U1"] {
+            assert_eq!(
+                judged(&set("GRAPHIC", component, &shapes)),
+                functional,
+                "{component}"
+            );
+        }
+        // Unless it is the copper of a part the BOM leaves unpopulated; a
+        // populated part's copper stays functional.
+        let bom = |populate: &str| {
+            format!(
+                r#"<Bom name="bom"><BomHeader revision="1" assembly="a"><StepRef name="board"/></BomHeader>
+                <BomItem OEMDesignNumberRef="logo" quantity="1" category="ELECTRICAL">
+                <RefDes name="LOGO1" packageRef="logo" populate="{populate}" layerRef="TOP"/></BomItem></Bom>"#
+            )
+        };
+        let with_bom = |populate: &str| {
+            judge(
+                &declared_components(&set("GRAPHIC", "LOGO1", &shapes)).replacen(
+                    "<Ecad>",
+                    &format!("{}<Ecad>", bom(populate)),
+                    1,
+                ),
+            )
+        };
+        assert_eq!(with_bom("false"), text);
+        assert_eq!(with_bom("true"), functional);
+        // Two islands one feature draws are still two islands.
+        let one_feature = format!(
+            r#"<Set geometryUsage="TEXT"><Features><UserSpecial>{}{}</UserSpecial></Features></Set>"#,
+            rect(0.0, 0.0, 1.0, 1.0),
+            rect(0.0, 1.05, 1.0, 2.05)
+        );
+        assert_eq!(
+            judged(&one_feature),
+            (found(&[("gap.text", warning)]), Vec::new())
+        );
+        // Text touching only N1 is N1's artwork: its spur is lost detail,
+        // and N1's copper 0.1 mm from the other island is a functional gap.
+        let touching = format!(
+            "{}<Set net=\"N1\"><Features>{}</Features></Set>",
+            set("TEXT", "", &shapes),
+            rect(-1.0, 0.0, 0.0, 1.0)
+        );
+        assert_eq!(
+            judged(&touching),
+            (
+                found(&[
+                    ("gap", error),
+                    ("gap.text", warning),
+                    ("width.text", warning)
+                ]),
+                Vec::new()
+            )
+        );
+        // Text bridging two nets stays functional copper without a net.
+        let bridging = format!(
+            "{}<Set net=\"N1\"><Features>{}</Features></Set><Set net=\"N2\"><Features>{}</Features></Set>",
+            set("TEXT", "", &shapes),
+            rect(-1.0, 0.0, 0.0, 1.0),
+            rect(0.0, -1.0, 1.0, 0.0)
+        );
+        let (findings, incomplete) = judged(&bridging);
+        assert_eq!(findings, found(&[("width", error)]));
+        assert!(incomplete.contains(&"gap".to_owned()), "{incomplete:?}");
+        // One feature spanning an isolated island and one touching N1: both
+        // are artwork, so the isolated sliver is a text warning.
+        let split = format!(
+            r#"<Set geometryUsage="TEXT"><Features><UserSpecial>{}{}</UserSpecial></Features></Set><Set net="N1"><Features>{}</Features></Set>"#,
+            rect(5.0, 0.0, 5.05, 1.0),
+            rect(8.0, 0.0, 9.0, 1.0),
+            rect(9.0, 0.0, 10.0, 1.0)
+        );
+        assert_eq!(
+            judged(&split),
+            (found(&[("width.text", warning)]), Vec::new())
+        );
+        // The same feature also touching N2 keeps all of it functional.
+        let split = split
+            + &format!(
+                "<Set net=\"N2\"><Features>{}</Features></Set>",
+                rect(8.0, -1.0, 9.0, 0.0)
+            );
+        let (findings, incomplete) = judged(&split);
+        assert_eq!(findings, found(&[("width", error)]));
+        assert!(incomplete.contains(&"gap".to_owned()), "{incomplete:?}");
+    }
+
+    #[test]
+    fn text_is_judged_by_every_tier_and_reported_once() {
+        // Two isolated text islands `gap` apart, one with a `width` spur.
+        let judged = |limits: &str, width: f64, gap: f64| {
+            let shapes = format!(
+                "{}{}{}",
+                rect(0.0, 0.0, 1.0, 1.0),
+                rect(1.0, 0.5 - width / 2.0, 2.0, 0.5 + width / 2.0),
+                rect(0.0, 1.0 + gap, 1.0, 2.0 + gap)
+            );
+            let xml = declared_components(&format!(
+                r#"<Set geometryUsage="TEXT"><Features>{shapes}</Features></Set>"#
+            ));
+            let report = fixtures::report(&xml, &fixtures::pdk(limits), crate::LayoutTarget::Board);
+            let mut findings = report
+                .findings
+                .iter()
+                .map(|finding| {
+                    assert_eq!(finding.severity, Severity::Warning);
+                    finding.rule_id.clone()
+                })
+                .collect::<Vec<_>>();
+            findings.sort();
+            findings
+        };
+        let ids = |ids: &[&str]| ids.iter().map(|id| id.to_string()).collect::<Vec<_>>();
+        let preferred_only = r#"[[rules.copper.feature_width]]
+id = "width"
+limit = { preferred = "0.10 mm" }
+
+[[rules.copper.clearance]]
+id = "gap"
+limit = { preferred = "0.15 mm" }"#;
+        assert_eq!(
+            judged(preferred_only, 0.05, 0.1),
+            ids(&["gap.text.preferred", "width.text.preferred"])
+        );
+        assert_eq!(judged(preferred_only, 0.12, 0.2), ids(&[]));
+
+        let both = r#"[[rules.copper.feature_width]]
+id = "width"
+limit = { minimum = "0.10 mm", preferred = "0.20 mm" }
+
+[[rules.copper.clearance]]
+id = "gap"
+limit = { minimum = "0.15 mm", preferred = "0.25 mm" }"#;
+        assert_eq!(judged(both, 0.05, 0.1), ids(&["gap.text", "width.text"]));
+        assert_eq!(
+            judged(both, 0.15, 0.2),
+            ids(&["gap.text.preferred", "width.text.preferred"])
+        );
+        assert_eq!(judged(both, 0.25, 0.3), ids(&[]));
+    }
+
+    #[test]
+    fn a_thin_functional_feature_reports_what_losing_it_does() {
+        let pdk = fixtures::pdk(
+            "[[rules.copper.feature_width]]\nid = \"width\"\nlimit = { minimum = \"0.10 mm\" }",
+        );
+        // N1 copper with three 0.05 mm features: a spur off a block; a
+        // bridge that alone joins two blocks; and the same bridge between
+        // blocks a wide bar also joins.
+        let shapes = [
+            rect(0.0, 0.0, 1.0, 1.0),
+            rect(1.0, 0.475, 2.0, 0.525),
+            rect(5.0, 0.0, 6.0, 1.0),
+            rect(6.0, 0.475, 6.5, 0.525),
+            rect(6.5, 0.0, 7.5, 1.0),
+            rect(10.0, 0.0, 11.0, 1.0),
+            rect(11.0, 0.475, 11.5, 0.525),
+            rect(11.5, 0.0, 12.5, 1.0),
+            rect(10.0, 1.0, 12.5, 2.0),
+        ]
+        .concat();
+        let report = fixtures::report(
+            &declared_components(&format!(
+                r#"<Set net="N1"><Features>{shapes}</Features></Set>"#
+            )),
+            &pdk,
+            crate::LayoutTarget::Board,
+        );
+        let mut consequences = report
+            .findings
+            .iter()
+            .flat_map(|finding| &finding.sites)
+            .filter_map(|site| {
+                let note = site.note.as_deref()?.strip_prefix("Consequence: ")?;
+                let x = site.bounding_box.as_bbox().min.x;
+                Some((x.round() as i64, note.split(';').next()?.to_owned()))
+            })
+            .collect::<Vec<_>>();
+        consequences.sort();
+        assert!(
+            report
+                .findings
+                .iter()
+                .all(|finding| finding.severity == Severity::Error)
+        );
+        assert_eq!(
+            consequences,
+            [
+                (1, "lost detail".to_owned()),
+                (6, "severed connection".to_owned()),
+                (11, "narrowed conductor".to_owned()),
+            ]
+        );
     }
 
     #[test]
@@ -822,7 +1035,7 @@ mod tests {
         let xml = annotated.replace(
             "</Step>",
             r#"<LayerFeature layerRef="F.Cu">
-          <Set geometryUsage="GRAPHIC" componentRef="E1"><Features><Location x="150" y="-100"/>
+          <Set geometryUsage="GRAPHIC" componentRef="E1"><Features><Location x="168.90" y="-100.439392"/>
             <UserPrimitiveRef id="UPOLY_1"/></Features></Set></LayerFeature></Step>"#,
         );
         assert!(
@@ -833,8 +1046,8 @@ mod tests {
                 .contains("final functional copper without net attribution")
         );
         let xml = xml.replace(
-            r#"componentRef="E1"><Features><Location x="150""#,
-            r#"componentRef="E2"><Features><Location x="150""#,
+            r#"componentRef="E1"><Features><Location x="168.90""#,
+            r#"componentRef="E2"><Features><Location x="168.90""#,
         );
         let error = antenna_check(&xml, "standard").err().unwrap().to_string();
         assert!(error.contains("component 'E2'"), "{error}");
@@ -1110,13 +1323,18 @@ limit = { minimum = "0.15 mm" }
             .unwrap();
         let ties = &layer.net_shorts;
         assert_eq!(ties.len(), 1);
-        assert_eq!(ties[0].nets[0].instance(), None);
+        assert_eq!(ties[0].nets[0].instance, None);
         for design in &designs {
             assert!(
-                super::evaluate(0.15, &super::Conditions::default(), design)
-                    .unwrap()
-                    .measured
-                    .is_empty()
+                super::evaluate(
+                    0.15,
+                    super::CopperUse::Functional,
+                    &super::Conditions::default(),
+                    design
+                )
+                .unwrap()
+                .measured
+                .is_empty()
             );
         }
 
@@ -1133,11 +1351,16 @@ limit = { minimum = "0.15 mm" }
         )
         .unwrap();
         assert!(
-            super::evaluate(0.15, &super::Conditions::default(), &designs[0])
-                .unwrap()
-                .measured
-                .iter()
-                .any(|measurement| measurement.distance.mm == 0.0)
+            super::evaluate(
+                0.15,
+                super::CopperUse::Functional,
+                &super::Conditions::default(),
+                &designs[0]
+            )
+            .unwrap()
+            .measured
+            .iter()
+            .any(|measurement| measurement.distance.mm == 0.0)
         );
     }
 
@@ -1301,19 +1524,19 @@ limit = { minimum = "0.15 mm" }
         );
         let tie = r#"<Set><NetShort><NetRef name="N4"/><NetRef name="N5"/>
           <Location x="8.75" y="0.5"/><LayerRef name="TOP"/></NetShort></Set>"#;
-        // Both rectangles are 10 µm wide. Their areas straddle the normal
+        // Both rectangles bridge N2 and N3. Their areas straddle the normal
         // 1 µm² significance threshold, despite both having a long edge.
         for (height, status) in [
-            (0.00005, RuleStatus::Fail),
-            (0.0002, RuleStatus::Incomplete),
+            (0.00001, RuleStatus::Fail),
+            (0.00004, RuleStatus::Incomplete),
         ] {
             for declaration in ["", tie] {
                 let xml = BOARD.replace("</Step>", &format!(r#"
                   <LayerFeature layerRef="TOP">
-                    <Set geometryUsage="GRAPHIC"><Features><Location x="20" y="0"/>
+                    <Set geometryUsage="GRAPHIC"><Features><Location x="5" y="0.5"/>
                       <UserSpecial><Contour><Polygon>
-                        <PolyBegin x="0" y="0"/><PolyStepSegment x="0.01" y="0"/>
-                        <PolyStepSegment x="0.01" y="{height}"/><PolyStepSegment x="0" y="{height}"/>
+                        <PolyBegin x="0" y="0"/><PolyStepSegment x="0.05" y="0"/>
+                        <PolyStepSegment x="0.05" y="{height}"/><PolyStepSegment x="0" y="{height}"/>
                         <PolyStepSegment x="0" y="0"/>
                       </Polygon></Contour></UserSpecial>
                     </Features></Set>{declaration}
@@ -1336,7 +1559,7 @@ limit = { minimum = "0.15 mm" }
                     );
                 } else {
                     // The N2/N3 gap remains; the N4/N5 short is exempt only
-                    // when declared. The remote sliver contributes neither.
+                    // when declared. The sliver contributes neither.
                     assert_eq!(
                         report.findings.len(),
                         if declaration.is_empty() { 2 } else { 1 }
@@ -1413,24 +1636,82 @@ limit = { minimum = "0.15 mm" }
     }
 
     #[test]
-    fn surviving_functional_copper_without_net_ownership_leaves_the_rule_incomplete() {
-        let results = run(&BOARD.replace("<Set net=\"N2\">", "<Set>"));
-        let rule = &results.rules[0];
-        assert!(matches!(
-            rule.status,
-            crate::commands::dfm::report::RuleStatus::Incomplete
-        ));
-        assert!(
-            rule.blocks_verdict(),
-            "unattributed copper must fail closed"
+    fn netless_functional_copper_belongs_to_the_one_net_it_touches() {
+        let with = |shape: String| {
+            run(&BOARD.replace(
+                "</LayerFeature>",
+                &format!(
+                    r#"<Set geometryUsage="GRAPHIC"><Features>{shape}</Features></Set></LayerFeature>"#
+                ),
+            ))
+        };
+        let pairs = |results: &checks::Results| {
+            let mut pairs = results
+                .findings
+                .iter()
+                .map(|finding| {
+                    let mut pair = finding
+                        .subjects
+                        .iter()
+                        .map(|subject| subject.net.clone().unwrap_or(subject.kind.to_owned()))
+                        .collect::<Vec<_>>();
+                    pair.sort();
+                    let mm = finding.measurement.actual_mm().unwrap();
+                    (pair, (mm * 1000.0).round() / 1000.0)
+                })
+                .collect::<Vec<_>>();
+            pairs.sort_by(|left, right| left.partial_cmp(right).unwrap());
+            pairs
+        };
+        let pair =
+            |first: &str, second: &str, mm: f64| (vec![first.to_owned(), second.to_owned()], mm);
+        let base = [pair("N2", "N3", 0.05), pair("N4", "N5", 0.0)];
+
+        // Copper touching only N2 is N2's.
+        let joined = with(rect(2.1, 0.0, 4.0, 1.0));
+        assert_eq!(joined.rules[0].status, RuleStatus::Fail);
+        assert_eq!(
+            pairs(&joined),
+            [pair("N1", "N2", 0.1), base[0].clone(), base[1].clone()]
         );
+        // Unless a drill crosses it, even with no hole rules.
+        let drilled = run(&BOARD
+            .replace(
+                r#"<Layer name="TOP""#,
+                r#"<Layer name="DRILL" layerFunction="DRILL" side="ALL" polarity="POSITIVE"/><Layer name="TOP""#,
+            )
+            .replace(
+                "</LayerFeature>",
+                &format!(
+                    r#"<Set geometryUsage="GRAPHIC"><Features>{}</Features></Set></LayerFeature>
+                    <LayerFeature layerRef="DRILL"><Set><Hole name="V1" diameter="0.3" platingStatus="VIA" plusTol="0" minusTol="0" x="3" y="0.5"/></Set></LayerFeature>"#,
+                    rect(2.1, 0.0, 4.0, 1.0)
+                ),
+            ));
+        assert_eq!(drilled.rules[0].status, RuleStatus::Incomplete);
+        // Copper touching nothing is its own conductor.
+        let alone = with(rect(6.1, 0.0, 7.0, 1.0));
+        assert_eq!(alone.rules[0].status, RuleStatus::Fail);
+        let unattributed = "unattributed_copper";
+        assert_eq!(
+            pairs(&alone),
+            [
+                base[0].clone(),
+                pair("N3", unattributed, 0.05),
+                base[1].clone()
+            ]
+        );
+        // Copper bridging N2 and N3 belongs to neither.
+        let bridge = with(rect(4.5, 0.25, 5.5, 0.75));
+        let rule = &bridge.rules[0];
+        assert_eq!(rule.status, RuleStatus::Incomplete);
+        assert!(rule.blocks_verdict());
         assert!(
             rule.skip_reason
                 .as_deref()
                 .unwrap()
                 .contains("final functional copper without net attribution")
         );
-        assert!(results.findings.is_empty());
     }
 
     #[test]

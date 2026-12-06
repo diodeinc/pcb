@@ -1,19 +1,21 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use pcb_sexpr::{Span, edit::Edit};
-
+use starlark::codemap::ResolvedSpan;
+use starlark::errors::EvalSeverity;
 use starlark::syntax::{
     AstModule,
     ast::{
-        ArgumentP, AssignTargetP, AstExpr, AstNoPayload, AstParameter, AstStmt, ClauseP, ExprP,
-        LoadArgP, ParameterP, StmtP,
+        ArgumentP, AssignTargetP, AstArgument, AstExpr, AstLiteral, AstNoPayload, AstStmt, ClauseP,
+        ExprP, StmtP,
     },
 };
-use starlark_syntax::syntax::{module::AstModuleFields, top_level_stmts::top_level_stmts};
+use starlark_syntax::syntax::{
+    module::AstModuleFields, top_level_stmts::top_level_stmts, uniplate::Visit,
+};
 
 use crate::{Diagnostic, lang::naming};
-
-type InterfaceNames = HashSet<String>;
 
 #[derive(Clone, Copy)]
 enum DirectStyleCall {
@@ -24,24 +26,29 @@ enum DirectStyleCall {
 }
 
 impl DirectStyleCall {
-    fn assignment_name_diagnostic(
-        self,
-        name: &str,
-        span: starlark::codemap::ResolvedSpan,
-        path: &std::path::Path,
-    ) -> Option<Diagnostic> {
-        match self {
-            Self::Io => naming::check_io_naming(name, Some(span), path),
-            Self::Config => naming::check_config_naming(name, Some(span), path),
-            Self::Net | Self::Interface => None,
+    fn classify(expr: &ExprP<AstNoPayload>, interface_names: &HashSet<String>) -> Option<Self> {
+        let ExprP::Call(fun, _) = expr else {
+            return None;
+        };
+        let ExprP::Identifier(ident) = &fun.node else {
+            return None;
+        };
+        match ident.node.ident.as_str() {
+            "io" | "input" | "output" => Some(Self::Io),
+            "config" => Some(Self::Config),
+            "Net" | "Power" | "Ground" | "NotConnected" | "Analog" | "Gpio" | "Pwm" => {
+                Some(Self::Net)
+            }
+            name if interface_names.contains(name) => Some(Self::Interface),
+            _ => None,
         }
     }
 
     fn explicit_name_diagnostic(
         self,
         name: &str,
-        span: starlark::codemap::ResolvedSpan,
-        path: &std::path::Path,
+        span: ResolvedSpan,
+        path: &Path,
     ) -> Option<Diagnostic> {
         match self {
             Self::Io => naming::check_uppercase_name(
@@ -75,7 +82,7 @@ impl DirectStyleCall {
         }
     }
 
-    fn redundant_name_label(self) -> &'static str {
+    fn label(self) -> &'static str {
         match self {
             Self::Io => "io()",
             Self::Config => "config()",
@@ -85,359 +92,415 @@ impl DirectStyleCall {
     }
 }
 
-/// Style diagnostics of `ast`, with the fixes of those that have one when
-/// the file is `fixable`.
+/// Visit writes in one lexical scope, including destructuring and branch/loop bodies,
+/// but not writes inside nested functions.
+fn scope_writes<'a>(stmt: &'a AstStmt, f: &mut impl FnMut(&'a str)) {
+    match &stmt.node {
+        StmtP::Assign(assign) => assign.lhs.visit_lvalue(|id| f(&id.ident)),
+        StmtP::AssignModify(lhs, ..) => lhs.visit_lvalue(|id| f(&id.ident)),
+        StmtP::For(for_) => for_.var.visit_lvalue(|id| f(&id.ident)),
+        StmtP::Load(load) => load.args.iter().for_each(|arg| f(&arg.local.ident)),
+        StmtP::Def(def) => return f(&def.name.ident),
+        _ => {}
+    }
+    stmt.visit_stmt(|child| scope_writes(child, f));
+}
+
+// Only track names whose identity matters for the io deprecation and its edit.
+type IoBindings<'a> = HashMap<&'a str, &'a str>;
+
+fn builtin_io_name<'a>(expr: &AstExpr, bindings: &IoBindings<'a>) -> Option<&'a str> {
+    match &expr.node {
+        ExprP::Identifier(id) => bindings.get(id.ident.as_str()).copied(),
+        ExprP::Dot(obj, attr) if matches!(&obj.node, ExprP::Identifier(id) if bindings.get(id.ident.as_str()) == Some(&"builtin")) => {
+            match attr.node.as_str() {
+                "io" => Some("io"),
+                "not_connected" => Some("NotConnected"),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Style diagnostics of `ast`, with fixes attached when `fixable`.
 pub(crate) fn ast_style_lints(ast: &AstModule, fixable: bool) -> Vec<Diagnostic> {
     let top_level = top_level_stmts(ast.statement());
-    let interface_names = interface_names(&top_level);
+    let mut interface_names = HashSet::new();
+    for stmt in &top_level {
+        match &stmt.node {
+            StmtP::Load(load) if load.module.node.ends_with("interfaces.zen") => {
+                interface_names.extend(load.args.iter().map(|arg| arg.local.ident.clone()));
+            }
+            StmtP::Assign(assign)
+                if let AssignTargetP::Identifier(ident) = &assign.lhs.node
+                    && let ExprP::Call(fun, _) = &assign.rhs.node
+                    && matches!(&fun.node, ExprP::Identifier(id) if id.ident == "interface") =>
+            {
+                interface_names.insert(ident.ident.clone());
+            }
+            _ => {}
+        }
+    }
+
     let mut linter = StyleLinter {
         ast,
-        path: std::path::Path::new(ast.codemap().filename()),
+        path: Path::new(ast.codemap().filename()),
         fixable,
         interface_names,
         diagnostics: Vec::new(),
     };
-
-    for stmt in &top_level {
-        linter.lint_stmt(stmt);
+    let mut bindings: IoBindings = ["io", "input", "output", "Net", "NotConnected", "builtin"]
+        .into_iter()
+        .map(|name| (name, name))
+        .collect();
+    let mut writes = HashMap::new();
+    scope_writes(ast.statement(), &mut |name| {
+        bindings.remove(name);
+        *writes.entry(name).or_insert(0) += 1;
+    });
+    for stmt in top_level {
+        // A later assignment is not evidence of what an earlier call invokes.
+        linter.lint_stmt(stmt, &bindings);
+        match &stmt.node {
+            StmtP::Load(load) => {
+                for arg in &load.args {
+                    let name = arg.local.ident.as_str();
+                    let origin = arg.their.node.as_str();
+                    if writes[name] == 1
+                        && matches!(
+                            (load.module.node.as_str(), origin),
+                            ("@stdlib/io.zen", "io" | "input" | "output")
+                                | (
+                                    "@stdlib/nets.zen" | "@stdlib/interfaces.zen",
+                                    "Net" | "NotConnected"
+                                )
+                        )
+                    {
+                        bindings.insert(name, origin);
+                    }
+                }
+            }
+            StmtP::Assign(assign)
+                if let AssignTargetP::Identifier(ident) = &assign.lhs.node
+                    && writes[ident.ident.as_str()] == 1
+                    && let Some(origin) = builtin_io_name(&assign.rhs, &bindings) =>
+            {
+                bindings.insert(&ident.ident, origin);
+            }
+            _ => {}
+        }
     }
-
     linter.diagnostics
 }
 
+const IO_DEFAULT_DEPRECATED: &str = "deprecated.io_default";
+
+/// Whether `diagnostic` came from [`ast_style_lints`], so it is about the source, not one instance.
 pub(crate) fn is_ast_style_diagnostic(diagnostic: &Diagnostic) -> bool {
     diagnostic
         .downcast_error_ref::<crate::lang::error::CategorizedDiagnostic>()
-        .is_some_and(|categorized| categorized.kind.starts_with("style."))
+        .is_some_and(|c| c.kind.starts_with("style.") || c.kind == IO_DEFAULT_DEPRECATED)
 }
 
 struct StyleLinter<'a> {
     ast: &'a AstModule,
     fixable: bool,
-    path: &'a std::path::Path,
-    interface_names: InterfaceNames,
+    path: &'a Path,
+    interface_names: HashSet<String>,
     diagnostics: Vec<Diagnostic>,
 }
 
 impl StyleLinter<'_> {
-    fn lint_stmt(&mut self, stmt: &AstStmt) {
-        match &stmt.node {
-            StmtP::Break | StmtP::Continue | StmtP::Pass | StmtP::Load(_) => {}
-            StmtP::Return(expr) => {
-                if let Some(expr) = expr {
-                    self.lint_expr(expr);
-                }
-            }
-            StmtP::Expression(expr) => self.lint_expr(expr),
-            StmtP::Assign(assign) => {
-                if let Some((assigned_name, lhs_span)) =
-                    assigned_identifier(&assign.lhs, self.ast.codemap())
-                {
-                    self.lint_assignment_call(assigned_name, lhs_span, &assign.rhs);
-                }
-                self.lint_expr(&assign.rhs);
-            }
-            StmtP::AssignModify(_, _, expr) => self.lint_expr(expr),
-            StmtP::Statements(stmts) => {
-                for stmt in stmts {
-                    self.lint_stmt(stmt);
-                }
-            }
-            StmtP::If(condition, body) => {
-                self.lint_expr(condition);
-                self.lint_stmt(body);
-            }
-            StmtP::IfElse(condition, branches) => {
-                self.lint_expr(condition);
-                self.lint_stmt(&branches.0);
-                self.lint_stmt(&branches.1);
-            }
-            StmtP::For(for_stmt) => {
-                self.lint_expr(&for_stmt.over);
-                self.lint_stmt(&for_stmt.body);
-            }
-            StmtP::Def(def) => {
-                for param in &def.params {
-                    self.lint_param(param);
-                }
-                self.lint_stmt(&def.body);
-            }
-        }
-    }
-
-    fn lint_param(&mut self, param: &AstParameter) {
-        if let ParameterP::Normal(_, _, Some(default)) = &param.node {
-            self.lint_expr(default);
-        }
-    }
-
-    fn lint_expr(&mut self, expr: &AstExpr) {
-        self.lint_explicit_name(expr);
-
-        match &expr.node {
-            ExprP::Identifier(_) | ExprP::Literal(_) => {}
-            ExprP::Tuple(exprs) | ExprP::List(exprs) => {
-                for expr in exprs {
-                    self.lint_expr(expr);
-                }
-            }
-            ExprP::Dot(expr, _)
-            | ExprP::Not(expr)
-            | ExprP::Minus(expr)
-            | ExprP::Plus(expr)
-            | ExprP::BitNot(expr) => self.lint_expr(expr),
-            ExprP::Call(fun, args) => {
-                self.lint_expr(fun);
-                for arg in &args.args {
-                    self.lint_expr(arg.node.expr());
-                }
-            }
-            ExprP::Index(exprs) => {
-                self.lint_expr(&exprs.0);
-                self.lint_expr(&exprs.1);
-            }
-            ExprP::Index2(exprs) => {
-                self.lint_expr(&exprs.0);
-                self.lint_expr(&exprs.1);
-                self.lint_expr(&exprs.2);
-            }
-            ExprP::Slice(expr, start, stop, step) => {
-                self.lint_expr(expr);
-                for part in [start.as_deref(), stop.as_deref(), step.as_deref()]
-                    .into_iter()
-                    .flatten()
-                {
-                    self.lint_expr(part);
-                }
-            }
-            ExprP::Lambda(lambda) => self.lint_expr(&lambda.body),
-            ExprP::Op(left, _, right) => {
-                self.lint_expr(left);
-                self.lint_expr(right);
-            }
-            ExprP::If(exprs) => {
-                self.lint_expr(&exprs.0);
-                self.lint_expr(&exprs.1);
-                self.lint_expr(&exprs.2);
-            }
-            ExprP::Dict(entries) => {
-                for (key, value) in entries {
-                    self.lint_expr(key);
-                    self.lint_expr(value);
-                }
-            }
-            ExprP::ListComprehension(expr, for_clause, clauses) => {
-                self.lint_expr(expr);
-                self.lint_expr(&for_clause.over);
-                for clause in clauses {
-                    self.lint_clause(clause);
-                }
-            }
-            ExprP::DictComprehension(entry, for_clause, clauses) => {
-                self.lint_expr(&entry.0);
-                self.lint_expr(&entry.1);
-                self.lint_expr(&for_clause.over);
-                for clause in clauses {
-                    self.lint_clause(clause);
-                }
-            }
-            ExprP::FString(fstring) => {
-                for expr in &fstring.expressions {
-                    self.lint_expr(expr);
-                }
-            }
-        }
-    }
-
-    fn lint_clause(&mut self, clause: &ClauseP<AstNoPayload>) {
-        match clause {
-            ClauseP::For(for_clause) => self.lint_expr(&for_clause.over),
-            ClauseP::If(expr) => self.lint_expr(expr),
-        }
-    }
-
-    fn lint_assignment_call(
-        &mut self,
-        assigned_name: &str,
-        lhs_span: starlark::codemap::ResolvedSpan,
-        expr: &AstExpr,
-    ) {
-        let Some(call) = classify_direct_style_call(&expr.node, &self.interface_names) else {
-            return;
-        };
-
-        if let Some(diagnostic) =
-            call.assignment_name_diagnostic(assigned_name, lhs_span, self.path)
+    fn lint_stmt(&mut self, stmt: &AstStmt, bindings: &IoBindings) {
+        if let StmtP::Assign(assign) = &stmt.node
+            && let AssignTargetP::Identifier(ident) = &assign.lhs.node
+            && let Some(call) = DirectStyleCall::classify(&assign.rhs.node, &self.interface_names)
         {
-            self.diagnostics.push(diagnostic);
-        }
+            let name = ident.node.ident.as_str();
+            let lhs_span = self.ast.codemap().file_span(assign.lhs.span).resolve_span();
+            let assign_diag = match call {
+                DirectStyleCall::Io => naming::check_io_naming(name, Some(lhs_span), self.path),
+                DirectStyleCall::Config => {
+                    naming::check_config_naming(name, Some(lhs_span), self.path)
+                }
+                DirectStyleCall::Net | DirectStyleCall::Interface => None,
+            };
+            self.diagnostics.extend(assign_diag);
 
-        if let Some(diagnostic) = redundant_name_diagnostic(
-            self.ast,
-            &expr.node,
-            call,
-            assigned_name,
-            self.path,
-            self.fixable,
-        ) {
-            self.diagnostics.push(diagnostic);
+            if let Some((arg, explicit_name)) = first_positional_string_arg(&assign.rhs.node)
+                && explicit_name == name
+            {
+                let span = self.ast.codemap().file_span(arg.span).resolve_span();
+                let diag = naming::redundant_name_diagnostic(
+                    call.label(),
+                    explicit_name,
+                    Some(span),
+                    self.path,
+                );
+                // Only config() is safe to autofix; dropping an explicit net/io name can change design semantics.
+                let fix = (self.fixable && matches!(call, DirectStyleCall::Config))
+                    .then(|| argument_deletion(self.ast, arg))
+                    .flatten();
+                self.diagnostics
+                    .push(diag.with_fix(fix.into_iter().collect()));
+            }
         }
+        stmt.visit_children(|child| match child {
+            Visit::Stmt(s) if let StmtP::Def(def) = &stmt.node => {
+                let mut locals = bindings.clone();
+                for id in def.params.iter().filter_map(|p| p.ident()) {
+                    locals.remove(id.ident.as_str());
+                }
+                scope_writes(s, &mut |name| {
+                    locals.remove(name);
+                });
+                self.lint_stmt(s, &locals);
+            }
+            Visit::Stmt(s) => self.lint_stmt(s, bindings),
+            Visit::Expr(e) => self.lint_expr(e, bindings),
+        });
     }
 
-    fn lint_explicit_name(&mut self, expr: &AstExpr) {
-        let Some(call) = classify_direct_style_call(&expr.node, &self.interface_names) else {
-            return;
+    fn lint_expr(&mut self, expr: &AstExpr, bindings: &IoBindings) {
+        let call = DirectStyleCall::classify(&expr.node, &self.interface_names);
+        if let Some(call) = call
+            && let Some((arg, explicit_name)) = first_positional_string_arg(&expr.node)
+        {
+            let span = self.ast.codemap().file_span(arg.span).resolve_span();
+            self.diagnostics
+                .extend(call.explicit_name_diagnostic(explicit_name, span, self.path));
+        }
+        // Only workspace code can act on a deprecation; packages such as stdlib forward `default=`.
+        if self.fixable
+            && let ExprP::Call(fun, call_args) = &expr.node
+            && matches!(
+                builtin_io_name(fun, bindings),
+                Some("io" | "input" | "output")
+            )
+        {
+            self.lint_io_default(&call_args.args, bindings);
+        }
+        let mut locals;
+        let bindings = match &expr.node {
+            ExprP::Lambda(lambda) => {
+                locals = bindings.clone();
+                for param in &lambda.params {
+                    param.visit_expr(|e| self.lint_expr(e, bindings));
+                    if let Some(id) = param.ident() {
+                        locals.remove(id.ident.as_str());
+                    }
+                }
+                return self.lint_expr(&lambda.body, &locals);
+            }
+            ExprP::ListComprehension(_, first, clauses)
+            | ExprP::DictComprehension(_, first, clauses) => {
+                // Conservatively omit a fix anywhere in the comprehension if its target shadows a name.
+                locals = bindings.clone();
+                for for_ in
+                    std::iter::once(&**first).chain(clauses.iter().filter_map(|c| match c {
+                        ClauseP::For(f) => Some(f),
+                        _ => None,
+                    }))
+                {
+                    for_.var.visit_lvalue(|id| {
+                        locals.remove(id.ident.as_str());
+                    });
+                }
+                &locals
+            }
+            _ => bindings,
         };
-        let Some(first_arg) = first_positional_arg(&expr.node) else {
-            return;
-        };
-        let ExprP::Literal(starlark::syntax::ast::AstLiteral::String(explicit_name)) =
-            &first_arg.node
+        expr.visit_expr(|child| self.lint_expr(child, bindings));
+    }
+
+    /// `io(T, default=V)` is the deprecated spelling of `io(V)`.
+    fn lint_io_default(&mut self, args: &[AstArgument], bindings: &IoBindings) {
+        let Some((index, value)) = args
+            .iter()
+            .enumerate()
+            .find_map(|(i, arg)| match &arg.node {
+                ArgumentP::Named(name, value) if name.node == "default" => Some((i, value)),
+                _ => None,
+            })
         else {
             return;
         };
-
-        let span = self.ast.codemap().file_span(first_arg.span).resolve_span();
-        if let Some(diagnostic) =
-            call.explicit_name_diagnostic(&explicit_name.node, span, self.path)
+        if matches!(&value.node, ExprP::Identifier(id) if id.node.ident == "None") {
+            return;
+        }
+        let span = self
+            .ast
+            .codemap()
+            .file_span(args[index].span)
+            .resolve_span();
+        let diag = Diagnostic::categorized(
+            &self.path.to_string_lossy(),
+            "io() parameter `default` is deprecated; pass the default as the template, `io(default)`",
+            IO_DEFAULT_DEPRECATED,
+            EvalSeverity::Warning,
+        )
+        .with_span(Some(span));
+        let fix = if matches!(&value.node, ExprP::Call(callee, _)
+            if builtin_io_name(callee, bindings) == Some("NotConnected"))
         {
-            self.diagnostics.push(diagnostic);
-        }
+            io_default_fix(self.ast, args, index, value, bindings)
+        } else {
+            Vec::new()
+        };
+        self.diagnostics.push(diag.with_fix(fix));
     }
 }
 
-fn interface_names(top_level: &[&AstStmt]) -> InterfaceNames {
-    let mut names = HashSet::new();
-
-    for stmt in top_level {
-        match &stmt.node {
-            StmtP::Load(load) if load.module.node.ends_with("interfaces.zen") => {
-                for LoadArgP { local, .. } in &load.args {
-                    names.insert(local.node.ident.to_owned());
-                }
-            }
-            _ => {
-                if let Some((name, rhs)) = assigned_identifier_expr(stmt)
-                    && is_direct_call(rhs, "interface")
-                {
-                    names.insert(name.to_owned());
-                }
-            }
-        }
-    }
-
-    names
-}
-
-fn classify_direct_style_call(
-    expr: &ExprP<AstNoPayload>,
-    interface_names: &InterfaceNames,
-) -> Option<DirectStyleCall> {
-    let target_name = direct_called_function_name(expr)?;
-    match target_name {
-        "io" | "input" | "output" => Some(DirectStyleCall::Io),
-        "config" => Some(DirectStyleCall::Config),
-        "Net" | "Power" | "Ground" | "NotConnected" | "Analog" | "Gpio" | "Pwm" => {
-            Some(DirectStyleCall::Net)
-        }
-        name if interface_names.contains(name) => Some(DirectStyleCall::Interface),
-        _ => None,
-    }
-}
-
-fn redundant_name_diagnostic(
+/// Edits rewriting `io(Net, default=NotConnected())` to `io(NotConnected())`,
+/// the one case where the template declares the same io: an open net has no
+/// identity to lose, and `NotConnected()` is a `Net`, so another type would
+/// widen what callers may pass. The call must be `io(Net, ...)` or
+/// `io("NAME", Net, ...)`, with no `typ=`, `*args`, or `**kwargs`.
+fn io_default_fix(
     ast: &AstModule,
-    expr: &ExprP<AstNoPayload>,
-    call: DirectStyleCall,
-    assigned_name: &str,
-    path: &std::path::Path,
-    fixable: bool,
-) -> Option<Diagnostic> {
-    let first_arg = first_positional_arg(expr)?;
-    let ExprP::Literal(starlark::syntax::ast::AstLiteral::String(explicit_name)) = &first_arg.node
-    else {
-        return None;
+    args: &[AstArgument],
+    index: usize,
+    value: &AstExpr,
+    bindings: &IoBindings,
+) -> Vec<Edit> {
+    let source = ast.codemap().source();
+    let mut positionals = Vec::new();
+    for arg in args {
+        match &arg.node {
+            ArgumentP::Positional(e) => positionals.push(e),
+            ArgumentP::Named(name, _) if name.node != "typ" => {}
+            _ => return Vec::new(),
+        }
+    }
+    let is_str = |e: &AstExpr| matches!(e.node, ExprP::Literal(AstLiteral::String(_)));
+    let typ = match positionals.as_slice() {
+        [name, typ, ..] if is_str(name) => typ,
+        [typ] if !is_str(typ) => typ,
+        _ => return Vec::new(),
     };
-
-    if explicit_name.node != assigned_name {
-        return None;
+    if builtin_io_name(typ, bindings) != Some("Net") {
+        return Vec::new();
     }
 
-    let span = ast.codemap().file_span(first_arg.span).resolve_span();
-    let diagnostic = naming::redundant_name_diagnostic(
-        call.redundant_name_label(),
-        &explicit_name.node,
-        Some(span),
-        path,
+    // `default=` follows the type, so deleting from the end of the argument before it
+    // takes its separator and keeps the layout of the arguments around it.
+    let deletion = Span::new(
+        args[index - 1].span.end().get() as usize,
+        args[index].span.end().get() as usize,
     );
-    // Only a config() is the same either way. A net named by its assignment
-    // can still be renamed by what it is passed to, and one named outright
-    // cannot, so dropping the name of a net or an io() can change the design.
-    let fix = (fixable && matches!(call, DirectStyleCall::Config))
-        .then(|| argument_deletion(ast, first_arg))
-        .flatten();
-    Some(diagnostic.with_fix(fix.into_iter().collect()))
+    if source[deletion.start..deletion.end].contains('#') {
+        return Vec::new();
+    }
+    vec![
+        Edit {
+            span: Span::new(
+                typ.span.begin().get() as usize,
+                typ.span.end().get() as usize,
+            ),
+            text: source[value.span.begin().get() as usize..value.span.end().get() as usize]
+                .to_owned(),
+        },
+        Edit::delete(deletion),
+    ]
 }
 
-/// The deletion of a call's argument with the comma after it.
-fn argument_deletion(ast: &AstModule, arg: &AstExpr) -> Option<Edit> {
-    let source = ast.codemap().source();
-    let (start, end) = (arg.span.begin().get(), arg.span.end().get());
-    let rest = source[end as usize..].trim_start();
-    let end = match rest.strip_prefix(',') {
-        Some(rest) => source.len() - rest.trim_start_matches([' ', '\t']).len(),
-        None => end as usize,
-    };
-    // Anything else after the argument is a comment, which stays.
-    rest.starts_with([',', ')'])
-        .then(|| Edit::delete(Span::new(start as usize, end)))
-}
-
-fn first_positional_arg(expr: &ExprP<AstNoPayload>) -> Option<&AstExpr> {
+fn first_positional_string_arg(expr: &ExprP<AstNoPayload>) -> Option<(&AstExpr, &str)> {
     let ExprP::Call(_, args) = expr else {
         return None;
     };
-
-    args.args.iter().find_map(|arg| match &arg.node {
-        ArgumentP::Positional(expr) => Some(expr),
+    let arg = args.args.iter().find_map(|arg| match &arg.node {
+        ArgumentP::Positional(e) => Some(e),
         _ => None,
-    })
+    })?;
+    let ExprP::Literal(AstLiteral::String(s)) = &arg.node else {
+        return None;
+    };
+    Some((arg, s.node.as_str()))
 }
 
-fn assigned_identifier_expr(stmt: &AstStmt) -> Option<(&str, &ExprP<AstNoPayload>)> {
-    let StmtP::Assign(assign) = &stmt.node else {
-        return None;
+fn argument_deletion(ast: &AstModule, arg: &AstExpr) -> Option<Edit> {
+    let source = ast.codemap().source();
+    let (start, end) = (
+        arg.span.begin().get() as usize,
+        arg.span.end().get() as usize,
+    );
+    let rest = source[end..].trim_start();
+    let end = match rest.strip_prefix(',') {
+        Some(rest) => source.len() - rest.trim_start_matches([' ', '\t']).len(),
+        None => end,
     };
-    let AssignTargetP::Identifier(ident) = &assign.lhs.node else {
-        return None;
-    };
-    Some((ident.node.ident.as_str(), &assign.rhs.node))
+    rest.starts_with([',', ')'])
+        .then(|| Edit::delete(Span::new(start, end)))
 }
 
-fn assigned_identifier<'a>(
-    target: &'a starlark::syntax::ast::AstAssignTargetP<AstNoPayload>,
-    codemap: &starlark::codemap::CodeMap,
-) -> Option<(&'a str, starlark::codemap::ResolvedSpan)> {
-    let AssignTargetP::Identifier(ident) = &target.node else {
-        return None;
-    };
-    Some((
-        ident.node.ident.as_str(),
-        codemap.file_span(target.span).resolve_span(),
-    ))
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use starlark::syntax::Dialect;
 
-fn direct_called_function_name(expr: &ExprP<AstNoPayload>) -> Option<&str> {
-    let ExprP::Call(fun, _) = expr else {
-        return None;
-    };
-
-    match &fun.node {
-        ExprP::Identifier(ident) => Some(ident.node.ident.as_str()),
-        _ => None,
+    #[test]
+    fn deprecated_io_checks_the_bindings_of_the_callee_type_and_template() {
+        // None: not our API. Some(false): deprecated but not safe to rewrite.
+        // Some(true): both a diagnostic and a fix.
+        for (source, expected) in [
+            (
+                "def apply(io):\n    return io(Net, default=NotConnected())",
+                None,
+            ),
+            (
+                "def f():\n    io, x = names\n    return io(Net, default=NotConnected())",
+                None,
+            ),
+            (
+                "[io(Net, default=NotConnected()) for io in callbacks]",
+                None,
+            ),
+            ("lambda io: io(Net, default=NotConnected())", None),
+            ("io = builtin.config\nio(Net, default=NotConnected())", None),
+            (
+                "load(\"@stdlib/units.zen\", io=\"Voltage\")\nio(Net, default=NotConnected())",
+                None,
+            ),
+            (
+                "def f(Net):\n    return io(Net, default=NotConnected())",
+                Some(false),
+            ),
+            (
+                "def f(NotConnected):\n    return input(Net, default=NotConnected())",
+                Some(false),
+            ),
+            (
+                "load(\"@stdlib/units.zen\", Net=\"Voltage\")\nio(Net, default=NotConnected())",
+                Some(false),
+            ),
+            (
+                "load(\"@stdlib/nets.zen\", T=\"Net\")\nio(T, default=Net(\"SHARED\"))\nNet = NotConnected",
+                Some(false),
+            ),
+            (
+                "def f():\n    return output(Net, default=NotConnected())",
+                Some(true),
+            ),
+            (
+                "declare = builtin.io\ndeclare(Net, default=NotConnected())",
+                Some(true),
+            ),
+            (
+                "load(\"@stdlib/nets.zen\", T=\"Net\", open_net=\"NotConnected\")\nio(T, default=open_net())",
+                Some(true),
+            ),
+        ] {
+            let ast = AstModule::parse("test.zen", source.to_owned(), &Dialect::Extended).unwrap();
+            let fixes: Vec<_> = ast_style_lints(&ast, true)
+                .into_iter()
+                .filter(|d| {
+                    d.downcast_error_ref::<crate::lang::error::CategorizedDiagnostic>()
+                        .is_some_and(|e| e.kind == IO_DEFAULT_DEPRECATED)
+                })
+                .map(|d| !d.fix.is_empty())
+                .collect();
+            assert_eq!(fixes.as_slice(), expected.as_slice(), "{source}");
+        }
     }
-}
-
-fn is_direct_call(expr: &ExprP<AstNoPayload>, name: &str) -> bool {
-    direct_called_function_name(expr) == Some(name)
 }

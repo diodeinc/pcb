@@ -7,7 +7,6 @@ use pcb_zen_core::resolution::{
 use pcb_zen_core::workspace::WorkspaceInfo;
 use pcb_zen_core::workspace::get_workspace_info;
 use pcb_zen_core::{EvalContext, FileProvider, FileProviderError};
-use ruzstd::decoding::StreamingDecoder;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -314,13 +313,14 @@ fn parse_zip_bundle(bundle_bytes: &[u8]) -> Result<ParsedBundle, zip::result::Zi
             continue;
         }
 
+        let name = file.name()?;
         let path = if is_release_bundle {
-            let Some(stripped) = file.name().strip_prefix("src/") else {
+            let Some(stripped) = name.strip_prefix("src/") else {
                 continue;
             };
             stripped.to_string()
         } else {
-            file.name().to_string()
+            name.into_owned()
         };
         if path.is_empty() {
             continue;
@@ -337,10 +337,16 @@ fn parse_zip_bundle(bundle_bytes: &[u8]) -> Result<ParsedBundle, zip::result::Zi
     })
 }
 
+/// zrip reads input without a data frame as an empty stream, so require one.
+fn zstd_reader(bytes: &[u8]) -> Result<zrip::FrameDecoder<&[u8]>, String> {
+    if !bytes.starts_with(&zrip::frame::ZSTD_MAGIC.to_le_bytes()) {
+        return Err("zstd decode error: not a zstd frame".to_owned());
+    }
+    Ok(zrip::FrameDecoder::new(bytes))
+}
+
 fn parse_tar_zst_bundle(bundle_bytes: &[u8]) -> Result<ParsedBundle, String> {
-    let decoder = StreamingDecoder::new(Cursor::new(bundle_bytes))
-        .map_err(|e| format!("zstd decode error: {e}"))?;
-    let mut archive = Archive::new(decoder);
+    let mut archive = Archive::new(zstd_reader(bundle_bytes)?);
     let mut files = HashMap::new();
     let mut hinted_main_file = None;
 
@@ -387,9 +393,8 @@ fn parse_tar_zst_bundle(bundle_bytes: &[u8]) -> Result<ParsedBundle, String> {
 }
 
 fn parse_stdlib_archive(stdlib_tar_zst_bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>, String> {
-    let decoder = StreamingDecoder::new(Cursor::new(stdlib_tar_zst_bytes))
-        .map_err(|e| format!("stdlib zstd decode error: {e}"))?;
-    let mut archive = Archive::new(decoder);
+    let mut archive =
+        Archive::new(zstd_reader(stdlib_tar_zst_bytes).map_err(|e| format!("stdlib {e}"))?);
     let mut files = HashMap::new();
 
     for entry_result in archive
@@ -602,6 +607,15 @@ mod tests {
     }
 
     #[test]
+    fn input_without_a_zstd_frame_is_rejected() {
+        let skippable = [0x50, 0x2a, 0x4d, 0x18, 1, 0, 0, 0, 9];
+        for input in [&b""[..], &skippable] {
+            assert!(parse_bundle(input.to_vec()).is_err());
+            assert!(parse_stdlib_archive(input).unwrap_err().contains("zstd"));
+        }
+    }
+
+    #[test]
     fn tar_zst_bundle_is_normalized_to_src_contents() {
         let provider = provider(tar_zst_bundle_bytes());
         assert!(provider.exists(Path::new("boards/demo/demo.zen")));
@@ -720,7 +734,16 @@ fn build_wasm_frozen_resolution<F: FileProvider>(
 ) -> Result<FrozenResolutionMap, String> {
     let selected_remote = selected_remote_from_hydrated_manifest(workspace, package_url)
         .map_err(|e| e.to_string())?;
-    let mut packages = BTreeMap::new();
+    // The stdlib archive is separate from workspace/vendor manifests, but its
+    // files still need a package scope, just as in the native resolver.
+    let mut packages = BTreeMap::from([(
+        workspace.workspace_stdlib_dir(),
+        FrozenPackage {
+            identity: FrozenPackageIdentity::Stdlib,
+            deps: BTreeMap::new(),
+            parts: Vec::new(),
+        },
+    )]);
 
     for (root, deps) in package_resolutions {
         let Some(identity) = frozen_identity_for_root(workspace, &selected_remote, root) else {

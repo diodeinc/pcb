@@ -493,7 +493,9 @@ fn step_repeats_stay_one_block_on_a_grid() {
     assert!((artwork.layers[0].bbox.height() - 199.5).abs() < 1e-9);
 
     // Re-emitting keeps the repeat instead of writing it out.
-    let normalized = gerberx2::from_artwork::normalize_layer(&gerber, accuracy).unwrap();
+    let normalized = gerberx2::from_artwork::normalize_layer(&gerber, accuracy)
+        .unwrap()
+        .gerber;
     assert!(normalized.contains("%SRX300Y200I1J1*%"), "{normalized}");
     assert_eq!(normalized.matches("D03*").count(), 3);
 
@@ -696,7 +698,9 @@ fn macro_flashes_extract_shared_then_normalize_as_regions() {
         .area_mm2;
     assert!((area - (16.0 - pad)).abs() < 0.001, "area was {area}");
 
-    let normalized = gerberx2::from_artwork::normalize_layer(&gerber, accuracy).unwrap();
+    let normalized = gerberx2::from_artwork::normalize_layer(&gerber, accuracy)
+        .unwrap()
+        .gerber;
     assert_eq!(normalized.matches("D03*").count(), 1);
     assert!(normalized.contains("G36*"));
     let normalized = GerberX2::parse(&normalized).unwrap();
@@ -771,13 +775,12 @@ fn renders_profile_gerber_as_black_board_outline() {
     .unwrap();
 
     let geometry = extract(&gerber);
-    let mask =
-        pcb_ir::dialects::artwork::compose_to_mask(&geometry, Resolution::default()).unwrap();
-    let svg = pcb_ir::render::svg(&mask, &pcb_ir::render::RenderOptions::default());
+    let svg =
+        pcb_ir::render::artwork_svg(&geometry, &pcb_ir::render::RenderOptions::default()).unwrap();
 
-    assert!(svg.contains("fill='none' stroke='#000000'"));
+    assert!(svg.contains("<g fill='#000000' stroke='#000000'"));
+    assert!(svg.contains("' fill='none' stroke-width='0.1'"));
     assert!(svg.contains("data-board-outline='true'"));
-    assert!(!svg.contains("fill='#606060'"));
 }
 
 #[test]

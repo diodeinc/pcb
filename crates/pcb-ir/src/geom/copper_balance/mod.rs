@@ -10,8 +10,10 @@ use rayon::prelude::*;
 
 mod lattice;
 mod spatial;
+mod web;
 
 pub use lattice::{ROUNDED_HEXAGON_CORNER_RADIUS_RATIO, rounded_hexagonal_void};
+pub use web::HoneycombPolyline;
 
 use lattice::{LatticeCandidates, ROUNDED_HEXAGON_AREA_FACTOR, SiteTable};
 use spatial::{
@@ -54,12 +56,11 @@ pub struct DenseCopperBalanceProfile {
     /// How far a layer's fill may step off its board's own density to flatten
     /// the stack's copper moment; zero pins every layer to its board density.
     ///
-    /// This is the whole trade between etch uniformity and warp, stated in
-    /// the units the losing side is stated in: etch loading cares about the
-    /// density step across the boundary between a board and the frame beside
-    /// it, and this bounds that step whatever the moment asks for. The moment
-    /// needs a few percent; plating already varies by under ten across a
-    /// panel and fabricators quote ten to fifteen for mirrored-layer mismatch.
+    /// Etch loading cares about the density step across the boundary between
+    /// a board and the frame beside it, and this bounds that step whatever
+    /// the moment asks for. The moment needs a few percent; plating already
+    /// varies by under ten across a panel and fabricators quote ten to
+    /// fifteen for mirrored-layer mismatch.
     pub stack_flex_density: f64,
     /// Boundary accuracy the balance geometry is prepared to. Fill geometry
     /// is bounded by the process rather than measured, so it takes a coarser
@@ -162,9 +163,7 @@ impl DenseCopperBalanceProfile {
                 return invalid(format!("{name} must be finite and greater than zero"));
             }
         }
-        // Zero is meaningful here — it pins every layer to its uniform
-        // selection — so this bound is separate from the strictly positive
-        // geometry above.
+        // Zero is meaningful: it pins every layer to its uniform selection.
         if !self.stack_flex_density.is_finite() || !(0.0..=1.0).contains(&self.stack_flex_density) {
             return invalid("stack flex density must be between zero and one".to_string());
         }
@@ -326,11 +325,9 @@ pub struct DenseCopperVoid {
 /// redistributed anything, and after it settled.
 ///
 /// The field's mean bends the panel into a spherical cap and its variation
-/// into every other shape, so an RMS carries both: a falling RMS means the
-/// field flattened, not merely that a positive lobe found a negative one to
-/// cancel against. Both readings come from one field over the same sites, so
-/// a mean that drops while the RMS holds has moved the bow into another
-/// shape.
+/// into every other shape, so an RMS carries both. Both readings come from
+/// one field over the same sites, so a mean that drops while the RMS holds
+/// has moved the bow into another shape.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StackMomentField {
     pub initial_mean: f64,
@@ -365,6 +362,9 @@ pub struct DenseCopperBalanceResult {
     /// The one emitted form of the edge voids, computed once at solve time
     /// so density accounting and emission read the same geometry.
     pub edge_void_emission: EdgeVoidEmission,
+    /// Sliver-free dark-only honeycomb web strokes emitted for perforated
+    /// layers. Empty for `None` and `Solid` modes.
+    pub web: Vec<HoneycombPolyline>,
 }
 
 /// Edge voids resolved to their emitted form: voids whose circumscribed
@@ -429,10 +429,6 @@ impl DenseCopperBalanceResult {
             radii().min_by(f64::total_cmp)?,
             radii().max_by(f64::total_cmp)?,
         ))
-    }
-
-    pub fn boundary_web(&self) -> Result<ContourSet, AccuracyError> {
-        self.usable.difference(&self.voidable)
     }
 }
 
@@ -504,7 +500,7 @@ fn uniform_copper_balance(
     // projection, so achieved density is truthful to the output.
     let edge_void_emission =
         EdgeVoidEmission::build_emission(lattice, voidable, &edge_voids, profile)?;
-    let generated_area_mm2 = match best.mode {
+    let mut generated_area_mm2 = match best.mode {
         DenseCopperBalanceMode::None => 0.0,
         DenseCopperBalanceMode::Solid => usable_area_mm2,
         DenseCopperBalanceMode::Perforated { .. } => {
@@ -516,6 +512,38 @@ fn uniform_copper_balance(
             (usable_area_mm2 - full_void_area_mm2 - edge_void_emission.region.area()).max(0.0)
         }
     };
+    let mut web = Vec::new();
+    // The stroked honeycomb web can reach thinner minimum coverage than the
+    // rounded-void projection (`min_copper_web_mm` vs `max_void_radius_mm`).
+    // Check a `None` selection near that crossover before stack-moment
+    // settlement so mirror layers balance against the actual emitted copper.
+    if best.mode == DenseCopperBalanceMode::None && !usable.is_empty() {
+        let min_web_fraction = profile.min_copper_web_mm
+            * (2.0 * profile.pitch_mm - profile.min_copper_web_mm)
+            / profile.pitch_mm.powi(2);
+        if desired_added_area_mm2 > 0.45 * min_web_fraction * usable_area_mm2 {
+            let built = web::build_honeycomb_web(
+                &usable,
+                lattice.lattice,
+                &[],
+                &[],
+                profile.max_void_radius_mm,
+                desired_added_area_mm2,
+                profile,
+            )?;
+            let web_err = (built.area_mm2 - desired_added_area_mm2).abs();
+            if built.area_mm2 > 0.0
+                && web_err < desired_added_area_mm2.abs()
+                && web_err < (usable_area_mm2 - desired_added_area_mm2).abs()
+            {
+                best.mode = DenseCopperBalanceMode::Perforated {
+                    void_radius_mm: profile.max_void_radius_mm,
+                };
+                generated_area_mm2 = built.area_mm2;
+                web = built.polylines;
+            }
+        }
+    }
     let achieved_density =
         (existing_copper_area_mm2 + generated_area_mm2) / density_domain_area_mm2;
     let solution = DenseCopperBalanceSolution {
@@ -535,7 +563,68 @@ fn uniform_copper_balance(
         full_voids,
         edge_voids,
         edge_void_emission,
+        web,
     })
+}
+
+/// Populate `result.web` with the sliver-free all-lines honeycomb strokes for a
+/// perforated layer and update `solution` area/density accounting to match the
+/// emitted strokes.
+fn finalize_perforated_web(
+    mut result: DenseCopperBalanceResult,
+    sites: &[DenseCopperLatticeSite],
+    smooth_squared_radii: &[f64],
+    layer: SpatialCopperBalanceLayerRequest<'_>,
+    profile: DenseCopperBalanceProfile,
+    area_shift_mm2: f64,
+) -> Result<DenseCopperBalanceResult, AccuracyError> {
+    let DenseCopperBalanceMode::Perforated { void_radius_mm } = result.solution.mode else {
+        return Ok(result);
+    };
+    let promoted_web = !result.web.is_empty();
+    if promoted_web && area_shift_mm2 <= 1e-6 {
+        return Ok(result);
+    }
+    let desired = result.solution.desired_added_area_mm2;
+    // Preserve stack-moment area shifts on weighed layers; on unweighed layers
+    // saturated at the rounded-void floor, let the thinner stroked web
+    // calibrate all the way down to `desired`.
+    let target_area_mm2 = if promoted_web {
+        (result.solution.generated_area_mm2 + area_shift_mm2).min(result.usable.area())
+    } else if layer.stack_weight_mm2 == 0.0 {
+        result.solution.generated_area_mm2.min(desired.max(0.0))
+    } else {
+        result.solution.generated_area_mm2
+    };
+    let built = web::build_honeycomb_web(
+        &result.usable,
+        result.lattice,
+        sites,
+        smooth_squared_radii,
+        void_radius_mm,
+        target_area_mm2,
+        profile,
+    )?;
+    if built.polylines.is_empty()
+        || (layer.stack_weight_mm2 == 0.0 && (built.area_mm2 - desired).abs() > desired.abs())
+    {
+        result.web.clear();
+        result.full_voids.clear();
+        result.edge_voids.clear();
+        result.solution.mode = DenseCopperBalanceMode::None;
+        result.solution.generated_area_mm2 = 0.0;
+        result.solution.achieved_density = result.solution.initial_density;
+        result.solution.residual_error =
+            (result.solution.initial_density - layer.target_density).abs();
+        return Ok(result);
+    }
+    let achieved_density =
+        (layer.existing_copper.area() + built.area_mm2) / layer.density_domain.area();
+    result.web = built.polylines;
+    result.solution.generated_area_mm2 = built.area_mm2;
+    result.solution.achieved_density = achieved_density;
+    result.solution.residual_error = (achieved_density - layer.target_density).abs();
+    Ok(result)
 }
 
 /// Distribute each layer's already-selected copper area in space.
@@ -634,15 +723,18 @@ pub fn generate_spatial_dense_copper_balance(
         })
         .collect::<Vec<_>>();
     if region_active_sites.iter().all(Vec::is_empty) {
+        let layers = map_layers(
+            uniform.into_iter().zip(request.layers.iter()),
+            |(result, layer)| finalize_perforated_web(result, &[], &[], *layer, profile, 0.0),
+        )
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()?;
         return Ok(SpatialCopperBalance {
-            layers: uniform,
+            layers,
             moment_field: None,
         });
     }
 
-    // Every layer scatters only its own void variables onto the full lattice,
-    // then the same normalized convolutions map those fields to each scale's
-    // own subset of sites.
     let scales = density_scales_mm(profile)
         .into_iter()
         .map(|sigma_mm| LatticeDensityKernel::new(&samples, lattice, sigma_mm))
@@ -681,10 +773,12 @@ pub fn generate_spatial_dense_copper_balance(
         .iter()
         .enumerate()
         .map(|(layer_index, result)| match result.solution.mode {
-            DenseCopperBalanceMode::Perforated { void_radius_mm } => {
+            DenseCopperBalanceMode::Perforated { void_radius_mm }
+                if !result.full_voids.is_empty() =>
+            {
                 vec![void_radius_mm.powi(2); region_active_sites[layer_regions[layer_index]].len()]
             }
-            DenseCopperBalanceMode::None | DenseCopperBalanceMode::Solid => Vec::new(),
+            _ => Vec::new(),
         })
         .collect::<Vec<Vec<f64>>>();
     let cell_area_mm2 = SQRT_3 * profile.pitch_mm.powi(2) / 2.0;
@@ -693,21 +787,9 @@ pub fn generate_spatial_dense_copper_balance(
     // no moment to report and none to flatten, and saying it is zero would
     // claim we looked.
     let stack_is_weighed = normalized_stack_weights.iter().any(|weight| *weight != 0.0);
-    // Where each layer's copper area lands is settled once, here, rather than
-    // argued against the local term on every iteration: the moment is linear
-    // in the copper each layer carries, so what flattens it is a closed form,
-    // and the iteration below is left to the local density term alone.
-    //
-    // How far each layer may step, as copper area over the lattice it actually
-    // controls, so the bound is the density step between a board and the frame
-    // beside it and a layer that took no lattice brings nothing to the trade.
-    let slack_areas_mm2 = squared_radii
-        .iter()
-        .map(|radii| profile.stack_flex_density * radii.len() as f64 * cell_area_mm2)
-        .collect::<Vec<_>>();
-    // The moment the uniform selection carries, and the most those steps can
-    // move it. All-zero weights leave both at zero and every layer on its own
-    // density.
+    // The moment the uniform selection carries, and the most each layer's step
+    // can move it. All-zero weights leave both at zero and every layer on its
+    // own density.
     let moment_mm4 = uniform
         .iter()
         .zip(request.layers)
@@ -716,6 +798,48 @@ pub fn generate_spatial_dense_copper_balance(
             weight * (layer.existing_copper.area() + result.solution.generated_area_mm2)
         })
         .sum::<f64>();
+    // The moment is linear in the copper each layer carries, so what flattens
+    // it is a closed form, settled once here.
+    //
+    // How far each layer may step, as copper area over the lattice it actually
+    // controls, so the bound is the density step between a board and the frame
+    // beside it and a layer that took no lattice brings nothing to the trade.
+    // A promoted minimum-width web can only widen (when `moment_mm4 * weight < 0`),
+    // never thin below `min_copper_web_mm`.
+    let (lower_r2, upper_r2) = profile.void_area_bounds();
+    let slack_areas_mm2 = uniform
+        .iter()
+        .enumerate()
+        .map(|(layer_index, result)| {
+            let active_count = region_active_sites[layer_regions[layer_index]].len();
+            let flex_area = profile.stack_flex_density * active_count as f64 * cell_area_mm2;
+            let weight = normalized_stack_weights[layer_index];
+            let wants_more_copper = moment_mm4 * weight < 0.0;
+            let wants_less_copper = moment_mm4 * weight > 0.0;
+            if !squared_radii[layer_index].is_empty() {
+                let headroom = if wants_more_copper {
+                    ROUNDED_HEXAGON_AREA_FACTOR
+                        * squared_radii[layer_index]
+                            .iter()
+                            .map(|&r2| (r2 - lower_r2).max(0.0))
+                            .sum::<f64>()
+                } else if wants_less_copper {
+                    ROUNDED_HEXAGON_AREA_FACTOR
+                        * squared_radii[layer_index]
+                            .iter()
+                            .map(|&r2| (upper_r2 - r2).max(0.0))
+                            .sum::<f64>()
+                } else {
+                    flex_area
+                };
+                flex_area.min(headroom)
+            } else if !result.web.is_empty() && active_count > 0 && wants_more_copper {
+                flex_area.min((result.usable.area() - result.solution.generated_area_mm2).max(0.0))
+            } else {
+                0.0
+            }
+        })
+        .collect::<Vec<_>>();
     // Shares are weighted by lever arm against the longest one, so the layer
     // with the most leverage spends its whole step and the others spend in
     // proportion. A layer the stackup gave no weight does not move, and none
@@ -730,14 +854,16 @@ pub fn generate_spatial_dense_copper_balance(
         .map(|(weight, slack)| weight * share(*weight) * slack)
         .sum::<f64>();
     let spend = (-moment_mm4).clamp(-reach_mm4, reach_mm4) / reach_mm4.max(f64::MIN_POSITIVE);
+    let area_shifts_mm2 = normalized_stack_weights
+        .iter()
+        .zip(&slack_areas_mm2)
+        .map(|(weight, slack)| spend * share(*weight) * slack)
+        .collect::<Vec<_>>();
     // Void area moves opposite to copper area.
     let pinned_sums = squared_radii
         .iter()
-        .zip(&normalized_stack_weights)
-        .zip(&slack_areas_mm2)
-        .map(|((radii, weight), slack)| {
-            radii.iter().sum::<f64>() - spend * share(*weight) * slack / ROUNDED_HEXAGON_AREA_FACTOR
-        })
+        .zip(&area_shifts_mm2)
+        .map(|(radii, shift)| radii.iter().sum::<f64>() - shift / ROUNDED_HEXAGON_AREA_FACTOR)
         .collect::<Vec<_>>();
     let void_fraction_per_radius_squared = ROUNDED_HEXAGON_AREA_FACTOR / cell_area_mm2;
     // Nothing couples the layers once the settlement has pinned their areas,
@@ -751,15 +877,23 @@ pub fn generate_spatial_dense_copper_balance(
         |(layer_index, (baseline, squared_radii))| {
             let available = &region_available_density[layer_regions[layer_index]];
             let partial_void = &partial_void_density[layer_index];
+            let uniform_web_fill = (matches!(
+                baseline.solution.mode,
+                DenseCopperBalanceMode::Perforated { .. }
+            ) && baseline.full_voids.is_empty())
+            .then(|| {
+                baseline.solution.generated_area_mm2 / baseline.usable.area().max(f64::MIN_POSITIVE)
+            });
             let base_coverage = fixed_density[layer_index]
                 .iter()
                 .enumerate()
                 .map(|(site, fixed)| match baseline.solution.mode {
                     DenseCopperBalanceMode::None => *fixed,
                     DenseCopperBalanceMode::Solid => fixed + available[site],
-                    DenseCopperBalanceMode::Perforated { .. } => {
-                        fixed + available[site] - partial_void[site]
-                    }
+                    DenseCopperBalanceMode::Perforated { .. } => match uniform_web_fill {
+                        Some(fill) => fixed + fill * available[site],
+                        None => fixed + available[site] - partial_void[site],
+                    },
                 })
                 .collect::<Vec<_>>();
             let model = LayerDensityModel {
@@ -778,29 +912,67 @@ pub fn generate_spatial_dense_copper_balance(
                 profile.void_area_bounds(),
                 pinned_sums[layer_index],
             );
+            let full_sites = &region_lattices[layer_regions[layer_index]].full_sites;
+            let baseline_mode = baseline.solution.mode;
+            let area_shift_mm2 = area_shifts_mm2[layer_index];
             let result = if squared_radii.is_empty() {
-                baseline
+                finalize_perforated_web(
+                    baseline,
+                    &[],
+                    &[],
+                    request.layers[layer_index],
+                    profile,
+                    area_shift_mm2,
+                )?
             } else {
-                spatial_result_from_squared_radii(
-                    &region_lattices[layer_regions[layer_index]].full_sites,
+                let result = spatial_result_from_squared_radii(
+                    full_sites,
                     &squared_radii,
                     baseline,
                     request.layers[layer_index],
                     profile,
-                )
+                );
+                finalize_perforated_web(
+                    result,
+                    full_sites,
+                    &squared_radii,
+                    request.layers[layer_index],
+                    profile,
+                    0.0,
+                )?
             };
-            let emitted = result
-                .full_voids
-                .iter()
-                .map(|void| void.radius_mm.powi(2))
-                .collect::<Vec<_>>();
-            let achieved_density = model.density(&emitted);
-            (result, initial_density, achieved_density)
+            let achieved_density = if matches!(
+                (baseline_mode, result.solution.mode),
+                (
+                    DenseCopperBalanceMode::Perforated { .. },
+                    DenseCopperBalanceMode::None
+                )
+            ) {
+                scales[0].smooth(&fixed_density[layer_index])
+            } else if uniform_web_fill.is_some() && area_shift_mm2 > 1e-6 {
+                let fill = result.solution.generated_area_mm2
+                    / result.usable.area().max(f64::MIN_POSITIVE);
+                let coverage: Vec<f64> = fixed_density[layer_index]
+                    .iter()
+                    .zip(available)
+                    .map(|(fixed, avail)| fixed + fill * avail)
+                    .collect();
+                scales[0].smooth(&coverage)
+            } else {
+                let emitted = result
+                    .full_voids
+                    .iter()
+                    .map(|void| void.radius_mm.powi(2))
+                    .collect::<Vec<_>>();
+                model.density(&emitted)
+            };
+            Ok::<_, AccuracyError>((result, initial_density, achieved_density))
         },
-    );
+    )
+    .into_iter()
+    .collect::<Result<Vec<_>, _>>()?;
 
-    // Mean and RMS of the panel's copper moment about its mid-plane, before
-    // and after, so the summary can say what the solve bought.
+    // Mean and RMS of the panel's copper moment about its mid-plane.
     let moment_reading = |densities: Vec<&Vec<f64>>| {
         let field = (0..scales[0].row_count())
             .map(|site| {
@@ -861,32 +1033,39 @@ fn validate_spatial_request(
         request.panel_region.bbox.is_valid() && !request.panel_region.is_empty(),
         "panel region must be non-empty and have valid bounds",
     )?;
-    // A fab panel gives every copper layer the same domain and safe region,
-    // and a board array shares them across layers of equal support scope, so
-    // certify each distinct pair once.
+    // Layers frequently share one domain and safe region, so certify each
+    // distinct pair once.
     let mut certified: Vec<(&ContourSet, &ContourSet)> = Vec::new();
     for layer in request.layers {
         ensure(
             layer.stack_weight_mm2.is_finite(),
             "stack weights must be finite",
         )?;
-        // Containment through the density domain implies containment by the
-        // panel region, so the safe region and fixed copper need no separate
-        // panel-region check.
         if !certified.iter().any(|(domain, safe_region)| {
             domain.rings == layer.density_domain.rings
                 && safe_region.rings == layer.safe_region.rings
         }) {
-            ensure(
-                contains(request.panel_region, layer.density_domain)?,
-                "density domain must be contained by the panel region",
-            )?;
-            ensure(
-                contains(layer.density_domain, layer.safe_region)?,
-                "safe region must be contained by the density domain",
-            )?;
             certified.push((layer.density_domain, layer.safe_region));
         }
+    }
+    // Containment through the density domain implies containment by the
+    // panel region, so the safe region and fixed copper need no separate
+    // panel-region check. Each distinct pair checks on its own thread; the
+    // first failure in layer order is the one reported.
+    for checks in map_layers(&certified, |(domain, safe_region)| {
+        (
+            contains(request.panel_region, domain),
+            contains(domain, safe_region),
+        )
+    }) {
+        ensure(
+            checks.0?,
+            "density domain must be contained by the panel region",
+        )?;
+        ensure(
+            checks.1?,
+            "safe region must be contained by the density domain",
+        )?;
     }
     // What is left weighs each layer's whole fixed copper against its own
     // regions, which no other layer shares, so the layers check side by side.
@@ -995,11 +1174,15 @@ fn project_perforated_geometry(
         )
     };
     let mut best = candidate(profile.min_void_radius_mm);
-    for level in 1..profile.void_area_levels {
+    for (level, &edge_area_mm2) in lattice.edge_area_by_level_mm2[..profile.void_area_levels]
+        .iter()
+        .enumerate()
+        .skip(1)
+    {
         // A level starts just past the one below, where rounding up first
         // lands on it. A lattice of edge sites alone leaves the quotient
         // infinite or undefined, which lands on whichever end is nearer.
-        let squared_radius = ((target_void_area_mm2 - lattice.edge_area_by_level_mm2[level])
+        let squared_radius = ((target_void_area_mm2 - edge_area_mm2)
             / full_area_per_radius_squared)
             .max(profile.void_area_level(level - 1) + 2.0 * NUMERIC_EPSILON)
             .min(profile.void_area_level(level));
@@ -1065,6 +1248,18 @@ mod tests {
         )
     }
 
+    fn solve_one(
+        profile: DenseCopperBalanceProfile,
+        panel_region: &ContourSet,
+        layer: SpatialCopperBalanceLayerRequest<'_>,
+    ) -> DenseCopperBalanceResult {
+        solve(profile, panel_region, &[layer])
+            .unwrap()
+            .layers
+            .pop()
+            .unwrap()
+    }
+
     fn deviations(balance: &SpatialCopperBalance) -> Vec<f64> {
         balance
             .layers
@@ -1082,15 +1277,11 @@ mod tests {
         target_density: f64,
     ) -> (DenseCopperBalanceResult, ContourSet) {
         let safe = rect(0.0, 0.0, width, height);
-        let result = solve(
+        let result = solve_one(
             profile,
             &safe,
-            &[layer(&safe, &empty(), &safe, target_density, 0.0)],
-        )
-        .unwrap()
-        .layers
-        .pop()
-        .unwrap();
+            layer(&safe, &empty(), &safe, target_density, 0.0),
+        );
         assert!(matches!(
             result.solution.mode,
             DenseCopperBalanceMode::Perforated { .. }
@@ -1189,8 +1380,6 @@ mod tests {
         }
     }
 
-    /// The scalar area bounds must tolerate what `contains` tolerates.
-    ///
     /// Fixed copper, fillable region, and permanently bare area partition the
     /// density domain, so a domain whose measured area is short by a boolean
     /// sliver breaks the sum bound. There is no slack to absorb it once the
@@ -1225,15 +1414,11 @@ mod tests {
         let minimum_radius_target =
             (panel.area() - lattice.void_area(V1.min_void_radius_mm, V1)) / panel.area();
         for target_density in [minimum_radius_target, 0.5] {
-            let result = solve(
+            let result = solve_one(
                 V1,
                 &panel,
-                &[layer(&panel, &empty(), &panel, target_density, 0.0)],
-            )
-            .unwrap()
-            .layers
-            .pop()
-            .unwrap();
+                layer(&panel, &empty(), &panel, target_density, 0.0),
+            );
             let (min, max) = result.full_void_radius_range_mm().unwrap();
             assert!(min + NUMERIC_EPSILON >= V1.min_void_radius_mm);
             assert!(max <= V1.max_void_radius_mm + NUMERIC_EPSILON);
@@ -1244,8 +1429,6 @@ mod tests {
         }
     }
 
-    /// Unfillable panel material must not inflate the copper request.
-    ///
     /// A denominator that spans the whole panel charges the layer for filling
     /// clearance it may never touch, and the solver can only spend that budget
     /// by over-filling the gutter it can reach — saturating to a solid pour
@@ -1261,21 +1444,11 @@ mod tests {
         let target_density = existing.area() / footprint.area();
         let density_domain = footprint.union(&safe).unwrap();
 
-        let result = solve(
+        let result = solve_one(
             V1,
             &panel,
-            &[layer(
-                &safe,
-                &existing,
-                &density_domain,
-                target_density,
-                0.0,
-            )],
-        )
-        .unwrap()
-        .layers
-        .pop()
-        .unwrap();
+            layer(&safe, &existing, &density_domain, target_density, 0.0),
+        );
 
         // The gutter is perforated to the footprint's own density, not poured
         // solid to chase copper the clearance can never hold.
@@ -1336,11 +1509,7 @@ mod tests {
         let panel = rect(0.0, 0.0, 40.0, 20.0);
         let existing = rect(0.0, 0.0, 20.0, 20.0);
         let safe = rect(20.0, 0.0, 40.0, 20.0);
-        let result = solve(V1, &panel, &[layer(&safe, &existing, &panel, 0.75, 0.0)])
-            .unwrap()
-            .layers
-            .pop()
-            .unwrap();
+        let result = solve_one(V1, &panel, layer(&safe, &existing, &panel, 0.75, 0.0));
         let mean_radius = |minimum_x: f64, maximum_x: f64| {
             let radii = result
                 .full_voids
@@ -1364,11 +1533,7 @@ mod tests {
         let panel = rect(0.0, 0.0, 80.0, 40.0);
         let existing = rect(0.0, 0.0, 30.0, 40.0);
         let safe = rect(30.0, 0.0, 80.0, 40.0);
-        let result = solve(V1, &panel, &[layer(&safe, &existing, &panel, 0.75, 0.0)])
-            .unwrap()
-            .layers
-            .pop()
-            .unwrap();
+        let result = solve_one(V1, &panel, layer(&safe, &existing, &panel, 0.75, 0.0));
         let at_a_bound = |radius: f64| {
             (radius - V1.min_void_radius_mm).abs() < 1e-9
                 || (radius - V1.max_void_radius_mm).abs() < 1e-9
@@ -1456,9 +1621,6 @@ mod tests {
             );
         }
 
-        // The layer holding the fixed copper is the one tilting the stack, so
-        // it sheds density and its mirror takes density on, neither past its
-        // step.
         let deviations = deviations(&solve(flex, 1.0));
         assert!(deviations[0] < -QUANTIZATION, "{deviations:?}");
         assert!(deviations[1] > QUANTIZATION, "{deviations:?}");
@@ -1509,7 +1671,6 @@ mod tests {
         // step each layer holds its own target and has nothing to trade.
         let untouched = 0.5 * (0.70 - 0.40);
         assert!((mirrored_moment(&ignored) - untouched).abs() <= QUANTIZATION);
-        // Weighted, the same panel carries measurably less.
         assert!(mirrored_moment(&weighted) < mirrored_moment(&ignored) - QUANTIZATION);
         // And it is paid for by a trade, not by removing copper from the panel.
         let deviations = deviations(&weighted);

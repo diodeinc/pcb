@@ -85,11 +85,8 @@ pub fn lower_layer_to_artwork(
 /// Lower one layer's features into artwork, resolving repeated geometry to
 /// shared apertures. `meta` is what each object carries for its feature.
 ///
-/// Repeated dictionary instances stay instances: every sibling placement of
-/// one dictionary entry flashes through a single aperture instead of carrying
-/// its own copy of the shape. Targets that can express instancing — Gerber
-/// apertures, SVG `<use>` — inherit that directly, and targets that cannot
-/// expand it in [`artwork::compose_to_mask`].
+/// Targets that can express instancing — Gerber apertures, SVG `<use>` —
+/// inherit the shared apertures directly.
 pub fn lower_layer_to_artwork_with<LayerMeta, ObjectMeta: Default>(
     doc: &Document,
     layer_index: usize,
@@ -151,7 +148,7 @@ pub fn lower_layer_to_artwork_objects_with<LayerMeta, ObjectMeta: Default>(
             objects: block.objects.into_iter().map(attach).collect(),
             bbox: block.bbox,
         }));
-    out.diagnostics.extend(doc.diagnostics.clone());
+    out.diagnostics.extend_from_slice(&doc.diagnostics);
     objects.into_iter().map(attach).collect()
 }
 
@@ -307,7 +304,10 @@ fn flash_for(
     apertures: &mut HashMap<PrimitiveRef, u32>,
 ) -> Option<(u32, Affine2, BBox)> {
     if let Some(aperture) = dictionary_aperture(out, doc, feature, target, apertures) {
-        return Some((aperture, feature.transform, feature.bbox));
+        // The paths' own bounds: a grouped feature's `bbox` spans every
+        // placement of its group, and this flash is one local definition.
+        let bbox = doc.arena.paths_bbox(feature.paths);
+        return Some((aperture, feature.transform, bbox));
     }
     let (at, diameter) = circle_flash(doc, feature)?;
     Some((
@@ -473,6 +473,9 @@ fn nc_object_from_feature(
     let (plating, function) = match feature.intent.plating {
         PlatingKind::Via | PlatingKind::ViaCapped => (nc::Plating::Plated, nc::Function::Via),
         PlatingKind::Plated => (nc::Plating::Plated, nc::Function::Component),
+        PlatingKind::NonPlated | PlatingKind::None if feature.is_mouse_bite() => {
+            (nc::Plating::NonPlated, nc::Function::Breakout)
+        }
         PlatingKind::NonPlated | PlatingKind::None => {
             (nc::Plating::NonPlated, nc::Function::Component)
         }
@@ -530,14 +533,6 @@ pub fn nc_linear_slot(feature: &Feature) -> Option<(f64, Point, Point)> {
     ))
 }
 
-/// Options for [`board_array_fabrication_profile`].
-#[derive(Debug, Clone, Default)]
-pub struct FabricationProfileOptions {
-    pub relief_features: BoardArrayReliefFeatures,
-    /// Collect per-boundary construction geometry in the returned debug data.
-    pub debug: bool,
-}
-
 /// Semantic profile geometry derived from the IPC layout hierarchy.
 ///
 /// The three fields remain separate in IR: the root boundary, direct child
@@ -558,22 +553,14 @@ pub struct BoardArrayFabricationProfile {
     pub material_removal: Vec<ContourBuf>,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct BoardArrayReliefFeatures {
-    /// Source feature envelopes requiring exposure along a scored board edge.
-    ///
-    /// For non-plated holes/slots this is the mechanical aperture. For plated
-    /// holes/slots this is the actual pad/copper envelope. Only material outside
-    /// the finished board is sacrificial; these never authorize inward cuts.
-    pub score_blockers: Vec<ContourBuf>,
-}
-
 /// Compose the physical outline and material removal of a board array,
-/// including tool-aware V-score relief pockets.
-pub fn board_array_fabrication_profile(
+/// including tool-aware V-score relief pockets around `score_blockers`.
+/// `debug` collects per-boundary construction geometry.
+pub(super) fn layout_fabrication_profile(
     doc: &Document,
     score_lines: &[relief::VScoreLine],
-    options: FabricationProfileOptions,
+    score_blockers: Vec<ContourBuf>,
+    debug: bool,
     resolution: Resolution,
 ) -> Result<(BoardArrayFabricationProfile, relief::VScoreReliefDebug), relief::VScoreReliefError> {
     let Some((_, root_panel)) = root_panel_step(doc) else {
@@ -584,7 +571,7 @@ pub fn board_array_fabrication_profile(
     };
 
     let input = collect_board_array_fabrication_profile_input(doc, root_panel.purpose);
-    compose_board_array_fabrication_profile(input, score_lines, options, resolution)
+    compose_board_array_fabrication_profile(input, score_lines, score_blockers, debug, resolution)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -660,7 +647,8 @@ fn collect_board_array_fabrication_profile_input(
 fn compose_board_array_fabrication_profile(
     input: BoardArrayFabricationProfileInput,
     score_lines: &[relief::VScoreLine],
-    options: FabricationProfileOptions,
+    score_blockers: Vec<ContourBuf>,
+    debug: bool,
     resolution: Resolution,
 ) -> Result<(BoardArrayFabricationProfile, relief::VScoreReliefDebug), relief::VScoreReliefError> {
     // M = source cutouts ∪ board cutouts ∪ V-score relief material.
@@ -681,12 +669,12 @@ fn compose_board_array_fabrication_profile(
         let relief_input = relief::VScoreReliefInput {
             board_boundaries: input.board_boundaries,
             board_cutouts: input.board_cutouts,
-            score_blockers: options.relief_features.score_blockers,
+            score_blockers,
             score_lines: score_lines.to_vec(),
             tool_diameter_mm: relief::DEFAULT_ROUTE_TOOL_DIAMETER_MM,
             resolution,
         };
-        let output = relief::vscore_route_reliefs(&relief_input, options.debug)?;
+        let output = relief::vscore_route_reliefs(&relief_input, debug)?;
         relief_debug = output.debug;
         // Relief contours encode a region with holes for protected board material.
         material_removal.union_assign(&ContourSet::from_contours(
@@ -724,24 +712,18 @@ fn transformed_profile_cutout_contours(
 mod tests {
     use super::*;
     use crate::dialects::ipc::feature::FeaturePlacementGroup;
-    use crate::geom::path::PathCmd;
-    use crate::geom::{BBox, Point};
+    use crate::dialects::ipc::{test_layer as conductor_layer, test_rect as rectangle_contour};
+    use crate::geom::Point;
+
+    const FILL: Paint = Paint::Fill {
+        rule: FillRule::NonZero,
+    };
 
     #[test]
     fn preserves_shared_feature_group_when_lowered_or_expanded() {
         let mut doc = Document::new();
-        let first_path = doc.push_path(
-            Paint::Fill {
-                rule: FillRule::NonZero,
-            },
-            [rectangle_contour(0.0, 0.0, 2.0, 1.0)],
-        );
-        let second_path = doc.push_path(
-            Paint::Fill {
-                rule: FillRule::NonZero,
-            },
-            [rectangle_contour(3.0, 0.0, 4.0, 1.0)],
-        );
+        let first_path = doc.push_path(FILL, [rectangle_contour(0.0, 0.0, 2.0, 1.0)]);
+        let second_path = doc.push_path(FILL, [rectangle_contour(3.0, 0.0, 4.0, 1.0)]);
         for path in [first_path, second_path] {
             let mut feature = Feature::new(FeatureKind::Polygon, Polarity::Dark);
             feature.paths = Span::single(path);
@@ -782,12 +764,7 @@ mod tests {
     #[test]
     fn placement_group_instances_carry_member_polarity_and_stage() {
         let mut doc = Document::new();
-        let path = doc.push_path(
-            Paint::Fill {
-                rule: FillRule::NonZero,
-            },
-            [rectangle_contour(0.0, 0.0, 1.0, 1.0)],
-        );
+        let path = doc.push_path(FILL, [rectangle_contour(0.0, 0.0, 1.0, 1.0)]);
         let mut feature = Feature::new(FeatureKind::Polygon, Polarity::Clear);
         feature.paths = Span::single(path);
         feature.placement_group = Some(0);
@@ -841,12 +818,7 @@ mod tests {
             (Polarity::Dark, rectangle_contour(1.5, 0.0, 2.5, 1.0)),
         ];
         for (polarity, contour) in members {
-            let path = doc.push_path(
-                Paint::Fill {
-                    rule: FillRule::NonZero,
-                },
-                [contour],
-            );
+            let path = doc.push_path(FILL, [contour]);
             let mut feature = Feature::new(FeatureKind::Polygon, polarity);
             feature.paths = Span::single(path);
             feature.placement_group = Some(0);
@@ -903,12 +875,8 @@ mod tests {
                 ..Default::default()
             },
             &score_lines,
-            FabricationProfileOptions {
-                relief_features: BoardArrayReliefFeatures {
-                    score_blockers: vec![rectangle_contour(-4.0, 1.0, 1.0, 4.0)],
-                },
-                ..Default::default()
-            },
+            vec![rectangle_contour(-4.0, 1.0, 1.0, 4.0)],
+            false,
             resolution,
         )
         .unwrap();
@@ -923,27 +891,5 @@ mod tests {
 
         assert!(removal.intersection(&protected).unwrap().is_empty());
         assert!(exterior.difference(&removal).unwrap().is_empty());
-    }
-
-    fn conductor_layer(features: Span) -> crate::dialects::ipc::Layer {
-        crate::dialects::ipc::Layer {
-            name: "TOP".to_string(),
-            source_layer_ref: crate::dialects::ipc::test_symbol(0),
-            layer_function: LayerFunction::Conductor,
-            spec_refs: Span::EMPTY,
-            sets: Span::EMPTY,
-            features,
-            bbox: BBox::empty(),
-        }
-    }
-
-    fn rectangle_contour(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> ContourBuf {
-        ContourBuf::new(vec![
-            PathCmd::move_to(Point::new(min_x, min_y)),
-            PathCmd::line_to(Point::new(max_x, min_y)),
-            PathCmd::line_to(Point::new(max_x, max_y)),
-            PathCmd::line_to(Point::new(min_x, max_y)),
-            PathCmd::close(),
-        ])
     }
 }

@@ -4,6 +4,8 @@
 //! metres in glTF's frame (y up), with any structural defect found while
 //! decoding. A malformed GLB can make it panic.
 
+use std::collections::BTreeMap;
+
 use anyhow::{Result, anyhow};
 use glam::{DMat4, DQuat, DVec3};
 use meshopt_rs::index::buffer::decode_index_buffer;
@@ -71,6 +73,45 @@ impl Glb {
             .to_vec()
     }
 
+    fn net_ids(
+        &self,
+        accessor: &Value,
+        label: &str,
+        defects: &mut Vec<String>,
+    ) -> Result<Vec<u32>> {
+        let bv_index = accessor["bufferView"].as_u64().unwrap() as usize;
+        let bv = &self.json["bufferViews"][bv_index];
+        let ext = &bv["extensions"]["EXT_meshopt_compression"];
+        let count = Self::count(accessor);
+        if accessor["type"] != "SCALAR" {
+            defects.push(format!("{label}: _NET_ID type is {}", accessor["type"]));
+        }
+        if accessor["normalized"] == true {
+            defects.push(format!("{label}: _NET_ID must not be normalized"));
+        }
+        if bv["byteStride"] != 4 || ext["byteStride"] != 4 {
+            defects.push(format!("{label}: _NET_ID byteStride must be 4"));
+        }
+        if bv["byteLength"].as_u64() != Some((count * 4) as u64) {
+            defects.push(format!("{label}: _NET_ID byteLength mismatch"));
+        }
+        if ext["mode"] != "ATTRIBUTES" {
+            defects.push(format!("{label}: _NET_ID meshopt mode is {}", ext["mode"]));
+        }
+        let raw = self.attribute::<u8>(accessor)?;
+        match accessor["componentType"].as_u64() {
+            Some(5123) => Ok(raw
+                .iter()
+                .map(|b| u16::from_le_bytes([b[0], b[1]]) as u32)
+                .collect()),
+            Some(5125) => Ok(raw.iter().map(|b| u32::from_le_bytes(*b)).collect()),
+            other => {
+                defects.push(format!("{label}: invalid _NET_ID componentType {other:?}"));
+                Ok(Vec::new())
+            }
+        }
+    }
+
     fn indices(&self, accessor: &Value) -> Result<Vec<u32>> {
         let mut out = vec![0u32; Self::count(accessor)];
         decode_index_buffer(&mut out, self.data(self.view(accessor)))
@@ -106,6 +147,21 @@ fn primitive(
     if bad > 0 {
         defects.push(format!("{label}: {bad} non-unit normals"));
     }
+    let net_id_accessor = p["attributes"].get("_NET_ID").map(|id| g.accessor(id));
+    let net_ids = match net_id_accessor {
+        Some(accessor) => {
+            let ids = g.net_ids(accessor, label, defects)?;
+            if ids.len() != positions.len() {
+                defects.push(format!(
+                    "{label}: _NET_ID count {} != position count {}",
+                    ids.len(),
+                    positions.len()
+                ));
+            }
+            Some(ids)
+        }
+        None => None,
+    };
     let indices = g.indices(g.accessor(&p["indices"]))?;
     if indices.iter().any(|&i| i as usize >= positions.len()) {
         defects.push(format!("{label}: index out of range"));
@@ -114,9 +170,12 @@ fn primitive(
     let (mut lo, mut hi) = (DVec3::INFINITY, DVec3::NEG_INFINITY);
     // Area of faces turned up, down and sideways, along the frame's y.
     let mut area = [0.0f64; 3];
+    let mut net_areas: BTreeMap<u32, f64> = BTreeMap::new();
+    let mut mixed_net_triangles = 0usize;
     for t in indices.as_chunks::<3>().0 {
         let [a, b, c] = t.map(|i| positions[i as usize]);
         let cross = (b - a).cross(c - a);
+        let tri_area = cross.length() * 0.5;
         let up = cross.normalize_or_zero().y;
         area[if up > 0.999 {
             0
@@ -124,14 +183,26 @@ fn primitive(
             1
         } else {
             2
-        }] += cross.length() * 0.5;
+        }] += tri_area;
+        if let Some(ids) = &net_ids {
+            let [na, nb, nc] = t.map(|i| ids[i as usize]);
+            if na != nb || nb != nc {
+                mixed_net_triangles += 1;
+            }
+            *net_areas.entry(na).or_default() += tri_area;
+        }
         for v in [a, b, c] {
             lo = lo.min(v);
             hi = hi.max(v);
         }
     }
+    if mixed_net_triangles > 0 {
+        defects.push(format!(
+            "{label}: {mixed_net_triangles} triangles mix _NET_ID across vertices"
+        ));
+    }
     let material = &g.json["materials"][p["material"].as_u64().unwrap() as usize];
-    Ok(json!({
+    let mut out = json!({
         "area": area.iter().sum::<f64>(),
         "areaUp": area[0],
         "areaDown": area[1],
@@ -139,7 +210,16 @@ fn primitive(
         "max": hi.to_array(),
         "color": material["pbrMetallicRoughness"]["baseColorFactor"],
         "extras": p["extras"],
-    }))
+    });
+    if let Some(accessor) = net_id_accessor {
+        let map: serde_json::Map<String, Value> = net_areas
+            .into_iter()
+            .map(|(net, a)| (net.to_string(), json!(a)))
+            .collect();
+        out["netArea"] = Value::Object(map);
+        out["netIdComponentType"] = accessor["componentType"].clone();
+    }
+    Ok(out)
 }
 
 /// Every drawn thing in a GLB, the scene manifest and the JSON document.

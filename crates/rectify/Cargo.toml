@@ -21,13 +21,11 @@ pcb-sexpr = { workspace = true }
 triangulate = { workspace = true }
 
 base64 = { workspace = true }
-zstd = { workspace = true }
 regex = { workspace = true }
 
 # Numerics: raster grids, FFT-based mask correlation, parallel pose scan
 ndarray = { workspace = true }
 rustfft = { workspace = true }
-num-complex = { workspace = true }
 rayon = { workspace = true }
 
 # CLI progress bars for `bench` / `audit` batches.

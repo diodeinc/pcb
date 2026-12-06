@@ -26,6 +26,7 @@ const DIRECTORIES: &[(&str, &[&str])] = &[
             "main.kicad_pro",
             "notes.txt",
             "sheets/",
+            "Parts.pretty/",
             "main-backups/",
         ],
     ),
@@ -39,76 +40,47 @@ const DIRECTORIES: &[(&str, &[&str])] = &[
         ],
     ),
     ("sheets/analog/", &["power.kicad_sch", "local.kicad_sym"]),
+    ("Parts.pretty/", &[]),
     ("main-backups/", &["old.kicad_sch"]),
 ];
 
-struct OpenCase {
-    target: &'static str,
-    editor: &'static str,
-    downloaded: &'static [&'static str],
-    saved: &'static [&'static str],
-    removed: &'static [&'static str],
-}
-
-const BOARD: OpenCase = OpenCase {
-    target: "board.kicad_pcb",
-    editor: "KICAD_PCBNEW",
-    downloaded: &[
-        "board.kicad_pcb",
-        "main.kicad_sch",
-        "main.kicad_pro",
-        "notes.txt",
-    ],
-    saved: &[
-        "board.kicad_pcb",
-        "main.kicad_sch",
-        "main.kicad_pro",
-        "notes.txt",
-    ],
-    removed: &[],
-};
-const SCHEMATIC: OpenCase = OpenCase {
-    target: "main.kicad_sch",
-    editor: "KICAD_EESCHEMA",
-    downloaded: &[
-        "main.kicad_sch",
-        "main.kicad_pro",
-        "sheets/analog/power.kicad_sch",
-        "sheets/analog/local.kicad_sym",
-        "sheets/obsolete.kicad_sch",
-    ],
-    saved: &[
-        "main.kicad_sch",
-        "main.kicad_pro",
-        "sheets/analog/power.kicad_sch",
-        "sheets/analog/local.kicad_sym",
-        "new sheets/new.kicad_sch",
-    ],
-    removed: &["sheets/obsolete.kicad_sch"],
-};
+// Every target downloads and syncs the same project files; only the editor differs.
+const DOWNLOADED: &[&str] = &[
+    "board.kicad_pcb",
+    "main.kicad_sch",
+    "main.kicad_pro",
+    "sheets/analog/power.kicad_sch",
+    "sheets/analog/local.kicad_sym",
+    "sheets/obsolete.kicad_sch",
+];
+const SAVED: &[&str] = &[
+    "main.kicad_pro",
+    "board.kicad_pcb",
+    "main.kicad_sch",
+    "sheets/analog/power.kicad_sch",
+    "new sheets/new.kicad_sch",
+];
+const REMOVED: &[&str] = &["sheets/obsolete.kicad_sch"];
 
 #[test]
-fn open_syncs_kicad_saves_without_parallel_lifecycle_contention() {
-    run_open_sync(&BOARD, false);
-}
-
-#[test]
-fn interrupting_renewal_preserves_local_edits_and_leaves_editor_open() {
-    run_open_sync(&BOARD, true);
-}
-
-#[test]
-fn schematic_syncs_nested_saves_additions_and_deletions() {
-    run_open_sync(&SCHEMATIC, false);
+fn board_syncs_the_project_without_parallel_lifecycle_contention() {
+    run_open_sync("board.kicad_pcb", "KICAD_PCBNEW", false);
 }
 
 #[test]
 fn schematic_resumes_interrupted_sync_without_relaunching_editor() {
-    run_open_sync(&SCHEMATIC, true);
+    run_open_sync("main.kicad_sch", "KICAD_EESCHEMA", true);
 }
 
-fn run_open_sync(case: &OpenCase, interrupt: bool) {
+#[test]
+fn project_resumes_interrupted_sync_without_relaunching_the_manager() {
+    run_open_sync("main.kicad_pro", "KICAD_MANAGER", true);
+}
+
+fn run_open_sync(target: &str, editor_var: &str, interrupt: bool) {
     let server = MockServer::start();
+    let board_name = "board.kicad_pcb";
+    let board = Arc::new(Mutex::new(board_name.as_bytes().to_vec()));
     let maintenance = Arc::new(AtomicBool::new(false));
     let busy = server.mock(|when, then| {
         let maintenance = maintenance.clone();
@@ -160,7 +132,20 @@ fn run_open_sync(case: &OpenCase, interrupt: bool) {
             .header("if-match", "lock-1");
         then.status(200).header("etag", "lock-1");
     });
-    // This precedes the successful uploads, so failed attempts don't count as saves.
+    // The first project file lands before the rest of the batch hits maintenance.
+    {
+        let board = board.clone();
+        server.mock(|when, then| {
+            when.method(PUT)
+                .path("/sandbox/fs/write")
+                .query_param("path", "/layout/board.kicad_pcb");
+            then.respond_with(move |request| {
+                *board.lock().unwrap() = request.body_ref().to_vec();
+                HttpMockResponse::builder().status(200).body("{}").build()
+            });
+        });
+    }
+    // This precedes the remaining uploads, so failed attempts don't count as saves.
     server.mock(|when, then| {
         let maintenance = maintenance.clone();
         when.method(PUT)
@@ -170,19 +155,43 @@ fn run_open_sync(case: &OpenCase, interrupt: bool) {
         then.status(503);
     });
     let mut downloads = Vec::new();
+    let resumed = Arc::new(AtomicBool::new(false));
+    // A second editor saved the board, added a footprint, and deleted the obsolete sheet.
+    let mut conflicting_board = server.mock(|when, then| {
+        let resumed = resumed.clone();
+        when.method(GET)
+            .path("/sandbox/fs/read")
+            .query_param("path", "/layout/board.kicad_pcb")
+            .is_true(move |_| resumed.load(Ordering::SeqCst));
+        then.status(200).body("new routing");
+    });
+    server.mock(|when, then| {
+        let resumed = resumed.clone();
+        when.method(GET).path("/sandbox/fs/read").query_param("path", "/layout/Parts.pretty")
+            .is_true(move |_| resumed.load(Ordering::SeqCst));
+        then.status(200).json_body(json!({"path":"/layout/Parts.pretty","entries":[{"name":"new.kicad_mod","path":"/layout/Parts.pretty/new.kicad_mod","type":"file","mode":"0644"}]}));
+    });
+    let new_library = server.mock(|when, then| {
+        when.method(POST)
+            .path("/sandbox/exec")
+            .body_includes("mkdir -p -- '/layout/New.pretty'");
+        then.status(201).header("location", "/exec/done");
+    });
     for (dir, names) in DIRECTORIES {
         let path = format!("/layout/{dir}").trim_end_matches('/').to_string();
         server.mock(|when, then| {
             when.method(GET)
                 .path("/sandbox/fs/read")
                 .query_param("path", &path);
-            then.status(200).json_body(
-                json!({"path": path, "entries": names.iter().map(|name| json!({
+            let resumed = resumed.clone();
+            then.respond_with(move |_| {
+                let entries = names.iter().filter(|&&name| name != "obsolete.kicad_sch" || !resumed.load(Ordering::SeqCst)).map(|name| json!({
                 "name": name.trim_end_matches('/'),
                 "path": format!("/layout/{dir}{}", name.trim_end_matches('/')),
                 "type": if name.ends_with('/') { "directory" } else { "file" }, "mode": "0644",
-            })).collect::<Vec<_>>()}),
-            );
+                })).collect::<Vec<_>>();
+                HttpMockResponse::builder().status(200).body(json!({"path": path,"entries": entries}).to_string()).build()
+            });
         });
         for name in names.iter().filter(|name| !name.ends_with('/')) {
             let relative = format!("{dir}{name}");
@@ -190,14 +199,25 @@ fn run_open_sync(case: &OpenCase, interrupt: bool) {
                 when.method(GET)
                     .path("/sandbox/fs/read")
                     .query_param("path", format!("/layout/{relative}"));
-                then.status(200).body(&relative);
+                if relative == board_name {
+                    let board = board.clone();
+                    then.respond_with(move |_| {
+                        HttpMockResponse::builder()
+                            .status(200)
+                            .body(board.lock().unwrap().clone())
+                            .build()
+                    });
+                } else {
+                    then.status(200).body(&relative);
+                }
             });
             downloads.push((relative, download));
         }
     }
-    let uploads: Vec<_> = case
-        .saved
+    let uploads: Vec<_> = SAVED
         .iter()
+        .copied()
+        .filter(|&name| name != board_name)
         .map(|name| {
             server.mock(|when, then| {
                 when.method(PUT)
@@ -209,9 +229,10 @@ fn run_open_sync(case: &OpenCase, interrupt: bool) {
             })
         })
         .collect();
-    let removals: Vec<_> = case
-        .removed
+    // On resume a second editor has already deleted the obsolete sheet.
+    let removals: Vec<_> = REMOVED
         .iter()
+        .filter(|_| !interrupt)
         .map(|name| {
             server.mock(|when, then| {
                 when.method(POST)
@@ -222,12 +243,34 @@ fn run_open_sync(case: &OpenCase, interrupt: bool) {
             })
         })
         .collect();
+    let resurrected_sheet = server.mock(|when, then| {
+        when.method(PUT)
+            .path("/sandbox/fs/write")
+            .query_param("path", "/layout/sheets/obsolete.kicad_sch");
+        then.status(200).json_body(json!({}));
+    });
+    let final_save = server.mock(|when, then| {
+        when.method(PUT)
+            .path("/sandbox/fs/write")
+            .query_param("path", "/layout/last.kicad_sch")
+            .body("saved on close");
+        then.status(200).json_body(json!({}));
+    });
+    let remove_library = server.mock(|when, then| {
+        when.method(POST)
+            .path("/sandbox/exec")
+            .body_includes("rmdir")
+            .body_includes("/layout/Parts.pretty");
+        then.status(201).header("location", "/exec/done");
+    });
     let release = server.mock(|when, then| {
         when.method(POST)
             .path("/sandbox/exec")
             .body_includes("rm -f --")
             .body_includes(LOCK);
-        then.status(201).header("location", "/exec/done");
+        // The board run's release hits a platform outage; its finished session still succeeds.
+        then.status(if interrupt { 201 } else { 503 })
+            .header("location", "/exec/done");
     });
     server.mock(|when, then| {
         when.method(GET).path("/sandbox/exec/done");
@@ -242,10 +285,10 @@ fn run_open_sync(case: &OpenCase, interrupt: bool) {
 
     let mut sandbox = Sandbox::new();
     let root = sandbox.root_path().to_owned();
-    let editor = root.join(if case.editor == "KICAD_EESCHEMA" {
-        "eeschema"
-    } else {
-        "pcbnew"
+    let editor = root.join(match editor_var {
+        "KICAD_EESCHEMA" => "eeschema",
+        "KICAD_MANAGER" => "kicad",
+        _ => "pcbnew",
     });
     write_script(
         &editor,
@@ -257,7 +300,7 @@ printf 'launch\n' >> "$SYNC_TEST_ROOT/launches"
 printf '%s' "$1" > "$SYNC_TEST_ROOT/opened.tmp"
 mv "$SYNC_TEST_ROOT/opened.tmp" "$SYNC_TEST_ROOT/opened"
 for i in $(seq 1 600); do
-    if [ -f "$SYNC_TEST_ROOT/close" ]; then exit 0; fi
+    if [ -f "$SYNC_TEST_ROOT/close" ]; then printf 'saved on close' > "$(dirname "$1")/last.kicad_sch"; exit "${EDITOR_EXIT:-0}"; fi
     if [ -f "$SYNC_TEST_ROOT/interrupt" ] && [ ! -f "$SYNC_TEST_ROOT/interrupted" ]; then
         kill -INT "$PPID"
         touch "$SYNC_TEST_ROOT/interrupted"
@@ -274,12 +317,14 @@ exit 1
     sandbox
         .env("DIODE_API_AUTH", "none")
         .env("NO_PROXY", "127.0.0.1,localhost")
-        .env("RAYON_NUM_THREADS", "4")
+        .env("RAYON_NUM_THREADS", "1")
         .env("PCB_URL_LAUNCHER", "1")
         .env("KICAD_PCBNEW", "/nonexistent/pcbnew")
         .env("KICAD_EESCHEMA", "/nonexistent/eeschema")
-        .env(case.editor, editor.to_string_lossy())
+        .env(editor_var, editor.to_string_lossy())
         .env("SYNC_TEST_ROOT", root.to_string_lossy())
+        // The board editor fails, as an editor the OS refuses to launch does.
+        .env("EDITOR_EXIT", if interrupt { "0" } else { "3" })
         .env(
             "PATH",
             format!("{}:{}", root.display(), std::env::var("PATH").unwrap()),
@@ -287,7 +332,7 @@ exit 1
     let uri = format!(
         "diode://{}/sandboxes/sbx_sync/fs/read?path=/layout/{}",
         server.address(),
-        case.target
+        target
     );
     let command = sandbox
         .run("pcbc", ["open", &uri])
@@ -298,9 +343,9 @@ exit 1
     wait_for("editor launch", || root.join("opened").exists());
     let opened = fs::read_to_string(root.join("opened")).unwrap();
     let local = Path::new(&opened).parent().unwrap();
-    assert_eq!(Path::new(&opened).file_name().unwrap(), case.target);
+    assert_eq!(Path::new(&opened).file_name().unwrap(), target);
     for (name, download) in downloads {
-        if case.downloaded.contains(&name.as_str()) {
+        if DOWNLOADED.contains(&name.as_str()) {
             assert_eq!(fs::read_to_string(local.join(&name)).unwrap(), name);
         } else {
             assert!(!local.join(name).exists());
@@ -309,14 +354,16 @@ exit 1
     }
 
     maintenance.store(interrupt, Ordering::SeqCst);
+    assert!(local.join("Parts.pretty").is_dir());
+    fs::create_dir(local.join("New.pretty")).unwrap();
     // Perform KiCad-style atomic saves while the scripted editor stays open.
-    for name in case.saved {
+    for name in SAVED {
         let path = local.join(name);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path.with_extension("tmp"), format!("edited {name}")).unwrap();
         fs::rename(path.with_extension("tmp"), path).unwrap();
     }
-    for name in case.removed {
+    for name in REMOVED {
         fs::remove_file(local.join(name)).unwrap();
     }
     fs::create_dir_all(local.join("main-backups")).unwrap();
@@ -337,13 +384,35 @@ exit 1
             "sync closed the editor"
         );
         release.assert_calls(0);
-        for name in case.saved {
+        for name in SAVED {
             assert_eq!(
                 fs::read_to_string(local.join(name)).unwrap(),
                 format!("edited {name}")
             );
         }
         maintenance.store(false, Ordering::SeqCst);
+        assert_eq!(*board.lock().unwrap(), b"edited board.kicad_pcb");
+        fs::write(local.join(board_name), board_name).unwrap(); // Undo the upload that landed.
+        // Also undo a removal that the interrupted batch never submitted.
+        for path in REMOVED {
+            fs::write(local.join(path), path).unwrap();
+        }
+        resumed.store(true, Ordering::SeqCst);
+        let conflict = command.run().unwrap();
+        assert!(!conflict.status.success());
+        assert!(
+            String::from_utf8_lossy(&conflict.stderr)
+                .contains("Sync conflict at /layout/board.kicad_pcb")
+        );
+        assert_eq!(
+            fs::read_to_string(local.join("board.kicad_pcb")).unwrap(),
+            board_name
+        );
+        for upload in &uploads {
+            upload.assert_calls(0);
+        }
+        // Explicitly resolve the board conflict; the remote-only footprint remains.
+        conflicting_board.delete();
         child = command.start().unwrap();
     }
     wait_for("live sync and heartbeat", || {
@@ -367,60 +436,60 @@ exit 1
     fs::write(root.join("close"), "").unwrap();
     wait_for("final sync", || child.try_wait().unwrap().is_some());
     let output = child.wait().unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.success(), interrupt, "{stderr}");
+    assert_eq!(
+        stderr.contains("exited with exit status: 3"),
+        !interrupt,
+        "{stderr}"
     );
+    assert_eq!(stderr.contains("Sandbox lock not released"), !interrupt);
     assert_eq!(session_state(local), "complete");
+    final_save.assert_calls(1);
+    resurrected_sheet.assert_calls(0);
+    remove_library.assert_calls(0);
     for mock in uploads.iter().chain(&removals) {
-        assert!(mock.calls() >= 2, "expected live and final sync");
+        mock.assert_calls(1);
     }
-    acquire.assert_calls(1 + usize::from(interrupt));
-    release.assert_calls(1);
-    mint.assert_calls(1 + usize::from(interrupt));
+    let board_after: &[u8] = if interrupt {
+        board_name.as_bytes()
+    } else {
+        b"edited board.kicad_pcb"
+    };
+    assert_eq!(*board.lock().unwrap(), board_after);
+    assert!(new_library.calls() > 0);
+    // An interrupted run adds the refused conflicting resume and the final resume.
+    let sessions = 1 + 2 * usize::from(interrupt);
+    acquire.assert_calls(sessions);
+    release.assert_calls(1 + usize::from(interrupt));
+    mint.assert_calls(sessions);
 }
 
 #[test]
-fn local_open_launches_the_selected_schematic_not_its_companion_project() {
+fn local_open_uses_the_selected_editor_even_with_a_companion_project() {
     let mut sandbox = Sandbox::new();
     let root = sandbox.root_path().to_owned();
-    let target = root.join("selected sheet.kicad_sch");
-    let project = target.with_extension("kicad_pro");
-    fs::write(&target, "schematic").unwrap();
-    fs::write(&project, "{}").unwrap();
-    let editor = root.join("eeschema");
-    write_script(
-        &editor,
-        "#!/bin/sh\n[ \"$#\" -eq 1 ] || exit 1\nprintf '%s' \"$1\" > \"$SYNC_TEST_ROOT/opened\"\n",
-    );
-    sandbox
-        .env("KICAD_EESCHEMA", editor.to_string_lossy())
-        .env("KICAD_PCBNEW", "/nonexistent/pcbnew")
-        .env("SYNC_TEST_ROOT", root.to_string_lossy());
-    sandbox
-        .run("pcbc", ["open", target.to_str().unwrap()])
-        .run()
-        .unwrap();
-    wait_for("local editor", || root.join("opened").exists());
-    assert_eq!(
-        fs::read_to_string(root.join("opened")).unwrap(),
-        target.to_str().unwrap()
-    );
-    for unsupported in [
-        project.to_str().unwrap(),
-        "diode://localhost/sandboxes/test/fs/read?path=/layout/selected.kicad_pro",
+    for (ext, variable) in [
+        ("kicad_pro", "KICAD_MANAGER"),
+        ("kicad_sch", "KICAD_EESCHEMA"),
+        ("kicad_pcb", "KICAD_PCBNEW"),
     ] {
-        let output = sandbox
-            .run("pcbc", ["open", unsupported])
-            .stderr_capture()
-            .unchecked()
+        let target = root.join("Main board").with_extension(ext);
+        let editor = root.join(variable);
+        write_script(
+            &editor,
+            "#!/bin/sh\n[ \"$#\" -eq 1 ] && printf '%s' \"$1\" > \"$0.opened\"\n",
+        );
+        sandbox.env(variable, editor.to_string_lossy());
+        fs::write(&target, "").unwrap();
+        sandbox
+            .run("pcbc", ["open", target.to_str().unwrap()])
             .run()
             .unwrap();
-        assert!(
-            !output.status.success(),
-            ".kicad_pro must not be an open target"
-        );
+        wait_for(variable, || {
+            fs::read_to_string(editor.with_extension("opened"))
+                .is_ok_and(|arg| arg == target.to_str().unwrap())
+        });
     }
 }
 

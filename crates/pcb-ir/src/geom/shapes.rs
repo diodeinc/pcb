@@ -6,8 +6,6 @@
 //! origin; apply an [`Affine2`](crate::geom::Affine2) placement with
 //! [`ContourBuf::transformed`].
 //!
-//! Transformations convert arcs only when required by the placement.
-//!
 //! Constructors return `None` for degenerate dimensions.
 
 use crate::geom::path::{ContourBuf, PathCmd};
@@ -55,7 +53,6 @@ pub fn ellipse(width: f64, height: f64) -> Option<ContourBuf> {
     ]))
 }
 
-/// An axis-aligned centered rectangle.
 pub fn rect(width: f64, height: f64) -> Option<ContourBuf> {
     if width <= 0.0 || height <= 0.0 {
         return None;
@@ -272,7 +269,6 @@ pub fn rounded_hexagon(
     Some(ContourBuf::new(commands))
 }
 
-/// A closed polygon through the given points.
 pub fn closed_polygon(points: Vec<Point>) -> Option<ContourBuf> {
     if points.len() < 3 {
         return None;

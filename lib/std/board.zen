@@ -1,0 +1,450 @@
+load("properties.zen", "Project")
+load("units.zen", "Impedance")
+
+STACKUP_SPECS = {
+    2: (
+        (("FR4-Core", 4.6),),
+        ((0.035, "mixed"), (1.53, "FR4-Core", "core"), (0.035, "mixed")),
+    ),
+    4: (
+        (("FR4-Core", 4.6), ("Prepreg", 4.4)),
+        (
+            (0.035, "mixed"),
+            (0.21040, "Prepreg", "prepreg"),
+            (0.0152, "ground"),
+            (1.065, "FR4-Core", "core"),
+            (0.0152, "power"),
+            (0.21040, "Prepreg", "prepreg"),
+            (0.035, "mixed"),
+        ),
+    ),
+    6: (
+        (("FR4-Core", 4.6), ("2116", 4.16), ("3313", 4.1)),
+        (
+            (0.035, "mixed"),
+            (0.09940, "3313", "prepreg"),
+            (0.0152, "ground"),
+            (0.55, "FR4-Core", "core"),
+            (0.0152, "power"),
+            (0.11640, "2116", "prepreg"),
+            (0.0152, "mixed"),
+            (0.55, "FR4-Core", "core"),
+            (0.0152, "ground"),
+            (0.09940, "3313", "prepreg"),
+            (0.035, "mixed"),
+        ),
+    ),
+    8: (
+        (("FR4-Core", 4.6), ("2116", 4.16), ("1080", 3.91)),
+        (
+            (0.035, "mixed"),
+            (0.1164, "2116", "prepreg"),
+            (0.0152, "ground"),
+            (0.3, "FR4-Core", "core"),
+            (0.0152, "power"),
+            (0.0764, "1080", "prepreg"),
+            (0.0764, "1080", "prepreg"),
+            (0.0152, "mixed"),
+            (0.3, "FR4-Core", "core"),
+            (0.0152, "ground"),
+            (0.0764, "1080", "prepreg"),
+            (0.0764, "1080", "prepreg"),
+            (0.0152, "mixed"),
+            (0.3, "FR4-Core", "core"),
+            (0.0152, "ground"),
+            (0.1164, "2116", "prepreg"),
+            (0.035, "mixed"),
+        ),
+    ),
+    10: (
+        (("FR4-Core", 4.6), ("2116", 4.16)),
+        (
+            (0.035, "mixed"),
+            (0.1194, "2116", "prepreg"),
+            (0.0152, "ground"),
+            (0.2, "FR4-Core", "core"),
+            (0.0152, "power"),
+            (0.1194, "2116", "prepreg"),
+            (0.0152, "mixed"),
+            (0.2, "FR4-Core", "core"),
+            (0.0152, "ground"),
+            (0.1194, "2116", "prepreg"),
+            (0.0152, "mixed"),
+            (0.2, "FR4-Core", "core"),
+            (0.0152, "ground"),
+            (0.1194, "2116", "prepreg"),
+            (0.0152, "power"),
+            (0.2, "FR4-Core", "core"),
+            (0.0152, "ground"),
+            (0.1194, "2116", "prepreg"),
+            (0.035, "mixed"),
+        ),
+    ),
+}
+
+IMPEDANCE_SPECS = {
+    4: (0.2908, 0.2235, 0.127, 0.1867, 0.127, 0.1334, 0.127),
+    6: (0.1461, 0.141, 0.127, 0.1359, 0.1524, 0.127, 0.2286),
+    8: (0.1702, 0.1588, 0.127, 0.1384, 0.127, 0.127, 0.1778),
+    10: (0.175, 0.16, 0.127, 0.14, 0.127, 0.127, 0.18),
+}
+
+
+CopperWeight = enum("0.5oz", "1oz", "2oz")
+CopperFinish = enum("HASL", "HASL Lead-free", "ENIG", "HAL SnPb", "HAL lead-free", "OSP")
+
+_F = field(float | None, None)
+_S = field(str | None, None)
+_I = field(int | None, None)
+_B = field(bool | None, None)
+_L = field(list | None, None)
+_Z = field(Impedance | None, None)
+
+Copper = record(
+    minimum_clearance=_F,
+    minimum_track_width=_F,
+    minimum_connection_width=_F,
+    minimum_annular_width=_F,
+    minimum_via_diameter=_F,
+    copper_to_hole_clearance=_F,
+    copper_to_edge_clearance=_F,
+)
+
+Holes = record(minimum_through_hole=_F, hole_to_hole_clearance=_F)
+Uvias = record(minimum_uvia_diameter=_F, minimum_uvia_hole=_F)
+Silkscreen = record(minimum_item_clearance=_F, minimum_text_height=_F)
+SolderMask = record(clearance=_F, minimum_width=_F, to_copper_clearance=_F)
+Zones = record(minimum_clearance=_F)
+
+Constraints = record(
+    copper=field(Copper | None, None),
+    holes=field(Holes | None, None),
+    uvias=field(Uvias | None, None),
+    silkscreen=field(Silkscreen | None, None),
+    solder_mask=field(SolderMask | None, None),
+    zones=field(Zones | None, None),
+)
+
+ViaDimension = record(diameter=_F, drill=_F)
+PredefinedSizes = record(track_widths=_L, via_dimensions=_L)
+
+NetClass = record(
+    name=_S,
+    clearance=_F,
+    track_width=_F,
+    via_diameter=_F,
+    via_drill=_F,
+    microvia_diameter=_F,
+    microvia_drill=_F,
+    diff_pair_width=_F,
+    diff_pair_gap=_F,
+    diff_pair_via_gap=_F,
+    priority=_I,
+    color=_S,
+    single_ended_impedance=_Z,
+    differential_pair_impedance=_Z,
+)
+
+DesignRules = record(
+    constraints=field(Constraints | None, None),
+    predefined_sizes=field(PredefinedSizes | None, None),
+    netclasses=_L,
+)
+
+Material = record(
+    name=_S,
+    vendor=_S,
+    relative_permittivity=_F,
+    loss_tangent=_F,
+    reference_frequency=_F,
+)
+
+CopperLayer = record(thickness=_F, role=_S)
+DielectricLayer = record(thickness=_F, material=_S, form=_S)
+
+Stackup = record(
+    materials=field(list[Material] | None, None),
+    silk_screen_color=_S,
+    solder_mask_color=_S,
+    thickness=_F,
+    symmetric=_B,
+    layers=field(list[CopperLayer | DielectricLayer] | None, None),
+    copper_finish=_S,
+)
+
+BoardConfig = record(
+    design_rules=field(DesignRules | None, None),
+    stackup=field(Stackup | None, None),
+    num_user_layers=field(int, 4),
+)
+
+_RECORD_TYPES = (
+    BoardConfig,
+    DesignRules,
+    Constraints,
+    PredefinedSizes,
+    Copper,
+    Holes,
+    Uvias,
+    Silkscreen,
+    SolderMask,
+    Zones,
+    ViaDimension,
+    NetClass,
+    Stackup,
+    Material,
+    CopperLayer,
+    DielectricLayer,
+)
+
+
+def deep_merge(base, override):
+    """Deep merge two records, with override values taking precedence."""
+    if override == None:
+        return base
+    if type(base) == "list":
+        return override if type(override) == "list" else base
+    if type(base) == "record" and type(override) == "record":
+        for ctor in _RECORD_TYPES:
+            if isinstance(base, ctor):
+                merged = {}
+                for f in set(dir(base) + dir(override)):
+                    if not f.startswith("_"):
+                        old = getattr(base, f, None)
+                        new = getattr(override, f, None)
+                        merged[f] = new if new != None and type(old) == "list" else deep_merge(old, new)
+                return ctor(**merged)
+        fail("Unknown board configuration record: " + str(base))
+    return override
+
+
+def merge_configs(*configs: BoardConfig) -> BoardConfig:
+    """Merge multiple BoardConfig objects, with later configs taking precedence."""
+    if not configs:
+        return BoardConfig()
+    result = configs[0]
+    for config in configs[1:]:
+        result = deep_merge(result, config)
+    return result
+
+
+def merge_predefined_sizes(
+    base: PredefinedSizes,
+    track_widths: list | None,
+    via_dimensions: list | None,
+) -> PredefinedSizes:
+    """Merge and deduplicate predefined sizes."""
+    vias = {}
+    for via in (base.via_dimensions or []) + (via_dimensions or []):
+        dimension = ViaDimension(**via) if type(via) == "dict" else via
+        vias[(dimension.diameter, dimension.drill)] = dimension
+    return PredefinedSizes(
+        track_widths=sorted(set((base.track_widths or []) + (track_widths or []))),
+        via_dimensions=[vias[key] for key in sorted(vias)],
+    )
+
+
+def default_material(name: str, er: float) -> Material:
+    return Material(name=name, relative_permittivity=er, loss_tangent=0.025)
+
+
+def default_netclass(two_oz: bool = False) -> NetClass:
+    return NetClass(
+        name="Default",
+        clearance=0.2 if two_oz else 0.16,
+        track_width=0.16,
+        via_diameter=0.6 if two_oz else 0.45,
+        via_drill=0.3 if two_oz else 0.2,
+        diff_pair_width=0.2,
+        diff_pair_gap=0.2,
+    )
+
+
+def default_stackup(layers: int, oz: str = "1oz") -> Stackup | None:
+    if layers not in STACKUP_SPECS:
+        return None
+    mats_spec, layer_specs = STACKUP_SPECS[layers]
+    materials = [default_material(m[0], m[1]) for m in mats_spec]
+    outer = 0.07 if (layers == 4 and oz == "2oz") else 0.035
+    n = len(layer_specs)
+    layer_list = [
+        CopperLayer(thickness=outer if (i == 0 or i == n - 1) else s[0], role=s[1])
+        if len(s) == 2
+        else DielectricLayer(thickness=s[0], material=s[1], form=s[2])
+        for i, s in enumerate(layer_specs)
+    ]
+    return Stackup(
+        materials=materials,
+        thickness=1.6,
+        symmetric=True,
+        copper_finish="ENIG",
+        silk_screen_color="White",
+        solder_mask_color="Black",
+        layers=layer_list,
+    )
+
+
+def default_netclasses(layers: int, oz: str = "1oz") -> list[NetClass] | None:
+    if layers not in STACKUP_SPECS:
+        return None
+    four_layer_two_oz = layers == 4 and oz == "2oz"
+    if layers not in IMPEDANCE_SPECS or four_layer_two_oz:
+        return [default_netclass(four_layer_two_oz)]
+    w50, w85, g85, w90, g90, w100, g100 = IMPEDANCE_SPECS[layers]
+    return [
+        default_netclass(False),
+        NetClass(
+            name="50Ohm SE", clearance=0.2, track_width=w50, color="#0000C2FF", single_ended_impedance=Impedance(50)
+        ),
+        NetClass(
+            name="85Ohm Diff",
+            clearance=0.2,
+            track_width=w85,
+            diff_pair_width=w85,
+            diff_pair_gap=g85,
+            color="#C200C2FF",
+            differential_pair_impedance=Impedance(85),
+        ),
+        NetClass(
+            name="90Ohm Diff",
+            clearance=0.2,
+            track_width=w90,
+            diff_pair_width=w90,
+            diff_pair_gap=g90,
+            color="#00C200FF",
+            differential_pair_impedance=Impedance(90),
+        ),
+        NetClass(
+            name="100Ohm Diff",
+            clearance=0.2,
+            track_width=w100,
+            diff_pair_width=w100,
+            diff_pair_gap=g100,
+            color="#C2C200FF",
+            differential_pair_impedance=Impedance(100),
+        ),
+    ]
+
+
+def default_constraints(two_oz: bool = False) -> Constraints:
+    return Constraints(
+        copper=Copper(
+            minimum_clearance=0.2 if two_oz else 0.09,
+            minimum_track_width=0.16 if two_oz else 0.09,
+            minimum_via_diameter=0.25,
+            copper_to_hole_clearance=0.2,
+            copper_to_edge_clearance=0.4,
+        ),
+        holes=Holes(minimum_through_hole=0.15, hole_to_hole_clearance=0.3),
+        uvias=Uvias(minimum_uvia_diameter=0.15, minimum_uvia_hole=0.1),
+        silkscreen=Silkscreen(minimum_item_clearance=0.1, minimum_text_height=0.6),
+        solder_mask=SolderMask(clearance=0.0, minimum_width=0.0, to_copper_clearance=0.0),
+        zones=Zones(minimum_clearance=0.2 if two_oz else 0.15),
+    )
+
+
+def default_predefined_sizes(two_oz: bool = False) -> PredefinedSizes:
+    return PredefinedSizes(
+        track_widths=[0.16, 0.3, 0.6, 1.0, 2.1] if two_oz else [0.127, 0.16, 0.2, 0.4, 0.8],
+        via_dimensions=[
+            ViaDimension(diameter=0.25, drill=0.15),
+            ViaDimension(diameter=0.4, drill=0.2),
+            ViaDimension(diameter=0.45, drill=0.2),
+            ViaDimension(diameter=0.5, drill=0.3),
+            ViaDimension(diameter=0.6, drill=0.3),
+        ],
+    )
+
+
+def DefaultBoardConfig(
+    layers: int,
+    outer_copper_weight: CopperWeight = CopperWeight("1oz"),
+    copper_finish: CopperFinish = CopperFinish("ENIG"),
+    track_widths: list | None = None,
+    via_dimensions: list | None = None,
+    solder_mask_color: str | None = None,
+) -> BoardConfig | None:
+    """Provide a default board configuration for the given layers and outer copper weight."""
+    oz = outer_copper_weight.value
+    if oz not in ("1oz", "2oz"):
+        return None
+    stackup = default_stackup(layers, oz)
+    netclasses = default_netclasses(layers, oz)
+    if stackup == None or netclasses == None:
+        return None
+    two_oz = oz == "2oz"
+    return BoardConfig(
+        stackup=deep_merge(
+            stackup,
+            Stackup(
+                solder_mask_color=solder_mask_color,
+                copper_finish=copper_finish.value,
+            ),
+        ),
+        design_rules=DesignRules(
+            constraints=default_constraints(two_oz),
+            netclasses=netclasses,
+            predefined_sizes=merge_predefined_sizes(
+                default_predefined_sizes(two_oz),
+                track_widths,
+                via_dimensions,
+            ),
+        ),
+    )
+
+
+def Board(
+    name: str,
+    path: str | None = None,
+    config: BoardConfig | None = None,
+    layers: int | None = None,
+    outer_copper_weight: str | CopperWeight = "1oz",
+    copper_finish: str | CopperFinish = "ENIG",
+    solder_mask_color: str | None = None,
+    track_widths: list | None = None,
+    via_dimensions: list | None = None,
+    default: bool = False,
+    modifiers: list | None = None,
+    schematic: bool = False,
+    *,
+    layout_path: str | None = None,
+):
+    """Define a PCB board with an optional board configuration."""
+    if path != None and layout_path != None:
+        fail("Board() accepts either path or layout_path, not both")
+    if path == None:
+        path = layout_path
+    if not path:
+        fail("Board() requires a non-empty path (or the legacy layout_path alias)")
+
+    if isinstance(outer_copper_weight, str):
+        outer_copper_weight = CopperWeight(outer_copper_weight)
+    if isinstance(copper_finish, str):
+        copper_finish = CopperFinish(copper_finish)
+
+    if layers != None:
+        default_config = DefaultBoardConfig(
+            layers=layers,
+            outer_copper_weight=outer_copper_weight,
+            copper_finish=copper_finish,
+            track_widths=track_widths,
+            via_dimensions=via_dimensions,
+            solder_mask_color=solder_mask_color,
+        )
+        if default_config == None and config == None:
+            error("Unsupported board config for layers: " + str(layers))
+        config = deep_merge(default_config, config)
+
+    if config != None:
+        builtin.add_board_config(
+            name=name,
+            default=default,
+            config=config,
+        )
+
+    Project(
+        name=name,
+        path=path,
+        modifiers=modifiers,
+        schematic=schematic,
+    )

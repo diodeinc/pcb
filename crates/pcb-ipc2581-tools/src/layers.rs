@@ -6,7 +6,7 @@ use pcb_ir::dialects::ipc::{
     resolve_two_sided_surface_layers,
 };
 
-pub use pcb_ir::import::ipc2581::{is_copper, layer_role, side_for_layer as ir_side};
+pub use pcb_ir::dialects::ipc::{is_copper, layer_role, side_for_layer as ir_side};
 
 /// Canonical copper-layer identities and sides for per-layer geometry work.
 pub fn copper_layers(ecad: &Ecad) -> Vec<BoardArrayCopperLayer> {

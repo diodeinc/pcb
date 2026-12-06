@@ -129,13 +129,14 @@ pub fn parse_kicad_sch_page(file_name: Option<&str>, content: &str) -> Result<Sc
         20230121..20250114 => bail!(
             "KiCad schematic version {version} is older than KiCad 9; upgrade it with `kicad-cli sch upgrade <file>` or save it in KiCad 9 or newer"
         ),
+        _ if version > KICAD_SCH_VERSION => bail!(
+            "KiCad schematic version {version} is newer than KiCad 10, as saved by a KiCad nightly; expected KiCad 9 version 20250114 or KiCad 10 version {KICAD_SCH_VERSION}"
+        ),
         _ => bail!(
             "unsupported KiCad schematic version {version}; expected KiCad 9 version 20250114 or KiCad 10 version {KICAD_SCH_VERSION}"
         ),
     }
     make_ids_unique(&mut root);
-    // Normalization rewrites descendants only; the root is still the checked list.
-    let root = SexprList::from_sexpr(&root).expect("kicad_sch root is a list");
     parse_kicad_sch_root(file_name, root)
 }
 
@@ -165,7 +166,14 @@ fn make_ids_unique(root: &mut Sexpr) -> Vec<(Span, String)> {
         let SexprKind::List(items) = &mut node.kind else {
             return;
         };
-        if list_tag(items) == Some("uuid") {
+        let tag = list_tag(items);
+        if matches!(
+            tag,
+            Some("lib_symbols" | "pts" | "effects" | "stroke" | "fill" | "property")
+        ) {
+            return;
+        }
+        if tag == Some("uuid") {
             if let Some(value) = items.get_mut(1)
                 && let Some(original) = value
                     .as_atom()
@@ -239,28 +247,36 @@ fn normalize_kicad_9(node: &mut Sexpr, parent: &str) {
 }
 
 /// Parse a `kicad_sch` root list whose tag the caller has checked.
-fn parse_kicad_sch_root(file_name: Option<&str>, root: SexprList<'_>) -> Result<SchPage> {
+fn parse_kicad_sch_root(file_name: Option<&str>, root: Sexpr) -> Result<SchPage> {
     let mut page_id = None;
     let mut paper = Paper::default();
     let mut items = Vec::new();
     let mut library = SymbolLibrary::default();
 
-    for child in root.children_from(1) {
-        let Some(list) = SexprList::from_sexpr(child) else {
-            items.push(SchItem::Unsupported(child.clone()));
+    let SexprKind::List(root_items) = root.kind else {
+        bail!("expected kicad_sch root list");
+    };
+    for child in root_items.into_iter().skip(1) {
+        let tag = match &child.kind {
+            SexprKind::List(list) => list_tag(list),
+            _ => None,
+        };
+        if tag == Some("lib_symbols") {
+            library = parse_lib_symbols_owned(child)?;
+            continue;
+        }
+        let Some(list) = SexprList::from_sexpr(&child) else {
+            items.push(SchItem::Unsupported(child));
             continue;
         };
 
-        match list.tag() {
+        match tag {
             Some("version") | Some("generator") | Some("generator_version") => {}
             Some("uuid") => {
                 page_id = list.string(1);
             }
             Some("paper") => {
                 paper = parse_paper(list)?;
-            }
-            Some("lib_symbols") => {
-                library = parse_lib_symbols(list)?;
             }
             Some("symbol") => {
                 items.push(SchItem::Symbol(parse_symbol(list)?));
@@ -287,7 +303,7 @@ fn parse_kicad_sch_root(file_name: Option<&str>, root: SexprList<'_>) -> Result<
             Some("rectangle" | "polyline" | "circle" | "arc" | "text" | "text_box") => {
                 items.push(SchItem::Graphic(parse_graphic(list)?));
             }
-            _ => items.push(SchItem::Unsupported(child.clone())),
+            _ => items.push(SchItem::Unsupported(child)),
         }
     }
 
@@ -400,27 +416,28 @@ fn item_save_rank(item: &SchItem) -> u8 {
     }
 }
 
-fn parse_lib_symbols(items: SexprList<'_>) -> Result<SymbolLibrary> {
+fn parse_lib_symbols_owned(node: Sexpr) -> Result<SymbolLibrary> {
     let mut definitions = BTreeMap::new();
     let mut unsupported = Vec::new();
 
-    for child in items.children_from(1) {
-        let Some(list) = SexprList::from_sexpr(child) else {
-            unsupported.push(child.clone());
-            continue;
+    let SexprKind::List(children) = node.kind else {
+        return Ok(SymbolLibrary::default());
+    };
+    for mut child in children.into_iter().skip(1) {
+        let lib_id = match SexprList::from_sexpr(&child) {
+            Some(list) if list.tag() == Some("symbol") => list.string(1),
+            _ => {
+                unsupported.push(child);
+                continue;
+            }
         };
-
-        if list.tag() != Some("symbol") {
-            unsupported.push(child.clone());
-            continue;
-        }
-
-        let definition = symbol_definition_from_symbol_items(child, list)
-            .context("lib_symbols contains a symbol without a library id")?;
-        if definitions
-            .insert(definition.lib_id.clone(), definition)
-            .is_some()
-        {
+        let lib_id = lib_id.context("lib_symbols contains a symbol without a library id")?;
+        normalize_internal_metadata_properties(&mut child);
+        let definition = SymbolDefinition {
+            lib_id: lib_id.clone(),
+            sexpr: Arc::new(child),
+        };
+        if definitions.insert(lib_id, definition).is_some() {
             bail!("lib_symbols contains duplicate symbol definition");
         }
     }
@@ -2498,8 +2515,12 @@ mod tests {
     fn duplicate_ids_increment_like_kicad() {
         let symbol = &SAMPLE
             [SAMPLE.find("  (symbol\n").unwrap()..SAMPLE.find("  (sheet_instances").unwrap()];
+        let rect = concat!(
+            "  (rectangle (start 0 0) (end 10 10) (stroke (width 0) (type default)) ",
+            "(fill (type none)) (uuid \"2a9674a1-79f5-440b-979f-7638894d2fb0\"))\n"
+        );
         let source = SAMPLE
-            .replacen(symbol, &format!("{symbol}{symbol}"), 1)
+            .replacen(symbol, &format!("{symbol}{symbol}{rect}{rect}"), 1)
             .replace("sym-1", "2a9674a1-79f5-440b-979f-7638894d2fa2")
             .replace("wire-1", "2a9674a1-79f5-440b-979f-7638894d2fa3");
         let ids = |source: &str| {
@@ -2526,6 +2547,21 @@ mod tests {
         ));
 
         let mut page = parse_kicad_sch_page(None, &source).unwrap();
+        let rect_ids: Vec<_> = page
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                SchItem::Graphic(g) => Some(g.id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            rect_ids,
+            [
+                "2a9674a1-79f5-440b-979f-7638894d2fb0",
+                "2a9674a1-79f5-440b-979f-7638894d2fb1",
+            ]
+        );
         assert_eq!(crate::patch_page_source(&source, &page).unwrap(), None);
         page.items.retain(|item| !matches!(item, SchItem::Wire(_)));
         let patched = crate::patch_page_source(&source, &page).unwrap().unwrap();
@@ -2537,7 +2573,11 @@ mod tests {
         for (version, expected) in [
             ("20211123", "open and save the project in KiCad 9"),
             ("20231120", "kicad-cli sch upgrade"),
-            ("20270101", "expected KiCad 9"),
+            (
+                "20260101",
+                "unsupported KiCad schematic version 20260101; expected KiCad 9",
+            ),
+            ("20270101", "20270101 is newer than KiCad 10"),
         ] {
             let error =
                 SchDocument::from_kicad_sch(&SAMPLE.replace("20260306", version)).unwrap_err();

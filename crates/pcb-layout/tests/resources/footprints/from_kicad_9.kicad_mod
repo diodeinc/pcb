@@ -1,0 +1,122 @@
+(footprint "from_kicad_9"
+	(version 20241229)
+	(generator "kicad-footprint-generator")
+	(layer "F.Cu")
+	(descr "What KiCad 10 writes differently from KiCad 9, or corrects when it loads a file")
+	(tags "")
+	(property "Reference" "REF**"
+		(at 0 -3.1999999999999997 0)
+		(layer "F.SilkS")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(property "Value" "from_kicad_9"
+		(at 0 3.2 0)
+		(layer "F.Fab")
+		(effects
+			(font
+				(size 1 1)
+				(thickness 0.15)
+			)
+		)
+	)
+	(solder_paste_ratio -0.05)
+	(attr smd)
+	(fp_rect
+		(start -2.5200000000000005 -2.25)
+		(end 2.52 2.250)
+		(stroke
+			(width 0.05)
+			(type solid)
+		)
+		(fill no)
+		(layer "F.CrtYd")
+	)
+	(fp_poly
+		(pts
+			(xy -1.1850000000000003 -1.72) (xy -0.5 -1.72) (xy -0.8425 -1.2499999999999998)
+		)
+		(stroke
+			(width 0.12)
+			(type solid)
+		)
+		(fill yes)
+		(layer "F.SilkS")
+	)
+	(fp_text user "${REFERENCE}"
+		(at 0 0 -90)
+		(layer "F.Fab")
+		(effects
+			(font
+				(size 0.5 0.5)
+				(thickness 0.08)
+			)
+		)
+	)
+	(pad "" np_thru_hole circle
+		(at 0 1.5)
+		(size 0.8 0.8)
+		(drill 0.8)
+		(layers "F&B.Cu" "*.Mask")
+		(remove_unused_layers no)
+	)
+	(pad "1" smd roundrect
+		(at -1.5 0)
+		(size 1 1.5)
+		(roundrect_rratio 0.2173913043)
+		(layers "F.Cu" "F.Mask" "F.Paste")
+	)
+	(pad "2" smd custom
+		(at 1.5 0)
+		(size 0.5 0.5)
+		(layers "F.Cu" "F.Mask")
+		(options
+			(clearance outline)
+			(anchor circle)
+		)
+		(primitives
+			(gr_circle
+				(center 0 0)
+				(end 0.6 0)
+				(width 0.1)
+			)
+			(gr_poly
+				(pts
+					(xy -0.5 -0.5) (xy 0.5 -0.5) (xy 0 0.5)
+				)
+				(width 0.05)
+				(fill yes)
+			)
+			(gr_line
+				(start -0.6 0)
+				(end 0.6 0)
+				(width 0.1)
+			)
+		)
+	)
+	(embedded_fonts no)
+	(model "kicad-embed://part.step"
+		(offset
+			(xyz 0 0 0.10)
+		)
+		(scale
+			(xyz 1 1 1)
+		)
+		(rotate
+			(xyz 0 0 0)
+		)
+	)
+	(embedded_files
+		(file
+			(name "part.step")
+			(type model)
+			(data |KLUv/SQ+hQEAZAJJU08tMTAzMDMtMjE7CkhFQURFUjsKRU5EU0VDOwpEQVRBRU5ELQIAU0migOcTvJ1J5A==|
+			)
+			(checksum "26bc00aab228090c3200c04badb0b00620df848f2fef515cd61dff8a07e85a7c")
+		)
+	)
+)

@@ -3,8 +3,12 @@
 This module converts a KiCad project or standalone schematic into a Zener board repository.
 
 ```bash
-pcb import <design.kicad_sch|project.kicad_pro> <output-directory>
+pcb import <design.kicad_sch|project.kicad_pro|project-directory> <output-directory>
 ```
+
+A directory input imports the one `.kicad_pro` under it; hidden, `__MACOSX`, and
+`*-backups` directories, and `._*` and `_autosave-*` files, are skipped. Zero or
+several projects fail with the candidates listed.
 
 ## Pipeline
 
@@ -22,6 +26,9 @@ pcb import <design.kicad_sch|project.kicad_pro> <output-directory>
 
 KiCad CLI validation and netlist export run on temporary source copies.
 Source ERC, DRC, and schematic/PCB parity findings are reported, not import blockers.
+`--skip-drc` skips DRC and parity, which can take long on large boards; the report
+records `drc_skipped`. Sources newer than KiCad 10 (schematic 20260306, board 20260206),
+as saved by KiCad nightlies, are rejected during discovery, before KiCad runs.
 Connectivity follows the schematic even when the PCB is out of sync; import retains
 the existing PCB placement and routing. Individual parity findings go in the diagnostics
 JSON; the extraction report records their count.
@@ -32,10 +39,17 @@ A new output directory receives a Git repository, README, manifest, and
 standard-library setup. Import refuses an existing board repository unless
 `--force` is supplied. That flag removes generated board, module, component,
 report, and archive files before regeneration, and replaces project layout output.
+An existing repository keeps its board: import writes the `[board] path` of its
+`pcb.toml`, or without one the repository's only root `.zen`, which must be a
+`.zen` file at the repository root. A new repository's board is `<board>.zen`.
+A failed import restores the output directory: a directory it created is removed, and an
+existing one gets its previous contents back, apart from `.git` and the `.pcb` cache.
 
 As in KiCad, a `.kicad_sch` belongs to the same-name `.kicad_pro` beside it, and a
 project's board is its same-name `.kicad_pcb`, so `<board>.kicad_sch` and
 `<board>.kicad_pro` import the same design. Both are optional.
+A project with a board but no schematic, including one whose `.kicad_pro` names a
+missing top-level sheet, is rejected during discovery: import needs the schematic.
 
 For a board named `<board>`, an import without a source board produces:
 
@@ -170,8 +184,15 @@ local geometry, converting back-side geometry and layers, and making zones and p
   Instances share a generated part only when these display properties also agree.
   Differing display properties across units of one component are rejected explicitly;
   generated components do not yet represent per-unit display overrides.
+- Generated `.kicad_sym` files take sourcing, designator prefix, and BOM membership
+  from the placed instances, not the library defaults: the source MPN and manufacturer
+  fields become `Manufacturer_Part_Number` and `Manufacturer_Name`, `Reference` is the
+  instance prefix (`C` for `C135`, so layout sync keeps `C135`), and `in_bom` follows
+  the instances' `in_bom`.
 - Wires, graphics, sheet relationships, native no-connects, and symbol geometry
   remain native; symbols are not substituted and no `pcb:sch` comments are written.
+- Power symbols (library `(power)` or `power:` symbols) never become components,
+  even when their reference lacks the usual `#`, as with a PWR_FLAG named `FLG1`.
 - Off-board symbols without a `Path` (artwork, excluded test points or alternate
   parts) remain native documentation, outside KiCad's PCB netlist. Their pins still
   join wiring as in KiCad's connection graph but contribute no component terminals.
@@ -181,9 +202,25 @@ local geometry, converting back-side geometry and layers, and making zones and p
   definitions generate distinct parts even when their library IDs match.
 
 The shared engine interprets native bus connectivity without reconstructing the
-buses. Unsupported constructs, such as managed components on reused sheet files,
-fail explicitly rather than silently reconstructing a different circuit. KiCad 9
-and 10 documents use the same parser/normalization as the persistent editor.
+buses. Unsupported constructs fail explicitly rather than silently reconstructing
+a different circuit. KiCad 9 and 10 documents use the same parser/normalization as
+the persistent editor.
+
+## Reused sheet files
+
+KiCad can place one sheet file several times, as for repeated channels. The instances
+share one module, `modules/<file stem>/`, generated from the instance whose name sorts
+first. Its components and nets take that instance's names; nets prefer the sheet's
+hierarchical label. Each instantiation passes `refdes`, mapping those component names to
+its own reference designators, and a nested dict per nested sheet; matching names are
+omitted. An instance whose parts, flags, or connectivity differ from the first gets its
+own module with a warning.
+
+The persistent schematic, like `pcb apply schematic` for repeated modules, keeps one page
+per instance. Binding therefore gives every further instance a copy of the sheet file,
+`<stem>_2.kicad_sch` and so on, with a new page UUID; each file keeps only its own
+instance's annotations. The source archive keeps the original single file. Reimporting
+from the generated project sees separate files and generates separate modules.
 
 ## Verification
 

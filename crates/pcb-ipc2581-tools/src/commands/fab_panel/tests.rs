@@ -7,11 +7,11 @@ use crate::copper_balance::CopperBalanceMode;
 use crate::manufacturing::{
     ManufacturingExportOptions, ManufacturingPackage, build_manufacturing_package,
 };
-use pcb_ir::import::ipc2581::ImportedDesign;
+use pcb_ir::dialects::ipc::Design;
 
 use super::*;
 
-fn design(ipc: &Ipc2581) -> ImportedDesign {
+fn design(ipc: &Ipc2581) -> Design {
     pcb_ir::import::ipc2581::import_design(ipc, Resolution::default()).unwrap()
 }
 
@@ -36,7 +36,7 @@ fn create_fab_panel_xml(source_xml: &[String], occurrences: &[usize]) -> Result<
 }
 
 /// Where each assembly panel landed on the fabrication panel.
-fn placed_panels(layout: &pcb_ir::import::ipc2581::GeometryDocument) -> Vec<BBox> {
+fn placed_panels(layout: &pcb_ir::dialects::ipc::Document) -> Vec<BBox> {
     let steps = &layout.layout.steps;
     let instances = layout.layout.instances.iter().filter(|instance| {
         instance.parent_instance.is_none()
@@ -266,7 +266,7 @@ fn assembly_panel_with_non_manufacturing_data() -> String {
 }
 
 #[test]
-fn exports_separate_nominal_panel_outlines_and_board_cutouts() {
+fn exports_one_profile_and_a_drawing_of_the_assembly_panels() {
     let resolution = Resolution::default();
 
     let sources = vec![
@@ -278,9 +278,13 @@ fn exports_separate_nominal_panel_outlines_and_board_cutouts() {
     Ipc2581::validate(&generated).unwrap();
     let parsed = Ipc2581::parse(&generated).unwrap();
     let layout = geometry::extract_layout(&parsed).unwrap();
-    let profile =
-        geometry::board_array_fabrication_profile(&design(&parsed), &layout, &[], resolution)
-            .unwrap();
+    let profile = pcb_ir::dialects::ipc::board_array_fabrication_profile(
+        &design(&parsed),
+        &layout,
+        &[],
+        resolution,
+    )
+    .unwrap();
     let placed_panels = placed_panels(&layout);
 
     assert_eq!(
@@ -321,21 +325,26 @@ fn exports_separate_nominal_panel_outlines_and_board_cutouts() {
         contour_bbox(profile.array_outlines.iter().flatten()).expand(profile_stroke_radius);
     let expected_assembly_bbox = contour_bbox(profile.assembly_panel_outlines.iter().flatten())
         .expand(profile_stroke_radius);
-    let expected_cutout_bbox =
-        contour_bbox(profile.material_removal.iter()).expand(profile_stroke_radius);
     let package = manufacturing_package(&parsed, ArtworkScope::ArrayFlattened).unwrap();
-    for (filename, expected_bbox) in [
-        ("Fab_Panel_Outline.gm1", expected_fab_bbox),
-        ("Assembly_Panel_Outlines.gm1", expected_assembly_bbox),
-        ("Board_Cutouts.gm1", expected_cutout_bbox),
+    // One profile, the stock edge with the cutouts as its openings; the
+    // assembly panels' outlines are a drawing of the arrays routed out of it.
+    for (filename, expected_bbox, expected) in [
+        (
+            "Fab_Panel_Outline.gm1",
+            expected_fab_bbox,
+            [
+                "%TF.FileFunction,Profile,NP*%",
+                "%TA.AperFunction,Profile*%",
+            ],
+        ),
+        (
+            "Assembly_Panel_Outlines.gm1",
+            expected_assembly_bbox,
+            ["%TF.FileFunction,ArrayDrawing*%", "%ADD10C,0.05*%"],
+        ),
     ] {
         let file = gerber(&package, filename).unwrap_or_else(|| panic!("missing {filename}"));
-        for expected in [
-            "%TF.FileFunction,Profile,NP*%",
-            "%TF.Part,FabricationPanel*%",
-            "%TA.AperFunction,Profile*%",
-            "%ADD10C,0.05*%",
-        ] {
+        for expected in expected.into_iter().chain(["%TF.Part,FabricationPanel*%"]) {
             assert!(file.contains(expected), "{filename} lacks {expected}");
         }
         assert!(!file.contains("C,1*%"));
@@ -345,13 +354,23 @@ fn exports_separate_nominal_panel_outlines_and_board_cutouts() {
         assert_bbox_close(artwork.layers[0].bbox, expected_bbox);
         assert!(!parsed_gerber.objects().is_empty());
     }
+    let outline = gerber(&package, "Fab_Panel_Outline.gm1").unwrap();
+    let cutouts = profile.material_removal.len();
+    let parsed_outline = gerberx2::GerberX2::parse(outline).unwrap();
+    let outline_artwork =
+        gerberx2::geometry::extract_document(&parsed_outline, resolution.accuracy).unwrap();
+    let closed = pcb_ir::dialects::artwork::closed_outlines(&outline_artwork, 0, 1e-3);
+    assert_eq!(closed.len(), 1 + cutouts, "the stock edge and every cutout");
+    let assembly = gerber(&package, "Assembly_Panel_Outlines.gm1").unwrap();
+    assert!(!assembly.contains("AperFunction,Profile"));
+    assert!(gerber(&package, "Board_Cutouts.gm1").is_none());
     assert_eq!(
         package
             .files
             .iter()
-            .filter(|file| file.contents.contains("%TF.FileFunction,Profile,NP*%"))
+            .filter(|file| file.contents.contains("%TF.FileFunction,Profile"))
             .count(),
-        3
+        1
     );
     assert!(gerber(&package, "Fab_Panel_Profile.gm1").is_none());
     assert!(gerber(&package, "Board_Array_Profile.gm1").is_none());
@@ -822,19 +841,18 @@ fn balances_gutters_at_the_assembly_panel_density_and_leaves_margins_bare() {
         layer.target_density,
         layer.achieved_density
     );
-    assert!(
+    assert_eq!(
         creation
             .xml
             .matches(r#"<LayerFeature layerRef="TOP">"#)
-            .count()
-            > 4,
-        "both sources, the plane, radius classes, and boundary web should carry TOP copper"
+            .count(),
+        3,
+        "both sources and the positive honeycomb web should carry TOP copper"
     );
-    for kind in ["plane", "full_void", "boundary_web"] {
-        assert!(creation.xml.contains(&format!(
-            r#"<NonstandardAttribute name="diode.copper_balance" type="STRING" value="{kind}"/>"#
-        )));
-    }
+    assert!(creation.xml.contains(
+        r#"<NonstandardAttribute name="diode.copper_balance" type="STRING" value="web"/>"#
+    ));
+    assert!(!creation.xml.contains(r#"<Set polarity="NEGATIVE">"#));
 
     Ipc2581::validate(&creation.xml).unwrap();
     let parsed = Ipc2581::parse(&creation.xml).unwrap();
@@ -845,9 +863,13 @@ fn balances_gutters_at_the_assembly_panel_density_and_leaves_margins_bare() {
         (placed.width() - 40.0).abs() < 1e-6 && (placed.height() - 90.0).abs() < 1e-6
     }));
 
-    let profile =
-        geometry::board_array_fabrication_profile(&design(&parsed), &layout, &[], resolution)
-            .unwrap();
+    let profile = pcb_ir::dialects::ipc::board_array_fabrication_profile(
+        &design(&parsed),
+        &layout,
+        &[],
+        resolution,
+    )
+    .unwrap();
     let panel_contours = profile
         .assembly_panel_outlines
         .iter()

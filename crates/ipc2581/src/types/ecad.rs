@@ -91,6 +91,7 @@ pub struct Stackup {
     pub name: Symbol,
     pub overall_thickness: Option<f64>,
     pub where_measured: Option<WhereMeasured>,
+    pub status: Option<StackupStatus>,
     /// Millimeters, or percent of the thickness when `tol_percent`.
     pub tol_plus: Option<f64>,
     pub tol_minus: Option<f64>,
@@ -119,6 +120,7 @@ pub struct StackupLayer {
 pub struct Step {
     pub name: Symbol,
     pub step_type: Option<StepType>,
+    pub nonstandard_attributes: Vec<NonstandardAttribute>,
     pub datum: Option<Datum>,
     pub profile: Option<Profile>,
     pub step_repeats: Vec<StepRepeat>,
@@ -854,6 +856,14 @@ ipc_enum! {
     pub enum Polarity("polarity") {
         Positive = "POSITIVE",
         Negative = "NEGATIVE",
+    }
+}
+
+ipc_enum! {
+    pub enum StackupStatus("stackupStatus") {
+        Specified = "SPECIFIED",
+        Proposed = "PROPOSED",
+        Approved = "APPROVED",
     }
 }
 

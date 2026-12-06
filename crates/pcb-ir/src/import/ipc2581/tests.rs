@@ -314,7 +314,6 @@ fn step_fiducials_are_placed_filled_circles_or_an_error() {
         ]
     );
 
-    // Each case is the fiducial's Xform and shape, and the error it gives.
     for (xform, shape, expected) in [
         (
             "",
@@ -416,6 +415,50 @@ fn nc_refuses_a_square_hole_instead_of_drilling_it_round() {
 }
 
 #[test]
+fn a_set_declares_its_unplated_holes_mouse_bites() {
+    let holes = |value: Option<&str>, plating: &str| {
+        let attribute = value.map_or(String::new(), |value| {
+            format!(
+                r#"<NonstandardAttribute name="{ARRAY_SEPARATION_ATTRIBUTE_NAME}" type="STRING" value="{value}"/>"#
+            )
+        });
+        let ipc = shape_fixture(
+            "",
+            &format!(
+                r#"{attribute}<Hole name="H" diameter="0.381" platingStatus="{plating}" plusTol="0" minusTol="0" x="3" y="4"/>"#
+            ),
+        );
+        extract_layer_for_view(&ipc, "DRILL", ArtworkScope::Board, Resolution::default())
+            .map(|doc| doc.features[0].clone())
+            .map_err(|error| error.to_string())
+    };
+
+    let undeclared = holes(None, "NONPLATED").unwrap();
+    assert_eq!(undeclared.intent.role, FeatureRole::Hole);
+    assert!(!undeclared.is_mouse_bite());
+
+    // The declaration changes what the hole is for, not how it is made.
+    let declared = holes(Some("mouse_bite"), "NONPLATED").unwrap();
+    assert!(declared.is_mouse_bite());
+    assert_eq!(
+        declared.intent,
+        FeatureIntent {
+            role: FeatureRole::ArraySeparation,
+            ..undeclared.intent
+        }
+    );
+    assert_eq!(declared.bucket, undeclared.bucket);
+
+    let plated = holes(Some("mouse_bite"), "PLATED").unwrap_err();
+    assert!(plated.contains("plated hole"), "{plated}");
+    let unknown = holes(Some("v_score"), "NONPLATED").unwrap_err();
+    assert!(
+        unknown.contains("unknown") && unknown.contains("v_score"),
+        "{unknown}"
+    );
+}
+
+#[test]
 fn nc_plunges_an_oval_slot_as_wide_as_it_is_long() {
     let slot = |oval: &str| {
         let ipc = shape_fixture(
@@ -511,7 +554,7 @@ fn lowers_moire_as_rings_and_crosshair() {
     let mut doc = GeometryDocument::new();
     push_moire_path(
         &mut doc,
-        Affine2::identity(),
+        Affine2::IDENTITY,
         &ipc2581::types::Moire {
             diameter: 8.0,
             ring_width: 0.5,
@@ -842,11 +885,11 @@ fn contour_cutout_outside_its_outline_is_reported() {
     let outline = rect(0.0, 0.0, 10.0, 10.0);
     let mut doc = GeometryDocument::new();
     let mut cutouts = vec![rect(2.0, 2.0, 4.0, 4.0)];
-    push_outline_path(&mut doc, &outline, &cutouts, Affine2::identity());
+    push_outline_path(&mut doc, &outline, &cutouts, Affine2::IDENTITY);
     assert!(doc.diagnostics.is_empty());
 
     cutouts.push(rect(8.0, 8.0, 12.0, 9.0));
-    push_outline_path(&mut doc, &outline, &cutouts, Affine2::identity());
+    push_outline_path(&mut doc, &outline, &cutouts, Affine2::IDENTITY);
     assert_eq!(doc.diagnostics.len(), 1);
 }
 
@@ -957,7 +1000,6 @@ fn splits_mixed_inline_user_primitive_into_stroke_and_fill_features() {
         ),
     ));
 
-    // Fills and strokes of one primitive export and render differently.
     let [stroke, fill] = doc.features.as_slice() else {
         panic!("{:?}", doc.features);
     };
@@ -973,7 +1015,7 @@ fn lowers_butterfly_with_removed_quadrants() {
         ipc2581::types::ButterflyShape::Square,
         ipc2581::types::ButterflyShape::Round,
     ] {
-        push_butterfly_path(&mut doc, Affine2::identity(), shape, 4.0);
+        push_butterfly_path(&mut doc, Affine2::IDENTITY, shape, 4.0);
     }
 
     assert_eq!(doc.arena.paths.len(), 2);
@@ -998,7 +1040,7 @@ fn thermal(
 
 fn lowered_thermal(thermal: ipc2581::types::Thermal) -> GeometryDocument {
     let mut doc = GeometryDocument::new();
-    let identity = Affine2::identity();
+    let identity = Affine2::IDENTITY;
     push_thermal_path(&mut doc, identity, &thermal, Resolution::default()).unwrap();
     doc
 }
@@ -1025,7 +1067,7 @@ fn spokeless_thermal_is_exactly_its_donut() {
     let mut donut_doc = GeometryDocument::new();
     push_ring_path(
         &mut donut_doc,
-        Affine2::identity(),
+        Affine2::IDENTITY,
         ConcentricShape::Round,
         10.0,
         6.0,
@@ -1065,7 +1107,7 @@ fn donut_and_thermal_rings_follow_their_shape() {
         (ConcentricShape::Hexagon, false, false),
     ] {
         let mut doc = GeometryDocument::new();
-        push_ring_path(&mut doc, Affine2::identity(), shape, 10.0, 6.0);
+        push_ring_path(&mut doc, Affine2::IDENTITY, shape, 10.0, 6.0);
         let image = painted_image(&doc);
 
         assert_eq!(
@@ -1228,9 +1270,10 @@ fn extracts_panel_and_repeated_layer_instances() {
             .collect::<Vec<_>>(),
         [
             (Point::new(40.0, 5.0), 0),
-            (Point::new(12.0, 23.0), 1),
-            (Point::new(27.0, 23.0), 2)
-        ]
+            (Point::new(12.0, 23.0), 0),
+            (Point::new(27.0, 23.0), 0)
+        ],
+        "each copy keeps the Set number it has in its own Step"
     );
     assert_eq!(layer.bbox.min, Point::new(11.5, 4.5));
     assert_eq!(layer.bbox.max, Point::new(40.5, 23.5));
@@ -1429,7 +1472,7 @@ fn imported_design_carries_global_bom_and_package_associations() {
         .iter()
         .find(|component| imported.resolve(component.source.part) == "part-a")
         .unwrap();
-    assert_eq!(a.population, PopulationState::DoNotPopulate);
+    assert_eq!(a.population, Population::DoNotPopulate);
     assert_eq!(a.bom_references.len(), 1);
     let a_package = imported.package_definition(a.package.unwrap()).unwrap();
     assert_eq!(imported.resolve(a_package.source.name), "pkg-a");
@@ -1454,7 +1497,7 @@ fn imported_design_carries_global_bom_and_package_associations() {
         .iter()
         .find(|component| imported.resolve(component.source.part) == "part-b")
         .unwrap();
-    assert_eq!(b.population, PopulationState::Unspecified);
+    assert_eq!(b.population, Population::Unspecified);
     assert_eq!(b.bom_references.len(), 1);
     assert_eq!(
         bom_reference(&imported.boms, b.bom_references[0])
@@ -1468,7 +1511,7 @@ fn imported_design_carries_global_bom_and_package_associations() {
         .iter()
         .find(|component| imported.resolve(component.source.part) == "part-b-u1")
         .unwrap();
-    assert_eq!(repeated_refdes.population, PopulationState::Unspecified);
+    assert_eq!(repeated_refdes.population, Population::Unspecified);
     assert!(repeated_refdes.bom_references.is_empty());
 
     let unselected = imported
@@ -1476,7 +1519,7 @@ fn imported_design_carries_global_bom_and_package_associations() {
         .iter()
         .find(|component| imported.resolve(component.source.part) == "other")
         .unwrap();
-    assert_eq!(unselected.population, PopulationState::Populate);
+    assert_eq!(unselected.population, Population::Populate);
     assert_eq!(unselected.bom_references.len(), 1);
     assert_eq!(
         imported.resolve(
@@ -1822,7 +1865,7 @@ fn nested_panel_layout_keeps_symbolic_parent_instances() {
 
 #[test]
 fn an_occurrence_layer_is_its_part_of_the_scope_in_its_own_frame() {
-    use LayoutOccurrenceId::{Instance, Root};
+    use crate::dialects::assembly::LayoutOccurrenceId::{Instance, Root};
     let design = import_design(&nested_panel_fixture(true), Resolution::default()).unwrap();
     let layer = design.layer_id("TOP").unwrap();
     let scope = ArtworkScope::ArrayFlattened;
@@ -1994,7 +2037,7 @@ fn repeated_panel_traces_keep_distinct_source_sets_after_processing() {
     assert_eq!(traces.len(), 2);
     assert!(traces.iter().all(|feature| feature.paths.count > 0));
     assert_eq!(traces[0].source.set_index, 0);
-    assert_eq!(traces[1].source.set_index, 1);
+    assert_eq!(traces[1].source.set_index, 0);
     assert_eq!(traces[0].source_instance, Some(0));
     assert_eq!(traces[1].source_instance, Some(1));
     let first = feature_occurrence_id(traces[0]).unwrap();

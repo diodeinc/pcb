@@ -125,13 +125,37 @@ fn parses_board_semantics() {
 }
 
 #[test]
+fn legacy_board_uses_declared_copper_names_for_modules_and_vias() {
+    let source = "(kicad_pcb (version 20171130)
+        (layers (0 Top signal) (1 Ground power) (31 Bottom signal) (37 F.SilkS user))
+        (module P (layer Bottom) (at 3 4) (fp_text reference R1) (model part.step))
+        (via (at 1 1) (size 1) (drill 0.5) (layers Top Bottom)))";
+    let board = Board::parse(source.as_bytes()).unwrap();
+    assert_eq!(board.copper_layers(), ["Top", "Ground", "Bottom"]);
+    assert_eq!((board.vias[0].top, board.vias[0].bottom), (0, 2));
+    assert!(board.footprints[0].back);
+    assert_eq!(board.footprints[0].reference, "R1");
+    assert_eq!(
+        board.footprint_models(0).next().unwrap().file.path,
+        "part.step"
+    );
+    let canonical = source.replace("(layers Top Bottom)", "(layers F.Cu B.Cu)");
+    let alternate = Board::parse(canonical.as_bytes()).unwrap();
+    assert_eq!((alternate.vias[0].top, alternate.vias[0].bottom), (0, 2));
+    let bad = source.replace("(layers Top Bottom)", "(layers Top F.SilkS)");
+    assert!(Board::parse(bad.as_bytes()).is_err());
+}
+
+#[test]
 fn stackup_gives_kicad_body_extents() {
     let text = parse("");
     let board = Board::parse(text.as_bytes()).unwrap();
-    let physical = board.physical();
-    assert!((physical.body_top - 1.6162).abs() < 1e-9);
-    assert_eq!(physical.front_copper, 0.035);
-    assert_eq!(physical.back_copper, 0.035);
+    let physical = board.physical(false);
+    assert!((physical.core_top - 1.6162).abs() < 1e-9);
+    assert_eq!(
+        physical.copper_surface(),
+        (-0.035, physical.core_top + 0.035)
+    );
     assert_eq!(physical.copper_z.len(), 4);
     assert_eq!(physical.copper_z[3], (-0.035, 0.0));
     assert!((physical.copper_z[0].0 - 1.6162).abs() < 1e-9);
@@ -140,14 +164,234 @@ fn stackup_gives_kicad_body_extents() {
     assert!((color[0] - 0.2044548).abs() < 1e-5);
 }
 
+/// With no copper exported the body is the board as made, outer copper and
+/// mask included, and the tech faces and models move out to its faces; with
+/// any copper it stays KiCad's dielectric core so the copper sits on it.
+/// Front and back differ so a swapped side shows.
+#[test]
+fn body_spans_full_stackup_unless_copper_is_exported() {
+    use crate::scene::{LayerKind, Scene, Shape};
+    let text = format!(
+        r#"(kicad_pcb (version 20241229) (generator "pcbnew")
+  (general (thickness 1.6))
+  (layers (0 "F.Cu" signal) (2 "B.Cu" signal) (25 "Edge.Cuts" user) (37 "F.SilkS" user) (39 "F.Mask" user) (38 "B.Mask" user))
+  (setup (stackup
+    (layer "F.Mask" (type "Top Solder Mask") (thickness 0.02))
+    (layer "F.Cu" (type "copper") (thickness 0.07))
+    (layer "dielectric 1" (type "core") (thickness 1.0))
+    (layer "B.Cu" (type "copper") (thickness 0.035))
+    (layer "B.Mask" (type "Bottom Solder Mask") (thickness 0.01))))
+{}
+(gr_text "X" (at 5 5) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+(segment (start 2 2) (end 8 2) (width 0.5) (layer "F.Cu") (net 0))
+(footprint "Lib:A" (layer "F.Cu") (at 10 10) (property "Reference" "U1")
+  (pad "1" thru_hole circle (at 0 0) (size 1.6 1.6) (drill 0.8) (layers "*.Cu" "*.Mask"))
+  (model "kicad-embed://cube.step" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0))))
+(footprint "Lib:A" (layer "B.Cu") (at 20 10) (property "Reference" "U2")
+  (model "kicad-embed://cube.step" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0))))
+{})"#,
+        rect_outline(0.0, 0.0, 30.0, 20.0),
+        embed("cube.step", &donor_step())
+    );
+    let board = Board::parse(text.as_bytes()).unwrap();
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+    let scene = |options: &Options| Scene::build(&board, options, &mut Vec::new()).unwrap();
+    let body = |scene: &Scene| {
+        let layer = scene
+            .layers
+            .iter()
+            .find(|l| l.kind == LayerKind::Body)
+            .unwrap();
+        let Shape::Solids(prisms) = &layer.shape else {
+            panic!()
+        };
+        (prisms[0].z0, prisms[0].z1)
+    };
+    let face_z = |scene: &Scene, kind: LayerKind| {
+        let layer = scene.layers.iter().find(|l| l.kind == kind).unwrap();
+        let Shape::Faces { z, .. } = layer.shape else {
+            panic!()
+        };
+        z
+    };
+    let model_z = |scene: &Scene, reference: &str| {
+        let c = scene
+            .components
+            .iter()
+            .find(|c| c.reference == reference)
+            .unwrap();
+        c.transform.w_axis.z
+    };
+
+    // No copper: 0.01 + 0.035 + 1.0 + 0.07 + 0.02 = 1.135 mm, from the
+    // bottom of B.Mask to the top of F.Mask.
+    let full = scene(&Options::default());
+    let (z0, z1) = body(&full);
+    assert!(near(z0, -0.045) && near(z1, 1.09), "{z0} {z1}");
+    assert!(near(z1 - z0, 1.135));
+    assert!(near(
+        face_z(&full, LayerKind::Soldermask { front: true }),
+        1.09 + 0.015
+    ));
+    assert!(near(
+        face_z(&full, LayerKind::Soldermask { front: false }),
+        -0.045 - 0.015
+    ));
+    assert!(near(
+        face_z(&full, LayerKind::Silkscreen { front: true }),
+        1.09 + 0.04
+    ));
+    assert!(near(model_z(&full, "U1"), 1.09 + 0.05));
+    assert!(near(model_z(&full, "U2"), -0.045 - 0.05));
+
+    // Any copper: KiCad's core, with copper and models where KiCad puts them.
+    let copper = scene(&Options {
+        tracks: true,
+        ..Options::default()
+    });
+    let (z0, z1) = body(&copper);
+    assert!(near(z0, 0.0) && near(z1, 1.0), "{z0} {z1}");
+    assert!(near(
+        face_z(&copper, LayerKind::Soldermask { front: true }),
+        1.07 + 0.015
+    ));
+    assert!(near(
+        face_z(&copper, LayerKind::Soldermask { front: false }),
+        -0.035 - 0.015
+    ));
+    assert!(near(model_z(&copper, "U1"), 1.07 + 0.05));
+    assert!(near(model_z(&copper, "U2"), -0.035 - 0.05));
+    let layer = copper
+        .layers
+        .iter()
+        .find(|l| l.kind == LayerKind::Copper { layer: 0 })
+        .unwrap();
+    let Shape::Solids(prisms) = &layer.shape else {
+        panic!()
+    };
+    assert!(near(prisms[0].z0, 1.0) && near(prisms[0].z1, 1.07));
+
+    // Drills run through the whole body; machining depths stay measured
+    // from the outer copper, 1.07 on top, and cut the mask above it too.
+    let physical = board.physical(true);
+    let bore = crate::holes::pad_hole(
+        Vec2::ZERO,
+        0.4,
+        crate::board::Machining {
+            front: Some(crate::board::Mouth::Counterbore { r: 0.8, depth: 0.5 }),
+            ..Default::default()
+        },
+        &physical,
+    )
+    .unwrap();
+    let expected = [(1.09, 0.8), (0.57, 0.8), (0.57, 0.4), (-0.045, 0.4)];
+    assert_eq!(bore.profile.len(), expected.len(), "{:?}", bore.profile);
+    for (got, want) in bore.profile.iter().zip(expected) {
+        assert!(
+            near(got.0, want.0) && near(got.1, want.1),
+            "{:?}",
+            bore.profile
+        );
+    }
+    // A countersink keeps its own radius through the mask, where the mask
+    // face's opening is, then narrows from the copper surface.
+    let sink = crate::board::Mouth::Countersink {
+        r: 0.8,
+        depth: None,
+        half_angle: 45f64.to_radians(),
+    };
+    for (machining, expected) in [
+        (
+            crate::board::Machining {
+                front: Some(sink),
+                ..Default::default()
+            },
+            [(1.09, 0.8), (1.07, 0.8), (0.67, 0.4), (-0.045, 0.4)],
+        ),
+        (
+            crate::board::Machining {
+                back: Some(sink),
+                ..Default::default()
+            },
+            [(1.09, 0.4), (0.365, 0.4), (-0.035, 0.8), (-0.045, 0.8)],
+        ),
+    ] {
+        let hole = crate::holes::pad_hole(Vec2::ZERO, 0.4, machining, &physical).unwrap();
+        assert_eq!(hole.profile.len(), expected.len(), "{:?}", hole.profile);
+        for (got, want) in hole.profile.iter().zip(expected) {
+            assert!(
+                near(got.0, want.0) && near(got.1, want.1),
+                "{:?}",
+                hole.profile
+            );
+        }
+    }
+    // One copper layer is one foil: the full body counts it once, and the
+    // front surface stays the core's top, not the foil below it.
+    let single = r#"(kicad_pcb (layers (0 "F.Cu" signal) (25 "Edge.Cuts" user))
+  (setup (stackup
+    (layer "F.Mask" (type "Top Solder Mask") (thickness 0.02))
+    (layer "F.Cu" (type "copper") (thickness 0.07))
+    (layer "dielectric 1" (type "core") (thickness 1.0))
+    (layer "B.Mask" (type "Bottom Solder Mask") (thickness 0.01)))))"#;
+    let single = Board::parse(single.as_bytes()).unwrap();
+    let (bottom, top) = single.physical(false).copper_surface();
+    assert!(near(bottom, -0.07) && near(top, 1.0), "{bottom} {top}");
+    let (bottom, top) = single.physical(true).body();
+    assert!(near(top - bottom, 1.1), "{bottom} {top}");
+    let (step, _) = export_text(&text, &bare());
+    assert_closed_shell_topology(&step);
+}
+
 #[test]
 fn default_stackup_matches_kicad_construction() {
     let text =
         r#"(kicad_pcb (general (thickness 1.6)) (layers (0 "F.Cu" signal) (2 "B.Cu" signal)))"#;
     let board = Board::parse(text.as_bytes()).unwrap();
-    let physical = board.physical();
-    assert!((physical.body_top - 1.51).abs() < 1e-9);
-    assert_eq!(physical.front_copper, 0.035);
+    let physical = board.physical(false);
+    assert!((physical.core_top - 1.51).abs() < 1e-9);
+    assert!((physical.copper_surface().1 - 1.545).abs() < 1e-9);
+    // The full body is the board's stated thickness.
+    let (bottom, top) = board.physical(true).body();
+    assert!((bottom + 0.045).abs() < 1e-9 && (top - bottom - 1.6).abs() < 1e-9);
+    // Too thin for the default copper and masks: the core falls back to
+    // the stated thickness, and the full body must not add them again.
+    let thin = text.replace("(thickness 1.6)", "(thickness 0.1)");
+    let thin = Board::parse(thin.as_bytes()).unwrap();
+    // With copper, faces and models clear the fallback core, not the foil
+    // inside it.
+    let (bottom, top) = thin.physical(false).surface();
+    assert!(
+        (bottom + 0.035).abs() < 1e-9 && (top - 0.1).abs() < 1e-9,
+        "{bottom} {top}"
+    );
+    let physical = thin.physical(true);
+    let (bottom, top) = physical.body();
+    assert!((top - bottom - 0.1).abs() < 1e-9, "{bottom} {top}");
+    // Machining is still measured from the front foil at 0.045, inside the
+    // 0.055 body, not from the fallback core's top above it.
+    let bore = crate::holes::pad_hole(
+        Vec2::ZERO,
+        0.2,
+        crate::board::Machining {
+            front: Some(crate::board::Mouth::Counterbore {
+                r: 0.4,
+                depth: 0.03,
+            }),
+            ..Default::default()
+        },
+        &physical,
+    )
+    .unwrap();
+    let expected = [(0.055, 0.4), (0.015, 0.4), (0.015, 0.2), (-0.045, 0.2)];
+    assert_eq!(bore.profile.len(), expected.len(), "{:?}", bore.profile);
+    for (got, want) in bore.profile.iter().zip(expected) {
+        assert!(
+            (got.0 - want.0).abs() < 1e-9 && got.1 == want.1,
+            "{:?}",
+            bore.profile
+        );
+    }
     assert!((board.body_color()[1] - 0.2).abs() < 0.3);
 }
 
@@ -580,14 +824,23 @@ fn embedded_payloads_decode_like_the_c_zstd_decoder() {
     bad_size[size_at] ^= 1;
     for (corrupt, error) in [
         (bad_checksum, "checksum mismatch"),
-        (bad_size, "content size mismatch"),
+        (bad_size, "frame content size"),
     ] {
-        assert!(matches!(decode(&corrupt), Err(crate::Error::Zstd(e)) if e == error));
+        assert!(matches!(decode(&corrupt), Err(crate::Error::Zstd(e)) if e.contains(error)));
     }
     // No data frame, or no zstd at all, is not an embedded file.
     for compressed in [&b""[..], &skippable, b"not zstd"] {
         assert!(matches!(decode(compressed), Err(crate::Error::Zstd(_))));
     }
+    // Text is decoded in pieces of 2^18 characters, but padding is still
+    // only valid at its end.
+    let mut padded = base64::engine::general_purpose::STANDARD.encode(vec![0; (3 << 16) - 1]);
+    assert!(padded.len() == 1 << 18 && padded.ends_with('='));
+    padded.push_str("AAAA");
+    assert!(matches!(
+        crate::decode_embedded(padded.as_bytes()),
+        Err(crate::Error::Base64)
+    ));
 }
 
 /// A donor STEP file: our own export of a 2x2 board, which has product
@@ -639,9 +892,13 @@ fn components_are_copied_once_and_placed_per_footprint() {
     // The scaled copy has its coordinates doubled.
     assert!(text.contains("CARTESIAN_POINT('',(4.,-4.,"));
 
-    // Front component: z = body top + F.Cu + standoff; rotated 90.
-    let physical = Board::parse(board.as_bytes()).unwrap().physical();
-    let z = physical.body_top + physical.front_copper + 0.05;
+    // Front component: z = body top + standoff; rotated 90. With no
+    // copper exported the body takes in the outer copper and mask.
+    let (bottom, top) = Board::parse(board.as_bytes())
+        .unwrap()
+        .physical(true)
+        .body();
+    let z = top + 0.05;
     let expected = format!("CARTESIAN_POINT('',(10.0,-10.0,{}));", fmt9(z));
     assert!(text.contains(&expected), "{expected}");
     let u1_axis = text
@@ -659,7 +916,7 @@ fn components_are_copied_once_and_placed_per_footprint() {
         .unwrap();
     assert!(x_axis.contains("(0.0,1.0,0.0)"), "{x_axis}");
     // Back component: below the board, flipped.
-    let z = -(physical.back_copper + 0.05 + 1.0);
+    let z = bottom - 0.05 - 1.0;
     let expected = format!("CARTESIAN_POINT('',(20.0,-10.0,{}));", fmt9(z));
     assert!(text.contains(&expected), "{expected}");
 
@@ -768,11 +1025,9 @@ END-ISO-10303-21;
     let donor = Donor::parse(step.to_vec()).unwrap();
     let analysis = donor.analyze().unwrap();
     assert!(!analysis.is_empty());
-    let mut w = crate::step::Writer::new(100);
     let root = crate::step::Root::reserve(&mut crate::step::Writer::new(1));
-    analysis.emit(&donor, &mut w, &root, "model", 1.0).unwrap();
-    assert_eq!(w.next_id, 100 + analysis.id_budget());
-    let text = String::from_utf8(w.buf).unwrap();
+    let emitted = analysis.emit(&donor, 100, &root, "model", 1.0).unwrap();
+    let text = String::from_utf8(emitted.text.concat()).unwrap();
     // Metres become millimetres, degrees become radians.
     assert!(text.contains("CARTESIAN_POINT('a #99 quote''s',(1000.,2000.,3000.))"));
     assert!(
@@ -859,11 +1114,10 @@ END-ISO-10303-21;
 "#;
     let donor = Donor::parse(step.to_vec()).unwrap();
     let analysis = donor.analyze().unwrap();
-    let mut w = crate::step::Writer::new(100);
     let root = crate::step::Root::reserve(&mut crate::step::Writer::new(1));
-    let shape = analysis.emit(&donor, &mut w, &root, "model", 1.0).unwrap();
-    assert_eq!(w.next_id, 100 + analysis.id_budget());
-    let text = String::from_utf8(w.buf).unwrap();
+    let emitted = analysis.emit(&donor, 100, &root, "model", 1.0).unwrap();
+    let shape = emitted.part;
+    let text = String::from_utf8(emitted.text.concat()).unwrap();
     // The child geometry is copied once and instanced twice, at the two
     // occurrence placements, under the root representation.
     assert_eq!(count(&text, "GEOMETRIC_CURVE_SET"), 1);
@@ -934,11 +1188,9 @@ END-ISO-10303-21;
 "#;
     let donor = Donor::parse(step.to_vec()).unwrap();
     let analysis = donor.analyze().unwrap();
-    let mut w = crate::step::Writer::new(100);
     let root = crate::step::Root::reserve(&mut crate::step::Writer::new(1));
-    analysis.emit(&donor, &mut w, &root, "model", 1.0).unwrap();
-    assert_eq!(w.next_id, 100 + analysis.id_budget());
-    let text = String::from_utf8(w.buf).unwrap();
+    let emitted = analysis.emit(&donor, 100, &root, "model", 1.0).unwrap();
+    let text = String::from_utf8(emitted.text.concat()).unwrap();
     assert!(
         text.contains("CARTESIAN_POINT('',(25.4,50.8,76.2))"),
         "{text}"
@@ -956,9 +1208,9 @@ fn machining_becomes_radius_profiles() {
 
     let text = parse("");
     let board = Board::parse(text.as_bytes()).unwrap();
-    let physical = board.physical();
-    let top = physical.body_top;
-    let surface = top + physical.front_copper;
+    let physical = board.physical(false);
+    let top = physical.core_top;
+    let surface = physical.copper_surface().1;
     let c = Vec2::new(5.0, -5.0);
     let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
 
@@ -999,9 +1251,10 @@ fn machining_becomes_radius_profiles() {
     .unwrap();
     assert_eq!(sink.profile.len(), 3);
     assert_eq!(sink.profile[0], (top, 1.0));
-    let z_meet = -physical.back_copper + (2.0 - 1.0);
+    let back_copper = -physical.copper_surface().0;
+    let z_meet = -back_copper + (2.0 - 1.0);
     assert!(near(sink.profile[1].0, z_meet) && near(sink.profile[1].1, 1.0));
-    assert!(near(sink.profile[2].0, 0.0) && near(sink.profile[2].1, 2.0 - physical.back_copper));
+    assert!(near(sink.profile[2].0, 0.0) && near(sink.profile[2].1, 2.0 - back_copper));
 
     // Machining that does not reach the body is ignored.
     let shallow = pad_hole(
@@ -1143,10 +1396,11 @@ fn machined_holes_are_emitted_as_analytic_faces() {
     assert_closed_shell_topology(&text);
     assert_eq!(count(&text, "MANIFOLD_SOLID_BREP"), 1);
     // Caps and four walls; counterbore: cylinder, shoulder, cylinder;
-    // countersink: cylinder, cone; blind via: cylinder, floor disc.
-    assert_eq!(count(&text, "ADVANCED_FACE"), 2 + 4 + 3 + 2 + 2);
+    // countersink: cylinder, cone, and a cylinder through the full body's
+    // mask; blind via: cylinder, floor disc.
+    assert_eq!(count(&text, "ADVANCED_FACE"), 2 + 4 + 3 + 3 + 2);
     assert_eq!(count(&text, "CONICAL_SURFACE"), 1);
-    assert_eq!(count(&text, "CYLINDRICAL_SURFACE"), 4);
+    assert_eq!(count(&text, "CYLINDRICAL_SURFACE"), 5);
     // Three holes on the top cap, two on the bottom, the counterbore's
     // shoulder ring.
     assert_eq!(count(&text, "FACE_BOUND"), 3 + 2 + 1);
@@ -1575,7 +1829,7 @@ fn a_drill_in_a_custom_pad_hole_is_not_a_second_hole() {
     let frames: Vec<_> = scene
         .layers
         .iter()
-        .filter(|l| l.kind == LayerKind::Pads)
+        .filter(|l| matches!(l.kind, LayerKind::Pads { .. }))
         .flat_map(|l| match &l.shape {
             Shape::Solids(prisms) => prisms.iter().collect::<Vec<_>>(),
             Shape::Faces { .. } => Vec::new(),
@@ -1775,10 +2029,10 @@ fn silkscreen_and_mask_are_flat_faces() {
     assert!(text.contains("Top Silkscreen") && text.contains("Bottom Soldermask"));
     assert!(count(&text, "SHELL_BASED_SURFACE_MODEL") > 4);
     assert_eq!(count(&text, "SURFACE_STYLE_TRANSPARENT"), 4);
-    // Silk sits 0.04 mm and mask 0.015 mm above the front copper, and
-    // as far below the back copper.
-    let top = 1.6162 + 0.035;
-    for z in [top + 0.04, top + 0.015, -0.035 - 0.04, -0.035 - 0.015] {
+    // With no copper the body is the full stackup; silk sits 0.04 mm and
+    // mask 0.015 mm above its top face, and as far below its bottom.
+    let (top, bottom) = (1.6162 + 0.035 + 0.01, -0.035 - 0.01);
+    for z in [top + 0.04, top + 0.015, bottom - 0.04, bottom - 0.015] {
         assert!(
             text.contains(&format!("CARTESIAN_POINT('',(0.0,0.0,{}))", fmt9(z))),
             "{z}"
@@ -1812,6 +2066,90 @@ fn silkscreen_and_mask_are_flat_faces() {
     assert!(
         count(&literal, "SHELL_BASED_SURFACE_MODEL") > count(&text, "SHELL_BASED_SURFACE_MODEL")
     );
+}
+
+#[test]
+fn mask_along_an_outline_arc_stays_on_the_board() {
+    use crate::scene::{LayerKind, Scene, Shape};
+    // A notch arc in the top edge, its centre off the board, and a mask
+    // opening stroked along the edge so its outer side lies on the
+    // outline. The boolean folds back a little where the two meet; the
+    // mask must still keep to the short arcs, not wrap round the notch's
+    // circle off the board.
+    let (r, half, width) = (5.0_f64, 3.0_f64, 1.0_f64);
+    let depth = (r * r - half * half).sqrt();
+    let offset = width / 2.0;
+    let mask_r = r + offset;
+    let mask_half = (mask_r * mask_r - (depth + offset).powi(2)).sqrt();
+    let edges = format!(
+        r#"(gr_line (start 0 0) (end {x0} 0) (layer "Edge.Cuts"))
+(gr_arc (start {x0} 0) (mid 20 {sag}) (end {x1} 0) (layer "Edge.Cuts"))
+(gr_line (start {x1} 0) (end 40 0) (layer "Edge.Cuts"))
+(gr_line (start 40 0) (end 40 30) (layer "Edge.Cuts"))
+(gr_line (start 40 30) (end 0 30) (layer "Edge.Cuts"))
+(gr_line (start 0 30) (end 0 0) (layer "Edge.Cuts"))
+(gr_line (start 2 {offset}) (end {m0} {offset}) (stroke (width {width}) (type solid)) (layer "F.Mask"))
+(gr_arc (start {m0} {offset}) (mid 20 {mask_sag}) (end {m1} {offset}) (stroke (width {width}) (type solid)) (layer "F.Mask"))
+(gr_line (start {m1} {offset}) (end 38 {offset}) (stroke (width {width}) (type solid)) (layer "F.Mask"))
+"#,
+        x0 = 20.0 - half,
+        x1 = 20.0 + half,
+        sag = r - depth,
+        m0 = 20.0 - mask_half,
+        m1 = 20.0 + mask_half,
+        mask_sag = mask_r - depth,
+    );
+    let text = parse(&edges);
+    let board = Board::parse(text.as_bytes()).unwrap();
+    let options = Options {
+        components: false,
+        silkscreen: false,
+        soldermask: true,
+        ..Options::default()
+    };
+    let mut warnings = Vec::new();
+    let scene = Scene::build(&board, &options, &mut warnings).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let points = |l: &Loop| l.polyline(0.001).into_iter().map(|v| v.point);
+    let body: Vec<Vec2> = scene
+        .layers
+        .iter()
+        .filter(|l| l.kind == LayerKind::Body)
+        .flat_map(|l| match &l.shape {
+            Shape::Solids(prisms) => prisms.iter().flat_map(|p| points(&p.solid.outer)).collect(),
+            Shape::Faces { .. } => Vec::new(),
+        })
+        .collect();
+    let lo = body
+        .iter()
+        .fold(Vec2::splat(f64::INFINITY), |m, p| m.min(*p));
+    let hi = body
+        .iter()
+        .fold(Vec2::splat(f64::NEG_INFINITY), |m, p| m.max(*p));
+    let mut mask = 0;
+    for layer in &scene.layers {
+        let (LayerKind::Soldermask { front: true }, Shape::Faces { faces, .. }) =
+            (layer.kind, &layer.shape)
+        else {
+            continue;
+        };
+        for face in faces {
+            for p in std::iter::once(&face.outer)
+                .chain(&face.holes)
+                .flat_map(points)
+            {
+                mask += 1;
+                assert!(
+                    p.x >= lo.x - 1e-6
+                        && p.y >= lo.y - 1e-6
+                        && p.x <= hi.x + 1e-6
+                        && p.y <= hi.y + 1e-6,
+                    "mask point {p:?} off the board {lo:?}..{hi:?}"
+                );
+            }
+        }
+    }
+    assert!(mask > 0);
 }
 
 #[test]
@@ -2748,4 +3086,195 @@ fn footprint_files_parse_as_a_board_at_the_origin() {
     assert_eq!(report.warnings, synthesized);
     let status: Vec<_> = report.coverage.models.iter().map(|m| m.status).collect();
     assert_eq!(status, [crate::Status::Rendered]);
+}
+
+/// The front silkscreen of a 30 x 20 board with `drawn` on it.
+fn front_silk(drawn: &str) -> String {
+    let board = format!("{}{drawn}", rect_outline(0.0, 0.0, 30.0, 20.0));
+    let options = Options {
+        soldermask: false,
+        components: false,
+        ..Options::default()
+    };
+    let (text, report) = export_text(&parse(&board), &options);
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let (body, front) = silk_sections(&text);
+    text[body..front].to_string()
+}
+
+fn silk_line(from: &str, to: &str) -> String {
+    format!(
+        r#"(gr_line (start {from}) (end {to}) (stroke (width 0.15) (type solid)) (layer "F.SilkS"))"#
+    )
+}
+
+#[test]
+fn silk_strokes_share_one_arc_at_a_joint() {
+    // Each stroke flattens the round joint from its own end, so their
+    // union follows it in uneven steps of a few microns. It is still
+    // one arc about the joint: with the two end caps and four sides,
+    // seven edges.
+    let silk = front_silk(&format!(
+        "{}{}",
+        silk_line("10 10", "15 10"),
+        silk_line("15 10", "17 14")
+    ));
+    assert_eq!(count(&silk, "LINE"), 4, "{silk}");
+    assert_eq!(count(&silk, "CIRCLE"), 3, "{silk}");
+    assert_eq!(silk.matches(",0.075);").count(), 3, "{silk}");
+    for centre in ["10.0,-10.0", "15.0,-10.0", "17.0,-14.0"] {
+        assert!(
+            silk.contains(&format!("CARTESIAN_POINT('',({centre},")),
+            "{centre}: {silk}"
+        );
+    }
+}
+
+#[test]
+fn edges_share_their_points_and_directions() {
+    let one = front_silk(&silk_line("10 10", "15 10"));
+    let two = front_silk(&format!(
+        "{}{}",
+        silk_line("10 10", "15 10"),
+        silk_line("10 12", "15 12")
+    ));
+    assert_eq!(count(&two, "EDGE_CURVE"), 2 * count(&one, "EDGE_CURVE"));
+    // A line starts at its first vertex's point, and the second stroke
+    // runs the way the first does: it adds its four vertices, two cap
+    // centres and plane origin, and no direction.
+    assert_eq!(
+        count(&two, "CARTESIAN_POINT"),
+        count(&one, "CARTESIAN_POINT") + 7
+    );
+    assert_eq!(count(&two, "DIRECTION"), count(&one, "DIRECTION"));
+    assert_eq!(count(&two, "VECTOR"), count(&one, "VECTOR"));
+}
+
+#[test]
+fn a_grazing_hole_leaves_a_circle_its_arc() {
+    // A via drill reaching 2.6 um into a silkscreen ring. The two
+    // circles meet tens of microns from where their chords crossed, so
+    // no vertex is on both; the ring's outside is still an arc of its
+    // own circle, not of one fitted through the notch's ends.
+    let silk = front_silk(
+        r#"(gr_circle (center 10 10) (end 10.7 10) (stroke (width 0.12) (type solid)) (fill no) (layer "F.SilkS"))
+(via (at 10.859 10) (size 0.4) (drill 0.2032) (layers "F.Cu" "B.Cu"))
+"#,
+    );
+    assert_eq!(silk.matches(",0.76);").count(), 1, "{silk}");
+    assert_eq!(silk.matches(",0.64);").count(), 1, "{silk}");
+}
+
+#[test]
+fn a_cap_meets_the_edge_it_rounds_off_where_they_touch() {
+    // An arc's pen sweep is two arcs about its centre, closed by a cap
+    // at either end that touches both. Circles that touch cross nowhere
+    // else, and each is an arc right up to that point: four edges.
+    let silk = front_silk(
+        r#"(gr_arc (start 13 10) (mid 12.12132 12.12132) (end 10 13) (stroke (width 0.15) (type solid)) (layer "F.SilkS"))
+"#,
+    );
+    assert_eq!(count(&silk, "LINE"), 0, "{silk}");
+    assert_eq!(count(&silk, "CIRCLE"), 4, "{silk}");
+    assert_eq!(silk.matches(",0.075);").count(), 2, "{silk}");
+}
+
+#[test]
+fn legacy_kicad_5_module_files_parse_into_a_standalone_board() {
+    let text = format!(
+        "\u{FEFF}(module LIB:Legacy_THT locked (layer F.Cu) (tedit 5A0B3C4D)
+  (fp_text reference REF** (at 0 -2) (layer F.SilkS) (effects (font (size 1 1) (thickness 0.15))))
+  (fp_text value Legacy_THT (at 0 2) (layer F.Fab) hide (effects (font (size 1 1) (thickness 0.15))))
+  (fp_text user \"tag %R %V\" (at 0 3) (layer F.SilkS) (effects (font (size 1 1) (thickness 0.15))))
+  (fp_text user \"hidden_a\" (at 0 4) (layer F.SilkS) hide (effects (font (size 1 1) (thickness 0.15))))
+  (fp_text user \"hidden_b\" (at 0 5) (layer F.SilkS) (effects (font (size 1 1) (thickness 0.15)) hide))
+  (fp_arc (start 0 0) (end 1.5 0) (angle 90) (layer F.SilkS) (width 0.12))
+  (fp_poly (pts (xy 0 0) (xy 1 0) (xy 1 1)) (layer F.Mask) (width 0.1))
+  (pad 1 smd rect (at -2 0) (size 0.8 0.9) (drill 0.3) (layers F.Cu F.Mask F.Paste))
+  (pad 2 thru_hole circle locked (at 2 0) (size 1.6 1.6) (drill 0.8) (layers *.Cu *.Mask))
+  (pad 3 smd custom (at 5 0) (size 0.5 0.5) (layers F.Cu)
+    (options (clearance outline) (anchor circle))
+    (primitives
+      (gr_poly (pts (xy 0 0) (xy 1 0) (xy 1 1)) (width 0.1))
+      (gr_circle (center 0 0) (end 0.4 0) (width 0))
+      (gr_arc (start 0 0) (end 1 0) (angle 90) (width 0.1))))
+  {}
+  (model \"\" (offset (xyz 0 0 0)))
+  (model \"kicad-embed://cube.step\" (at (xyz 0.1 0.2 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))
+  (model \"other.step\" hide)
+)
+",
+        embed("cube.step", &donor_step())
+    );
+    let board = Board::parse(text.as_bytes()).unwrap();
+    assert!(board.is_standalone_footprint());
+    assert_eq!(board.footprints.len(), 1);
+    let fp = &board.footprints[0];
+    assert_eq!(fp.reference, "REF**");
+    assert_eq!(fp.value, "Legacy_THT");
+    assert_eq!(fp.lib_id, "LIB:Legacy_THT");
+    assert_eq!(fp.mount, crate::board::Mount::ThroughHole);
+
+    // Bare `hide` hides both texts; `%R` and `%V` expand on visible text.
+    let texts: Vec<&str> = board.texts.iter().map(|t| t.text.as_str()).collect();
+    assert_eq!(texts, ["REF**", "tag REF** Legacy_THT"]);
+
+    // Legacy `fp_arc` converts center/start/angle to 3-point start/mid/end,
+    // and legacy `fp_poly` defaults to filled.
+    assert!(board.shapes.iter().any(|s| match s.kind {
+        crate::board::ShapeKind::Arc { a, mid, b } => {
+            (a - Vec2::new(1.5, 0.0)).length() < 1e-6
+                && (mid - Vec2::new(1.06066, 1.06066)).length() < 1e-4
+                && (b - Vec2::new(0.0, 1.5)).length() < 1e-6
+        }
+        _ => false,
+    }));
+    assert!(
+        board
+            .shapes
+            .iter()
+            .any(|s| s.layer == crate::board::Tech::FrontMask && s.filled)
+    );
+
+    // Stray `(drill ...)` on an SMD pad is ignored; only the THT pad drills.
+    assert_eq!(board.holes.len(), 1);
+    assert_eq!(board.holes[0].pin, "2");
+
+    // Empty model skipped; KiCad 5 `(at ...)` is converted from inches to mm;
+    // bare `hide` marks the second model hidden.
+    assert_eq!(board.models.len(), 2);
+    assert!((board.models[0].offset.x - 2.54).abs() < 1e-9);
+    assert!((board.models[0].offset.y - 5.08).abs() < 1e-9);
+    assert!(!board.models[0].hidden);
+    assert!(board.models[1].hidden);
+
+    // Default Scene::build succeeds without Edge.Cuts and adds no board body.
+    let mut warnings = Vec::new();
+    let options = Options {
+        pads: true,
+        visual: true,
+        ..Options::default()
+    };
+    let scene = crate::scene::Scene::build(&board, &options, &mut warnings).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(!scene.synthetic_outline);
+    let kinds: Vec<_> = scene.layers.iter().map(|l| l.kind).collect();
+    assert!(!kinds.contains(&crate::scene::LayerKind::Body), "{kinds:?}");
+    assert!(
+        !kinds.contains(&crate::scene::LayerKind::Soldermask { front: true }),
+        "{kinds:?}"
+    );
+    assert!(
+        kinds.contains(&crate::scene::LayerKind::Pads { layer: Some(0) }),
+        "{kinds:?}"
+    );
+    assert!(
+        kinds.contains(&crate::scene::LayerKind::Silkscreen { front: true }),
+        "{kinds:?}"
+    );
+    assert!(
+        kinds.contains(&crate::scene::LayerKind::Paste { front: true }),
+        "{kinds:?}"
+    );
+    assert_eq!(scene.components.len(), 1);
 }

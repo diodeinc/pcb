@@ -32,16 +32,13 @@ pub use path::{ContourBuf, PathCmd, PathOp, Segment};
 pub use pattern::{StrokePatternMark, stroke_pattern_marks};
 pub use point::{Mirror, Point};
 pub use region::{
-    AreaBounds, ContourSet, DiskGapRegularization, GapRegularizationError, PaintComposer,
-    PreparedRegion, Ring,
+    ContourSet, DiskGapRegularization, GapRegularizationError, PaintComposer, PreparedRegion, Ring,
 };
 pub(crate) use store::validate_bbox;
 pub use store::{Contour, Path, PathArena, Span};
 pub use style::{FillRule, LineCap, LinePattern, Paint, PaintKind, Polarity, StrokeStyle};
 
-/// Measurement unit at a format boundary. All pcb-ir geometry is canonically
-/// millimeters; use these conversions when parsing or serializing formats
-/// that speak other units.
+/// Measurement unit at a format boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Unit {
     Millimeter,
@@ -124,7 +121,6 @@ impl Diagnostics {
         self.0.is_empty()
     }
 
-    /// `Ok` when no diagnostics were collected, otherwise `Err(self)`.
     pub fn into_result(self) -> Result<(), Diagnostics> {
         if self.is_empty() { Ok(()) } else { Err(self) }
     }

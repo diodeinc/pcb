@@ -19,11 +19,11 @@ use std::path::PathBuf;
 use anyhow::{Result, bail};
 use ipc2581::Ipc2581;
 use pcb_ir::dialects::ipc::ArtworkScope;
+use pcb_ir::dialects::ipc::Design;
+use pcb_ir::dialects::physical::Association;
 use pcb_ir::dialects::placement::PlacementSide;
-use pcb_ir::import::ipc2581::ImportedDesign;
 #[cfg(any(feature = "cli", test))]
 use pcb_ir::import::ipc2581::import_design;
-use pcb_ir::import::physical::Association;
 
 use crate::accessors::IpcAccessor;
 use crate::commands::cpl::CplSideFilter;
@@ -65,7 +65,7 @@ pub fn execute(file: &Path, options: &IctOptions, resolution: Resolution) -> Res
 
 pub fn extract_contacts(
     ipc: &Ipc2581,
-    imported: &ImportedDesign,
+    imported: &Design,
     resolution: Resolution,
 ) -> Result<Vec<IctContact>> {
     let accessor = IpcAccessor::new(ipc);

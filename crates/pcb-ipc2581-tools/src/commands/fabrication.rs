@@ -168,6 +168,9 @@ fn mark_excluded_sections_and_layers(
             "Bom" | "Avl" => root_sections.contains(&span.start),
             "BomRef" | "AvlRef" | "PinRef" | "PortRef" => true,
             name if EXCLUDED_STEP_CHILDREN.contains(&name) => true,
+            "NonstandardAttribute" => doc
+                .attr(node, "name")
+                .is_some_and(|name| name.starts_with("diode.model.")),
             "Layer" => doc.attr(node, "layerFunction").is_some() && dropped(doc.attr(node, "name")),
             "StackupLayer" => known_dropped(doc.attr(node, "layerOrGroupRef")),
             "CADDataLayerRef" => known_dropped(doc.attr(node, "layerId")),

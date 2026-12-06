@@ -1,0 +1,138 @@
+load("../units.zen", "Frequency", "Impedance")
+
+CAPACITOR_VOLTAGE_RATINGS = [6.3, 10.0, 16.0, 25.0, 50.0, 100.0, 200.0, 250.0, 500.0, 1000.0]
+
+
+def capacitor_voltage_rating(voltage):
+    """Round voltage up to a common capacitor voltage rating."""
+    required = voltage.with_value(voltage.max)
+    for rating in CAPACITOR_VOLTAGE_RATINGS:
+        if required.value <= rating:
+            return voltage.with_value(rating)
+    return required
+
+
+def format_value(*args):
+    strings = []
+    for arg in args:
+        if type(arg) == "enum":
+            strings.append(str(arg.value))
+        elif type(arg) == "list":
+            strings.append(", ".join([str(item) for item in arg]))
+        elif arg != None:
+            strings.append(str(arg))
+    return " ".join(strings)
+
+
+SMD_MOUNT = enum("SMD")
+SMD = SMD_MOUNT("SMD")
+
+R_PACKAGE = enum("0201", "0402", "0603", "0805", "1206", "1210", "2010", "2512")
+R_DEFAULT_PACKAGE = R_PACKAGE("0603")
+
+_METRIC = {
+    "01005": "01005_0402",
+    "0201": "0201_0603",
+    "0402": "0402_1005",
+    "0603": "0603_1608",
+    "0805": "0805_2012",
+    "1206": "1206_3216",
+    "1210": "1210_3225",
+    "1812": "1812_4532",
+    "1825": "1825_4564",
+    "2010": "2010_5025",
+    "2220": "2220_5750",
+    "2225": "2225_5664",
+    "2512": "2512_6332",
+    "3640": "3640_9110",
+}
+
+
+def _fp_map(pkg_enum, dir_name, prefix):
+    return {
+        p: "../kicad-footprints/" + dir_name + ".pretty/" + prefix + "_" + _METRIC[p.value] + "Metric.kicad_mod"
+        for p in pkg_enum.values()
+    }
+
+
+def _zip_dict(keys, vals):
+    return {keys[i]: vals[i] for i in range(len(keys))}
+
+
+_R_KEYS = ("0201", "0402", "0603", "0805", "1206", "1210", "2010", "2512")
+R_FOOTPRINTS = _fp_map(R_PACKAGE, "Resistor_SMD", "R")
+R_ESL = _zip_dict(_R_KEYS, ("150p", "300p", "500p", "700p", "1n", "1n", "1.5n", "2n"))
+R_CP = _zip_dict(_R_KEYS, ("20f", "40f", "50f", "80f", "100f", "120f", "150f", "200f"))
+
+_C_KEYS = ("01005", "0201", "0402", "0603", "0805", "1206", "1210", "1812", "1825", "2220", "2225", "3640")
+C_PACKAGE = enum(*_C_KEYS)
+C_DEFAULT_PACKAGE = C_PACKAGE("0603")
+C_DIELECTRIC = enum("C0G", "NP0", "X5R", "X7R", "X7S", "X7T", "Y5V", "Z5U")
+C_FOOTPRINTS = _fp_map(C_PACKAGE, "Capacitor_SMD", "C")
+C_ESL = _zip_dict(_C_KEYS, ("80p", "150p", "350p", "500p", "700p", "1n", "1n", "1.5n", "1.5n", "2n", "2n", "2.5n"))
+C_ESR = _zip_dict(_C_KEYS, ("50m", "30m", "10m", "5m", "3m", "2m", "2m", "1.5m", "1.5m", "1m", "1m", "1m"))
+
+LED_PACKAGE = enum("0201", "0402", "0603", "0805", "1206", "1210", "2010", "2512", "1812")
+LED_INFO = {
+    "red": ("Red", "Red", "1e-16"),
+    "green": ("Green", "Green", "1e-18"),
+    "blue": ("Blue", "Blue", "1e-20"),
+    "yellow": ("Yellow", "Yellow", "1e-17"),
+    "yellow-green": ("Green", "YellowGreen", "5e-18"),
+    "white": ("White", "White", "1e-20"),
+    "amber": ("Amber", "Amber", "5e-18"),
+    "orange": ("Orange", "Orange", "1e-17"),
+    "pink": ("Pink", "Pink", "1e-19"),
+    "uv": ("UV", "UV", "1e-21"),
+    "other": ("", "Other", "1e-17"),
+}
+LED_COLOR = enum(*LED_INFO.keys())
+LED_FOOTPRINTS = _fp_map(LED_PACKAGE, "LED_SMD", "LED")
+
+DIODE_FOOTPRINTS = {
+    k: "../kicad-footprints/Diode_SMD.pretty/D_" + v + ".kicad_mod"
+    for k, v in {
+        "DO-219AB": "SMF",
+        "DO-214AC": "SMA",
+        "DO-214AA": "SMB",
+        "DO-214AB": "SMC",
+        "SOD-123FL": "SOD-123F",
+        "SOD-123": "SOD-123",
+        "SOD-323": "SOD-323",
+        "SOD-523": "SOD-523",
+        "SOD-882": "SOD-882",
+    }.items()
+}
+
+L_FOOTPRINTS = _fp_map(R_PACKAGE, "Inductor_SMD", "L")
+L_RDC = _zip_dict(_R_KEYS, ("2", "800m", "300m", "150m", "80m", "60m", "40m", "30m"))
+L_CP_STEPS = ((1e-8, "100f"), (1e-7, "300f"), (1e-6, "1p"), (1e-5, "3p"), (1e-4, "10p"), (1e-3, "30p"))
+
+FB_DEFAULT_IMPEDANCE = Impedance("220Ohm")
+FB_DEFAULT_FREQUENCY = Frequency("100MHz")
+
+
+def optional_properties(base, **extra):
+    for k, v in extra.items():
+        if v:
+            base[k] = v
+    return base
+
+
+def device_symbol(name):
+    return Symbol("../kicad-symbols/Device.kicad_symdir/" + name + ".kicad_sym")
+
+
+def inductor_cp(value):
+    for limit, cp_val in L_CP_STEPS:
+        if value.value <= limit:
+            return cp_val
+    return "100p"
+
+
+def fb_spice_args(impedance, frequency, dcr):
+    rdc = dcr or "300m"
+    if impedance <= 0 or frequency <= 0:
+        return {"RDC": rdc, "L": "0", "RAC": impedance, "CP": "0"}
+    omega = 6.28318530717958 * frequency
+    return {"RDC": rdc, "L": impedance / omega, "RAC": impedance, "CP": 1.0 / (omega * impedance)}

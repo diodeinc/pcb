@@ -87,13 +87,14 @@ pub(super) fn push_feature_set_record(
     polarity: GeometryPolarity,
     copper_balance: Option<CopperBalanceMetadata>,
 ) -> u32 {
-    let spec_refs = push_spec_refs(doc, set.spec_refs.slice(&layer_feature.spec_refs));
+    let spec_refs = doc.push_spec_refs(set.spec_refs.slice(&layer_feature.spec_refs));
     let set_id = doc.feature_sets.len() as u32;
     doc.feature_sets.push(FeatureSet {
         layer,
         source_set_index,
         source_geometry_ref: set.geometry,
         component_ref: set.component_ref,
+        geometry_usage: set.geometry_usage,
         net: set.net,
         polarity,
         copper_balance: copper_balance.is_some(),
@@ -110,8 +111,6 @@ pub(super) fn push_feature_set_record(
     set_id
 }
 
-/// Append a lowered feature to its set, stamped with the step and source
-/// layer it came from.
 pub(super) fn push_extracted_feature(
     doc: &mut GeometryDocument,
     set_id: u32,
@@ -129,7 +128,8 @@ pub(super) fn push_extracted_feature(
 }
 
 /// One step's features on one layer, as a document of their own.
-pub fn extract_step_layer_local(
+#[cfg(test)]
+pub(crate) fn extract_step_layer_local(
     ipc: &Ipc2581,
     step: &Step,
     layers: &[Layer],
@@ -158,7 +158,7 @@ pub(super) fn append_step_layer(
     let mark = DocumentMark::of(doc);
     let feature_start = doc.features.len() as u32;
     let set_start = doc.feature_sets.len() as u32;
-    let spec_refs = push_spec_refs(doc, &layer.spec_refs);
+    let spec_refs = doc.push_spec_refs(&layer.spec_refs);
     let layer_index = doc.layers.len() as u32;
     doc.layers.push(GeometryLayer {
         name: layer_name.to_string(),
@@ -171,6 +171,7 @@ pub(super) fn append_step_layer(
     });
 
     let mut layer_bbox = BBox::empty();
+    let (mut warned_hole, mut warned_slot) = (false, false);
     let layer_polarity = map_polarity(layer.polarity.unwrap_or(Polarity::Positive));
     if layer_polarity == GeometryPolarity::Clear {
         push_negative_layer_plane(doc, layer_index, step, layer, &mut layer_bbox);
@@ -208,6 +209,25 @@ pub(super) fn append_step_layer(
 
             let set_features = set.features.slice(&layer_feature.features);
             for (feature_index, set_feature) in set_features.iter().enumerate() {
+                // The pass below images holes on DRILL layers and slots on
+                // fabrication layers; anywhere else they have no image.
+                let unplaced = match set_feature {
+                    SetFeature::Hole(_) if layer.layer_function != LayerFunction::Drill => {
+                        Some(("hole", &mut warned_hole))
+                    }
+                    SetFeature::Slot(_) if !layer.layer_function.is_fabrication() => {
+                        Some(("slot", &mut warned_slot))
+                    }
+                    _ => None,
+                };
+                if let Some((kind, warned)) = unplaced
+                    && !std::mem::replace(warned, true)
+                {
+                    doc.warn(format!(
+                        "Skipping every {kind} on layer '{layer_name}': a {:?} layer does not make one",
+                        layer.layer_function
+                    ));
+                }
                 let source = SourceRef {
                     set_index: set_index as u32,
                     feature_index: feature_index as u32,
@@ -252,11 +272,11 @@ pub(super) fn append_step_layer(
 
         for (set_index, set) in layer_feature.sets.iter().enumerate() {
             let polarity = set.polarity.map(map_polarity).unwrap_or(layer_polarity);
-            let copper_balance = set_copper_balance_metadata(
-                context.strings,
-                set.nonstandard_attributes
-                    .slice(&layer_feature.nonstandard_attributes),
-            )?;
+            let attributes = set
+                .nonstandard_attributes
+                .slice(&layer_feature.nonstandard_attributes);
+            let copper_balance = set_copper_balance_metadata(context.strings, attributes)?;
+            let mouse_bites = set_declares_mouse_bites(context.strings, attributes)?;
             let mut emitted = Vec::new();
             let set_features = set.features.slice(&layer_feature.features);
             let holes = set_features
@@ -279,7 +299,18 @@ pub(super) fn append_step_layer(
                 };
                 let mark = DocumentMark::of(doc);
                 let feature = match set_feature {
-                    SetFeature::Hole(hole) => extract_hole(source, set.geometry, hole, doc),
+                    SetFeature::Hole(hole) => {
+                        let mut feature = extract_hole(source, set.geometry, hole, doc);
+                        if mouse_bites {
+                            if feature.intent.plating != PlatingKind::NonPlated {
+                                bail!(
+                                    "a {ARRAY_SEPARATION_ATTRIBUTE_NAME} set holds a plated hole"
+                                );
+                            }
+                            feature.intent.role = FeatureRole::ArraySeparation;
+                        }
+                        feature
+                    }
                     SetFeature::Slot(slot) => {
                         extract_slot(context, source, set.geometry, slot, doc)?
                     }
@@ -448,6 +479,7 @@ pub(super) fn push_negative_layer_plane(
         source_set_index,
         source_geometry_ref: None,
         component_ref: None,
+        geometry_usage: None,
         net: None,
         polarity: GeometryPolarity::Dark,
         copper_balance: false,
@@ -711,8 +743,7 @@ pub(super) fn extract_pad(
     Ok(Some(feature))
 }
 
-/// A feature whose geometry is lowered to paths. A VOID shape clears whatever
-/// polarity its set paints.
+/// A VOID shape clears whatever polarity its set paints.
 pub(super) fn lowered_feature(
     kind: FeatureKind,
     polarity: GeometryPolarity,
@@ -733,7 +764,6 @@ pub(super) fn lowered_feature(
     feature
 }
 
-/// Give `feature` the paths pushed since `path_start`, and their bounds.
 pub(super) fn take_pushed_paths(
     doc: &GeometryDocument,
     feature: &mut GeometryFeature,
@@ -781,7 +811,6 @@ pub(super) fn feature_location_transform(x: f64, y: f64) -> Affine2 {
     Affine2::placement(Point::new(x, y), 0.0, Mirror::NONE, 1.0)
 }
 
-/// A dictionary primitive placed directly as a set feature.
 pub(super) fn extract_feature_primitive(
     context: &ExtractContext<'_>,
     net: Option<Symbol>,
@@ -871,7 +900,7 @@ pub(super) fn extract_fiducial(
     take_pushed_paths(doc, &mut feature, path_start);
     feature.shape = match primitive {
         StandardPrimitive::Circle(circle) => Some(SimpleShape::Circle {
-            diameter: circle.shape.diameter * placement.xform.scale,
+            diameter: circle.shape.diameter * placement.xform.scale.abs(),
         }),
         _ => None,
     };
@@ -1067,6 +1096,21 @@ pub(super) fn extract_polygon(
     feature
 }
 
+/// Declares every hole of a Set a mouse bite: an unplated drill that
+/// perforates a breakaway tab instead of serving the finished board.
+/// IPC-2581 has no element or enumeration for one.
+fn set_declares_mouse_bites(
+    strings: &Interner,
+    attributes: &[ipc2581::types::NonstandardAttribute],
+) -> Result<bool> {
+    let name = ARRAY_SEPARATION_ATTRIBUTE_NAME;
+    match nonstandard_attribute(strings, attributes, name, "STRING")? {
+        None => Ok(false),
+        Some(ARRAY_SEPARATION_MOUSE_BITE_VALUE) => Ok(true),
+        Some(value) => bail!("unknown {name} value '{value}'"),
+    }
+}
+
 pub(super) fn extract_hole(
     source: SourceRef,
     padstack_ref: Option<Symbol>,
@@ -1075,7 +1119,7 @@ pub(super) fn extract_hole(
 ) -> GeometryFeature {
     let placement = ipc_placement(Point::new(hole.x, hole.y), hole.xform);
     let path_start = doc.arena.paths.len() as u32;
-    let size = hole.diameter * placement.xform.scale;
+    let size = hole.diameter * placement.xform.scale.abs();
     let (outline, shape) = match hole.shape {
         IpcHoleShape::Circle => (
             shapes::ellipse(hole.diameter, hole.diameter),
@@ -1091,7 +1135,7 @@ pub(super) fn extract_hole(
     let mut feature = GeometryFeature::new(FeatureKind::Hole, GeometryPolarity::Dark);
     feature.source = source;
     feature.source_name = hole.name;
-    feature.spec_refs = push_spec_refs(doc, &hole.spec_refs);
+    feature.spec_refs = doc.push_spec_refs(&hole.spec_refs);
     take_pushed_paths(doc, &mut feature, path_start);
     feature.shape = Some(shape);
     apply_ipc_placement(&mut feature, placement);
@@ -1118,8 +1162,8 @@ pub(super) fn extract_slot(
         SlotShape::Primitive(primitive) => {
             if let StandardPrimitive::Oval(oval) = primitive {
                 shape = Some(SimpleShape::Oval {
-                    width: oval.shape.size.width * placement.xform.scale,
-                    height: oval.shape.size.height * placement.xform.scale,
+                    width: oval.shape.size.width * placement.xform.scale.abs(),
+                    height: oval.shape.size.height * placement.xform.scale.abs(),
                 });
             }
             let _ = lower_standard_primitive(context, doc, primitive, placement.transform)?;

@@ -15,7 +15,7 @@ use crate::{
 
 #[path = "bus.rs"]
 mod bus;
-pub(crate) use bus::is_bus_junction;
+pub(crate) use bus::{bus_aliases, is_bus_junction};
 
 const SCH_IU_PER_MM: f64 = 10_000.0;
 
@@ -126,57 +126,69 @@ pub enum ConnectivityItemRef {
     },
 }
 
-/// All physical pins, including hidden pins, without building electrical islands.
-/// Union and driver resolution never alter a connectable's pin or terminal.
-pub(crate) fn physical_pin_terminals(
-    document: &SchDocument,
-) -> Result<BTreeMap<PhysicalPinRef, Terminal>> {
-    let mut pins = BTreeMap::new();
-    for page in page_connectivity(document, PinVisibility::IncludeHidden)? {
-        pins.extend(
-            page?
-                .connectables
-                .into_iter()
-                .filter_map(|item| item.pin.zip(item.terminal)),
-        );
-    }
-    Ok(pins)
-}
-
 pub(crate) fn reduce_with_provenance(
     document: &SchDocument,
     pin_visibility: PinVisibility,
 ) -> Result<PhysicalConnectivity> {
-    let mut components = Vec::new();
-    let mut groups = Vec::new();
-    let mut islands = BTreeMap::new();
-    for page in page_connectivity(document, pin_visibility)? {
-        let PageConnectivity {
-            id,
-            components: page_components,
-            mut connectables,
-        } = page?;
+    Ok(reduce_with_provenance_impl(document, pin_visibility, false)?.0)
+}
+
+pub(crate) fn reduce_with_provenance_and_pins(
+    document: &SchDocument,
+    pin_visibility: PinVisibility,
+) -> Result<(PhysicalConnectivity, BTreeMap<PhysicalPinRef, Terminal>)> {
+    reduce_with_provenance_impl(document, pin_visibility, true)
+}
+
+fn reduce_with_provenance_impl(
+    document: &SchDocument,
+    pin_visibility: PinVisibility,
+    collect_pins: bool,
+) -> Result<(PhysicalConnectivity, BTreeMap<PhysicalPinRef, Terminal>)> {
+    let page_results = map_page_connectables(
+        document,
+        pin_visibility,
+        |id, page_components, mut connectables| {
+            let page_pins: Vec<_> = if collect_pins {
+                connectables
+                    .iter()
+                    .filter_map(|item| Some((item.pin.clone()?, item.terminal.clone()?)))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let mut union_find = UnionFind::new(connectables.len());
+            union_internal_connections(&connectables, &mut union_find);
+            union_touching(&connectables, &mut union_find);
+            resolve_legacy_power_drivers(&mut connectables, &mut union_find);
+            union_same_page_drivers(&connectables, &mut union_find);
+            let page_groups = connection_groups(&id, connectables, union_find);
+            (page_components, page_groups, page_pins)
+        },
+    )?;
+
+    let (mut components, mut groups, mut islands, mut pins) =
+        (Vec::new(), Vec::new(), BTreeMap::new(), BTreeMap::new());
+    for (page_components, mut page_groups, page_pins) in page_results {
         components.extend(page_components);
-        let mut union_find = UnionFind::new(connectables.len());
-        union_internal_connections(&connectables, &mut union_find);
-        union_touching(&connectables, &mut union_find);
-        resolve_legacy_power_drivers(&mut connectables, &mut union_find);
-        union_same_page_drivers(&connectables, &mut union_find);
-        let mut page_groups = connection_groups(&id, connectables, union_find);
         for group in &mut page_groups {
             islands.insert(group.island.clone(), std::mem::take(&mut group.provenance));
         }
         groups.extend(page_groups);
+        pins.extend(page_pins);
     }
     components.sort();
     components.dedup();
-    Ok(PhysicalConnectivity {
-        graph: ConnectivityGraph {
-            components,
-            groups: merge_scoped_groups(groups),
+    Ok((
+        PhysicalConnectivity {
+            graph: ConnectivityGraph {
+                components,
+                groups: merge_scoped_groups(groups),
+            },
+            islands,
         },
-        islands,
-    })
+        pins,
+    ))
 }
 
 pub(crate) struct PageInstance<'a> {
@@ -329,17 +341,14 @@ impl PagesByFile {
     }
 }
 
-struct PageConnectivity {
-    id: String,
-    components: Vec<ComponentNode>,
-    connectables: Vec<Connectable>,
-}
-
-/// Traverse hierarchy and decode page data once per consumer, one page at a time.
-fn page_connectivity(
+/// Traverse hierarchy and decode page connectables in parallel when multi-page.
+fn map_page_connectables<T: Send>(
     document: &SchDocument,
     pin_visibility: PinVisibility,
-) -> Result<impl Iterator<Item = Result<PageConnectivity>> + '_> {
+    f: impl Fn(String, Vec<ComponentNode>, Vec<Connectable>) -> T + Sync,
+) -> Result<Vec<T>> {
+    use rayon::prelude::*;
+
     let instances = page_instances(document)?;
     let buses = bus::collect(&instances, &document.bus_aliases)?;
     let mut instance_counts = BTreeMap::new();
@@ -348,24 +357,23 @@ fn page_connectivity(
             .entry(instance.page.id.as_str())
             .or_insert(0usize) += 1;
     }
-    let mut definitions = BTreeMap::<_, BTreeMap<_, _>>::new();
-    Ok(instances
-        .into_iter()
-        .zip(buses)
-        .map(move |(instance, buses)| {
-            let (components, connectables) = collect_page_connectables(
-                &instance,
-                instance_counts[instance.page.id.as_str()] > 1,
-                definitions.entry(instance.page.id.clone()).or_default(),
-                pin_visibility,
-                &buses,
-            )?;
-            Ok(PageConnectivity {
-                id: instance.id,
-                components,
-                connectables,
-            })
-        }))
+    let pairs: Vec<_> = instances.into_iter().zip(buses).collect();
+    let run = |(instance, page_buses): (PageInstance<'_>, bus::PageBuses)| -> Result<T> {
+        let mut definitions = BTreeMap::new();
+        let (components, connectables) = collect_page_connectables(
+            &instance,
+            instance_counts[instance.page.id.as_str()] > 1,
+            &mut definitions,
+            pin_visibility,
+            &page_buses,
+        )?;
+        Ok(f(instance.id, components, connectables))
+    };
+    if pairs.len() > 1 {
+        pairs.into_par_iter().map(run).collect()
+    } else {
+        pairs.into_iter().map(run).collect()
+    }
 }
 
 /// Every connectable item of one page instance, before any union step.
@@ -545,10 +553,7 @@ pub(crate) fn cut_graph(document: &SchDocument, pin_visibility: PinVisibility) -
         edges: Vec::new(),
     };
     let mut shared_nodes = BTreeMap::<String, usize>::new();
-    for page in page_connectivity(document, pin_visibility)? {
-        let PageConnectivity {
-            id, connectables, ..
-        } = page?;
+    for (id, connectables) in map_page_connectables(document, pin_visibility, |id, _, c| (id, c))? {
         let base = graph.nodes.len();
         for item in &connectables {
             graph.nodes.push(CutNode {

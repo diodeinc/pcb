@@ -32,13 +32,20 @@ fn single_feature_offset(locations: &[Point], xform: Option<Xform>) -> Point {
 
 /// Parses the typed model of `doc`.
 pub(crate) fn parse(doc: &Dom) -> Result<Ipc2581> {
-    let parser = Parser {
-        doc,
-        interner: Interner::new(),
-        ecad_units: None,
-        specs: HashMap::new(),
+    Parser::new(doc).parse_document()
+}
+
+/// Parses only the document's `Avl` section, if present, skipping `Ecad`.
+pub(crate) fn parse_avl(doc: &Dom) -> Result<Option<(Avl, Interner)>> {
+    let Some(node) = doc
+        .children(doc.root())
+        .find(|&child| doc.name(child) == "Avl")
+    else {
+        return Ok(None);
     };
-    parser.parse_document()
+    let mut parser = Parser::new(doc);
+    let avl = parser.parse_avl(&node)?;
+    Ok(Some((avl, parser.interner)))
 }
 
 struct Parser<'a> {
@@ -51,6 +58,15 @@ struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
+    fn new(doc: &'a Dom<'a>) -> Self {
+        Self {
+            doc,
+            interner: Interner::new(),
+            ecad_units: None,
+            specs: HashMap::new(),
+        }
+    }
+
     fn name(&self, node: &Node) -> &'a str {
         self.doc.name(*node)
     }
@@ -84,13 +100,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_document(mut self) -> Result<Ipc2581> {
-        let root = self.doc.root();
-        if self.name(&root) != "IPC-2581" {
-            return Err(Ipc2581Error::InvalidStructure(format!(
-                "Expected root element 'IPC-2581', found '{}'",
-                self.name(&root)
-            )));
-        }
+        let root = self.doc.ipc_root()?;
         let revision = self.required_attr(&root, "revision", "IPC-2581")?;
 
         let mut content_node = None;
@@ -614,8 +624,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_poly(&mut self, node: &Node, units: Units, missing: &'static str) -> Result<Poly> {
-        // Nearly every child is a point, so their count sizes the table once.
-        let mut points = Vec::with_capacity(self.element_children(node).count());
+        let mut points = Vec::with_capacity(8);
         let mut curves = Vec::new();
         let mut begin = None;
         let mut xform = None;
@@ -624,10 +633,10 @@ impl<'a> Parser<'a> {
         points.push(ORIGIN);
         for child in self.element_children(node) {
             match self.name(&child) {
-                "PolyBegin" => begin = Some(self.point(&child, "x", "y", "PolyBegin", units)?),
                 "PolyStepSegment" => {
                     points.push(self.point(&child, "x", "y", "PolyStepSegment", units)?)
                 }
+                "PolyBegin" => begin = Some(self.point(&child, "x", "y", "PolyBegin", units)?),
                 "PolyStepCurve" => {
                     curves.push(PolyCurve {
                         point: points.len() as u32,
@@ -656,9 +665,22 @@ impl<'a> Parser<'a> {
         element: &'static str,
         units: Units,
     ) -> Result<Point> {
+        let (xv, yv) = self.doc.attr_pair(*node, x, y);
+        let parse_coord = |raw: Option<&str>, attr: &'static str| -> Result<f64> {
+            let raw = raw.ok_or(Ipc2581Error::MissingAttribute { element, attr })?;
+            let value: f64 = fast_float2::parse(raw.trim()).map_err(|_| {
+                Ipc2581Error::InvalidAttribute(format!("Invalid float for {attr}: {raw}"))
+            })?;
+            if !value.is_finite() {
+                return Err(Ipc2581Error::InvalidAttribute(format!(
+                    "Invalid float for {attr}: {raw}"
+                )));
+            }
+            Ok(crate::units::to_mm(value, units))
+        };
         Ok(Point {
-            x: self.mm(node, x, element, units)?,
-            y: self.mm(node, y, element, units)?,
+            x: parse_coord(xv, x)?,
+            y: parse_coord(yv, y)?,
         })
     }
 
@@ -936,8 +958,8 @@ impl<'a> Parser<'a> {
         self.attr(node, attr).map(from_ipc).transpose()
     }
 
-    fn parse_ipc_integer(&self, value: Symbol, attr: &str, positive: bool) -> Result<u32> {
-        let source = self.interner.resolve(value).trim();
+    fn parse_ipc_integer(value: &str, attr: &str, positive: bool) -> Result<u32> {
+        let source = value.trim();
         let parsed = source.parse::<u32>().map_err(|_| {
             Ipc2581Error::InvalidAttribute(format!("Invalid integer value for {attr}: {source}"))
         })?;
@@ -1265,6 +1287,7 @@ impl<'a> Parser<'a> {
         let name = self.required_attr(node, "name", "Stackup")?;
         let overall_thickness = self.opt_mm(node, "overallThickness", units)?;
         let where_measured = self.opt_enum(node, "whereMeasured", WhereMeasured::from_ipc)?;
+        let status = self.opt_enum(node, "stackupStatus", StackupStatus::from_ipc)?;
         let (tol_percent, tol_plus, tol_minus) = self.parse_tolerances(node, units)?;
 
         let mut layers = Vec::new();
@@ -1278,6 +1301,7 @@ impl<'a> Parser<'a> {
             name,
             overall_thickness,
             where_measured,
+            status,
             tol_plus,
             tol_minus,
             tol_percent,
@@ -1340,6 +1364,7 @@ impl<'a> Parser<'a> {
         let mut step = Step {
             name: self.required_attr(node, "name", "Step")?,
             step_type: self.opt_enum(node, "type", StepType::from_ipc)?,
+            nonstandard_attributes: Vec::new(),
             datum: None,
             profile: None,
             step_repeats: Vec::new(),
@@ -1352,6 +1377,9 @@ impl<'a> Parser<'a> {
         };
         for child in self.element_children(node) {
             match self.name(&child) {
+                "NonstandardAttribute" => step
+                    .nonstandard_attributes
+                    .push(self.parse_nonstandard_attribute(&child)?),
                 "Datum" => step.datum = Some(self.parse_datum(&child)?),
                 "Profile" => step.profile = Some(self.parse_profile(&child)?),
                 "StepRepeat" => step.step_repeats.push(self.parse_step_repeat(&child)?),
@@ -1642,14 +1670,13 @@ impl<'a> Parser<'a> {
 
     fn parse_text(&mut self, node: &Node, units: Units) -> Result<Text> {
         let text_string = self.required_attr(node, "textString", "Text")?;
-        let font_size_raw = self.required_attr(node, "fontSize", "Text")?;
-        let font_size = self.parse_ipc_integer(font_size_raw, "fontSize", true)?;
+        let font_size = self.required_str(node, "fontSize", "Text")?;
         let xform = self.parse_xform_child(node, units)?;
         let bounding_box = self.required_child(node, "BoundingBox", "BoundingBox in Text")?;
         Ok(Text {
             text_string,
-            font_size,
-            font_size_raw,
+            font_size: Self::parse_ipc_integer(font_size, "fontSize", true)?,
+            font_size_raw: self.interner.intern(font_size),
             xform,
             bounding_box: self.bounding_box(&bounding_box, "BoundingBox", units)?,
             font_ref: self
@@ -2261,16 +2288,16 @@ impl<'a> Parser<'a> {
 
     fn parse_bom_item(&mut self, node: &Node) -> Result<BomItem> {
         let oem_design_number_ref = self.required_attr(node, "OEMDesignNumberRef", "BomItem")?;
-        let quantity_raw = self.required_attr(node, "quantity", "BomItem")?;
-        let pin_count_raw = self.optional_attr(node, "pinCount");
+        let quantity = self.required_str(node, "quantity", "BomItem")?;
+        let pin_count = self.attr(node, "pinCount");
         let mut item = BomItem {
             oem_design_number_ref,
-            quantity: self.interner.resolve(quantity_raw).parse().ok(),
-            quantity_raw,
-            pin_count: pin_count_raw
-                .map(|value| self.parse_ipc_integer(value, "pinCount", false))
+            quantity: quantity.parse().ok(),
+            quantity_raw: self.interner.intern(quantity),
+            pin_count: pin_count
+                .map(|value| Self::parse_ipc_integer(value, "pinCount", false))
                 .transpose()?,
-            pin_count_raw,
+            pin_count_raw: pin_count.map(|value| self.interner.intern(value)),
             category: self.opt_enum(node, "category", BomCategory::from_ipc)?,
             internal_part_number: self.optional_attr(node, "internalPartNumber"),
             description: self.optional_attr(node, "description"),
@@ -2340,11 +2367,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_bom_find_designator(&mut self, node: &Node) -> Result<BomFindDesignator> {
-        let number_raw = self.required_attr(node, "number", "FindDes")?;
-        let number = self.parse_ipc_integer(number_raw, "number", true)?;
+        let number = self.required_str(node, "number", "FindDes")?;
         Ok(BomFindDesignator {
-            number,
-            number_raw,
+            number: Self::parse_ipc_integer(number, "number", true)?,
+            number_raw: self.interner.intern(number),
             layer_ref: self.optional_attr(node, "layerRef"),
             model_ref: self.optional_attr(node, "modelRef"),
         })
@@ -2592,10 +2618,7 @@ enum Sign {
 fn parse_f64(value: &str, attr: &str, sign: Sign, units: Option<Units>) -> Result<f64> {
     let invalid =
         |why: &str| Ipc2581Error::InvalidAttribute(format!("Value for {attr} {why}: {value}"));
-    let parsed = value
-        .trim()
-        .parse::<f64>()
-        .map_err(|_| invalid("is not a number"))?;
+    let parsed: f64 = fast_float2::parse(value.trim()).map_err(|_| invalid("is not a number"))?;
     if matches!(sign, Sign::NonNegative) && !(0.0..=3.4e38).contains(&parsed) {
         return Err(invalid("is outside the IPC-2581C non-negative range"));
     }

@@ -13,7 +13,8 @@ use pcb_ir::geom::{BBox, ContourSet};
 
 use crate::ipc2581::Ipc2581;
 use pcb_ir::dialects::ipc::ArtworkScope;
-use pcb_ir::import::ipc2581::{ImportedDesign, import_design};
+use pcb_ir::dialects::ipc::Design;
+use pcb_ir::import::ipc2581::import_design;
 
 /// Cells across the panel's longer side.
 ///
@@ -189,7 +190,7 @@ pub(crate) fn physical_stack(ipc: &Ipc2581) -> Result<(ThermalStack, Vec<String>
 }
 
 /// The plate warp is estimated for: the root Step, a panel or a lone board.
-fn panel_bounds(imported: &ImportedDesign) -> Result<BBox> {
+fn panel_bounds(imported: &Design) -> Result<BBox> {
     pcb_ir::dialects::ipc::root_step(&imported.geometry)
         .map(|(_, step)| step.bbox)
         .filter(|bbox| !bbox.is_empty())

@@ -80,13 +80,42 @@ fn import_explains_how_to_upgrade_pre_kicad_9_projects() {
         (uuid "00000000-0000-0000-0000-000000000003") (paper "A4") (lib_symbols))"#,
     );
     sandbox.write("legacy/board.pro", "update=legacy\n");
+    // KiCad 10 nightlies (10.99) write formats newer than any release.
+    sandbox.write(
+        "nightly-sch/board.kicad_sch",
+        STANDALONE_FIXTURE.replace("(version 20250114)", "(version 20260701)"),
+    );
+    sandbox.write("nightly-pcb/board.kicad_sch", STANDALONE_FIXTURE);
+    sandbox.write("nightly-pcb/board.kicad_pro", PROJECT_FIXTURE);
+    sandbox.write(
+        "nightly-pcb/board.kicad_pcb",
+        PCB_FIXTURE.replacen("(version 20241229)", "(version 20260701)", 1),
+    );
+    // A layout-only project whose `.kicad_pro` names a top-level sheet that does not exist.
+    let mut layout_only: serde_json::Value = serde_json::from_str(PROJECT_FIXTURE).unwrap();
+    layout_only["schematic"]["top_level_sheets"] =
+        serde_json::json!([{ "filename": "board final.kicad_sch", "name": "board" }]);
+    sandbox.write("layout-only/board.kicad_pro", layout_only.to_string());
+    sandbox.write("layout-only/board.kicad_pcb", PCB_FIXTURE);
 
     for (input, expected) in [
+        (
+            "layout-only/board.kicad_pro",
+            "has a board but no schematic (board final.kicad_sch does not exist)",
+        ),
         (
             "source/board.kicad_sch",
             "failed to parse child.kicad_sch\n  KiCad schematic version 20231120 is older than KiCad 9; upgrade it with `kicad-cli sch upgrade <file>`",
         ),
         ("legacy/board.pro", "board.pro is a KiCad 5 legacy file"),
+        (
+            "nightly-sch/board.kicad_sch",
+            "failed to parse board.kicad_sch\n  KiCad schematic version 20260701 is newer than KiCad 10, as saved by a KiCad nightly; expected KiCad 9 version 20250114 or KiCad 10 version 20260306",
+        ),
+        (
+            "nightly-pcb/board.kicad_pro",
+            "board.kicad_pcb\n  KiCad board version 20260701 is newer than KiCad 10 (version 20260206)",
+        ),
     ] {
         let import = sandbox
             .run("pcbc", ["import", input, "out"])
@@ -98,6 +127,9 @@ fn import_explains_how_to_upgrade_pre_kicad_9_projects() {
         let stderr = String::from_utf8_lossy(&import.stderr);
         assert!(!import.status.success());
         assert!(stderr.contains(expected), "unexpected stderr:\n{stderr}");
+        // Rejected before KiCad runs, and a failed import leaves no output behind.
+        assert!(!stderr.contains("ERC"), "unexpected stderr:\n{stderr}");
+        assert!(!sandbox.root_path().join("out").exists());
     }
 }
 
@@ -111,21 +143,7 @@ fn validation_extraction_and_materialization_share_one_source_snapshot() {
     sandbox.write("mutated-project", "not a KiCad project\n");
     sandbox.write("mutated-pcb", "not a KiCad PCB\n");
 
-    let real_kicad_cli = std::env::var_os("KICAD_CLI")
-        .map(std::path::PathBuf::from)
-        .filter(|path| path.is_file())
-        .or_else(|| {
-            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
-                .map(|dir| dir.join("kicad-cli"))
-                .find(|path| path.is_file())
-        })
-        .or_else(platform_kicad_cli);
-    assert!(
-        real_kicad_cli.as_ref().is_some_and(|path| path.is_file()),
-        "could not locate the real kicad-cli"
-    );
-    let real_kicad_cli = real_kicad_cli.unwrap();
-
+    let real_kicad_cli = real_kicad_cli();
     let wrapper = write_kicad_cli_wrapper(sandbox.root_path());
 
     let source_root = sandbox.root_path().join("source");
@@ -215,6 +233,19 @@ fn read_zip_entry(archive_path: &std::path::Path, entry_name: &str) -> Vec<u8> {
     let mut bytes = Vec::new();
     entry.read_to_end(&mut bytes).expect("read archived source");
     bytes
+}
+
+fn real_kicad_cli() -> std::path::PathBuf {
+    std::env::var_os("KICAD_CLI")
+        .map(std::path::PathBuf::from)
+        .filter(|path| path.is_file())
+        .or_else(|| {
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                .map(|dir| dir.join("kicad-cli"))
+                .find(|path| path.is_file())
+        })
+        .or_else(platform_kicad_cli)
+        .expect("could not locate the real kicad-cli")
 }
 
 #[cfg(target_os = "linux")]
@@ -751,7 +782,10 @@ fn reimport_refuses_without_force_and_force_regenerates() {
         .unwrap();
     assert!(!conflict.status.success());
     assert!(
-        String::from_utf8_lossy(&conflict.stderr).contains("conflicts with retained KiCad project")
+        String::from_utf8_lossy(&conflict.stderr)
+            .contains("conflicts with retained KiCad project",)
+            && String::from_utf8_lossy(&conflict.stderr)
+                .contains("The source has no board, so --force keeps the existing eda/ layout")
     );
     assert!(!output.join("eda/layout.kicad_pro").exists());
     assert_eq!(fs::read_to_string(component).unwrap(), regenerated);
@@ -799,6 +833,234 @@ fn force_reimports_from_its_own_project_directory() {
 }
 
 #[test]
+fn project_directory_import_replaces_an_existing_repositorys_board() {
+    let mut sandbox = sandbox();
+    let new = sandbox
+        .run(
+            "pcbc",
+            ["new", "board", "starter", "github.com/diodeinc/starter"],
+        )
+        .stderr_capture()
+        .unchecked()
+        .run()
+        .unwrap();
+    assert!(
+        new.status.success(),
+        "{}",
+        String::from_utf8_lossy(&new.stderr)
+    );
+    // Diode's board starter links an empty KiCad project of its own.
+    sandbox.write("starter/eda/eda.kicad_pro", "{}\n");
+    let starter_zen = sandbox.root_path().join("starter/starter.zen");
+    let starter_source = fs::read_to_string(&starter_zen).unwrap();
+    let manifest = fs::read_to_string(sandbox.root_path().join("starter/pcb.toml")).unwrap();
+
+    // An extracted project archive, with copies of the project that are not the project.
+    sandbox.write("project/board/layout.kicad_sch", STANDALONE_FIXTURE);
+    sandbox.write("project/board/layout.kicad_pro", PROJECT_FIXTURE);
+    sandbox.write("project/board/layout.kicad_pcb", PCB_FIXTURE);
+    sandbox.write("project/__MACOSX/board/._layout.kicad_pro", "metadata");
+    sandbox.write(
+        "project/board/layout-backups/old/layout.kicad_pro",
+        PROJECT_FIXTURE,
+    );
+    sandbox.write("project/board/.history/layout.kicad_pro", PROJECT_FIXTURE);
+    sandbox.write("project/board/._layout.kicad_pro", "metadata");
+    sandbox.write("project/board/_autosave-layout.kicad_pro", PROJECT_FIXTURE);
+    sandbox.write("project/other/other.kicad_pro", PROJECT_FIXTURE);
+    let import = |sandbox: &mut Sandbox| {
+        sandbox
+            .run(
+                "pcbc",
+                ["import", "project", "starter", "--force", "--skip-drc"],
+            )
+            .stderr_capture()
+            .unchecked()
+            .run()
+            .unwrap()
+    };
+
+    let ambiguous = import(&mut sandbox);
+    let stderr = String::from_utf8_lossy(&ambiguous.stderr);
+    assert!(!ambiguous.status.success());
+    assert!(
+        stderr.contains("Found 2 KiCad projects")
+            && stderr.contains("board/layout.kicad_pro")
+            && stderr.contains("other/other.kicad_pro"),
+        "unexpected stderr:\n{stderr}"
+    );
+    assert_eq!(fs::read_to_string(&starter_zen).unwrap(), starter_source);
+
+    fs::remove_dir_all(sandbox.root_path().join("project/other")).unwrap();
+    let imported = import(&mut sandbox);
+    assert!(
+        imported.status.success(),
+        "{}",
+        String::from_utf8_lossy(&imported.stderr)
+    );
+    let output = sandbox.root_path().join("starter");
+    // The repository's board is the imported design; no second board appears beside it.
+    let board = fs::read_to_string(&starter_zen).unwrap();
+    assert!(board.contains("components/"), "{board}");
+    assert!(!output.join("layout.zen").exists());
+    assert_eq!(
+        fs::read_to_string(output.join("pcb.toml")).unwrap(),
+        manifest
+    );
+    assert!(output.join("eda/layout.kicad_pcb").is_file());
+    assert!(!output.join("eda/eda.kicad_pro").exists());
+
+    // Without a [board] path, the board is the repository's only root .zen.
+    let pathless = manifest
+        .lines()
+        .filter(|line| !line.starts_with("path = "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(output.join("pcb.toml"), &pathless).unwrap();
+    fs::rename(&starter_zen, output.join("board.zen")).unwrap();
+    let reimported = import(&mut sandbox);
+    assert!(
+        reimported.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reimported.stderr)
+    );
+    assert!(
+        fs::read_to_string(output.join("board.zen"))
+            .unwrap()
+            .contains("components/")
+    );
+    assert!(!output.join("layout.zen").exists());
+}
+
+#[test]
+fn power_flags_with_real_references_stay_schematic_only() {
+    // A PWR_FLAG renamed from `#FLG` to `FLG1` reaches KiCad's netlist like a part, but it is a
+    // footprintless power symbol and must not become a physical component.
+    let font = "(effects (font (size 1.27 1.27)))";
+    let definition = format!(
+        r##"(lib_symbols
+        (symbol "power:PWR_FLAG" (power) (in_bom yes) (on_board yes)
+            (property "Reference" "#FLG" (at 0 0 0) {font})
+            (property "Value" "PWR_FLAG" (at 0 0 0) {font})
+            (symbol "PWR_FLAG_0_0" (pin power_out line (at 0 0 90) (length 0)
+                (name "~" {font}) (number "1" {font}))))
+"##
+    );
+    // R1's pins are at y = 104.14 and 111.76.
+    // Each flag also carries a stale `R1` annotation from another project, which must not
+    // remove the real R1.
+    let flags = [("FLG1", 104.14), ("FLG2", 111.76)]
+        .map(|(reference, y)| {
+            format!(
+                r#"(symbol (lib_id "power:PWR_FLAG") (at 101.6 {y} 0) (unit 1)
+                (in_bom yes) (on_board yes) (dnp no) (uuid "00000000-0000-0000-0000-000000f1a{y:03.0}")
+                (property "Reference" "{reference}" (at 101.6 {y} 0) {font})
+                (property "Value" "PWR_FLAG" (at 101.6 {y} 0) {font})
+                (pin "1" (uuid "00000000-0000-0000-0000-000000f1b{y:03.0}"))
+                (instances (project "layout" (path "/7cb90b3f-e87a-4fd9-8f47-56f0aef646ac"
+                    (reference "{reference}") (unit 1)))
+                    (project "other" (path "/00000000-0000-0000-0000-00000000dead"
+                        (reference "R1") (unit 1)))))
+"#
+            )
+        })
+        .concat();
+    let schematic = STANDALONE_FIXTURE
+        .replacen("(lib_symbols\n", &definition, 1)
+        .replacen(
+            "\t(sheet_instances",
+            &format!("{flags}\t(sheet_instances"),
+            1,
+        );
+    let mut sandbox = sandbox();
+    sandbox.write("layout.kicad_sch", &schematic);
+
+    let import = sandbox
+        .run("pcbc", ["import", "layout.kicad_sch", "out"])
+        .stderr_capture()
+        .unchecked()
+        .run()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&import.stderr);
+    assert!(import.status.success(), "import failed:\n{stderr}");
+    // The flags join R1's nets without adding endpoints: the same six single-pin partitions.
+    assert!(stderr.contains("Validated generated Zener against 6 physical-pin partition(s)"));
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(extraction_report(&stderr)).unwrap()).unwrap();
+    assert!(
+        source_physical_partitions(&report)
+            .iter()
+            .flatten()
+            .all(|pin| pin.starts_with('R')),
+        "power flags became components"
+    );
+    assert!(source_physical_partitions(&report).contains(&vec!["R1:1".to_string()]));
+    let output = sandbox.root_path().join("out");
+    assert!(
+        !fs::read_to_string(output.join("layout.zen"))
+            .unwrap()
+            .contains("FLG")
+    );
+    let native = fs::read_to_string(output.join("eda/layout.kicad_sch")).unwrap();
+    assert!(native.contains(r#""FLG1""#) && native.contains(r#""FLG2""#));
+}
+
+#[test]
+fn skip_drc_imports_a_board_without_running_kicad_drc() {
+    let mut sandbox = sandbox();
+    sandbox.write("source/layout.kicad_sch", STANDALONE_FIXTURE);
+    sandbox.write("source/layout.kicad_pro", PROJECT_FIXTURE);
+    sandbox.write("source/layout.kicad_pcb", PCB_FIXTURE);
+    // Stands in for a DRC run that never finishes in time.
+    let wrapper = sandbox.root_path().join("kicad-cli-no-drc");
+    fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+[ "$1 $2" = "pcb drc" ] && { echo "DRC must not run" >&2; exit 1; }
+exec "$PCB_TEST_REAL_KICAD_CLI" "$@"
+"#,
+    )
+    .unwrap();
+    let mut permissions = fs::metadata(&wrapper).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    fs::set_permissions(&wrapper, permissions).unwrap();
+    sandbox.env("KICAD_CLI", wrapper.to_string_lossy()).env(
+        "PCB_TEST_REAL_KICAD_CLI",
+        real_kicad_cli().to_string_lossy(),
+    );
+
+    let mut import = |extra: &[&str]| {
+        sandbox
+            .run(
+                "pcbc",
+                [&["import", "source/layout.kicad_pro", "out"], extra].concat(),
+            )
+            .stderr_capture()
+            .unchecked()
+            .run()
+            .unwrap()
+    };
+    let with_drc = import(&[]);
+    assert!(!with_drc.status.success());
+    assert!(String::from_utf8_lossy(&with_drc.stderr).contains("DRC must not run"));
+
+    let skipped = import(&["--skip-drc"]);
+    let stderr = String::from_utf8_lossy(&skipped.stderr);
+    assert!(skipped.status.success(), "import failed:\n{stderr}");
+    assert!(stderr.contains("Skipping KiCad DRC"));
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(extraction_report(&stderr)).unwrap()).unwrap();
+    assert_eq!(report["validation"]["drc_skipped"], true);
+    assert!(report["validation"]["schematic_parity_ok"].is_null());
+    assert!(
+        sandbox
+            .root_path()
+            .join("out/eda/layout.kicad_pcb")
+            .is_file()
+    );
+}
+
+#[test]
 fn missing_footprint_assignment_preserves_unset_marker_and_still_imports() {
     let mut sandbox = sandbox();
     sandbox.write(
@@ -824,6 +1086,84 @@ fn missing_footprint_assignment_preserves_unset_marker_and_still_imports() {
     )
     .expect("read generated component without a footprint assignment");
     assert!(generated_component.contains("footprint=\"~\""));
+}
+
+/// Sourcing fields, designators, and BOM membership live on the placed instances. The library
+/// symbol's generic `U` prefix and `(in_bom no)` default must not replace them.
+#[test]
+fn import_keeps_instance_sourcing_designators_and_bom_membership() {
+    let mut sandbox = sandbox();
+    let hidden = "(at 0 0 0) (effects (font (size 1.27 1.27)) (hide yes))";
+    let schematic = STANDALONE_FIXTURE
+        .replace("(in_bom no)", "(in_bom yes)")
+        .replacen("(in_bom yes)", "(in_bom no)", 1)
+        .replace("\"Reference\" \"R\"\n", "\"Reference\" \"U\"\n")
+        .replace(
+            "\n\t\t(property \"Datasheet\"",
+            &format!(
+                "\n\t\t(property \"MPN\" \"ERJ-2RKF1003X\" {hidden})\n\t\t(property \"MFR\" \"Panasonic\" {hidden})\n\t\t(property \"Datasheet\""
+            ),
+        );
+    assert_eq!(schematic.matches("\"Panasonic\"").count(), 3);
+    assert!(schematic.contains("\"Reference\" \"U\"\n"));
+    sandbox.write("layout.kicad_sch", &schematic);
+
+    let import = sandbox
+        .run("pcbc", ["import", "layout.kicad_sch", "out"])
+        .stdout_capture()
+        .stderr_capture()
+        .unchecked()
+        .run()
+        .expect("run pcbc import");
+    assert!(
+        import.status.success(),
+        "import failed:\n{}",
+        String::from_utf8_lossy(&import.stderr)
+    );
+
+    // No `-S bom`: every part must carry its sourcing into the build.
+    let build = sandbox
+        .run("pcbc", ["build", "out/layout.zen", "--offline"])
+        .stdout_capture()
+        .stderr_capture()
+        .unchecked()
+        .run()
+        .unwrap();
+    let build_stderr = String::from_utf8_lossy(&build.stderr);
+    assert!(build.status.success(), "build failed:\n{build_stderr}");
+    assert!(!build_stderr.contains("bom."), "{build_stderr}");
+
+    let bom = sandbox
+        .run("pcbc", ["bom", "out/layout.zen", "--offline", "-f", "json"])
+        .stdout_capture()
+        .stderr_capture()
+        .unchecked()
+        .run()
+        .unwrap();
+    assert!(
+        bom.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bom.stderr)
+    );
+    let bom: serde_json::Value = serde_json::from_slice(&bom.stdout).unwrap();
+    let members = bom
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|line| line["members"].as_array().unwrap())
+        .map(|member| {
+            (
+                member["designator"].as_str().unwrap(),
+                member["mpn"].as_str().unwrap(),
+                member["manufacturer"].as_str().unwrap(),
+            )
+        })
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        members,
+        BTreeSet::from(["R1", "R2", "R3"].map(|r| (r, "ERJ-2RKF1003X", "Panasonic"))),
+        "{bom:#}"
+    );
 }
 
 #[test]
@@ -1586,6 +1926,259 @@ fn cross_sheet_multi_unit_components_survive_import_and_apply() {
     for (file, source) in &sources {
         assert_preserved_schematic(&output.join(file), source, true);
     }
+
+    // A forced reimport that fails during generation, after replacing the generated files,
+    // restores the board repository exactly.
+    let before = directory_contents(&sandbox.root_path().join("out"));
+    sandbox.write(
+        "source/B.kicad_sch",
+        sources["B.kicad_sch"].replacen(r#""Value" "Dual" (at 50"#, r#""Value" "Other" (at 50"#, 1),
+    );
+    let failed = sandbox
+        .run(
+            "pcbc",
+            ["import", "source/split.kicad_sch", "out", "--force"],
+        )
+        .stderr_capture()
+        .unchecked()
+        .run()
+        .unwrap();
+    assert!(!failed.status.success());
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("differing Value across schematic units"),
+        "{}",
+        String::from_utf8_lossy(&failed.stderr)
+    );
+    assert_eq!(directory_contents(&sandbox.root_path().join("out")), before);
+}
+
+#[test]
+fn reused_sheet_file_imports_as_one_module_with_each_instances_references() {
+    let mut sandbox = sandbox();
+    let root_uuid = "00000000-0000-0000-0000-000000000001";
+    let font = "(effects (font (size 1.27 1.27)))";
+    let library = format!(
+        r#"(lib_symbols (symbol "Test:R" (in_bom no) (on_board yes)
+        (property "Reference" "R" (at 0 0 0) {font})
+        (property "Value" "R" (at 0 0 0) {font})
+        (property "Footprint" "Resistor_SMD:R_0402_1005Metric" (at 0 0 0) {font})
+        (symbol "R_1_1"
+            (pin passive line (at -2.54 0 0) (length 1.27) (name "~" {font}) (number "1" {font}))
+            (pin passive line (at 2.54 0 180) (length 1.27) (name "~" {font}) (number "2" {font})))))"#
+    );
+    // Instance B is annotated R7/R12/R13, so its references cannot be derived from A's.
+    let channels = [
+        ("A", "11", ["R1", "R2", "R3"]),
+        ("B", "12", ["R7", "R12", "R13"]),
+    ];
+    let mut root = format!(
+        r#"(kicad_sch (version 20250114) (generator "eeschema")
+        (uuid "{root_uuid}") (paper "A4") {library}"#
+    );
+    for (index, (name, sheet, _)) in channels.iter().enumerate() {
+        let y = 30.48 * (index + 1) as f64;
+        let pin_y = y + 5.08;
+        root.push_str(&format!(r#"
+            (sheet (at 40.64 {y}) (size 20.32 10.16)
+                (stroke (width 0) (type default)) (fill (color 0 0 0 0))
+                (uuid "00000000-0000-0000-0000-0000000000{sheet}")
+                (property "Sheetname" "CH_{name}" (at 40.64 {y} 0) {font})
+                (property "Sheetfile" "sub\\channel.kicad_sch" (at 40.64 {y} 0) {font})
+                (pin "IN" bidirectional (at 40.64 {pin_y} 180) (uuid "00000000-0000-0000-0000-0000000001{sheet}") {font})
+                (pin "OUT" bidirectional (at 60.96 {pin_y} 0) (uuid "00000000-0000-0000-0000-0000000002{sheet}") {font})
+                (instances (project "reuse" (path "/{root_uuid}" (page "{page}")))))
+            (wire (pts (xy 30.48 {pin_y}) (xy 40.64 {pin_y})) (uuid "00000000-0000-0000-0000-0000000003{sheet}"))
+            (global_label "VIN" (shape input) (at 30.48 {pin_y} 180) {font} (uuid "00000000-0000-0000-0000-0000000004{sheet}"))
+            (wire (pts (xy 60.96 {pin_y}) (xy 71.12 {pin_y})) (uuid "00000000-0000-0000-0000-0000000005{sheet}"))
+            (global_label "OUT_{name}" (shape output) (at 71.12 {pin_y} 0) {font} (uuid "00000000-0000-0000-0000-0000000006{sheet}"))"#,
+            page = index + 2));
+    }
+    root.push_str(r#" (sheet_instances (path "/" (page "1"))))"#);
+    // IN -[first]- MID -[second]- OUT, and MID -[third]- a no-connect marker.
+    let mut child = format!(
+        r#"(kicad_sch (version 20250114) (generator "eeschema")
+        (uuid "00000000-0000-0000-0000-000000000002") (paper "A4") {library}"#
+    );
+    for (index, labels) in [("IN", "MID"), ("MID", "OUT"), ("MID", "")]
+        .iter()
+        .enumerate()
+    {
+        let y = 50.8 + 12.7 * index as f64;
+        let instances = channels
+            .iter()
+            .map(|(_, sheet, references)| {
+                format!(
+                    r#"(path "/{root_uuid}/00000000-0000-0000-0000-0000000000{sheet}" (reference "{}") (unit 1))"#,
+                    references[index]
+                )
+            })
+            .collect::<String>();
+        child.push_str(&format!(
+            r#"
+            (symbol (lib_id "Test:R") (at 101.6 {y} 0) (unit 1) (in_bom no) (on_board yes) (dnp no)
+                (uuid "00000000-0000-0000-0000-00000000010{index}")
+                (property "Reference" "R?" (at 101.6 {y} 0) {font})
+                (property "Value" "R" (at 101.6 {y} 0) {font})
+                (property "Footprint" "Resistor_SMD:R_0402_1005Metric" (at 101.6 {y} 0) {font})
+                (pin "1" (uuid "00000000-0000-0000-0000-00000000020{index}"))
+                (pin "2" (uuid "00000000-0000-0000-0000-00000000030{index}"))
+                (instances (project "reuse" {instances})))"#
+        ));
+        for (side, label, x, angle) in [(0, labels.0, 99.06, 180), (1, labels.1, 104.14, 0)] {
+            if label.is_empty() {
+                child.push_str(&format!(
+                    r#" (no_connect (at {x} {y}) (uuid "00000000-0000-0000-0000-0000000004{index}{side}"))"#
+                ));
+                continue;
+            }
+            let kind = if label == "MID" {
+                "label"
+            } else {
+                "hierarchical_label"
+            };
+            let shape = if label == "MID" {
+                ""
+            } else {
+                "(shape bidirectional)"
+            };
+            child.push_str(&format!(
+                r#" ({kind} "{label}" {shape} (at {x} {y} {angle}) {font} (uuid "00000000-0000-0000-0000-0000000004{index}{side}"))"#
+            ));
+        }
+    }
+    child.push(')');
+    sandbox.write("source/reuse.kicad_sch", &root);
+    // A Windows-style sheet reference into a subdirectory, which KiCad also accepts.
+    sandbox.write("source/sub/channel.kicad_sch", &child);
+
+    let import = sandbox
+        .run("pcbc", ["import", "source/reuse.kicad_sch", "out"])
+        .stderr_capture()
+        .unchecked()
+        .run()
+        .unwrap();
+    assert!(
+        import.status.success(),
+        "{}",
+        String::from_utf8_lossy(&import.stderr)
+    );
+    let out = sandbox.root_path().join("out");
+    let modules = fs::read_dir(out.join("modules"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(modules, ["channel"]);
+
+    let build = sandbox
+        .run("pcbc", ["build", "out/reuse.zen", "--offline", "--netlist"])
+        .stdout_capture()
+        .run()
+        .unwrap();
+    let netlist: serde_json::Value = serde_json::from_slice(&build.stdout).unwrap();
+    let partitions = netlist["nets"]
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|net| {
+            net["ports"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|port| {
+                    let port = port.as_str().unwrap();
+                    let component = &netlist["instances"][port.rsplit_once('.').unwrap().0];
+                    let pad = &netlist["instances"][port]["attributes"]["pads"]["Array"][0];
+                    format!(
+                        "{}:{}",
+                        component["reference_designator"].as_str().unwrap(),
+                        pad["String"].as_str().unwrap()
+                    )
+                })
+                .collect::<BTreeSet<_>>()
+        })
+        .collect::<BTreeSet<_>>();
+    // Marked no-connect pins stay open, and the shared module declares no empty net for them.
+    let expected = [
+        &["R1:1", "R7:1"][..],
+        &["R1:2", "R2:1", "R3:1"],
+        &["R7:2", "R12:1", "R13:1"],
+        &["R2:2"],
+        &["R12:2"],
+        &["R3:2"],
+        &["R13:2"],
+    ]
+    .map(|pins| {
+        pins.iter()
+            .map(|pin| pin.to_string())
+            .collect::<BTreeSet<_>>()
+    });
+    assert_eq!(partitions, BTreeSet::from(expected));
+
+    // Each instance has its own page in the persistent schematic, bound to its components.
+    let project = pcbc::kicad_schematic::KicadProject::load(out.join("eda")).unwrap();
+    let paths_by_page = project
+        .document
+        .pages
+        .iter()
+        .map(|page| {
+            let paths = page
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    pcb_kicad_sch::SchItem::Symbol(symbol) => symbol.field_value("Path"),
+                    _ => None,
+                })
+                .map(|path| path.split('.').take(2).collect::<Vec<_>>().join("."))
+                .collect::<BTreeSet<_>>();
+            (page.file_name.clone().unwrap(), paths)
+        })
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(
+        paths_by_page,
+        BTreeMap::from([
+            ("reuse.kicad_sch".to_string(), BTreeSet::new()),
+            (
+                "sub/channel.kicad_sch".to_string(),
+                BTreeSet::from(["CH_A.R1", "CH_A.R2", "CH_A.R3"].map(String::from))
+            ),
+            (
+                "sub/channel_2.kicad_sch".to_string(),
+                BTreeSet::from(["CH_B.R12", "CH_B.R13", "CH_B.R7"].map(String::from))
+            ),
+        ])
+    );
+    assert_repeated_schematic_apply(&mut sandbox, "out/reuse.zen", &[]);
+}
+
+/// Every file and symlink under `root` except Git metadata and the `.pcb` cache.
+fn directory_contents(root: &std::path::Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
+    let mut contents = BTreeMap::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path == root.join(".git") || path == root.join(".pcb") {
+                continue;
+            }
+            let file_type = fs::symlink_metadata(&path).unwrap().file_type();
+            let relative = path.strip_prefix(root).unwrap().to_path_buf();
+            if file_type.is_dir() {
+                contents.insert(relative, Vec::new());
+                pending.push(path);
+            } else if file_type.is_symlink() {
+                contents.insert(
+                    relative,
+                    fs::read_link(&path)
+                        .unwrap()
+                        .into_os_string()
+                        .into_encoded_bytes(),
+                );
+            } else {
+                contents.insert(relative, fs::read(&path).unwrap());
+            }
+        }
+    }
+    contents
 }
 
 #[test]

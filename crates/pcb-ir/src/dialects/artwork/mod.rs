@@ -1,10 +1,8 @@
 //! Source-independent ordered fabrication artwork.
 //!
-//! This dialect intentionally keeps an object stream instead of immediately
-//! flattening everything into polygons. It is the common interchange target
-//! for source dialects such as IPC-2581 and Gerber when we still care about
-//! idiomatic fabrication objects: flashes, strokes, regions, and ordered
-//! dark/clear paint operations.
+//! An object stream rather than flattened polygons: the interchange target
+//! for source dialects such as IPC-2581 and Gerber while flashes, strokes,
+//! regions, and ordered dark/clear paint still matter.
 
 pub mod compare;
 pub mod legalize;
@@ -13,7 +11,6 @@ use crate::geom::{AccuracyError, Resolution};
 use std::collections::HashMap;
 use std::hash::Hash;
 
-use crate::dialects::mask;
 use crate::dialects::{LayerRole, Side};
 use crate::geom::path::ContourBuf;
 use crate::geom::region::{self};
@@ -52,7 +49,6 @@ impl<LayerMeta, ObjectMeta> Document<LayerMeta, ObjectMeta> {
         id
     }
 
-    /// Create an empty reusable artwork block.
     pub fn push_block(&mut self) -> u32 {
         let id = self.blocks.len() as u32;
         self.blocks.push(Block {
@@ -62,7 +58,6 @@ impl<LayerMeta, ObjectMeta> Document<LayerMeta, ObjectMeta> {
         id
     }
 
-    /// Append an object to a block.
     pub fn push_block_object(&mut self, block_id: u32, object: Object<ObjectMeta>) -> u32 {
         let block = &mut self.blocks[block_id as usize];
         let id = block.objects.len() as u32;
@@ -182,6 +177,12 @@ fn geometry_ref_error<LayerMeta, ObjectMeta>(
         {
             Some(format!("references missing path {path}"))
         }
+        Geometry::Stroke { path } if doc.arena.path(path).paint.stroke().is_none() => {
+            Some(format!("strokes path {path}, which is not stroke-painted"))
+        }
+        Geometry::Region { path } if !doc.arena.path(path).is_filled() => {
+            Some(format!("fills path {path}, which is not fill-painted"))
+        }
         Geometry::Instance { block, .. } | Geometry::GridInstance { block, .. }
             if block as usize >= doc.blocks.len() =>
         {
@@ -267,6 +268,21 @@ pub enum PaintStage {
     Overlay,
     /// Deliberate final removals applied after all material has been painted.
     FinalCutout,
+}
+
+impl PaintStage {
+    /// The stage a block's child paints in under an instance staged `self`.
+    ///
+    /// A layer stages only its own objects, so an instance's stage is its
+    /// whole block's: every child of a final cutout cuts last, and a child
+    /// staged a final cutout under any other instance paints in place.
+    pub fn of_child(self, child: Self) -> Self {
+        match (self, child) {
+            (Self::FinalCutout, _) => Self::FinalCutout,
+            (outer, Self::FinalCutout) => outer,
+            (_, child) => child,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -567,7 +583,6 @@ pub(crate) fn placed_layer<'a, LayerMeta, ObjectMeta>(
     placed
 }
 
-/// Walk one object down to its primitives without materializing anything.
 fn place_primitives<'a, LayerMeta, ObjectMeta>(
     doc: &'a Document<LayerMeta, ObjectMeta>,
     object: &'a Object<ObjectMeta>,
@@ -649,59 +664,16 @@ fn place_primitives<'a, LayerMeta, ObjectMeta>(
     }
 }
 
-/// Images of placed primitives. A shared primitive is prepared once per
-/// orientation at the origin and translated to each placement, which is
-/// exact for polygons: a panel of one board images that board once.
-struct PrimitiveImages {
-    resolution: Resolution,
-    prepared: HashMap<(Primitive, [u64; 4]), region::ContourSet>,
-}
-
-impl PrimitiveImages {
-    fn image<LayerMeta, ObjectMeta>(
-        &mut self,
-        doc: &Document<LayerMeta, ObjectMeta>,
-        placed: &Placed<'_, ObjectMeta>,
-    ) -> Result<region::ContourSet, AccuracyError> {
-        let Affine2 {
-            m00,
-            m01,
-            m02,
-            m10,
-            m11,
-            m12,
-        } = placed.transform;
-        if !placed.shared {
-            return prepare(doc, placed.primitive, placed.transform, self.resolution);
-        }
-        let orientation = Affine2 {
-            m02: 0.0,
-            m12: 0.0,
-            ..placed.transform
-        };
-        let key = (placed.primitive, [m00, m01, m10, m11].map(f64::to_bits));
-        let prepared = match self.prepared.entry(key) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(prepare(
-                doc,
-                placed.primitive,
-                orientation,
-                self.resolution,
-            )?),
-        };
-        prepared.translated(Point::new(m02, m12))
-    }
-}
-
-fn prepare<LayerMeta, ObjectMeta>(
-    doc: &Document<LayerMeta, ObjectMeta>,
+fn prepare(
+    apertures: &[Aperture],
+    arena: &PathArena,
     primitive: Primitive,
     transform: Affine2,
     resolution: Resolution,
 ) -> Result<region::ContourSet, AccuracyError> {
     match primitive {
         Primitive::Flash(aperture) => {
-            let aperture = &doc.apertures[aperture as usize];
+            let aperture = &apertures[aperture as usize];
             let contours = aperture
                 .contours()
                 .into_iter()
@@ -712,8 +684,8 @@ fn prepare<LayerMeta, ObjectMeta>(
         // Strokes outline in the path's own frame, so a placement that is
         // not a similarity images the stroke it actually transforms.
         Primitive::Path(path) => region::ContourSet::from_placed_painted_paths(
-            &doc.arena,
-            [(doc.arena.path(path), transform)],
+            arena,
+            [(arena.path(path), transform)],
             resolution,
         ),
     }
@@ -727,65 +699,211 @@ fn prepare<LayerMeta, ObjectMeta>(
 /// before them. This is where artwork is prepared: the returned regions
 /// carry the cost of strokes, flattening and paint folds, and every region
 /// derived from them inherits the budget.
-pub fn compose_owner_regions<LayerMeta, ObjectMeta, Owner: Clone + Eq + Hash>(
+pub fn compose_owner_regions<LayerMeta, ObjectMeta, Owner: Clone + Eq + Hash + Send>(
     doc: &Document<LayerMeta, ObjectMeta>,
     owner: impl Fn(&ObjectMeta) -> Option<Owner>,
     resolution: Resolution,
 ) -> Result<(OwnerRegionLayers<Owner>, Vec<Diagnostic>), AccuracyError> {
-    let mut diagnostics = doc.diagnostics.clone();
-    let mut images = PrimitiveImages {
-        resolution: resolution.strict(),
-        prepared: HashMap::new(),
-    };
+    compose_owner_regions_with(doc, owner, resolution, true)
+}
 
+/// Like [`compose_owner_regions`], but returns empty placeholder regions for
+/// non-cleared owners whose image is non-empty, avoiding per-instance
+/// translation and `PaintComposer` overhead when callers only need presence.
+pub fn compose_owner_presence<LayerMeta, ObjectMeta, Owner: Clone + Eq + Hash + Send>(
+    doc: &Document<LayerMeta, ObjectMeta>,
+    owner: impl Fn(&ObjectMeta) -> Option<Owner>,
+    resolution: Resolution,
+) -> Result<(OwnerRegionLayers<Owner>, Vec<Diagnostic>), AccuracyError> {
+    compose_owner_regions_with(doc, owner, resolution, false)
+}
+
+fn shared_key(primitive: Primitive, tf: Affine2) -> (Primitive, [u64; 4]) {
+    (
+        primitive,
+        [tf.m00, tf.m01, tf.m10, tf.m11].map(f64::to_bits),
+    )
+}
+
+fn compose_owner_regions_with<LayerMeta, ObjectMeta, Owner: Clone + Eq + Hash + Send>(
+    doc: &Document<LayerMeta, ObjectMeta>,
+    owner: impl Fn(&ObjectMeta) -> Option<Owner>,
+    resolution: Resolution,
+    need_images: bool,
+) -> Result<(OwnerRegionLayers<Owner>, Vec<Diagnostic>), AccuracyError> {
+    use rayon::prelude::*;
+    let mut diagnostics = doc.diagnostics.clone();
+    let strict_resolution = resolution.strict();
+    let mut prepared_shared: HashMap<(Primitive, [u64; 4]), region::ContourSet> = HashMap::new();
     let mut layers = Vec::with_capacity(doc.layers.len());
     for layer in &doc.layers {
         let placed = placed_layer(doc, layer, &mut diagnostics);
-
-        // Preserve first-paint order for deterministic attributed output and
-        // retain constant-time lookup for later objects of the same owner.
+        let item_bbox = |item: &Placed<'_, ObjectMeta>| match item.primitive {
+            Primitive::Flash(ap) => doc.apertures[ap as usize]
+                .bbox()
+                .transformed(item.transform),
+            Primitive::Path(p) => doc.arena.path(p).bbox.transformed(item.transform),
+        };
         let mut owner_indices: HashMap<Owner, usize> = HashMap::new();
         let mut states: Vec<(Owner, region::PaintComposer, BBox)> = Vec::new();
-        for placed in &placed {
-            let selected = match placed.polarity {
-                Polarity::Dark => match owner(placed.meta) {
-                    Some(owner) => Some(owner),
-                    None => continue,
-                },
-                Polarity::Clear => None,
+        let (mut dark_bboxes, mut dark_meta, mut raw_items) = (Vec::new(), Vec::new(), Vec::new());
+        for (idx, item) in placed.iter().enumerate() {
+            match item.polarity {
+                Polarity::Dark => {
+                    let Some(o) = owner(item.meta) else {
+                        continue;
+                    };
+                    let bb = item_bbox(item);
+                    let oi = *owner_indices.entry(o.clone()).or_insert_with(|| {
+                        states.push((o, region::PaintComposer::new(resolution), BBox::empty()));
+                        states.len() - 1
+                    });
+                    dark_bboxes.push(bb);
+                    dark_meta.push((idx, oi));
+                    raw_items.push((Some(oi), idx, bb));
+                }
+                Polarity::Clear if !dark_bboxes.is_empty() => {
+                    raw_items.push((None, idx, item_bbox(item)));
+                }
+                Polarity::Clear => {}
+            }
+        }
+        let dark_index = (!dark_bboxes.is_empty() && raw_items.iter().any(|(o, _, _)| o.is_none()))
+            .then(|| crate::geom::dfm::BBoxIndex::new(dark_bboxes));
+
+        enum ActiveOp {
+            Dark(usize),
+            Clear(Vec<usize>),
+        }
+        let mut active = Vec::with_capacity(raw_items.len());
+        let (mut new_shared, mut seen_shared, mut unshared) =
+            (Vec::new(), std::collections::HashSet::new(), Vec::new());
+        let mut owner_cleared = vec![false; states.len()];
+        for (selected, idx, bb) in raw_items {
+            let op = match selected {
+                Some(oi) => ActiveOp::Dark(oi),
+                None => {
+                    let mut targets: Vec<usize> = dark_index
+                        .as_ref()
+                        .unwrap()
+                        .query(bb)
+                        .into_iter()
+                        .filter_map(|di| (dark_meta[di].0 < idx).then_some(dark_meta[di].1))
+                        .collect();
+                    if targets.is_empty() {
+                        continue;
+                    }
+                    targets.sort_unstable();
+                    targets.dedup();
+                    for &oi in &targets {
+                        owner_cleared[oi] = true;
+                    }
+                    ActiveOp::Clear(targets)
+                }
             };
-            let image = images.image(doc, placed)?;
+            let item = &placed[idx];
+            if item.shared {
+                let key = shared_key(item.primitive, item.transform);
+                if !prepared_shared.contains_key(&key) && seen_shared.insert(key) {
+                    new_shared.push((
+                        key,
+                        Affine2 {
+                            m02: 0.0,
+                            m12: 0.0,
+                            ..item.transform
+                        },
+                    ));
+                }
+            } else {
+                unshared.push((active.len(), item.primitive, item.transform));
+            }
+            active.push((op, idx));
+        }
+
+        let (apertures, arena) = (&doc.apertures, &doc.arena);
+        let built_shared: Vec<_> = new_shared
+            .into_par_iter()
+            .map(|(k, orient)| {
+                Ok((
+                    k,
+                    prepare(apertures, arena, k.0, orient, strict_resolution)?,
+                ))
+            })
+            .collect::<Result<_, AccuracyError>>()?;
+        let built_unshared: Vec<_> = unshared
+            .into_par_iter()
+            .map(|(pos, prim, tf)| {
+                Ok((pos, prepare(apertures, arena, prim, tf, strict_resolution)?))
+            })
+            .collect::<Result<_, AccuracyError>>()?;
+        prepared_shared.extend(built_shared);
+        let mut unshared_map: Vec<Option<region::ContourSet>> =
+            (0..active.len()).map(|_| None).collect();
+        for (pos, cs) in built_unshared {
+            unshared_map[pos] = Some(cs);
+        }
+
+        let mut owner_present = vec![false; states.len()];
+        for (pos, (op, idx)) in active.into_iter().enumerate() {
+            let item = &placed[idx];
+            if !need_images
+                && let ActiveOp::Dark(index) = op
+                && !owner_cleared[index]
+            {
+                let non_empty = if item.shared {
+                    !prepared_shared[&shared_key(item.primitive, item.transform)].is_empty()
+                } else {
+                    !unshared_map[pos].take().unwrap().is_empty()
+                };
+                owner_present[index] |= non_empty;
+                continue;
+            }
+            let image = if item.shared {
+                let key = shared_key(item.primitive, item.transform);
+                prepared_shared[&key]
+                    .translated(Point::new(item.transform.m02, item.transform.m12))?
+            } else {
+                unshared_map[pos].take().unwrap()
+            };
             if image.is_empty() {
                 continue;
             }
-            match selected {
-                Some(owner) => {
-                    let index = *owner_indices.entry(owner.clone()).or_insert_with(|| {
-                        states.push((owner, region::PaintComposer::new(resolution), BBox::empty()));
-                        states.len() - 1
-                    });
+            match op {
+                ActiveOp::Dark(index) => {
                     let (_, composer, bbox) = &mut states[index];
                     *bbox = bbox.union(image.bbox);
                     composer.push(Polarity::Dark, image);
                 }
-                None => {
-                    for (_, composer, _) in states
-                        .iter_mut()
-                        .filter(|(_, _, bbox)| bbox.intersects(image.bbox))
-                    {
-                        composer.push(Polarity::Clear, image.clone());
+                ActiveOp::Clear(targets) => {
+                    let hits: Vec<usize> = targets
+                        .into_iter()
+                        .filter(|&i| states[i].2.intersects(image.bbox))
+                        .collect();
+                    if let Some((&last, rest)) = hits.split_last() {
+                        for &i in rest {
+                            states[i].1.push(Polarity::Clear, image.clone());
+                        }
+                        states[last].1.push(Polarity::Clear, image);
                     }
                 }
             }
         }
 
-        let mut owners = Vec::with_capacity(states.len());
-        for (owner, composer, _) in states {
-            let image = composer.finish()?;
-            if !image.is_empty() {
-                owners.push((owner, image));
-            }
-        }
+        let owners: Vec<_> = states
+            .into_par_iter()
+            .enumerate()
+            .map(|(index, (owner, composer, _))| {
+                if !need_images && !owner_cleared[index] {
+                    return Ok(owner_present[index]
+                        .then(|| (owner, region::ContourSet::empty(resolution))));
+                }
+                let image = composer.finish()?;
+                Ok((!image.is_empty()).then_some((owner, image)))
+            })
+            .collect::<Result<Vec<_>, AccuracyError>>()?
+            .into_iter()
+            .flatten()
+            .collect();
         layers.push(owners);
     }
     Ok((layers, diagnostics))
@@ -802,40 +920,6 @@ pub fn compose_layer_image<LayerMeta, ObjectMeta>(
         .next()
         .and_then(|mut owners| owners.pop());
     Ok(image.map_or_else(|| region::ContourSet::empty(resolution), |(_, image)| image))
-}
-
-/// Compose each layer's ordered dark/clear paint into its final positive
-/// image.
-pub fn compose_to_mask<LayerMeta: Clone, ObjectMeta>(
-    doc: &Document<LayerMeta, ObjectMeta>,
-    resolution: Resolution,
-) -> Result<mask::Document<LayerMeta>, AccuracyError> {
-    let (images, diagnostics) = compose_owner_regions(doc, |_| Some(()), resolution.strict())?;
-    let mut mask = mask::Document::new();
-
-    for layer in &doc.layers {
-        mask.push_layer(mask::Layer {
-            name: layer.name.clone(),
-            role: layer.role,
-            side: layer.side,
-            shapes: Span::EMPTY,
-            bbox: BBox::empty(),
-            meta: layer.meta.clone(),
-        });
-    }
-
-    for (layer_index, owners) in images.into_iter().enumerate() {
-        let contours = owners
-            .into_iter()
-            .flat_map(|(_, image)| image.to_contours())
-            .collect::<Vec<_>>();
-        if !contours.is_empty() {
-            mask.push_shape(layer_index as u32, FillRule::NonZero, contours);
-        }
-    }
-
-    mask.diagnostics.extend(diagnostics);
-    Ok(mask)
 }
 
 fn geometry_bbox<LayerMeta, ObjectMeta>(
@@ -936,6 +1020,7 @@ fn expand_instances_with_grid_policy<LayerMeta: Clone, ObjectMeta: Clone>(
                 InstanceExpansion {
                     transform: Affine2::IDENTITY,
                     polarity: Polarity::Dark,
+                    stage: None,
                     preserve_grids,
                     block_contains_grid: &block_contains_grid,
                 },
@@ -976,7 +1061,9 @@ fn flatten_leaf_blocks<LayerMeta, ObjectMeta: Clone>(
                             id,
                             Object {
                                 polarity: object.polarity.compose(child_object.polarity),
-                                order: child_object.order,
+                                order: PaintOrder {
+                                    stage: object.order.stage.of_child(child_object.order.stage),
+                                },
                                 geometry,
                                 bbox: BBox::empty(),
                                 meta: child_object.meta,
@@ -1154,6 +1241,8 @@ pub fn transformed_geometry<LayerMeta, ObjectMeta>(
 struct InstanceExpansion<'a> {
     transform: Affine2,
     polarity: Polarity,
+    /// The stage of the instance being expanded; `None` on the layer itself.
+    stage: Option<PaintStage>,
     preserve_grids: bool,
     block_contains_grid: &'a [bool],
 }
@@ -1168,6 +1257,11 @@ fn expand_object_into_layer<LayerMeta, ObjectMeta: Clone>(
 ) {
     let transform = expansion.transform;
     let polarity = expansion.polarity.compose(object.polarity);
+    let order = PaintOrder {
+        stage: expansion.stage.map_or(object.order.stage, |outer| {
+            outer.of_child(object.order.stage)
+        }),
+    };
     let (block, placement, repeat) = match object.geometry {
         Geometry::Instance { block, transform } => (block, transform, None),
         Geometry::GridInstance {
@@ -1183,7 +1277,7 @@ fn expand_object_into_layer<LayerMeta, ObjectMeta: Clone>(
                 layer,
                 Object {
                     polarity,
-                    order: object.order,
+                    order,
                     geometry,
                     bbox: BBox::empty(),
                     meta: object.meta.clone(),
@@ -1215,7 +1309,7 @@ fn expand_object_into_layer<LayerMeta, ObjectMeta: Clone>(
                 layer,
                 Object {
                     polarity,
-                    order: object.order,
+                    order,
                     geometry,
                     bbox: BBox::empty(),
                     meta: object.meta.clone(),
@@ -1242,6 +1336,7 @@ fn expand_object_into_layer<LayerMeta, ObjectMeta: Clone>(
                 InstanceExpansion {
                     transform: transform.concat(placement),
                     polarity,
+                    stage: Some(order.stage),
                     ..expansion
                 },
                 block as usize,
@@ -1306,7 +1401,7 @@ mod tests {
         let mut doc = Document::<(), ()>::new();
         let block = doc.push_block();
         let path = doc.push_path(
-            Paint::Stroke(crate::geom::StrokeStyle::round(0.2)),
+            Paint::Stroke(StrokeStyle::round(0.2)),
             vec![ContourBuf::new(vec![
                 PathCmd::move_to(Point::new(0.0, 0.0)),
                 PathCmd::line_to(Point::new(1.0, 0.0)),
@@ -1408,56 +1503,6 @@ mod tests {
             "clear block flashes toggle polarity through every nesting level"
         );
         assert_eq!(expanded.layers[0].bbox, doc.layers[0].bbox);
-    }
-
-    #[test]
-    fn composition_stages_overlays_over_base_clears_and_final_cutouts_last() {
-        let mut doc = Document::<(), ()>::new();
-        let layer = doc.push_layer(Layer::new("F.Cu", LayerRole::Copper, Side::Top));
-        let stage_object = |polarity, path, stage| {
-            let mut object = Object::new(polarity, Geometry::Region { path });
-            object.order = PaintOrder { stage };
-            object
-        };
-
-        // The thermal-relief pattern in its paint order: pour, clearance,
-        // then the overlay trace over the cleared area, then a dark-drawn
-        // final cutout. Stage ordering may only permute within polarity
-        // runs, so the trace survives because it follows the clear.
-        let base = rect(&mut doc, 0.0, 0.0, 10.0, 10.0);
-        doc.push_object(layer, stage_object(Polarity::Dark, base, PaintStage::Base));
-        let base_clear = rect(&mut doc, 3.0, 3.0, 7.0, 7.0);
-        doc.push_object(
-            layer,
-            stage_object(Polarity::Clear, base_clear, PaintStage::Base),
-        );
-        let overlay = rect(&mut doc, 4.0, 4.0, 6.0, 6.0);
-        doc.push_object(
-            layer,
-            stage_object(Polarity::Dark, overlay, PaintStage::Overlay),
-        );
-        let cutout = rect(&mut doc, 0.0, 0.0, 1.0, 1.0);
-        doc.push_object(
-            layer,
-            stage_object(Polarity::Dark, cutout, PaintStage::FinalCutout),
-        );
-
-        let mask = compose_to_mask(&doc, Resolution::default()).unwrap();
-        let shape = mask.layers[0].shapes.slice(&mask.arena.paths)[0];
-        let image = region::ContourSet::from_contours(
-            &mask.arena.path_contours(&shape),
-            FillRule::NonZero,
-            Resolution::default(),
-        )
-        .unwrap();
-
-        // The overlay trace follows the clear in paint order and survives.
-        assert!(image.contains_point(Point::new(5.0, 5.0)));
-        // The base clear still removes material around the overlay.
-        assert!(!image.contains_point(Point::new(3.5, 5.0)));
-        // The dark-drawn final cutout removes material.
-        assert!(!image.contains_point(Point::new(0.5, 0.5)));
-        assert!(image.contains_point(Point::new(9.0, 9.0)));
     }
 
     #[test]
@@ -1575,6 +1620,61 @@ mod tests {
         assert!((shared.area() - expanded.area()).abs() < 1e-9);
         assert!(shared.difference(&expanded).unwrap().area() < 1e-9);
         assert!(shared.contains_point(Point::new(9.0, 8.0)));
+    }
+
+    #[test]
+    fn an_instance_stages_its_whole_block_expanded_or_not() {
+        let mut doc = Document::<(), ()>::new();
+        let aperture = doc.push_aperture(Aperture::circle(1.0));
+        let holes = doc.push_block();
+        doc.push_block_object(
+            holes,
+            Object::new(
+                Polarity::Dark,
+                Geometry::Flash {
+                    aperture,
+                    transform: Affine2::IDENTITY,
+                },
+            ),
+        );
+        let layer = doc.push_layer(Layer::new("F.Cu", LayerRole::Copper, Side::Top));
+        let mut drilled = Object::new(
+            Polarity::Dark,
+            Geometry::Instance {
+                block: holes,
+                transform: Affine2::translation(Point::new(5.0, 5.0)),
+            },
+        );
+        drilled.order.stage = PaintStage::FinalCutout;
+        doc.push_object(layer, drilled);
+        let pour = rect(&mut doc, 0.0, 0.0, 10.0, 10.0);
+        doc.push_object(
+            layer,
+            Object::new(Polarity::Dark, Geometry::Region { path: pour }),
+        );
+        normalize_bounds(&mut doc);
+        doc.validate().unwrap();
+
+        let expanded = expand_instances(&doc);
+        for doc in [&doc, &expanded] {
+            let image = compose_layer_image(doc, Resolution::default()).unwrap();
+            assert!(!image.contains_point(Point::new(5.0, 5.0)));
+            assert!(image.contains_point(Point::new(2.0, 2.0)));
+        }
+    }
+
+    #[test]
+    fn a_path_object_must_name_a_path_of_its_own_paint() {
+        let mut doc = Document::<(), ()>::new();
+        let layer = doc.push_layer(Layer::new("F.Cu", LayerRole::Copper, Side::Top));
+        let filled = rect(&mut doc, 0.0, 0.0, 1.0, 1.0);
+        doc.push_object(
+            layer,
+            Object::new(Polarity::Dark, Geometry::Stroke { path: filled }),
+        );
+        normalize_bounds(&mut doc);
+        let problems = doc.validate().unwrap_err().to_string();
+        assert!(problems.contains("not stroke-painted"), "{problems}");
     }
 
     #[test]

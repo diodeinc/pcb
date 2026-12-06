@@ -42,13 +42,18 @@
         system:
         import nixpkgs {
           inherit system;
+          overlays = [ rust-overlay.overlays.default ];
         };
 
       packagesFor =
         system:
         let
           pkgs = pkgsFor system;
-          craneLib = crane.mkLib pkgs;
+          craneLib = (crane.mkLib pkgs).overrideToolchain (
+            pkgs.rust-bin.fromRustupToolchain (
+              (lib.importTOML ./rust-toolchain.toml).toolchain // { profile = "minimal"; }
+            )
+          );
 
           cargoSrc = lib.fileset.toSource {
             root = ./.;
@@ -62,9 +67,13 @@
               ./crates/pcbc/src/templates
               ./crates/pcb-component-gen/templates
               ./crates/ipc2581/IPC-2581C.xsd
+              ./crates/pcb-interposer/footprints
+              ./crates/pcb-ipc2581-tools/fonts
               ./crates/pcb-ipc2581-tools/src/commands/html_template.html.jinja
               ./crates/pcb-ipc2581-tools/src/commands/style.css
-              ./crates/pcb-layout/src/scripts
+              ./crates/pcb-layout/src/sync/empty.kicad_pcb
+              ./crates/pcb-layout/src/sync/empty.kicad_pro
+              ./crates/pcb-step/fonts
               ./lib/pcb.toml
               ./lib/std
             ];
@@ -160,17 +169,70 @@
                 "rustfmt"
                 "clippy"
               ];
+              targets = [ "wasm32-unknown-unknown" ];
             }
           );
         in
         {
-          ci = pkgs.mkShell {
+          ci = pkgs.mkShell (
+            {
+              packages = [
+                rust
+                pkgs.cargo-nextest
+                pkgs.python3
+                pkgs.uv
+                pkgs.ruff
+                pkgs.ty
+                pkgs.nodejs_24
+                pkgs.wasm-pack
+                pkgs.zstd
+                pkgs.hyperfine
+              ]
+              # Tests bring their own 3D fixtures; omit the stock model library.
+              ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+                pkgs.kicad-small
+                pkgs.procps
+              ];
+              UV_PYTHON = "${pkgs.python3}/bin/python3";
+            }
+            // lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+              KICAD_PYTHON_INTERPRETER = lib.getExe (
+                pkgs.python3.withPackages (ps: [
+                  ps.kicad
+                  ps.wxpython_4_3
+                ])
+              );
+            }
+          );
+
+          release = pkgs.mkShell {
             packages = [
-              rust
-              pkgs.cargo-nextest
+              (pkgs.rust-bin.fromRustupToolchain (
+                (lib.importTOML ./rust-toolchain.toml).toolchain
+                // {
+                  profile = "minimal";
+                  targets = lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+                    "${pkgs.stdenv.hostPlatform.parsed.cpu.name}-unknown-linux-gnu"
+                    "${pkgs.stdenv.hostPlatform.parsed.cpu.name}-unknown-linux-musl"
+                  ];
+                }
+              ))
               pkgs.python3
+              pkgs.git
               pkgs.uv
+              pkgs.zstd
+              pkgs.openssl
+              pkgs.gh
+              pkgs.awscli2
+              pkgs.cmake
+              pkgs.pkg-config
+              pkgs.gnumake
+            ]
+            ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+              pkgs.cargo-zigbuild
+              pkgs.zig
             ];
+            PCB_RELEASE_NIX = "1";
             UV_PYTHON = "${pkgs.python3}/bin/python3";
           };
         }

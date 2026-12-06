@@ -16,10 +16,10 @@ use crate::{Board, ModelResolver, Options, Origin, OutlinePolicy, ProxyMode, Rep
 
 #[derive(clap::Args)]
 pub struct ExportArgs {
-    /// KiCad board file to export
+    /// KiCad board (`.kicad_pcb`) or footprint (`.kicad_mod`) file to export
     #[arg(value_hint = clap::ValueHint::FilePath)]
     board: PathBuf,
-    /// Output file; defaults to the board path with the format's extension
+    /// Output file; defaults to the input path with the format's extension
     #[arg(short, long, value_hint = clap::ValueHint::FilePath)]
     output: Option<PathBuf>,
     /// Exclude the board body
@@ -55,19 +55,8 @@ pub struct ExportArgs {
     /// Use a user origin in millimetres, e.g. 25.4x25.4
     #[arg(long, value_name = "XxY", value_parser = parse_user_origin)]
     user_origin: Option<(f64, f64)>,
-    /// Read models that are not embedded from files under DIR (repeatable).
-    /// Without this, `--model-var` and `--project-models`, only the board's
-    /// embedded models are read and the board cannot make the exporter read
-    /// any other file.
-    #[arg(long, value_name = "DIR", value_hint = clap::ValueHint::DirPath)]
-    model_dir: Vec<PathBuf>,
-    /// Define a model path variable, e.g. KICAD9_3DMODEL_DIR=/usr/share/kicad/3dmodels
-    /// (repeatable). The directory is also read from.
-    #[arg(long, value_name = "NAME=DIR", value_parser = parse_model_var)]
-    model_var: Vec<(String, PathBuf)>,
-    /// Read models from the board's own directory, as KiCad's ${KIPRJMOD}
-    #[arg(long)]
-    project_models: bool,
+    #[command(flatten)]
+    models: ModelResolverArgs,
     /// Write the per-footprint model coverage to this JSON file, even when
     /// the export fails
     #[arg(long, value_name = "FILE", value_hint = clap::ValueHint::FilePath)]
@@ -76,6 +65,48 @@ pub struct ExportArgs {
     /// absent, unsupported or failed
     #[arg(long)]
     require_complete: bool,
+}
+
+/// CLI flags configuring where non-embedded 3D models may be read from.
+#[derive(clap::Args, Clone, Default)]
+pub struct ModelResolverArgs {
+    /// Read models that are not embedded from files under DIR (repeatable).
+    /// Without this, `--model-var` and `--project-models`, only the board's
+    /// embedded models are read and the board cannot make the exporter read
+    /// any other file.
+    #[arg(long, value_name = "DIR", value_hint = clap::ValueHint::DirPath)]
+    pub model_dir: Vec<PathBuf>,
+    /// Define a model path variable, e.g. KICAD9_3DMODEL_DIR=/usr/share/kicad/3dmodels
+    /// (repeatable). The directory is also read from.
+    #[arg(long, value_name = "NAME=DIR", value_parser = parse_model_var)]
+    pub model_var: Vec<(String, PathBuf)>,
+    /// Read models from the board's own directory, as KiCad's ${KIPRJMOD}
+    #[arg(long)]
+    pub project_models: bool,
+}
+
+impl ModelResolverArgs {
+    pub fn build(&self, board: &Path) -> Result<ModelResolver> {
+        let mut resolver = ModelResolver::default();
+        if self.project_models {
+            let dir = std::path::absolute(board)
+                .ok()
+                .and_then(|b| b.parent().map(Path::to_path_buf))
+                .context("cannot find the board's directory")?;
+            resolver = resolver.define("KIPRJMOD", &dir)?;
+        }
+        for dir in &self.model_dir {
+            resolver = resolver
+                .allow_root(dir)
+                .with_context(|| format!("cannot use model directory {}", dir.display()))?;
+        }
+        for (name, dir) in &self.model_var {
+            resolver = resolver
+                .define(name, dir)
+                .with_context(|| format!("cannot use model directory {}", dir.display()))?;
+        }
+        Ok(resolver)
+    }
 }
 
 #[derive(clap::Args, Clone, Default)]
@@ -126,28 +157,6 @@ impl CopperArgs {
 }
 
 impl ExportArgs {
-    fn resolver(&self) -> Result<ModelResolver> {
-        let mut resolver = ModelResolver::default();
-        if self.project_models {
-            let dir = std::path::absolute(&self.board)
-                .ok()
-                .and_then(|b| b.parent().map(Path::to_path_buf))
-                .context("cannot find the board's directory")?;
-            resolver = resolver.define("KIPRJMOD", &dir)?;
-        }
-        for dir in &self.model_dir {
-            resolver = resolver
-                .allow_root(dir)
-                .with_context(|| format!("cannot use model directory {}", dir.display()))?;
-        }
-        for (name, dir) in &self.model_var {
-            resolver = resolver
-                .define(name, dir)
-                .with_context(|| format!("cannot use model directory {}", dir.display()))?;
-        }
-        Ok(resolver)
-    }
-
     fn options(&self, copper: CopperArgs, visual: Option<&VisualArgs>) -> Result<Options> {
         let visual_args = visual.cloned().unwrap_or_default();
         Ok(Options {
@@ -180,7 +189,7 @@ impl ExportArgs {
                 .unwrap_or("board")
                 .to_owned(),
             text_variables: project_text_variables(&self.board.with_extension("kicad_pro")),
-            models: self.resolver()?,
+            models: self.models.build(&self.board)?,
             outline: if visual_args.synthesize_outline {
                 OutlinePolicy::Synthesize
             } else {

@@ -14,7 +14,6 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use pcb_ir::geom::{ContourSet, FillRule};
 
 const COPPER: &str = "#d87822";
 const BACKGROUND: &str = "#ffffff";
@@ -31,24 +30,8 @@ fn main() -> Result<()> {
         .with_context(|| format!("failed to read {}", input.display()))?;
     let gerber = gerberx2::GerberX2::parse(&contents)?;
     let doc = gerberx2::geometry::extract_document(&gerber, resolution.accuracy).unwrap();
-    let mask = pcb_ir::dialects::artwork::compose_to_mask(&doc, resolution).unwrap();
-    let mut rings = Vec::new();
-    for layer in &mask.layers {
-        for shape in mask.shapes(layer) {
-            rings.extend(
-                pcb_ir::geom::ContourSet::from_contours(
-                    &mask.arena.path_contours(shape),
-                    pcb_ir::geom::FillRule::NonZero,
-                    resolution.strict(),
-                )
-                .unwrap()
-                .rings,
-            );
-        }
-    }
-    let region = ContourSet::from_rings(
-        rings,
-        FillRule::NonZero,
+    let region = pcb_ir::dialects::artwork::compose_layer_image(
+        &doc,
         Resolution::new(1e-4, resolution.accuracy),
     )?;
 

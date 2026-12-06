@@ -179,8 +179,7 @@ mod refdes_alloc {
         component_prefix: &str,
     ) -> Option<u32> {
         // Hints are allowed in any non-leaf segment of the path.
-        let (leaf, prefix_path) = instance_path.split_last()?;
-        let _ = leaf;
+        let (_, prefix_path) = instance_path.split_last()?;
 
         let mut matching = prefix_path
             .iter()
@@ -224,7 +223,7 @@ impl ModuleRef {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(into = "String", try_from = "String")] // serialize and deserialize using string format
 pub struct InstanceRef {
     /// Reference to the root module this instance belongs to.
@@ -254,16 +253,19 @@ impl InstanceRef {
 
 impl std::hash::Hash for InstanceRef {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        // Hash via Display representation for stable hashing
-        self.to_string().hash(state);
-    }
-}
-
-impl PartialEq for InstanceRef {
-    fn eq(&self, other: &Self) -> bool {
-        self.module.source_path == other.module.source_path
-            && self.module.module_name == other.module.module_name
-            && self.instance_path == other.instance_path
+        // Match Display representation's str::hash bytes without allocating a String.
+        if let Some(path_str) = self.module.source_path.to_str() {
+            state.write(path_str.as_bytes());
+            state.write(b":");
+            state.write(self.module.module_name.as_bytes());
+            for part in &self.instance_path {
+                state.write(b".");
+                state.write(part.as_bytes());
+            }
+            state.write_u8(0xff);
+        } else {
+            self.to_string().hash(state);
+        }
     }
 }
 
@@ -348,87 +350,52 @@ pub enum PhysicalUnit {
 }
 
 impl PhysicalUnit {
+    const TABLE: &[(Self, &str, &str, &str)] = &[
+        (Self::Kilograms, "kg", "Mass", "Kilogram"),
+        (Self::Metres, "m", "Length", "Metre"),
+        // Empty suffix kept for backward compatibility (should be "Ohm")
+        (Self::Ohms, "", "Resistance", "Ohm"),
+        (Self::Volts, "V", "Voltage", "Volt"),
+        (Self::Amperes, "A", "Current", "Ampere"),
+        (Self::Farads, "F", "Capacitance", "Farad"),
+        (Self::Henries, "H", "Inductance", "Henry"),
+        (Self::Hertz, "Hz", "Frequency", "Hertz"),
+        (Self::Seconds, "s", "Time", "Second"),
+        (Self::Kelvin, "K", "Temperature", "Kelvin"),
+        (Self::Coulombs, "C", "Charge", "Coulomb"),
+        (Self::Watts, "W", "Power", "Watt"),
+        (Self::Joules, "J", "Energy", "Joule"),
+        (Self::Siemens, "S", "Conductance", "Siemens"),
+        (Self::Webers, "Wb", "Flux", "Weber"),
+    ];
+
+    const fn meta(self) -> (&'static str, &'static str, &'static str) {
+        let (_, suffix, quantity, display) = Self::TABLE[self as usize];
+        (suffix, quantity, display)
+    }
+
     pub fn from_quantity(quantity: &str) -> Option<Self> {
-        match quantity {
-            "Mass" => Some(PhysicalUnit::Kilograms),
-            "Length" => Some(PhysicalUnit::Metres),
-            "Resistance" => Some(PhysicalUnit::Ohms),
-            "Voltage" => Some(PhysicalUnit::Volts),
-            "Current" => Some(PhysicalUnit::Amperes),
-            "Capacitance" => Some(PhysicalUnit::Farads),
-            "Inductance" => Some(PhysicalUnit::Henries),
-            "Frequency" => Some(PhysicalUnit::Hertz),
-            "Time" => Some(PhysicalUnit::Seconds),
-            "Temperature" => Some(PhysicalUnit::Kelvin),
-            "Charge" => Some(PhysicalUnit::Coulombs),
-            "Power" => Some(PhysicalUnit::Watts),
-            "Energy" => Some(PhysicalUnit::Joules),
-            "Conductance" => Some(PhysicalUnit::Siemens),
-            "MagneticFlux" | "Flux" => Some(PhysicalUnit::Webers),
-            _ => None,
+        if quantity == "MagneticFlux" {
+            return Some(Self::Webers);
         }
+        Self::TABLE
+            .iter()
+            .find(|(_, _, q, _)| *q == quantity)
+            .map(|(u, ..)| *u)
     }
 
     pub const fn suffix(&self) -> &'static str {
-        match self {
-            PhysicalUnit::Kilograms => "kg",
-            PhysicalUnit::Metres => "m",
-            PhysicalUnit::Ohms => "", // This should be "Ohm", but keep as empty for backward compatibility
-            PhysicalUnit::Volts => "V",
-            PhysicalUnit::Amperes => "A",
-            PhysicalUnit::Farads => "F",
-            PhysicalUnit::Henries => "H",
-            PhysicalUnit::Hertz => "Hz",
-            PhysicalUnit::Seconds => "s",
-            PhysicalUnit::Kelvin => "K",
-            PhysicalUnit::Coulombs => "C",
-            PhysicalUnit::Watts => "W",
-            PhysicalUnit::Joules => "J",
-            PhysicalUnit::Siemens => "S",
-            PhysicalUnit::Webers => "Wb",
-        }
+        self.meta().0
     }
 
     pub const fn quantity(&self) -> &'static str {
-        match self {
-            PhysicalUnit::Kilograms => "Mass",
-            PhysicalUnit::Metres => "Length",
-            PhysicalUnit::Ohms => "Resistance",
-            PhysicalUnit::Volts => "Voltage",
-            PhysicalUnit::Amperes => "Current",
-            PhysicalUnit::Farads => "Capacitance",
-            PhysicalUnit::Henries => "Inductance",
-            PhysicalUnit::Hertz => "Frequency",
-            PhysicalUnit::Seconds => "Time",
-            PhysicalUnit::Kelvin => "Temperature",
-            PhysicalUnit::Coulombs => "Charge",
-            PhysicalUnit::Watts => "Power",
-            PhysicalUnit::Joules => "Energy",
-            PhysicalUnit::Siemens => "Conductance",
-            PhysicalUnit::Webers => "Flux",
-        }
+        self.meta().1
     }
 }
 
 impl std::fmt::Display for PhysicalUnit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            PhysicalUnit::Kilograms => write!(f, "Kilogram"),
-            PhysicalUnit::Metres => write!(f, "Metre"),
-            PhysicalUnit::Ohms => write!(f, "Ohm"),
-            PhysicalUnit::Volts => write!(f, "Volt"),
-            PhysicalUnit::Amperes => write!(f, "Ampere"),
-            PhysicalUnit::Farads => write!(f, "Farad"),
-            PhysicalUnit::Henries => write!(f, "Henry"),
-            PhysicalUnit::Hertz => write!(f, "Hertz"),
-            PhysicalUnit::Seconds => write!(f, "Second"),
-            PhysicalUnit::Kelvin => write!(f, "Kelvin"),
-            PhysicalUnit::Coulombs => write!(f, "Coulomb"),
-            PhysicalUnit::Watts => write!(f, "Watt"),
-            PhysicalUnit::Joules => write!(f, "Joule"),
-            PhysicalUnit::Siemens => write!(f, "Siemens"),
-            PhysicalUnit::Webers => write!(f, "Weber"),
-        }
+        f.write_str(self.meta().2)
     }
 }
 
@@ -852,156 +819,112 @@ impl Schematic {
     ///    and an incrementing counter
     ///
     /// Returns a map from InstanceRef to the assigned reference designator.
-    pub fn assign_reference_designators(&mut self) -> HashMap<InstanceRef, String> {
-        struct ComponentForRefdes<'a> {
-            hier: String,
-            inst_ref: InstanceRef,
-            inst: &'a mut Instance,
-        }
-
-        // Collect components and cache their hierarchical name for deterministic ordering.
-        // Use *natural* ordering so instance names like `R2` sort before `R10`.
-        let mut components: Vec<ComponentForRefdes<'_>> = self
+    /// Assigns deterministic reference designators for all component instances in place.
+    pub fn assign_reference_designators_in_place(&mut self) {
+        let mut components: Vec<(String, &InstanceRef, &mut Instance)> = self
             .instances
             .iter_mut()
             .filter_map(|(inst_ref, inst)| {
-                (inst.kind == InstanceKind::Component).then_some(ComponentForRefdes {
-                    hier: inst_ref.instance_path.join("."),
-                    inst_ref: inst_ref.clone(),
-                    inst,
-                })
+                (inst.kind == InstanceKind::Component)
+                    .then(|| (inst_ref.instance_path.join("."), inst_ref, inst))
             })
             .collect();
 
-        components.sort_by(|a, b| natord::compare(&a.hier, &b.hier));
-
-        // Opportunistic heuristic:
-        // If any non-leaf segment of the hierarchical instance path looks like a valid refdes
-        // (e.g. `foo.R22.part`) and matches the component's prefix, honor it when safe.
-        //
-        // Safety rules:
-        // - Only accept 1-3 uppercase letters + 1-4 digits, no leading zeros.
-        // - Require the hint prefix to match the component's prefix.
-        // - If multiple components hint the same refdes, drop those hints and auto-assign.
-        // - If a single component contains multiple matching hints, treat it as ambiguous.
+        components.sort_by(|a, b| natord::compare(&a.0, &b.0));
 
         let prefixes: Vec<String> = components
             .iter()
-            .map(|component| get_component_prefix(component.inst))
+            .map(|(_, _, inst)| get_component_prefix(inst))
             .collect();
 
-        let mut used_numbers_by_prefix: HashMap<String, std::collections::HashSet<u32>> =
-            HashMap::new();
-
-        // Preserve any pre-assigned reference designators on component instances, as long as they
-        // look valid and match the component's prefix. Conflicts are dropped and reassigned.
+        let mut used_by_prefix: HashMap<&str, std::collections::HashSet<u32>> = HashMap::new();
         let fixed_numbers: Vec<Option<u32>> = components
             .iter()
-            .enumerate()
-            .map(|(i, component)| {
-                let refdes = component.inst.reference_designator.as_deref()?;
-                let parsed = refdes_alloc::parse_existing(refdes)?;
-                (parsed.prefix == prefixes[i]).then_some(parsed.number)
+            .zip(&prefixes)
+            .map(|((_, _, inst), prefix)| {
+                let parsed = refdes_alloc::parse_existing(inst.reference_designator.as_deref()?)?;
+                (parsed.prefix == *prefix).then_some(parsed.number)
             })
             .collect();
 
-        let mut fixed_counts: HashMap<(String, u32), usize> = HashMap::new();
-        for (i, number) in fixed_numbers.iter().enumerate() {
-            let Some(number) = number else {
-                continue;
-            };
-            *fixed_counts
-                .entry((prefixes[i].clone(), *number))
-                .or_insert(0) += 1;
-        }
-
-        let mut assigned_numbers: Vec<Option<u32>> = vec![None; components.len()];
-        for (i, number) in fixed_numbers.into_iter().enumerate() {
-            let Some(number) = number else { continue };
-            let key = (prefixes[i].clone(), number);
-            if fixed_counts.get(&key).copied().unwrap_or(0) != 1 {
-                continue;
+        let mut fixed_counts: HashMap<(&str, u32), usize> = HashMap::new();
+        for (prefix, number) in prefixes.iter().zip(&fixed_numbers) {
+            if let Some(&n) = number.as_ref() {
+                *fixed_counts.entry((prefix.as_str(), n)).or_insert(0) += 1;
             }
-            used_numbers_by_prefix
-                .entry(prefixes[i].clone())
-                .or_default()
-                .insert(number);
-            assigned_numbers[i] = Some(number);
         }
 
-        // Opportunistically assign hints for components that didn't have a fixed refdes.
+        let mut assigned: Vec<Option<u32>> = vec![None; components.len()];
+        for (i, (prefix, number)) in prefixes.iter().zip(fixed_numbers).enumerate() {
+            if let Some(n) = number
+                && fixed_counts.get(&(prefix.as_str(), n)).copied() == Some(1)
+            {
+                used_by_prefix.entry(prefix.as_str()).or_default().insert(n);
+                assigned[i] = Some(n);
+            }
+        }
+
         let hint_numbers: Vec<Option<u32>> = components
             .iter()
+            .zip(&prefixes)
             .enumerate()
-            .map(|(i, component)| {
-                assigned_numbers[i].is_none().then_some(())?;
-                refdes_alloc::extract_hint_number(&component.inst_ref.instance_path, &prefixes[i])
+            .map(|(i, ((_, inst_ref, _), prefix))| {
+                assigned[i].is_none().then_some(())?;
+                refdes_alloc::extract_hint_number(&inst_ref.instance_path, prefix)
             })
             .collect();
 
-        let mut hint_counts: HashMap<(String, u32), usize> = HashMap::new();
-        for (i, number) in hint_numbers.iter().enumerate() {
-            let Some(number) = number else {
-                continue;
-            };
-            let prefix = &prefixes[i];
-            let is_reserved = used_numbers_by_prefix
-                .get(prefix)
-                .is_some_and(|used| used.contains(number));
-            if is_reserved {
-                continue;
-            }
-            *hint_counts.entry((prefix.clone(), *number)).or_insert(0) += 1;
-        }
-
-        for (i, number) in hint_numbers.into_iter().enumerate() {
-            if assigned_numbers[i].is_some() {
-                continue;
-            }
-            let Some(number) = number else {
-                continue;
-            };
-
-            let prefix = prefixes[i].clone();
-            let used = used_numbers_by_prefix.entry(prefix.clone()).or_default();
-            if used.contains(&number) {
-                continue;
-            }
-
-            let count = hint_counts
-                .get(&(prefix.clone(), number))
-                .copied()
-                .unwrap_or(0);
-            if count == 1 {
-                used.insert(number);
-                assigned_numbers[i] = Some(number);
+        let mut hint_counts: HashMap<(&str, u32), usize> = HashMap::new();
+        for (prefix, number) in prefixes.iter().zip(&hint_numbers) {
+            if let Some(&n) = number.as_ref()
+                && !used_by_prefix
+                    .get(prefix.as_str())
+                    .is_some_and(|used| used.contains(&n))
+            {
+                *hint_counts.entry((prefix.as_str(), n)).or_insert(0) += 1;
             }
         }
 
-        let mut ref_map: HashMap<InstanceRef, String> = HashMap::new();
+        for (i, (prefix, number)) in prefixes.iter().zip(hint_numbers).enumerate() {
+            let Some(n) = number.filter(|_| assigned[i].is_none()) else {
+                continue;
+            };
+            let used = used_by_prefix.entry(prefix.as_str()).or_default();
+            if !used.contains(&n) && hint_counts.get(&(prefix.as_str(), n)).copied() == Some(1) {
+                used.insert(n);
+                assigned[i] = Some(n);
+            }
+        }
 
-        let mut next_number_by_prefix: HashMap<String, u32> = HashMap::new();
-
-        for (i, component) in components.into_iter().enumerate() {
-            let prefix = prefixes[i].clone();
-            let number = assigned_numbers[i].unwrap_or_else(|| {
-                let used = used_numbers_by_prefix.entry(prefix.clone()).or_default();
-                let next = next_number_by_prefix.entry(prefix.clone()).or_insert(1);
+        let mut next_by_prefix: HashMap<&str, u32> = HashMap::new();
+        for (((_, _, inst), prefix), fixed) in components.into_iter().zip(&prefixes).zip(assigned) {
+            let number = fixed.unwrap_or_else(|| {
+                let used = used_by_prefix.entry(prefix.as_str()).or_default();
+                let next = next_by_prefix.entry(prefix.as_str()).or_insert(1);
                 while used.contains(next) {
                     *next += 1;
                 }
-                let number = *next;
-                used.insert(number);
+                let n = *next;
+                used.insert(n);
                 *next += 1;
-                number
+                n
             });
-
-            let refdes = format!("{prefix}{number}");
-            component.inst.reference_designator = Some(refdes.clone());
-            ref_map.insert(component.inst_ref, refdes);
+            inst.reference_designator = Some(format!("{prefix}{number}"));
         }
+    }
 
-        ref_map
+    pub fn assign_reference_designators(&mut self) -> HashMap<InstanceRef, String> {
+        self.assign_reference_designators_in_place();
+        self.instances
+            .iter()
+            .filter(|(_, inst)| inst.kind == InstanceKind::Component)
+            .map(|(inst_ref, inst)| {
+                (
+                    inst_ref.clone(),
+                    inst.reference_designator.clone().unwrap_or_default(),
+                )
+            })
+            .collect()
     }
 
     pub fn bom(&self) -> bom::Bom {

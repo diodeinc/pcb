@@ -182,6 +182,10 @@ pub struct PublishArgs {
     #[arg(long, value_enum)]
     pub exclude: Vec<release::ArtifactType>,
 
+    /// Skip embedding component 3D STEP models in the exported IPC-2581 file
+    #[arg(long)]
+    pub no_models: bool,
+
     /// Path to publish from (defaults to current directory).
     /// If a .zen file is provided, publishes a board release.
     /// Otherwise, publishes dirty packages in the workspace.
@@ -550,13 +554,17 @@ fn publish_board(zen_path: &Path, args: &PublishArgs) -> Result<()> {
         version: git::rev_parse_short_head(&workspace.root).unwrap_or_else(|| "unknown".into()),
         suppress: args.suppress.clone(),
         exclude: args.exclude.clone(),
-        check: args.check,
+        no_models: args.no_models,
         check_bom_offers: false,
     };
 
     // Local hash release: --check stops the build after preflight.
     let Some(bump) = args.bump else {
-        release::build_board_release(&workspace.root, board_path, board_name, options)?;
+        if args.check {
+            release::check_board_release(board_path, options)?;
+        } else {
+            release::build_board_release(board_path, board_name, options)?;
+        }
         return Ok(());
     };
 
@@ -602,15 +610,11 @@ fn publish_board(zen_path: &Path, args: &PublishArgs) -> Result<()> {
     // Build the release archive
     options.version = format!("v{next_version}");
     if args.check {
-        release::build_board_release(&workspace.root, board_path, board_name, options)?;
+        release::check_board_release(board_path, options)?;
         return Ok(());
     }
     options.check_bom_offers = true;
-    let Some(zip_path) =
-        release::build_board_release(&workspace.root, board_path, board_name.clone(), options)?
-    else {
-        return Ok(());
-    };
+    let zip_path = release::build_board_release(board_path, board_name.clone(), options)?;
 
     // Upload to API (must succeed before creating tag)
     if !args.no_push {
@@ -655,7 +659,7 @@ fn publish_board(zen_path: &Path, args: &PublishArgs) -> Result<()> {
     Ok(())
 }
 
-fn release_workspace_name(workspace: &WorkspaceInfo) -> Result<String> {
+pub(crate) fn release_workspace_name(workspace: &WorkspaceInfo) -> Result<String> {
     if let Some(name) = workspace.config.as_ref().and_then(|config| {
         config
             .workspace
@@ -1142,7 +1146,11 @@ fn build_workspace(
         let result = eval_state.build(
             zen_path,
             Default::default(),
-            crate::build::create_diagnostics_passes(suppress, &[]),
+            {
+                let mut passes = release::release_build_passes(suppress);
+                passes.push(Box::new(pcb_zen::diagnostics::RenderPass));
+                passes
+            },
             false,
             &mut false,
             &mut false,

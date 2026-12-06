@@ -2,5 +2,5 @@
 source: crates/pcb-zen-core/tests/input.rs
 expression: output
 ---
-Error: top.zen:5:7-27 Error loading module `Module.zen`
+Error: top.zen:7:1-42 Error instantiating `Module`
 Error: /Module.zen:5:18-10:2 invalid value for config `output_voltage`: got 900mV; expected one of 1V

@@ -298,10 +298,21 @@ pub(super) fn discover_and_validate(kicad_input_abs: &Path) -> Result<PortableKi
     let variable_resolver = build_kicad_variable_resolver(project_dir, &kicad_pro_json);
     let kicad_refs = collect_kicad_refs_from_json(&kicad_pro_json);
 
-    let schematic =
-        pcb_kicad_sch::load_project(&format!("{project_name}.{KICAD_PRO_EXT}"), |relative| {
-            pcbc::kicad_schematic::read_project_file(project_dir, relative)
-        })?;
+    let project_file = format!("{project_name}.{KICAD_PRO_EXT}");
+    let roots = pcb_kicad_sch::project_root_schematics(&project_file, &kicad_pro_json)?;
+    if kicad_input_abs.with_extension(KICAD_PCB_EXT).is_file()
+        && roots.iter().all(|root| !project_dir.join(root).is_file())
+    {
+        bail!(
+            "{} has a board but no schematic ({} does not exist). Import needs the project's KiCad schematic; layout-only projects are not supported.",
+            kicad_input_abs.display(),
+            roots.join(", ")
+        );
+    }
+
+    let schematic = pcb_kicad_sch::load_project(&project_file, |relative| {
+        pcbc::kicad_schematic::read_project_file(project_dir, relative)
+    })?;
     let root_schematics = schematic.root_schematics().collect::<Vec<_>>();
     let [root_schematic] = root_schematics.as_slice() else {
         bail!(
@@ -781,9 +792,24 @@ fn parse_library_table(path: &Path, table_tag: &str) -> Result<BTreeMap<String, 
     Ok(map)
 }
 
+/// KiCad 10's board format. Validation runs KiCad 10, which rejects newer (nightly) boards only
+/// after ERC and without naming the file, so they are rejected during discovery instead.
+const KICAD_10_PCB_VERSION: i64 = 20260206;
+
 fn discover_from_sexpr_text(content: &str) -> Result<SexprDiscovery> {
     let mut discovery = SexprDiscovery::default();
     let root = parse_sexpr(content)?;
+    let version = root
+        .as_list()
+        .and_then(|items| pcb_sexpr::find_child_list(items, "version"))
+        .and_then(|version| version.get(1))
+        .and_then(Sexpr::as_int);
+    if let Some(version) = version {
+        anyhow::ensure!(
+            version <= KICAD_10_PCB_VERSION,
+            "KiCad board version {version} is newer than KiCad 10 (version {KICAD_10_PCB_VERSION}), as saved by a KiCad nightly; import supports boards from KiCad 10 or older"
+        );
+    }
     walk_sexpr(&root, &mut discovery);
     Ok(discovery)
 }
@@ -1494,7 +1520,7 @@ mod tests {
         let file = fs::File::open(&zip_path)?;
         let mut zip = ZipArchive::new(file)?;
         let mut names = (0..zip.len())
-            .map(|i| zip.by_index(i).unwrap().name().to_string())
+            .map(|i| zip.by_index(i).unwrap().name().unwrap().into_owned())
             .collect::<Vec<_>>();
         names.sort();
 
@@ -1848,7 +1874,7 @@ mod tests {
         let file = fs::File::open(&zip_path)?;
         let mut zip = ZipArchive::new(file)?;
         let mut names = (0..zip.len())
-            .map(|i| zip.by_index(i).unwrap().name().to_string())
+            .map(|i| zip.by_index(i).unwrap().name().unwrap().into_owned())
             .collect::<Vec<_>>();
         names.sort();
 

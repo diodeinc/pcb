@@ -2,20 +2,18 @@
 //!
 //! Structural predicates for identifying specific string positions in KiCad PCB files.
 
-use crate::Sexpr;
-use crate::WalkCtx;
-use crate::find_named_list_index;
-use crate::number_as_f64;
-use crate::{PatchSet, Span, formatter, kicad as sexpr_kicad};
+use crate::{
+    Node, NodeWalkCtx, PatchSet, Sexpr, Span, find_named_list_index, formatter, number_as_f64,
+};
 use std::collections::{BTreeMap, HashSet};
 
-fn net_name_index(items: &[Sexpr]) -> Option<usize> {
-    if items.first().and_then(Sexpr::as_sym) != Some("net") {
+fn net_name_index(items: &[Node<'_>]) -> Option<usize> {
+    if items.first().and_then(Node::as_sym) != Some("net") {
         return None;
     }
-    if items.get(1).and_then(Sexpr::as_str).is_some() {
+    if items.get(1).and_then(Node::as_str).is_some() {
         Some(1)
-    } else if items.get(2).and_then(Sexpr::as_str).is_some() {
+    } else if items.get(2).and_then(Node::as_str).is_some() {
         Some(2)
     } else {
         None
@@ -23,30 +21,30 @@ fn net_name_index(items: &[Sexpr]) -> Option<usize> {
 }
 
 /// Return the net name from a KiCad `(net ...)` list across KiCad 9 and 10.
-pub fn net_name_str(items: &[Sexpr]) -> Option<&str> {
-    items.get(net_name_index(items)?).and_then(Sexpr::as_str)
+pub fn net_name_str<'a>(items: &'a [Node<'a>]) -> Option<&'a str> {
+    items.get(net_name_index(items)?).and_then(Node::as_str)
 }
 
 /// Check if node is a group name: `(group "NAME" ...)`
-pub fn is_group_name(ctx: &WalkCtx<'_>) -> bool {
+pub fn is_group_name(ctx: &NodeWalkCtx<'_>) -> bool {
     ctx.index_in_parent == Some(1) && ctx.parent_tag() == Some("group")
 }
 
 /// Check if node is a net name in `(net ...)` across KiCad 9 and 10.
-pub fn is_net_name(ctx: &WalkCtx<'_>) -> bool {
-    let Some(items) = ctx.parent().and_then(Sexpr::as_list) else {
+pub fn is_net_name(ctx: &NodeWalkCtx<'_>) -> bool {
+    let Some(items) = ctx.parent().and_then(Node::as_list) else {
         return false;
     };
     ctx.index_in_parent == net_name_index(items)
 }
 
 /// Check if node is a footprint Path property: `(property "Path" "VALUE")` inside a footprint.
-pub fn is_footprint_path_property(ctx: &WalkCtx<'_>) -> bool {
+pub fn is_footprint_path_property(ctx: &NodeWalkCtx<'_>) -> bool {
     if ctx.index_in_parent != Some(2) || ctx.parent_tag() != Some("property") {
         return false;
     }
     // Check property name is "Path"
-    let parent_items = ctx.parent().and_then(|p| p.as_list());
+    let parent_items = ctx.parent().and_then(Node::as_list);
     if parent_items.and_then(|items| items.get(1)?.as_str()) != Some("Path") {
         return false;
     }
@@ -56,7 +54,7 @@ pub fn is_footprint_path_property(ctx: &WalkCtx<'_>) -> bool {
 
 /// Check if node is a footprint's internal path (UUID): `(path "/UUID")` inside a footprint.
 /// This is KiCad's internal identifier, not our custom Path property.
-pub fn is_footprint_kiid_path(ctx: &WalkCtx<'_>) -> bool {
+pub fn is_footprint_kiid_path(ctx: &NodeWalkCtx<'_>) -> bool {
     // (path "/uuid") - string at index 1 inside a path list
     if ctx.index_in_parent != Some(1) || ctx.parent_tag() != Some("path") {
         return false;
@@ -66,7 +64,7 @@ pub fn is_footprint_kiid_path(ctx: &WalkCtx<'_>) -> bool {
 }
 
 /// Check if node is a legacy zone net_name: `(net_name "NAME")` inside a zone.
-pub fn is_zone_net_name(ctx: &WalkCtx<'_>) -> bool {
+pub fn is_zone_net_name(ctx: &NodeWalkCtx<'_>) -> bool {
     // (net_name "NAME") - string at index 1 inside net_name list
     if ctx.index_in_parent != Some(1) || ctx.parent_tag() != Some("net_name") {
         return false;
@@ -127,7 +125,7 @@ pub struct FootprintInfo {
 /// See `docs/specs/kicad-import.md` for the full math model.
 pub fn transform_board_instance_footprint_to_standalone(
     footprint_sexpr: &str,
-    board: &Sexpr,
+    board: &Node<'_>,
 ) -> Result<String, String> {
     let root = crate::parse(footprint_sexpr).map_err(|e| format!("{e:#}"))?;
     let items = root
@@ -152,7 +150,7 @@ pub fn transform_board_instance_footprint_to_standalone(
     let board_items = kicad_pcb_items(board)?;
     for tag in ["version", "generator", "generator_version"] {
         if let Some(node) = direct_child(board_items, tag) {
-            out_items.push(node.clone());
+            out_items.push(node.to_sexpr());
         } else if tag == "version" {
             return Err("KiCad PCB is missing its format version".to_string());
         }
@@ -201,23 +199,26 @@ pub fn transform_board_instance_footprint_to_standalone(
 /// A board stores every footprint's embedded blobs in its own `(embedded_files ...)`;
 /// the placed footprint only lists data-less `(file (name ...) (checksum ...))` stubs.
 /// Swap each stub for the board's full entry so the standalone footprint is self-contained.
-fn inline_embedded_files(stubs: &[Sexpr], board_items: &[Sexpr]) -> Sexpr {
-    fn file_name(file: &Sexpr) -> Option<&str> {
+fn inline_embedded_files(stubs: &[Sexpr], board_items: &[Node<'_>]) -> Sexpr {
+    fn stub_name(file: &Sexpr) -> Option<&str> {
+        file.find_list("name")?.get(1)?.as_atom()
+    }
+    fn board_file_name<'a>(file: &Node<'a>) -> Option<&'a str> {
         file.find_list("name")?.get(1)?.as_atom()
     }
     let board_files = direct_child(board_items, "embedded_files")
-        .and_then(Sexpr::as_list)
+        .and_then(Node::as_list)
         .unwrap_or_default();
     Sexpr::list(
         stubs
             .iter()
             .map(|stub| {
-                let name = file_name(stub);
+                let name = stub_name(stub);
                 board_files
                     .iter()
-                    .find(|file| name.is_some() && file_name(file) == name)
-                    .unwrap_or(stub)
-                    .clone()
+                    .find(|file| name.is_some() && board_file_name(file) == name)
+                    .map(Node::to_sexpr)
+                    .unwrap_or_else(|| stub.clone())
             })
             .collect(),
     )
@@ -255,10 +256,13 @@ impl FootprintInstancePose {
 
             match list.first().and_then(Sexpr::as_sym) {
                 Some("at") => {
-                    if let Some(at) = parse_at_list(list) {
-                        tx = at.x;
-                        ty = at.y;
-                        rot_deg = at.rot.unwrap_or(0.0);
+                    if let (Some(x), Some(y)) = (
+                        list.get(1).and_then(number_as_f64),
+                        list.get(2).and_then(number_as_f64),
+                    ) {
+                        tx = x;
+                        ty = y;
+                        rot_deg = list.get(3).and_then(number_as_f64).unwrap_or(0.0);
                     }
                 }
                 Some("layer") => {
@@ -634,7 +638,7 @@ fn min_fp_text(kind: &str, value: &str, layer: &str) -> Sexpr {
 }
 
 /// Extract keyed footprints (those with a `(path "/...")`), ignoring unkeyed footprints.
-pub fn extract_keyed_footprints(root: &Sexpr) -> Result<Vec<FootprintInfo>, String> {
+pub fn extract_keyed_footprints(root: &Node<'_>) -> Result<Vec<FootprintInfo>, String> {
     let root_list = root
         .as_list()
         .ok_or_else(|| "KiCad PCB root is not a list".to_string())?;
@@ -645,7 +649,7 @@ pub fn extract_keyed_footprints(root: &Sexpr) -> Result<Vec<FootprintInfo>, Stri
         let Some(items) = node.as_list() else {
             continue;
         };
-        if items.first().and_then(Sexpr::as_sym) != Some("footprint") {
+        if items.first().and_then(Node::as_sym) != Some("footprint") {
             continue;
         }
 
@@ -656,37 +660,48 @@ pub fn extract_keyed_footprints(root: &Sexpr) -> Result<Vec<FootprintInfo>, Stri
         let mut sheetname: Option<String> = None;
         let mut sheetfile: Option<String> = None;
         let mut attrs: Vec<String> = Vec::new();
+        let mut properties: BTreeMap<String, String> = BTreeMap::new();
         let mut pads: Vec<FootprintPad> = Vec::new();
 
         for child in items.iter().skip(1) {
             let Some(list) = child.as_list() else {
                 continue;
             };
-            match list.first().and_then(Sexpr::as_sym) {
+            match list.first().and_then(Node::as_sym) {
                 Some("path") => {
-                    path = list.get(1).and_then(Sexpr::as_str).map(|s| s.to_string());
+                    path = list.get(1).and_then(Node::as_str).map(str::to_string);
                 }
                 Some("uuid") => {
-                    uuid = list.get(1).and_then(Sexpr::as_str).map(|s| s.to_string());
+                    uuid = list.get(1).and_then(Node::as_str).map(str::to_string);
                 }
                 Some("layer") => {
-                    layer = list.get(1).and_then(Sexpr::as_str).map(|s| s.to_string());
+                    layer = list.get(1).and_then(Node::as_str).map(str::to_string);
                 }
                 Some("at") => {
                     at = parse_at_list(list);
                 }
                 Some("sheetname") => {
-                    sheetname = list.get(1).and_then(Sexpr::as_str).map(|s| s.to_string());
+                    sheetname = list.get(1).and_then(Node::as_str).map(str::to_string);
                 }
                 Some("sheetfile") => {
-                    sheetfile = list.get(1).and_then(Sexpr::as_str).map(|s| s.to_string());
+                    sheetfile = list.get(1).and_then(Node::as_str).map(str::to_string);
                 }
                 Some("attr") => {
                     attrs.extend(
                         list.iter()
                             .skip(1)
-                            .filter_map(|n| n.as_sym().map(|s| s.to_string())),
+                            .filter_map(|n| n.as_sym().map(str::to_string)),
                     );
+                }
+                Some("property") => {
+                    if let Some(name) = list.get(1).and_then(Node::as_str) {
+                        let value = list
+                            .get(2)
+                            .and_then(Node::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        properties.insert(name.to_string(), value);
+                    }
                 }
                 Some("pad") => {
                     if let Some(pad) = parse_pad_list(list) {
@@ -701,8 +716,7 @@ pub fn extract_keyed_footprints(root: &Sexpr) -> Result<Vec<FootprintInfo>, Stri
             continue;
         };
 
-        let fpid = items.get(1).and_then(Sexpr::as_str).map(|s| s.to_string());
-        let properties = sexpr_kicad::schematic_properties(items);
+        let fpid = items.get(1).and_then(Node::as_str).map(str::to_string);
 
         out.push(FootprintInfo {
             fpid,
@@ -715,22 +729,22 @@ pub fn extract_keyed_footprints(root: &Sexpr) -> Result<Vec<FootprintInfo>, Stri
             attrs,
             properties,
             pads,
-            span: node.span,
+            span: node.span(),
         });
     }
 
     Ok(out)
 }
 
-fn parse_at_list(list: &[Sexpr]) -> Option<FootprintAt> {
-    let x = crate::number_as_f64(list.get(1)?)?;
-    let y = crate::number_as_f64(list.get(2)?)?;
-    let rot = list.get(3).and_then(number_as_f64);
+fn parse_at_list(list: &[Node<'_>]) -> Option<FootprintAt> {
+    let x = list.get(1)?.as_number_f64()?;
+    let y = list.get(2)?.as_number_f64()?;
+    let rot = list.get(3).and_then(Node::as_number_f64);
     Some(FootprintAt { x, y, rot })
 }
 
-fn parse_pad_list(list: &[Sexpr]) -> Option<FootprintPad> {
-    let number = list.get(1).and_then(Sexpr::as_str)?.to_string();
+fn parse_pad_list(list: &[Node<'_>]) -> Option<FootprintPad> {
+    let number = list.get(1).and_then(Node::as_str)?.to_string();
 
     let mut uuid: Option<String> = None;
     let mut net_name: Option<String> = None;
@@ -739,12 +753,12 @@ fn parse_pad_list(list: &[Sexpr]) -> Option<FootprintPad> {
         let Some(items) = child.as_list() else {
             continue;
         };
-        match items.first().and_then(Sexpr::as_sym) {
+        match items.first().and_then(Node::as_sym) {
             Some("uuid") => {
-                uuid = items.get(1).and_then(Sexpr::as_str).map(|s| s.to_string());
+                uuid = items.get(1).and_then(Node::as_str).map(str::to_string);
             }
             Some("net") => {
-                net_name = net_name_str(items).map(|s| s.to_string());
+                net_name = net_name_str(items).map(str::to_string);
             }
             _ => {}
         }
@@ -762,7 +776,7 @@ fn parse_pad_list(list: &[Sexpr]) -> Option<FootprintPad> {
 /// This is useful as a stable anchor for joining schematic/netlist/PCB data, since the PCB
 /// uses `(path ...)` and the schematic/netlist use UUIDs that can be normalized into that path.
 pub fn extract_footprint_refdes_to_kiid_path(
-    root: &Sexpr,
+    root: &Node<'_>,
 ) -> Result<BTreeMap<String, String>, String> {
     let mut out: BTreeMap<String, String> = BTreeMap::new();
     let footprints = extract_keyed_footprints(root)?;
@@ -789,18 +803,18 @@ pub fn extract_footprint_refdes_to_kiid_path(
 /// are pruned to the remaining layers. If a pruned item was listed in a KiCad group `(members ...)`
 /// list, the stale UUID reference is removed as well.
 pub fn build_prune_items_not_in_layers_patchset(
-    board: &Sexpr,
+    board: &Node<'_>,
     layers: &Sexpr,
 ) -> Result<PatchSet, String> {
     let valid_layers = layer_names_from_layers_expr(layers)?;
     build_removed_layer_item_patchset(board, &valid_layers)
 }
 
-fn kicad_pcb_items(board: &Sexpr) -> Result<&[Sexpr], String> {
+fn kicad_pcb_items<'a>(board: &'a Node<'a>) -> Result<&'a [Node<'a>], String> {
     let items = board
         .as_list()
         .ok_or_else(|| "PCB root is not an S-expression list".to_string())?;
-    if items.first().and_then(Sexpr::as_sym) != Some("kicad_pcb") {
+    if items.first().and_then(Node::as_sym) != Some("kicad_pcb") {
         return Err("PCB root must start with (kicad_pcb ...)".to_string());
     }
     Ok(items)
@@ -829,7 +843,7 @@ fn layer_names_from_layers_expr(layers: &Sexpr) -> Result<HashSet<String>, Strin
 }
 
 fn build_removed_layer_item_patchset(
-    board: &Sexpr,
+    board: &Node<'_>,
     valid_layers: &HashSet<String>,
 ) -> Result<PatchSet, String> {
     let root_items = kicad_pcb_items(board)?;
@@ -840,7 +854,7 @@ fn build_removed_layer_item_patchset(
         let Some(item_list) = item.as_list() else {
             continue;
         };
-        let should_remove = if item_list.first().and_then(Sexpr::as_sym) == Some("zone") {
+        let should_remove = if item_list.first().and_then(Node::as_sym) == Some("zone") {
             prune_zone_removed_layers(item_list, valid_layers, &mut patches)
         } else {
             top_level_item_references_removed_layer(item_list, valid_layers)
@@ -849,7 +863,7 @@ fn build_removed_layer_item_patchset(
             if let Some(uuid) = direct_child_string(item_list, "uuid") {
                 removed_uuids.insert(uuid.to_string());
             }
-            patches.replace_raw(item.span, String::new());
+            patches.replace_raw(item.span(), String::new());
         }
     }
 
@@ -863,25 +877,25 @@ fn build_removed_layer_item_patchset(
     Ok(patches)
 }
 
-fn direct_child<'a>(item: &'a [Sexpr], name: &str) -> Option<&'a Sexpr> {
+fn direct_child<'a>(item: &'a [Node<'a>], name: &str) -> Option<&'a Node<'a>> {
     item.iter().skip(1).find(|child| {
         child
             .as_list()
             .and_then(|child_items| child_items.first())
-            .and_then(Sexpr::as_sym)
+            .and_then(Node::as_sym)
             == Some(name)
     })
 }
 
-fn direct_child_string<'a>(item: &'a [Sexpr], name: &str) -> Option<&'a str> {
+fn direct_child_string<'a>(item: &'a [Node<'a>], name: &str) -> Option<&'a str> {
     direct_child(item, name)?
         .as_list()?
         .get(1)
-        .and_then(Sexpr::as_str)
+        .and_then(Node::as_str)
 }
 
 fn build_group_member_prune_patchset(
-    root_items: &[Sexpr],
+    root_items: &[Node<'_>],
     removed_uuids: &HashSet<String>,
 ) -> PatchSet {
     let mut patches = PatchSet::new();
@@ -890,11 +904,22 @@ fn build_group_member_prune_patchset(
         let Some(item_list) = item.as_list() else {
             continue;
         };
-        if item_list.first().and_then(Sexpr::as_sym) != Some("group") {
+        if item_list.first().and_then(Node::as_sym) != Some("group") {
+            continue;
+        }
+        let Some(members) = direct_child(item_list, "members").and_then(Node::as_list) else {
+            continue;
+        };
+        if !members
+            .iter()
+            .skip(1)
+            .filter_map(Node::as_str)
+            .any(|uuid| removed_uuids.contains(uuid))
+        {
             continue;
         }
 
-        let mut updated = item.clone();
+        let mut updated = item.to_sexpr();
         let Some(updated_items) = updated.as_list_mut() else {
             continue;
         };
@@ -905,35 +930,34 @@ fn build_group_member_prune_patchset(
             continue;
         };
 
-        let before = members.len();
         members.retain(|member| {
             member
                 .as_str()
                 .is_none_or(|uuid| !removed_uuids.contains(uuid))
         });
-
-        if members.len() != before {
-            patches.replace_raw(item.span, updated.to_string());
-        }
+        patches.replace_raw(item.span(), updated.to_string());
     }
 
     patches
 }
 
-fn top_level_item_references_removed_layer(item: &[Sexpr], valid_layers: &HashSet<String>) -> bool {
+fn top_level_item_references_removed_layer(
+    item: &[Node<'_>],
+    valid_layers: &HashSet<String>,
+) -> bool {
     item.iter().skip(1).any(|child| {
         let Some(child_items) = child.as_list() else {
             return false;
         };
-        match child_items.first().and_then(Sexpr::as_sym) {
+        match child_items.first().and_then(Node::as_sym) {
             Some("layer") => child_items
                 .get(1)
-                .and_then(Sexpr::as_str)
+                .and_then(Node::as_str)
                 .is_some_and(|layer| !valid_layers.contains(layer)),
             Some("layers") => child_items
                 .iter()
                 .skip(1)
-                .filter_map(Sexpr::as_str)
+                .filter_map(Node::as_str)
                 .any(|layer| !valid_layers.contains(layer)),
             _ => false,
         }
@@ -941,7 +965,7 @@ fn top_level_item_references_removed_layer(item: &[Sexpr], valid_layers: &HashSe
 }
 
 fn prune_zone_removed_layers(
-    zone: &[Sexpr],
+    zone: &[Node<'_>],
     valid_layers: &HashSet<String>,
     patches: &mut PatchSet,
 ) -> bool {
@@ -963,7 +987,7 @@ fn prune_zone_removed_layers(
     let layers = layers_items
         .iter()
         .skip(1)
-        .filter_map(Sexpr::as_str)
+        .filter_map(Node::as_str)
         .collect::<Vec<_>>();
     let kept_layers = layers
         .iter()
@@ -976,7 +1000,7 @@ fn prune_zone_removed_layers(
     }
 
     if kept_layers.len() != layers.len() {
-        patches.replace_raw(layers_child.span, format_layers_list(&kept_layers));
+        patches.replace_raw(layers_child.span(), format_layers_list(&kept_layers));
     }
     prune_zone_cached_fill_layers(zone, valid_layers, patches);
 
@@ -984,7 +1008,7 @@ fn prune_zone_removed_layers(
 }
 
 fn prune_zone_cached_fill_layers(
-    zone: &[Sexpr],
+    zone: &[Node<'_>],
     valid_layers: &HashSet<String>,
     patches: &mut PatchSet,
 ) {
@@ -993,7 +1017,7 @@ fn prune_zone_cached_fill_layers(
             continue;
         };
         if !matches!(
-            child_items.first().and_then(Sexpr::as_sym),
+            child_items.first().and_then(Node::as_sym),
             Some("filled_polygon") | Some("fill_segments")
         ) {
             continue;
@@ -1001,7 +1025,7 @@ fn prune_zone_cached_fill_layers(
         if direct_child_string(child_items, "layer")
             .is_some_and(|layer| !valid_layers.contains(layer))
         {
-            patches.replace_raw(child.span, String::new());
+            patches.replace_raw(child.span(), String::new());
         }
     }
 }
@@ -1019,7 +1043,7 @@ fn format_layers_list(layers: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{PatchSet, parse};
+    use crate::{Arena, PatchSet, parse};
 
     #[test]
     fn test_predicates() {
@@ -1039,7 +1063,8 @@ mod tests {
             )
         )"#;
 
-        let board = parse(input).unwrap();
+        let arena = Arena::new();
+        let board = arena.parse(input).unwrap();
         let mut found = Vec::new();
 
         board.walk_strings(|value, _span, ctx| {
@@ -1072,7 +1097,8 @@ mod tests {
     #[test]
     fn test_patch_strings() {
         let input = r#"(kicad_pcb (net 1 "OLD") (segment (net "OLD")))"#;
-        let board = parse(input).unwrap();
+        let arena = Arena::new();
+        let board = arena.parse(input).unwrap();
 
         let mut patches = PatchSet::new();
         board.walk_strings(|value, span, ctx| {
@@ -1166,9 +1192,10 @@ mod tests {
             )"#,
         )
         .unwrap();
-        let board = parse(input).unwrap();
+        let arena = Arena::new();
+        let board = arena.parse(input).unwrap();
 
-        let patches = build_prune_items_not_in_layers_patchset(&board, &layers).unwrap();
+        let patches = build_prune_items_not_in_layers_patchset(board, &layers).unwrap();
         let mut result = Vec::new();
         patches.write_to(input, &mut result).unwrap();
         let result = String::from_utf8(result).unwrap();
@@ -1204,8 +1231,9 @@ mod tests {
             )
         )"#;
 
-        let board = parse(input).unwrap();
-        let map = extract_footprint_refdes_to_kiid_path(&board).unwrap();
+        let arena = Arena::new();
+        let board = arena.parse(input).unwrap();
+        let map = extract_footprint_refdes_to_kiid_path(board).unwrap();
         assert_eq!(map.get("R1").map(String::as_str), Some("/abc-123"));
         assert_eq!(map.get("C1").map(String::as_str), Some("/def-456"));
     }
@@ -1227,8 +1255,9 @@ mod tests {
             )
         )"#;
 
-        let board = parse(input).unwrap();
-        let fps = extract_keyed_footprints(&board).unwrap();
+        let arena = Arena::new();
+        let board = arena.parse(input).unwrap();
+        let fps = extract_keyed_footprints(board).unwrap();
         assert_eq!(fps.len(), 1);
         let fp = &fps[0];
         assert_eq!(fp.fpid.as_deref(), Some("R"));
@@ -1278,8 +1307,9 @@ mod tests {
             )
         )"#;
 
-        let board = parse(input).unwrap();
-        let fps = extract_keyed_footprints(&board).unwrap();
+        let arena = Arena::new();
+        let board = arena.parse(input).unwrap();
+        let fps = extract_keyed_footprints(board).unwrap();
         assert_eq!(fps.len(), 1);
         assert_eq!(fps[0].pads[0].net_name.as_deref(), Some("VCC"));
         assert_eq!(fps[0].pads[1].net_name.as_deref(), Some("GND"));
@@ -1310,8 +1340,11 @@ mod tests {
         )
         "#;
 
-        let board = parse("(kicad_pcb (version 20260206) (generator pcbnew))").unwrap();
-        let out = transform_board_instance_footprint_to_standalone(input, &board).unwrap();
+        let arena = Arena::new();
+        let board = arena
+            .parse("(kicad_pcb (version 20260206) (generator pcbnew))")
+            .unwrap();
+        let out = transform_board_instance_footprint_to_standalone(input, board).unwrap();
         let parsed = parse(&out).unwrap();
         let items = parsed.as_list().unwrap();
         assert_eq!(items.first().and_then(Sexpr::as_sym), Some("footprint"));
@@ -1335,8 +1368,8 @@ mod tests {
         // Has required header fields.
         assert!(out.contains("(version 20260206)"));
         assert!(out.contains("(generator pcbnew)"));
-        let zone = direct_child(items, "zone").unwrap();
-        let filled = zone.find_all_lists("filled_polygon");
+        let zone = crate::find_child_list(items, "zone").unwrap();
+        let filled = crate::find_all_child_lists(zone, "filled_polygon");
         assert_eq!(filled.len(), 1);
         let points = crate::find_child_list(filled[0], "pts").unwrap();
         let coordinates: Vec<_> = points
@@ -1367,8 +1400,11 @@ mod tests {
         )
         "#;
 
-        let board = parse("(kicad_pcb (version 20211014) (generator pcbnew))").unwrap();
-        let out = transform_board_instance_footprint_to_standalone(input, &board).unwrap();
+        let arena = Arena::new();
+        let board = arena
+            .parse("(kicad_pcb (version 20211014) (generator pcbnew))")
+            .unwrap();
+        let out = transform_board_instance_footprint_to_standalone(input, board).unwrap();
         let version_pos = out.find("(version").unwrap();
         let generator_pos = out.find("(generator").unwrap();
         let fp_text_pos = out.find("(fp_text").unwrap();
@@ -1390,11 +1426,13 @@ mod tests {
         )
         "#;
 
-        let board = parse(
-            r#"(kicad_pcb (generator_version "10.0") (generator "other") (version 20260206))"#,
-        )
-        .unwrap();
-        let out = transform_board_instance_footprint_to_standalone(input, &board).unwrap();
+        let arena = Arena::new();
+        let board = arena
+            .parse(
+                r#"(kicad_pcb (generator_version "10.0") (generator "other") (version 20260206))"#,
+            )
+            .unwrap();
+        let out = transform_board_instance_footprint_to_standalone(input, board).unwrap();
         assert!(out.contains("(version 20260206)"));
         assert!(out.contains(r#"(generator "other")"#));
         assert!(out.contains(r#"(generator_version "10.0")"#));
@@ -1436,8 +1474,11 @@ mod tests {
         )
         "#;
 
-        let board = parse("(kicad_pcb (version 20211014) (generator pcbnew))").unwrap();
-        let out = transform_board_instance_footprint_to_standalone(input, &board).unwrap();
+        let arena = Arena::new();
+        let board = arena
+            .parse("(kicad_pcb (version 20211014) (generator pcbnew))")
+            .unwrap();
+        let out = transform_board_instance_footprint_to_standalone(input, board).unwrap();
         let parsed = parse(&out).unwrap();
 
         let mut pad_at: Option<(usize, f64, f64, Option<f64>)> = None;
@@ -1483,8 +1524,11 @@ mod tests {
         )
         "#;
 
-        let board = parse("(kicad_pcb (version 20211014) (generator pcbnew))").unwrap();
-        let out = transform_board_instance_footprint_to_standalone(input, &board).unwrap();
+        let arena = Arena::new();
+        let board = arena
+            .parse("(kicad_pcb (version 20211014) (generator pcbnew))")
+            .unwrap();
+        let out = transform_board_instance_footprint_to_standalone(input, board).unwrap();
         let parsed = parse(&out).unwrap();
 
         // Root layer should be normalized to F.*.
@@ -1555,8 +1599,11 @@ mod tests {
         )
         "#;
 
-        let board = parse("(kicad_pcb (version 20211014) (generator pcbnew))").unwrap();
-        let out = transform_board_instance_footprint_to_standalone(input, &board).unwrap();
+        let arena = Arena::new();
+        let board = arena
+            .parse("(kicad_pcb (version 20211014) (generator pcbnew))")
+            .unwrap();
+        let out = transform_board_instance_footprint_to_standalone(input, board).unwrap();
         let parsed = parse(&out).unwrap();
 
         let mut xy: Option<(f64, f64)> = None;
@@ -1605,11 +1652,12 @@ mod tests {
                 (file (name other.step) (type model) (data |AAAA|) (checksum "sha-other"))
             )
         )"#;
-        let board = parse(input).unwrap();
+        let arena = Arena::new();
+        let board = arena.parse(input).unwrap();
         let fp = direct_child(board.as_list().unwrap(), "footprint").unwrap();
         let out = transform_board_instance_footprint_to_standalone(
-            &input[fp.span.start..fp.span.end],
-            &board,
+            &input[fp.span().start..fp.span().end],
+            board,
         )
         .unwrap();
 

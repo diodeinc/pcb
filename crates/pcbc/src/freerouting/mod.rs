@@ -768,7 +768,7 @@ const TOTAL_TIMEOUT: Duration = Duration::from_secs(600);
 const MAX_DOWNLOAD_BYTES: u64 = 200 * 1024 * 1024;
 
 fn download_to_file(url: &str, mut file: &std::fs::File) -> Result<()> {
-    let client = reqwest::blocking::Client::builder()
+    let client = pcb_diode_api::http_client_builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(TOTAL_TIMEOUT)
         .build()

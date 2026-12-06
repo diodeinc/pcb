@@ -6,6 +6,11 @@ repository = { workspace = true }
 homepage = { workspace = true }
 authors = { workspace = true }
 description = "Pure KiCad schematic document model and connectivity analysis"
+autotests = false
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
 
 [dependencies]
 anyhow = { workspace = true }
@@ -13,6 +18,7 @@ natord = { workspace = true }
 pcb-sch = { path = "../pcb-sch", default-features = false }
 pcb-sexpr = { workspace = true, features = ["serde"] }
 petgraph = { workspace = true }
+rayon = { workspace = true }
 serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true }
 uuid = { workspace = true }

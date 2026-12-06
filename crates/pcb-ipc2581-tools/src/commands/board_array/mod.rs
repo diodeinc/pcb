@@ -32,9 +32,9 @@ use ipc2581::types::{
     transform::Location,
 };
 use pcb_ir::{
-    dialects::ipc::{LayoutStepKind, root_step},
+    dialects::ipc::{Design, LayoutStepKind, root_step},
     geom::{BBox, Point},
-    import::ipc2581::{ImportedDesign, import_design},
+    import::ipc2581::import_design,
 };
 
 const EPSILON: f64 = 1e-9;
@@ -122,6 +122,8 @@ pub type BoardMarginMm = super::EdgeInsetsMm;
 #[derive(Debug, Clone)]
 struct BoardArraySpec {
     array_name: String,
+    /// An unchanged packed array nested under a rotated output Step.
+    packed_array_name: Option<String>,
     board_cell_name: String,
     board_name: String,
     vcut_spec_name: Option<String>,
@@ -197,12 +199,16 @@ impl BoardArrayPanelizationMode {
 struct BoardArrayGeneratedGeometry {
     layers: Vec<GeneratedLayer>,
     layer_features: Vec<(GeneratedFeatureScope, GeneratedLayerFeature)>,
-    user_entries: Vec<crate::copper_balance::BalanceVoidTemplate>,
+    /// Array features drawn over the copper balance instead of clearing it,
+    /// by layer: legend ink.
+    overlays: Vec<(String, Vec<SetFeature>)>,
+    /// Areas the copper balance stays out of.
+    balance_keepouts: Vec<balance::BalanceKeepout>,
 }
 
 impl BoardArrayGeneratedGeometry {
     /// One positive `Set` of `features` on a layer, returned so a caller can
-    /// attach spec refs.
+    /// attach spec refs or declare mouse bites.
     fn add_layer_feature(
         &mut self,
         scope: GeneratedFeatureScope,
@@ -215,9 +221,10 @@ impl BoardArrayGeneratedGeometry {
                 layer_name: layer_name.to_string(),
                 polarity: Polarity::Positive,
                 copper_balance: None,
+                mouse_bites: false,
+                serial_marking: None,
                 spec_refs: Vec::new(),
                 features,
-                void_set: None,
             },
         ));
         &mut self.layer_features.last_mut().expect("just pushed").1
@@ -261,11 +268,19 @@ pub fn execute_auto(
     sheet: Option<AutoSheetSize>,
     balance_copper: bool,
     separation: Separation,
+    rail_art: Option<&ArrayLabels>,
     resolution: Resolution,
 ) -> Result<()> {
     let content = file_utils::load_ipc_file(input)?;
-    create_auto_board_array(&content, sheet, balance_copper, separation, resolution)?
-        .write(output, "board array")
+    create_auto_board_array(
+        &content,
+        sheet,
+        balance_copper,
+        separation,
+        rail_art,
+        resolution,
+    )?
+    .write(output, "board array")
 }
 
 /// Create a manually configured board array and return its balance accounting.
@@ -289,17 +304,30 @@ pub fn create_board_array(
 }
 
 /// Create an automatically sized board array and return its balance accounting.
+///
+/// A mouse-bite array given `rail_art` carries artwork in its frame, with
+/// whichever of the labels are set.
 pub fn create_auto_board_array(
     xml: &str,
     sheet: Option<AutoSheetSize>,
     balance_copper: bool,
     separation: Separation,
+    rail_art: Option<&ArrayLabels>,
     resolution: Resolution,
 ) -> Result<PanelCreation> {
     let ipc = Ipc2581::parse(xml).context("Failed to parse IPC-2581 input")?;
     let board = primary_board_layout(&ipc)?;
     let (options, panelization) = auto_board_array_options(&ipc, board, sheet, resolution)?;
-    let spec = build_board_array_spec(&ipc, board, &options, panelization, separation, resolution)?;
+    let mut spec =
+        build_board_array_spec(&ipc, board, &options, panelization, separation, resolution)?;
+    if let Some(labels) = rail_art {
+        ensure!(
+            separation == Separation::MouseBite,
+            "rail artwork is drawn on mouse-bite arrays only"
+        );
+        rail_art::add_rail_art(&mut spec, &ipc, xml, labels, resolution)
+            .context("cannot draw board-array rail artwork")?;
+    }
     write_board_array_creation(xml, spec, balance_copper, resolution)
 }
 
@@ -386,11 +414,7 @@ fn narrowest_rail_mm(options: &BoardArrayCreateOptions, routing_gap_mm: f64) -> 
         .fold(f64::INFINITY, f64::min)
 }
 
-fn auto_board_margin(
-    ipc: &Ipc2581,
-    imported: &ImportedDesign,
-    board_bbox: BBox,
-) -> Result<BoardMarginMm> {
+fn auto_board_margin(ipc: &Ipc2581, imported: &Design, board_bbox: BBox) -> Result<BoardMarginMm> {
     let safe_bbox = board_bbox.union(board_courtyard_bbox(ipc, imported)?);
     Ok(BoardMarginMm {
         top: (safe_bbox.max.y - board_bbox.max.y).max(0.0) + MIN_BOARD_CELL_FIDUCIAL_MARGIN_MM,
@@ -400,7 +424,7 @@ fn auto_board_margin(
     })
 }
 
-fn board_courtyard_bbox(ipc: &Ipc2581, imported: &ImportedDesign) -> Result<BBox> {
+fn board_courtyard_bbox(ipc: &Ipc2581, imported: &Design) -> Result<BBox> {
     let ecad = ipc.ecad().context("IPC-2581 file has no ECAD section")?;
     let mut bbox = BBox::empty();
 
@@ -435,8 +459,12 @@ fn board_courtyard_bbox(ipc: &Ipc2581, imported: &ImportedDesign) -> Result<BBox
 /// The source `doc` indexes with the array spliced in: one parse serves the
 /// board-array patch and the history append of every pass, and all edits of a
 /// pass splice at once.
-fn board_array_edited_xml(doc: &ipc2581::edit::Doc<'_>, spec: &BoardArraySpec) -> Result<String> {
-    let mut edits = board_array_edits(doc, spec)?;
+fn board_array_edited_xml(
+    doc: &ipc2581::edit::Doc<'_>,
+    spec: &BoardArraySpec,
+    orient: bool,
+) -> Result<String> {
+    let mut edits = board_array_edits(doc, spec, orient)?;
     edits.extend(crate::utils::history::file_revision_edits(
         doc,
         "Created board array",
@@ -445,7 +473,7 @@ fn board_array_edited_xml(doc: &ipc2581::edit::Doc<'_>, spec: &BoardArraySpec) -
 }
 
 fn finished_board_array_xml(doc: &ipc2581::edit::Doc<'_>, spec: &BoardArraySpec) -> Result<String> {
-    let xml = board_array_edited_xml(doc, spec)?;
+    let xml = board_array_edited_xml(doc, spec, true)?;
     let xml = crate::utils::format::reformat_xml(&xml)?;
 
     Ipc2581::parse(&xml).context("Generated IPC-2581 board array XML did not parse")?;
@@ -463,21 +491,27 @@ fn write_board_array_creation(
     if balance_copper {
         // The provisional array only feeds safe-region discovery; parsing it
         // below already validates it, so skip the cosmetic reformat pass.
-        let provisional_xml = board_array_edited_xml(&doc, &spec)?;
+        // Solve in the original packing frame, then rotate the complete
+        // result at emission, including the balancing lattice and artwork.
+        let provisional_xml = board_array_edited_xml(&doc, &spec, false)?;
         let provisional = Ipc2581::parse(&provisional_xml)
             .context("Failed to parse provisional IPC-2581 board array")?;
         let balance = balance::generate_automatic_board_array_copper_balance(
             &provisional,
             resolution.tolerance_mm,
+            &spec.generated_geometry.balance_keepouts,
         )?;
         copper_balance = Some(balance.report());
-        let (templates, features) = balance::generated_features(balance);
-        spec.generated_geometry.user_entries = templates;
         spec.generated_geometry.layer_features.extend(
-            features
+            balance::generated_features(balance)
                 .into_iter()
                 .map(|feature| (GeneratedFeatureScope::Array, feature)),
         );
+    }
+    // Drawn over whatever the balance left there.
+    for (layer, features) in std::mem::take(&mut spec.generated_geometry.overlays) {
+        spec.generated_geometry
+            .add_layer_feature(GeneratedFeatureScope::Array, &layer, features);
     }
     Ok(PanelCreation {
         xml: finished_board_array_xml(&doc, &spec)?,
@@ -650,14 +684,17 @@ fn build_board_array_spec(
             );
             let tabs =
                 mouse_bite::generate(&placement, cell, &stock, &offsets, preset, resolution)?;
-            generated_geometry.add_layer_feature(
-                GeneratedFeatureScope::Array,
-                &tooling_hole_layer,
-                round_nonplated_hole_features(
-                    tabs.holes.iter().map(|hole| (hole.center.x, hole.center.y)),
-                    pcb_ir::geom::mouse_bite::SparkFunShallow::HOLE_DIAMETER_MM,
-                ),
-            );
+            // Declared, so DFM does not hold them to the limits of a board NPTH.
+            generated_geometry
+                .add_layer_feature(
+                    GeneratedFeatureScope::Array,
+                    &tooling_hole_layer,
+                    round_nonplated_hole_features(
+                        tabs.holes.iter().map(|hole| (hole.center.x, hole.center.y)),
+                        pcb_ir::geom::mouse_bite::SparkFunShallow::HOLE_DIAMETER_MM,
+                    ),
+                )
+                .mouse_bites = true;
             (
                 tabs.cutouts
                     .iter()
@@ -687,9 +724,20 @@ fn build_board_array_spec(
     let content_step_refs = content_step_refs(ipc, &array_name, &board_cell_name, &board_name);
     let content_layer_refs =
         content_layer_refs(ipc, &generated_geometry, &board_outline_layer_names);
+    let target = panelization
+        .sheet
+        .map(|(_, target)| target)
+        .unwrap_or(TargetSizeMm {
+            width: array_width,
+            height: array_height,
+        });
+    let packed_array_name = (mode != BoardArrayPanelizationMode::Manual
+        && target != target.output_orientation())
+    .then(|| reserve_unique_name(&mut used_step_names, "array_packing"));
 
     Ok(BoardArraySpec {
         array_name,
+        packed_array_name,
         board_cell_name,
         board_name,
         vcut_spec_name,
@@ -893,10 +941,15 @@ fn content_layer_refs(
         .layer_features
         .iter()
         .map(|(_, layer_feature)| &*layer_feature.layer_name);
+    let overlays = generated_geometry
+        .overlays
+        .iter()
+        .map(|(layer, _)| &**layer);
     source
         .filter(|name| !removed_layer_names.iter().any(|removed| removed == name))
         .chain(layers)
         .chain(drawn)
+        .chain(overlays)
         .filter(|name| seen.insert(*name))
         .map(str::to_string)
         .collect()
@@ -944,6 +997,7 @@ fn reserve_unique_name(used_names: &mut HashSet<String>, base: &str) -> String {
 }
 
 pub mod balance;
+mod rail_art;
 mod tooling;
 mod vcut;
 pub(crate) mod xml;
@@ -951,6 +1005,7 @@ pub(crate) mod xml;
 #[cfg(test)]
 mod tests;
 
+pub use rail_art::ArrayLabels;
 use tooling::*;
 use vcut::*;
 use xml::*;

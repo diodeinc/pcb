@@ -1,98 +1,93 @@
-//! The checked material, for viewers to draw findings over.
-//!
-//! Each Step's own layers, drills and lines are report shapes in the Step's
-//! frame, drawn wherever the layout places the Step, exactly as its findings
-//! are. The material is the dark image the checks measure, cutouts and
-//! negative polarity resolved into it; pads keep their exact standard shapes.
-
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 
 use anyhow::{Context, Result, ensure};
 use pcb_ir::dialects::artwork::{self, Aperture, ApertureShape, Geometry, Object};
-use pcb_ir::dialects::ipc::process;
 use pcb_ir::dialects::ipc::{
     ArtworkScope, ArtworkTarget, FeatureBucket, PrimitiveRef, ProfileSet,
-    lower_layer_to_artwork_objects_with, profile_occurrences_for,
+    lower_layer_to_artwork_objects_with, process, profile_occurrences_for,
 };
 use pcb_ir::geom::path::{ContourBuf, stroke_to_fill};
 use pcb_ir::geom::region::ContourSet;
-use pcb_ir::geom::{Affine2, BBox, FillRule, LineCap, Paint, Point, Resolution};
-#[cfg(not(target_family = "wasm"))]
-use rayon::prelude::*;
+use pcb_ir::geom::{Affine2, BBox, FillRule, LineCap, Paint, Point, Polarity, Resolution};
 
 use super::design::Design;
+use super::par_into_map;
 use super::report::{
-    Finding, Frame, LayerRef, LayoutContext, ReportPoint, RuleResult, Scene, ScenePass, Shape,
+    Finding, Frame, LayoutContext, ReportPoint, RuleResult, Scene, ScenePass, Shape,
 };
+use super::rules::Rule;
 use crate::gerber::{catalogue_aperture, standard_primitives};
 
+pub(super) fn prepare(designs: &[Design<'_>], rules: &[Rule]) -> Result<Vec<ScenePass>> {
+    let wanted = rules
+        .iter()
+        .flat_map(|r| r.kind.semantics().view.features)
+        .collect();
+    Ok(par_into_map(scene_passes(&wanted, designs)?, |mut pass| {
+        pass.shapes = par_into_map(pass.shapes, |(f, mut s)| {
+            s.simplify();
+            (f, s)
+        });
+        pass
+    }))
+}
+
 pub(super) fn export(
-    designs: &[Design<'_>],
+    passes: Vec<ScenePass>,
     layout: &LayoutContext,
     rules: &[RuleResult],
     frames: &[Frame],
     findings: &[Finding],
 ) -> Result<Scene> {
-    let wanted = rules
-        .iter()
-        .flat_map(|rule| rule.view.features.iter().copied())
-        .collect();
-    let mut passes = scene_passes(&wanted, designs)?;
-    passes
-        .iter_mut()
-        .flat_map(|pass| &mut pass.shapes)
-        .for_each(|(_, shape)| shape.simplify());
-    let placed = |frame: u32, bounds: BBox| {
-        frames[frame as usize]
-            .placements
-            .iter()
-            .map(move |placement| bounds.transformed(affine(placement.transform)))
+    let placed = |frame: u32, b: BBox| {
+        frames[frame as usize].placements.iter().map(move |p| {
+            let [m00, m10, m01, m11, m02, m12] = p.transform;
+            b.transformed(Affine2 {
+                m00,
+                m01,
+                m02,
+                m10,
+                m11,
+                m12,
+            })
+        })
     };
     let mut bounds = passes
         .iter()
-        .flat_map(|pass| &pass.shapes)
-        .flat_map(|(frame, shape)| placed(*frame, extent(shape)))
+        .flat_map(|p| &p.shapes)
+        .flat_map(|(f, s)| placed(*f, extent(s)))
         .fold(
-            layout
-                .bounding_box
-                .map(|bbox| bbox.as_bbox())
-                .unwrap_or_default(),
+            layout.bounding_box.map(|b| b.as_bbox()).unwrap_or_default(),
             BBox::union,
         );
-    let rules = rules
-        .iter()
-        .map(|rule| (rule.id.as_str(), rule))
-        .collect::<HashMap<_, _>>();
-    for finding in findings {
+    let rules: HashMap<_, _> = rules.iter().map(|r| (r.id.as_str(), r)).collect();
+    for f in findings {
         let rule = rules
-            .get(finding.rule_id.as_str())
+            .get(f.rule_id.as_str())
             .expect("checks create every finding from a configured rule");
         ensure!(
-            !rule.view.spatial || !finding.sites.is_empty(),
+            !rule.view.spatial || !f.sites.is_empty(),
             "spatial DFM finding {} has no check-owned sites",
-            finding.id
+            f.id
         );
-        for site in &finding.sites {
-            let site_bounds = site.bounding_box.as_bbox();
+        for site in &f.sites {
+            let sb = site.bounding_box.as_bbox();
             ensure!(
-                site_bounds.is_valid() && !site_bounds.is_empty(),
+                sb.is_valid() && !sb.is_empty(),
                 "DFM site {} has invalid bounds",
                 site.id
             );
-            bounds = placed(finding.frame, site_bounds).fold(bounds, BBox::union);
-            for feature in rule
-                .view
-                .features
-                .iter()
-                .filter(|&&feature| feature != "stackup")
-            {
+            bounds = placed(f.frame, sb).fold(bounds, BBox::union);
+            for &feat in rule.view.features.iter().filter(|&&f| f != "stackup") {
                 ensure!(
-                    passes
-                        .iter()
-                        .any(|pass| pass.feature == *feature && pass_applies(pass, &site.layers)),
+                    passes.iter().any(|p| p.feature == feat
+                        && p.layer
+                            .as_ref()
+                            .is_none_or(|l| site.layers.iter().any(|c| c.name == *l))),
                     "DFM site {} has no matching {} context in its declared layers",
                     site.id,
-                    feature
+                    feat
                 );
             }
         }
@@ -107,184 +102,162 @@ pub(super) fn export(
     })
 }
 
-fn affine([m00, m10, m01, m11, m02, m12]: [f64; 6]) -> Affine2 {
-    Affine2 {
-        m00,
-        m01,
-        m02,
-        m10,
-        m11,
-        m12,
-    }
-}
-
-fn pass_applies(pass: &ScenePass, layers: &[LayerRef]) -> bool {
-    pass.layer
-        .as_ref()
-        .is_none_or(|layer| layers.iter().any(|candidate| candidate.name == *layer))
-}
-
-fn pass(
-    label: String,
-    feature: &'static str,
-    color: &'static str,
-    layer: Option<String>,
-    shapes: Vec<(u32, Shape)>,
-) -> ScenePass {
-    ScenePass {
-        label,
-        feature,
-        layer,
-        color,
-        shapes,
-    }
-}
-
 fn scene_passes(wanted: &BTreeSet<&str>, designs: &[Design<'_>]) -> Result<Vec<ScenePass>> {
     let design = &designs[0];
     let layout = &design.imported.geometry;
-    let frames = || designs.iter().zip(0_u32..);
-    let copper = design.copper_layers.iter().map(|layer| &layer.layer.name);
-    let masks = design.mask_layers.iter().map(|layer| &layer.layer.name);
-    let layers = (copper.filter(|_| wanted.contains("copper")))
-        .map(|name| (name.clone(), "copper", "#d87822", name))
+    let layers: Vec<_> = design
+        .copper_layers
+        .iter()
+        .filter(|_| wanted.contains("copper"))
+        .map(|l| (l.layer.name.clone(), "copper", "#d87822", &l.layer.name))
         .chain(
-            masks
+            design
+                .mask_layers
+                .iter()
                 .filter(|_| wanted.contains("mask_openings"))
-                .map(|name| (format!("{name} openings"), "mask_openings", "#159447", name)),
+                .map(|l| {
+                    (
+                        format!("{} openings", l.layer.name),
+                        "mask_openings",
+                        "#159447",
+                        &l.layer.name,
+                    )
+                }),
         )
-        .collect::<Vec<_>>();
+        .collect();
     let primitives = standard_primitives(design.imported);
-    let catalogue = |primitive| catalogue_aperture(&primitives, primitive);
-    #[cfg(not(target_family = "wasm"))]
-    let layers = layers.into_par_iter();
-    #[cfg(target_family = "wasm")]
-    let layers = layers.into_iter();
-    let mut passes = layers
-        .map(|(label, feature, color, layer)| {
-            let shapes = material(designs, &catalogue, layer)?;
-            Ok(pass(label, feature, color, Some(layer.clone()), shapes))
+    let catalogue = |p| catalogue_aperture(&primitives, p);
+    let mut passes: Vec<_> = par_into_map(layers, |(label, feature, color, layer)| {
+        Ok(ScenePass {
+            label,
+            feature,
+            color,
+            layer: Some(layer.clone()),
+            shapes: material(designs, &catalogue, layer)?,
         })
-        .collect::<Result<Vec<_>>>()?;
+    })
+    .into_iter()
+    .collect::<Result<_>>()?;
     if wanted.contains("drills") {
-        let layers = designs
+        let layers: BTreeSet<_> = designs
             .iter()
-            .flat_map(|design| {
-                let holes = design.holes.iter().map(|hole| &hole.layer.name);
-                holes.chain(design.slots.iter().map(|slot| &slot.layer.name))
+            .flat_map(|d| {
+                d.holes
+                    .iter()
+                    .map(|h| &h.layer.name)
+                    .chain(d.slots.iter().map(|s| &s.layer.name))
             })
-            .collect::<BTreeSet<_>>();
+            .collect();
         for layer in layers {
-            // Each Step's own holes and slots; placed ones are their Step's.
-            let shapes = frames()
-                .flat_map(|(design, frame)| {
-                    let holes = design
-                        .holes
+            let shapes = designs
+                .iter()
+                .zip(0_u32..)
+                .flat_map(|(d, frame)| {
+                    d.holes
                         .iter()
-                        .filter(|hole| hole.branch.is_none() && hole.layer.name == *layer)
-                        .map(|hole| Shape::circle(hole.center, hole.diameter_mm));
-                    let slots = design
-                        .slots
-                        .iter()
-                        .filter(|slot| slot.branch.is_none() && slot.layer.name == *layer)
-                        .map(|slot| Shape::region(&slot.outline));
-                    holes.chain(slots).map(move |shape| (frame, shape))
+                        .filter(|h| h.branch.is_none() && h.layer.name == *layer)
+                        .map(|h| Shape::circle(h.center, h.diameter_mm))
+                        .chain(
+                            d.slots
+                                .iter()
+                                .filter(|s| s.branch.is_none() && s.layer.name == *layer)
+                                .map(|s| Shape::region(&s.outline)),
+                        )
+                        .map(move |s| (frame, s))
                 })
                 .collect();
-            let label = format!("{layer} drills / routes");
-            passes.push(pass(
-                label,
-                "drills",
-                "#5c7cfa",
-                Some(layer.clone()),
+            passes.push(ScenePass {
+                label: format!("{layer} drills / routes"),
+                feature: "drills",
+                color: "#5c7cfa",
+                layer: Some(layer.clone()),
                 shapes,
-            ));
+            });
         }
     }
     if wanted.contains("scores") {
-        let layers = designs
+        let layers: BTreeSet<_> = designs
             .iter()
-            .flat_map(|design| design.scores.iter().map(|score| &score.layer.name))
-            .collect::<BTreeSet<_>>();
+            .flat_map(|d| d.scores.iter().map(|s| &s.layer.name))
+            .collect();
         for layer in layers {
-            let shapes = frames()
-                .flat_map(|(design, frame)| {
-                    design
-                        .scores
+            let shapes = designs
+                .iter()
+                .zip(0_u32..)
+                .flat_map(|(d, frame)| {
+                    d.scores
                         .iter()
-                        .filter(|score| score.layer.name == *layer)
-                        .map(move |score| (frame, Shape::segment(score.start, score.end)))
+                        .filter(|s| s.layer.name == *layer)
+                        .map(move |s| (frame, Shape::segment(s.start, s.end)))
                 })
                 .collect();
-            let label = format!("{layer} centerlines");
-            passes.push(pass(
-                label,
-                "scores",
-                "#333333",
-                Some(layer.clone()),
+            passes.push(ScenePass {
+                label: format!("{layer} centerlines"),
+                feature: "scores",
+                color: "#333333",
+                layer: Some(layer.clone()),
                 shapes,
-            ));
+            });
         }
     }
-    // Even a clean report retains its physical frame for navigation. Board
-    // scope must only show the canonical definition, never the root panel.
     let board = design.scope == ArtworkScope::Board;
-    let profiles = if board {
-        ProfileSet::BoardOutlines
-    } else {
-        ProfileSet::FabricationOutlines
-    };
-    let outlines = profile_occurrences_for(layout, profiles)
-        .into_iter()
-        .map(|occurrence| {
-            let cutouts = occurrence.profile.cutouts.slice(&layout.profile_cutouts);
-            let contours = [occurrence.profile.outer_path]
-                .into_iter()
-                .chain(cutouts.iter().map(|cutout| cutout.path))
-                .flat_map(|path| layout.transformed_path_contours(path, occurrence.transform))
-                .collect::<Vec<_>>();
-            Ok((0, Shape::path(closed_lines(&contours, design.resolution)?)))
-        })
-        .collect::<Result<_>>()?;
-    passes.push(pass(
-        "Physical outlines".into(),
-        "board_outlines",
-        "#333333",
-        None,
-        outlines,
-    ));
-    if wanted.contains("array_outlines") && !board {
-        let arrays = design
-            .board_arrays
-            .iter()
-            .map(|array| array.instance_index)
-            .collect::<BTreeSet<_>>();
-        let outlines = profile_occurrences_for(layout, ProfileSet::LayoutBoundaries)
+    let outline_pass = |label: &str,
+                        feature,
+                        set,
+                        include_cutouts: bool,
+                        keep: &dyn Fn(Option<u32>) -> bool|
+     -> Result<ScenePass> {
+        let shapes = profile_occurrences_for(layout, set)
             .into_iter()
-            .filter(|occurrence| {
-                occurrence
-                    .instance
-                    .is_none_or(|index| arrays.contains(&index))
-            })
-            .map(|occurrence| {
-                let contours = layout
-                    .transformed_path_contours(occurrence.profile.outer_path, occurrence.transform);
-                Ok((0, Shape::path(closed_lines(&contours, design.resolution)?)))
+            .filter(|o| keep(o.instance))
+            .map(|o| {
+                let cutouts = include_cutouts
+                    .then(|| o.profile.cutouts.slice(&layout.profile_cutouts))
+                    .into_iter()
+                    .flatten();
+                let cs: Vec<_> = std::iter::once(o.profile.outer_path)
+                    .chain(cutouts.map(|c| c.path))
+                    .flat_map(|p| layout.transformed_path_contours(p, o.transform))
+                    .collect();
+                Ok((0, Shape::path(polylines(&cs, design.resolution, true)?)))
             })
             .collect::<Result<_>>()?;
-        passes.push(pass(
-            "Array / panel outlines".into(),
+        Ok(ScenePass {
+            label: label.into(),
+            feature,
+            color: "#333333",
+            layer: None,
+            shapes,
+        })
+    };
+    passes.push(outline_pass(
+        "Physical outlines",
+        "board_outlines",
+        if board {
+            ProfileSet::BoardOutlines
+        } else {
+            ProfileSet::FabricationOutlines
+        },
+        true,
+        &|_| true,
+    )?);
+    if wanted.contains("array_outlines") && !board {
+        let arrays: BTreeSet<_> = design
+            .board_arrays
+            .iter()
+            .map(|a| a.instance_index)
+            .collect();
+        passes.push(outline_pass(
+            "Array / panel outlines",
             "array_outlines",
-            "#333333",
-            None,
-            outlines,
-        ));
+            ProfileSet::LayoutBoundaries,
+            false,
+            &|i| i.is_none_or(|i| arrays.contains(&i)),
+        )?);
     }
     Ok(passes)
 }
 
-/// One layer's material, each Step's own in its own frame, its standard
-/// pads drawn with `catalogue`'s apertures.
 fn material(
     designs: &[Design<'_>],
     catalogue: &(dyn Fn(PrimitiveRef) -> Option<Aperture> + Sync),
@@ -296,18 +269,38 @@ fn material(
     };
     let mut shapes = Vec::new();
     for (design, frame) in designs.iter().zip(0_u32..) {
-        let imported = design.imported;
-        let id = imported
-            .layer_id(layer)
-            .with_context(|| format!("IPC-2581 layer '{layer}' was not found"))?;
-        let root = design.placements[0];
-        let mut doc =
-            imported.materialize_occurrence_layer(id, design.scope, root, &|held| held == root)?;
-        process::normalize_for_artwork(&mut doc, design.resolution)?;
-        // Cutouts only remove material here: one with nothing to cut is gone.
-        process::subtract_layer_cutouts(&mut doc, design.resolution)?;
-        process::retain_features(&mut doc, |feature| feature.bucket != FeatureBucket::Cutout);
-        process::resolve_negative_polarity(&mut doc, design.resolution)?;
+        let prepared = design
+            .copper_layers
+            .iter()
+            .find(|c| c.layer.name == layer)
+            .and_then(|c| c.scene_source.as_ref());
+        let mut doc = match prepared {
+            Some(doc) => Cow::Borrowed(doc),
+            None => {
+                let id = design
+                    .imported
+                    .layer_id(layer)
+                    .with_context(|| format!("IPC-2581 layer '{layer}' was not found"))?;
+                let root = design.placements[0];
+                let mut doc =
+                    design
+                        .imported
+                        .materialize_occurrence_layer(id, design.scope, root, &|h| h == root)?;
+                process::normalize_for_artwork(&mut doc, design.resolution)?;
+                Cow::Owned(doc)
+            }
+        };
+        if doc
+            .features
+            .iter()
+            .any(|f| f.bucket == FeatureBucket::Cutout)
+        {
+            process::subtract_layer_cutouts(doc.to_mut(), design.resolution)?;
+            process::retain_features(doc.to_mut(), |f| f.bucket != FeatureBucket::Cutout);
+        }
+        if doc.features.iter().any(|f| f.polarity == Polarity::Clear) {
+            process::resolve_negative_polarity(doc.to_mut(), design.resolution)?;
+        }
         let mut artwork = artwork::Document::<(), ()>::new();
         let objects =
             lower_layer_to_artwork_objects_with(&doc, 0, &mut artwork, &target, &|_, _| ());
@@ -320,11 +313,11 @@ fn material(
             &mut own,
         )
         .with_context(|| format!("failed to draw DFM scene layer {layer}"))?;
-        // A fill too thin to regularize paints nothing.
-        let painted = own
-            .into_iter()
-            .filter(|shape| shape.kind != "region" || !shape.paths.is_empty());
-        shapes.extend(painted.map(|shape| (frame, shape)));
+        shapes.extend(
+            own.into_iter()
+                .filter(|s| s.kind != "region" || !s.paths.is_empty())
+                .map(|s| (frame, s)),
+        );
     }
     Ok(shapes)
 }
@@ -333,42 +326,63 @@ fn draw(
     artwork: &artwork::Document,
     objects: &[Object],
     at: Affine2,
-    resolution: Resolution,
+    res: Resolution,
     shapes: &mut Vec<Shape>,
 ) -> Result<()> {
-    for object in objects {
-        match object.geometry {
+    for obj in objects {
+        match obj.geometry {
             Geometry::Flash {
                 aperture,
                 transform,
             } => shapes.push(flash(
                 &artwork.apertures[aperture as usize],
                 at.concat(transform),
-                resolution,
+                res,
             )?),
             Geometry::Stroke { path } | Geometry::Region { path } => {
-                let path = &artwork.arena.paths[path as usize];
-                let contours = artwork
+                let p = &artwork.arena.paths[path as usize];
+                let cs: Vec<_> = artwork
                     .arena
-                    .path_contours(path)
+                    .path_contours(p)
                     .into_iter()
-                    .map(|contour| contour.transformed(at))
-                    .collect::<Vec<_>>();
-                shapes.push(painted(&contours, path.paint, at.max_scale(), resolution)?);
+                    .map(|c| c.transformed(at))
+                    .collect();
+                shapes.push(match p.paint {
+                    Paint::Fill { rule } => {
+                        Shape::region(&ContourSet::from_contours(&cs, rule, res)?)
+                    }
+                    Paint::Stroke(st) if st.cap == LineCap::Round => {
+                        Shape::stroke(polylines(&cs, res, false)?, st.width * at.max_scale())
+                    }
+                    Paint::Stroke(mut st) => {
+                        st.width *= at.max_scale();
+                        let out = stroke_to_fill(&cs, st, res.accuracy)?.unwrap_or_default();
+                        Shape::region(&ContourSet::from_contours(&out, FillRule::NonZero, res)?)
+                    }
+                    Paint::None => anyhow::bail!("scene material paints every path"),
+                });
             }
-            Geometry::Instance { block, transform } => {
-                let block = &artwork.blocks[block as usize].objects;
-                draw(artwork, block, at.concat(transform), resolution, shapes)?;
-            }
+            Geometry::Instance { block, transform } => draw(
+                artwork,
+                &artwork.blocks[block as usize].objects,
+                at.concat(transform),
+                res,
+                shapes,
+            )?,
             Geometry::GridInstance {
                 block,
                 transform,
                 repeat,
             } => {
-                let block = &artwork.blocks[block as usize].objects;
-                for offset in repeat.offsets() {
-                    let placed = at.concat(Affine2::translation(offset).concat(transform));
-                    draw(artwork, block, placed, resolution, shapes)?;
+                let blk = &artwork.blocks[block as usize].objects;
+                for off in repeat.offsets() {
+                    draw(
+                        artwork,
+                        blk,
+                        at.concat(Affine2::translation(off).concat(transform)),
+                        res,
+                        shapes,
+                    )?;
                 }
             }
         }
@@ -376,166 +390,89 @@ fn draw(
     Ok(())
 }
 
-/// A standard aperture keeps its exact form: a circle, a round-capped
-/// stroke for an obround, and a rectangle's corners drawn round to its corner
-/// radius. Anything else is its regularized outline.
-fn flash(aperture: &Aperture, at: Affine2, resolution: Resolution) -> Result<Shape> {
-    let point = |x: f64, y: f64| ReportPoint::from(at.transform_point(Point::new(x, y)));
+fn flash(ap: &Aperture, at: Affine2, res: Resolution) -> Result<Shape> {
+    let pt = |x: f64, y: f64| ReportPoint::from(at.transform_point(Point::new(x, y)));
     let scale = at.max_scale();
-    Ok(match aperture.shape {
-        _ if aperture.hole_diameter > 0.0 => region(
-            &transformed(aperture.contours(), at),
-            FillRule::EvenOdd,
-            resolution,
-        )?,
+    let reg = |cs: Vec<ContourBuf>, rule| -> Result<Shape> {
+        let cs: Vec<_> = cs.into_iter().map(|c| c.transformed(at)).collect();
+        Ok(Shape::region(&ContourSet::from_contours(&cs, rule, res)?))
+    };
+    Ok(match ap.shape {
+        _ if ap.hole_diameter > 0.0 => reg(ap.contours(), FillRule::EvenOdd)?,
         ApertureShape::Circle { diameter } => {
             Shape::circle(at.transform_point(Point::ZERO), diameter * scale)
         }
         ApertureShape::Obround { width, height } => {
-            let half = (width - height).abs() / 2.0;
+            let h = (width - height).abs() / 2.0;
             let ends = if width >= height {
-                [point(-half, 0.0), point(half, 0.0)]
+                [pt(-h, 0.0), pt(h, 0.0)]
             } else {
-                [point(0.0, -half), point(0.0, half)]
+                [pt(0.0, -h), pt(0.0, h)]
             };
             Shape::stroke(vec![ends.to_vec()], width.min(height) * scale)
         }
-        ApertureShape::Rectangle { width, height } => rounded(width, height, 0.0, point, scale),
-        ApertureShape::RoundRect {
-            width,
-            height,
-            radius,
-        } => rounded(width, height, radius, point, scale),
+        ApertureShape::Rectangle { width, height }
+        | ApertureShape::RoundRect { width, height, .. } => {
+            let r = match ap.shape {
+                ApertureShape::RoundRect { radius, .. } => radius.min(width.min(height) / 2.0),
+                _ => 0.0,
+            };
+            let (x, y) = (width / 2.0 - r, height / 2.0 - r);
+            let ring = vec![pt(-x, -y), pt(x, -y), pt(x, y), pt(-x, y)];
+            if r > 0.0 {
+                Shape::rounded(ring, 2.0 * r * scale)
+            } else {
+                Shape::polygon(ring)
+            }
+        }
         ApertureShape::Contour {
             ref outline,
             fill_rule,
-        } => region(
-            &transformed(vec![outline.clone()], at),
-            fill_rule,
-            resolution,
-        )?,
-        ApertureShape::Polygon { .. } => region(
-            &transformed(aperture.contours(), at),
-            FillRule::EvenOdd,
-            resolution,
-        )?,
+        } => reg(vec![outline.clone()], fill_rule)?,
+        ApertureShape::Polygon { .. } => reg(ap.contours(), FillRule::EvenOdd)?,
     })
 }
 
-fn rounded(
-    width: f64,
-    height: f64,
-    radius: f64,
-    point: impl Fn(f64, f64) -> ReportPoint,
-    scale: f64,
-) -> Shape {
-    let radius = radius.min(width.min(height) / 2.0);
-    let (x, y) = (width / 2.0 - radius, height / 2.0 - radius);
-    let ring = vec![point(-x, -y), point(x, -y), point(x, y), point(-x, y)];
-    if radius > 0.0 {
-        Shape::rounded(ring, 2.0 * radius * scale)
-    } else {
-        Shape::polygon(ring)
-    }
-}
-
-fn transformed(contours: Vec<ContourBuf>, at: Affine2) -> Vec<ContourBuf> {
-    contours
-        .into_iter()
-        .map(|contour| contour.transformed(at))
-        .collect()
-}
-
-/// A painted path: a fill is its regularized region and a round-capped stroke
-/// its centerlines; any other stroke is the region it outlines.
-fn painted(
+fn polylines(
     contours: &[ContourBuf],
-    paint: Paint,
-    scale: f64,
     resolution: Resolution,
-) -> Result<Shape> {
-    match paint {
-        Paint::Fill { rule } => region(contours, rule, resolution),
-        Paint::Stroke(style) if style.cap == LineCap::Round => Ok(Shape::stroke(
-            lines(contours, resolution)?,
-            style.width * scale,
-        )),
-        Paint::Stroke(mut style) => {
-            style.width *= scale;
-            let outline = stroke_to_fill(contours, style, resolution.accuracy)?.unwrap_or_default();
-            region(&outline, FillRule::NonZero, resolution)
-        }
-        Paint::None => anyhow::bail!("scene material paints every path"),
-    }
-}
-
-fn region(contours: &[ContourBuf], rule: FillRule, resolution: Resolution) -> Result<Shape> {
-    Ok(Shape::region(&ContourSet::from_contours(
-        contours, rule, resolution,
-    )?))
-}
-
-/// Contours as polylines, their curves in chords within the resolution.
-fn polylines(contours: &[ContourBuf], resolution: Resolution) -> Result<Vec<Vec<Point>>> {
-    let tolerance = resolution.accuracy.max_error_mm();
+    close: bool,
+) -> Result<Vec<Vec<ReportPoint>>> {
+    let tol = resolution.accuracy.max_error_mm();
     contours
         .iter()
-        .map(|contour| {
-            let mut line = contour
-                .segments()
-                .next()
-                .map(|first| first.start())
-                .into_iter()
-                .collect::<Vec<_>>();
-            for segment in contour.segments() {
-                line.extend(segment.chords(tolerance)?.0);
+        .map(|c| {
+            let mut line: Vec<_> = c.segments().next().map(|s| s.start()).into_iter().collect();
+            for s in c.segments() {
+                line.extend(s.chords(tol)?.0);
             }
-            Ok(line)
+            if close && line.first() != line.last() {
+                line.extend(line.first().copied());
+            }
+            Ok(line.into_iter().map(ReportPoint::from).collect())
         })
         .collect()
 }
 
-fn lines(contours: &[ContourBuf], resolution: Resolution) -> Result<Vec<Vec<ReportPoint>>> {
-    Ok(points(polylines(contours, resolution)?))
-}
-
-/// Closed contours as lines that return to where they start.
-fn closed_lines(contours: &[ContourBuf], resolution: Resolution) -> Result<Vec<Vec<ReportPoint>>> {
-    let mut lines = polylines(contours, resolution)?;
-    for line in &mut lines {
-        if line.first() != line.last() {
-            line.extend(line.first().copied());
-        }
-    }
-    Ok(points(lines))
-}
-
-fn points(lines: Vec<Vec<Point>>) -> Vec<Vec<ReportPoint>> {
-    lines
-        .into_iter()
-        .map(|line| line.into_iter().map(ReportPoint::from).collect())
-        .collect()
-}
-
-/// The bounds a shape paints.
 fn extent(shape: &Shape) -> BBox {
-    let point = |point: ReportPoint| Point::new(point.x, point.y);
+    let pt = |p: ReportPoint| Point::new(p.x, p.y);
     let half = shape.width_mm.or(shape.diameter).unwrap_or(0.0) / 2.0;
-    let points = (shape.paths.iter().flatten().copied())
+    shape
+        .paths
+        .iter()
+        .flatten()
+        .copied()
         .chain(shape.center)
         .chain(shape.start)
         .chain(shape.end)
-        .map(point)
+        .map(pt)
         .chain(
             shape
                 .bounding_box
                 .into_iter()
-                .flat_map(|bbox| [point(bbox.min), point(bbox.max)]),
-        );
-    points
-        .fold(BBox::empty(), |bounds, point| {
-            bounds.union(BBox::new(point, point))
-        })
+                .flat_map(|b| [pt(b.min), pt(b.max)]),
+        )
+        .fold(BBox::empty(), |b, p| b.union(BBox::new(p, p)))
         .expand(half)
 }
 

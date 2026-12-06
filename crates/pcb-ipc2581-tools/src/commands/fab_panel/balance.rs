@@ -18,7 +18,6 @@ use crate::commands::board_array::balance::{
 use crate::copper_balance::{
     CopperBalancePlan, physical_copper_stack_weights, solve_copper_balance,
 };
-use crate::geometry;
 use crate::ipc2581::Ipc2581;
 
 /// Plan best-effort copper balancing for every copper layer of a fabrication
@@ -42,7 +41,7 @@ pub(super) fn generate_automatic_fab_panel_copper_balance(
     // V-scores and profile cutouts all lie inside the placed assembly panels,
     // so the fabrication profile needs no relief geometry here.
     let fabrication_profile =
-        geometry::board_array_fabrication_profile(&imported, layout, &[], resolution)
+        pcb_ir::dialects::ipc::board_array_fabrication_profile(&imported, layout, &[], resolution)
             .context("failed to derive fabrication-panel profile for copper balancing")?;
     let usable_region = ContourSet::rectangle(usable, resolution);
     let mut input = collect_fab_panel_balancing_input(usable_region.clone(), &fabrication_profile)

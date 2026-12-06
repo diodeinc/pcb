@@ -1,102 +1,31 @@
 load("../io.zen", "io")
-load("../interfaces.zen", "Net")
+load("../nets.zen", "Net")
 
-SolderJumperStyle = enum(
-    "Open",
-    "Bridged",
-    "Bridged2Bar",
-    "Bridged123",
-    "Bridged12",
-    "Bridged2Bar123",
-    "Bridged2Bar12",
-)
+SolderJumperStyle = enum("Open", "Bridged", "Bridged2Bar", "Bridged123", "Bridged12", "Bridged2Bar123", "Bridged2Bar12")
 SolderJumperVariant = enum(
-    "Pad",
-    "RoundedPad",
-    "TrianglePad",
-    "Pad_NumberLabels",
-    "RoundedPad_NumberLabels",
-    "TrianglePad_NumberLabels",
+    "Pad", "RoundedPad", "TrianglePad", "Pad_NumberLabels", "RoundedPad_NumberLabels", "TrianglePad_NumberLabels"
 )
 SolderJumperPitch = enum("P1.3mm", "P2.0mm")
-
-
-def _get_symbol(pin_count, style):
-    """Returns the appropriate solder jumper symbol based on pin count and style."""
-    if pin_count == 2:
-        if style.value == "Open":
-            return "Jumper:SolderJumper_2_Open"
-        else:
-            return "Jumper:SolderJumper_2_Bridged"
-    else:  # pin_count == 3
-        if style.value == "Open":
-            return "Jumper:SolderJumper_3_Open"
-        elif style.value in ["Bridged12", "Bridged2Bar12"]:
-            return "Jumper:SolderJumper_3_Bridged12"
-        else:
-            return "Jumper:SolderJumper_3_Bridged123"
-
 
 pin_count = config(int, default=2, optional=True, help="Number of pins (2 or 3)")
 style = config(SolderJumperStyle, help="Solder bridge style (Open, Bridged, etc.)")
 variant = config(SolderJumperVariant, help="Pad shape variant")
 pitch = config(SolderJumperPitch, default=SolderJumperPitch("P1.3mm"), optional=True, help="Pad pitch")
-properties = {
-    "value": "",
-    "pin_count": pin_count,
-    "style": style,
-    "variant": variant,
-    "pitch": pitch,
-}
+properties = {"value": "", "pin_count": pin_count, "style": style, "variant": variant, "pitch": pitch}
+
+if pin_count != 2 and pin_count != 3:
+    error("Unsupported pin count: {}".format(pin_count))
 
 P = [io("P{}".format(i), Net) for i in range(1, pin_count + 1)]
-
-
-def _footprint(pin_count, style, variant, pitch):
-    # Simplified mapping for common solder jumper footprints
-    if pin_count == 2:
-        if style == SolderJumperStyle("Open"):
-            return "../kicad-footprints/Jumper.pretty/SolderJumper-2_P1.3mm_Open_Pad1.0x1.5mm.kicad_mod"
-        else:
-            return "../kicad-footprints/Jumper.pretty/SolderJumper-2_P1.3mm_Bridged_Pad1.0x1.5mm.kicad_mod"
-    elif pin_count == 3:
-        if style == SolderJumperStyle("Open"):
-            return "../kicad-footprints/Jumper.pretty/SolderJumper-3_P1.3mm_Open_Pad1.0x1.5mm.kicad_mod"
-        else:
-            return "../kicad-footprints/Jumper.pretty/SolderJumper-3_P1.3mm_Bridged12_Pad1.0x1.5mm.kicad_mod"
-    else:
-        error("Unsupported pin count: {}".format(pin_count))
-
-
-def _symbol(pin_count):
-    """Returns the appropriate jumper symbol based on pin count."""
-
-    # Use NetTie symbols for solder jumpers
-    if pin_count == 2:
-        return "../kicad-symbols/Device.kicad_symdir/NetTie_2.kicad_sym"
-    elif pin_count == 3:
-        return "../kicad-symbols/Device.kicad_symdir/NetTie_3.kicad_sym"
-    else:
-        error("Unsupported pin count: {}".format(pin_count))
-
-
-def _pins_and_connections(pin_count):
-    pins = {}
-    nets = P
-    for i in range(pin_count):
-        pin_name = str(i + 1)
-        net = nets[i]
-        if net != None:
-            pins[pin_name] = net
-    return pins
-
-
-pins = _pins_and_connections(pin_count)
+pins = {str(i + 1): net for i, net in enumerate(P) if net != None}
+_kind = "Open" if style.value == "Open" else ("Bridged" if pin_count == 2 else "Bridged12")
 
 Component(
     name="SJ",
-    symbol=Symbol(_symbol(pin_count)),
-    footprint=File(_footprint(pin_count, style, variant, pitch)),
+    symbol=Symbol("../kicad-symbols/Device.kicad_symdir/NetTie_{}.kicad_sym".format(pin_count)),
+    footprint=File(
+        "../kicad-footprints/Jumper.pretty/SolderJumper-{}_P1.3mm_{}_Pad1.0x1.5mm.kicad_mod".format(pin_count, _kind)
+    ),
     prefix="JP",
     pins=pins,
     properties=properties,

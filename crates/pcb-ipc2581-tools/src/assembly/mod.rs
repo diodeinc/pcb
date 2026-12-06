@@ -1,21 +1,22 @@
 //! Deterministic PCBA assembly reports over the canonical imported design.
 
 use pcb_ir::geom::Resolution;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use anyhow::{Context, Result, bail, ensure};
 use ipc2581::types::LayerFunction;
 use pcb_ir::dialects::assembly as ir;
+use pcb_ir::dialects::assembly::LayoutOccurrenceId;
+use pcb_ir::dialects::ipc::Design;
 use pcb_ir::dialects::ipc::{FeatureSpan, LayoutStepKind, PlatingKind};
+use pcb_ir::dialects::physical::{
+    Association, AssociationBasis as PhysicalAssociationBasis, LandId, PhysicalHoleKind,
+    PhysicalTerminationId, PhysicalView,
+};
 use pcb_ir::geom::path::{ContourBuf, PathCmd, PathOp};
 use pcb_ir::geom::{
     Affine2, BBox, FillRule as IrFillRule, LineCap as IrLineCap, LinePattern as IrLinePattern,
     Paint, Point as IrPoint, Polarity as IrPolarity,
-};
-use pcb_ir::import::ipc2581::{ImportedDesign, LayoutOccurrenceId};
-use pcb_ir::import::physical::{
-    Association, AssociationBasis as PhysicalAssociationBasis, LandId, PhysicalHoleKind,
-    PhysicalTerminationId, PhysicalView,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -43,7 +44,7 @@ pub(crate) struct ComponentFacts {
 /// relationships. Geometry can establish only a unique exact overlap; the
 /// report applies no quote or shop policy.
 pub fn build_report(
-    imported: &ImportedDesign,
+    imported: &Design,
     target: LayoutTarget,
     resolution: Resolution,
 ) -> Result<AssemblyReport> {
@@ -245,7 +246,7 @@ pub fn build_report(
         .collect::<Vec<_>>();
     terminations.sort_by(|left, right| left.id.cmp(&right.id));
 
-    let (mut holes, mut termination_holes) =
+    let (mut holes, mut termination_holes, one_pad_holes) =
         physical_hole_reports(imported, &physical, &board_ids, &termination_ids, &mut ids);
     holes.sort_by(|left, right| left.id.cmp(&right.id));
     for termination in &mut terminations {
@@ -317,7 +318,7 @@ pub fn build_report(
             },
             ..Default::default()
         },
-        diagnostics: hole_diagnostics(&holes, &mut ids),
+        diagnostics: hole_diagnostics(&holes, &one_pad_holes, &mut ids),
         profiles,
         boards,
         packages,
@@ -364,7 +365,7 @@ pub fn set_population(
             .filter(|_| component.bom.is_some())
     }
     let known = report.components.iter().filter_map(in_bom).collect();
-    let wanted = crate::commands::population_edit::requested_population(dnp, populate, &known)?;
+    let (wanted, _) = crate::commands::hydrate::requested_population(dnp, populate, &known, true)?;
 
     for component in &mut report.components {
         if let Some(&populate) = in_bom(component).and_then(|name| wanted.get(name)) {
@@ -445,7 +446,7 @@ fn validate_finite_numbers(value: &serde_value::Value) -> Result<()> {
     }
 }
 
-fn source(imported: &ImportedDesign) -> report::Source {
+fn source(imported: &Design) -> report::Source {
     let history = imported.history_record.as_ref();
     let software_package = history
         .and_then(|history| history.file_revision.as_ref())
@@ -533,7 +534,7 @@ fn bounds(value: BBox) -> report::Bounds {
 }
 
 fn board_occurrences(
-    imported: &ImportedDesign,
+    imported: &Design,
     assembly: &ir::Document,
     target: LayoutTarget,
     profile_ids: &HashMap<u32, Vec<String>>,
@@ -615,7 +616,7 @@ fn board_occurrences(
 }
 
 fn layout_path(
-    imported: &ImportedDesign,
+    imported: &Design,
     target: LayoutTarget,
     occurrence: LayoutOccurrenceId,
     board_step: u32,
@@ -667,7 +668,7 @@ fn layout_path(
     path
 }
 
-fn root_path(imported: &ImportedDesign, step: u32) -> Vec<report::LayoutPathSegment> {
+fn root_path(imported: &Design, step: u32) -> Vec<report::LayoutPathSegment> {
     vec![report::LayoutPathSegment {
         step: imported
             .resolve(imported.geometry.layout.steps[step as usize].source_step_ref)
@@ -726,13 +727,18 @@ fn bom_evidence(
 }
 
 fn physical_hole_reports(
-    imported: &ImportedDesign,
+    imported: &Design,
     physical: &PhysicalView,
     board_ids: &HashMap<LayoutOccurrenceId, String>,
     termination_ids: &HashMap<PhysicalTerminationId, String>,
     ids: &mut IdAllocator,
-) -> (Vec<report::Hole>, HashMap<String, Vec<String>>) {
+) -> (
+    Vec<report::Hole>,
+    HashMap<String, Vec<String>>,
+    HashSet<String>,
+) {
     let mut termination_holes = HashMap::<String, Vec<String>>::new();
+    let mut one_pad_holes = HashSet::new();
     let holes = physical
         .holes
         .iter()
@@ -789,6 +795,9 @@ fn physical_hole_reports(
                     .or_default()
                     .push(id.clone());
             }
+            if hole.pad.resolved().is_some() {
+                one_pad_holes.insert(id.clone());
+            }
             report::Hole {
                 id: id.clone(),
                 board_id,
@@ -806,7 +815,7 @@ fn physical_hole_reports(
             }
         })
         .collect();
-    (holes, termination_holes)
+    (holes, termination_holes, one_pad_holes)
 }
 
 fn termination_association(
@@ -851,8 +860,8 @@ fn termination_association(
 }
 
 fn protection_intent(
-    imported: &ImportedDesign,
-    hole: &pcb_ir::import::physical::PhysicalHole,
+    imported: &Design,
+    hole: &pcb_ir::dialects::physical::PhysicalHole,
     hole_id: &str,
     ids: &mut IdAllocator,
 ) -> report::ProtectionIntent {
@@ -989,7 +998,7 @@ fn protection_intent(
     }
 }
 
-fn spec_terms(imported: &ImportedDesign, spec_refs: &[ipc2581::Symbol]) -> Vec<String> {
+fn spec_terms(imported: &Design, spec_refs: &[ipc2581::Symbol]) -> Vec<String> {
     let mut terms = BTreeSet::new();
     for spec_ref in spec_refs {
         let Some(spec) = imported.specs.get(spec_ref) else {
@@ -1055,7 +1064,7 @@ fn hole_plating(value: PlatingKind) -> report::HolePlating {
     }
 }
 
-fn hole_span(imported: &ImportedDesign, value: FeatureSpan) -> report::HoleSpan {
+fn hole_span(imported: &Design, value: FeatureSpan) -> report::HoleSpan {
     match value {
         FeatureSpan::Unknown => report::HoleSpan {
             kind: report::HoleSpanKind::Unknown,
@@ -1170,11 +1179,16 @@ pub(crate) fn component_diagnostic_message(
     }
 }
 
-fn hole_diagnostics(holes: &[report::Hole], ids: &mut IdAllocator) -> Vec<report::Diagnostic> {
+fn hole_diagnostics(
+    holes: &[report::Hole],
+    one_pad: &HashSet<String>,
+    ids: &mut IdAllocator,
+) -> Vec<report::Diagnostic> {
     let mut diagnostics = Vec::new();
     for hole in holes {
         let association_code = match hole.termination.status {
-            report::AssociationStatus::Ambiguous => {
+            // Several terminations of one pad are one contact.
+            report::AssociationStatus::Ambiguous if !one_pad.contains(&hole.id) => {
                 Some(report::DiagnosticCode::AmbiguousHoleTermination)
             }
             report::AssociationStatus::Conflicting => {

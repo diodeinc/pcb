@@ -1,9 +1,15 @@
 use anyhow::Context as _;
 use clap::{Args, Subcommand, ValueEnum};
 use pcb_ir::geom::Resolution;
+use pcb_sch::bom::{
+    Alternative as SchAlternative, Bom, BomEntry, Capacitor, GenericComponent, Resistor,
+    trim_description,
+};
 use std::io::Read as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use pcb_ipc2581_tools::accessors::{CharacteristicsData, IpcAccessor};
+use pcb_ipc2581_tools::commands::bom::{emit_jlc_bom_csv, extract_bom_lines};
 use pcb_ipc2581_tools::{
     BoardSide, LayoutTarget, OutputFormat, RenderFormat, UnitFormat, ViewMode, commands,
     manufacturing, utils,
@@ -28,59 +34,20 @@ enum Commands {
         units: UnitFormat,
     },
     /// Emit the deterministic PCBA assembly report as JSON
-    #[command(group = clap::ArgGroup::new("source").required(true))]
-    Assembly {
-        /// IPC-2581 XML file to inspect
-        #[arg(value_hint = clap::ValueHint::FilePath, group = "source")]
-        file: Option<PathBuf>,
-        /// Start from an earlier assembly report instead (`-` reads stdin);
-        /// only reports of the current schema version are accepted
-        #[arg(
-            long,
-            value_name = "FILE|-",
-            group = "source",
-            conflicts_with = "scope",
-            value_hint = clap::ValueHint::FilePath
-        )]
-        report: Option<PathBuf>,
-        /// Counting scope: one canonical board or the complete board array
-        #[arg(long, default_value = "board-array")]
-        scope: LayoutTarget,
-        #[command(flatten)]
-        population: PopulationArgs,
-    },
+    Assembly(AssemblyArgs),
     /// Generate Bill of Materials (BOM)
     Bom {
         /// IPC-2581 XML file to inspect
         #[arg(value_hint = clap::ValueHint::FilePath)]
         file: PathBuf,
         #[arg(short, long, default_value = "text")]
-        format: commands::bom::BomFormat,
+        format: BomFormat,
         /// Run in offline mode without fetching part availability
         #[arg(long)]
         offline: bool,
     },
     /// Generate the test-fixture interposer board for a board-array panel
-    Interposer {
-        /// Board-array IPC-2581 XML file (`board-array create` output)
-        #[arg(value_hint = clap::ValueHint::FilePath)]
-        input: PathBuf,
-        /// Output `.kicad_pcb` path; a sibling `.kicad_pro` is written too
-        #[arg(short, long, value_hint = clap::ValueHint::FilePath)]
-        output: PathBuf,
-        /// Also write the fixture map (tested boards + contact→land bindings) as JSON
-        #[arg(long, value_hint = clap::ValueHint::FilePath)]
-        fixture_map: Option<PathBuf>,
-        /// Copper layers, 2 or 4; 4 adds two inner GND planes
-        #[arg(long, default_value = "2")]
-        layers: pcb_interposer::Layers,
-        /// Auto-route the interposer with FreeRouting (requires Java 25+)
-        #[arg(long)]
-        route: bool,
-        /// Also export the finished board as manufacturing IPC-2581 XML
-        #[arg(long, value_hint = clap::ValueHint::FilePath)]
-        ipc: Option<PathBuf>,
-    },
+    Interposer(InterposerArgs),
     /// List ICT fixture contacts (components with an `Ict` BOM characteristic)
     Ict {
         /// IPC-2581 XML file to export from
@@ -115,6 +82,8 @@ enum Commands {
         #[arg(long, default_value = "release")]
         format: commands::cpl::CplFormat,
     },
+    /// Apply provenance, population, BOM selections, and optional STEP models in one pass
+    Hydrate(HydrateArgs),
     /// Edit IPC-2581 data
     Edit {
         #[command(subcommand)]
@@ -169,27 +138,7 @@ enum Commands {
         output: PathBuf,
     },
     /// Render the finished board, top and bottom side by side, or one side, or one IPC-2581 layer
-    Render {
-        /// IPC-2581 XML file to render from
-        #[arg(value_hint = clap::ValueHint::FilePath)]
-        file: PathBuf,
-        /// Render this layer's processed geometry instead, for example F.Cu
-        #[arg(short, long, conflicts_with = "side")]
-        layer: Option<String>,
-        /// Render only this side of the finished board: copper under the mask, the finish in its
-        /// openings and the legend, with everything beneath the outer copper left out.
-        #[arg(long)]
-        side: Option<BoardSide>,
-        /// Output file path. If omitted, auto renders to the terminal when possible.
-        #[arg(short, long, value_hint = clap::ValueHint::FilePath)]
-        output: Option<PathBuf>,
-        /// Render format. Auto infers SVG/PNG from the output extension or uses terminal graphics.
-        #[arg(short, long, default_value = "auto")]
-        format: RenderFormat,
-        /// What to render: the canonical board, or the file's root step with every repeat materialized.
-        #[arg(long, default_value = "board-array")]
-        layout_target: LayoutTarget,
-    },
+    Render(RenderArgs),
     /// Draw the fabrication drawing a bare-board shop builds to, as a PDF
     ///
     /// A4 sheets: the board's dimensioned outline with its specification,
@@ -198,25 +147,12 @@ enum Commands {
     /// sheet for each side that carries fiducials; then every layer the
     /// fabricator images, two to a sheet, each to scale and in a colour of
     /// its own: of one board, and for an array file of the whole array too.
+    /// A fabrication panel from `fab-panel create` is drawn as a fab panel:
+    /// the stock with every assembly panel placed on it, to be routed out and
+    /// delivered, then each assembly panel's own sheets, then its layers.
     /// Lettered in TX-02 where it is installed (or found in `PCB_FONT_DIR`),
     /// and in the bundled face elsewhere.
-    FabDrawing {
-        /// IPC-2581 XML file to draw
-        #[arg(value_hint = clap::ValueHint::FilePath)]
-        file: PathBuf,
-        /// What to draw: the board alone, or the array the file lays it out in.
-        #[arg(long, default_value = "board-array")]
-        layout_target: LayoutTarget,
-        /// Title, where the board's own name is not wanted
-        #[arg(long)]
-        title: Option<String>,
-        /// Revision. Defaults to the design's BOM revision.
-        #[arg(long)]
-        revision: Option<String>,
-        /// Output PDF file path
-        #[arg(short, long, value_hint = clap::ValueHint::FilePath)]
-        output: PathBuf,
-    },
+    FabDrawing(FabDrawingArgs),
     /// Check IPC-2581 geometry against a fabrication process design kit
     Dfm {
         #[command(subcommand)]
@@ -232,23 +168,129 @@ enum Commands {
         report: Option<PathBuf>,
     },
     /// Export IPC-2581 fabrication layers as manufacturing files
-    Gerber {
-        /// IPC-2581 XML file to export from
-        #[arg(value_hint = clap::ValueHint::FilePath)]
-        file: PathBuf,
-        /// What to export: the canonical board, or the file's root step with every repeat materialized.
-        #[arg(long, default_value = "board-array")]
-        layout_target: LayoutTarget,
-        /// Output directory, or a .zip file for an archived manufacturing package
-        #[arg(short, long, value_hint = clap::ValueHint::AnyPath)]
-        output: PathBuf,
-        /// Include assembly/fabrication drawings, glue, courtyard, and document layers
-        #[arg(long)]
-        include_auxiliary_layers: bool,
-        /// Write V-score relief debug SVGs to this directory.
-        #[arg(long, hide = true, value_hint = clap::ValueHint::DirPath)]
-        debug_reliefs: Option<PathBuf>,
-    },
+    Gerber(GerberArgs),
+}
+
+#[derive(Args)]
+#[command(group = clap::ArgGroup::new("source").required(true))]
+struct AssemblyArgs {
+    /// IPC-2581 XML file to inspect
+    #[arg(value_hint = clap::ValueHint::FilePath, group = "source")]
+    file: Option<PathBuf>,
+    /// Start from an earlier assembly report instead (`-` reads stdin);
+    /// only reports of the current schema version are accepted
+    #[arg(
+        long,
+        value_name = "FILE|-",
+        group = "source",
+        conflicts_with = "scope",
+        value_hint = clap::ValueHint::FilePath
+    )]
+    report: Option<PathBuf>,
+    /// Counting scope: one canonical board or the complete board array
+    #[arg(long, default_value = "board-array")]
+    scope: LayoutTarget,
+    #[command(flatten)]
+    population: PopulationArgs,
+}
+
+#[derive(Args)]
+struct InterposerArgs {
+    /// Board-array IPC-2581 XML file (`board-array create` output)
+    #[arg(value_hint = clap::ValueHint::FilePath)]
+    input: PathBuf,
+    /// Output `.kicad_pcb` path; a sibling `.kicad_pro` is written too
+    #[arg(short, long, value_hint = clap::ValueHint::FilePath)]
+    output: PathBuf,
+    /// Also write the fixture map (tested boards + contact→land bindings) as JSON
+    #[arg(long, value_hint = clap::ValueHint::FilePath)]
+    fixture_map: Option<PathBuf>,
+    /// Copper layers, 2 or 4; 4 adds two inner GND planes
+    #[arg(long, default_value = "2")]
+    layers: pcb_interposer::Layers,
+    /// Auto-route the interposer with FreeRouting (requires Java 25+)
+    #[arg(long)]
+    route: bool,
+    /// Also export the finished board as manufacturing IPC-2581 XML
+    #[arg(long, value_hint = clap::ValueHint::FilePath)]
+    ipc: Option<PathBuf>,
+    /// Skip embedding component 3D STEP models when exporting IPC-2581
+    #[arg(long, requires = "ipc")]
+    no_models: bool,
+}
+
+#[derive(Args)]
+struct HydrateArgs {
+    /// IPC-2581 XML file to hydrate (.xml or .xml.zst)
+    #[arg(value_hint = clap::ValueHint::FilePath)]
+    file: PathBuf,
+    /// JSON hydrate manifest (or '-' for stdin)
+    #[arg(short, long, value_name = "FILE|-", value_hint = clap::ValueHint::FilePath)]
+    manifest: PathBuf,
+    /// Output IPC-2581 XML file (.xml, .xml.zst, or '-' for stdout)
+    #[arg(short, long, value_hint = clap::ValueHint::AnyPath)]
+    output: PathBuf,
+}
+
+#[derive(Args)]
+struct RenderArgs {
+    /// IPC-2581 XML file to render from
+    #[arg(value_hint = clap::ValueHint::FilePath)]
+    file: PathBuf,
+    /// Render this layer's processed geometry instead, for example F.Cu
+    #[arg(short, long, conflicts_with = "side")]
+    layer: Option<String>,
+    /// Render only this side of the finished board: copper under the mask, the finish in its
+    /// openings and the legend, with everything beneath the outer copper left out.
+    #[arg(long)]
+    side: Option<BoardSide>,
+    /// Output file path. If omitted, auto renders to the terminal when possible.
+    #[arg(short, long, value_hint = clap::ValueHint::FilePath)]
+    output: Option<PathBuf>,
+    /// Render format. Auto infers SVG/PNG from the output extension or uses terminal graphics.
+    #[arg(short, long, default_value = "auto")]
+    format: RenderFormat,
+    /// What to render: the canonical board, or the file's root step with every repeat materialized.
+    #[arg(long, default_value = "board-array")]
+    layout_target: LayoutTarget,
+}
+
+#[derive(Args)]
+struct FabDrawingArgs {
+    /// IPC-2581 XML file to draw
+    #[arg(value_hint = clap::ValueHint::FilePath)]
+    file: PathBuf,
+    /// What to draw: the board alone, or the array the file lays it out in.
+    #[arg(long, default_value = "board-array")]
+    layout_target: LayoutTarget,
+    /// Title, where the board's own name is not wanted
+    #[arg(long)]
+    title: Option<String>,
+    /// Revision. Defaults to the design's BOM revision.
+    #[arg(long)]
+    revision: Option<String>,
+    /// Output PDF file path
+    #[arg(short, long, value_hint = clap::ValueHint::FilePath)]
+    output: PathBuf,
+}
+
+#[derive(Args)]
+struct GerberArgs {
+    /// IPC-2581 XML file to export from
+    #[arg(value_hint = clap::ValueHint::FilePath)]
+    file: PathBuf,
+    /// What to export: the canonical board, or the file's root step with every repeat materialized.
+    #[arg(long, default_value = "board-array")]
+    layout_target: LayoutTarget,
+    /// Output directory, or a .zip file for an archived manufacturing package
+    #[arg(short, long, value_hint = clap::ValueHint::AnyPath)]
+    output: PathBuf,
+    /// Include assembly/fabrication drawings, glue, courtyard, and document layers
+    #[arg(long)]
+    include_auxiliary_layers: bool,
+    /// Write V-score relief debug SVGs to this directory.
+    #[arg(long, hide = true, value_hint = clap::ValueHint::DirPath)]
+    debug_reliefs: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -345,14 +387,17 @@ impl CopperBalanceArgs {
 enum BoardArrayCommands {
     /// Create a rectangular board array. Generated array size must be 70-420 mm per side.
     Create {
-        /// Input IPC-2581 XML; --mouse-bite requires one board definition.
+        /// Input IPC-2581 XML
         #[arg(value_hint = clap::ValueHint::FilePath)]
         input: PathBuf,
-        /// Separate boards with routed slots and perforated mouse-bite tabs instead of V-scores.
-        #[arg(long, conflicts_with = "mouse_bite_placement")]
+        /// Use mouse-bite tabs (default).
+        #[arg(long, conflicts_with_all = ["mouse_bite_placement", "v_score"])]
         mouse_bite: bool,
+        /// Use V-scores instead of tabs.
+        #[arg(long, conflicts_with = "mouse_bite_placement")]
+        v_score: bool,
         /// Analyze where mouse-bite tabs would go on the board: writes JSON, not a panel.
-        #[arg(long, conflicts_with_all = ["auto", "sheet", "columns", "rows", "board_margin", "edge_rail", "copper_balance", "no_copper_balance"])]
+        #[arg(long, conflicts_with_all = ["auto", "sheet", "columns", "rows", "board_margin", "edge_rail", "copper_balance", "no_copper_balance", "part", "order", "run", "no_rail_art"])]
         mouse_bite_placement: bool,
         /// Choose the smallest fitting A-series board array automatically.
         #[arg(long)]
@@ -374,6 +419,18 @@ enum BoardArrayCommands {
         edge_rail: Vec<f64>,
         #[command(flatten)]
         copper_balance: CopperBalanceArgs,
+        /// Bare-board part number, printed and encoded in the rail artwork of an automatic mouse-bite array.
+        #[arg(long)]
+        part: Option<String>,
+        /// Order number for the rail artwork.
+        #[arg(long)]
+        order: Option<String>,
+        /// Production run for the rail artwork.
+        #[arg(long)]
+        run: Option<String>,
+        /// Leave the frame of an automatic mouse-bite array without artwork.
+        #[arg(long)]
+        no_rail_art: bool,
         /// Output IPC-2581 XML (placement JSON with --mouse-bite-placement), or '-' for stdout
         #[arg(short, long, value_hint = clap::ValueHint::AnyPath)]
         output: PathBuf,
@@ -470,12 +527,12 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
             format,
             units,
         } => commands::info::execute(&file, format, units, resolution),
-        Commands::Assembly {
+        Commands::Assembly(AssemblyArgs {
             file,
             report,
             scope,
             population,
-        } => {
+        }) => {
             let mut report = match (file, report) {
                 (Some(file), _) => {
                     let ipc = pcb_ipc2581_tools::ipc2581::Ipc2581::parse(
@@ -515,15 +572,16 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
             file,
             format,
             offline,
-        } => commands::bom::execute(&file, format, offline),
-        Commands::Interposer {
+        } => bom(&file, format, offline),
+        Commands::Interposer(InterposerArgs {
             input,
             output,
             fixture_map,
             layers,
             route,
             ipc,
-        } => {
+            no_models,
+        }) => {
             let (pcb, pro) = pcb_interposer::generate(&input, layers)?;
             std::fs::write(&output, pcb).with_context(|| format!("write {}", output.display()))?;
             let pro_path = output.with_extension("kicad_pro");
@@ -555,20 +613,7 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
                 routed?;
             }
             if let Some(ipc_path) = ipc {
-                pcb_kicad::KiCadCliBuilder::new()
-                    .command("pcb")
-                    .subcommand("export")
-                    .subcommand("ipc2581")
-                    .arg("--output")
-                    .arg(ipc_path.to_string_lossy())
-                    .arg("--bom-col-int-id")
-                    .arg("Path")
-                    .arg("--bom-col-mfg-pn")
-                    .arg("Mpn")
-                    .arg("--bom-col-mfg")
-                    .arg("Manufacturer")
-                    .arg(output.to_string_lossy())
-                    .run()
+                crate::release::export_ipc2581(&output, &ipc_path, !no_models)
                     .context("export interposer IPC-2581")?;
                 println!("✓ Wrote IPC-2581 {}", ipc_path.display());
             }
@@ -595,6 +640,11 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
             },
             resolution,
         ),
+        Commands::Hydrate(HydrateArgs {
+            file,
+            manifest,
+            output,
+        }) => commands::hydrate::execute(&file, &manifest, &output),
         Commands::Edit { command } => match command {
             EditCommands::RemoveUnusedViaLands { file, output } => {
                 commands::unused_via_lands::execute(&file, &output, resolution)
@@ -623,7 +673,8 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
         Commands::BoardArray { command } => match command {
             BoardArrayCommands::Create {
                 input,
-                mouse_bite,
+                mouse_bite: _,
+                v_score,
                 mouse_bite_placement,
                 auto,
                 sheet,
@@ -632,18 +683,31 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
                 board_margin,
                 edge_rail,
                 copper_balance,
+                part,
+                order,
+                run,
+                no_rail_art,
                 output,
             } => {
                 if mouse_bite_placement {
                     return commands::board_array::placement::execute(&input, &output, resolution);
                 }
-                let separation = if mouse_bite {
-                    commands::board_array::Separation::MouseBite
-                } else {
+                let separation = if v_score {
                     commands::board_array::Separation::VScore
+                } else {
+                    commands::board_array::Separation::MouseBite
                 };
                 let copper_balance = copper_balance.resolve(true);
-                if auto || sheet.is_some() {
+                let labels = commands::board_array::ArrayLabels { part, order, run };
+                let automatic = auto || sheet.is_some();
+                let rail_art = (automatic && !v_score && !no_rail_art).then_some(&labels);
+                if labels != Default::default() && rail_art.is_none() {
+                    anyhow::bail!(
+                        "--part, --order and --run label rail artwork, which only an automatic \
+                         mouse-bite array without --no-rail-art carries"
+                    );
+                }
+                if automatic {
                     if columns.is_some()
                         || rows.is_some()
                         || !board_margin.is_empty()
@@ -659,6 +723,7 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
                         sheet,
                         copper_balance,
                         separation,
+                        rail_art,
                         resolution,
                     )
                 } else {
@@ -756,14 +821,14 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
             },
             resolution,
         ),
-        Commands::Render {
+        Commands::Render(RenderArgs {
             file,
             layer,
             side,
             output,
             format,
             layout_target,
-        } => commands::render::execute(
+        }) => commands::render::execute(
             &file,
             &commands::render::RenderCommandOptions {
                 subject: layer.map_or_else(
@@ -779,13 +844,13 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
             },
             resolution,
         ),
-        Commands::FabDrawing {
+        Commands::FabDrawing(FabDrawingArgs {
             file,
             layout_target,
             title,
             revision,
             output,
-        } => commands::fab_drawing::execute(
+        }) => commands::fab_drawing::execute(
             &file,
             &commands::fab_drawing::FabDrawingCommandOptions {
                 output,
@@ -817,13 +882,13 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
         Commands::Warp { file, report } => {
             commands::warp::execute(&file, report.as_deref(), resolution)
         }
-        Commands::Gerber {
+        Commands::Gerber(GerberArgs {
             file,
             layout_target,
             output,
             include_auxiliary_layers,
             debug_reliefs,
-        } => {
+        }) => {
             let package = manufacturing::export_manufacturing_package(
                 &file,
                 &output,
@@ -842,6 +907,98 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
             Ok(())
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum BomFormat {
+    Text,
+    Json,
+    /// JLCPCB CSV from the IPC BOM, without availability requests.
+    Jlc,
+}
+
+fn build_generic_component(data: &CharacteristicsData) -> Option<GenericComponent> {
+    fn parse<T: std::str::FromStr>(s: &Option<String>) -> Option<T> {
+        s.as_ref()?.parse().ok()
+    }
+    match data.component_type.as_deref()? {
+        "resistor" => Some(GenericComponent::Resistor(Resistor {
+            resistance: parse(&data.resistance)?,
+            voltage: parse(&data.voltage),
+            power: None,
+        })),
+        "capacitor" => Some(GenericComponent::Capacitor(Capacitor {
+            capacitance: parse(&data.capacitance)?,
+            dielectric: parse(&data.dielectric),
+            esr: parse(&data.esr),
+            voltage: parse(&data.voltage),
+        })),
+        _ => None,
+    }
+}
+
+fn bom(file: &Path, format: BomFormat, offline: bool) -> anyhow::Result<()> {
+    let content = utils::file::load_ipc_file(file)?;
+    let ipc = pcb_ipc2581_tools::ipc2581::Ipc2581::parse(&content)?;
+    let accessor = IpcAccessor::new(&ipc);
+    if matches!(format, BomFormat::Jlc) {
+        let csv = emit_jlc_bom_csv(&accessor);
+        pcb_ui::write_stdout(|writer| writer.write_all(csv.as_bytes()))?;
+        return Ok(());
+    }
+    let mut bom = extract_bom_from_ipc(&accessor);
+    if !offline {
+        use pcb_ui::prelude::*;
+        let file_name = file.file_name().unwrap_or_default().to_string_lossy();
+        let spinner = Spinner::builder(format!("{file_name}: Fetching availability")).start();
+        let ctx = pcb_diode_api::WorkspaceContext::from_path(file);
+        let token = pcb_diode_api::auth::get_api_token_with_context(&ctx)
+            .context("Not authenticated. Run `pcb auth login` to authenticate.")?;
+        // A BOM without sourcing data must not pass for a successful lookup.
+        pcb_diode_api::match_bom_with_context(&ctx, token.as_deref(), None, &mut bom).context(
+            "Failed to fetch availability data (use --offline for a BOM without sourcing data)",
+        )?;
+        spinner.finish();
+    }
+    pcb_ui::write_stdout(|writer| match format {
+        BomFormat::Json => write!(writer, "{}", bom.ungrouped_json()),
+        BomFormat::Text => bom.write_table(writer),
+        BomFormat::Jlc => unreachable!("JLC output is handled before availability lookup"),
+    })?;
+    Ok(())
+}
+
+fn extract_bom_from_ipc(accessor: &IpcAccessor) -> Bom {
+    let mut entries = std::collections::HashMap::new();
+    let mut designators = std::collections::HashMap::new();
+    for line in extract_bom_lines(accessor) {
+        let generic_data = build_generic_component(&line.characteristics);
+        entries.insert(
+            line.path.clone(),
+            BomEntry {
+                mpn: line.mpn,
+                alternatives: line
+                    .characteristics
+                    .alternatives
+                    .into_iter()
+                    .map(|alt| SchAlternative {
+                        mpn: alt.mpn,
+                        manufacturer: alt.manufacturer,
+                    })
+                    .collect(),
+                manufacturer: line.manufacturer,
+                package: line.characteristics.package,
+                value: line.characteristics.value,
+                description: trim_description(line.description),
+                generic_data,
+                dnp: line.dnp,
+                skip_bom: false,
+                properties: line.characteristics.properties,
+            },
+        );
+        designators.insert(line.path, line.designator);
+    }
+    Bom::new(entries, designators)
 }
 
 #[cfg(test)]
@@ -873,6 +1030,25 @@ mod tests {
         ] {
             assert!(crate::Cli::try_parse_from(base.into_iter().chain(args)).is_err());
         }
+    }
+
+    #[test]
+    fn ipc_bom_keeps_dnp_alternatives_and_generic_data() {
+        let ipc = pcb_ipc2581_tools::ipc2581::Ipc2581::parse(include_str!(
+            "../../pcb-ipc2581-tools/src/commands/testdata/portable_bom.xml"
+        ))
+        .unwrap();
+        let bom = extract_bom_from_ipc(&IpcAccessor::new(&ipc));
+        assert!(bom.entries["ipc::R10"].dnp);
+        assert_eq!(bom.entries["ipc::R2"].alternatives[1].mpn, "TEXTUAL");
+        assert_eq!(
+            bom.entries["ipc::R2"].description.as_deref(),
+            Some("resistor description")
+        );
+        assert!(matches!(
+            bom.entries["ipc::R2"].generic_data,
+            Some(GenericComponent::Resistor(_))
+        ));
     }
 
     #[test]
@@ -949,5 +1125,50 @@ mod tests {
         assert_eq!(report["manufacturing_ready"], false);
         assert!(!report["intervals"].as_array().unwrap().is_empty());
         assert!(report["placement"]["tab_count"].as_u64().unwrap() > 0);
+    }
+
+    #[test]
+    fn no_models_opt_out_and_hydrate_subcommand_parse() {
+        for args in [
+            vec!["pcb", "publish", "--no-models"],
+            vec!["pcb", "dfm", "board.zen", "--no-models"],
+            vec!["pcb", "quote", "board.zen", "--no-models"],
+            vec![
+                "pcb",
+                "ipc",
+                "interposer",
+                "panel.xml",
+                "-o",
+                "out.kicad_pcb",
+                "--ipc",
+                "out.xml",
+                "--no-models",
+            ],
+            vec![
+                "pcb",
+                "ipc",
+                "hydrate",
+                "in.xml.zst",
+                "--manifest",
+                "hydrate.json",
+                "-o",
+                "out.xml.zst",
+            ],
+        ] {
+            assert!(crate::Cli::try_parse_from(args.clone()).is_ok(), "{args:?}");
+        }
+        // --no-models on interposer requires --ipc.
+        assert!(
+            crate::Cli::try_parse_from([
+                "pcb",
+                "ipc",
+                "interposer",
+                "panel.xml",
+                "-o",
+                "out.kicad_pcb",
+                "--no-models",
+            ])
+            .is_err()
+        );
     }
 }

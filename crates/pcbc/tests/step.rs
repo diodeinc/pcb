@@ -2,6 +2,7 @@ use std::path::Path;
 use std::process::Command;
 
 use base64::Engine;
+use serde_json::Value;
 
 const HEAD: &str = r#"(kicad_pcb (version 20241229) (generator "pcbnew")
   (general (thickness 1.6))
@@ -46,10 +47,7 @@ fn export_ok(board: &Path, output: &Path, flags: &[&str]) -> String {
     String::from_utf8_lossy(&result.stderr).into_owned()
 }
 
-/// A board with an outline, silkscreen text, one footprint whose model is
-/// embedded (itself an export of a 2x2 mm board) and one DNP footprint
-/// whose model is not on disk.
-fn write_board(dir: &Path) -> std::path::PathBuf {
+fn donor_step(dir: &Path) -> Vec<u8> {
     let donor_board = dir.join("donor.kicad_pcb");
     std::fs::write(
         &donor_board,
@@ -58,7 +56,14 @@ fn write_board(dir: &Path) -> std::path::PathBuf {
     .unwrap();
     let donor = dir.join("donor.step");
     export_ok(&donor_board, &donor, &[]);
-    let donor = std::fs::read(&donor).unwrap();
+    std::fs::read(&donor).unwrap()
+}
+
+/// A board with an outline, silkscreen text, one footprint whose model is
+/// embedded (itself an export of a 2x2 mm board) and one DNP footprint
+/// whose model is not on disk.
+fn write_board(dir: &Path) -> std::path::PathBuf {
+    let donor = donor_step(dir);
 
     let board = dir.join("board.kicad_pcb");
     std::fs::write(
@@ -185,4 +190,177 @@ fn step_export_refuses_the_board_as_output_and_keeps_the_previous_output() {
     assert!(!export(&empty, &output, &[]).status.success());
     assert_eq!(std::fs::read(&output).unwrap(), good);
     assert_eq!(files(), before);
+}
+
+fn gltf_export(
+    board: &Path,
+    output: &Path,
+    flags: &[&str],
+    cache_env: Option<&str>,
+) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_pcbc"));
+    cmd.args(["gltf", "export"])
+        .arg(board)
+        .arg("-o")
+        .arg(output)
+        .args(flags);
+    match cache_env {
+        Some(v) => cmd.env("PCB_GLTF_MODEL_CACHE_DIR", v),
+        None => cmd.env_remove("PCB_GLTF_MODEL_CACHE_DIR"),
+    };
+    cmd.output().unwrap()
+}
+
+fn gltf_ok(board: &Path, output: &Path, flags: &[&str], cache_env: Option<&str>) -> Vec<u8> {
+    let result = gltf_export(board, output, flags, cache_env);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    std::fs::read(output).unwrap()
+}
+
+fn count_files(dir: &Path) -> usize {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| {
+            let p = e.path();
+            if p.is_dir() {
+                count_files(&p)
+            } else {
+                usize::from(p.is_file())
+            }
+        })
+        .sum()
+}
+
+#[test]
+fn gltf_export_honours_model_cache_flags_and_env() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = write_board(dir.path());
+    let out = dir.path().join("out.glb");
+
+    let unused_env = dir.path().join("unused-env");
+    let expected = gltf_ok(&board, &out, &["--no-model-cache"], unused_env.to_str());
+    assert_eq!(count_files(&unused_env), 0);
+
+    let cli_cache = dir.path().join("cli-cache");
+    let cli_flag = ["--model-cache-dir", cli_cache.to_str().unwrap()];
+    assert_eq!(gltf_ok(&board, &out, &cli_flag, None), expected);
+    assert_eq!(gltf_ok(&board, &out, &cli_flag, None), expected);
+    assert_eq!(count_files(&cli_cache), 1);
+
+    let env_cache = dir.path().join("env-cache");
+    assert_eq!(gltf_ok(&board, &out, &[], env_cache.to_str()), expected);
+    assert_eq!(count_files(&env_cache), 1);
+    assert_eq!(gltf_ok(&board, &out, &[], Some("")), expected);
+
+    assert!(
+        !gltf_export(
+            &board,
+            &out,
+            &[
+                "--model-cache-dir",
+                cli_cache.to_str().unwrap(),
+                "--no-model-cache"
+            ],
+            None,
+        )
+        .status
+        .success()
+    );
+    assert!(
+        !gltf_export(&board, &out, &["--model-cache-dir", ""], None)
+            .status
+            .success()
+    );
+}
+
+fn glb_json(bytes: &[u8]) -> Value {
+    assert_eq!(&bytes[0..4], b"glTF", "output is not a GLB");
+    let json_len = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    serde_json::from_slice(&bytes[20..20 + json_len]).unwrap()
+}
+
+#[test]
+fn gltf_export_accepts_standalone_kicad_mod_and_legacy_module() {
+    let dir = tempfile::tempdir().unwrap();
+    let fp = dir.path().join("part.kicad_mod");
+    std::fs::write(
+        &fp,
+        format!(
+            r#"(footprint "Lib:Part_SMD"
+  (version 20260206)
+  (layer "F.Cu")
+  (property "Reference" "REF**" (at 0 -2) (layer "F.SilkS") (effects (font (size 1 1) (thickness 0.15))))
+  (attr smd)
+  (pad "1" smd rect (at -1 0) (size 0.8 1.2) (layers "F.Cu" "F.Mask" "F.Paste"))
+  (pad "2" smd rect (at 1 0) (size 0.8 1.2) (layers "F.Cu" "F.Mask" "F.Paste"))
+  {}
+  (model "kicad-embed://part.step" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))
+)"#,
+            embed("part.step", &donor_step(dir.path()))
+        ),
+    )
+    .unwrap();
+
+    // Default output path is `<stem>.glb` beside the `.kicad_mod`, with no body.
+    let cov = dir.path().join("coverage.json");
+    let first = Command::new(env!("CARGO_BIN_EXE_pcbc"))
+        .args(["gltf", "export"])
+        .arg(&fp)
+        .args(["--coverage", cov.to_str().unwrap(), "--require-complete"])
+        .output()
+        .unwrap();
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&first.stderr).contains("warning:"));
+    let doc = glb_json(&std::fs::read(dir.path().join("part.glb")).unwrap());
+    assert_eq!(doc["nodes"][0]["extras"]["pcb"]["complete"], true);
+    assert_eq!(
+        doc["nodes"][0]["extras"]["pcb"]["board"]["syntheticOutline"],
+        false
+    );
+    let cov_json: Value = serde_json::from_slice(&std::fs::read(&cov).unwrap()).unwrap();
+    assert_eq!(cov_json["complete"], true);
+    assert_eq!(cov_json["models"][0]["status"], "rendered");
+
+    // Legacy `(module ...)` with an unembedded model honours `--proxy-missing-models`
+    // and fails `--require-complete` while still writing the GLB.
+    let legacy = dir.path().join("legacy.kicad_mod");
+    std::fs::write(
+        &legacy,
+        r#"(module Lib:Legacy_THT (layer F.Cu)
+  (fp_text reference "J1" (at 0 -2) (layer F.SilkS) (effects (font (size 1 1) (thickness 0.15))))
+  (pad 1 thru_hole circle (at -1.27 0) (size 1.7 1.7) (drill 1.0) (layers *.Cu *.Mask))
+  (pad 2 thru_hole circle (at 1.27 0) (size 1.7 1.7) (drill 1.0) (layers *.Cu *.Mask))
+  (model "${KISYS3DMOD}/Header.step" (at (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))
+)"#,
+    )
+    .unwrap();
+    let legacy_out = dir.path().join("legacy.glb");
+    let legacy_doc = glb_json(&gltf_ok(
+        &legacy,
+        &legacy_out,
+        &["--proxy-missing-models"],
+        None,
+    ));
+    let pcb = &legacy_doc["nodes"][0]["extras"]["pcb"];
+    assert_eq!(pcb["complete"], false);
+    assert_eq!(pcb["footprints"][0]["mount"], "through_hole");
+    assert_eq!(pcb["footprints"][0]["proxy"], true);
+
+    let req_out = dir.path().join("legacy_req.glb");
+    assert!(
+        !gltf_export(&legacy, &req_out, &["--require-complete"], None)
+            .status
+            .success()
+    );
+    assert!(req_out.exists());
 }

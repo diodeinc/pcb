@@ -21,11 +21,15 @@ serde_json = { workspace = true }
 console_error_panic_hook = { workspace = true }
 starlark = { workspace = true }
 zip = { workspace = true }
+zrip = { workspace = true }
 tar = { workspace = true }
-ruzstd = { workspace = true }
 console_log = { workspace = true }
 log = { workspace = true }
 semver = { workspace = true }
 
 [dev-dependencies]
 zstd = { workspace = true }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# rand (via num-bigint/allocative from buck2) pulls getrandom, which needs a backend on wasm32.
+getrandom_04 = { package = "getrandom", version = "0.4", features = ["wasm_js"] }

@@ -1,85 +1,50 @@
-//! The rule engine: one evaluator per measurement kind, uniform bookkeeping.
-//!
-//! Every rule reduces to enumerating subjects and taking one [`Distance`]
-//! per subject. Each check lives in its own module, whose docstring defines
-//! the measurement mathematically, and returns those measurements with the
-//! report identity of what was measured. The engine here owns everything
-//! else — the verdict against the limit, finding text, witness roles, skip
-//! reasons, checked counts, finding order, stable ids, statuses —
-//! so a check only measures, and may assume its subject pools are non-empty.
-//!
-//! A check measures one [`Design`]: one Step with everything it places. It
-//! measures the Step's own subjects, and a pair of subjects unless both lie
-//! inside one placement ([`spans`](super::design::spans)), which that
-//! placement's own design measures. The engine runs every rule over every
-//! design and tells each finding which one it came from.
-
 mod annular_ring;
-mod assembly;
-mod board_array_spacing;
 mod board_property;
+pub(super) use board_property::stackup_template;
 mod copper_clearance;
 mod drilled_board_edge_clearance;
-mod hole_aspect_ratio;
 mod hole_clearance;
-mod hole_diameter;
 mod hole_pair_clearance;
-mod layer_count;
 mod linework_clearance;
-mod plated_slot_enclosure;
-mod slot_clearance;
-mod slot_width;
-mod thin_regions;
+pub(super) mod thin_regions;
 
-use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use ipc2581::Symbol;
+use pcb_ir::dialects::assembly::LayoutOccurrenceId;
 use pcb_ir::dialects::ipc::ArtworkScope;
 use pcb_ir::geom::dfm::{COMPARISON_EPSILON_MM, Distance};
 use pcb_ir::geom::region::PaintComposer;
 use pcb_ir::geom::{BBox, ContourSet, Point, Polarity, Resolution};
-use pcb_ir::import::ipc2581::LayoutOccurrenceId;
 use sha2::{Digest, Sha256};
 
-use super::design::{ConductorId, CopperConductor, Design, Hole, HoleClass, Land, Slot};
+use super::design::{
+    ConductorId, ConductorKind, CopperConductor, Design, DrillMeta, Hole, HoleClass, Land, Slot,
+};
 use super::pdk::SlotPlating;
 use super::report::{
     DrillSpan, Evidence, Finding, LayerRef, Location, Measurement, MeasurementKind, ReportPoint,
     RuleResult, RuleStatus, Severity, Site, SourceLocator, Subject, Unresolved, Witness,
 };
-use super::rules::{Comparison, Linework, Pools, Rule, RuleKind, required_tier, slot_label};
+use super::rules::{
+    Comparison, CopperUse, Linework, Pools, Rule, RuleKind, required_tier, slot_label,
+};
 
-#[derive(Default)]
-pub(super) struct Results {
-    pub(super) rules: Vec<RuleResult>,
-    /// What findings name as their frame: a design, by index, and the
-    /// placements of its Step, by index, that they hold at. Each design's
-    /// frame of all its placements comes first, at the design's own index.
-    pub(super) frames: Vec<(u32, Vec<u32>)>,
-    pub(super) findings: Vec<Finding>,
+macro_rules! rec {
+    ($($(#[$m:meta])* $vis:vis struct $name:ident $(<$lt:lifetime>)? { $($(#[$fm:meta])* $fvis:vis $f:ident : $t:ty),* $(,)? })+) => {
+        $($(#[$m])* $vis struct $name $(<$lt>)? { $($(#[$fm])* $fvis $f: $t),* })+
+    };
 }
 
-/// One subject measured by a check: the distance and what it is about.
-struct Measured {
-    distance: Distance,
-    /// The extent the finding points at: the subject, or the violating piece.
-    bbox: BBox,
-    layers: Vec<LayerRef>,
-    subjects: Vec<Subject>,
-    sites: Vec<MeasuredSite>,
-}
-
-/// Geometry of one connected failing region or one failing layer. It does not
-/// change the representative measurement or identity of its containing finding.
-struct MeasuredSite {
-    distance: Distance,
-    bbox: BBox,
-    layers: Vec<LayerRef>,
-    subjects: Vec<Subject>,
-    evidence: Vec<Evidence>,
-    measurement_kind: MeasurementKind,
-    note: Option<String>,
+rec! {
+    #[derive(Default)] pub(super) struct Results { pub(super) rules: Vec<RuleResult>, pub(super) frames: Vec<(u32, Vec<u32>)>, pub(super) findings: Vec<Finding> }
+    struct Measured { distance: Distance, bbox: BBox, layers: Vec<LayerRef>, subjects: Vec<Subject>, sites: Vec<MeasuredSite> }
+    struct MeasuredSite { distance: Distance, bbox: BBox, layers: Vec<LayerRef>, subjects: Vec<Subject>, evidence: Vec<Evidence>, measurement_kind: MeasurementKind, note: Option<String> }
+    struct Evaluation { checked: usize, measured: Vec<Measured> }
+    #[derive(Default)] pub(super) struct DirectEvaluation { pub checked: usize, pub findings: Vec<(Option<Vec<u32>>, Finding)>, pub assumptions: Vec<String>, pub unjudged: Option<(RuleStatus, String)> }
+    pub(super) struct Ownership<'a> { step: Option<Symbol>, instance: Option<u32>, nets: Vec<Symbol>, lands: Vec<pcb_ir::dialects::physical::LandId>, drilled: Drilled<'a> }
+    #[derive(serde::Serialize)] struct StableSubject<'a> { role: &'static str, kind: &'static str, reference_designator: &'a Option<String>, pin: &'a Option<String>, net: &'a Option<String>, source: Option<StableSource<'a>>, drill_span: &'a Option<DrillSpan>, #[serde(skip_serializing_if = "Option::is_none")] anchor: Option<[i64; 2]> }
+    #[derive(serde::Serialize)] struct StableSource<'a> { step: &'a Option<String>, layer: &'a Option<String>, instance_index: Option<u32> }
 }
 
 impl MeasuredSite {
@@ -102,48 +67,9 @@ impl MeasuredSite {
     }
 }
 
-/// What one check did for one rule. `checked` is the number of subjects
-/// decided, including those a broad phase proved clear without measuring;
-/// `measured` holds every candidate the engine must still judge.
-struct Evaluation {
-    checked: usize,
-    measured: Vec<Measured>,
-}
-
-struct CountEvaluation {
-    actual: u32,
-    layers: Vec<LayerRef>,
-    subjects: Vec<Subject>,
-}
-
-struct RatioMeasured {
-    actual_ratio: f64,
-    drilled_span_thickness_mm: f64,
-    finished_hole_diameter_mm: f64,
-    thickness_source: &'static str,
-    center: Point,
-    bbox: BBox,
-    layers: Vec<LayerRef>,
-    subjects: Vec<Subject>,
-    evidence: Vec<Evidence>,
-    note: String,
-}
-
-struct RatioEvaluation {
-    checked: usize,
-    measured: Vec<RatioMeasured>,
-    incomplete_reason: Option<String>,
-    assumptions: Vec<String>,
-}
-
 enum RuleEvaluation {
-    Assembly(assembly::Evaluation),
-    /// Each evaluation with the placements of the design's Step it holds at,
-    /// by index; `None` is all of them.
     Distance(Vec<(Option<Vec<u32>>, Evaluation)>),
-    Count(CountEvaluation),
-    Ratio(RatioEvaluation),
-    Property(Result<board_property::Evaluation, (RuleStatus, String)>),
+    Direct(DirectEvaluation),
 }
 
 impl From<Evaluation> for RuleEvaluation {
@@ -153,33 +79,53 @@ impl From<Evaluation> for RuleEvaluation {
 }
 
 pub(super) fn run(rules: &[Rule], designs: &[Design]) -> anyhow::Result<Results> {
-    let mut results = Results {
-        frames: designs
-            .iter()
-            .enumerate()
-            .map(|(index, design)| (index as u32, (0..design.placements.len() as u32).collect()))
-            .collect(),
-        ..Results::default()
-    };
-    for rule in rules {
+    let base_frames: Vec<(u32, Vec<u32>)> = designs
+        .iter()
+        .enumerate()
+        .map(|(i, d)| (i as u32, (0..d.placements.len() as u32).collect()))
+        .collect();
+
+    let mut thin_jobs = HashSet::new();
+    for (di, d) in designs.iter().enumerate() {
+        for r in rules.iter().filter(|r| unevaluated(r, d).is_none()) {
+            if let RuleKind::CopperFeatureWidth(cu) = r.kind {
+                let bits = r.limit.length().millimeters().to_bits();
+                for l in d.copper_layers.iter().filter(|l| {
+                    r.conditions.applies_to_layer(l)
+                        && (cu != CopperUse::Text || l.conductors.iter().any(|c| c.id.is_text()))
+                }) {
+                    thin_jobs.insert((di, thin_regions::canonical_layer(d, l), bits));
+                }
+            }
+        }
+    }
+    super::par_into_map(thin_jobs.into_iter().collect(), |(di, ci, bits)| {
+        let d = &designs[di];
+        let _ = thin_regions::cached_layer_thin(d, &d.copper_layers[ci], f64::from_bits(bits));
+    });
+
+    let per_rule = super::par_map(rules, |rule| {
         let mut result = RuleResult::new(rule);
-        // A rule is evaluated in the design of every Step. One design that
-        // cannot certify it leaves it uncertified; it measures nothing only
-        // when no design holds a subject for it.
+        let mut local_frames = base_frames.clone();
+        let mut local_findings = Vec::new();
         let mut incomplete = Vec::new();
         let mut not_applicable = None;
         for (index, design) in designs.iter().enumerate() {
-            let unevaluated = unevaluated(rule, design).or_else(|| {
-                // A measurement that fails leaves its own rule uncertified.
-                judge_in(rule, (index as u32, design), &mut result, &mut results)
-                    .unwrap_or_else(|error| Some((RuleStatus::Incomplete, format!("{error:#}"))))
+            let reason = unevaluated(rule, design).or_else(|| {
+                judge_in(
+                    rule,
+                    rules,
+                    (index as u32, design),
+                    &mut result,
+                    &mut local_frames,
+                    &mut local_findings,
+                )
+                .unwrap_or_else(|e| Some((RuleStatus::Incomplete, format!("{e:#}"))))
             });
-            match unevaluated {
-                Some((RuleStatus::Incomplete, reason)) if !incomplete.contains(&reason) => {
-                    incomplete.push(reason);
-                }
-                Some((RuleStatus::NotApplicable, reason)) => {
-                    not_applicable.get_or_insert(reason);
+            match reason {
+                Some((RuleStatus::Incomplete, r)) if !incomplete.contains(&r) => incomplete.push(r),
+                Some((RuleStatus::NotApplicable, r)) => {
+                    not_applicable.get_or_insert(r);
                 }
                 _ => {}
             }
@@ -187,9 +133,6 @@ pub(super) fn run(rules: &[Rule], designs: &[Design]) -> anyhow::Result<Results>
         if !incomplete.is_empty() {
             result.leave_unevaluated(RuleStatus::Incomplete, incomplete.join("; "));
         } else if result.checked == 0 {
-            // A nominally populated pool can still yield nothing to measure
-            // (e.g. hole pairs with disjoint spans); an unexercised rule must
-            // not read as validated.
             result.leave_unevaluated(
                 RuleStatus::NotApplicable,
                 not_applicable.unwrap_or_else(|| {
@@ -200,11 +143,40 @@ pub(super) fn run(rules: &[Rule], designs: &[Design]) -> anyhow::Result<Results>
                 }),
             );
         }
+        (result, local_frames, local_findings)
+    });
+
+    let mut results = Results {
+        frames: base_frames,
+        ..Results::default()
+    };
+    let base_len = designs.len();
+    for (mut result, local_frames, mut local_findings) in per_rule {
+        if local_frames.len() > base_len {
+            let mut map: Vec<u32> = (0..base_len as u32).collect();
+            for (design, placements) in local_frames.into_iter().skip(base_len) {
+                map.push(frame_at(&mut results.frames, design, Some(placements)));
+            }
+            for f in &mut local_findings {
+                f.frame = map[f.frame as usize];
+            }
+            for u in &mut result.unresolved {
+                u.frame = map[u.frame as usize];
+            }
+        }
         results.rules.push(result);
+        results.findings.extend(local_findings);
     }
     results.rules = report_uncovered(rules, std::mem::take(&mut results.rules), designs);
-    // Every exercised fixture also checks the reporting contract. A spatial
-    // failure without a local site must never masquerade as a stackup check.
+    let count = |findings: &[Finding]| {
+        let mut per_rule: HashMap<String, usize> = HashMap::new();
+        for f in findings {
+            *per_rule.entry(f.rule_id.clone()).or_default() += 1;
+        }
+        per_rule
+    };
+    let violations = count(&results.findings);
+    drop_preferred_repeats(&mut results.findings);
     #[cfg(test)]
     for finding in &results.findings {
         assert_eq!(
@@ -217,169 +189,110 @@ pub(super) fn run(rules: &[Rule], designs: &[Design]) -> anyhow::Result<Results>
             finding.rule_id,
         );
     }
-    let count = |findings: &[Finding]| {
-        let mut per_rule: HashMap<String, usize> = HashMap::new();
-        for finding in findings {
-            *per_rule.entry(finding.rule_id.clone()).or_default() += 1;
-        }
-        per_rule
-    };
-    let violations = count(&results.findings);
-    drop_preferred_repeats(&mut results.findings);
     assign_ids(&mut results.findings);
     let reported = count(&results.findings);
     for result in &mut results.rules {
-        let of = |counts: &HashMap<String, usize>| counts.get(&result.id).copied().unwrap_or(0);
-        result.finish(of(&violations), of(&reported));
+        result.finish(
+            violations.get(&result.id).copied().unwrap_or(0),
+            reported.get(&result.id).copied().unwrap_or(0),
+        );
     }
     Ok(results)
 }
 
-/// The frame of a design at some placements of its Step, all for `None`.
 fn frame_at(frames: &mut Vec<(u32, Vec<u32>)>, design: u32, placements: Option<Vec<u32>>) -> u32 {
     let Some(placements) = placements else {
         return design;
     };
-    let known = frames
+    frames
         .iter()
-        .position(|frame| (frame.0, &frame.1) == (design, &placements));
-    known.unwrap_or_else(|| {
-        frames.push((design, placements));
-        frames.len() - 1
-    }) as u32
+        .position(|f| (f.0, &f.1) == (design, &placements))
+        .unwrap_or_else(|| {
+            frames.push((design, placements));
+            frames.len() - 1
+        }) as u32
 }
 
-/// Evaluate a rule in one design and judge what it measured: findings and
-/// unresolved measurements join the rule's, and each subject decided counts
-/// once for every placement it is decided at. Returns why the rule stays
-/// unevaluated here, if it does.
+pub(super) fn make_finding(
+    rule: &Rule,
+    frame: u32,
+    message: String,
+    measurement: Measurement,
+) -> Finding {
+    Finding {
+        id: String::new(),
+        rule_id: rule.id.clone(),
+        severity: rule.severity,
+        message,
+        measurement,
+        location: Location::default(),
+        layers: Vec::new(),
+        subjects: Vec::new(),
+        sites: Vec::new(),
+        frame,
+    }
+}
+
+fn push_assumptions(dst: &mut Vec<String>, src: Vec<String>) {
+    for a in src {
+        if !dst.contains(&a) {
+            dst.push(a);
+        }
+    }
+}
+
 fn judge_in(
     rule: &Rule,
+    rules: &[Rule],
     (index, design): (u32, &Design),
     result: &mut RuleResult,
-    results: &mut Results,
+    frames: &mut Vec<(u32, Vec<u32>)>,
+    findings: &mut Vec<Finding>,
 ) -> anyhow::Result<Option<(RuleStatus, String)>> {
-    let Results {
-        frames, findings, ..
-    } = results;
-    match evaluate(rule, design)? {
-        RuleEvaluation::Assembly(evaluation) => {
-            for issue in evaluation.issues {
-                let frame = frame_at(frames, index, issue.placements.clone());
-                findings.push(Finding {
-                    frame,
-                    ..assembly_finding(rule, issue)
-                });
-            }
-            result.checked += evaluation.checked;
-        }
-        RuleEvaluation::Distance(evaluations) => {
+    match evaluate(rule, rules, design)? {
+        RuleEvaluation::Distance(evals) => {
             debug_assert_eq!(rule.comparison, Comparison::Minimum);
             let limit = rule.limit.length().millimeters();
-            for (placements, evaluation) in evaluations {
+            for (placements, ev) in evals {
                 let frame = frame_at(frames, index, placements);
-                for measured in evaluation.measured {
-                    match judge(&measured.distance, limit) {
-                        Judgement::Violates => findings.push(Finding {
-                            frame,
-                            ..finding(rule, measured)
-                        }),
+                for m in ev.measured {
+                    match judge(&m.distance, limit) {
+                        Judgement::Violates => findings.push(distance_finding(rule, frame, m)),
                         Judgement::Unresolved => result.unresolved.push(Unresolved {
                             frame,
-                            actual_mm: measured.distance.mm,
-                            uncertainty_mm: measured.distance.uncertainty_mm,
-                            point: measured.distance.midpoint().into(),
-                            layers: measured
-                                .layers
-                                .into_iter()
-                                .map(|layer| layer.name)
-                                .collect(),
+                            actual_mm: m.distance.mm,
+                            uncertainty_mm: m.distance.uncertainty_mm,
+                            point: m.distance.midpoint().into(),
+                            layers: m.layers.into_iter().map(|l| l.name).collect(),
                         }),
                         Judgement::Meets => {}
                     }
                 }
-                result.checked += evaluation.checked * frames[frame as usize].1.len();
+                result.checked += ev.checked * frames[frame as usize].1.len();
             }
         }
-        RuleEvaluation::Count(evaluation) => {
-            let limit = rule.limit.count();
-            if violates_count(evaluation.actual, rule.comparison, limit) {
-                findings.push(Finding {
-                    frame: index,
-                    ..count_finding(rule, evaluation, limit)
-                });
+        RuleEvaluation::Direct(ev) => {
+            push_assumptions(&mut result.assumptions, ev.assumptions);
+            if let Some(unjudged) = ev.unjudged {
+                return Ok(Some(unjudged));
             }
-            result.checked += design.placements.len();
-        }
-        RuleEvaluation::Ratio(evaluation) => {
-            debug_assert_eq!(rule.comparison, Comparison::Maximum);
-            for assumption in evaluation.assumptions {
-                if !result.assumptions.contains(&assumption) {
-                    result.assumptions.push(assumption);
-                }
+            for (placements, mut f) in ev.findings {
+                f.frame = frame_at(frames, index, placements);
+                findings.push(f);
             }
-            if let Some(reason) = evaluation.incomplete_reason {
-                return Ok(Some((RuleStatus::Incomplete, reason)));
-            }
-            let maximum = rule.limit.ratio();
-            findings.extend(
-                evaluation
-                    .measured
-                    .into_iter()
-                    .filter(|measured| exceeds(measured, maximum))
-                    .map(|measured| Finding {
-                        frame: index,
-                        ..ratio_finding(rule, measured, maximum)
-                    }),
-            );
-            result.checked += evaluation.checked * design.placements.len();
-        }
-        RuleEvaluation::Property(evaluation) => {
-            let evaluation = match evaluation {
-                Ok(evaluation) => evaluation,
-                Err(unjudged) => return Ok(Some(unjudged)),
-            };
-            for assumption in evaluation.assumptions {
-                if !result.assumptions.contains(&assumption) {
-                    result.assumptions.push(assumption);
-                }
-            }
-            findings.extend(
-                evaluation
-                    .nonconforming
-                    .into_iter()
-                    .map(|nonconforming| Finding {
-                        id: String::new(),
-                        rule_id: rule.id.clone(),
-                        severity: rule.severity,
-                        message: nonconforming.message,
-                        measurement: Measurement::maximum_count(1, 0),
-                        location: Location::default(),
-                        layers: nonconforming.layers,
-                        subjects: vec![nonconforming.subject],
-                        sites: Vec::new(),
-                        frame: index,
-                    }),
-            );
-            result.checked += evaluation.checked;
+            result.checked += ev.checked;
         }
     }
     Ok(None)
 }
 
-/// How a measured distance stands against a minimum.
 #[derive(PartialEq)]
 enum Judgement {
     Meets,
-    /// Below the limit, but by less than the measurement's own uncertainty.
     Unresolved,
     Violates,
 }
 
-/// The one verdict: a distance violates a minimum when it is certainly
-/// below it, beyond both its own geometric uncertainty and the comparison
-/// epsilon. One that is below it only within that uncertainty is neither a
-/// violation nor a pass, and is reported as unresolved.
 fn judge(distance: &Distance, limit_mm: f64) -> Judgement {
     let limit_mm = limit_mm - COMPARISON_EPSILON_MM;
     if distance.certainly_below(limit_mm) {
@@ -395,41 +308,25 @@ fn violates(distance: &Distance, limit_mm: f64) -> bool {
     judge(distance, limit_mm) == Judgement::Violates
 }
 
-/// A ratio exceeds its maximum when the drilled depth exceeds the depth the
-/// maximum allows for that diameter, by the same comparison epsilon: a span
-/// summed from decimal layer thicknesses must not fail a limit it sits on.
-fn exceeds(measured: &RatioMeasured, maximum: f64) -> bool {
-    measured.drilled_span_thickness_mm
-        > maximum * measured.finished_hole_diameter_mm + COMPARISON_EPSILON_MM
+fn exceeds(thickness_mm: f64, diameter_mm: f64, maximum: f64) -> bool {
+    thickness_mm > maximum * diameter_mm + COMPARISON_EPSILON_MM
 }
 
-fn violates_count(actual: u32, comparison: Comparison, limit: u32) -> bool {
-    match comparison {
-        Comparison::Minimum => actual < limit,
-        Comparison::Maximum => actual > limit,
-    }
-}
-
-/// The one policy for a rule that is not evaluated, in order of what can be
-/// known. `Incomplete`: the rule applies, or might, but something it reads
-/// could not be built or resolved, so its limit is not certified.
-/// `NotApplicable`: the design holds nothing for it to measure.
 fn unevaluated(rule: &Rule, design: &Design) -> Option<(RuleStatus, String)> {
     let pools = rule.pools(!design.imported.stackups.is_empty());
     let blocked = |pools: Pools| {
-        let reasons = design
+        let reasons: Vec<_> = design
             .blockers
             .iter()
-            .filter(|blocker| blocker.pools.intersects(pools))
-            .map(|blocker| blocker.reason.as_str())
-            .collect::<Vec<_>>();
+            .filter(|(p, _)| p.intersects(pools))
+            .map(|(_, r)| r.as_str())
+            .collect();
         (!reasons.is_empty()).then(|| (RuleStatus::Incomplete, reasons.join("; ")))
     };
-    // Conditions on the stackup cannot be decided without one.
     if pools.intersects(Pools::STACKUP)
-        && let Some(blocked) = blocked(Pools::STACKUP)
+        && let Some(b) = blocked(Pools::STACKUP)
     {
-        return Some(blocked);
+        return Some(b);
     }
     if !rule.conditions.applies_to_design(design) {
         return Some((
@@ -437,16 +334,16 @@ fn unevaluated(rule: &Rule, design: &Design) -> Option<(RuleStatus, String)> {
             "rule conditions do not apply to this stackup".to_owned(),
         ));
     }
-    if let Some(blocked) = blocked(pools)
-        .or_else(|| unresolved_span(rule, design).map(|reason| (RuleStatus::Incomplete, reason)))
+    if let Some(b) = blocked(pools)
+        .or_else(|| unresolved_span(rule, design).map(|r| (RuleStatus::Incomplete, r)))
     {
-        return Some(blocked);
+        return Some(b);
     }
     let layers = (pools.intersects(Pools::COPPER)
         && design
             .copper_layers
             .iter()
-            .all(|layer| !rule.conditions.applies_to_layer(layer)))
+            .all(|l| !rule.conditions.applies_to_layer(l)))
     .then_some("applicable copper layers")
     .or_else(|| {
         (pools.intersects(Pools::MASKS) && design.mask_layers.is_empty())
@@ -455,61 +352,50 @@ fn unevaluated(rule: &Rule, design: &Design) -> Option<(RuleStatus, String)> {
     .map(|what| format!("no {what} in the selected layout target"));
     missing_subjects(rule.kind, design)
         .or(layers)
-        .map(|reason| (RuleStatus::NotApplicable, reason))
+        .map(|r| (RuleStatus::NotApplicable, r))
 }
 
-/// Follow each authored rule's results with one more when its cases leave
-/// part of the design outside all of them. Cases must not overlap but need
-/// not cover: a copper layer or stackup that no case matches lies outside the
-/// capability the PDK states, so it is uncertified, never silently unchecked.
 fn report_uncovered(
     rules: &[Rule],
     results: Vec<RuleResult>,
     designs: &[Design],
 ) -> Vec<RuleResult> {
-    // Layers and the stackup are the layout's, the same in every design.
     let design = &designs[0];
     let mut results = results.into_iter();
     rules
-        .chunk_by(|left, right| left.authored_id == right.authored_id)
+        .chunk_by(|l, r| l.authored_id == r.authored_id)
         .flat_map(|cases| {
-            let mut reported = results.by_ref().take(cases.len()).collect::<Vec<_>>();
-            // Cases already incomplete say why; without subjects nothing is unchecked.
+            let mut reported: Vec<_> = results.by_ref().take(cases.len()).collect();
             let decidable = reported
                 .iter()
-                .all(|result| !matches!(result.status, RuleStatus::Incomplete))
+                .all(|r| !matches!(r.status, RuleStatus::Incomplete))
                 && designs
                     .iter()
-                    .any(|design| missing_subjects(cases[0].kind, design).is_none());
+                    .any(|d| missing_subjects(cases[0].kind, d).is_none());
             if let Some(reason) = decidable.then(|| uncovered(cases, design)).flatten() {
-                // The strictest tier the cases declare is the one left uncertified.
                 let tier = cases
                     .iter()
-                    .min_by_key(|case| case.severity != Severity::Error)
+                    .min_by_key(|c| c.severity != Severity::Error)
                     .expect("an authored rule lowers to at least one rule");
-                let mut result = RuleResult::new(&Rule {
+                let mut r = RuleResult::new(&Rule {
                     id: tier.authored_id.clone(),
                     ..tier.clone()
                 });
-                result.leave_unevaluated(RuleStatus::Incomplete, reason);
-                reported.push(result);
+                r.leave_unevaluated(RuleStatus::Incomplete, reason);
+                reported.push(r);
             }
             reported
         })
         .collect()
 }
 
-/// What in the design no case of one authored rule applies to.
 fn uncovered(cases: &[Rule], design: &Design) -> Option<String> {
-    let applicable = cases
+    let applicable: Vec<_> = cases
         .iter()
-        .filter(|case| case.conditions.applies_to_design(design))
-        .collect::<Vec<_>>();
+        .filter(|c| c.conditions.applies_to_design(design))
+        .collect();
     if applicable.is_empty() {
-        let layers = design
-            .stackup
-            .as_ref()
-            .map_or(0, |stackup| stackup.copper_layers.len());
+        let layers = design.stackup.as_ref().map_or(0, |s| s.copper_layers.len());
         return Some(format!(
             "no case applies to a design with {layers} copper layer(s)"
         ));
@@ -517,242 +403,359 @@ fn uncovered(cases: &[Rule], design: &Design) -> Option<String> {
     if !cases[0].kind.semantics().pools.intersects(Pools::COPPER) {
         return None;
     }
-    let layers = design
+    let layers: Vec<_> = design
         .copper_layers
         .iter()
-        .filter(|layer| {
-            applicable
-                .iter()
-                .all(|case| !case.conditions.applies_to_layer(layer))
-        })
-        .map(|layer| {
-            let position = match layer.position {
-                super::pdk::LayerPosition::Outer => "outer",
-                super::pdk::LayerPosition::Inner => "inner",
-            };
-            match layer.copper_weight_oz {
-                Some(weight) => format!("'{}' ({position}, {weight:.2} oz)", layer.layer.name),
-                None => format!("'{}' ({position})", layer.layer.name),
+        .filter(|l| applicable.iter().all(|c| !c.conditions.applies_to_layer(l)))
+        .map(|l| {
+            let pos = super::rules::position_label(l.position);
+            match l.copper_weight_oz {
+                Some(w) => format!("'{}' ({pos}, {w:.2} oz)", l.layer.name),
+                None => format!("'{}' ({pos})", l.layer.name),
             }
         })
-        .collect::<Vec<_>>();
+        .collect();
     (!layers.is_empty())
         .then(|| format!("no case applies to copper layer(s) {}", layers.join(", ")))
 }
 
-/// Why a design holds nothing for a rule kind to measure, whatever case
-/// conditions select among its layers.
 fn missing_subjects(kind: RuleKind, design: &Design) -> Option<String> {
+    use RuleKind as K;
     let what = match kind {
-        RuleKind::AssemblyDiagnostic(_) => design
+        K::AssemblyDiagnostic(_) => design
             .components
             .is_empty()
-            .then(|| "assembly components".to_owned()),
-        // The stackup and the board's properties are the layout's: its root
-        // Step's design measures them.
-        RuleKind::CopperLayerCount
-        | RuleKind::CopperWeight(_)
-        | RuleKind::BoardThickness
-        | RuleKind::DielectricGaps
-        | RuleKind::SurfaceFinish
-        | RuleKind::SoldermaskColor
-        | RuleKind::BoardSize
-        | RuleKind::BoardOutline => {
-            (design.placements[0] != LayoutOccurrenceId::Root).then(|| "stackup".to_owned())
+            .then(|| "assembly components".into()),
+        K::CopperLayerCount
+        | K::CopperLayerParity
+        | K::CopperWeight(_)
+        | K::BoardThickness
+        | K::DielectricGaps
+        | K::SurfaceFinish
+        | K::SoldermaskColor
+        | K::BoardSize
+        | K::BoardOutline => {
+            (design.placements[0] != LayoutOccurrenceId::Root).then(|| "stackup".into())
         }
-        RuleKind::BoardArrayPairClearance if design.scope != ArtworkScope::ArrayFlattened => {
-            return Some("board-array spacing requires --layout-target board-array".to_owned());
+        K::BoardArrayPairClearance if design.scope != ArtworkScope::ArrayFlattened => {
+            return Some("board-array spacing requires --layout-target board-array".into());
         }
-        RuleKind::BoardArrayPairClearance => (design.board_arrays.len() < 2)
-            .then(|| "two or more direct board-array instances".to_owned()),
-        RuleKind::HoleDiameter(class)
-        | RuleKind::HoleAspectRatio(class)
-        | RuleKind::AnnularRing(class)
-        | RuleKind::HoleToCopperClearance(class)
-        | RuleKind::HoleToBoardEdgeClearance(class) => design
+        K::BoardArrayPairClearance => (design.board_arrays.len() < 2)
+            .then(|| "two or more direct board-array instances".into()),
+        K::HoleDiameter(c)
+        | K::HoleAspectRatio(c)
+        | K::AnnularRing(c)
+        | K::HoleToBoardEdgeClearance(c) => design
             .holes
             .iter()
-            .all(|hole| hole.class != class)
-            .then(|| format!("{} holes", class.label())),
-        RuleKind::HolePairClearance(first, second) => {
-            (!has_hole_pair(design, first, second)).then(|| {
-                format!(
-                    "an eligible {}-to-{} hole pair",
-                    first.label(),
-                    second.label()
-                )
-            })
-        }
-        RuleKind::PlatedSlotEnclosure => design
+            .all(|h| h.class != c)
+            .then(|| format!("{} holes", c.label())),
+        K::HoleToCopperClearance(c) => design
+            .holes
+            .iter()
+            .all(|h| h.class.against_neighbours() != c)
+            .then(|| format!("{} holes", c.label())),
+        K::HolePairClearance(a, b) => (!has_hole_pair(design, a, b))
+            .then(|| format!("an eligible {}-to-{} hole pair", a.label(), b.label())),
+        K::PlatedSlotEnclosure => design
             .slots
             .iter()
-            .all(|slot| !slot_matches(slot.plating, SlotPlating::Plated))
-            .then(|| "plated routed slots".to_owned()),
-        RuleKind::SlotWidth(plating)
-        | RuleKind::SlotToCopperClearance(plating)
-        | RuleKind::SlotToBoardEdgeClearance(plating) => design
+            .all(|s| !slot_matches(s.plating, SlotPlating::Plated))
+            .then(|| "plated routed slots".into()),
+        K::SlotWidth(p) | K::SlotToCopperClearance(p) | K::SlotToBoardEdgeClearance(p) => design
             .slots
             .iter()
-            .all(|slot| !slot_matches(slot.plating, plating))
-            .then(|| format!("{} routed slots", slot_label(plating))),
-        RuleKind::LineworkToCopperClearance(Linework::VScore) => (design.scores.is_empty()
+            .all(|s| !slot_matches(s.plating, p))
+            .then(|| format!("{} routed slots", slot_label(p))),
+        K::LineworkToCopperClearance(Linework::VScore) => (design.scores.is_empty()
             && design.inherited_scores.is_empty())
-        .then(|| "V-score centerlines".to_owned()),
-        RuleKind::LineworkToCopperClearance(Linework::BoardEdge) => design
+        .then(|| "V-score centerlines".into()),
+        K::LineworkToCopperClearance(Linework::BoardEdge) => design
             .board_outlines
             .iter()
-            .all(|outline| !outline.is_board())
-            .then(|| "board profile outlines".to_owned()),
-        RuleKind::CopperFeatureWidth | RuleKind::CopperClearance | RuleKind::SoldermaskWeb => None,
+            .all(|o| !o.is_board())
+            .then(|| "board profile outlines".into()),
+        K::DrillSpans => design
+            .partial_spans
+            .is_empty()
+            .then(|| "blind or buried holes or slots".into()),
+        K::CopperFeatureWidth(_) | K::CopperClearance(_) | K::SoldermaskWeb => None,
     };
-    what.map(|what| format!("no {what} in the selected layout target"))
+    what.map(|w| format!("no {w} in the selected layout target"))
 }
 
-/// A rule measuring on the copper layers a drill spans cannot be certified
-/// for a drill whose declared span does not resolve in the physical stackup:
-/// which layers it meets would be a guess.
 fn unresolved_span(rule: &Rule, design: &Design) -> Option<String> {
-    let unresolved = |span: &DrillSpan| span.interpretation == "assumed_whole_stack";
-    let applies = |span: &DrillSpan| {
-        design
-            .copper_layers
-            .iter()
-            .enumerate()
-            .any(|(index, layer)| {
-                span.contains_copper(index) && rule.conditions.applies_to_layer(layer)
-            })
+    let unresolved = |span: &DrillSpan| {
+        span.interpretation == "assumed_whole_stack"
+            && design
+                .copper_layers
+                .iter()
+                .enumerate()
+                .any(|(i, l)| span.contains_copper(i) && rule.conditions.applies_to_layer(l))
     };
     match rule.kind {
         RuleKind::HoleToCopperClearance(class) => design
             .holes
             .iter()
-            .find(|hole| {
-                hole.class == class
-                    && hole.branch.is_none()
-                    && unresolved(&hole.drill_span)
-                    && applies(&hole.drill_span)
+            .find(|h| {
+                h.class.against_neighbours() == class
+                    && h.branch.is_none()
+                    && unresolved(&h.drill_span)
             })
-            .map(|hole| {
+            .map(|h| {
                 format!(
                     "{} hole on layer '{}' at ({:.6}, {:.6}) has no resolvable drill span",
-                    hole.class.label(),
-                    hole.layer.name,
-                    hole.center.x,
-                    hole.center.y
+                    h.class.label(),
+                    h.layer.name,
+                    h.center.x,
+                    h.center.y
                 )
             }),
-        RuleKind::SlotToCopperClearance(_) | RuleKind::PlatedSlotEnclosure => design
-            .slots
-            .iter()
-            .find(|slot| {
-                let selected = match rule.kind {
-                    RuleKind::SlotToCopperClearance(plating) => slot_matches(slot.plating, plating),
-                    _ => slot_matches(slot.plating, SlotPlating::Plated),
-                };
-                selected
-                    && slot.branch.is_none()
-                    && unresolved(&slot.drill_span)
-                    && applies(&slot.drill_span)
-            })
-            .map(|slot| {
-                format!(
-                    "routed slot on layer '{}' has no resolvable drill span",
-                    slot.layer.name
-                )
-            }),
+        RuleKind::SlotToCopperClearance(_) | RuleKind::PlatedSlotEnclosure => {
+            let expected = match rule.kind {
+                RuleKind::SlotToCopperClearance(p) => p,
+                _ => SlotPlating::Plated,
+            };
+            design
+                .slots
+                .iter()
+                .find(|s| {
+                    slot_matches(s.plating, expected)
+                        && s.branch.is_none()
+                        && unresolved(&s.drill_span)
+                })
+                .map(|s| {
+                    format!(
+                        "routed slot on layer '{}' has no resolvable drill span",
+                        s.layer.name
+                    )
+                })
+        }
         _ => None,
     }
 }
 
-fn evaluate(rule: &Rule, design: &Design) -> anyhow::Result<RuleEvaluation> {
-    let limit = || rule.limit.length().millimeters();
+fn evaluate(rule: &Rule, rules: &[Rule], design: &Design) -> anyhow::Result<RuleEvaluation> {
+    use RuleKind as K;
+    let lim = || rule.limit.length().millimeters();
+    let c = &rule.conditions;
     Ok(match rule.kind {
-        RuleKind::AssemblyDiagnostic(diagnostic) => {
-            RuleEvaluation::Assembly(assembly::evaluate(diagnostic, design))
+        K::AssemblyDiagnostic(d) => {
+            RuleEvaluation::Direct(board_property::assembly(rule, d, design))
         }
-        RuleKind::CopperLayerCount => RuleEvaluation::Count(layer_count::evaluate(design)),
-        RuleKind::HoleDiameter(class) => hole_diameter::evaluate(limit(), class, design).into(),
-        RuleKind::HoleAspectRatio(class) => {
-            RuleEvaluation::Ratio(hole_aspect_ratio::evaluate(class, &rule.conditions, design))
+        K::HoleDiameter(cls) => {
+            let (limit_mm, holes) = (lim(), holes_of_class(design, cls));
+            let measured = holes
+                .iter()
+                .map(|(_, h)| {
+                    let r = Point::new(h.diameter_mm / 2.0, 0.0);
+                    let d = Distance::exact(h.diameter_mm, h.center - r, h.center + r);
+                    let sb = BBox::from_point(h.center).expand(h.diameter_mm.max(limit_mm) / 2.0);
+                    let ev = vec![
+                        Evidence::circle("drilled_hole", h.center, h.diameter_mm),
+                        Evidence::circle("required_hole_diameter", h.center, limit_mm),
+                    ];
+                    Measured {
+                        distance: d,
+                        bbox: h.bbox,
+                        layers: vec![h.layer.clone()],
+                        subjects: vec![hole_subject(design, h, "offender")],
+                        sites: vec![MeasuredSite::new(
+                            d,
+                            sb,
+                            vec![h.layer.clone()],
+                            ev,
+                            MeasurementKind::Diameter,
+                        )],
+                    }
+                })
+                .collect();
+            Evaluation {
+                checked: holes.len(),
+                measured,
+            }
+            .into()
         }
-        RuleKind::SlotWidth(plating) => slot_width::evaluate(limit(), plating, design)?.into(),
-        RuleKind::HolePairClearance(first, second) => {
-            hole_pair_clearance::evaluate(limit(), first, second, design)?.into()
+        K::HoleAspectRatio(cls) => RuleEvaluation::Direct(hole_aspect_ratio(rule, cls, design)),
+        K::SlotWidth(p) => thin_regions::slot_width(lim(), p, design)?.into(),
+        K::HolePairClearance(a, b) => hole_pair_clearance::evaluate(lim(), a, b, design)?.into(),
+        K::HoleToBoardEdgeClearance(cls) => {
+            drilled_board_edge_clearance::evaluate_holes(lim(), cls, design)?.into()
         }
-        RuleKind::HoleToBoardEdgeClearance(class) => {
-            drilled_board_edge_clearance::evaluate_holes(limit(), class, design)?.into()
+        K::SlotToBoardEdgeClearance(p) => {
+            drilled_board_edge_clearance::evaluate_slots(lim(), p, design)?.into()
         }
-        RuleKind::SlotToBoardEdgeClearance(plating) => {
-            drilled_board_edge_clearance::evaluate_slots(limit(), plating, design)?.into()
+        K::AnnularRing(cls) => {
+            let req = required_tier(&rule.id)
+                .filter(|id| required_tier(id).is_none())
+                .and_then(|id| {
+                    rules.iter().find(|r| {
+                        r.id == id
+                            && r.kind == rule.kind
+                            && r.conditions == *c
+                            && r.limit.length().millimeters() <= lim()
+                            && unevaluated(r, design).is_none()
+                    })
+                })
+                .map(|r| r.limit.length().millimeters());
+            annular_ring::evaluate(lim(), req, cls, c, design)?.into()
         }
-        RuleKind::AnnularRing(class) => {
-            annular_ring::evaluate(limit(), class, &rule.conditions, design)?.into()
+        K::PlatedSlotEnclosure => annular_ring::plated_slot_enclosure(lim(), c, design)?.into(),
+        K::HoleToCopperClearance(cls) => {
+            hole_clearance::evaluate_holes(lim(), cls, c, design)?.into()
         }
-        RuleKind::PlatedSlotEnclosure => {
-            plated_slot_enclosure::evaluate(limit(), &rule.conditions, design)?.into()
+        K::SlotToCopperClearance(p) => hole_clearance::evaluate_slots(lim(), p, c, design)?.into(),
+        K::LineworkToCopperClearance(lw) => {
+            RuleEvaluation::Distance(linework_clearance::evaluate(lim(), lw, c, design)?)
         }
-        RuleKind::HoleToCopperClearance(class) => {
-            hole_clearance::evaluate(limit(), class, &rule.conditions, design)?.into()
+        K::BoardArrayPairClearance => {
+            linework_clearance::board_array_spacing(lim(), design)?.into()
         }
-        RuleKind::SlotToCopperClearance(plating) => {
-            slot_clearance::evaluate(limit(), plating, &rule.conditions, design)?.into()
+        K::CopperFeatureWidth(cu) => {
+            thin_regions::copper_feature_width(lim(), cu, c, design)?.into()
         }
-        RuleKind::LineworkToCopperClearance(linework) => RuleEvaluation::Distance(
-            linework_clearance::evaluate(limit(), linework, &rule.conditions, design)?,
-        ),
-        RuleKind::BoardArrayPairClearance => board_array_spacing::evaluate(limit(), design)?.into(),
-        RuleKind::CopperFeatureWidth => {
-            thin_regions::copper_feature_width(limit(), &rule.conditions, design)?.into()
-        }
-        RuleKind::CopperClearance => {
-            copper_clearance::evaluate(limit(), &rule.conditions, design)?.into()
-        }
-        RuleKind::SoldermaskWeb => thin_regions::soldermask_web(limit(), design)?.into(),
-        RuleKind::CopperWeight(_)
-        | RuleKind::BoardThickness
-        | RuleKind::DielectricGaps
-        | RuleKind::SurfaceFinish
-        | RuleKind::SoldermaskColor
-        | RuleKind::BoardSize => RuleEvaluation::Property(board_property::evaluate(rule, design)),
-        RuleKind::BoardOutline => RuleEvaluation::Property(Ok(board_property::outline(design))),
+        K::CopperClearance(cu) => copper_clearance::evaluate(lim(), cu, c, design)?.into(),
+        K::SoldermaskWeb => thin_regions::soldermask_web(lim(), design)?.into(),
+        K::BoardOutline => RuleEvaluation::Direct(board_property::outline(rule, design)),
+        K::CopperLayerCount
+        | K::CopperLayerParity
+        | K::CopperWeight(_)
+        | K::BoardThickness
+        | K::DielectricGaps
+        | K::SurfaceFinish
+        | K::SoldermaskColor
+        | K::BoardSize
+        | K::DrillSpans => RuleEvaluation::Direct(board_property::evaluate(rule, design)),
     })
+}
+
+fn hole_aspect_ratio(rule: &Rule, class: HoleClass, design: &Design) -> DirectEvaluation {
+    debug_assert_eq!(rule.comparison, Comparison::Maximum);
+    let holes = holes_of_class(design, class);
+    let stackup = design
+        .stackup
+        .as_ref()
+        .expect("hole aspect-ratio rules request stackup");
+    let (max, qlabel) = (rule.limit.ratio(), rule.kind.semantics().quantity_label);
+    let mut ev = DirectEvaluation {
+        checked: holes.len() * design.placements.len(),
+        ..DirectEvaluation::default()
+    };
+    let fail = |hole: &Hole, reason: String, assumptions| DirectEvaluation {
+        assumptions,
+        unjudged: Some((
+            RuleStatus::Incomplete,
+            format!(
+                "incomplete physical thickness data for {} hole at ({:.6}, {:.6}): {reason}",
+                class.label(),
+                hole.center.x,
+                hole.center.y
+            ),
+        )),
+        ..DirectEvaluation::default()
+    };
+    for &(_, hole) in &holes {
+        let (th, src) = match stackup.span_thickness(&hole.drill_span) {
+            Ok(t) => t,
+            Err(r) if hole.drill_span.interpretation == "declared_through_board" => {
+                let Some(def) = rule.conditions.assumed_board_thickness.as_ref() else {
+                    return fail(hole, r, ev.assumptions);
+                };
+                if ev.assumptions.is_empty() {
+                    ev.assumptions.push(format!(
+                        "IPC-2581 through-hole thickness is incomplete ({r}); used selected profile defaults.board_thickness = '{}'.",
+                        def.original()
+                    ));
+                }
+                (def.millimeters(), "profile_default_board_thickness")
+            }
+            Err(r) => return fail(hole, r, ev.assumptions),
+        };
+        let ratio = th / hole.diameter_mm;
+        if !(ratio.is_finite() && ratio > 0.0) {
+            return fail(
+                hole,
+                "computed ratio is not positive and finite".into(),
+                ev.assumptions,
+            );
+        }
+        if !exceeds(th, hole.diameter_mm, max) {
+            continue;
+        }
+        let meas = Measurement::maximum_ratio(ratio, max, th, hole.diameter_mm, src);
+        let (layers, subjects) = (
+            vec![hole.layer.clone()],
+            vec![hole_subject(design, hole, "offender")],
+        );
+        let site = Site {
+            id: String::new(),
+            measurement: meas.clone(),
+            measurement_kind: MeasurementKind::AspectRatio,
+            uncertainty_mm: 0.0,
+            witnesses: Vec::new(),
+            bounding_box: hole.bbox.into(),
+            layers: layers.clone(),
+            subjects: subjects.clone(),
+            evidence: vec![Evidence::circle(
+                "drilled_hole",
+                hole.center,
+                hole.diameter_mm,
+            )],
+            note: Some(format!(
+                "Aspect ratio uses {th:.6} mm drilled-span thickness from {src} and {:.6} mm finished circular hole diameter.",
+                hole.diameter_mm
+            )),
+        };
+        let mut f = make_finding(
+            rule,
+            0,
+            format!(
+                "{qlabel} is {ratio:.6} ({th:.6} mm drilled span / {:.6} mm finished diameter); the PDK permits at most {max:.6}; thickness source is {src}",
+                hole.diameter_mm
+            ),
+            meas,
+        );
+        f.location = Location {
+            point: Some(hole.center.into()),
+            bounding_box: Some(hole.bbox.into()),
+        };
+        f.layers = layers;
+        f.subjects = subjects;
+        f.sites = vec![site];
+        ev.findings.push((None, f));
+    }
+    ev
 }
 
 pub(super) fn slot_matches(
     actual: pcb_ir::dialects::ipc::PlatingKind,
     expected: SlotPlating,
 ) -> bool {
+    use pcb_ir::dialects::ipc::PlatingKind;
     matches!(
         (actual, expected),
-        (
-            pcb_ir::dialects::ipc::PlatingKind::Plated,
-            SlotPlating::Plated
-        ) | (
-            pcb_ir::dialects::ipc::PlatingKind::NonPlated,
-            SlotPlating::Nonplated
-        )
+        (PlatingKind::Plated, SlotPlating::Plated)
+            | (PlatingKind::NonPlated, SlotPlating::Nonplated)
     )
 }
 
 fn has_hole_pair(design: &Design, first: HoleClass, second: HoleClass) -> bool {
-    if first == second {
+    let count = |cls| {
         design
             .holes
             .iter()
-            .filter(|hole| hole.class == first)
+            .filter(|h| h.class.against_neighbours() == cls)
             .take(2)
             .count()
-            == 2
+    };
+    if first == second {
+        count(first) == 2
     } else {
-        design.holes.iter().any(|hole| hole.class == first)
-            && design.holes.iter().any(|hole| hole.class == second)
+        count(first) > 0 && count(second) > 0
     }
 }
 
-/// Render one violating measurement as a finding. Titles, message shape,
-/// and witness roles come from the rule kind; the location is the measured
-/// distance itself.
-fn finding(rule: &Rule, measured: Measured) -> Finding {
+fn distance_finding(rule: &Rule, frame: u32, measured: Measured) -> Finding {
     let limit = rule.limit.length().millimeters();
     let semantics = rule.kind.semantics();
     let [first_role, second_role] = semantics
@@ -762,168 +765,76 @@ fn finding(rule: &Rule, measured: Measured) -> Finding {
     let sites = measured
         .sites
         .into_iter()
-        .filter(|site| violates(&site.distance, limit))
-        .map(|site| Site {
+        .filter(|s| violates(&s.distance, limit))
+        .map(|s| Site {
             id: String::new(),
-            measurement: Measurement::minimum_distance(site.distance.mm, limit),
-            measurement_kind: site.measurement_kind,
-            uncertainty_mm: site.distance.uncertainty_mm,
+            measurement: Measurement::minimum_distance(s.distance.mm, limit),
+            measurement_kind: s.measurement_kind,
+            uncertainty_mm: s.distance.uncertainty_mm,
             witnesses: vec![
-                Witness::new(first_role, site.distance.first),
-                Witness::new(second_role, site.distance.second),
+                Witness::new(first_role, s.distance.first),
+                Witness::new(second_role, s.distance.second),
             ],
-            bounding_box: site.bbox.into(),
-            layers: site.layers,
-            subjects: if site.subjects.is_empty() {
+            bounding_box: s.bbox.into(),
+            layers: s.layers,
+            subjects: if s.subjects.is_empty() {
                 measured.subjects.clone()
             } else {
-                site.subjects
+                s.subjects
             },
-            evidence: site.evidence,
-            note: site.note,
+            evidence: s.evidence,
+            note: s.note,
         })
         .collect();
-    let layer_names = measured
-        .layers
-        .iter()
-        .map(|layer| layer.name.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let on_layers = measured
-        .layers
-        .first()
-        .map(|_| format!(" on {layer_names}"))
-        .unwrap_or_default();
-    Finding {
-        id: String::new(),
-        rule_id: rule.id.clone(),
-        severity: rule.severity,
-        message: format!(
+    let on_layers = if measured.layers.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " on {}",
+            measured
+                .layers
+                .iter()
+                .map(|l| l.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    let mut f = make_finding(
+        rule,
+        frame,
+        format!(
             "{} is {:.6} mm{on_layers}; the PDK requires at least {limit:.6} mm",
             semantics.quantity_label, distance.mm
         ),
-        measurement: Measurement::minimum_distance(distance.mm, limit),
-        location: Location {
-            point: Some(distance.midpoint().into()),
-            bounding_box: Some(measured.bbox.into()),
-        },
-        layers: measured.layers,
-        subjects: measured.subjects,
-        sites,
-        frame: 0,
-    }
-}
-
-fn assembly_finding(rule: &Rule, issue: assembly::Issue) -> Finding {
-    Finding {
-        id: String::new(),
-        rule_id: rule.id.clone(),
-        severity: rule.severity,
-        message: issue.message,
-        measurement: Measurement::maximum_count(1, 0),
-        location: Location::default(),
-        layers: Vec::new(),
-        subjects: vec![issue.subject],
-        sites: Vec::new(),
-        frame: 0,
-    }
-}
-
-fn count_finding(rule: &Rule, measured: CountEvaluation, limit: u32) -> Finding {
-    let (requirement, measurement) = match rule.comparison {
-        Comparison::Minimum => (
-            format!("requires at least {limit}"),
-            Measurement::minimum_count(measured.actual, limit),
-        ),
-        Comparison::Maximum => (
-            format!("permits at most {limit}"),
-            Measurement::maximum_count(measured.actual, limit),
-        ),
-    };
-    Finding {
-        id: String::new(),
-        rule_id: rule.id.clone(),
-        severity: rule.severity,
-        message: format!(
-            "copper layer count is {}; the PDK {requirement}",
-            measured.actual
-        ),
-        measurement,
-        location: Location::default(),
-        layers: measured.layers,
-        subjects: measured.subjects,
-        sites: Vec::new(),
-        frame: 0,
-    }
-}
-
-fn ratio_finding(rule: &Rule, measured: RatioMeasured, maximum: f64) -> Finding {
-    let semantics = rule.kind.semantics();
-    let measurement = Measurement::maximum_ratio(
-        measured.actual_ratio,
-        maximum,
-        measured.drilled_span_thickness_mm,
-        measured.finished_hole_diameter_mm,
-        measured.thickness_source,
+        Measurement::minimum_distance(distance.mm, limit),
     );
-    let site = Site {
-        id: String::new(),
-        measurement: measurement.clone(),
-        measurement_kind: MeasurementKind::AspectRatio,
-        uncertainty_mm: 0.0,
-        witnesses: Vec::new(),
-        bounding_box: measured.bbox.into(),
-        layers: measured.layers.clone(),
-        subjects: measured.subjects.clone(),
-        evidence: measured.evidence,
-        note: Some(measured.note),
+    f.location = Location {
+        point: Some(distance.midpoint().into()),
+        bounding_box: Some(measured.bbox.into()),
     };
-    Finding {
-        id: String::new(),
-        rule_id: rule.id.clone(),
-        severity: rule.severity,
-        message: format!(
-            "{} is {:.6} ({:.6} mm drilled span / {:.6} mm finished diameter); the PDK permits at most {maximum:.6}; thickness source is {}",
-            semantics.quantity_label,
-            measured.actual_ratio,
-            measured.drilled_span_thickness_mm,
-            measured.finished_hole_diameter_mm,
-            measured.thickness_source,
-        ),
-        measurement,
-        location: Location {
-            point: Some(measured.center.into()),
-            bounding_box: Some(measured.bbox.into()),
-        },
-        layers: measured.layers,
-        subjects: measured.subjects,
-        sites: vec![site],
-        frame: 0,
-    }
+    f.layers = measured.layers;
+    f.subjects = measured.subjects;
+    f.sites = sites;
+    f
 }
 
 /// `conductor`'s copper without those of `lands` that belong to it, or
 /// `None` when none does. A land is cut from its own conductor only, so
 /// another owner's copper under it is still measured.
+/// When `window` is supplied, only queries confined to it are valid.
 pub(super) fn without_own_lands<'a>(
     conductor: &CopperConductor,
     lands: impl IntoIterator<Item = &'a Land>,
     resolution: Resolution,
+    window: Option<BBox>,
 ) -> anyhow::Result<Option<ContourSet>> {
     let mut own = lands
         .into_iter()
-        .filter(|land| match conductor.id {
-            ConductorId::Net {
-                step,
-                instance: None,
-                net,
-                object: None,
-            } => step == land.step && land.net == Some(net),
-            ConductorId::Isolated {
-                instance: None,
-                occurrence,
-                ..
-            } => occurrence == land.id.0,
+        .filter(|land| match (conductor.id.instance, conductor.id.kind) {
+            (None, ConductorKind::Net(net, None)) => {
+                conductor.id.step == land.step && land.net == Some(net)
+            }
+            (None, ConductorKind::Isolated(occ)) => occ == land.id.0,
             _ => false,
         })
         .filter_map(|land| land.image.as_ref())
@@ -932,95 +843,126 @@ pub(super) fn without_own_lands<'a>(
         return Ok(None);
     }
     let mut composer = PaintComposer::new(resolution);
-    composer.push(Polarity::Dark, conductor.image.clone());
+    let dark = match window {
+        Some(window) => conductor
+            .image
+            .clip_to_bbox(window.expand(0.01), conductor.boundary()),
+        None => conductor.image.clone(),
+    };
+    composer.push(Polarity::Dark, dark);
     for land in own {
         composer.push(Polarity::Clear, land.clone());
     }
     Ok(Some(composer.finish()?))
 }
 
-/// The copper a plated drilled feature owns, for holes and slots alike.
-///
-/// A canonical land link can mean unique overlap rather than identity, and
-/// proximity never implies ownership: a linked land is the feature's own only
-/// with the same stated padstack and no contradicting net. The feature then
-/// owns, within its Step occurrence, its net and the nets of those lands on
-/// any layer, and the netless pads that are those lands.
-pub(super) struct Ownership {
-    step: Option<Symbol>,
-    instance: Option<u32>,
-    nets: Vec<Symbol>,
-    lands: Vec<pcb_ir::import::physical::LandId>,
+#[derive(Clone, Copy)]
+pub(super) enum Drilled<'a> {
+    Disk { center: Point, radius_mm: f64 },
+    Outline(&'a ContourSet),
 }
 
-impl Ownership {
+impl Drilled<'_> {
+    fn within(self, copper: &ContourSet) -> anyhow::Result<bool> {
+        Ok(match self {
+            Self::Disk { center, radius_mm } => {
+                copper.contains_point(center)
+                    && copper
+                        .prepare_query()
+                        .nearest_within(center, radius_mm)
+                        .is_none()
+            }
+            Self::Outline(outline) => {
+                copper.bbox.intersects(outline.bbox) && outline.difference(copper)?.is_empty()
+            }
+        })
+    }
+}
+
+impl<'a> Ownership<'a> {
     pub(super) fn of(
         design: &Design,
-        net: Option<Symbol>,
-        padstack: Option<Symbol>,
-        step: Option<Symbol>,
-        instance: Option<u32>,
+        meta: &DrillMeta,
         links: &[super::design::HoleLand],
-    ) -> Self {
-        let lands = links
-            .iter()
-            .map(|link| {
-                &design.copper_layers[link.copper_index as usize].lands[link.land_index as usize]
-            })
-            .filter(|land| padstack == Some(land.padstack))
-            .filter(|land| net.zip(land.net).is_none_or(|(own, land)| own == land))
-            .collect::<Vec<_>>();
-        Self {
-            step,
-            instance,
-            nets: net
-                .into_iter()
-                .chain(lands.iter().filter_map(|land| land.net))
-                .collect(),
-            lands: lands.iter().map(|land| land.id).collect(),
+        drilled: Drilled<'a>,
+    ) -> anyhow::Result<Self> {
+        let mut lands = Vec::new();
+        for pad in links.chunk_by(|a, b| a.0 == b.0) {
+            let pad = pad
+                .iter()
+                .map(|&(ci, li)| &design.copper_layers[ci as usize].lands[li as usize]);
+            let own = match meta.padstack {
+                Some(ps) => pad.filter(|l| l.padstack == ps).collect(),
+                None => {
+                    let mut nets = pad.clone().filter_map(|l| l.net);
+                    let one_net = nets.next().is_none_or(|n| nets.all(|o| o == n));
+                    let imgs: Vec<_> = pad.clone().filter_map(|l| l.image.as_ref()).collect();
+                    let held = one_net
+                        && match imgs.as_slice() {
+                            [img] => drilled.within(img)?,
+                            imgs => drilled.within(&ContourSet::union_all(
+                                design.resolution,
+                                imgs.iter().copied().cloned(),
+                            )?)?,
+                        };
+                    if held { pad.collect() } else { Vec::new() }
+                }
+            };
+            lands.extend(
+                own.into_iter()
+                    .filter(|l| meta.net.zip(l.net).is_none_or(|(a, b)| a == b)),
+            );
         }
+        Ok(Self {
+            step: meta.step,
+            instance: meta.provenance.instance_index,
+            nets: meta
+                .net
+                .into_iter()
+                .chain(lands.iter().filter_map(|l| l.net))
+                .collect(),
+            lands: lands.iter().map(|l| l.id).collect(),
+            drilled,
+        })
     }
 
-    /// Whether a NetShort on `layer` lets `conductor` meet this feature's
-    /// copper at `point`. The tie is local: a tied graphic may meet a feature
-    /// whose own land is the pad it is tied to, and a tied pad may be entered
-    /// through its partner the feature owns. Elsewhere the tied nets meet
-    /// the feature like any others.
     fn tied(
         &self,
         ties: &copper_clearance::TiePermissions,
         layer: &super::design::CopperLayer,
-        conductor: super::design::ConductorId,
+        conductor: ConductorId,
         point: Point,
-    ) -> bool {
-        ties.graphic_pads(conductor).any(|pad| {
-            matches!(
-                pad,
-                super::design::ConductorId::Net { object: Some(object), .. }
-                    if self.lands.iter().any(|land| land.0 == object)
-            )
-        }) || ties.enters_pad(layer, conductor, |partner| self.owns(partner), point)
+    ) -> anyhow::Result<bool> {
+        for pad in ties.graphic_pads(conductor) {
+            let ConductorKind::Net(_, Some(object)) = pad.kind else {
+                continue;
+            };
+            if self.lands.iter().any(|l| l.0 == object) {
+                return Ok(true);
+            }
+            if self.owns(pad.electrical())
+                && let Some(c) = layer.conductors.iter().find(|c| c.id == pad)
+                && self.drilled.within(&c.image)?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(ties.enters_pad(layer, conductor, |partner| self.owns(partner), point))
     }
 
-    pub(super) fn owns(&self, conductor: super::design::ConductorId) -> bool {
-        use super::design::ConductorId;
-        match conductor {
-            ConductorId::Net {
-                step,
-                instance,
-                net,
-                ..
-            } => step == self.step && instance == self.instance && self.nets.contains(&net),
-            ConductorId::Isolated { occurrence, .. } => {
-                self.lands.iter().any(|land| land.0 == occurrence)
+    pub(super) fn owns(&self, conductor: ConductorId) -> bool {
+        match conductor.kind {
+            ConductorKind::Net(net, _) => {
+                conductor.step == self.step
+                    && conductor.instance == self.instance
+                    && self.nets.contains(&net)
             }
-            ConductorId::Auxiliary { .. } | ConductorId::Unattributed { .. } => false,
+            ConductorKind::Isolated(occ) => self.lands.iter().any(|l| l.0 == occ),
+            _ => false,
         }
     }
 }
 
-/// The copper layers a drilled span meets that a rule's conditions apply to,
-/// with their indices into the copper pool.
 fn spanned_layers<'a>(
     design: &'a Design<'a>,
     span: &'a DrillSpan,
@@ -1030,24 +972,18 @@ fn spanned_layers<'a>(
         .copper_layers
         .iter()
         .enumerate()
-        .filter(move |(index, copper)| {
-            span.contains_copper(*index) && conditions.applies_to_layer(copper)
-        })
+        .filter(move |(i, c)| span.contains_copper(*i) && conditions.applies_to_layer(c))
 }
 
-/// The Step's own holes of one plating class, with their indices into the
-/// hole pool: the subjects of every rule that measures a hole on its own.
 fn holes_of_class<'a>(design: &'a Design<'a>, class: HoleClass) -> Vec<(usize, &'a Hole)> {
     design
         .holes
         .iter()
         .enumerate()
-        .filter(|(_, hole)| hole.class == class && hole.branch.is_none())
+        .filter(|(_, h)| h.class == class && h.branch.is_none())
         .collect()
 }
 
-/// The Step's own slots of one plating class, with their indices into the
-/// slot pool.
 fn slots_of_plating<'a>(
     design: &'a Design<'a>,
     plating: SlotPlating,
@@ -1056,145 +992,90 @@ fn slots_of_plating<'a>(
         .slots
         .iter()
         .enumerate()
-        .filter(move |(_, slot)| slot_matches(slot.plating, plating) && slot.branch.is_none())
+        .filter(move |(_, s)| slot_matches(s.plating, plating) && s.branch.is_none())
 }
 
-/// The shared subject shape of every drilled feature (holes and slots).
-#[allow(clippy::too_many_arguments)]
 fn drilled_subject(
     design: &Design,
     role: &'static str,
     kind: &'static str,
-    net: Option<Symbol>,
-    padstack: Option<Symbol>,
-    step: Option<Symbol>,
-    layer: &LayerRef,
-    set_index: u32,
-    feature_index: u32,
+    m: &DrillMeta,
+    anchor: Point,
+    drill_span: Option<DrillSpan>,
 ) -> Subject {
     Subject {
         role,
         kind,
-        net: design.resolve(net),
-        padstack_ref: design.resolve(padstack),
+        net: design.resolve(m.net),
+        padstack_ref: design.resolve(m.padstack),
         source: Some(SourceLocator {
-            step: design.resolve(step),
-            layer: Some(layer.name.clone()),
-            set_index: Some(set_index),
-            feature_index: Some(feature_index),
+            step: design.resolve(m.step),
+            layer: Some(m.layer.name.clone()),
+            set_index: Some(m.source_set_index),
+            feature_index: Some(m.source_feature_index),
             instance_index: None,
         }),
+        provenance: Some(m.provenance.clone()),
+        anchor: Some(anchor.into()),
+        drill_span,
         ..Subject::default()
     }
 }
 
-fn hole_subject(design: &Design, hole: &Hole, role: &'static str) -> Subject {
-    let mut subject = drilled_subject(
+fn hole_subject(design: &Design, h: &Hole, role: &'static str) -> Subject {
+    drilled_subject(
         design,
         role,
-        hole.class.subject_kind(),
-        hole.net,
-        hole.padstack,
-        hole.step,
-        &hole.layer,
-        hole.source_set_index,
-        hole.source_feature_index,
-    );
-    subject.provenance = Some(hole.provenance.clone());
-    subject.anchor = Some(hole.center.into());
-    subject.drill_span = Some(hole.drill_span.clone());
-    subject
+        h.class.subject_kind(),
+        &h.meta,
+        h.center,
+        Some(h.drill_span.clone()),
+    )
 }
 
-fn slot_subject(design: &Design, slot: &Slot, role: &'static str) -> Subject {
-    let mut subject = drilled_subject(
+fn slot_subject(design: &Design, s: &Slot, role: &'static str) -> Subject {
+    drilled_subject(
         design,
         role,
         "routed_slot",
-        slot.net,
-        slot.padstack,
-        slot.step,
-        &slot.layer,
-        slot.source_set_index,
-        slot.source_feature_index,
-    );
-    subject.provenance = Some(slot.provenance.clone());
-    subject.anchor = Some(slot.bbox.center().into());
-    // Width and board-edge checks need not resolve the physical stackup.
-    // Do not present their declaration-order fallback as a physical span.
-    subject.drill_span = design.stackup.as_ref().map(|_| slot.drill_span.clone());
-    subject
-}
-
-/// What identifies a subject across equivalent exports: who it is, not how
-/// the file happened to name or number it. Generated IPC primitive names,
-/// padstack ids, and set/feature indices change between clean exports of the
-/// same board and are excluded. A drilled subject is further identified by
-/// where the source drills it, in whole micrometres.
-#[derive(serde::Serialize)]
-struct StableSubject<'a> {
-    role: &'static str,
-    kind: &'static str,
-    reference_designator: &'a Option<String>,
-    pin: &'a Option<String>,
-    net: &'a Option<String>,
-    source: Option<StableSource<'a>>,
-    drill_span: &'a Option<DrillSpan>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    anchor: Option<[i64; 2]>,
-}
-
-#[derive(serde::Serialize)]
-struct StableSource<'a> {
-    step: &'a Option<String>,
-    layer: &'a Option<String>,
-    instance_index: Option<u32>,
+        &s.meta,
+        s.bbox.center(),
+        design.stackup.as_ref().map(|_| s.drill_span.clone()),
+    )
 }
 
 impl<'a> From<&'a Subject> for StableSubject<'a> {
-    fn from(subject: &'a Subject) -> Self {
+    fn from(s: &'a Subject) -> Self {
         Self {
-            role: subject.role,
-            kind: subject.kind,
-            reference_designator: &subject.reference_designator,
-            pin: &subject.pin,
-            net: &subject.net,
-            source: subject.source.as_ref().map(|source| StableSource {
-                step: &source.step,
-                layer: &source.layer,
-                instance_index: source.instance_index,
+            role: s.role,
+            kind: s.kind,
+            reference_designator: &s.reference_designator,
+            pin: &s.pin,
+            net: &s.net,
+            source: s.source.as_ref().map(|src| StableSource {
+                step: &src.step,
+                layer: &src.layer,
+                instance_index: src.instance_index,
             }),
-            drill_span: &subject.drill_span,
-            anchor: subject.anchor.map(micrometres),
+            drill_span: &s.drill_span,
+            anchor: s.anchor.map(micrometres),
         }
     }
 }
 
-/// Identity coordinates are whole micrometres: far above the noise that
-/// equivalent geometry differs by, far below anything that tells two
-/// violations apart. Any grid has cell edges where noise still flips a
-/// coordinate; offsetting them a quarter micrometre keeps them off the
-/// half-micrometre lattice, where midpoints of gridded CAD coordinates fall.
-fn micrometres(point: ReportPoint) -> [i64; 2] {
-    [point.x, point.y].map(|millimetres| (millimetres * 1000.0 + 0.25).floor() as i64)
+fn micrometres(p: ReportPoint) -> [i64; 2] {
+    [p.x, p.y].map(|mm| (mm * 1000.0 + 0.25).floor() as i64)
 }
 
-/// The layers a finding spans, each named once.
 fn layers<'a>(layers: impl IntoIterator<Item = &'a LayerRef>) -> Vec<LayerRef> {
-    let mut layers = layers.into_iter().cloned().collect::<Vec<_>>();
-    layers.dedup_by(|left, right| left.name == right.name);
-    layers
+    let mut out: Vec<_> = layers.into_iter().cloned().collect();
+    out.dedup_by(|l, r| l.name == r.name);
+    out
 }
 
-/// What a finding is about, under a rule: its stable subjects, its layers,
-/// and, unless a drilled subject places it, where it is in whole micrometres.
 fn identity(rule_id: &str, finding: &Finding) -> Vec<u8> {
-    let subjects = finding
-        .subjects
-        .iter()
-        .map(StableSubject::from)
-        .collect::<Vec<_>>();
-    let placed_by_subject = subjects.iter().any(|subject| subject.anchor.is_some());
+    let subjects: Vec<_> = finding.subjects.iter().map(StableSubject::from).collect();
+    let anchored = subjects.iter().any(|s| s.anchor.is_some());
     serde_json::to_vec(&(
         rule_id,
         &subjects,
@@ -1202,93 +1083,67 @@ fn identity(rule_id: &str, finding: &Finding) -> Vec<u8> {
         finding
             .location
             .point
-            .filter(|_| !placed_by_subject)
+            .filter(|_| !anchored)
             .map(micrometres),
     ))
     .expect("finding identity serializes")
 }
 
-/// A preferred tier measures what its required tier does against a stricter
-/// limit, so what fails both is reported once: as the required tier's error.
 fn drop_preferred_repeats(findings: &mut Vec<Finding>) {
-    let errors = findings
+    let required: HashSet<_> = findings
         .iter()
-        .filter(|finding| finding.severity == Severity::Error)
-        .map(|finding| (finding.frame, identity(&finding.rule_id, finding)))
-        .collect::<HashSet<_>>();
-    findings.retain(|finding| {
-        finding.severity == Severity::Error
-            || required_tier(&finding.rule_id).is_none_or(|required| {
-                !errors.contains(&(finding.frame, identity(required, finding)))
-            })
+        .filter(|f| required_tier(&f.rule_id).is_none())
+        .map(|f| (f.frame, identity(&f.rule_id, f)))
+        .collect();
+    findings.retain(|f| {
+        required_tier(&f.rule_id)
+            .is_none_or(|tier| !required.contains(&(f.frame, identity(tier, f))))
     });
 }
 
-/// Sort findings into rule/location order and give each an id hashed from
-/// what it is about: its rule, its stable subjects, its layers, and where it
-/// is, in whole micrometres. A drilled subject carries its own source
-/// location; only a finding without one is placed by its measured point,
-/// which depends on which of several equally near boundaries was the witness.
-/// No raw float, no evidence geometry and no measured value enters an id, so
-/// noise-level changes do not re-key findings.
-fn assign_ids(findings: &mut [Finding]) {
-    findings.sort_by(|left, right| {
-        left.rule_id
-            .cmp(&right.rule_id)
-            .then_with(|| left.frame.cmp(&right.frame))
-            .then_with(|| compare_locations(&left.location, &right.location))
-    });
-    let short = |fingerprint: &[u8]| hex::encode(&Sha256::digest(fingerprint)[..6]);
-    let mut seen: HashMap<String, u32> = HashMap::new();
-    for finding in findings.iter_mut() {
-        let digest = short(&identity(&finding.rule_id, finding));
-        let repeat = seen
-            .entry(digest.clone())
-            .and_modify(|n| *n += 1)
-            .or_insert(1);
-        finding.id = if *repeat == 1 {
-            format!("dfm-{digest}")
-        } else {
-            format!("dfm-{digest}-{repeat}")
-        };
-
-        let mut sites_seen: HashMap<String, usize> = HashMap::new();
-        for site in &mut finding.sites {
-            let bounds = site.bounding_box;
-            let digest = short(
-                &serde_json::to_vec(&(
-                    &site.layers,
-                    &site.measurement_kind,
-                    site.subjects
-                        .iter()
-                        .map(StableSubject::from)
-                        .collect::<Vec<_>>(),
-                    [micrometres(bounds.min), micrometres(bounds.max)],
-                ))
-                .expect("site identity serializes"),
-            );
-            let ordinal = sites_seen
-                .entry(digest.clone())
-                .and_modify(|n| *n += 1)
-                .or_insert(1);
-            site.id = if *ordinal == 1 {
-                digest
-            } else {
-                format!("{digest}-{ordinal}")
-            };
-        }
+fn unique_id(seen: &mut HashMap<String, usize>, prefix: &str, bytes: &[u8]) -> String {
+    let digest = hex::encode(&Sha256::digest(bytes)[..6]);
+    let n = *seen
+        .entry(digest.clone())
+        .and_modify(|n| *n += 1)
+        .or_insert(1);
+    if n == 1 {
+        format!("{prefix}{digest}")
+    } else {
+        format!("{prefix}{digest}-{n}")
     }
 }
 
-fn compare_locations(left: &Location, right: &Location) -> Ordering {
-    match (left.point, right.point) {
-        (Some(left), Some(right)) => left
-            .x
-            .total_cmp(&right.x)
-            .then_with(|| left.y.total_cmp(&right.y)),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => Ordering::Equal,
+fn assign_ids(findings: &mut [Finding]) {
+    findings.sort_by(|l, r| {
+        l.rule_id
+            .cmp(&r.rule_id)
+            .then_with(|| l.frame.cmp(&r.frame))
+            .then_with(|| match (l.location.point, r.location.point) {
+                (Some(a), Some(b)) => a.x.total_cmp(&b.x).then_with(|| a.y.total_cmp(&b.y)),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            })
+    });
+    let mut seen = HashMap::new();
+    for f in findings.iter_mut() {
+        f.id = unique_id(&mut seen, "dfm-", &identity(&f.rule_id, f));
+        let mut sites_seen = HashMap::new();
+        for s in &mut f.sites {
+            let b = s.bounding_box;
+            let bytes = serde_json::to_vec(&(
+                &s.layers,
+                &s.measurement_kind,
+                s.subjects
+                    .iter()
+                    .map(StableSubject::from)
+                    .collect::<Vec<_>>(),
+                [micrometres(b.min), micrometres(b.max)],
+            ))
+            .expect("site identity serializes");
+            s.id = unique_id(&mut sites_seen, "", &bytes);
+        }
     }
 }
 
@@ -1345,23 +1200,11 @@ mod tests {
 
     #[test]
     fn a_ratio_sitting_on_its_maximum_does_not_exceed_it() {
-        let ratio = |thickness_mm: f64| RatioMeasured {
-            actual_ratio: thickness_mm / 0.1,
-            drilled_span_thickness_mm: thickness_mm,
-            finished_hole_diameter_mm: 0.1,
-            thickness_source: "test",
-            center: Point::ZERO,
-            bbox: BBox::from_point(Point::ZERO),
-            layers: Vec::new(),
-            subjects: Vec::new(),
-            evidence: Vec::new(),
-            note: String::new(),
-        };
         // Summed decimal layer thicknesses: 0.1 + 0.2 is 0.30000000000000004.
-        let summed = ratio(0.1 + 0.2);
-        assert!(summed.actual_ratio > 3.0);
-        assert!(!exceeds(&summed, 3.0));
-        assert!(exceeds(&ratio(0.31), 3.0));
+        let summed = 0.1 + 0.2;
+        assert!(summed / 0.1 > 3.0);
+        assert!(!exceeds(summed, 0.1, 3.0));
+        assert!(exceeds(0.31, 0.1, 3.0));
     }
 
     #[test]
@@ -1470,6 +1313,7 @@ mod tests {
                 first_copper_index: 0,
                 last_copper_index: 1,
                 interpretation: "declared",
+                partial_depth: None,
             }),
             anchor: Some(Point::new(2.0, 3.0).into()),
             ..Subject::default()
@@ -1504,5 +1348,249 @@ mod tests {
         different_hole.layers = finding.layers.clone();
         assign_ids(std::slice::from_mut(&mut different_hole));
         assert_ne!(different_hole.id, finding.id);
+    }
+}
+
+#[cfg(test)]
+mod aspect_ratio_tests {
+    use crate::LayoutTarget;
+    use crate::commands::dfm::fixtures;
+    use crate::commands::dfm::report::{
+        DfmReport, Measurement, MeasurementKind, RuleResult, RuleStatus, Verdict,
+    };
+
+    const BOARD: &str = r#"<IPC-2581 revision="C" xmlns="http://webstds.ipc.org/2581">
+  <Content roleRef="owner"><FunctionMode mode="FABRICATION"/><StepRef name="board"/>
+    <LayerRef name="TOP"/><LayerRef name="INNER1"/><LayerRef name="INNER2"/><LayerRef name="BOTTOM"/>
+    <LayerRef name="DRILL"/><LayerRef name="BLIND"/><LayerRef name="BURIED"/>
+  </Content>
+  <Ecad><CadHeader units="MILLIMETER"/><CadData>
+    <Layer name="TOP" layerFunction="SIGNAL" side="TOP" polarity="POSITIVE"/>
+    <Layer name="INNER2" layerFunction="SIGNAL" side="INTERNAL" polarity="POSITIVE"/>
+    <Layer name="INNER1" layerFunction="SIGNAL" side="INTERNAL" polarity="POSITIVE"/>
+    <Layer name="BOTTOM" layerFunction="SIGNAL" side="BOTTOM" polarity="POSITIVE"/>
+    <Layer name="DRILL" layerFunction="DRILL" side="ALL" polarity="POSITIVE"><Span fromLayer="TOP" toLayer="BOTTOM"/></Layer>
+    <Layer name="BLIND" layerFunction="DRILL" side="ALL" polarity="POSITIVE"><Span fromLayer="TOP" toLayer="INNER1"/></Layer>
+    <Layer name="BURIED" layerFunction="DRILL" side="ALL" polarity="POSITIVE"><Span fromLayer="INNER1" toLayer="INNER2"/></Layer>
+    <Stackup name="Primary" overallThickness="1.6" whereMeasured="METAL">
+      <StackupGroup name="Primary_Group" thickness="1.6">
+        <StackupLayer layerOrGroupRef="TOP" thickness="0.05" sequence="0"/>
+        <StackupLayer layerOrGroupRef="D1" thickness="0.20" sequence="1"/>
+        <StackupLayer layerOrGroupRef="INNER1" thickness="0.05" sequence="2"/>
+        <StackupLayer layerOrGroupRef="D2" thickness="0.40" sequence="3"/>
+        <StackupLayer layerOrGroupRef="INNER2" thickness="0.05" sequence="4"/>
+        <StackupLayer layerOrGroupRef="D3" thickness="0.80" sequence="5"/>
+        <StackupLayer layerOrGroupRef="BOTTOM" thickness="0.05" sequence="6"/>
+      </StackupGroup>
+    </Stackup>
+    <Step name="board" type="BOARD">
+      <Profile><Polygon><PolyBegin x="-50" y="-50"/><PolyStepSegment x="50" y="-50"/><PolyStepSegment x="50" y="50"/><PolyStepSegment x="-50" y="50"/><PolyStepSegment x="-50" y="-50"/></Polygon></Profile>
+      <LayerFeature layerRef="DRILL"><Set><Hole name="PTH" diameter="0.2" platingStatus="PLATED" x="1" y="1"/></Set></LayerFeature>
+      <LayerFeature layerRef="BLIND"><Set><Hole name="BLIND" diameter="0.03" platingStatus="VIA" x="2" y="2"/></Set></LayerFeature>
+      <LayerFeature layerRef="BURIED"><Set><Hole name="BURIED" diameter="0.05" platingStatus="VIA" x="3" y="3"/></Set></LayerFeature>
+    </Step>
+  </CadData></Ecad>
+</IPC-2581>"#;
+
+    const PTH: &str = r#"[[rules.drilling.hole_aspect_ratio]]
+id = "pth-aspect-ratio"
+select = { hole = "pth" }
+limit = { maximum = 8.0 }"#;
+
+    const VIA: &str = r#"[[rules.drilling.hole_aspect_ratio]]
+id = "via-aspect-ratio"
+select = { hole = "via" }
+cases = [
+  { id = "4-layer", when = { copper_layers = { exact = 4 } }, limit = { maximum = 8.0 } },
+]"#;
+
+    fn run(xml: &str, default_thickness: Option<&str>, rule: &str) -> DfmReport {
+        let defaults = default_thickness.map_or(String::new(), |thickness| {
+            format!("[profiles.test.defaults]\nboard_thickness = \"{thickness}\"\n")
+        });
+        let support = "[profiles.test.support]\ndrill_spans = [\"blind\", \"buried\"]\n";
+        let pdk = fixtures::pdk(&format!("{defaults}{support}{rule}"));
+        fixtures::report(xml, &pdk, LayoutTarget::Board)
+    }
+
+    fn only_rule(report: &DfmReport) -> &RuleResult {
+        let [rule, outline, spans] = report.rules.as_slice() else {
+            panic!("one rule besides the reserved ones: {:?}", report.rules);
+        };
+        assert_eq!(outline.id, "board.outline");
+        assert_eq!(spans.id, "profile.support.drill_spans");
+        rule
+    }
+
+    #[test]
+    fn through_hole_passes_at_boundary_and_prefers_explicit_overall_thickness() {
+        let report = run(BOARD, Some("3.2 mm"), PTH);
+        let rule = only_rule(&report);
+        assert!(matches!(report.verdict, Verdict::Pass));
+        assert!(matches!(rule.status, RuleStatus::Pass));
+        assert_eq!(rule.checked, 1);
+        assert_eq!(rule.comparison, "maximum");
+        assert_eq!(rule.subject, "hole");
+        assert_eq!(rule.limit.normalized_unit, "ratio");
+        assert_eq!(rule.limit.normalized_value, 8.0);
+        assert!(rule.assumptions.is_empty());
+    }
+
+    #[test]
+    fn through_hole_failure_and_report_json_expose_scalar_evidence() {
+        let report = run(
+            &BOARD.replace("diameter=\"0.2\"", "diameter=\"0.16\""),
+            None,
+            PTH,
+        );
+        assert!(matches!(report.verdict, Verdict::Fail));
+        let rule = only_rule(&report);
+        assert!(matches!(rule.status, RuleStatus::Fail));
+        let finding = &report.findings[0];
+        assert!(matches!(
+            finding.measurement,
+            Measurement::Ratio {
+                actual_ratio: 10.0,
+                maximum_ratio: 8.0,
+                drilled_span_thickness_mm: 1.6,
+                finished_hole_diameter_mm: 0.16,
+                thickness_source: "ipc_2581_overall_thickness",
+                ..
+            }
+        ));
+        assert_eq!(report.rules[0].comparison, "maximum");
+        assert_eq!(report.rules[0].subject, "hole");
+        let span = finding.subjects[0].drill_span.as_ref().unwrap();
+        assert_eq!(
+            (
+                span.first_copper_index,
+                span.last_copper_index,
+                span.interpretation
+            ),
+            (0, 3, "declared_through_board")
+        );
+        let site = &finding.sites[0];
+        assert!(matches!(
+            site.measurement_kind,
+            MeasurementKind::AspectRatio
+        ));
+        assert!(site.witnesses.is_empty());
+        assert_eq!(site.evidence[0].shape.kind, "circle");
+    }
+
+    #[test]
+    fn through_hole_uses_and_reports_profile_default_fallback() {
+        let xml = BOARD
+            .replace(" overallThickness=\"1.6\"", "")
+            .replace(
+                "layerOrGroupRef=\"D1\" thickness=\"0.20\"",
+                "layerOrGroupRef=\"D1\"",
+            )
+            .replace("diameter=\"0.2\"", "diameter=\"0.16\"");
+        let report = run(&xml, Some("1.6 mm"), PTH);
+        let rule = only_rule(&report);
+        assert_eq!(rule.assumptions.len(), 1);
+        assert!(rule.assumptions[0].contains("defaults.board_thickness = '1.6 mm'"));
+        assert!(matches!(
+            report.findings[0].measurement,
+            Measurement::Ratio {
+                actual_ratio: 10.0,
+                thickness_source: "profile_default_board_thickness",
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn through_hole_with_missing_thickness_and_no_default_is_incomplete() {
+        let xml = BOARD.replace(" overallThickness=\"1.6\"", "").replace(
+            "layerOrGroupRef=\"D1\" thickness=\"0.20\"",
+            "layerOrGroupRef=\"D1\"",
+        );
+        let report = run(&xml, None, PTH);
+        let rule = only_rule(&report);
+        assert!(matches!(report.verdict, Verdict::Fail));
+        assert!(matches!(rule.status, RuleStatus::Incomplete));
+        assert_eq!(rule.checked, 0);
+        assert!(
+            rule.skip_reason
+                .as_deref()
+                .unwrap()
+                .contains("physical stackup layer 'D1' has no thickness")
+        );
+        assert!(report.findings.is_empty());
+    }
+
+    #[test]
+    fn blind_and_buried_holes_use_only_their_physical_spans() {
+        let report = run(BOARD, Some("1.6 mm"), VIA);
+        let rule = only_rule(&report);
+        assert_eq!(rule.id, "via-aspect-ratio.4-layer");
+        assert_eq!(rule.checked, 2);
+        assert_eq!(report.findings.len(), 2);
+        let measurements: Vec<_> = report
+            .findings
+            .iter()
+            .map(|finding| match finding.measurement {
+                Measurement::Ratio {
+                    actual_ratio,
+                    drilled_span_thickness_mm,
+                    thickness_source,
+                    ..
+                } => (actual_ratio, drilled_span_thickness_mm, thickness_source),
+                _ => panic!("expected ratio measurement"),
+            })
+            .collect();
+        assert_eq!(
+            measurements,
+            [
+                (0.25 / 0.03, 0.25, "ipc_2581_stackup_layer_thicknesses"),
+                (10.0, 0.50, "ipc_2581_stackup_layer_thicknesses"),
+            ]
+        );
+        let spans: Vec<_> = report
+            .findings
+            .iter()
+            .map(|f| {
+                let s = f.subjects[0].drill_span.as_ref().unwrap();
+                (s.first_copper_index, s.last_copper_index)
+            })
+            .collect();
+        assert_eq!(spans, [(0, 1), (1, 2)]);
+        let from_bottom = run(
+            &BOARD.replace(
+                r#"<Span fromLayer="TOP" toLayer="INNER1"/>"#,
+                r#"<Span fromLayer="INNER2" toLayer="BOTTOM"/>"#,
+            ),
+            Some("1.6 mm"),
+            VIA,
+        );
+        assert!(from_bottom.findings.iter().any(|finding| matches!(
+            finding.measurement,
+            Measurement::Ratio { drilled_span_thickness_mm, .. }
+                if (drilled_span_thickness_mm - 0.85).abs() < 1e-12
+        )));
+    }
+
+    #[test]
+    fn missing_blind_span_thickness_is_incomplete_instead_of_using_board_default() {
+        let xml = BOARD.replace(
+            "layerOrGroupRef=\"D2\" thickness=\"0.40\"",
+            "layerOrGroupRef=\"D2\"",
+        );
+        let report = run(&xml, Some("1.6 mm"), VIA);
+        let rule = only_rule(&report);
+        assert!(matches!(report.verdict, Verdict::Fail));
+        assert_eq!(report.summary.rules_incomplete, 1);
+        assert!(matches!(rule.status, RuleStatus::Incomplete));
+        assert_eq!(rule.checked, 0);
+        assert!(rule.assumptions.is_empty());
+        assert!(
+            rule.skip_reason
+                .as_deref()
+                .unwrap()
+                .contains("physical stackup layer 'D2' has no thickness")
+        );
+        assert!(report.findings.is_empty());
     }
 }

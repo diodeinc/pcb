@@ -32,16 +32,23 @@ pub struct ImportedIoNetDecl {
     pub kind: ImportedNetKind,
 }
 
+/// The config of a sheet module shared by several sheet instances: the instance's names for the
+/// components the module names after its first instance, and the same for nested sheet modules.
+pub const REFDES_CONFIG: &str = "refdes";
+
 #[derive(Debug, Clone)]
 pub struct ImportedInstanceCall {
     pub module_ident: String,
+    /// The instance name, which carries its reference designator.
     pub refdes: String,
+    /// Look the name up in the shared module's `refdes` config, defaulting to `refdes`.
+    pub refdes_from_config: bool,
     pub dnp: bool,
     pub skip_bom: Option<bool>,
     pub skip_pos: Option<bool>,
-    /// Config kwarg name -> raw string value.
+    /// Config kwarg name -> Starlark expression.
     ///
-    /// Rendered as `key = "value",` before IO net plumbing.
+    /// Rendered as `key = value,` before IO net plumbing.
     pub config_args: BTreeMap<String, String>,
     /// IO name -> board net identifier
     pub io_nets: BTreeMap<String, String>,
@@ -68,6 +75,14 @@ pub fn render_imported_board(args: RenderImportedBoardArgs<'_>) -> String {
         args.stackup.is_some(),
         args.design_rules.is_some(),
     ));
+    if args.design_rules.is_some_and(|rules| {
+        rules.netclasses.iter().any(|netclass| {
+            netclass.single_ended_impedance.is_some()
+                || netclass.differential_pair_impedance.is_some()
+        })
+    }) {
+        out.push_str("load(\"@stdlib/units.zen\", \"Impedance\")\n\n");
+    }
 
     out.push_str(&render_imported_module_body(
         &[],
@@ -111,6 +126,7 @@ pub fn render_imported_board(args: RenderImportedBoardArgs<'_>) -> String {
 
 pub fn render_imported_sheet_module(
     module_doc: &str,
+    shared: bool,
     io_nets: &[ImportedIoNetDecl],
     internal_net_decls: &[ImportedNetDecl],
     module_decls: &[(String, String)],
@@ -121,6 +137,11 @@ pub fn render_imported_sheet_module(
     out.push_str("\"\"\"\n");
     out.push_str(module_doc);
     out.push_str("\n\"\"\"\n\n");
+    if shared {
+        out.push_str(&format!(
+            "{REFDES_CONFIG} = config(dict, default = {{}})\n\n"
+        ));
+    }
 
     out.push_str(&render_imported_module_body(
         io_nets,
@@ -204,7 +225,12 @@ fn render_imported_module_body(
     if !instance_calls.is_empty() {
         for call in instance_calls {
             let mut args: Vec<String> = Vec::new();
-            args.push(format!("name = {}", starlark::string(&call.refdes)));
+            let name = starlark::string(&call.refdes);
+            args.push(if call.refdes_from_config {
+                format!("name = {REFDES_CONFIG}.get({name}, {name})")
+            } else {
+                format!("name = {name}")
+            });
             if call.dnp {
                 args.push("dnp = True".to_string());
             }
@@ -215,7 +241,7 @@ fn render_imported_module_body(
                 args.push(format!("skip_pos = {}", starlark::bool(skip_pos)));
             }
             for (k, v) in &call.config_args {
-                args.push(format!("{k} = {}", starlark::string(v)));
+                args.push(format!("{k} = {v}"));
             }
             for (io, net_ident) in &call.io_nets {
                 args.push(format!("{io} = {net_ident}"));
@@ -298,15 +324,17 @@ fn render_design_rules_expr(design_rules: &zen_stackup::DesignRules, base_indent
         out.push_str(&format!("{indent1}constraints = {constraints},\n"));
     }
 
-    if let Some(predefined_sizes) = design_rules
+    // Always emit both lists, even when empty: an omitted field would be
+    // filled from stdlib's base presets, which can violate imported rules.
+    let predefined_sizes = design_rules
         .predefined_sizes
         .as_ref()
-        .and_then(render_predefined_sizes_expr)
-    {
-        out.push_str(&format!(
-            "{indent1}predefined_sizes = {predefined_sizes},\n"
-        ));
-    }
+        .and_then(deserialize_json::<PredefinedSizesView>)
+        .unwrap_or_default()
+        .render_expr();
+    out.push_str(&format!(
+        "{indent1}predefined_sizes = {predefined_sizes},\n"
+    ));
 
     if !design_rules.netclasses.is_empty() {
         out.push_str(&format!("{indent1}netclasses = [\n"));
@@ -324,10 +352,6 @@ fn render_constraints_expr(constraints: &JsonValue) -> Option<String> {
     deserialize_json::<ConstraintsView>(constraints)?.render_expr()
 }
 
-fn render_predefined_sizes_expr(predefined_sizes: &JsonValue) -> Option<String> {
-    deserialize_json::<PredefinedSizesView>(predefined_sizes)?.render_expr()
-}
-
 fn render_netclass_expr(netclass: &zen_stackup::NetClass) -> String {
     let mut parts: Vec<String> = vec![format!("name = {}", starlark::string(&netclass.name))];
     for (name, value) in [
@@ -342,6 +366,20 @@ fn render_netclass_expr(netclass: &zen_stackup::NetClass) -> String {
         ("diff_pair_via_gap", netclass.diff_pair_via_gap),
     ] {
         push_opt_float_field(&mut parts, name, value);
+    }
+    for (name, ohms) in [
+        (
+            "single_ended_impedance",
+            netclass.single_ended_impedance_ohms(),
+        ),
+        (
+            "differential_pair_impedance",
+            netclass.differential_pair_impedance_ohms(),
+        ),
+    ] {
+        if let Some(ohms) = ohms {
+            parts.push(format!("{name} = Impedance({})", starlark::float(ohms)));
+        }
     }
     if let Some(priority) = netclass.priority {
         parts.push(format!("priority = {priority}"));
@@ -575,7 +613,7 @@ impl ZonesConstraintsView {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 struct PredefinedSizesView {
     #[serde(default)]
     track_widths: Vec<f64>,
@@ -584,27 +622,22 @@ struct PredefinedSizesView {
 }
 
 impl PredefinedSizesView {
-    fn render_expr(&self) -> Option<String> {
-        let mut parts: Vec<String> = Vec::new();
-        if !self.track_widths.is_empty() {
-            let widths = self
-                .track_widths
-                .iter()
-                .map(|value| starlark::float(*value))
-                .collect::<Vec<_>>();
-            parts.push(format!("track_widths = [{}]", widths.join(", ")));
-        }
-
+    fn render_expr(&self) -> String {
+        let widths = self
+            .track_widths
+            .iter()
+            .map(|value| starlark::float(*value))
+            .collect::<Vec<_>>();
         let vias = self
             .via_dimensions
             .iter()
             .filter_map(ViaDimensionView::render_expr)
             .collect::<Vec<_>>();
-        if !vias.is_empty() {
-            parts.push(format!("via_dimensions = [{}]", vias.join(", ")));
-        }
-
-        (!parts.is_empty()).then(|| format!("PredefinedSizes({})", parts.join(", ")))
+        format!(
+            "PredefinedSizes(track_widths = [{}], via_dimensions = [{}])",
+            widths.join(", "),
+            vias.join(", ")
+        )
     }
 }
 
@@ -744,12 +777,14 @@ mod tests {
 
         let out = render_imported_sheet_module(
             "TestModule",
+            false,
             &[],
             &[],
             &[],
             &[ImportedInstanceCall {
                 module_ident: "Foo".to_string(),
                 refdes: "H1".to_string(),
+                refdes_from_config: false,
                 dnp: false,
                 skip_bom: None,
                 skip_pos: None,
@@ -765,20 +800,22 @@ mod tests {
     #[test]
     fn module_invocation_is_multiline_for_larger_arg_counts() {
         let mut config_args = BTreeMap::new();
-        config_args.insert("foo".to_string(), "bar".to_string());
-        config_args.insert("baz".to_string(), "qux".to_string());
+        config_args.insert("foo".to_string(), "\"bar\"".to_string());
+        config_args.insert("baz".to_string(), "\"qux\"".to_string());
 
         let mut io_nets = BTreeMap::new();
         io_nets.insert("P1".to_string(), "GND".to_string());
 
         let out = render_imported_sheet_module(
             "TestModule",
+            false,
             &[],
             &[],
             &[],
             &[ImportedInstanceCall {
                 module_ident: "Foo".to_string(),
                 refdes: "H1".to_string(),
+                refdes_from_config: false,
                 dnp: false,
                 skip_bom: None,
                 skip_pos: None,
@@ -830,7 +867,11 @@ mod tests {
                 priority: Some(i32::MAX),
                 color: None,
                 single_ended_impedance: None,
-                differential_pair_impedance: None,
+                differential_pair_impedance: Some(pcb_sch::physical::PhysicalValue::new(
+                    90.0,
+                    0.0,
+                    pcb_sch::PhysicalUnit::Ohms,
+                )),
             }],
         };
 
@@ -856,7 +897,31 @@ mod tests {
         assert!(out.contains("solder_mask = SolderMask("));
         assert!(out.contains("to_copper_clearance = 0.01"));
         assert!(out.contains("zones = Zones("));
-        assert!(out.contains("predefined_sizes = PredefinedSizes("));
+        assert!(out.contains(
+            "predefined_sizes = PredefinedSizes(track_widths = [0.15, 0.2], via_dimensions = [ViaDimension(diameter = 0.5, drill = 0.3)])"
+        ));
         assert!(out.contains("netclasses = ["));
+        assert!(out.contains("load(\"@stdlib/units.zen\", \"Impedance\")"));
+        assert!(out.contains("differential_pair_impedance = Impedance(90.0)"));
+        assert!(!out.contains("single_ended_impedance"));
+
+        // Without source presets, explicit empty lists keep the stdlib base
+        // presets from being merged in under the imported rules.
+        let design_rules = zen_stackup::DesignRules {
+            predefined_sizes: None,
+            ..design_rules
+        };
+        let out = render_imported_board(RenderImportedBoardArgs {
+            board_name: "Demo",
+            copper_layers: 4,
+            design_rules: Some(&design_rules),
+            stackup: None,
+            net_decls: &[],
+            module_decls: &[],
+            instance_calls: &[],
+        });
+        assert!(out.contains(
+            "predefined_sizes = PredefinedSizes(track_widths = [], via_dimensions = [])"
+        ));
     }
 }

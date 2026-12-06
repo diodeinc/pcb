@@ -1,5 +1,4 @@
 use anyhow::{Context, Result};
-use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, time::Duration};
 
@@ -12,10 +11,13 @@ use crate::WorkspaceContext;
 
 const BOM_MATCH_TIMEOUT_SECS: u64 = 120;
 
+/// Integer millionths of the currency's major unit (1 USD = 1_000_000).
+const MICROS_PER_UNIT: f64 = 1_000_000.0;
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Money {
-    amount_minor: f64,
+    amount_micros: i64,
     currency: String,
 }
 
@@ -51,6 +53,7 @@ impl std::fmt::Display for Geography {
 #[serde(rename_all = "camelCase")]
 struct ComponentOffer {
     id: String,
+    supplier: Option<String>,
     geography: Geography,
     seller_name: String,
     seller_sku: Option<String>,
@@ -66,12 +69,23 @@ struct ComponentOffer {
 }
 
 impl ComponentOffer {
+    fn workspace_supplier(&self) -> Option<&str> {
+        self.supplier
+            .as_deref()
+            .filter(|supplier| supplier.starts_with("diode-dw-"))
+    }
+
     /// USD price breaks as (quantity, unit price in dollars).
     fn usd_price_breaks(&self) -> Vec<(i32, f64)> {
         self.price_breaks
             .iter()
             .filter(|pb| pb.unit_price.currency == "USD")
-            .map(|pb| (pb.quantity, pb.unit_price.amount_minor / 100.0))
+            .map(|pb| {
+                (
+                    pb.quantity,
+                    pb.unit_price.amount_micros as f64 / MICROS_PER_UNIT,
+                )
+            })
             .collect()
     }
 
@@ -91,7 +105,11 @@ impl ComponentOffer {
         Offer {
             id: Some(self.id.clone()),
             region: self.geography.to_string(),
-            distributor: self.seller_name.clone(),
+            distributor: if self.workspace_supplier().is_some() {
+                format!("{} (Reserve)", self.seller_name)
+            } else {
+                self.seller_name.clone()
+            },
             stock: self.market_stock.unwrap_or_default(),
             price: self.unit_price_at_qty(qty),
             part_id: self.seller_sku.clone(),
@@ -196,11 +214,12 @@ impl MatchBomResponse {
     }
 }
 
-/// Stock of the alternative offers, counting each (seller, mpn) once at its best price.
+/// Count each (seller, mpn) once at its best price, keeping workspace pools separate.
 fn alt_stock<'a>(offers: impl Iterator<Item = &'a ComponentOffer>) -> i32 {
-    let mut best_by_key: HashMap<(&str, &str), &ComponentOffer> = HashMap::new();
+    let mut best_by_key = HashMap::<_, &ComponentOffer>::new();
     for offer in offers {
         let key = (
+            offer.workspace_supplier(),
             offer.seller_name.as_str(),
             offer.mpn.as_deref().unwrap_or(""),
         );
@@ -222,6 +241,7 @@ fn alt_stock<'a>(offers: impl Iterator<Item = &'a ComponentOffer>) -> i32 {
 fn call_bom_match_api(
     ctx: &WorkspaceContext,
     auth_token: Option<&str>,
+    workspace: Option<&str>,
     design_bom: &serde_json::Value,
     timeout_secs: u64,
 ) -> Result<MatchBomResponse> {
@@ -229,15 +249,20 @@ fn call_bom_match_api(
         "{}/api/boms/match",
         ctx.api_base_url().trim_end_matches('/')
     );
-    let client = Client::builder()
+    let client = crate::http_client_builder()
         .timeout(Duration::from_secs(timeout_secs))
         .build()?;
+    let mut body = serde_json::json!({
+        "designBom": design_bom,
+        "boardQuantity": BOARD_QUANTITY,
+        "regions": [Geography::Us, Geography::Global],
+    });
+    // The API offers a workspace's own stock to its signed-in members.
+    if let Some(workspace) = workspace {
+        body["workspace"] = workspace.into();
+    }
     let response = crate::auth::apply_bearer_auth(client.post(&url), auth_token)
-        .json(&serde_json::json!({
-            "designBom": design_bom,
-            "boardQuantity": BOARD_QUANTITY,
-            "regions": [Geography::Us, Geography::Global],
-        }))
+        .json(&body)
         .send()
         .context("Failed to send BOM match request")?;
     let status = response.status();
@@ -255,13 +280,20 @@ fn call_bom_match_api(
 pub fn match_bom_with_context(
     ctx: &WorkspaceContext,
     auth_token: Option<&str>,
+    workspace: Option<&str>,
     bom: &mut pcb_sch::bom::Bom,
 ) -> Result<()> {
     if bom.is_empty() {
         return Ok(());
     }
     let design_bom = serde_json::to_value(bom.ungrouped_entries())?;
-    let response = call_bom_match_api(ctx, auth_token, &design_bom, BOM_MATCH_TIMEOUT_SECS)?;
+    let response = call_bom_match_api(
+        ctx,
+        auth_token,
+        workspace,
+        &design_bom,
+        BOM_MATCH_TIMEOUT_SECS,
+    )?;
     apply_bom_match(bom, &response);
     Ok(())
 }
@@ -333,8 +365,9 @@ mod tests {
                     "mpn": format!("{id}-MPN"),
                     "manufacturer": "API Manufacturer",
                     "priceBreaks": [
-                        {"quantity": 1, "unitPrice": {"amountMinor": 25, "currency": "USD"}},
-                        {"quantity": 1, "unitPrice": {"amountMinor": 1, "currency": "EUR"}}
+                        {"quantity": 1, "unitPrice": {"amountMicros": 250_000, "currency": "USD"}},
+                        {"quantity": 10, "unitPrice": {"amountMicros": 12_345, "currency": "USD"}},
+                        {"quantity": 1, "unitPrice": {"amountMicros": 1, "currency": "EUR"}}
                     ],
                     "marketStock": 100,
                     "datasheetUrl": format!("https://example.com/{id}.pdf"),
@@ -417,7 +450,7 @@ mod tests {
         );
         let us = availability.us.as_ref().unwrap();
         assert_eq!(us.price, Some(0.25));
-        assert_eq!(us.price_breaks, Some(vec![(1, 0.25)]));
+        assert_eq!(us.price_breaks, Some(vec![(1, 0.25), (10, 0.012345)]));
         assert_eq!(us.alt_stock, 100);
     }
 
@@ -461,10 +494,10 @@ mod tests {
         });
 
         let mut empty = Bom::new(HashMap::new(), HashMap::new());
-        match_bom_with_context(&context, None, &mut empty).unwrap();
+        match_bom_with_context(&context, None, None, &mut empty).unwrap();
         mock.assert_calls(0);
 
-        match_bom_with_context(&context, None, &mut bom).unwrap();
+        match_bom_with_context(&context, None, None, &mut bom).unwrap();
         mock.assert_calls(1);
         assert_eq!(bom.entries["root.U1"].mpn.as_deref(), Some("us-MPN"));
         let availability = &bom.availability["root.U1"];

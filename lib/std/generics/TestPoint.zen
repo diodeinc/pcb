@@ -1,8 +1,7 @@
 load("../io.zen", "io")
-load("../interfaces.zen", "Net")
+load("../nets.zen", "Net")
 
 Color = enum("Black", "Red", "White", "Yellow")
-
 Variant = enum(
     "Bridge_Pitch2.0mm_Drill0.7mm",
     "Bridge_Pitch2.54mm_Drill0.7mm",
@@ -61,22 +60,9 @@ variant = config(Variant, help="Test point style and size")
 ict = config(
     str,
     optional=True,
-    allowed=[
-        "swd",
-        "swdio",
-        "swclk",
-        "nrst",
-        "swo",
-        "gnd",
-        "vusb",
-        "vtarget",
-        "usb_dp",
-        "usb_dm",
-        "ls",
-    ],
+    allowed=["swd", "swdio", "swclk", "nrst", "swo", "gnd", "vusb", "vtarget", "usb_dp", "usb_dm", "ls"],
     help="Optional ICT fixture role, copied onto the footprint. Implies the TestPoint_ICT footprint, whose 3mm courtyard reserves the interposer pogo pitch.",
 )
-
 P1 = io(Net)
 
 if variant.value == "ICT" and not ict:
@@ -84,69 +70,30 @@ if variant.value == "ICT" and not ict:
 if ict and "Keystone" in variant.value:
     error("ict= is not supported on Keystone test points; they are real parts, not bare pads")
 
-
-def _properties(base):
-    if ict:
-        base["ict"] = ict
-    return base
-
-
-def _symbol(variant: Variant):
-    return "../kicad-symbols/Connector.kicad_symdir/TestPoint_Small.kicad_sym"
-
-
-def _footprint(variant):
-    """Returns the footprint for a specific variant."""
-    name = "ICT" if ict else variant.value
-    return f"../kicad-footprints/TestPoint.pretty/TestPoint_{name}.kicad_mod"
-
-
-def _keystone_mpn(variant: Variant, color: Color):
-    series = int(variant.value.split("_")[1].split("-")[0])
-    return (
-        series
-        + {
-            Color("Red"): 0,
-            Color("Black"): 1,
-            Color("White"): 2,
-            Color("Yellow"): 4,
-        }[color]
-    )
-
-
-if "Keystone" in variant.value:
+_is_keystone = "Keystone" in variant.value
+if _is_keystone:
     color = config(Color, default=Color("Black"), optional=True, help="Test point color")
-    Component(
-        name="TP",
-        prefix="TP",
-        mpn=_keystone_mpn(variant, color),
-        symbol=Symbol(_symbol(variant)),
-        footprint=File(_footprint(variant)),
-        properties=_properties(
-            {
-                "color": color,
-            }
-        ),
-        pins={
-            "1": P1,
-        },
+    _mpn = str(
+        int(variant.value.split("_")[1].split("-")[0]) + {"Red": 0, "Black": 1, "White": 2, "Yellow": 4}[color.value]
     )
+    _part = builtin.Part(mpn=_mpn, manufacturer="Keystone Electronics")
+    _props = {"color": color}
 else:
-    Component(
-        name="TP",
-        prefix="TP",
-        symbol=Symbol(_symbol(variant)),
-        footprint=File(_footprint(variant)),
-        properties=_properties(
-            {
-                "variant": variant,
-            }
-        ),
-        pins={
-            "1": P1,
-        },
-        skip_bom=True,
-        skip_pos=True,
-    )
+    _part = None
+    _props = {"variant": variant}
+if ict:
+    _props["ict"] = ict
+
+Component(
+    name="TP",
+    prefix="TP",
+    part=_part,
+    symbol=Symbol("../kicad-symbols/Connector.kicad_symdir/TestPoint_Small.kicad_sym"),
+    footprint=File(f"../kicad-footprints/TestPoint.pretty/TestPoint_{'ICT' if ict else variant.value}.kicad_mod"),
+    properties=_props,
+    pins={"1": P1},
+    skip_bom=not _is_keystone,
+    skip_pos=not _is_keystone,
+)
 
 # pcb:sch TP x=194.5800 y=301.2600 rot=0

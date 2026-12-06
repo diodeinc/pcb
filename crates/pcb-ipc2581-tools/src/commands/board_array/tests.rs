@@ -8,6 +8,7 @@ use crate::ipc2581::types::LayerFunction;
 use crate::manufacturing::{
     ManufacturingExportOptions, ManufacturingPackage, build_manufacturing_package,
 };
+use pcb_ir::dialects::ipc::Design;
 use pcb_ir::dialects::ipc::{
     ArtworkScope, BalancingRegionOptions, BoardArraySupportDocument, FeatureBucket, FeatureDomain,
     FeatureIntent, FeatureKind, FeatureOperation, FeatureRole, FeatureSpan, FiducialKind,
@@ -18,9 +19,8 @@ use pcb_ir::geom::copper_balance::{
     SpatialCopperBalanceRequest, generate_spatial_dense_copper_balance,
 };
 use pcb_ir::geom::{BBox, ContourSet, Point};
-use pcb_ir::import::ipc2581::ImportedDesign;
 
-fn design(ipc: &Ipc2581) -> ImportedDesign {
+fn design(ipc: &Ipc2581) -> Design {
     pcb_ir::import::ipc2581::import_design(ipc, Resolution::default()).unwrap()
 }
 
@@ -88,7 +88,15 @@ fn create_board_array_xml(xml: &str, options: &BoardArrayCreateOptions) -> Resul
 }
 
 fn create_auto_board_array_xml(xml: &str, sheet: Option<AutoSheetSize>) -> Result<String> {
-    Ok(create_auto_board_array(xml, sheet, false, Separation::VScore, Resolution::default())?.xml)
+    Ok(create_auto_board_array(
+        xml,
+        sheet,
+        false,
+        Separation::VScore,
+        None,
+        Resolution::default(),
+    )?
+    .xml)
 }
 
 fn manual_spec(
@@ -121,10 +129,14 @@ fn balancing_collection(
     let resolution = Resolution::default();
     let imported = design(ipc);
     let layout = geometry::extract_layout(ipc).unwrap();
-    let score_lines = geometry::board_array_vscore_lines(&imported).unwrap();
-    let fabrication_profile =
-        geometry::board_array_fabrication_profile(&imported, &layout, &score_lines, resolution)
-            .unwrap();
+    let score_lines = pcb_ir::dialects::ipc::board_array_vscore_lines(&imported).unwrap();
+    let fabrication_profile = pcb_ir::dialects::ipc::board_array_fabrication_profile(
+        &imported,
+        &layout,
+        &score_lines,
+        resolution,
+    )
+    .unwrap();
     let support_layers = extract_array_support_layers(&imported).unwrap();
     let copper_layers = crate::layers::copper_layers(ipc.ecad().unwrap());
     let collection = collect_board_array_balancing_input(
@@ -217,7 +229,7 @@ fn creates_rounded_panel_step_from_board_bbox() {
             .all(|feature| feature.intent.domain == FeatureDomain::VCut)
     );
     assert_eq!(
-        geometry::board_array_vscore_lines(&design(&ipc))
+        pcb_ir::dialects::ipc::board_array_vscore_lines(&design(&ipc))
             .unwrap()
             .len(),
         24
@@ -266,7 +278,7 @@ fn board_array_balancing_solves_every_copper_layer() {
         create_auto_board_array_xml(&two_layer_board_xml(), Some(AutoSheetSize::A7)).unwrap();
     let provisional = Ipc2581::parse(&provisional_xml).unwrap();
     let balance =
-        generate_automatic_board_array_copper_balance(&provisional, resolution.tolerance_mm)
+        generate_automatic_board_array_copper_balance(&provisional, resolution.tolerance_mm, &[])
             .unwrap();
 
     assert!(balance.panel_area_mm2 > 0.0);
@@ -325,6 +337,7 @@ fn board_array_creation_reports_and_emits_the_balance() {
         Some(AutoSheetSize::A7),
         true,
         Separation::VScore,
+        None,
         resolution,
     )
     .unwrap();
@@ -334,6 +347,7 @@ fn board_array_creation_reports_and_emits_the_balance() {
         Some(AutoSheetSize::A7),
         true,
         Separation::VScore,
+        None,
         resolution.with_accuracy(pcb_ir::geom::GeometryAccuracy::micrometres(30)),
     )
     .unwrap();
@@ -360,9 +374,12 @@ fn board_array_creation_reports_and_emits_the_balance() {
         );
     }
     let xml = creation.xml;
-    // Perforated balance planes carry their voids as a negative instance set.
-    assert!(xml.contains(r#"<Set polarity="NEGATIVE">"#));
-    assert!(xml.matches("<Contour>").count() > 0);
+    // Perforated balance planes lower to a single dark-only stroked web set.
+    assert!(!xml.contains(r#"<Set polarity="NEGATIVE">"#));
+    assert!(xml.contains(
+        r#"<NonstandardAttribute name="diode.copper_balance" type="STRING" value="web"/>"#
+    ));
+    assert!(xml.contains("<Polyline>"));
 }
 
 #[test]
@@ -492,9 +509,9 @@ fn auto_create_projects_board_to_the_smallest_or_the_requested_sheet() {
             None,
             "auto",
             "A7",
-            (105.0, 74.0),
+            (74.0, 105.0),
             r#"x="6.5" y="7" nx="4" ny="3""#,
-            ("6.5", "7"),
+            ("7", "6.5"),
             12,
         ),
         (
@@ -525,6 +542,158 @@ fn auto_create_projects_board_to_the_smallest_or_the_requested_sheet() {
         }
 
         assert_array(&xml, width, height, boards);
+    }
+}
+
+#[test]
+fn auto_orientation_preserves_packing_and_all_layer_geometry() {
+    use AutoSheetSize::{A3, A4, A5, A6, A7};
+    use pcb_ir::geom::Affine2;
+    use pcb_ir::geom::attachment::transform_region;
+
+    // Independently specified winning packings for 40 x 30 mm boards with
+    // 5 mm margins. Exercise rotations in both directions around A5, and
+    // already-correct orientations, on every supported sheet.
+    let input = schema_valid_board_fixture_mm()
+        .replace(TOP_LAYER, SURFACE_LAYERS)
+        .replace(
+            &rectangle(-2.0, -3.0, 8.0, 7.0),
+            &rectangle(-2.0, -3.0, 38.0, 27.0),
+        )
+        .replace(
+            "</Profile>",
+            &format!(
+                "</Profile>{}",
+                line_feature("TOP", (1.0, 2.0), (29.0, 17.0), 0.8)
+            ),
+        )
+        .replace(r#"<Datum x="0" y="0"/>"#, r#"<Datum x="3" y="-1"/>"#);
+    let report = plan::plan(&input, None, Resolution::default()).unwrap();
+    for (sheet, grid, rails, output, rotated) in [
+        (A7, (1, 2), (12.0, 12.5), (74.0, 105.0), false),
+        (A6, (2, 2), (24.0, 12.5), (105.0, 148.0), true),
+        (A5, (4, 3), (5.0, 14.0), (148.0, 210.0), true),
+        (A4, (4, 7), (5.0, 8.5), (297.0, 210.0), true),
+        (A3, (8, 7), (10.0, 8.5), (420.0, 297.0), false),
+    ] {
+        for (separation, balanced) in [
+            (Separation::VScore, false),
+            (Separation::MouseBite, false),
+            (Separation::VScore, true),
+        ] {
+            if balanced && sheet != A6 {
+                continue;
+            }
+            let manual = create_board_array(
+                &input,
+                &options(
+                    grid.0,
+                    grid.1,
+                    BoardMarginMm::all(5.0),
+                    BoardMarginMm::new(rails.1, rails.0, rails.1, rails.0),
+                ),
+                balanced,
+                separation,
+                Resolution::default(),
+            )
+            .unwrap();
+            let auto = create_auto_board_array(
+                &input,
+                Some(sheet),
+                balanced,
+                separation,
+                None,
+                Resolution::default(),
+            )
+            .unwrap();
+            assert_array(&auto.xml, output.0, output.1, (grid.0 * grid.1) as usize);
+            crate::ipc2581::validate(&auto.xml).unwrap();
+            let manual_ipc = Ipc2581::parse(&manual.xml).unwrap();
+            let auto_ipc = Ipc2581::parse(&auto.xml).unwrap();
+            if sheet == A6 {
+                let package =
+                    manufacturing_package(&auto_ipc, ArtworkScope::ArrayFlattened).unwrap();
+                assert_eq!(
+                    gerber(&package, "V_Cut.gbr").is_some(),
+                    separation == Separation::VScore
+                );
+            }
+            let (manual_design, auto_design) = (design(&manual_ipc), design(&auto_ipc));
+            let layout = geometry::extract_layout(&auto_ipc).unwrap();
+            let summary = pcb_ir::dialects::ipc::simple_board_array_layout(&layout).unwrap();
+            let expected_grid = if rotated { (grid.1, grid.0) } else { grid };
+            assert_eq!((summary.columns, summary.rows), expected_grid);
+            let row = report
+                .sheets
+                .iter()
+                .find(|row| row.sheet == sheet.name())
+                .unwrap();
+            assert_eq!((row.width_mm, row.height_mm), output);
+            assert_eq!((row.columns, row.rows), expected_grid);
+
+            let rotation = if rotated {
+                Affine2 {
+                    m00: 0.0,
+                    m01: -1.0,
+                    m02: output.0,
+                    m10: 1.0,
+                    m11: 0.0,
+                    m12: 0.0,
+                }
+            } else {
+                Affine2::IDENTITY
+            };
+            let profile = |design: &Design| {
+                let doc = &design.geometry;
+                let (_, root) = pcb_ir::dialects::ipc::root_panel_step(doc).unwrap();
+                let contours = root
+                    .profiles
+                    .slice(&doc.profiles)
+                    .iter()
+                    .flat_map(|profile| {
+                        std::iter::once(profile.outer_path)
+                            .chain(
+                                profile
+                                    .cutouts
+                                    .slice(&doc.profile_cutouts)
+                                    .iter()
+                                    .map(|cutout| cutout.path),
+                            )
+                            .flat_map(|path| doc.transformed_path_contours(path, Affine2::IDENTITY))
+                    })
+                    .collect::<Vec<_>>();
+                ContourSet::from_contours(&contours, FillRule::EvenOdd, Resolution::default())
+                    .unwrap()
+            };
+            let expected = transform_region(&profile(&manual_design), rotation).unwrap();
+            let actual = profile(&auto_design);
+            assert!(
+                expected.difference(&actual).unwrap().area()
+                    + actual.difference(&expected).unwrap().area()
+                    < 0.1,
+                "{sheet:?} {separation:?}: routed profile changed"
+            );
+            for layer in &manual_design.layer_definitions {
+                let name = manual_design.resolve(layer.name);
+                let image = |design: &Design| {
+                    design
+                        .composed_layer_image(
+                            design.layer_id(name).unwrap(),
+                            ArtworkScope::ArrayFlattened,
+                            Resolution::default(),
+                        )
+                        .unwrap()
+                };
+                let expected = transform_region(&image(&manual_design), rotation).unwrap();
+                let actual = image(&auto_design);
+                let difference = expected.difference(&actual).unwrap().area()
+                    + actual.difference(&expected).unwrap().area();
+                assert!(
+                    difference < 0.1,
+                    "{sheet:?} {separation:?} {name}: {difference} mm² changed"
+                );
+            }
+        }
     }
 }
 
@@ -572,7 +741,7 @@ fn auto_create_allows_large_leftover_edge_rails() {
         r#"<StepRepeat stepRef="board_cell" x="38" y="14" nx="1" ny="1" dx="134" dy="120" angle="0.00" mirror="false"/>"#
     ));
 
-    assert_array(&xml, 210.0, 148.0, 1);
+    assert_array(&xml, 148.0, 210.0, 1);
 }
 
 #[test]
@@ -647,7 +816,7 @@ fn created_board_array_vcuts_flow_to_svg_and_gerber() {
     // starts at the negated top edge.
     assert!(-viewbox.1 > 100.0);
     assert_eq!(
-        geometry::board_array_vscore_lines(&design(&ipc))
+        pcb_ir::dialects::ipc::board_array_vscore_lines(&design(&ipc))
             .unwrap()
             .len(),
         24
@@ -686,10 +855,10 @@ fn created_board_array_profile_gerber_derives_vscore_reliefs() {
 
     let ipc = Ipc2581::parse(&xml).unwrap();
     let layout = geometry::extract_layout(&ipc).unwrap();
-    let fabrication_profile = geometry::board_array_fabrication_profile(
+    let fabrication_profile = pcb_ir::dialects::ipc::board_array_fabrication_profile(
         &design(&ipc),
         &layout,
-        &geometry::board_array_vscore_lines(&design(&ipc)).unwrap(),
+        &pcb_ir::dialects::ipc::board_array_vscore_lines(&design(&ipc)).unwrap(),
         resolution,
     )
     .unwrap();
@@ -712,7 +881,7 @@ fn created_board_array_profile_gerber_derives_vscore_reliefs() {
     assert!(!profile.contains("G36*"));
     assert!(
         profile.matches("D01*").count()
-            > geometry::board_array_vscore_lines(&design(&ipc))
+            > pcb_ir::dialects::ipc::board_array_vscore_lines(&design(&ipc))
                 .unwrap()
                 .len(),
         "routed reliefs should emit closed contour strokes, not only the V-cut guide lines"
@@ -923,13 +1092,8 @@ fn explicit_copper_balance_region_round_trips_as_panel_geometry() {
     .pop()
     .unwrap();
     let features = balance_features(&balance).unwrap();
-    let void_count = features
-        .void_sets
-        .iter()
-        .map(|set| set.sites.len())
-        .sum::<usize>();
-    let (templates, features) = features.into_layer_features("TOP");
-    spec.generated_geometry.user_entries = templates;
+    let polyline_count = features.web.len();
+    let features = features.into_layer_features("TOP");
     spec.generated_geometry.layer_features.extend(
         features
             .into_iter()
@@ -939,21 +1103,17 @@ fn explicit_copper_balance_region_round_trips_as_panel_geometry() {
         balance.solution.mode,
         DenseCopperBalanceMode::Perforated { .. }
     ));
-    assert!(void_count > 0);
+    assert!(polyline_count > 0);
 
     let xml = write_board_array_xml(&input, &spec).unwrap();
-    assert!(xml.contains(r#"<Set polarity="NEGATIVE">"#));
-    for kind in ["plane", "full_void", "edge_void", "boundary_web"] {
-        assert!(xml.contains(&format!(
-            r#"<NonstandardAttribute name="diode.copper_balance" type="STRING" value="{kind}"/>"#
-        )));
-    }
+    assert!(!xml.contains(r#"<Set polarity="NEGATIVE">"#));
+    assert!(xml.contains(
+        r#"<NonstandardAttribute name="diode.copper_balance" type="STRING" value="web"/>"#
+    ));
+    assert!(xml.matches("<Polyline>").count() >= polyline_count);
 
     let parsed = Ipc2581::parse(&xml).unwrap();
-    assert!(xml.matches("<Contour>").count() > 0);
-    assert!(xml.matches("<EntryUser").count() > 0);
-    assert!(xml.matches("<Location ").count() >= void_count);
-    assert!(xml.matches("<UserPrimitiveRef").count() < void_count);
+    assert_eq!(xml.matches("<EntryUser").count(), 0);
 
     let mut top = geometry::extract_layer_for_view(
         &parsed,
@@ -962,10 +1122,6 @@ fn explicit_copper_balance_region_round_trips_as_panel_geometry() {
         Resolution::default(),
     )
     .unwrap();
-    assert!(
-        !top.feature_placement_groups.is_empty(),
-        "shared IPC Locations should remain a placement group"
-    );
     pcb_ir::dialects::ipc::process::expand_feature_placement_groups(&mut top);
     let copper_balance = |feature: &pcb_ir::dialects::ipc::Feature| {
         top.feature_set(feature)
@@ -978,28 +1134,24 @@ fn explicit_copper_balance_region_round_trips_as_panel_geometry() {
                 && !feature.is_fiducial())
             .all(copper_balance)
     );
-    // Paint the balance features in order: the plane, the voids that clear
-    // it, then the boundary web.
+    // All balancing features are positive strokes; paint them into one region.
     let round_trip = top
         .features
         .iter()
         .filter(|feature| {
             feature.source_step_kind == LayoutStepKind::Panel
-                && feature.kind == FeatureKind::Primitive
+                && feature.kind == FeatureKind::Trace
                 && copper_balance(feature)
         })
         .fold(ContourSet::empty(resolution), |image, feature| {
+            assert_eq!(feature.polarity, pcb_ir::geom::Polarity::Dark);
             let paint = ContourSet::from_painted_paths(
                 &top.arena,
                 feature.paths.slice(&top.arena.paths),
                 resolution,
             )
             .unwrap();
-            match feature.polarity {
-                pcb_ir::geom::Polarity::Dark => image.union(&paint),
-                pcb_ir::geom::Polarity::Clear => image.difference(&paint),
-            }
-            .unwrap()
+            image.union(&paint).unwrap()
         });
 
     assert!(!round_trip.is_empty());
@@ -1013,14 +1165,15 @@ fn explicit_copper_balance_region_round_trips_as_panel_geometry() {
 
     let package = manufacturing_package(&parsed, ArtworkScope::ArrayFlattened).unwrap();
     let top_gerber = gerber(&package, "F_Cu.gtl").unwrap();
-    assert!(top_gerber.contains("G36*"));
-    assert!(top_gerber.contains("G37*"));
+    // Perforated balancing emits standard round-aperture D01 draws only: no
+    // G36/G37 regions, no macros, no aperture blocks, and no clear polarity.
+    assert!(!top_gerber.contains("G36*"));
+    assert!(!top_gerber.contains("G37*"));
     assert!(top_gerber.contains("%SRX"));
     assert!(top_gerber.contains("%TA.AperFunction,CopperBalancing*%"));
+    assert!(top_gerber.contains("D01*"));
     // Manufacturing Gerbers expand array hierarchy for broad CAM compatibility.
     assert!(!top_gerber.contains("%ABD"));
-    // CAM importers composite every clear object, so the lattice ships
-    // dark-only: explicit regions for the interior and boundary alike.
     assert!(!top_gerber.contains("%AM"));
     assert!(!top_gerber.contains("%LPC*%"));
 
@@ -1036,27 +1189,11 @@ fn explicit_copper_balance_region_round_trips_as_panel_geometry() {
     }
     .unwrap();
     let parsed_gerber = gerberx2::GerberX2::parse(top_gerber).unwrap();
-    let mask = pcb_ir::dialects::artwork::compose_to_mask(
+    let gerber_copper = pcb_ir::dialects::artwork::compose_layer_image(
         &gerberx2::geometry::extract_document(&parsed_gerber, resolution.accuracy).unwrap(),
         resolution,
     )
     .unwrap();
-    let mut rings = Vec::new();
-    for layer in &mask.layers {
-        for shape in mask.shapes(layer) {
-            rings.extend(
-                pcb_ir::geom::ContourSet::from_contours(
-                    &mask.arena.path_contours(shape),
-                    pcb_ir::geom::FillRule::NonZero,
-                    resolution.strict(),
-                )
-                .unwrap()
-                .rings,
-            );
-        }
-    }
-    let gerber_copper =
-        ContourSet::from_rings(rings, pcb_ir::geom::FillRule::NonZero, resolution).unwrap();
     assert!(
         (gerber_copper.area() - ipc_copper.area()).abs() <= ipc_copper.area() * 1e-3,
         "Gerber area {}, IPC area {}",
@@ -1616,7 +1753,6 @@ fn assert_intent_eq(
     assert_eq!(before.domain, after.domain);
     assert_eq!(before.role, after.role);
     assert_eq!(before.operation, after.operation);
-    assert_eq!(before.material, after.material);
     assert_eq!(before.plating, after.plating);
     assert_eq!(before.side, after.side);
     assert_eq!(
@@ -1967,6 +2103,13 @@ fn mouse_bite_array_routes_slots_bridged_by_perforated_tabs() {
         array.profile.as_ref().unwrap().cutouts.len(),
         4 * tabs_per_board
     );
+    // The drill file tells the fabricator the break holes are not board holes.
+    let package = manufacturing_package(&reparsed, ArtworkScope::ArrayFlattened).unwrap();
+    let drill = gerber(&package, "NPTH.drl").unwrap();
+    assert!(
+        drill
+            .contains("; #@! TA.AperFunction,NonPlated,NPTH,MechanicalDrill,Breakout\nT01C0.381\n")
+    );
 }
 
 /// A `width` x `height` board whose courtyard leaves only the bottom edge
@@ -2308,4 +2451,474 @@ fn corners_hold_a_board_its_straight_sites_cannot() {
     )
     .unwrap();
     assert!(creation.warnings.is_empty(), "{:?}", creation.warnings);
+}
+
+const LEGEND_LAYERS: &str = r#"  <Layer name="F.Silk" layerFunction="SILKSCREEN" side="TOP" polarity="POSITIVE"/>
+  <Layer name="B.Silk" layerFunction="SILKSCREEN" side="BOTTOM" polarity="POSITIVE"/>"#;
+
+/// A board from the origin with copper, mask and legend on both sides and
+/// one TOP trace.
+fn board_fixture_with_legend_mm(width_mm: f64, height_mm: f64) -> String {
+    board_fixture(
+        &format!("{SURFACE_LAYERS}\n{LEGEND_LAYERS}"),
+        "",
+        &rectangle(0.0, 0.0, width_mm, height_mm),
+        &line_feature("TOP", (1.0, 2.0), (width_mm - 1.0, height_mm - 2.0), 0.8),
+    )
+}
+
+fn order_labels() -> ArrayLabels {
+    ArrayLabels {
+        part: Some("PCB-ETMK3".to_string()),
+        order: Some("DO-RVX0Y".to_string()),
+        run: Some("DN-4K2PQ".to_string()),
+    }
+}
+
+/// An automatic mouse-bite array of `xml` on `sheet` with rail artwork, and
+/// how many of its generated features are tooling, not artwork.
+fn rail_art_spec(xml: &str, sheet: AutoSheetSize, labels: &ArrayLabels) -> (BoardArraySpec, usize) {
+    let resolution = Resolution::default();
+    let ipc = Ipc2581::parse(xml).unwrap();
+    let root = primary_board_layout(&ipc).unwrap();
+    let (options, panelization) =
+        auto_board_array_options(&ipc, root, Some(sheet), resolution).unwrap();
+    let mut spec = build_board_array_spec(
+        &ipc,
+        root,
+        &options,
+        panelization,
+        Separation::MouseBite,
+        resolution,
+    )
+    .unwrap();
+    let tooling = spec.generated_geometry.layer_features.len();
+    rail_art::add_rail_art(&mut spec, &ipc, xml, labels, resolution).unwrap();
+    (spec, tooling)
+}
+
+/// The bounds of a generated line or contour, ink included.
+fn drawn_bounds(feature: &SetFeature) -> Option<BBox> {
+    use ipc2581::types::primitives::{UserPrimitive, UserShapeType};
+    match feature {
+        SetFeature::Stroke(Stroke {
+            path: StrokePath::Line(line),
+            line_desc: Some(LineDescGroup::Inline(pen)),
+        }) => Some(
+            BBox::spanning(
+                Point::new(line.start.x, line.start.y),
+                Point::new(line.end.x, line.end.y),
+            )
+            .expand(pen.line_width / 2.0),
+        ),
+        SetFeature::UserPrimitive(feature) => {
+            let UserPrimitive::UserSpecial(special) = &feature.primitive;
+            let UserShapeType::Contour(contour) = &special.shapes[0].shape else {
+                return None;
+            };
+            Some(polygon_bounds(&contour.polygon))
+        }
+        _ => None,
+    }
+}
+
+fn polygon_bounds(polygon: &Polygon) -> BBox {
+    let mut bounds = BBox::empty();
+    for point in polygon.points() {
+        bounds.include_point(Point::new(point.x, point.y));
+    }
+    bounds
+}
+
+/// Rail artwork is drawn on whatever the frame has left: on every sheet, in
+/// both packing orientations, with and without order labels, none of it
+/// reaches the array edge, a routed slot, a hole or a fiducial's mask
+/// opening, and its copper and mask openings stay in the outer 5 mm.
+#[test]
+fn rail_art_keeps_to_the_frame_and_clear_of_tooling() {
+    use AutoSheetSize::{A4, A5, A6, A7};
+    for (board, sheet, labels) in [
+        ((40.0, 30.0), A7, order_labels()),
+        ((40.0, 30.0), A6, order_labels()),
+        ((40.0, 30.0), A5, ArrayLabels::default()),
+        ((40.0, 30.0), A4, order_labels()),
+        ((13.0, 10.0), A7, order_labels()),
+        ((13.0, 10.0), A6, ArrayLabels::default()),
+        ((60.0, 18.0), A5, order_labels()),
+    ] {
+        let case = format!("{board:?} on {}", sheet.name());
+        let xml = board_fixture_with_legend_mm(board.0, board.1);
+        let (spec, tooling) = rail_art_spec(&xml, sheet, &labels);
+        let (tooling, art) = spec.generated_geometry.layer_features.split_at(tooling);
+
+        let grid = spec.grid;
+        let cells = (0..grid.rows)
+            .flat_map(|row| (0..grid.columns).map(move |column| (column, row)))
+            .map(|(column, row)| {
+                Point::new(
+                    spec.edge_rail_mm.left + f64::from(column) * grid.pitch_x_mm,
+                    spec.edge_rail_mm.bottom + f64::from(row) * grid.pitch_y_mm,
+                )
+            })
+            .collect::<Vec<_>>();
+        // Hole edges, and the mask openings of each side's fiducials.
+        let mut holes = Vec::new();
+        let mut openings = Vec::new();
+        for (scope, layer_feature) in tooling {
+            let origins = match scope {
+                GeneratedFeatureScope::Array => vec![Point::new(0.0, 0.0)],
+                GeneratedFeatureScope::BoardCell => cells.clone(),
+            };
+            for (feature, origin) in layer_feature
+                .features
+                .iter()
+                .flat_map(|feature| origins.iter().map(move |origin| (feature, *origin)))
+            {
+                match feature {
+                    SetFeature::Hole(hole) => holes.push((
+                        Point::new(hole.x + origin.x, hole.y + origin.y),
+                        hole.diameter / 2.0,
+                    )),
+                    SetFeature::Fiducial(fiducial)
+                        if layer_feature.layer_name.ends_with("Mask") =>
+                    {
+                        openings.push((
+                            layer_feature.layer_name.starts_with('F'),
+                            Point::new(
+                                fiducial.location.x + origin.x,
+                                fiducial.location.y + origin.y,
+                            ),
+                        ))
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(!holes.is_empty() && openings.len() >= 8, "{case}");
+        let slots = spec
+            .profile_cutouts
+            .iter()
+            .map(polygon_bounds)
+            .collect::<Vec<_>>();
+
+        let art = art
+            .iter()
+            .map(|(_, layer_feature)| (&layer_feature.layer_name, &layer_feature.features))
+            .chain(
+                spec.generated_geometry
+                    .overlays
+                    .iter()
+                    .map(|(layer, features)| (layer, features)),
+            )
+            .flat_map(|(layer, features)| {
+                features
+                    .iter()
+                    .map(move |feature| (layer.as_str(), feature))
+            })
+            .collect::<Vec<_>>();
+        for silk in ["F.Silk", "B.Silk"] {
+            let drawn = art.iter().filter(|(layer, _)| *layer == silk).count();
+            assert!(drawn > 100, "{case}: {drawn} features on {silk}");
+        }
+        let (width, height) = (grid.array_width_mm, grid.array_height_mm);
+        let sheet_inside =
+            BBox::new(Point::new(0.8, 0.8), Point::new(width - 0.8, height - 0.8)).expand(1e-6);
+        let inside_band = BBox::new(Point::new(5.0, 5.0), Point::new(width - 5.0, height - 5.0));
+        let distance = |bounds: BBox, point: Point| bounds.distance_to(BBox::from_point(point));
+        // Each side keeps room for a serial number the size of its Data
+        // Matrix: solid copper with no ink and no mask opening on it.
+        for (copper, side) in [("TOP", 'F'), ("BOTTOM", 'B')] {
+            let blank = art
+                .iter()
+                .filter(|(layer, _)| *layer == copper)
+                .filter_map(|(_, feature)| drawn_bounds(feature))
+                .find(|bounds| {
+                    let (long, short) = (
+                        bounds.width().max(bounds.height()),
+                        bounds.width().min(bounds.height()),
+                    );
+                    (long - 11.4).abs() < 1e-3 && (short - 4.2).abs() < 1e-3
+                })
+                .unwrap_or_else(|| panic!("{case}: no serial blank on {copper}"));
+            // On a side rail of the array as emitted, clear of the clamped
+            // top and bottom: an array packed turned is emitted a quarter
+            // turn round, its packing bottom and top as its sides.
+            let (low, high, extent) = if spec.packed_array_name.is_some() {
+                (blank.min.y, blank.max.y, height)
+            } else {
+                (blank.min.x, blank.max.x, width)
+            };
+            assert!(
+                high <= 5.0 + 1e-6 || low >= extent - 5.0 - 1e-6,
+                "{case}: serial blank on {copper} at {blank:?} is not on a side rail"
+            );
+            for (layer, feature) in &art {
+                // Legend and mask layers are named for their side. The
+                // marking layers declare the blank and are not fabricated.
+                let over = layer.starts_with(side)
+                    && *layer != copper
+                    && !layer.starts_with("Board_Array_Marking");
+                assert!(
+                    !over || !drawn_bounds(feature).unwrap().intersects(blank),
+                    "{case}: {layer} artwork on the serial blank at {blank:?}"
+                );
+            }
+        }
+        for (layer, feature) in art {
+            let bounds = drawn_bounds(feature).unwrap();
+            let what = format!("{case}: {layer} artwork at {bounds:?}");
+            assert!(
+                sheet_inside.contains_point(bounds.min) && sheet_inside.contains_point(bounds.max),
+                "{what} reaches the array edge"
+            );
+            assert!(
+                slots.iter().all(|slot| !bounds.intersects(*slot)),
+                "{what} crosses a routed slot"
+            );
+            assert!(
+                holes
+                    .iter()
+                    .all(|&(center, radius)| distance(bounds, center) >= radius + 0.2),
+                "{what} is on a hole"
+            );
+            let top = layer.starts_with('F') || layer == "TOP";
+            assert!(
+                openings
+                    .iter()
+                    .filter(|(top_side, _)| *top_side == top)
+                    .all(|&(_, center)| distance(bounds, center) >= 1.0 + 0.15),
+                "{what} is on a fiducial's mask opening"
+            );
+            if !layer.ends_with("Silk") {
+                assert!(
+                    !bounds.expand(-1e-6).intersects(inside_band),
+                    "{what} leaves the outer 5 mm"
+                );
+            }
+        }
+    }
+}
+
+/// Artwork through creation itself: the labelled array validates, balances
+/// around the artwork and carries legend ink on both sides; what cannot be
+/// drawn or printed is refused, and a board without legend layers is
+/// panelized without artwork.
+#[test]
+fn auto_mouse_bite_arrays_carry_rail_art_when_asked() {
+    let resolution = Resolution::default();
+    let input = board_fixture_with_legend_mm(13.0, 10.0);
+    let create = |xml: &str, balance, separation, labels: Option<&ArrayLabels>| {
+        create_auto_board_array(
+            xml,
+            Some(AutoSheetSize::A7),
+            balance,
+            separation,
+            labels,
+            resolution,
+        )
+    };
+    let legend_features = |xml: &str| {
+        // On whichever step holds the array's own features: the array, or
+        // the packed array under one emitted turned.
+        let ipc = Ipc2581::parse(xml).unwrap();
+        let steps = &ipc.ecad().unwrap().cad_data.steps;
+        steps
+            .iter()
+            .flat_map(|step| &step.layer_features)
+            .filter(|layer_feature| ipc.resolve(layer_feature.layer_ref).ends_with("Silk"))
+            .count()
+    };
+
+    let plain = create(&input, false, Separation::MouseBite, None).unwrap();
+    assert_eq!(legend_features(&plain.xml), 0);
+    let labels = order_labels();
+    let labelled = create(&input, true, Separation::MouseBite, Some(&labels)).unwrap();
+    assert_eq!(legend_features(&labelled.xml), 2);
+    assert!(labelled.copper_balance.is_some());
+
+    // Each side's serial blank is declared on a documentation layer of that
+    // side, where marking tooling finds it by attribute: one rectangle the
+    // size of the printed symbol, and one as long for the serial as text.
+    let ipc = Ipc2581::parse(&labelled.xml).unwrap();
+    for (name, side) in [
+        ("Board_Array_Marking_Top", Side::Top),
+        ("Board_Array_Marking_Bottom", Side::Bottom),
+    ] {
+        let layer = ipc
+            .ecad()
+            .unwrap()
+            .cad_data
+            .layers
+            .iter()
+            .find(|layer| ipc.resolve(layer.name) == name)
+            .unwrap_or_else(|| panic!("no {name} layer"));
+        assert_eq!(
+            (layer.layer_function, layer.side),
+            (LayerFunction::Document, Some(side))
+        );
+    }
+    let attribute = |layer_feature: &ipc2581::types::LayerFeature,
+                     set: &ipc2581::types::FeatureSet,
+                     name: &str| {
+        set.nonstandard_attributes
+            .slice(&layer_feature.nonstandard_attributes)
+            .iter()
+            .find(|attribute| ipc.resolve(attribute.name) == name)
+            .and_then(|attribute| attribute.value)
+            .map(|value| ipc.resolve(value).to_string())
+    };
+    let (mut blanks, mut texts) = (Vec::new(), Vec::new());
+    for layer_feature in ipc
+        .ecad()
+        .unwrap()
+        .cad_data
+        .steps
+        .iter()
+        .flat_map(|step| &step.layer_features)
+    {
+        for set in &layer_feature.sets {
+            let layer = ipc.resolve(layer_feature.layer_ref).to_string();
+            match attribute(layer_feature, set, "diode.marking_area").as_deref() {
+                Some("serial_data_matrix") => {}
+                Some("serial_text") => {
+                    let [blank] = set.features.slice(&layer_feature.features) else {
+                        panic!("a serial text set holds one feature");
+                    };
+                    let bounds = drawn_bounds(blank).unwrap();
+                    let (long, short) = (
+                        bounds.width().max(bounds.height()),
+                        bounds.width().min(bounds.height()),
+                    );
+                    assert!((long - 11.4).abs() < 1e-3 && short > 1.5, "{bounds:?}");
+                    texts.push(layer);
+                    continue;
+                }
+                _ => continue,
+            }
+            assert_eq!(
+                attribute(layer_feature, set, "diode.marking_area_symbol").as_deref(),
+                Some("ecc200_12x36")
+            );
+            assert_eq!(
+                attribute(layer_feature, set, "diode.marking_area_module_mm").as_deref(),
+                Some("0.3")
+            );
+            let [blank] = set.features.slice(&layer_feature.features) else {
+                panic!("a serial blank set holds one feature");
+            };
+            let bounds = drawn_bounds(blank).unwrap();
+            let (long, short) = (
+                bounds.width().max(bounds.height()),
+                bounds.width().min(bounds.height()),
+            );
+            assert!((long - 11.4).abs() < 1e-3 && (short - 4.2).abs() < 1e-3);
+            blanks.push(layer);
+        }
+    }
+    for found in [&mut blanks, &mut texts] {
+        found.sort();
+        assert_eq!(
+            *found,
+            ["Board_Array_Marking_Bottom", "Board_Array_Marking_Top"]
+        );
+    }
+
+    let error = create(&input, false, Separation::VScore, Some(&labels)).unwrap_err();
+    assert!(error.to_string().contains("mouse-bite"), "{error}");
+    let unprintable = ArrayLabels {
+        order: Some("DO 1".to_string()),
+        ..ArrayLabels::default()
+    };
+    let error = create(&input, false, Separation::MouseBite, Some(&unprintable)).unwrap_err();
+    assert!(format!("{error:#}").contains("order label"), "{error:#}");
+
+    let bare = board_fixture_with_top_line_mm();
+    let bare = create(&bare, false, Separation::MouseBite, Some(&labels)).unwrap();
+    assert!(!bare.xml.contains("Silk"));
+}
+
+/// Long labels on a small array still print every title field: the block
+/// claims its rail before the printed symbol, which then fits elsewhere.
+/// The five fields need about 81 mm of the 94 mm rail; without HASH the
+/// block is 10 mm shorter.
+#[test]
+fn rail_art_keeps_every_title_field_with_long_labels() {
+    let labels = ArrayLabels {
+        part: Some("PCB-PRODUCTION-A".to_string()),
+        order: Some("DO-PRODUCTION-42".to_string()),
+        run: Some("RUN-PROD-0001".to_string()),
+    };
+    let xml = board_fixture_with_legend_mm(40.0, 30.0);
+    let (spec, _) = rail_art_spec(&xml, AutoSheetSize::A7, &labels);
+    for silk in ["F.Silk", "B.Silk"] {
+        // The title block's frame is the longest rule on the side.
+        let longest = spec
+            .generated_geometry
+            .overlays
+            .iter()
+            .filter(|(layer, _)| layer.starts_with(silk))
+            .flat_map(|(_, features)| features)
+            .filter_map(|feature| match feature {
+                SetFeature::Stroke(Stroke {
+                    path: StrokePath::Line(line),
+                    line_desc: Some(LineDescGroup::Inline(pen)),
+                }) if (pen.line_width - 0.15).abs() < 1e-6 => {
+                    Some((line.end.x - line.start.x).hypot(line.end.y - line.start.y))
+                }
+                _ => None,
+            })
+            .fold(0.0, f64::max);
+        assert!(longest > 78.0, "{silk} title block is {longest} mm long");
+    }
+}
+
+/// The layer ladder numbers copper as it is stacked, not as it is declared:
+/// with BOTTOM declared second and stacked fourth, the numerals still step
+/// one cell at a time from TOP through GND and PWR to BOTTOM.
+#[test]
+fn rail_art_layer_ladder_follows_the_stackup() {
+    let layers = format!(
+        r#"{SURFACE_LAYERS}
+  <Layer name="GND" layerFunction="SIGNAL" side="INTERNAL" polarity="POSITIVE"/>
+  <Layer name="PWR" layerFunction="SIGNAL" side="INTERNAL" polarity="POSITIVE"/>
+{LEGEND_LAYERS}
+  <Stackup name="Primary" overallThickness="1.6">
+    <StackupGroup name="Primary_Group">
+      <StackupLayer layerOrGroupRef="TOP" thickness="0.035" sequence="1"/>
+      <StackupLayer layerOrGroupRef="GND" thickness="0.035" sequence="2"/>
+      <StackupLayer layerOrGroupRef="PWR" thickness="0.035" sequence="3"/>
+      <StackupLayer layerOrGroupRef="BOTTOM" thickness="0.035" sequence="4"/>
+    </StackupGroup>
+  </Stackup>"#
+    );
+    let xml = board_fixture(&layers, "", &rectangle(0.0, 0.0, 40.0, 30.0), "");
+    let (spec, _) = rail_art_spec(&xml, AutoSheetSize::A5, &order_labels());
+
+    // The only copper drawn with a pen is the ladder's numerals.
+    let numeral = |layer: &str| {
+        let mut bounds = BBox::empty();
+        for (_, layer_feature) in &spec.generated_geometry.layer_features {
+            if layer_feature.layer_name != layer {
+                continue;
+            }
+            for feature in &layer_feature.features {
+                if matches!(feature, SetFeature::Stroke(_)) {
+                    bounds = bounds.union(drawn_bounds(feature).unwrap());
+                }
+            }
+        }
+        assert!(!bounds.is_empty(), "no numeral on {layer}");
+        bounds.center()
+    };
+    let centers = ["TOP", "GND", "PWR", "BOTTOM"].map(numeral);
+    // One 1.7 mm cell along the rail each time; a numeral's ink may sit a
+    // hair off the others across it.
+    let first = centers[1] - centers[0];
+    for pair in centers.windows(2) {
+        let step = pair[1] - pair[0];
+        assert!(
+            (step.x.hypot(step.y) - 1.7).abs() < 0.05 && step.x * first.x + step.y * first.y > 0.0,
+            "{centers:?}"
+        );
+    }
 }

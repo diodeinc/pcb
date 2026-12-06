@@ -12,7 +12,6 @@ use gerberx2::trim_decimal;
 use gerberx2::write_layer;
 use ipc2581::types::{LayerFunction, Side as IpcSide, StandardPrimitive, ecad::Layer};
 
-use crate::geometry;
 use gerberx2::from_artwork::lower_artwork_layer;
 use gerberx2::from_artwork::{ArtworkDocument as GerberArtwork, LayerAttributes, ObjectAttributes};
 use pcb_ir::dialects::artwork::{
@@ -26,10 +25,10 @@ use pcb_ir::dialects::ipc::{
     FeatureRole, FiducialKind, LayoutPurpose, PlatingKind, PrimitiveRef, ProfileSet,
     lower_layer_to_artwork_objects_with, lower_layer_to_artwork_with, profile_occurrences_for,
 };
+use pcb_ir::dialects::ipc::{Design, Document, LayerId};
 use pcb_ir::dialects::{LayerRole, Side as IrSide};
 use pcb_ir::geom::path::ContourBuf;
 use pcb_ir::geom::{BBox, Paint, Polarity, Span, StrokeStyle};
-use pcb_ir::import::ipc2581::{GeometryDocument, ImportedDesign, LayerId};
 #[cfg(not(target_family = "wasm"))]
 use rayon::prelude::*;
 
@@ -39,7 +38,7 @@ pub(crate) type StandardPrimitives<'a> = HashMap<ipc2581::Symbol, &'a StandardPr
 
 /// The dictionary's standard primitives by id. The first entry of an id
 /// wins, as a scan of the dictionary finds it.
-pub(crate) fn standard_primitives(imported: &ImportedDesign) -> StandardPrimitives<'_> {
+pub(crate) fn standard_primitives(imported: &Design) -> StandardPrimitives<'_> {
     imported
         .content
         .dictionary_standard
@@ -54,6 +53,8 @@ pub(crate) fn standard_primitives(imported: &ImportedDesign) -> StandardPrimitiv
 pub struct GerberX2File {
     pub filename: String,
     pub contents: String,
+    /// What the source layer holds that this image does not carry.
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -67,7 +68,7 @@ pub struct GerberExportOptions {
 const PROFILE_STROKE_WIDTH_MM: f64 = 0.05;
 
 pub fn build_gerber_x2_files(
-    imported: &ImportedDesign,
+    imported: &Design,
     view: ArtworkScope,
     options: &GerberExportOptions,
     resolution: Resolution,
@@ -135,9 +136,16 @@ pub fn build_gerber_x2_files(
         if plan.role == GerberLayerRole::Profile && layer.objects.is_empty() {
             return Ok(None);
         }
+        let mut warnings = Vec::new();
+        for diagnostic in &artwork.diagnostics {
+            if !warnings.contains(&diagnostic.message) {
+                warnings.push(diagnostic.message.clone());
+            }
+        }
         Ok(Some(GerberX2File {
             filename: plan.filename.clone(),
             contents: write_layer(&layer)?,
+            warnings,
         }))
     };
     #[cfg(not(target_family = "wasm"))]
@@ -188,15 +196,11 @@ enum GerberLayerRole {
 }
 
 fn export_layer_plans<'a>(
-    imported: &ImportedDesign,
+    imported: &Design,
     layers: &'a [Layer],
     include_auxiliary_layers: bool,
 ) -> Vec<ExportLayerPlan<'a>> {
-    let copper_count = layers
-        .iter()
-        .filter(|layer| gerber_layer_role(layer.layer_function) == Some(GerberLayerRole::Copper))
-        .count();
-    let mut copper_index = 0;
+    let copper_stack = imported.copper_stack();
     let mut plans = Vec::new();
     let mut used_filenames = HashSet::new();
 
@@ -207,17 +211,14 @@ fn export_layer_plans<'a>(
         if !include_auxiliary_layers && role.is_auxiliary() {
             continue;
         }
-        if role == GerberLayerRole::Copper {
-            copper_index += 1;
-        }
+        // A copper layer's number is its place in the stack, not in the file.
+        let copper_number = copper_stack
+            .iter()
+            .position(|name| *name == layer.name)
+            .map_or(0, |place| place + 1);
         let source_layer_name = imported.resolve(layer.name);
-        let (filename, file_function) = layer_output(
-            role,
-            layer.side,
-            copper_index,
-            copper_count,
-            source_layer_name,
-        );
+        let (filename, file_function) =
+            layer_output(role, layer.side, copper_number, source_layer_name);
         plans.push(ExportLayerPlan {
             layer_id: LayerId(layer_index as u32),
             layer,
@@ -343,8 +344,7 @@ impl GerberLayerRole {
 fn layer_output(
     role: GerberLayerRole,
     side: Option<IpcSide>,
-    copper_index: usize,
-    copper_count: usize,
+    copper_number: usize,
     source_layer_name: &str,
 ) -> (String, Vec<String>) {
     let fields = |fields: &[&str]| fields.iter().map(|field| field.to_string()).collect();
@@ -360,17 +360,16 @@ fn layer_output(
     };
     match role {
         GerberLayerRole::Copper => {
-            let (filename, index, side) = match side {
-                Some(IpcSide::Top) => ("F_Cu.gtl".to_string(), 1, "Top"),
-                Some(IpcSide::Bottom) => ("B_Cu.gbl".to_string(), copper_count, "Bot"),
+            let (filename, side) = match side {
+                Some(IpcSide::Top) => ("F_Cu.gtl".to_string(), "Top"),
+                Some(IpcSide::Bottom) => ("B_Cu.gbl".to_string(), "Bot"),
                 // KiCad numbers inner layers from 1, excluding the top layer.
-                _ => (
-                    format!("In{0}_Cu.g{0}", copper_index - 1),
-                    copper_index,
-                    "Inr",
-                ),
+                _ => (format!("In{0}_Cu.g{0}", copper_number - 1), "Inr"),
             };
-            (filename, fields(&["Copper", &format!("L{index}"), side]))
+            (
+                filename,
+                fields(&["Copper", &format!("L{copper_number}"), side]),
+            )
         }
         GerberLayerRole::Paste => outer("F_Paste.gtp", "B_Paste.gbp", "Paste"),
         GerberLayerRole::Soldermask => outer("F_Mask.gts", "B_Mask.gbs", "Soldermask"),
@@ -440,8 +439,8 @@ impl GerberPart {
     }
 }
 
-fn gerber_part_for_ipc_view(imported: &ImportedDesign, view: ArtworkScope) -> Result<GerberPart> {
-    let step = geometry::step_artwork::root_step(imported, false)?;
+fn gerber_part_for_ipc_view(imported: &Design, view: ArtworkScope) -> Result<GerberPart> {
+    let step = pcb_ir::dialects::ipc::step_graph::root_step(imported, false)?;
     Ok(if view == ArtworkScope::Board || !step.is_panel() {
         GerberPart::Single
     } else if imported.resolve(step.name) == crate::steps::FAB_PANEL_STEP_NAME {
@@ -476,9 +475,9 @@ fn layer_attributes(
 }
 
 fn artwork_from_ipc_layer(
-    imported: &ImportedDesign,
+    imported: &Design,
     standard_primitives: &StandardPrimitives,
-    doc: &GeometryDocument,
+    doc: &Document,
     spec: GerberArtworkSpec,
 ) -> GerberArtwork {
     let layer = &doc.layers[0];
@@ -512,7 +511,7 @@ fn artwork_from_ipc_layer(
 /// One layer of the Step graph under the primary Step, each Step normalized
 /// to positive artwork and lowered once in its own coordinates.
 fn hierarchical_artwork_from_ipc_layer(
-    imported: &ImportedDesign,
+    imported: &Design,
     standard_primitives: &StandardPrimitives,
     layer: LayerId,
     layer_name: &str,
@@ -527,10 +526,10 @@ fn hierarchical_artwork_from_ipc_layer(
         bbox: BBox::empty(),
         meta: spec.meta,
     };
-    geometry::step_artwork::step_graph_artwork(
+    pcb_ir::dialects::ipc::step_graph::step_graph_artwork(
         imported,
         layer,
-        geometry::step_artwork::root_step(imported, false)?,
+        pcb_ir::dialects::ipc::step_graph::root_step(imported, false)?,
         header,
         |step, mut local, artwork| {
             retain_gerber_features(&mut local, spec.role);
@@ -559,7 +558,7 @@ fn hierarchical_artwork_from_ipc_layer(
 /// whose finished dimensions are carried separately by the plated NC files.
 /// Filter only the export copy, before normalization subtracts the cavities;
 /// the imported material geometry still needs them for viewers and DFM.
-fn retain_gerber_features(doc: &mut GeometryDocument, role: GerberLayerRole) {
+fn retain_gerber_features(doc: &mut Document, role: GerberLayerRole) {
     if role == GerberLayerRole::Copper {
         pcb_ir::dialects::ipc::process::retain_features(doc, |feature| {
             !(feature.is_drill_like()
@@ -620,7 +619,7 @@ struct GerberArtworkSpec {
 }
 
 fn synthetic_profile_gerber_file(
-    imported: &ImportedDesign,
+    imported: &Design,
     view: ArtworkScope,
     accuracy: GeometryAccuracy,
 ) -> Result<Option<GerberX2File>> {
@@ -630,32 +629,42 @@ fn synthetic_profile_gerber_file(
 }
 
 fn board_array_profile_gerber_files(
-    imported: &ImportedDesign,
+    imported: &Design,
     relief_debug_dir: Option<&Path>,
     resolution: Resolution,
 ) -> Result<Vec<GerberX2File>> {
     let doc = &imported.geometry;
-    let score_lines = geometry::board_array_vscore_lines(imported)?;
+    let score_lines = pcb_ir::dialects::ipc::board_array_vscore_lines(imported)?;
     #[cfg(not(feature = "cli"))]
     if relief_debug_dir.is_some() {
         bail!("filesystem debug output requires the cli feature");
     }
     #[cfg(feature = "cli")]
     let profile = if let Some(debug_dir) = relief_debug_dir {
-        let (profile, relief_debug) = geometry::board_array_fabrication_profile_with_debug(
+        let (profile, relief_debug) =
+            pcb_ir::dialects::ipc::board_array_fabrication_profile_with_debug(
+                imported,
+                doc,
+                &score_lines,
+                resolution,
+            )?;
+        write_vscore_relief_debug(debug_dir, &relief_debug)?;
+        profile
+    } else {
+        pcb_ir::dialects::ipc::board_array_fabrication_profile(
             imported,
             doc,
             &score_lines,
             resolution,
-        )?;
-        write_vscore_relief_debug(debug_dir, &relief_debug)?;
-        profile
-    } else {
-        geometry::board_array_fabrication_profile(imported, doc, &score_lines, resolution)?
+        )?
     };
     #[cfg(not(feature = "cli"))]
-    let profile =
-        geometry::board_array_fabrication_profile(imported, doc, &score_lines, resolution)?;
+    let profile = pcb_ir::dialects::ipc::board_array_fabrication_profile(
+        imported,
+        doc,
+        &score_lines,
+        resolution,
+    )?;
     if profile.purpose == LayoutPurpose::Product {
         let mut contour_groups = profile.array_outlines;
         contour_groups.push(profile.material_removal);
@@ -670,35 +679,30 @@ fn board_array_profile_gerber_files(
         .collect());
     }
 
-    [
-        (
-            "Fab Panel Outline",
-            "Fab_Panel_Outline.gm1",
-            profile.array_outlines,
-        ),
-        (
-            "Assembly Panel Outlines",
-            "Assembly_Panel_Outlines.gm1",
-            profile.assembly_panel_outlines,
-        ),
-        (
-            "Board Cutouts",
-            "Board_Cutouts.gm1",
-            vec![profile.material_removal],
-        ),
-    ]
-    .into_iter()
-    .filter_map(|(layer_name, filename, contour_groups)| {
-        profile_gerber_file(
-            layer_name,
-            filename,
-            contour_groups,
-            GerberPart::FabricationPanel,
-            resolution.accuracy,
-        )
-        .transpose()
-    })
-    .collect()
+    // One profile: the stock edge, with the cutouts inside the assembly
+    // panels as its openings. The assembly panels' own outlines are where
+    // they are routed out, a drawing of the arrays rather than a second
+    // profile, which CAM and readers alike would take for openings in the
+    // first.
+    let mut profile_groups = profile.array_outlines;
+    profile_groups.push(profile.material_removal);
+    let outline = profile_gerber_file(
+        "Fab Panel Outline",
+        "Fab_Panel_Outline.gm1",
+        profile_groups,
+        GerberPart::FabricationPanel,
+        resolution.accuracy,
+    )?;
+    let mut arrays = profile_artwork("Assembly Panel Outlines", GerberPart::FabricationPanel);
+    arrays.layers[0].meta.file_function = vec!["ArrayDrawing".to_string()];
+    for contours in profile.assembly_panel_outlines {
+        append_profile_payloads(&mut arrays, 0, contours);
+    }
+    for object in &mut arrays.objects {
+        object.meta.aperture_function = None;
+    }
+    let arrays = profile_file(&arrays, "Assembly_Panel_Outlines.gm1", resolution.accuracy)?;
+    Ok(outline.into_iter().chain(arrays).collect())
 }
 
 fn profile_gerber_file(
@@ -748,6 +752,7 @@ fn profile_file(
     Ok(Some(GerberX2File {
         filename: filename.to_string(),
         contents: write_layer(&lower_artwork_layer(artwork, accuracy)?)?,
+        warnings: Vec::new(),
     }))
 }
 
@@ -888,7 +893,7 @@ fn payloads_bbox(payloads: &[ContourBuf]) -> BBox {
 fn append_profile_occurrences(
     artwork: &mut GerberArtwork,
     layer: u32,
-    doc: &GeometryDocument,
+    doc: &Document,
     profile_set: ProfileSet,
 ) {
     for occurrence in profile_occurrences_for(doc, profile_set) {
@@ -974,8 +979,8 @@ pub(crate) fn catalogue_aperture(
 }
 
 fn object_attributes(
-    imported: &ImportedDesign,
-    doc: &GeometryDocument,
+    imported: &Design,
+    doc: &Document,
     feature: &Feature,
     role: GerberLayerRole,
     side: IrSide,
@@ -1004,7 +1009,7 @@ fn object_attributes(
 }
 
 fn aperture_function(
-    doc: &GeometryDocument,
+    doc: &Document,
     feature: &Feature,
     role: GerberLayerRole,
     side: IrSide,
@@ -1028,7 +1033,7 @@ fn aperture_function(
 /// What a copper feature is, from the most to the least specific thing the
 /// source says about it.
 fn copper_aperture_function(
-    doc: &GeometryDocument,
+    doc: &Document,
     feature: &Feature,
     side: IrSide,
 ) -> &'static [&'static str] {
@@ -1668,8 +1673,14 @@ mod tests {
 
     #[test]
     fn multilayer_copper_filenames_keep_physical_x2_numbering() {
-        for copper_count in [2, 4, 12] {
-            let layers = (1..=copper_count)
+        // The stack runs top, inner, bottom however the file declares it.
+        for (copper_count, outer_first) in [(2, false), (4, false), (12, false), (4, true)] {
+            let mut order = (1..=copper_count).collect::<Vec<_>>();
+            if outer_first {
+                order.rotate_right(1);
+            }
+            let layers = order
+                .into_iter()
                 .map(|index| {
                     let side = if index == 1 {
                         "TOP"
@@ -1722,6 +1733,30 @@ mod tests {
                 gerberx2::GerberX2::parse(contents).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn a_package_warns_of_what_its_gerbers_leave_out() {
+        // One pad images; the other names a primitive the file lacks.
+        let features = format!(
+            r#"<Set net="N1">{}<Pad padstackDefRef="padstack"><Location x="8" y="3"/>
+               <StandardPrimitiveRef id="gone"/></Pad></Set>"#,
+            pads([(2.0, 3.0, "")])
+        );
+        let package =
+            manufacturing_package(&top_copper_board(CIRCLE_1, &features), ArtworkScope::Board);
+        let [warning] = package.warnings.as_slice() else {
+            panic!("{:?}", package.warnings);
+        };
+        assert!(warning.starts_with("F_Cu.gtl: "), "{warning}");
+        assert!(warning.contains("'gone'"), "{warning}");
+
+        let clean = top_copper_board(CIRCLE_1, &format!("<Set>{}</Set>", pads([(2.0, 3.0, "")])));
+        assert!(
+            manufacturing_package(&clean, ArtworkScope::Board)
+                .warnings
+                .is_empty()
+        );
     }
 
     #[test]
@@ -2097,8 +2132,14 @@ mod tests {
             let ipc = ipc::Ipc2581::parse(&source.replace("SIGNAL", function)).unwrap();
 
             // Check source import and normalization before exporting.
-            let mut doc = pcb_ir::import::ipc2581::extract_layer(&ipc, "TOP", resolution).unwrap();
-            let image = |doc: &GeometryDocument| {
+            let mut doc = crate::geometry::extract_layer_for_view(
+                &ipc,
+                "TOP",
+                ArtworkScope::ArrayFlattened,
+                resolution,
+            )
+            .unwrap();
+            let image = |doc: &Document| {
                 pcb_ir::geom::ContourSet::from_painted_paths(
                     &doc.arena,
                     doc.features
@@ -2433,13 +2474,17 @@ mod tests {
             let geometry = extracted(contents);
             geometry.validate().unwrap();
 
-            let mask = pcb_ir::dialects::artwork::compose_to_mask(&geometry, resolution).unwrap();
-            mask.validate().unwrap();
-            let svg = pcb_ir::render::svg(&mask, &pcb_ir::render::RenderOptions::layer(0));
-            assert!(svg.contains("<svg"), "{filename} did not render SVG");
+            pcb_ir::dialects::artwork::compose_layer_image(&geometry, resolution)
+                .unwrap_or_else(|error| panic!("{filename} did not compose: {error}"));
         }
 
-        let mut layer = geometry::extract_layer(&ipc, "F.Cu", resolution).unwrap();
+        let mut layer = crate::geometry::extract_layer_for_view(
+            &ipc,
+            "F.Cu",
+            ArtworkScope::ArrayFlattened,
+            resolution,
+        )
+        .unwrap();
         pcb_ir::dialects::ipc::process::normalize_for_artwork(&mut layer, resolution).unwrap();
         let artwork = pcb_ir::dialects::ipc::lower_layer_to_artwork(
             &layer,
@@ -2448,10 +2493,6 @@ mod tests {
             pcb_ir::dialects::Side::Top,
         );
         artwork.validate().unwrap();
-        let mask = pcb_ir::dialects::artwork::compose_to_mask(&artwork, resolution).unwrap();
-        mask.validate().unwrap();
-        assert!(
-            pcb_ir::render::svg(&mask, &pcb_ir::render::RenderOptions::layer(0)).contains("<svg")
-        );
+        pcb_ir::dialects::artwork::compose_layer_image(&artwork, resolution).unwrap();
     }
 }

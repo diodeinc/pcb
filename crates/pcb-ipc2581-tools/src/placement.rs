@@ -1,9 +1,9 @@
 use anyhow::Result;
 use pcb_ir::dialects::assembly::Scope;
+use pcb_ir::dialects::ipc::Design;
 use pcb_ir::dialects::placement::{Document as PlacementDocument, lower_single_board};
-use pcb_ir::import::ipc2581::ImportedDesign;
 
-pub fn extract_single_board_placements(imported: &ImportedDesign) -> Result<PlacementDocument> {
+pub fn extract_single_board_placements(imported: &Design) -> Result<PlacementDocument> {
     lower_single_board(&imported.assembly_document(Scope::BoardArray)?)
 }
 
@@ -13,7 +13,7 @@ mod tests {
     use std::io::Cursor;
 
     use ipc2581::Ipc2581;
-    use pcb_ir::dialects::assembly::BomCategory;
+    use pcb_ir::dialects::assembly::{BomCategory, Population};
     use pcb_ir::dialects::placement::PlacementSide;
     use pcb_ir::geom::Point;
 
@@ -57,6 +57,68 @@ mod tests {
         assert_eq!(component.side, PlacementSide::Top);
         assert_eq!(component.at, Point::new(1.25, 2.5));
         assert_eq!(component.rotation_degrees, 90.0);
+    }
+
+    /// One BOM per variant: `second` names the BOM the design is built to.
+    fn two_variants(second: &str) -> Result<PlacementDocument> {
+        let bom = |name: &str, r1: &str, r2: &str| {
+            format!(
+                r#"<Bom name="{name}"><BomHeader assembly="{name}" revision="1"/>
+    <BomItem OEMDesignNumberRef="10k" quantity="2" category="ELECTRICAL">
+      <RefDes name="R1" packageRef="R_0603" populate="{r1}" layerRef="F.Cu"/>
+      <RefDes name="R2" packageRef="R_0603" populate="{r2}" layerRef="F.Cu"/>
+      <RefDes name="R2" packageRef="R_0603" populate="true" layerRef="F.Cu"/>
+    </BomItem></Bom>"#
+            )
+        };
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<IPC-2581 revision="C" xmlns="http://webstds.ipc.org/2581">
+  <Content roleRef="owner">
+    <FunctionMode mode="ASSEMBLY"/>
+    <StepRef name="board"/>
+    <BomRef name="{second}"/>
+  </Content>
+  {}
+  {}
+  <Ecad>
+    <CadHeader units="MILLIMETER"/>
+    <CadData>
+      <Layer name="F.Cu" layerFunction="COMPONENT_TOP" side="TOP"/>
+      <Step name="board" type="BOARD">
+        <Component refDes="R1" packageRef="R_0603" part="10k" layerRef="F.Cu" mountType="SMT">
+          <Location x="1" y="2"/>
+        </Component>
+        <Component refDes="R2" packageRef="R_0603" part="10k" layerRef="F.Cu" mountType="SMT">
+          <Location x="3" y="2"/>
+        </Component>
+      </Step>
+    </CadData>
+  </Ecad>
+</IPC-2581>"#,
+            bom("fitted", "true", "true"),
+            bom("depopulated", "false", "false"),
+        );
+        let ipc = Ipc2581::parse(&xml).unwrap();
+        extract_single_board_placements(
+            &import_design(&ipc, pcb_ir::geom::Resolution::default()).unwrap(),
+        )
+    }
+
+    #[test]
+    fn population_follows_the_bom_the_design_is_built_to() {
+        // The variants disagree about both parts; only the BOM the design
+        // names decides.
+        let fitted = two_variants("fitted").unwrap();
+        assert!(
+            fitted
+                .components
+                .iter()
+                .all(|component| component.population == Population::Populate)
+        );
+        // That BOM lists R2 twice, and disagrees with itself.
+        let error = two_variants("depopulated").unwrap_err();
+        assert!(error.to_string().contains("'R2'"), "{error:#}");
     }
 
     #[test]

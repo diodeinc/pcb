@@ -11,7 +11,7 @@ pub const AUTO_SHEETS: [AutoSheetSize; 5] = [
     AutoSheetSize::A3,
 ];
 const AUTO_MIN_EDGE_RAIL_MM: f64 = 5.0;
-const AUTO_MAX_GRID_COUNT: u32 = 10;
+pub(crate) const AUTO_MAX_GRID_COUNT: u32 = 10;
 
 #[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +63,22 @@ impl AutoSheetSize {
 pub struct TargetSizeMm {
     pub width: f64,
     pub height: f64,
+}
+
+impl TargetSizeMm {
+    /// Prefer a height near A5's 210 mm: smaller sheets stand upright,
+    /// larger sheets lie horizontally. This is applied after packing.
+    pub fn output_orientation(self) -> Self {
+        let portrait = self.width.max(self.height) <= 210.0;
+        if (self.height >= self.width) == portrait {
+            self
+        } else {
+            Self {
+                width: self.height,
+                height: self.width,
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]

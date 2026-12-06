@@ -7,7 +7,6 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
 
 use pcb_sexpr::edit::{Edit, apply};
 use pcb_sexpr::kicad::symbol::property_name_value;
@@ -459,13 +458,68 @@ pub fn fix(mut sources: Vec<String>) -> Vec<String> {
     }
 }
 
+/// Check one symbol of `library` for issues over which KiCad refuses to load it.
+pub fn check_symbol_blocking(library: &KicadSymbolLibrary, name: &str) -> Vec<SymbolIssue> {
+    let Ok(Some((source, offset, node))) = library.definition(name) else {
+        return Vec::new();
+    };
+    let def = Def {
+        source,
+        offset,
+        name: name.to_string(),
+        node,
+    };
+    if let Some(target) = child(def.items(), "extends")
+        .and_then(Sexpr::as_list)
+        .and_then(|extends| extends.get(1))
+        .filter(|target| target.as_atom().is_some_and(|n| !n.is_empty()))
+    {
+        let parent = target.as_atom().unwrap_or_default();
+        if parent != def.name && !library.has_symbol(parent) {
+            let message = format!(
+                "{}: extends {}, which this library does not define",
+                def.name,
+                quoted(target)
+            );
+            return vec![def.issue(&EXTENDS, target.span, message)];
+        }
+    }
+    let mut issues = Vec::new();
+    check_forms(&def, true, &mut issues);
+    check_unit_names(&def, &mut issues);
+    issues
+}
+
 /// Every issue over which KiCad refuses to load `library`: a fault in a
 /// file, else those of each symbol, as KiCad reads every definition.
 pub fn unloadable(library: &KicadSymbolLibrary) -> Vec<SymbolIssue> {
-    // A file fault is a `symbol.parse` issue, which always blocks.
-    let mut issues = library_issues(library);
-    issues.retain(SymbolIssue::blocks_kicad);
-    issues
+    unloadable_with(library, |names| {
+        names
+            .iter()
+            .flat_map(|name| check_symbol_blocking(library, name))
+            .collect()
+    })
+}
+
+/// Like [`unloadable`], letting callers run per-symbol checks in parallel.
+pub fn unloadable_with(
+    library: &KicadSymbolLibrary,
+    check_names: impl FnOnce(&[&str]) -> Vec<SymbolIssue>,
+) -> Vec<SymbolIssue> {
+    if let Some(issues) = library.unloadable.get() {
+        return issues.clone();
+    }
+    let computed = if let Some(fault) = check_library(library) {
+        vec![fault]
+    } else {
+        let names = library.symbol_names();
+        let mut issues = check_names(&names);
+        if !issues.is_empty() {
+            issues.sort_by_key(|issue| (issue.source, issue.span.start));
+        }
+        issues
+    };
+    library.unloadable.get_or_init(|| computed).clone()
 }
 
 /// The fault in a file of `library`, else the issues of each symbol.
@@ -553,15 +607,21 @@ fn library_fault(text: &str) -> Option<(usize, String, Vec<Edit>)> {
             source: 0,
             offset: range.start,
             name: String::new(),
-            node: Arc::new(node),
+            node: std::sync::Arc::new(node),
         };
         let mut fault = None;
-        check_form(&def.node, role, &def, &mut |rule, span, message, fix| {
-            if rule.kind == PARSE.kind {
-                let at = def.in_source(span).start;
-                fault.get_or_insert((at, message, fix.into_iter().collect()));
-            }
-        });
+        check_form(
+            &def.node,
+            role,
+            &def,
+            true,
+            &mut |rule, span, message, fix| {
+                if rule.kind == PARSE.kind {
+                    let at = def.in_source(span).start;
+                    fault.get_or_insert((at, message, fix.into_iter().collect()));
+                }
+            },
+        );
         if fault.is_some() {
             return fault;
         }
@@ -629,15 +689,17 @@ pub fn check_symbol(
     let mut issues = Vec::new();
     check_properties(&chain, &mut issues);
     for def in &chain {
-        check_forms(def, &mut issues);
+        check_forms(def, false, &mut issues);
     }
     // Pads are compared with the pins a component gets from loading. A
     // footprint without pads is a mechanical outline and a symbol without
     // pins a mechanical part: neither has a pinout to compare.
-    let loaded = library.resolved(name).ok().flatten();
+    let loaded = footprint
+        .filter(|footprint| !footprint.numbers.is_empty())
+        .and_then(|_| library.resolved(name).ok().flatten());
     let pairing = footprint
         .zip(loaded.as_deref())
-        .filter(|(footprint, loaded)| !footprint.numbers.is_empty() && !loaded.pins().is_empty());
+        .filter(|(_, loaded)| !loaded.pins().is_empty());
     check_body(body, pairing, &mut issues);
     issues.sort_by_key(|issue| (issue.source, issue.span.start));
     issues
@@ -649,7 +711,7 @@ struct Def {
     /// Byte offset of the definition, which its node's spans are relative to.
     offset: usize,
     name: String,
-    node: Arc<Sexpr>,
+    node: std::sync::Arc<Sexpr>,
 }
 
 impl Def {
@@ -763,14 +825,14 @@ fn check_properties(chain: &[Def], issues: &mut Vec<SymbolIssue>) {
 
 /// Walk a definition against KiCad's grammar for what KiCad rejects or
 /// would not write.
-fn check_forms(def: &Def, issues: &mut Vec<SymbolIssue>) {
+fn check_forms(def: &Def, blocking_only: bool, issues: &mut Vec<SymbolIssue>) {
     let mut report = |rule: &Rule, span: Span, message: String, fix: Option<Edit>| {
         let named = (!def.name.is_empty()).then(|| format!("{}: ", def.name));
         let mut issue = def.issue(rule, span, named.unwrap_or_default() + &message);
         issue.fix.extend(fix);
         issues.push(issue);
     };
-    check_form(&def.node, "symbol", def, &mut report);
+    check_form(&def.node, "symbol", def, blocking_only, &mut report);
     // KiCad reads the name as a library identifier.
     if let Some(name) = def.items().get(1)
         && let Some(illegal) = unit_prefix(name.as_atom().unwrap_or_default())
@@ -790,11 +852,12 @@ fn check_form(
     node: &Sexpr,
     role: &str,
     def: &Def,
+    blocking_only: bool,
     report: &mut impl FnMut(&Rule, Span, String, Option<Edit>),
 ) {
     let items = node.as_list().unwrap_or_default();
     let form = form(role);
-    let what = match role {
+    let what = || match role {
         "symbol" => "a symbol".to_string(),
         "unit" => "a unit symbol".to_string(),
         _ => format!("`{}`", items.first().map_or("()".into(), raw)),
@@ -805,11 +868,11 @@ fn check_form(
             (Atom::Flag(_), Some(next)) if atom.accepts(next) => rest = &rest[1..],
             (Atom::Flag(_), _) => {}
             (_, Some(next)) => {
-                check_atom(*atom, next, node, role, def, report);
+                check_atom(*atom, next, node, role, def, blocking_only, report);
                 rest = &rest[1..];
             }
             (_, None) => {
-                let message = format!("{what} is missing {}", atom.expected());
+                let message = format!("{} is missing {}", what(), atom.expected());
                 return report(&PARSE, head_span(node), message, None);
             }
         }
@@ -817,11 +880,14 @@ fn check_form(
     for item in rest {
         let Some(list) = item.as_list() else {
             match form.rest {
-                Some(atom) => check_atom(atom, item, node, role, def, report),
+                Some(atom) => check_atom(atom, item, node, role, def, blocking_only, report),
                 None if item.as_sym().is_some_and(|word| form.bare.contains(&word)) => {}
                 None => {
-                    let message =
-                        format!("`{}` is not something KiCad accepts in {what}", raw(item));
+                    let message = format!(
+                        "`{}` is not something KiCad accepts in {}",
+                        raw(item),
+                        what()
+                    );
                     report(&PARSE, item.span, message, None);
                 }
             }
@@ -829,10 +895,10 @@ fn check_form(
         };
         let head = list.first().and_then(Sexpr::as_sym).unwrap_or_default();
         match child_role(role, head) {
-            Some(role) => check_form(item, role, def, report),
+            Some(role) => check_form(item, role, def, blocking_only, report),
             None => {
                 let found = list.first().map_or("()".into(), raw);
-                let message = format!("`{found}` is not something KiCad accepts in {what}");
+                let message = format!("`{found}` is not something KiCad accepts in {}", what());
                 report(&PARSE, head_span(item), message, None);
             }
         }
@@ -845,17 +911,24 @@ fn check_atom(
     parent: &Sexpr,
     role: &str,
     def: &Def,
+    blocking_only: bool,
     report: &mut impl FnMut(&Rule, Span, String, Option<Edit>),
 ) {
-    let written = raw(node);
-    if atom.is_number() && !is_plain_decimal(&written) {
-        let fix = plain_decimal(&written).map(|plain| def.edit(node.span, plain));
-        let message = format!("`{written}` is not a plain decimal");
-        report(&NUMBER_FORMAT, node.span, message, fix);
+    if !blocking_only
+        && atom.is_number()
+        && !(matches!(node.kind, pcb_sexpr::SexprKind::Int(_)) && node.raw_atom.is_none())
+    {
+        let written = raw(node);
+        if !is_plain_decimal(&written) {
+            let fix = plain_decimal(&written).map(|plain| def.edit(node.span, plain));
+            let message = format!("`{written}` is not a plain decimal");
+            report(&NUMBER_FORMAT, node.span, message, fix);
+        }
     }
     if atom.accepts(node) {
         return;
     }
+    let written = raw(node);
     let head = parent
         .as_list()
         .and_then(|items| items.first())
@@ -929,6 +1002,47 @@ impl Reporter<'_> {
     }
 }
 
+fn check_unit_name(
+    def: &Def,
+    name: &Sexpr,
+    unit_names: &mut Option<BTreeSet<String>>,
+    issues: &mut Vec<SymbolIssue>,
+) {
+    let written = name.as_atom().unwrap_or_default();
+    if is_unit_name(written, &def.name) {
+        return;
+    }
+    let message = format!(
+        "{}: nested symbol {} is not named `{}_<unit>_<style>`",
+        def.name,
+        quoted(name),
+        def.name
+    );
+    let mut issue = def.issue(&UNIT_NAMING, name.span, message);
+    // A name that ends in a unit and a style only has the wrong
+    // prefix, unless another unit already holds the right name.
+    let unit_names = unit_names.get_or_insert_with(|| {
+        sections(def.items(), &["symbol"])
+            .filter_map(|unit| Some(unit.as_list()?.get(1)?.as_atom()?.to_string()))
+            .collect()
+    });
+    let renamed =
+        unit_rename(written, &def.name).filter(|renamed| unit_names.insert(renamed.clone()));
+    issue.fix.extend(
+        renamed.map(|renamed| def.edit(name.span, pcb_sexpr::formatter::quote_string(&renamed))),
+    );
+    issues.push(issue);
+}
+
+fn check_unit_names(def: &Def, issues: &mut Vec<SymbolIssue>) {
+    let mut unit_names: Option<BTreeSet<String>> = None;
+    for section in sections(def.items(), &["symbol"]) {
+        if let Some(name) = section.as_list().and_then(|items| items.get(1)) {
+            check_unit_name(def, name, &mut unit_names, issues);
+        }
+    }
+}
+
 fn check_body(
     def: &Def,
     pairing: Option<(FootprintPads, &KicadSymbol)>,
@@ -950,29 +1064,7 @@ fn check_body(
         let (unit, style) = nested_symbol_unit_style(items);
         if let Some(name) = items.get(1) {
             body.units.entry(unit).or_insert(name.span);
-            let written = name.as_atom().unwrap_or_default();
-            if !is_unit_name(written, &def.name) {
-                let message = format!(
-                    "{}: nested symbol {} is not named `{}_<unit>_<style>`",
-                    def.name,
-                    quoted(name),
-                    def.name
-                );
-                let mut issue = def.issue(&UNIT_NAMING, name.span, message);
-                // A name that ends in a unit and a style only has the wrong
-                // prefix, unless another unit already holds the right name.
-                let unit_names = unit_names.get_or_insert_with(|| {
-                    sections(def.items(), &["symbol"])
-                        .filter_map(|unit| Some(unit.as_list()?.get(1)?.as_atom()?.to_string()))
-                        .collect()
-                });
-                let renamed = unit_rename(written, &def.name)
-                    .filter(|renamed| unit_names.insert(renamed.clone()));
-                issue.fix.extend(renamed.map(|renamed| {
-                    def.edit(name.span, pcb_sexpr::formatter::quote_string(&renamed))
-                }));
-                issues.push(issue);
-            }
+            check_unit_name(def, name, &mut unit_names, issues);
         }
         let pins = sections(items, &["pin"]);
         body.pins.extend(pins.map(|node| pin(unit, style, node)));
@@ -1662,6 +1754,14 @@ mod tests {
             ),
             (
                 &[("(length 2.54)", "(length 2.54e0)")],
+                "symbol.number.format",
+            ),
+            (
+                &[("(at -5.08 0 0)", "(at -5.08 -0 0)")],
+                "symbol.number.format",
+            ),
+            (
+                &[("(at -5.08 0 0)", "(at -5.08 0 +0)")],
                 "symbol.number.format",
             ),
             (

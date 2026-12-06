@@ -96,7 +96,6 @@ impl PathCmd {
         self.p0.is_finite() && self.p1.is_finite() && self.p2.is_finite() && self.p3.is_finite()
     }
 
-    /// The elliptical arc of an `EllipseTo` command starting at `start`.
     fn elliptical_arc(self, start: Point) -> EllipticalArc {
         EllipticalArc {
             start,
@@ -180,10 +179,19 @@ pub fn join_closed_contours(
     let mut open = runs
         .into_iter()
         .map(|run| {
-            run.cmds
+            let closes = run.cmds.iter().any(|cmd| cmd.op == PathOp::Close);
+            let mut cmds = run
+                .cmds
                 .into_iter()
                 .filter(|cmd| cmd.op != PathOp::Close)
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            // A close is an edge back to the start like any drawn one.
+            if let (true, Some(first), Some(last)) = (closes, cmds.first(), cmds.last())
+                && first.p0 != last.p0
+            {
+                cmds.push(PathCmd::line_to(first.p0));
+            }
+            cmds
         })
         .filter(|cmds| cmds.len() > 1)
         .collect::<Vec<_>>();
@@ -227,7 +235,6 @@ fn reversed_run(cmds: &[PathCmd]) -> Vec<PathCmd> {
 }
 
 impl ContourBuf {
-    /// Build from commands, computing the bounding box.
     pub fn new(cmds: Vec<PathCmd>) -> Self {
         Self {
             bbox: contour_bbox(&cmds),
@@ -236,7 +243,6 @@ impl ContourBuf {
         }
     }
 
-    /// Build from commands with a precomputed bounding box.
     pub fn from_parts(bbox: BBox, cmds: Vec<PathCmd>) -> Self {
         Self {
             bbox,
@@ -245,7 +251,6 @@ impl ContourBuf {
         }
     }
 
-    /// Record the approximation already present in these commands.
     pub fn with_uncertainty(mut self, uncertainty_mm: f64) -> Self {
         self.uncertainty_mm = uncertainty_mm;
         self
@@ -307,9 +312,8 @@ impl ContourBuf {
         segments(&self.cmds)
     }
 
-    /// Signed area enclosed by this contour, preserving arc and cubic
-    /// segments without flattening. Counter-clockwise contours are positive
-    /// and clockwise contours are negative.
+    /// Signed area enclosed by this contour, with arcs exact rather than
+    /// flattened. Counter-clockwise contours are positive.
     pub fn signed_area(&self) -> f64 {
         self.segments().map(segment_signed_double_area).sum::<f64>() / 2.0
     }
@@ -428,12 +432,7 @@ impl Segment {
     pub fn chords(&self, max_error_mm: f64) -> Result<(Vec<Point>, f64), AccuracyError> {
         match *self {
             Self::Line { end, .. } => Ok((vec![end], 0.0)),
-            Self::Arc(arc) => {
-                if !tolerance_reaches(arc.radius(), max_error_mm) {
-                    return Err(AccuracyError::SubdivisionLimit);
-                }
-                Ok(arc.chords(max_error_mm))
-            }
+            Self::Arc(arc) => arc.chords(max_error_mm),
             Self::Ellipse(arc) => {
                 let scale = arc.max_scale();
                 let sweep = arc.sweep_radians();
@@ -453,12 +452,6 @@ impl Segment {
             }
         }
     }
-}
-
-/// Whether a curve of this extent flattens to `tolerance` in a sane number
-/// of chords; the count grows with the square root of their ratio.
-fn tolerance_reaches(extent: f64, tolerance: f64) -> bool {
-    tolerance > 0.0 && (extent / tolerance).sqrt() <= 1_000_000.0
 }
 
 fn segment_signed_double_area(segment: Segment) -> f64 {
@@ -547,7 +540,6 @@ fn with_current_point(
     })
 }
 
-/// Exact images of a command stream under an affine transform.
 pub(crate) fn transformed_cmds(
     cmds: impl IntoIterator<Item = PathCmd>,
     transform: Affine2,
@@ -612,6 +604,19 @@ mod tests {
             closed[0].bbox,
             BBox::new(Point::new(0.0, 0.0), Point::new(12.0, 4.0))
         );
+    }
+
+    #[test]
+    fn a_closed_run_keeps_the_edge_its_close_draws() {
+        let triangle = ContourBuf::new(vec![
+            PathCmd::move_to(Point::new(0.0, 0.0)),
+            PathCmd::line_to(Point::new(4.0, 0.0)),
+            PathCmd::line_to(Point::new(4.0, 3.0)),
+            PathCmd::close(),
+        ]);
+        let closed = join_closed_contours([triangle], 1e-6);
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].segments().count(), 3);
     }
 
     #[test]
@@ -741,7 +746,7 @@ mod tests {
     }
 
     #[test]
-    fn signed_area_preserves_arcs_ellipses_and_cubics() {
+    fn signed_area_preserves_arcs_and_ellipses() {
         let circle = ContourBuf::new(vec![
             PathCmd::move_to(Point::new(1.0, 0.0)),
             PathCmd::arc_to(Point::new(1.0, 0.0), Point::ZERO, false),

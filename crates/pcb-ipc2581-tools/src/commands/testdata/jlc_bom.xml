@@ -43,6 +43,7 @@
       <Characteristics category="ELECTRICAL">
         <Textual definitionSource="pcb" textualCharacteristicName="Value" textualCharacteristicValue="100nF"/>
         <Textual definitionSource="pcb" textualCharacteristicName="Package" textualCharacteristicValue="0402"/>
+        <Textual definitionSource="urn:diode:ipc2581:digikey:v1" textualCharacteristicName="Package" textualCharacteristicValue="Tape &amp; Reel (TR)"/>
         <Textual definitionSource="urn:diode:ipc2581:offer:v1" textualCharacteristicName="SelectedSupplierEnterpriseRef" textualCharacteristicValue="vendor-7"/>
         <Textual definitionSource="urn:diode:ipc2581:offer:v1" textualCharacteristicName="SelectedSupplierPartNumber" textualCharacteristicValue="16133"/>
       </Characteristics>

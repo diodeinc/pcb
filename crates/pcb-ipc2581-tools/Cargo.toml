@@ -11,11 +11,12 @@ default = ["cli"]
 cli = [
     "dep:anstream",
     "dep:atomicwrites",
+    "dep:base64",
     "dep:clap",
     "dep:colored",
     "dep:comfy-table",
-    "dep:pcb-diode-api",
-    "dep:pcb-sch",
+    "dep:pcb-step",
+    "pcb-step/cli",
     "dep:pcb-ui",
     "dep:pdf-writer",
     "dep:rusqlite",
@@ -23,28 +24,31 @@ cli = [
     "dep:ttf-parser",
     "dep:uuid",
     "dep:zstd",
-    "pcb-sch/table",
 ]
 
 [dependencies]
 anyhow = { workspace = true }
 anstream = { workspace = true, optional = true }
 atomicwrites = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
 chrono = { workspace = true }
 clap = { workspace = true, optional = true }
 colored = { workspace = true, optional = true }
 comfy-table = { workspace = true, optional = true }
+datamatrix = { workspace = true }
 ipc2581 = { workspace = true }
 gerberx2 = { workspace = true }
 hex = { workspace = true }
 jiff = { workspace = true, features = ["js"] }
 log = { workspace = true }
+memchr = { workspace = true }
 minijinja = { workspace = true }
 natord = { workspace = true }
+newstroke = { workspace = true }
 pcb-ir = { workspace = true }
+pcb-step = { workspace = true, optional = true }
 pdf-writer = { workspace = true, optional = true }
 rusqlite = { workspace = true, optional = true, features = ["serialize"] }
-pcb-sch = { workspace = true, optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 serde-value = { workspace = true }
@@ -55,7 +59,6 @@ toml = { workspace = true }
 ttf-parser = { workspace = true, optional = true }
 uuid = { workspace = true, features = ["serde"], optional = true }
 zstd = { workspace = true, optional = true }
-pcb-diode-api = { workspace = true, optional = true }
 pcb-ui = { workspace = true, optional = true }
 zip = { workspace = true }
 

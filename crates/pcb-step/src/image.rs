@@ -21,7 +21,7 @@ use crate::geom::Vec2;
 use crate::outline::{Frame, OutlinePolicy, outline_solids};
 use crate::outline_font::Fonts;
 use crate::scene::{
-    MASK_ABOVE_COPPER, PASTE_ABOVE_COPPER, PASTE_RGB, SILK_ABOVE_COPPER, above_copper,
+    MASK_ABOVE_SURFACE, PASTE_ABOVE_SURFACE, PASTE_RGB, SILK_ABOVE_SURFACE, above_surface,
 };
 
 /// Index into [`BoardImage::nets`]; 0 is no net.
@@ -121,7 +121,8 @@ pub enum Side {
 /// Build the board's final 2D layer geometry.
 pub fn board_image(board: &Board, options: &ImageOptions) -> Result<BoardImage, Error> {
     let frame = Frame { origin: Vec2::ZERO };
-    let physical = board.physical();
+    // Copper is drawn, so the body is KiCad's dielectric core.
+    let physical = board.physical(false);
     let mut warnings = Vec::new();
     let variables = board.text_variables(&options.text_variables);
     let fonts = Fonts::load(board, &mut warnings);
@@ -157,21 +158,21 @@ pub fn board_image(board: &Board, options: &ImageOptions) -> Result<BoardImage, 
                 ImageKind::MaskOpening,
                 LayerRole::SolderMask,
                 "Mask",
-                MASK_ABOVE_COPPER,
+                MASK_ABOVE_SURFACE,
                 board.mask_color(front),
             ),
             (
                 ImageKind::Paste,
                 LayerRole::Paste,
                 "Paste",
-                PASTE_ABOVE_COPPER,
+                PASTE_ABOVE_SURFACE,
                 PASTE_RGB,
             ),
             (
                 ImageKind::Silkscreen,
                 LayerRole::Silkscreen,
                 "SilkS",
-                SILK_ABOVE_COPPER,
+                SILK_ABOVE_SURFACE,
                 board.silk_color(front),
             ),
         ];
@@ -179,7 +180,7 @@ pub fn board_image(board: &Board, options: &ImageOptions) -> Result<BoardImage, 
             layers.reverse();
         }
         for (kind, role, name, above, color) in layers {
-            let z = above_copper(&physical, front, above);
+            let z = above_surface(&physical, front, above);
             tech_at.insert((kind, front), stackup.len());
             stackup.push(PhysicalLayer {
                 name: format!("{}.{name}", if front { "F" } else { "B" }),
@@ -215,7 +216,7 @@ pub fn board_image(board: &Board, options: &ImageOptions) -> Result<BoardImage, 
         role: LayerRole::Body,
         side: Side::Inner,
         z0: 0.0,
-        z1: physical.body_top,
+        z1: physical.core_top,
         color: board.core_color(),
     });
     for i in (0..n - usize::from(n > 1)).rev() {
@@ -283,7 +284,7 @@ pub fn board_image(board: &Board, options: &ImageOptions) -> Result<BoardImage, 
     let tech = faces::build(
         board,
         frame,
-        &edge,
+        Some(&edge),
         true,
         true,
         false,
@@ -301,18 +302,18 @@ pub fn board_image(board: &Board, options: &ImageOptions) -> Result<BoardImage, 
     );
     let tech = tech
         .into_iter()
-        .map(|(tech, islands)| {
+        .map(|(tech, drawn)| {
             let kind = if tech.silk() {
                 ImageKind::Silkscreen
             } else {
                 ImageKind::MaskOpening
             };
-            (kind, tech.front(), islands)
+            (kind, tech.front(), drawn.islands)
         })
         .chain(
             paste
                 .into_iter()
-                .map(|(front, islands)| (ImageKind::Paste, front, islands)),
+                .map(|(front, drawn)| (ImageKind::Paste, front, drawn.islands)),
         );
     for (kind, front, islands) in tech {
         let contours: Vec<ContourBuf> = islands.iter().flat_map(island_contours).collect();

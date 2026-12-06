@@ -1064,7 +1064,7 @@ fn group_by_layer_and_net(board: &Board, options: CopperOptions, mask: u64) -> V
             if let crate::board::Tech::Copper(layer) = shape.layer
                 && mask & (1 << layer.min(63)) != 0
             {
-                let g = find(layer as u32, 0, &mut groups);
+                let g = find(layer as u32, shape.net, &mut groups);
                 groups[g].shapes.push(i);
             }
         }

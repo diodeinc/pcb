@@ -1,11 +1,4 @@
-//! Unified tag and version parsing/creation utilities.
-//!
-//! All version tags follow the format `{path}/v{version}` where:
-//! - `{path}` is the package path (can be empty for root packages)
-//! - `{version}` is a semver version like `1.2.3`
-//!
-//! When parsing, the `v` prefix is optional for flexibility.
-//! When creating tags, the `v` prefix is always included.
+//! Unified tag and version parsing/creation utilities (`{path}/v{version}`).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -18,63 +11,26 @@ use crate::cache_index::ensure_source_repo;
 use crate::git;
 
 /// Parse a version string, with or without 'v' prefix.
-///
-/// # Examples
-/// ```
-/// use pcb_zen::tags::parse_version;
-/// use semver::Version;
-/// assert_eq!(parse_version("1.2.3"), Some(Version::new(1, 2, 3)));
-/// assert_eq!(parse_version("v1.2.3"), Some(Version::new(1, 2, 3)));
-/// ```
 pub fn parse_version(s: &str) -> Option<Version> {
-    let s = s.strip_prefix('v').unwrap_or(s);
-    Version::parse(s).ok()
+    Version::parse(s.trim_prefix('v')).ok()
 }
 
-/// Parse a tag like `path/to/pkg/v1.2.3` or `path/to/pkg/1.2.3`.
-///
-/// Returns `(package_path, Version)` where package_path does not include
-/// the version suffix.
-///
-/// # Examples
-/// ```
-/// use pcb_zen::tags::parse_tag;
-/// use semver::Version;
-/// let (path, ver) = parse_tag("components/LED/v1.2.3").unwrap();
-/// assert_eq!(path, "components/LED");
-/// assert_eq!(ver, Version::new(1, 2, 3));
-/// ```
+/// Parse a tag like `path/to/pkg/v1.2.3` into `(package_path, Version)`.
 pub fn parse_tag(tag: &str) -> Option<(String, Version)> {
     let (pkg_path, version_str) = tag.rsplit_once('/')?;
-    let version = parse_version(version_str)?;
-    Some((pkg_path.to_string(), version))
+    Some((pkg_path.to_string(), parse_version(version_str)?))
 }
 
-/// Parse a root package tag like `v1.2.3` or `1.2.3`.
-///
-/// Used for packages at the repository root that don't have a path prefix.
+/// Parse a root package tag like `v1.2.3` (no slashes).
 pub fn parse_root_tag(tag: &str) -> Option<Version> {
-    // Root tags should not contain slashes
-    if tag.contains('/') {
-        return None;
-    }
-    parse_version(tag)
+    (!tag.contains('/')).then(|| parse_version(tag)).flatten()
 }
 
-/// Compute the git tag prefix for a package.
-///
-/// The prefix ends with `v` so you can append a version directly.
-///
-/// # Examples
-/// - `rel_path=None, ws_path=None` -> `"v"`
-/// - `rel_path=Some("foo"), ws_path=None` -> `"foo/v"`
-/// - `rel_path=None, ws_path=Some("pkg")` -> `"pkg/v"`
-/// - `rel_path=Some("foo"), ws_path=Some("pkg")` -> `"pkg/foo/v"`
+/// Compute the git tag prefix (ending with `v`) for a package.
 pub fn compute_tag_prefix(rel_path: Option<&Path>, ws_path: Option<&str>) -> String {
     let rel_str = rel_path
         .map(|p| p.to_slash_lossy().into_owned())
         .unwrap_or_default();
-
     match (ws_path, rel_str.is_empty()) {
         (Some(p), true) => format!("{p}/v"),
         (Some(p), false) => format!("{p}/{rel_str}/v"),
@@ -83,65 +39,37 @@ pub fn compute_tag_prefix(rel_path: Option<&Path>, ws_path: Option<&str>) -> Str
     }
 }
 
-/// Build a full tag name from a prefix and version.
-///
-/// The prefix should come from `compute_tag_prefix()` and already ends with `v`.
 pub fn build_tag_name(prefix: &str, version: &Version) -> String {
     format!("{prefix}{version}")
 }
 
-/// Find the latest semver version from tags matching a prefix.
-///
-/// The prefix should end with `v` (from `compute_tag_prefix()`).
 pub fn find_latest_version(tags: &[String], prefix: &str) -> Option<Version> {
     tags.iter()
-        .filter_map(|tag| {
-            let version_str = tag.strip_prefix(prefix)?;
-            parse_version(version_str)
-        })
+        .filter_map(|tag| parse_version(tag.strip_prefix(prefix)?))
         .max()
 }
 
-/// Find the latest tag (full tag string) matching a prefix.
-///
-/// Returns the complete tag name, not just the version.
 pub fn find_latest_tag(tags: &[String], prefix: &str) -> Option<String> {
     tags.iter()
-        .filter_map(|tag| {
-            let version_str = tag.strip_prefix(prefix)?;
-            let version = parse_version(version_str)?;
-            Some((tag.clone(), version))
-        })
+        .filter_map(|tag| Some((tag.clone(), parse_version(tag.strip_prefix(prefix)?)?)))
         .max_by(|a, b| a.1.cmp(&b.1))
         .map(|(tag, _)| tag)
 }
 
-/// Get all available versions for packages in a repository.
-///
-/// Returns a map from package_path (relative to repo) to all available versions,
-/// sorted descending (newest first). This fetches/updates the source repo and parses
-/// all version tags.
-///
-/// For root packages (tags like `v1.0.0`), the package path is an empty string.
-/// For nested packages (tags like `path/to/pkg/v1.0.0`), the package path is `path/to/pkg`.
+/// Get all available versions for packages in a repository, sorted descending.
 pub fn get_all_versions_for_repo(repo_url: &str) -> Result<BTreeMap<String, Vec<Version>>> {
     let source_dir = ensure_source_repo(repo_url)?;
-    let tags = git::list_all_tags(&source_dir)?;
-
     let mut packages: BTreeMap<String, Vec<Version>> = BTreeMap::new();
-    for tag in tags {
+    for tag in git::list_all_tags(&source_dir)? {
         if let Some((pkg_path, version)) = parse_tag(&tag) {
             packages.entry(pkg_path).or_default().push(version);
         } else if let Some(version) = parse_root_tag(&tag) {
             packages.entry(String::new()).or_default().push(version);
         }
     }
-
-    // Sort versions descending for each package (newest first)
     for versions in packages.values_mut() {
         versions.sort_by(|a, b| b.cmp(a));
     }
-
     Ok(packages)
 }
 

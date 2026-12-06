@@ -27,6 +27,7 @@ struct PlatformDefaults {
     kicad_cli_command: &'static str,
     pcbnew: &'static [&'static str],
     eeschema: &'static [&'static str],
+    manager: &'static [&'static str],
 }
 
 struct KiCadInstallation {
@@ -35,6 +36,7 @@ struct KiCadInstallation {
     kicad_cli: String,
     pcbnew: String,
     eeschema: String,
+    manager: String,
 }
 
 impl KiCadInstallation {
@@ -57,6 +59,7 @@ impl KiCadInstallation {
             ),
             pcbnew: discover_path("KICAD_PCBNEW", None, defaults.pcbnew),
             eeschema: discover_path("KICAD_EESCHEMA", None, defaults.eeschema),
+            manager: discover_path("KICAD_MANAGER", None, defaults.manager),
         }
     }
 
@@ -98,6 +101,7 @@ fn platform_defaults() -> PlatformDefaults {
         ],
         kicad_cli: &["/Applications/KiCad/KiCad.app/Contents/MacOS/kicad-cli"],
         kicad_cli_command: "kicad-cli",
+        manager: &["/Applications/KiCad/KiCad.app/Contents/MacOS/kicad"],
         pcbnew: &[
             "/Applications/KiCad/KiCad.app/Contents/Applications/pcbnew.app/Contents/MacOS/pcbnew",
         ],
@@ -119,6 +123,10 @@ fn platform_defaults() -> PlatformDefaults {
             r"C:\Program Files\KiCad\9.0\bin\kicad-cli.exe",
         ],
         kicad_cli_command: "kicad-cli.exe",
+        manager: &[
+            r"C:\Program Files\KiCad\10.0\bin\kicad.exe",
+            r"C:\Program Files\KiCad\9.0\bin\kicad.exe",
+        ],
         pcbnew: &[
             r"C:\Program Files\KiCad\10.0\bin\pcbnew.exe",
             r"C:\Program Files\KiCad\9.0\bin\pcbnew.exe",
@@ -136,6 +144,7 @@ fn platform_defaults() -> PlatformDefaults {
         python_interpreter: &["/usr/bin/python3"],
         kicad_cli: &["/usr/bin/kicad-cli"],
         kicad_cli_command: "kicad-cli",
+        manager: &["/usr/bin/kicad"],
         pcbnew: &["/usr/bin/pcbnew"],
         eeschema: &["/usr/bin/eeschema"],
     }
@@ -232,12 +241,9 @@ fn editor_launch_command(editor_path: &str, file: &Path, waitable: bool) -> Comm
 
 /// Open a KiCad board in the GUI that matches this toolchain's discovered install.
 pub fn open_pcbnew(pcb_path: impl AsRef<Path>) -> Result<()> {
-    spawn_editor(
-        pcb_path.as_ref(),
-        &KiCadInstallation::discover().pcbnew,
-        false,
-    )
-    .map(|_| ())
+    KiCadDocument::Board
+        .open(pcb_path.as_ref(), false)
+        .map(|_| ())
 }
 
 pub struct KiCadSession {
@@ -258,32 +264,55 @@ impl KiCadSession {
 
 /// Open a KiCad board in a process that can be waited on.
 pub fn open_pcbnew_session(pcb_path: impl AsRef<Path>) -> Result<KiCadSession> {
-    spawn_editor(
-        pcb_path.as_ref(),
-        &KiCadInstallation::discover().pcbnew,
-        true,
-    )
-    .map(|child| KiCadSession { child })
+    KiCadDocument::Board.open(pcb_path.as_ref(), true)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum KiCadDocument {
+    Board,
+    Schematic,
+    Project,
+}
+
+impl KiCadDocument {
+    pub fn from_path(path: &Path) -> Option<Self> {
+        match path.extension()?.to_str()?.to_ascii_lowercase().as_str() {
+            "kicad_pcb" => Some(Self::Board),
+            "kicad_sch" => Some(Self::Schematic),
+            "kicad_pro" => Some(Self::Project),
+            _ => None,
+        }
+    }
+
+    pub fn editor_name(self) -> &'static str {
+        match self {
+            Self::Board => "pcbnew",
+            Self::Schematic => "eeschema",
+            Self::Project => "kicad",
+        }
+    }
+
+    pub fn open(self, file: &Path, waitable: bool) -> Result<KiCadSession> {
+        let install = KiCadInstallation::discover();
+        let editor = match self {
+            Self::Board => install.pcbnew,
+            Self::Schematic => install.eeschema,
+            Self::Project => install.manager,
+        };
+        spawn_editor(file, &editor, waitable).map(|child| KiCadSession { child })
+    }
 }
 
 /// Open a KiCad schematic in the editor that matches this toolchain's discovered install.
 pub fn open_eeschema(schematic_path: impl AsRef<Path>) -> Result<()> {
-    spawn_editor(
-        schematic_path.as_ref(),
-        &KiCadInstallation::discover().eeschema,
-        false,
-    )
-    .map(|_| ())
+    KiCadDocument::Schematic
+        .open(schematic_path.as_ref(), false)
+        .map(|_| ())
 }
 
 /// Open the exact schematic in a dedicated, waitable editor session.
 pub fn open_eeschema_session(schematic_path: impl AsRef<Path>) -> Result<KiCadSession> {
-    spawn_editor(
-        schematic_path.as_ref(),
-        &KiCadInstallation::discover().eeschema,
-        true,
-    )
-    .map(|child| KiCadSession { child })
+    KiCadDocument::Schematic.open(schematic_path.as_ref(), true)
 }
 
 fn spawn_editor(file: &Path, editor: &str, waitable: bool) -> Result<Child> {
@@ -293,7 +322,7 @@ fn spawn_editor(file: &Path, editor: &str, waitable: bool) -> Result<Child> {
     if !Path::new(editor).exists() {
         anyhow::bail!(
             "KiCad editor not found: {editor}\n\
-             Install KiCad or set KICAD_PCBNEW / KICAD_EESCHEMA to the corresponding editor."
+             Install KiCad or set KICAD_MANAGER / KICAD_PCBNEW / KICAD_EESCHEMA to the corresponding executable."
         );
     }
     editor_launch_command(editor, file, waitable)

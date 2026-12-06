@@ -1,6 +1,3 @@
-//! PDK-driven manufacturability checks for IPC-2581 geometry.
-
-use pcb_ir::geom::Resolution;
 #[cfg(feature = "cli")]
 use std::{
     io::Write,
@@ -8,7 +5,8 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use pcb_ir::import::ipc2581::ImportedDesign;
+use pcb_ir::dialects::ipc::Design;
+use pcb_ir::geom::Resolution;
 #[cfg(any(feature = "cli", test))]
 use pcb_ir::import::ipc2581::import_design;
 #[cfg(feature = "cli")]
@@ -36,26 +34,56 @@ const MAX_PDK_BYTES: usize = 1024 * 1024;
 pub use builtin_pdks::BuiltinPdk;
 pub use report::DfmReport;
 
-/// UTF-8 source and the caller-provided identity echoed into a report.
-/// `path` is a label; the in-memory API never reads it from a filesystem.
+fn par_join<A: Send, B: Send>(
+    a: impl FnOnce() -> A + Send,
+    b: impl FnOnce() -> B + Send,
+) -> (A, B) {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        rayon::join(a, b)
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        (a(), b())
+    }
+}
+
+fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync + Send) -> Vec<R> {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        use rayon::prelude::*;
+        items.par_iter().map(f).collect()
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        items.iter().map(f).collect()
+    }
+}
+
+fn par_into_map<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> R + Sync + Send) -> Vec<R> {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        use rayon::prelude::*;
+        items.into_par_iter().map(f).collect()
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        items.into_iter().map(f).collect()
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct TextSource<'a> {
     pub path: &'a str,
     pub source: &'a str,
 }
 
-/// A bundled PDK name or a caller-provided TOML document.
 #[derive(Debug)]
 pub enum PdkSource<'a> {
     Builtin(&'a str),
     Toml(TextSource<'a>),
 }
 
-/// Inputs to one DFM run over an already imported physical design.
-///
-/// The host supplies the source identity and timestamp so this API performs
-/// no filesystem, environment, or clock access; supplying the same inputs
-/// yields the same report.
 #[derive(Debug)]
 pub struct CheckRequest<'a> {
     pub input: report::FileIdentity,
@@ -64,30 +92,20 @@ pub struct CheckRequest<'a> {
     pub generated_at: chrono::DateTime<chrono::Utc>,
 }
 
-/// The bundled PDKs, including their exact TOML source.
 pub fn builtin_pdks() -> &'static [BuiltinPdk] {
     builtin_pdks::BUILTIN_PDKS
 }
 
-/// Run DFM in memory, reusing the canonical imported design.
-///
-/// Manufacturing violations are successful results with a `fail` verdict, and
-/// so is a required rule that could not be evaluated: it is reported as
-/// `incomplete`, never passed. Only invalid inputs return an error, and a
-/// flexible design the PDK has no qualified profile for: none of its rules
-/// can judge it.
 pub fn check(
-    imported: &ImportedDesign,
+    imported: &Design,
     request: CheckRequest<'_>,
     resolution: Resolution,
 ) -> Result<DfmReport> {
     check_with_scene(imported, request, resolution, false)
 }
 
-/// [`check`], also drawing the report's scene when `scene` is set. Only the
-/// database reads the scene, so a summary-only run skips building it.
 fn check_with_scene(
-    imported: &ImportedDesign,
+    imported: &Design,
     request: CheckRequest<'_>,
     resolution: Resolution,
     scene: bool,
@@ -98,7 +116,7 @@ fn check_with_scene(
                 .with_context(|| format!("unknown built-in PDK '{name}'"))?;
             (format!("builtin:{}", pdk.name), pdk.source, pdk.profile)
         }
-        PdkSource::Toml(source) => (source.path.to_owned(), source.source, None),
+        PdkSource::Toml(s) => (s.path.to_owned(), s.source, None),
     };
     ensure!(
         pdk_source.len() <= MAX_PDK_BYTES,
@@ -108,59 +126,57 @@ fn check_with_scene(
         pdk::Pdk::parse(pdk_source).with_context(|| format!("failed to parse PDK {pdk_path}"))?;
     let scope = request.layout_target.artwork_scope();
     let flexible = design::flexible_technology(imported);
-    let technology = flexible.as_ref().map(|(technology, _)| *technology);
+    let technology = flexible.as_ref().map(|(t, _)| *t);
     let selection = match explicit_profile {
-        Some(profile) => report::ProfileSelection::explicit(profile),
+        Some(p) => report::ProfileSelection::explicit(p),
         None => select_profile(&pdk, imported, scope, resolution, technology)
             .with_context(|| format!("failed to select a profile of PDK {pdk_path}"))?,
     };
-    // A flexible board is not a rigid one with odd properties: no rigid
-    // limit qualifies it, so a kit without a profile for it cannot check it.
-    if let (Some((technology, materials)), Some(profile)) =
-        (&flexible, pdk.profiles.get(&selection.profile))
-        && !qualifies(profile, Some(*technology))
+    if let (Some((tech, mats)), Some(prof)) = (&flexible, pdk.profiles.get(&selection.profile))
+        && !qualifies(prof, Some(*tech))
     {
+        let tl = tech.label();
         bail!(
-            "the stackup's dielectric is {}, a {} design, and PDK {pdk_path} ('{}') has no qualified {} process: profile '{}' lists technologies [{}]. No rule of this PDK applies; check the design against a PDK with a {} profile",
-            materials.join(", "),
-            technology.label(),
+            "the stackup's dielectric is {}, a {tl} design, and PDK {pdk_path} ('{}') has no qualified {tl} process: profile '{}' lists technologies [{}]. No rule of this PDK applies; check the design against a PDK with a {tl} profile",
+            mats.join(", "),
             pdk.pdk.name,
-            technology.label(),
             selection.profile,
-            profile
-                .technologies
+            prof.technologies
                 .iter()
-                .map(|technology| technology.label())
+                .map(|t| t.label())
                 .collect::<Vec<_>>()
                 .join(", "),
-            technology.label(),
         );
     }
     let mut rules = rules::lower(&pdk, Some(&selection.profile))
         .with_context(|| format!("failed to lower PDK {pdk_path}"))?;
-    if rules.is_empty() {
-        bail!("PDK {pdk_path} configures no DFM rules; add at least one capability");
-    }
+    ensure!(
+        !rules.is_empty(),
+        "PDK {pdk_path} configures no DFM rules; add at least one capability"
+    );
     rules.push(rules::board_outline());
+    rules.push(rules::drill_spans(&pdk.profiles[&selection.profile]));
     let designs = design::Design::frames(imported, scope, &rules, resolution)?;
-    let checked = checks::run(&rules, &designs)?;
+    let (checked, passes) = if scene {
+        par_join(
+            || checks::run(&rules, &designs),
+            || scene::prepare(&designs, &rules).map(Some),
+        )
+    } else {
+        (checks::run(&rules, &designs), Ok(None))
+    };
+    let (checked, passes) = (checked?, passes?);
     let summary = summarize(&checked);
+    let stackup_template = checks::stackup_template(&rules, &designs[0])
+        .map(|(b, t)| report::ReportStackupTemplate::new(b, t));
     let layout = designs[0].report_layout();
-    let frames = checked
+    let frames: Vec<_> = checked
         .frames
         .iter()
-        .map(|(design, placements)| designs[*design as usize].report_frame(placements))
-        .collect::<Vec<_>>();
-    let scene = scene
-        .then(|| {
-            scene::export(
-                &designs,
-                &layout,
-                &checked.rules,
-                &frames,
-                &checked.findings,
-            )
-        })
+        .map(|(d, ps)| designs[*d as usize].report_frame(ps))
+        .collect();
+    let scene = passes
+        .map(|ps| scene::export(ps, &layout, &checked.rules, &frames, &checked.findings))
         .transpose()?;
     Ok(DfmReport {
         schema_version: report::REPORT_SCHEMA_VERSION,
@@ -190,38 +206,32 @@ fn check_with_scene(
         },
         summary,
         rules: checked.rules,
+        stackup_template,
         frames,
         findings: checked.findings,
         scene,
     })
 }
 
-/// The profile a kit applies to a design when no profile is named: the first
-/// executable profile whose support the design meets, the default first and
-/// the rest in name order. A kit of one profile always runs it, so its
-/// support rules report what the design lacks. When the design cannot be
-/// qualified for a profile considered before one it meets, because what the
-/// support reads is missing, or when it meets none, the default runs and its
-/// support rules report what the design lacks.
 fn select_profile(
     pdk: &pdk::Pdk,
-    imported: &ImportedDesign,
+    imported: &Design,
     scope: pcb_ir::dialects::ipc::ArtworkScope,
     resolution: Resolution,
     technology: Option<pdk::Technology>,
 ) -> Result<report::ProfileSelection> {
-    let candidates = std::iter::once(pdk.default_profile.as_str())
+    let candidates: Vec<_> = std::iter::once(pdk.default_profile.as_str())
         .chain(
             pdk.profiles
                 .keys()
                 .map(String::as_str)
-                .filter(|name| *name != pdk.default_profile),
+                .filter(|n| *n != pdk.default_profile),
         )
-        .filter(|name| pdk.profiles[*name].status == pdk::ProfileStatus::Executable)
-        .filter(|name| qualifies(&pdk.profiles[*name], technology))
-        .collect::<Vec<_>>();
-    // A flexible design falls back within the profiles qualified for it, so
-    // their support rules report what it lacks.
+        .filter(|n| {
+            pdk.profiles[*n].status == pdk::ProfileStatus::Executable
+                && qualifies(&pdk.profiles[*n], technology)
+        })
+        .collect();
     let fallback = if qualifies(&pdk.profiles[&pdk.default_profile], technology) {
         pdk.default_profile.as_str()
     } else {
@@ -229,23 +239,32 @@ fn select_profile(
     };
     let default = report::ProfileSelection::automatic(fallback, Vec::new());
     match candidates.as_slice() {
-        // Lowering reports a kit with no executable profile.
         [] => return Ok(default),
         [only] => return Ok(report::ProfileSelection::automatic(only, Vec::new())),
         _ => {}
     }
-    let support = candidates
+    let support: Vec<_> = candidates
         .iter()
-        .map(|name| rules::support(&pdk.profiles[*name]))
-        .collect::<Vec<_>>();
+        .map(|n| {
+            let prof = &pdk.profiles[*n];
+            let mut s = rules::support(prof);
+            s.push(rules::drill_spans(prof));
+            s
+        })
+        .collect();
     let designs = design::Design::frames(imported, scope, &support.concat(), resolution)?;
     let mut rejected = Vec::new();
     for (name, support) in candidates.into_iter().zip(&support) {
         let checked = checks::run(support, &designs)?;
-        if checked.rules.iter().any(report::RuleResult::blocks_verdict) {
+        let (spans, bounds): (Vec<_>, Vec<_>) = checked
+            .rules
+            .iter()
+            .filter(|r| r.blocks_verdict())
+            .partition(|r| r.id == rules::DRILL_SPANS_RULE_ID);
+        if !bounds.is_empty() {
             return Ok(default);
         }
-        if checked.findings.is_empty() {
+        if checked.findings.is_empty() && spans.is_empty() {
             return Ok(report::ProfileSelection::automatic(name, rejected));
         }
         rejected.push(report::RejectedProfile {
@@ -253,21 +272,17 @@ fn select_profile(
             reasons: checked
                 .findings
                 .into_iter()
-                .map(|finding| finding.message)
+                .map(|f| f.message)
+                .chain(spans.into_iter().filter_map(|r| r.skip_reason.clone()))
                 .collect(),
         });
     }
-    rejected.retain(|profile| profile.profile != fallback);
+    rejected.retain(|p| p.profile != fallback);
     Ok(report::ProfileSelection::automatic(fallback, rejected))
 }
 
-/// Whether a profile qualifies a design of `technology`. A flexible design
-/// needs a profile that lists its technology: one that lists none states no
-/// process, so it is never taken for a flex one. A design not shown to be
-/// flexible is unconstrained, since a rigid stackup rarely states its
-/// material and `technologies` was descriptive metadata before.
 fn qualifies(profile: &pdk::Profile, technology: Option<pdk::Technology>) -> bool {
-    technology.is_none_or(|technology| profile.technologies.contains(&technology))
+    technology.is_none_or(|t| profile.technologies.contains(&t))
 }
 
 #[cfg(feature = "cli")]
@@ -284,25 +299,18 @@ pub enum CheckOutcome {
     Failed(anyhow::Error),
 }
 
-/// Reject an invalid destination before any layout preparation or output write.
 #[cfg(feature = "cli")]
 pub fn validate_output(file: &Path, options: &CheckOptions) -> Result<()> {
     let Some(output) = options.output.as_deref() else {
         return Ok(());
     };
-    let output_canonical = output.canonicalize().ok();
-    // A .zen preparation error can occur before its layout path is resolved.
-    // Reject board-file destinations up front so even an incomplete report
-    // cannot replace that source, including through a differently named symlink.
-    for target in [Some(output), output_canonical.as_deref()]
-        .into_iter()
-        .flatten()
-    {
+    let canon = output.canonicalize().ok();
+    for target in [Some(output), canon.as_deref()].into_iter().flatten() {
         ensure!(
             !target
                 .extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("kicad_pcb")),
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("kicad_pcb")),
             "DFM report output would overwrite a KiCad layout: {}",
             target.display()
         );
@@ -316,11 +324,9 @@ pub fn validate_output(file: &Path, options: &CheckOptions) -> Result<()> {
     for source in [Some(file), pdk_file].into_iter().flatten() {
         ensure!(
             output != source
-                && !output_canonical.as_ref().is_some_and(|output| source
-                    .canonicalize()
+                && !canon
                     .as_ref()
-                    .ok()
-                    == Some(output)),
+                    .is_some_and(|o| source.canonicalize().as_ref().ok() == Some(o)),
             "DFM report output would overwrite source {}",
             source.display()
         );
@@ -346,22 +352,19 @@ pub fn execute_check(
     write_report(options, &report.summary_record(), || {
         store::database(&report)
     })?;
-
-    let summary = &report.summary;
-    let selection = &report.pdk.profile_selection;
-    for rejected in &selection.rejected {
+    let (summary, sel) = (&report.summary, &report.pdk.profile_selection);
+    for r in &sel.rejected {
         eprintln!(
             "PDK profile '{}' does not fit: {}",
-            rejected.profile,
-            rejected.reasons.join("; ")
+            r.profile,
+            r.reasons.join("; ")
         );
     }
-    if !selection.rejected.is_empty() {
-        eprintln!("checking with PDK profile '{}'", selection.profile);
+    if !sel.rejected.is_empty() {
+        eprintln!("checking with PDK profile '{}'", sel.profile);
     }
-    // A rule that could not be evaluated is named, never just counted.
     for rule in &report.rules {
-        if matches!(rule.status, report::RuleStatus::Incomplete) {
+        if rule.status == report::RuleStatus::Incomplete {
             eprintln!(
                 "not evaluated: {}: {}",
                 rule.id,
@@ -384,9 +387,6 @@ pub fn execute_check(
     Ok(CheckOutcome::Passed)
 }
 
-/// Preparation failures produce an incomplete report, never a passing result.
-/// This also handles `.zen` layout/export errors before the IPC input exists.
-/// The caller must already have checked `options` with [`validate_output`].
 #[cfg(feature = "cli")]
 pub fn write_error_report(
     file: &Path,
@@ -412,7 +412,6 @@ pub fn write_error_report(
 fn build_report(file: &Path, options: &CheckOptions, resolution: Resolution) -> Result<DfmReport> {
     let input_bytes = std::fs::read(file)
         .with_context(|| format!("failed to read IPC-2581 file {}", file.display()))?;
-    let input = report::FileIdentity::new(file.display().to_string(), &input_bytes);
     let pdk_path = options.pdk.display().to_string();
     let pdk_source = if builtin_pdks::find(&pdk_path).is_none() {
         let bytes = std::fs::read(&options.pdk)
@@ -422,9 +421,14 @@ fn build_report(file: &Path, options: &CheckOptions, resolution: Resolution) -> 
         None
     };
     let generated_at = generation_time();
-    let content = file_utils::ipc_text(file, &input_bytes)?;
-    let ipc = Ipc2581::parse(&content).context("failed to parse IPC-2581 file")?;
-    drop(content);
+    let (input, ipc) = {
+        let content = file_utils::ipc_text(file, &input_bytes)?;
+        let (input, ipc) = par_join(
+            || report::FileIdentity::new(file.display().to_string(), &input_bytes),
+            || Ipc2581::parse(&content).context("failed to parse IPC-2581 file"),
+        );
+        (input, ipc?)
+    };
     drop(input_bytes);
     let imported =
         import_design(&ipc, resolution).context("failed to import IPC-2581 physical design")?;
@@ -447,7 +451,6 @@ fn build_report(file: &Path, options: &CheckOptions, resolution: Resolution) -> 
     )
 }
 
-/// How a report names its layout target.
 fn layout_target_label(target: LayoutTarget) -> &'static str {
     match target {
         LayoutTarget::Board => "board",
@@ -455,44 +458,33 @@ fn layout_target_label(target: LayoutTarget) -> &'static str {
     }
 }
 
-/// The non-verdict counts worth surfacing next to the pass/fail line.
 #[cfg(feature = "cli")]
-fn annotations(summary: &report::Summary) -> String {
+fn annotations(s: &report::Summary) -> String {
     [
-        (summary.rules_incomplete, "not evaluated"),
-        (summary.rules_not_applicable, "not applicable"),
-        (summary.warnings, "warning(s)"),
-        (summary.unresolved, "within measurement uncertainty"),
+        (s.rules_incomplete, "not evaluated"),
+        (s.rules_not_applicable, "not applicable"),
+        (s.warnings, "warning(s)"),
+        (s.unresolved, "within measurement uncertainty"),
     ]
     .into_iter()
-    .filter(|&(count, _)| count > 0)
-    .map(|(count, what)| format!(", {count} {what}"))
+    .filter(|&(n, _)| n > 0)
+    .map(|(n, what)| format!(", {n} {what}"))
     .collect()
 }
 
-/// Report generation time, honoring `SOURCE_DATE_EPOCH` so CI reports can be
-/// byte-stable.
 #[cfg(feature = "cli")]
 fn generation_time() -> chrono::DateTime<chrono::Utc> {
     std::env::var("SOURCE_DATE_EPOCH")
         .ok()
-        .and_then(|epoch| epoch.parse::<i64>().ok())
-        .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+        .and_then(|e| e.parse::<i64>().ok())
+        .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
         .unwrap_or_else(chrono::Utc::now)
 }
 
 fn summarize(checked: &checks::Results) -> report::Summary {
     use report::{RuleStatus, Severity};
-    let rules = |status: RuleStatus| {
-        let rules = checked.rules.iter();
-        rules.filter(|rule| rule.status == status).count()
-    };
-    let findings = |severity: Severity| {
-        let findings = checked.findings.iter();
-        findings
-            .filter(|finding| finding.severity == severity)
-            .count()
-    };
+    let rules = |s: RuleStatus| checked.rules.iter().filter(|r| r.status == s).count();
+    let findings = |s: Severity| checked.findings.iter().filter(|f| f.severity == s).count();
     report::Summary {
         rules_configured: checked.rules.len(),
         rules_passed: rules(RuleStatus::Pass),
@@ -503,12 +495,10 @@ fn summarize(checked: &checks::Results) -> report::Summary {
         findings: checked.findings.len(),
         errors: findings(Severity::Error),
         warnings: findings(Severity::Warning),
-        unresolved: checked.rules.iter().map(|rule| rule.unresolved.len()).sum(),
+        unresolved: checked.rules.iter().map(|r| r.unresolved.len()).sum(),
     }
 }
 
-/// Write the database to the output path, if any, replacing it only once
-/// the whole file is written; then print the summary as one line of JSON.
 #[cfg(feature = "cli")]
 fn write_report(
     options: &CheckOptions,
@@ -518,12 +508,12 @@ fn write_report(
     if let Some(path) = options.output.as_deref() {
         let bytes = database()?;
         atomicwrites::AtomicFile::new(path, atomicwrites::OverwriteBehavior::AllowOverwrite)
-            .write(|file| file.write_all(&bytes))
+            .write(|f| f.write_all(&bytes))
             .with_context(|| format!("failed to replace DFM report {}", path.display()))?;
     }
     let mut line = serde_json::to_vec(summary)?;
     line.push(b'\n');
-    pcb_ui::write_stdout(|stdout| stdout.write_all(&line))
+    pcb_ui::write_stdout(|out| out.write_all(&line))
         .context("failed to write the DFM summary to stdout")
 }
 
@@ -543,7 +533,7 @@ mod fixtures {
         )
     }
 
-    pub fn import(xml: &str) -> ImportedDesign {
+    pub fn import(xml: &str) -> Design {
         import_design(&Ipc2581::parse(xml).unwrap(), Resolution::default()).unwrap()
     }
 
@@ -688,6 +678,25 @@ limit = { minimum = "300 mil" }
             },
             false,
             crate::commands::board_array::Separation::VScore,
+            Resolution::default(),
+        )
+        .unwrap()
+        .xml
+    }
+
+    /// A 2 x 2 array of `board` as `board-array create` makes it by default:
+    /// perforated tabs, 5 mm margins and rails, balanced copper.
+    fn tab_array_of(board: &str) -> String {
+        create_board_array(
+            board,
+            &BoardArrayCreateOptions {
+                columns: 2,
+                rows: 2,
+                board_margin_mm: EdgeInsetsMm::all(5.0),
+                edge_rail_mm: EdgeInsetsMm::all(5.0),
+            },
+            true,
+            crate::commands::board_array::Separation::MouseBite,
             Resolution::default(),
         )
         .unwrap()
@@ -1495,9 +1504,11 @@ limit = { minimum = "300 mil" }
             ("NONPLATED", 0.0, "IN1", "npth", 0.189, 0.22),
             ("NONPLATED", 0.0, "TOP", "npth.preferred", 0.19, 0.20),
             ("NONPLATED", 0.0, "IN1", "npth.preferred", 0.195, 0.201),
-            ("PLATED", 0.16, "TOP", "pth.outer", 0.265, 0.27),
+            // A 0.15 mm ring keeps 0.245 mm above JLC's 0.09 mm copper spacing.
+            ("PLATED", 0.15, "TOP", "pth.outer", 0.235, 0.245),
             ("PLATED", 0.16, "TOP", "pth.outer.preferred", 0.275, 0.35),
-            ("PLATED", 0.16, "IN1", "pth.inner", 0.29, 0.32),
+            ("PLATED", 0.15, "IN1", "pth.inner", 0.235, 0.245),
+            ("PLATED", 0.16, "IN1", "pth.inner.preferred", 0.29, 0.32),
         ] {
             for (gap, fails) in [(below, true), (above, false)] {
                 let left = 10.5 + gap;
@@ -1561,6 +1572,9 @@ limit = { minimum = "300 mil" }
             ("VIA", "VIA", 0.20, None),
             ("VIA", "VIA", 0.35, None),
             ("PLATED", "PLATED", 0.35, Some(report::Severity::Error)),
+            ("PLATED", "PLATED", 0.399, Some(report::Severity::Error)),
+            ("PLATED", "PLATED", 0.40, Some(report::Severity::Warning)),
+            ("PLATED", "PLATED", 0.449, Some(report::Severity::Warning)),
             ("VIA", "PLATED", 0.35, Some(report::Severity::Warning)),
             ("VIA", "NONPLATED", 0.35, Some(report::Severity::Warning)),
             ("PLATED", "NONPLATED", 0.35, Some(report::Severity::Warning)),
@@ -1593,6 +1607,20 @@ limit = { minimum = "300 mil" }
             if let Some(severity) = severity {
                 assert_eq!(findings[0].severity, severity, "{first}/{second}");
                 assert!((findings[0].measurement.actual_mm().unwrap() - gap).abs() < 1e-8);
+            }
+            if (first, second) == ("PLATED", "PLATED") {
+                let standard = check_builtin(&xml, "standard").unwrap();
+                let severities = standard
+                    .findings
+                    .iter()
+                    .filter(|finding| {
+                        finding
+                            .rule_id
+                            .starts_with("drilling.minimum_hole_to_hole_clearance.pth_pth")
+                    })
+                    .map(|finding| finding.severity)
+                    .collect::<Vec<_>>();
+                assert_eq!(severities, Vec::from_iter(severity), "standard: {gap} mm");
             }
         }
     }
@@ -1664,6 +1692,50 @@ limit = { minimum = "300 mil" }
         );
         assert!(!width(&two_ounce, "2-layer-2oz"));
         assert!(matches!(two_ounce.verdict, report::Verdict::Fail));
+
+        // Equal images on distinct layers retain separate findings and owners.
+        let both = weighted_board("0.07").replace(
+            "</Step>",
+            r#"
+            <LayerFeature layerRef="BOTTOM"><Set polarity="POSITIVE" net="N2"><Features>
+              <Line startX="1" startY="1" endX="29" endY="1">
+                <LineDesc lineWidth="0.12" lineEnd="ROUND"/>
+              </Line>
+            </Features></Set></LayerFeature></Step>"#,
+        );
+        let both = check_builtin(&both, "jlc").unwrap();
+        let findings = both
+            .findings
+            .iter()
+            .filter(|finding| finding.rule_id == "jlc.copper.minimum_feature_width.2-layer-2oz")
+            .collect::<Vec<_>>();
+        assert_eq!(findings.len(), 2);
+        for (layer, net) in [("TOP", "N1"), ("BOTTOM", "N2")] {
+            let finding = findings
+                .iter()
+                .find(|finding| finding.layers[0].name == layer)
+                .unwrap();
+            assert!(
+                (finding.measurement.actual_mm().unwrap() - 0.12).abs()
+                    <= 2.0 * Resolution::default().accuracy.max_error_mm(),
+                "{:?}",
+                finding.measurement
+            );
+            assert!(!finding.sites.is_empty());
+            for site in &finding.sites {
+                assert_eq!(site.layers[0].name, layer);
+                assert_eq!(site.subjects[0].net.as_deref(), Some(net));
+                assert_eq!(
+                    site.subjects[0]
+                        .provenance
+                        .as_ref()
+                        .unwrap()
+                        .layer
+                        .as_deref(),
+                    Some(layer)
+                );
+            }
+        }
 
         // Naming the 1 oz profile still runs it, and its support fails.
         let explicit = check_builtin(&weighted_board("0.07"), "jlcpcb-1oz").unwrap();
@@ -2017,11 +2089,23 @@ templates = [
   { name = "B", dielectric_gaps_mm = [0.1, 1.265, 0.12] },
 ]"#,
         );
-        let check = |outer: &str, gaps: &[&str]| {
-            let xml = stacked_board(outer, "0.0152", gaps, "1.6");
+        let judge = |outer: &str, gaps: &[&str], status: &str| {
+            let xml = stacked_board(outer, "0.0152", gaps, "1.6").replace(
+                r#"stackupStatus="PROPOSED""#,
+                &format!(r#"stackupStatus="{status}""#),
+            );
             judged(&check_with_pdk(&xml, LayoutTarget::Board, &pdk), "gaps")
         };
+        let check = |outer: &str, gaps: &[&str]| judge(outer, gaps, "SPECIFIED");
+        // The template the report says the fab builds the board on.
+        let template = |outer: &str, gaps: &[&str]| {
+            let xml = stacked_board(outer, "0.0152", gaps, "1.6");
+            check_with_pdk(&xml, LayoutTarget::Board, &pdk)
+                .stackup_template
+                .map(|selected| selected.template.name)
+        };
         let fail = |message: &str| ("Fail".to_owned(), Some(message.to_owned()));
+        let incomplete = |message: &str| ("Incomplete".to_owned(), Some(message.to_owned()));
 
         // The rule needs builds with inner layers and real gaps to match.
         for broken in [
@@ -2035,21 +2119,127 @@ templates = [
         assert_eq!(check("0.035", &["0.21", "1.065", "0.21"]).0, "Pass");
         assert_eq!(check("0.035", &["0.1", "1.265", "0.144"]).0, "Pass");
         assert_eq!(
-            check("0.035", &["0.1", "1.265", "0.15"]),
-            fail(
-                "dielectric gaps match no stackup template for the 4-layer 1.6 mm, 1 oz outer / 0.5 oz inner build within ± 0.025 mm; closest is B: L3–L4 is 0.1500 mm, template 0.1200 mm; the build's default is A"
-            )
+            template("0.035", &["0.21", "1.065", "0.21"]).as_deref(),
+            Some("A")
         );
+        // A stackup no template matches is built on the closest one.
         assert_eq!(
-            check("0.07", &["0.21", "1.065", "0.21"]),
-            fail("no stackup template exists for a 4-layer 1.6 mm build with these copper weights")
+            template("0.035", &["0.1", "1.265", "0.15"]).as_deref(),
+            Some("B")
         );
+        assert_eq!(template("0.07", &["0.21", "1.065", "0.21"]), None);
+        // The selection names its build: the listed thickness, not the board's.
+        let selected = check_with_pdk(
+            &stacked_board("0.035", "0.0152", &["0.1", "1.265", "0.15"], "1.6"),
+            LayoutTarget::Board,
+            &pdk.replace(
+                r#"board_thickness = "1.6 mm""#,
+                r#"board_thickness = "1.8 mm""#,
+            ),
+        )
+        .stackup_template
+        .unwrap();
+        assert_eq!(
+            (
+                selected.board_thickness_mm,
+                selected.outer_copper_oz,
+                selected.inner_copper_oz
+            ),
+            (1.8, 1.0, 0.5)
+        );
+        // A board-thickness rule admits a build only within its tolerance.
+        let build = &pdk[pdk.find("[[stackup_builds]]").unwrap()..];
+        let thick = |mm: &str, outer: &str| {
+            build
+                .replace(
+                    r#"board_thickness = "1.6 mm""#,
+                    &format!(r#"board_thickness = "{mm} mm""#),
+                )
+                .replace(
+                    r#"outer_copper_weight = "1 oz""#,
+                    &format!(r#"outer_copper_weight = "{outer}""#),
+                )
+        };
+        let builds_mm = |builds: &[(&str, &str)], board: &str| {
+            let pdk = format!(
+                r#"{}[[rules.stackup.board_thickness]]
+id = "thickness"
+limit = {{ nominal = ["2.0 mm", "2.5 mm", "3.0 mm"], tolerance = "0.1 mm", tolerance_percent = 10 }}
+
+{}"#,
+                &pdk[..pdk.find("[[stackup_builds]]").unwrap()],
+                builds
+                    .iter()
+                    .map(|(mm, outer)| thick(mm, outer))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+            let xml = stacked_board("0.035", "0.0152", &["0.1", "1.265", "0.15"], board);
+            check_with_pdk(&xml, LayoutTarget::Board, &pdk)
+                .stackup_template
+                .map(|selected| selected.board_thickness_mm)
+        };
+        // 2.25 mm is outside 2.0 mm's ± 0.2 mm and inside 2.5 mm's ± 0.25 mm.
+        let both = [("2.0", "1 oz"), ("2.5", "1 oz")];
+        assert_eq!(builds_mm(&both, "2.25"), Some(2.5));
+        assert_eq!(builds_mm(&both, "2.2"), Some(2.0));
+        assert_eq!(builds_mm(&[("2.0", "1 oz"), ("2.5", "2 oz")], "2.25"), None);
+        // 2.75 mm fits 2.5 mm's tolerance, so a copper match there counts.
+        assert_eq!(
+            builds_mm(&[("2.5", "1 oz"), ("3.0", "2 oz")], "2.75"),
+            Some(2.5)
+        );
+        // A build the thickness rule doesn't list never qualifies.
+        assert_eq!(builds_mm(&[("2.0", "2 oz"), ("2.2", "1 oz")], "2.1"), None);
+        // A saved report records the same selection.
+        #[cfg(feature = "cli")]
+        {
+            let xml = stacked_board("0.035", "0.0152", &["0.1", "1.265", "0.15"], "1.6");
+            let database =
+                store::database(&check_with_pdk(&xml, LayoutTarget::Board, &pdk)).unwrap();
+            let saved: String = rusqlite::Connection::open_in_memory()
+                .and_then(|mut connection| {
+                    connection.deserialize_read_exact(
+                        "main",
+                        database.as_slice(),
+                        database.len(),
+                        true,
+                    )?;
+                    connection.query_row(
+                        "SELECT value ->> '$.name' FROM report WHERE key = 'stackup_template'",
+                        [],
+                        |row| row.get(0),
+                    )
+                })
+                .unwrap();
+            assert_eq!(saved, "B");
+        }
+        assert_eq!(template("0.035", &["1.5"]), None);
+        let mismatch = "dielectric gaps match no stackup template for the 4-layer 1.6 mm, 1 oz outer / 0.5 oz inner build within ± 0.025 mm; closest is B: L3–L4 is 0.1500 mm, template 0.1200 mm; the build's default is A";
+        assert_eq!(check("0.035", &["0.1", "1.265", "0.15"]), fail(mismatch));
+        for status in ["PROPOSED", "APPROVED"] {
+            assert_eq!(
+                judge("0.035", &["0.1", "1.265", "0.15"], status),
+                (
+                    "NotApplicable".to_owned(),
+                    Some(format!(
+                        "{mismatch}; the stackup is a reference, not a requirement (its IPC-2581 stackupStatus is not SPECIFIED), so the fab builds it on a template for the build"
+                    ))
+                )
+            );
+            assert_eq!(judge("0.035", &["0.1", "1.265", "0.144"], status).0, "Pass");
+        }
+        for status in ["SPECIFIED", "PROPOSED"] {
+            assert_eq!(
+                judge("0.07", &["0.21", "1.065", "0.21"], status),
+                incomplete(
+                    "no stackup template exists for a 4-layer 1.6 mm build with these copper weights; the process combination needs qualification"
+                )
+            );
+        }
         assert_eq!(
             check("0.035", &["0.21", "", "0.21"]),
-            (
-                "Incomplete".to_owned(),
-                Some("physical stackup layer 'PP2' has no thickness".to_owned())
-            )
+            incomplete("physical stackup layer 'PP2' has no thickness")
         );
         assert_eq!(
             check("0.035", &["1.5"]),
@@ -2062,8 +2252,11 @@ templates = [
 
     #[test]
     fn jlc_flags_the_f9wry_stackup_its_only_template_does_not_match() {
-        let check = |gaps: &[&str]| {
-            let xml = stacked_board("0.07", "0.07", gaps, "2.0");
+        let check = |gaps: &[&str], status: &str| {
+            let xml = stacked_board("0.07", "0.07", gaps, "2.0").replace(
+                r#"stackupStatus="PROPOSED""#,
+                &format!(r#"stackupStatus="{status}""#),
+            );
             judged(
                 &check_builtin(&xml, "jlc").unwrap(),
                 "jlc.stackup.dielectric_gaps",
@@ -2073,17 +2266,152 @@ templates = [
             "0.1415", "0.1", "0.125", "0.1", "0.125", "0.1", "0.125", "0.1", "0.125", "0.1",
             "0.1415",
         ];
-        assert_eq!(check(&jlc), ("Pass".to_owned(), None));
+        assert_eq!(check(&jlc, "SPECIFIED"), ("Pass".to_owned(), None));
         let f9wry = [
             "0.1", "0.1", "0.12", "0.1", "0.12", "0.1", "0.12", "0.1", "0.12", "0.1", "0.1",
         ];
+        let mismatch = "dielectric gaps match no stackup template for the 12-layer 2.0 mm, 2 oz outer / 2 oz inner build within ± 0.025 mm; closest is JLC122022-1080: L1–L2 is 0.1000 mm, template 0.1415 mm; L11–L12 is 0.1000 mm, template 0.1415 mm; the build has no default template";
         assert_eq!(
-            check(&f9wry),
+            check(&f9wry, "SPECIFIED"),
+            ("Fail".to_owned(), Some(mismatch.to_owned()))
+        );
+        assert_eq!(check(&f9wry, "PROPOSED").0, "NotApplicable");
+    }
+
+    /// A 4-layer board with one via drilled from `from` to `to`.
+    fn via_board(from: &str, to: &str) -> String {
+        stacked_board("0.035", "0.0152", &["0.2104", "1.065", "0.2104"], "1.6")
+            .replace(
+                "<Stackup ",
+                &format!(
+                    r#"<Layer name="DRILL" layerFunction="DRILL" side="ALL" polarity="POSITIVE"><Span fromLayer="{from}" toLayer="{to}"/></Layer>
+    <Stackup "#
+                ),
+            )
+            .replace(
+                "</Polygon></Profile>",
+                r#"</Polygon></Profile><LayerFeature layerRef="DRILL"><Set net="N1"><Hole name="V1" diameter="0.3" platingStatus="VIA" plusTol="0" minusTol="0" x="5" y="5"/></Set></LayerFeature>"#,
+            )
+    }
+
+    #[test]
+    fn automatic_selection_takes_the_profile_that_drills_the_span() {
+        let pdk = |profiles: &[(&str, &str)]| {
+            let mut source = "schema_version = 2\ndefault_profile = \"standard\"\n[pdk]\nid = \"spans\"\nname = \"Spans\"\nrevision = \"1\"\n".to_owned();
+            for (name, spans) in profiles {
+                source += &format!(
+                    "[profiles.{name}]\nname = \"{name}\"\n[profiles.{name}.support]\ncopper_layers = {{ maximum = 8 }}\n{spans}\n"
+                );
+            }
+            source
+                + "[[rules.drilling.hole_diameter]]\nid = \"via-diameter\"\nselect = { hole = \"via\" }\nlimit = { minimum = \"0.2 mm\" }\n"
+        };
+        let all = pdk(&[
+            ("standard", ""),
+            ("x-blind", "drill_spans = [\"blind\"]"),
+            ("y-buried", "drill_spans = [\"buried\"]"),
+        ]);
+        // (selected, rejected, drill-span status, vias measured)
+        let select = |xml: &str, pdk: &str| {
+            let report = check_with_pdk(xml, LayoutTarget::Board, pdk);
+            let selection = &report.pdk.profile_selection;
+            let rejected = selection
+                .rejected
+                .iter()
+                .map(|rejected| rejected.profile.clone())
+                .collect::<Vec<_>>();
+            let spans = judged(&report, "profile.support.drill_spans").0;
+            let measured = rule(&report, "via-diameter").checked;
+            (selection.profile.clone(), rejected, spans, measured)
+        };
+        let owned = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            select(&via_board("L1", "L4"), &all),
+            ("standard".into(), vec![], "NotApplicable".into(), 1)
+        );
+        assert_eq!(
+            select(&via_board("L1", "L2"), &all),
+            ("x-blind".into(), owned(&["standard"]), "Pass".into(), 1)
+        );
+        assert_eq!(
+            select(&via_board("L2", "L3"), &all),
             (
-                "Fail".to_owned(),
-                Some("dielectric gaps match no stackup template for the 12-layer 2.0 mm, 2 oz outer / 2 oz inner build within ± 0.025 mm; closest is JLC122022-1080: L1–L2 is 0.1000 mm, template 0.1415 mm; L11–L12 is 0.1000 mm, template 0.1415 mm; the build has no default template".to_owned())
+                "y-buried".into(),
+                owned(&["standard", "x-blind"]),
+                "Pass".into(),
+                1
             )
         );
+        // No profile lists the span: the default runs, unqualified.
+        for profiles in [
+            vec![("standard", ""), ("y-buried", "drill_spans = [\"buried\"]")],
+            vec![("standard", ""), ("x-other", "")],
+        ] {
+            let (profile, _, spans, measured) = select(&via_board("L1", "L2"), &pdk(&profiles));
+            assert_eq!(
+                (profile.as_str(), spans.as_str(), measured),
+                ("standard", "Incomplete", 0)
+            );
+        }
+    }
+
+    #[test]
+    fn builtin_profiles_do_not_drill_blind_spans() {
+        // `hdi` in IPC's technologies names a process, not a drilled span.
+        for pdk in ["jlc", "ipc"] {
+            let report = check_builtin(&via_board("L1", "L2"), pdk).unwrap();
+            let (status, reason) = judged(&report, "profile.support.drill_spans");
+            assert_eq!(status, "Incomplete", "{pdk}");
+            assert!(reason.unwrap().contains("blind hole L1–L2 ×1"), "{pdk}");
+        }
+    }
+
+    #[test]
+    fn jlc_fails_odd_copper_layer_counts_that_no_stackup_template_covers() {
+        let judge = |layers: usize| {
+            let gaps = vec!["0.2"; layers - 1];
+            let xml = stacked_board("0.035", "0.0152", &gaps, "1.6");
+            let report = check_builtin(&xml, "jlc").unwrap();
+            let (parity, message) = judged(&report, "profile.support.even_copper_layers");
+            let (gaps, _) = judged(&report, "jlc.stackup.dielectric_gaps");
+            (parity, message, gaps, report.verdict)
+        };
+        let (parity, message, gaps, verdict) = judge(5);
+        // No 5-layer template exists, so the gap rule alone would not fail it.
+        assert_eq!((parity.as_str(), gaps.as_str()), ("Fail", "NotApplicable"));
+        assert_eq!(
+            message.as_deref(),
+            Some("copper layer count is 5; the profile builds only even copper layer counts")
+        );
+        assert!(matches!(verdict, report::Verdict::Fail));
+        assert_eq!(judge(3).0, "Fail");
+        for layers in [2, 4] {
+            assert_eq!(judge(layers).0, "Pass", "{layers} layers");
+        }
+    }
+
+    #[test]
+    fn jlc_thicker_finished_boards_are_offered_only_from_12_layers() {
+        let thickness = |layers: usize, thickness: &str| {
+            let gaps = vec!["0.2"; layers - 1];
+            let xml = stacked_board("0.035", "0.0152", &gaps, thickness);
+            let report = check_builtin(&xml, "jlc").unwrap();
+            [
+                "jlc.stackup.board_thickness.up-to-11-layer",
+                "jlc.stackup.board_thickness.12-layer-and-up",
+            ]
+            .map(|id| judged(&report, id).0)
+        };
+        let [na, pass, fail] = ["NotApplicable", "Pass", "Fail"];
+        assert_eq!(thickness(11, "2.5"), [fail, na]);
+        assert_eq!(thickness(12, "2.5"), [na, pass]);
+        assert_eq!(thickness(12, "2.22"), [na, fail]);
     }
 
     #[test]
@@ -2139,7 +2467,9 @@ templates = [
         // Layer-count support cannot be certified, so the verdict fails closed.
         assert!(matches!(results.verdict, report::Verdict::Fail));
         assert_eq!(results.summary.errors, 0);
-        assert_eq!(results.summary.rules_incomplete, 2);
+        assert_eq!(results.summary.rules_incomplete, 3);
+        let spans = rule(&results, "profile.support.drill_spans");
+        assert!(matches!(spans.status, report::RuleStatus::Incomplete));
         for id in [
             "profile.support.copper_layers.minimum",
             "profile.support.copper_layers.maximum",
@@ -2188,6 +2518,100 @@ limit = {{ minimum = \"0.5 mm\" }}
             assert_eq!(rule(&results, "npth-copper").checked, 2 * tooling);
             assert!(results.findings.is_empty(), "{:?}", results.findings);
         }
+    }
+
+    #[test]
+    fn a_default_tab_array_has_no_drilling_errors_under_the_builtin_pdks() {
+        let array = tab_array_of(BOARD);
+        for xml in [&array, &fab_panel_of(&array)] {
+            // The IPC kits pin limits older than the mouse-bite diameter rule.
+            for (pdk, limits_mouse_bites) in
+                [("jlcpcb-1oz", true), ("standard", true), ("ipc-2b", false)]
+            {
+                let results = super::check(
+                    &fixtures::import(xml),
+                    CheckRequest {
+                        pdk: PdkSource::Builtin(pdk),
+                        ..fixtures::request(xml, "", LayoutTarget::BoardArray)
+                    },
+                    Resolution::default(),
+                )
+                .unwrap();
+                let drilling = || {
+                    results
+                        .rules
+                        .iter()
+                        .filter(|rule| rule.id.contains("drilling."))
+                };
+                // Advisory NPTH spacing still warns on the webs of a tab.
+                let failed = drilling()
+                    .filter(|rule| {
+                        matches!(
+                            rule.status,
+                            report::RuleStatus::Fail | report::RuleStatus::Incomplete
+                        )
+                    })
+                    .map(|rule| rule.id.as_str())
+                    .collect::<Vec<_>>();
+                assert!(failed.is_empty(), "{pdk}: {failed:?}");
+                // Exempt from the NPTH limits, not from measurement.
+                let measured = drilling()
+                    .any(|rule| rule.id.ends_with("mouse_bite_hole_diameter") && rule.checked > 0);
+                assert_eq!(measured, limits_mouse_bites, "{pdk}");
+            }
+        }
+    }
+
+    #[test]
+    fn mouse_bites_are_npths_except_in_diameter_and_board_edge_clearance() {
+        let array = tab_array_of(BOARD);
+        let bites = array.matches(r#"diameter="0.381""#).count();
+        assert!(bites > 0 && bites.is_multiple_of(5));
+        // Each diameter limit sits between the tooling holes and the
+        // perforations, and the perforations cross a routed edge, so a rule
+        // that selected the other class would report otherwise.
+        let pdk = format!(
+            "{PDK}
+[[rules.drilling.hole_diameter]]
+id = \"npth-diameter\"
+select = {{ hole = \"npth\" }}
+limit = {{ minimum = \"0.5 mm\" }}
+
+[[rules.drilling.hole_diameter]]
+id = \"bite-diameter\"
+select = {{ hole = \"mouse_bite\" }}
+limit = {{ minimum = \"0.4 mm\" }}
+
+[[rules.drilling.hole_to_board_edge_clearance]]
+id = \"npth-edge\"
+select = {{ hole = \"npth\" }}
+limit = {{ minimum = \"0.5 mm\" }}
+
+[[rules.drilling.hole_to_hole_clearance]]
+id = \"npth-spacing\"
+select = {{ first_hole = \"npth\", second_hole = \"npth\" }}
+limit = {{ minimum = \"0.3 mm\" }}
+
+[[rules.copper.hole_clearance]]
+id = \"npth-copper\"
+select = {{ hole = \"npth\" }}
+limit = {{ minimum = \"0.2 mm\" }}
+"
+        );
+        let results = check_with_pdk(&array, LayoutTarget::BoardArray, &pdk);
+        let count = |id| {
+            let rule = rule(&results, id);
+            (rule.checked, rule.finding_count)
+        };
+        let tooling = count("npth-diameter").0;
+        assert!(tooling > 0);
+        assert_eq!(count("npth-diameter"), (tooling, 0));
+        assert_eq!(count("npth-edge"), (tooling, 0));
+        assert_eq!(count("bite-diameter"), (bites, bites));
+        // Five holes on a 25 mil pitch leave four 10 mil webs a tab.
+        assert_eq!(count("npth-spacing"), (tooling + bites, bites / 5 * 4));
+        // Through-board: every drill meets both copper layers.
+        assert_eq!(count("npth-copper"), (2 * (tooling + bites), 0));
     }
 
     /// A board with two nets 0.1 mm apart, in a cell whose own NPTH hole sits

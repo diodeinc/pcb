@@ -9,8 +9,8 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
+use pcb_ir::dialects::ipc::Design;
 use pcb_ir::dialects::ipc::{ArtworkScope, LayoutStepKind};
-use pcb_ir::import::ipc2581::ImportedDesign;
 #[cfg(feature = "cli")]
 use pcb_ir::import::ipc2581::import_design;
 use zip::{ZipWriter, write::FileOptions};
@@ -32,6 +32,9 @@ pub struct ManufacturingExportOptions {
 #[derive(Debug, Clone)]
 pub struct ManufacturingPackage {
     pub files: Vec<ManufacturingFile>,
+    /// What the source holds that the files do not carry: what the import
+    /// warned of as a whole, then each layer's own under its file.
+    pub warnings: Vec<String>,
 }
 
 impl ManufacturingPackage {
@@ -49,11 +52,11 @@ pub struct ManufacturingFile {
 
 /// Every Gerber X2 layer, XNC drill files, and Gerber job for one artwork scope.
 pub fn build_manufacturing_package(
-    imported: &ImportedDesign,
+    imported: &Design,
     options: &ManufacturingExportOptions,
     resolution: Resolution,
 ) -> Result<ManufacturingPackage> {
-    let mut files = gerber::build_gerber_x2_files(
+    let gerbers = gerber::build_gerber_x2_files(
         imported,
         options.view,
         &gerber::GerberExportOptions {
@@ -61,20 +64,36 @@ pub fn build_manufacturing_package(
             include_auxiliary_layers: options.include_auxiliary_layers,
         },
         resolution,
-    )?
-    .into_iter()
-    .map(|file| ManufacturingFile {
-        filename: file.filename,
-        contents: file.contents,
-    })
-    .collect::<Vec<_>>();
+    )?;
+    // Every layer repeats what the import warned of as a whole.
+    let mut warnings = Vec::new();
+    for diagnostic in imported.global_diagnostics() {
+        if !warnings.contains(&diagnostic.message) {
+            warnings.push(diagnostic.message.clone());
+        }
+    }
+    let shared = warnings.len();
+    for file in &gerbers {
+        for warning in &file.warnings {
+            if !warnings[..shared].contains(warning) {
+                warnings.push(format!("{}: {warning}", file.filename));
+            }
+        }
+    }
+    let mut files = gerbers
+        .into_iter()
+        .map(|file| ManufacturingFile {
+            filename: file.filename,
+            contents: file.contents,
+        })
+        .collect::<Vec<_>>();
     files.extend(super::drill::build_xnc_drill_files_from_design(
         imported,
         options.view,
     )?);
     files.push(build_gerber_job(imported, options.view, &files)?);
 
-    Ok(ManufacturingPackage { files })
+    Ok(ManufacturingPackage { files, warnings })
 }
 
 /// Ucamco Gerber Job revision 2020.08, sections 2.4–2.7:
@@ -82,7 +101,7 @@ pub fn build_manufacturing_package(
 /// Missing characteristics are undefined, not defaults. In particular, IPC's
 /// material specs do not supply CAD clearance/width design rules.
 fn build_gerber_job(
-    imported: &ImportedDesign,
+    imported: &Design,
     scope: ArtworkScope,
     files: &[ManufacturingFile],
 ) -> Result<ManufacturingFile> {
@@ -350,6 +369,9 @@ pub fn export_manufacturing_package(
     let ipc = ipc::Ipc2581::parse(&content)?;
     let package =
         build_manufacturing_package(&import_design(&ipc, resolution)?, options, resolution)?;
+    for warning in &package.warnings {
+        eprintln!("warning: {warning}");
+    }
     write_manufacturing_package(&package, output)?;
     Ok(package)
 }
@@ -374,7 +396,8 @@ fn write_manufacturing_directory(package: &ManufacturingPackage, output_dir: &Pa
             output_dir.display()
         )
     })?;
-    // An opt-out export must not succeed with older auxiliary Gerbers still
+    // An opt-out export must not succeed with older auxiliary Gerbers or
+    // retired profiles, such as a fab panel's Board_Cutouts.gm1, still
     // present. Refuse before writing anything rather than delete user files.
     for entry in fs::read_dir(output_dir)? {
         let path = entry?.path();
@@ -382,7 +405,7 @@ fn write_manufacturing_directory(package: &ManufacturingPackage, output_dir: &Pa
             path.extension()
                 .and_then(|ext| ext.to_str())
                 .is_some_and(|ext| {
-                    ["gbr", "gta", "gba"]
+                    ["gbr", "gta", "gba", "gm1"]
                         .iter()
                         .any(|candidate| ext.eq_ignore_ascii_case(candidate))
                 });
@@ -495,7 +518,7 @@ mod tests {
         </Step>
       </CadData></Ecad></IPC-2581>"#;
 
-    fn job_design() -> ImportedDesign {
+    fn job_design() -> Design {
         import_design(
             &ipc2581::Ipc2581::parse(JOB_BOARD).unwrap(),
             Resolution::default(),
@@ -503,7 +526,7 @@ mod tests {
         .unwrap()
     }
 
-    fn job_value(design: &ImportedDesign, files: &[ManufacturingFile]) -> Value {
+    fn job_value(design: &Design, files: &[ManufacturingFile]) -> Value {
         serde_json::from_str(
             &build_gerber_job(design, ArtworkScope::Board, files)
                 .unwrap()
@@ -882,6 +905,7 @@ mod tests {
             "F_Adhesive.gta",
             "B_Adhesive.gba",
             "Custom.GBR",
+            "Board_Cutouts.gm1",
         ] {
             let directory = tempfile::tempdir().unwrap();
             let output = directory.path().join("gerbers");
@@ -896,6 +920,7 @@ mod tests {
                         contents: "drawing".into(),
                     },
                 ],
+                warnings: Vec::new(),
             };
             write_manufacturing_package(&package, &output).unwrap();
             fs::write(output.join("notes.txt"), "keep me").unwrap();
@@ -924,7 +949,7 @@ mod tests {
             write_manufacturing_package(&package, &zip).unwrap();
             let mut archive = zip::ZipArchive::new(fs::File::open(zip).unwrap()).unwrap();
             assert_eq!(archive.len(), 1);
-            assert_eq!(archive.by_index(0).unwrap().name(), "F_Cu.gtl");
+            assert_eq!(archive.by_index(0).unwrap().name().unwrap(), "F_Cu.gtl");
             fs::remove_file(output.join(name)).unwrap();
             write_manufacturing_package(&package, &output).unwrap();
             assert_eq!(
@@ -947,6 +972,7 @@ mod tests {
                     contents: "M48\nMETRIC\nT01C2.0\n%\nT01\nX3.0Y4.0\nM30\n".to_owned(),
                 },
             ],
+            warnings: Vec::new(),
         };
         let zipped = package.to_zip().unwrap();
         assert_eq!(zipped, package.to_zip().unwrap());

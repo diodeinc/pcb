@@ -466,7 +466,9 @@ pub fn read_drill(text: &str) -> Result<DrillImage> {
                             }
                         };
                         let arc = pcb_ir::geom::Arc::new(at, end, center, clockwise);
-                        arc.chords(ARC_TOLERANCE_MM).0
+                        arc.chords(ARC_TOLERANCE_MM)
+                            .with_context(|| format!("{}: routed arc", context()))?
+                            .0
                     }
                     _ => Vec::new(),
                 };

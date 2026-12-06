@@ -8,10 +8,13 @@ pub mod bom_edit;
 pub mod cpl;
 pub mod dfm;
 #[cfg(feature = "cli")]
+pub mod embed_models;
+#[cfg(feature = "cli")]
 pub mod fab_drawing;
 pub mod fab_panel;
 pub(crate) mod fabrication;
 pub mod html_export;
+pub mod hydrate;
 pub mod ict;
 pub mod info;
 pub mod outline;
@@ -107,5 +110,9 @@ impl EdgeInsetsMm {
 
     pub(crate) fn vertical_sum(self) -> f64 {
         self.top + self.bottom
+    }
+
+    pub(crate) fn rotated_ccw(self) -> Self {
+        Self::new(self.right, self.bottom, self.left, self.top)
     }
 }

@@ -135,6 +135,12 @@ impl Feature {
             && self.intent.domain == FeatureDomain::Score
     }
 
+    /// A hole its source declares a breakaway perforation rather than a
+    /// hole of the finished board.
+    pub fn is_mouse_bite(&self) -> bool {
+        self.kind == FeatureKind::Hole && self.intent.role == FeatureRole::ArraySeparation
+    }
+
     pub fn is_drill_like(&self) -> bool {
         matches!(
             self.intent.operation,
@@ -217,8 +223,6 @@ pub enum FeatureBucket {
 }
 
 impl FeatureBucket {
-    /// Classify a feature from its kind and fabrication intent.
-    ///
     /// Holes and slots are always cutouts. Otherwise the intent's role
     /// decides, with pads split into through-hole/surface buckets by plating;
     /// features whose role carries no grouping of its own (conductors, array
@@ -249,7 +253,6 @@ pub struct FeatureIntent {
     pub domain: FeatureDomain,
     pub role: FeatureRole,
     pub operation: FeatureOperation,
-    pub material: FeatureMaterial,
     pub plating: PlatingKind,
     pub span: FeatureSpan,
     pub side: Side,
@@ -261,7 +264,6 @@ impl Default for FeatureIntent {
             domain: FeatureDomain::Unknown,
             role: FeatureRole::Unknown,
             operation: FeatureOperation::Unknown,
-            material: FeatureMaterial::Unknown,
             plating: PlatingKind::Unknown,
             span: FeatureSpan::Unknown,
             side: Side::None,
@@ -311,19 +313,6 @@ pub enum FeatureOperation {
     Score,
     Profile,
     Mark,
-    RemoveMaterial,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum FeatureMaterial {
-    Unknown,
-    None,
-    Copper,
-    Soldermask,
-    Paste,
-    Ink,
-    Substrate,
-    Other,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -382,6 +371,7 @@ pub struct FeatureSet {
     pub source_set_index: u32,
     pub source_geometry_ref: Option<Symbol>,
     pub component_ref: Option<Symbol>,
+    pub geometry_usage: Option<ipc2581::types::GeometryUsage>,
     pub net: Option<Symbol>,
     pub polarity: Polarity,
     /// Whether the set is generated copper balancing.

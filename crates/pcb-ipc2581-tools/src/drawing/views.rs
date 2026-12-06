@@ -5,24 +5,23 @@ use anyhow::Result;
 use ipc2581::Symbol;
 use ipc2581::types::LayerFunction;
 use pcb_ir::dialects::artwork::{self, Aperture, ApertureShape, Geometry, Object, PaintStage};
+use pcb_ir::dialects::ipc::{Design, LayerId};
 use pcb_ir::dialects::ipc::{FeatureSpan, ProfileSet, profile_occurrences_for};
 use pcb_ir::dialects::{LayerRole, Side};
 use pcb_ir::geom::{
     Affine2, BBox, ContourBuf, FillRule, LineCap, LinePattern, Paint, PathCmd, Point, Polarity,
     StrokeStyle,
 };
-use pcb_ir::import::ipc2581::{ImportedDesign, LayerId};
 use pcb_ir::render::LayerStyle;
 
 use super::data::{
-    ArrayData, DrillTool, FabLayer, Hit, Source, copper_order, micrometres, mm, mm_fine,
-    span_layers,
+    ArrayData, DrillTool, FabLayer, FabPanel, Hit, Source, micrometres, mm, mm_fine, span_layers,
 };
 use super::pdf::{Align, Canvas, Fonts, INK, Pen, TextStyle, Weight};
 use super::sheet::{BODY, HAIR, HEADING, HEAVY, LABEL, MEDIUM, THIN};
 use super::symbols::symbol;
 use crate::geometry::render::layer_objects;
-use crate::geometry::step_artwork::root_step;
+use pcb_ir::dialects::ipc::step_graph::root_step;
 
 type ViewArtwork = artwork::Document<(), Option<Symbol>>;
 type ViewObject = Object<Option<Symbol>>;
@@ -180,12 +179,12 @@ impl View {
     }
 
     fn finish(mut self) -> Result<Self> {
-        crate::geometry::step_artwork::finish_step_graph_artwork(&mut self.artwork)?;
+        pcb_ir::dialects::ipc::step_graph::finish_step_graph_artwork(&mut self.artwork)?;
         Ok(self)
     }
 }
 
-pub fn outline(imported: &ImportedDesign, set: ProfileSet) -> (Vec<ContourBuf>, BBox) {
+pub fn outline(imported: &Design, set: ProfileSet) -> (Vec<ContourBuf>, BBox) {
     let geometry = &imported.geometry;
     let mut bounds = BBox::empty();
     let mut contours = Vec::new();
@@ -454,6 +453,35 @@ pub fn array_view(source: &Source<'_>, array: &ArrayData, scale: f64) -> Result<
     view.finish()
 }
 
+/// The radius of the dot that marks an assembly panel's datum on a fab panel.
+pub const PANEL_DATUM: f64 = 0.8;
+
+/// A fab panel: its stock edge, the assembly panels routed out of it, and
+/// the boards and cutouts in them.
+pub fn fab_panel_view(fab: &FabPanel, boards: Vec<ContourBuf>, scale: f64) -> Result<View> {
+    let mut view = View::new();
+    let routed = view.layer("Routed", LayerRole::Other, ink(ROUTED));
+    view.fill(routed, fab.removal.clone());
+    let profile = view.layer("Profile", LayerRole::Profile, BLACK);
+    view.stroke(
+        profile,
+        fab.removal.clone(),
+        StrokeStyle::round(THIN / scale),
+    );
+    view.stroke(profile, boards, StrokeStyle::round(THIN / scale));
+    view.stroke(
+        profile,
+        fab.frame.clone(),
+        StrokeStyle::round(MEDIUM / scale),
+    );
+    view.stroke(
+        profile,
+        fab.outlines.clone(),
+        StrokeStyle::round(HEAVY / scale),
+    );
+    view.finish()
+}
+
 pub fn tooling_view(source: &Source<'_>, array: &ArrayData, scale: f64) -> Result<View> {
     let mut view = View::new();
     let routed = view.layer("Routed", LayerRole::Other, ink(ROUTED));
@@ -531,7 +559,7 @@ pub fn layer_view(
     // An opening images only on its own layer, so drills and routs are laid
     // over copper.
     if let Some(this) = layer.number.filter(|_| layer.role == LayerRole::Copper) {
-        let copper = copper_order(imported);
+        let copper = imported.copper_stack();
         for (index, drill) in imported.layer_definitions.iter().enumerate() {
             if !matches!(
                 drill.layer_function,

@@ -17,67 +17,34 @@ pub struct CollectedImports {
 pub fn extract_imports(content: &str) -> Option<CollectedImports> {
     let mut dialect = Dialect::Extended;
     dialect.enable_f_strings = true;
-
     let ast = AstModule::parse("<memory>", content.to_owned(), &dialect).ok()?;
     let mut result = CollectedImports::default();
-
     ast.statement().visit_expr(|expr| {
-        visit_string_literals(expr, &mut |s, _| {
-            extract_from_literal(s, &mut result);
-        });
+        visit_string_literals(expr, &mut |s, _| extract_from_literal(s, &mut result));
     });
-
     for stmt in top_level_stmts(ast.statement()) {
         if let StmtP::Load(load) = &stmt.node {
             extract_from_load(&load.module.node, &mut result);
         }
     }
-
     Some(result)
 }
 
 fn extract_from_load(s: &str, result: &mut CollectedImports) {
     if let Some(spec) = LoadSpec::parse(s) {
-        collect_spec(spec, result);
+        match spec {
+            LoadSpec::Url { url } => {
+                result.urls.insert(url);
+            }
+            LoadSpec::Path { path, .. } => result.relative_paths.push(path),
+            _ => {}
+        }
     }
 }
 
-/// Extract dependency-looking aliases, URLs, or relative paths from arbitrary string literals.
-///
-/// Unlike `load()` arguments, ordinary strings may be pin names, docstrings, or labels, so keep
-/// this intentionally narrower than the full `LoadSpec` grammar.
 fn extract_from_literal(s: &str, result: &mut CollectedImports) {
-    if !s.starts_with('@') && !is_explicit_path(s) && !is_dependency_url(s) {
-        return;
-    }
-
-    if let Some(spec) = LoadSpec::parse(s) {
-        collect_spec(spec, result);
-    }
-}
-
-fn collect_spec(spec: LoadSpec, result: &mut CollectedImports) {
-    match spec {
-        LoadSpec::Stdlib { .. } | LoadSpec::PackageUri { .. } | LoadSpec::Package { .. } => {}
-        LoadSpec::Url { url } => {
-            result.urls.insert(url);
-        }
-        LoadSpec::Path { path, .. } => {
-            result.relative_paths.push(path);
-        }
-    }
-}
-
-fn is_explicit_path(s: &str) -> bool {
-    s.starts_with("./") || s.starts_with("../") || s.starts_with('/')
-}
-
-fn is_dependency_url(s: &str) -> bool {
-    let Some(last_segment) = s.rsplit('/').next() else {
-        return false;
-    };
-    last_segment.contains('.')
-        && [
+    let is_dep_url = s.rsplit('/').next().is_some_and(|seg| {
+        [
             ".zen",
             ".kicad_sym",
             ".kicad_mod",
@@ -86,7 +53,16 @@ fn is_dependency_url(s: &str) -> bool {
             ".wrl",
         ]
         .iter()
-        .any(|suffix| last_segment.ends_with(suffix))
+        .any(|ext| seg.ends_with(ext))
+    });
+    if s.starts_with('@')
+        || s.starts_with("./")
+        || s.starts_with("../")
+        || s.starts_with('/')
+        || is_dep_url
+    {
+        extract_from_load(s, result);
+    }
 }
 
 #[cfg(test)]

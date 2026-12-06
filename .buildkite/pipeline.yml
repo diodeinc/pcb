@@ -3,56 +3,226 @@ agents:
   queue: pfet
 
 steps:
-  - label: ":rust: Manufacturing core and STEP"
-    key: core
+  - label: ":windows: Workspace tests"
+    key: tests-windows
+    agents:
+      # nfet's Windows VM: one job per boot, with Cargo and checkouts kept on its cache disk.
+      queue: windows
+    if_changed:
+      - crates/**
+      - lib/**
+      - examples/**
+      - test-workspaces/**
+      - Cargo.{toml,lock}
+      - .cargo/**
+      - rust-toolchain{,.toml}
+      - .config/nextest.toml
+      - "**/.gitignore"
+      - "**/.ignore"
+      - .buildkite/**
+    timeout_in_minutes: 20
+    # Rerun on a fresh boot without rerunning unrelated jobs.
+    retry:
+      manual:
+        permit_on_passed: true
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_TERM_COLOR: always
+      RUST_LOG: debug
+      RUST_BACKTRACE: full
+    command: pwsh -NoLogo -NoProfile -NonInteractive -File .buildkite/test-windows.ps1
+    artifact_paths: target/nextest/ci/junit.xml
+
+  - label: ":apple: Workspace tests and installer"
+    key: tests-macos
+    agents:
+      queue: macos-large
+    if_changed:
+      - crates/**
+      - lib/**
+      - examples/**
+      - test-workspaces/**
+      - Cargo.{toml,lock}
+      - .cargo/**
+      - rust-toolchain{,.toml}
+      - .config/nextest.toml
+      - "**/.gitignore"
+      - "**/.ignore"
+      - install.sh
+      - .buildkite/**
+    timeout_in_minutes: 20
+    env:
+      BUILDKITE_PTY: "false"
+      CARGO_INCREMENTAL: "0"
+      RUST_LOG: debug
+      RUST_BACKTRACE: full
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+    cache:
+      - "~/.cargo/registry"
+      - "~/.cargo/git"
+      - "~/.rustup"
+      - "~/Library/Caches/Homebrew"
+      - target
+    command: |
+      set -euo pipefail
+
+      echo "--- Install test tools"
+      brew install cargo-nextest
+      brew install --cask kicad
+      kicad-cli --version
+      /Applications/KiCad/KiCad.app/Contents/Frameworks/Python.framework/Versions/Current/bin/python3 \
+        -c 'import pcbnew; print(pcbnew.GetBuildVersion())'
+
+      # Prefer Rustup's shims over Homebrew Rust to honor rust-toolchain.toml.
+      PATH="$(brew --prefix rustup)/bin:$HOME/.local/bin:$PATH"
+      export PATH
+      rustup set profile minimal
+
+      echo "--- macOS workspace tests"
+      cargo nextest run --locked --workspace --profile ci
+
+      echo "--- Local installer smoke test"
+      PCB_LOCAL_PROFILE=dev ./install.sh --local
+      pcb toolchain list
+      pcb +local --help
+      pcb +local build test-workspaces/with-pcb-toml/boards/WorkspaceTestBoard.zen -S bom
+    artifact_paths: target/nextest/ci/junit.xml
+
+  - label: ":mag: Source checks"
+    key: source
     if: build.branch != pipeline.default_branch
-    # Broad Rust inputs deliberately cover new path dependencies and shared fixtures, too.
     if_changed:
       - crates/**
       - Cargo.{toml,lock}
       - .cargo/**
       - rust-toolchain{,.toml}
-      - "{rustfmt,.rustfmt,clippy,.clippy}.toml"
-      - .config/nextest.toml
+      - "{rustfmt,.rustfmt}.toml"
+      - README.md
+      - examples/**
+      - bin/embed-readme
       - flake.{nix,lock}
       - .buildkite/**
-    timeout_in_minutes: 5
-    command: &core-checks |
+    timeout_in_minutes: 1
+    command: &source-checks |
       set -euo pipefail
 
-      # Native manufacturing and STEP libraries: no KiCad, compiler, GUI or network fixtures.
-      packages=(
-        -p pcb-ir
-        -p ipc2581
-        -p gerberx2
-        -p pcb-sexpr
-        -p pcb-intern
-        -p newstroke
-        -p pcb-step
-        -p pcb-ipc2581-tools
-      )
-      args=(--locked --no-default-features --features pcb-sexpr/serde "${packages[@]}")
+      # Neither check compiles Rust or needs KiCad.
+      cargo fmt --all -- --check
+      bin/embed-readme --check README.md
 
-      cargo fmt "${packages[@]}" -- --check
-      cargo clippy "${args[@]}" --all-targets -- -D warnings
-      cargo nextest run "${args[@]}" --profile ci
-      cargo test "${args[@]}" --doc
+  - label: ":mag: Source checks"
+    key: source-main
+    if: build.branch == pipeline.default_branch
+    timeout_in_minutes: 1
+    command: *source-checks
+
+  - label: ":rust: Workspace lint"
+    key: lint
+    if: build.branch != pipeline.default_branch
+    if_changed:
+      - crates/**
+      - Cargo.{toml,lock}
+      - .cargo/**
+      - rust-toolchain{,.toml}
+      - "{clippy,.clippy}.toml"
+      - "**/.gitignore"
+      - "**/.ignore"
+      - flake.{nix,lock}
+      - .buildkite/**
+    timeout_in_minutes: 10
+    env: &lint-env
+      CARGO_INCREMENTAL: "0"
+    command: &lint-checks |
+      set -euo pipefail
+
+      # Keep lint check-only (no binary codegen/link); lib/std fmt --check runs in test-cli.sh.
+      cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+
+  - label: ":rust: Workspace lint"
+    key: lint-main
+    if: build.branch == pipeline.default_branch
+    timeout_in_minutes: 10
+    env: *lint-env
+    command: *lint-checks
+
+  - label: ":rust: Workspace tests"
+    key: tests
+    if: build.branch != pipeline.default_branch
+    if_changed:
+      - crates/**
+      - lib/**
+      - examples/**
+      - test-workspaces/**
+      - Cargo.{toml,lock}
+      - .cargo/**
+      - rust-toolchain{,.toml}
+      - .config/nextest.toml
+      - bin/build-wasm-bundle.sh
+      - flake.{nix,lock}
+      - .buildkite/**
+    timeout_in_minutes: 20
+    env: &test-env
+      # These CLI checks must run non-interactively, including release warning review.
+      BUILDKITE_PTY: "false"
+      CARGO_INCREMENTAL: "0"
+      RUST_LOG: debug
+      RUST_BACKTRACE: full
+    command: &rust-tests |
+      set -euo pipefail
+
+      # Snapshot normalization expects the conventional Linux temporary directory.
+      export TMPDIR=/tmp
+      # The persistent Cargo target lives outside the checkout; binaries need stdlib beside them.
+      mkdir -p "${CARGO_TARGET_DIR:-target}"
+      ln -sfn "$PWD/lib" "${CARGO_TARGET_DIR:-target}/lib"
+      cargo nextest run --locked --workspace --profile ci
+      cargo test --locked --workspace --doc
+
+      # Check WASM compatibility without optimizing or packaging a published product.
+      RUST_LOG=warn bin/build-wasm-bundle.sh zen --dev --no-opt --no-pack
+
+      # Reuse nextest's native binaries for CLI smoke and a publish -> WASM round trip.
+      bash .buildkite/test-cli.sh
+
+      # Keep the library-only build contract without rerunning the same tests.
+      cargo check --locked --lib --no-default-features -p pcb-step -p pcb-ipc2581-tools
     artifact_paths: target/nextest/ci/junit.xml
 
   # if + if_changed is AND; always check the default branch.
-  - label: ":rust: Manufacturing core and STEP"
-    key: core-main
+  - label: ":rust: Workspace tests"
+    key: tests-main
     if: build.branch == pipeline.default_branch
-    timeout_in_minutes: 5
-    command: *core-checks
+    timeout_in_minutes: 20
+    env: *test-env
+    command: *rust-tests
     artifact_paths: target/nextest/ci/junit.xml
 
-  - label: ":python: Python tests"
+  - label: ":nix: Nix compiler package"
+    key: nix-pcbc
+    agents: {queue: pfet, arch: amd64, heavy: "true"}
+    if_changed:
+      - crates/**
+      - lib/**
+      - Cargo.{toml,lock}
+      - .cargo/**
+      - rust-toolchain{,.toml}
+      - flake.{nix,lock}
+      - .buildkite/**
+    timeout_in_minutes: 45
+    env:
+      BUILDKITE_NIX_SHELL: ""
+    # Unlike Cargo tests, this builds from the package's filtered source tree.
+    command: nix build -L --no-link .#checks.x86_64-linux.pcbc-package
+
+  - label: ":python: Python checks"
     key: python
     if: build.branch != pipeline.default_branch
     if_changed:
-      - "**/*.py"
+      - "**/*.{py,pyi}"
+      - bin/pcb-build-perf*
       - pyproject.toml
+      - "{ruff,.ruff,ty}.toml"
       - uv.lock
       - install.sh
       - flake.{nix,lock}
@@ -61,15 +231,55 @@ steps:
     command: &python-checks |
       set -euo pipefail
 
-      # Pure Python coverage; native pcbnew tests remain in the KiCad-equipped jobs.
-      uv run --locked --no-default-groups --group test \
-        pytest bin/tests crates/pcb-layout/src/scripts/lens/tests \
-        --junitxml=target/pytest/junit.xml
+      # Ruff and ty are native tools pinned by flake.lock; uv owns the test environment.
+      uv sync --locked --no-default-groups --group test
+      ty check
+
+      uv run --no-sync pytest bin/tests --junitxml=target/pytest/junit.xml
     artifact_paths: target/pytest/junit.xml
 
-  - label: ":python: Python tests"
+  - label: ":python: Python checks"
     key: python-main
     if: build.branch == pipeline.default_branch
     timeout_in_minutes: 3
     command: *python-checks
     artifact_paths: target/pytest/junit.xml
+
+  - label: ":stopwatch: Build performance"
+    key: build-perf
+    # Branch builds are reused for PRs and may have no pull-request metadata.
+    if: build.branch != pipeline.default_branch && build.pull_request.repository.fork != true
+    agents:
+      queue: pfet
+      arch: amd64
+    timeout_in_minutes: 15
+    command: |
+      set -euo pipefail
+
+      # The job's OIDC token assumes buildkite-pcb-build-perf, the only reader of this secret.
+      export AWS_ROLE_ARN=arn:aws:iam::689688455535:role/buildkite-pcb-build-perf AWS_DEFAULT_REGION=us-west-2
+      export AWS_WEB_IDENTITY_TOKEN_FILE=$(mktemp)
+      trap 'rm -f "$AWS_WEB_IDENTITY_TOKEN_FILE"' EXIT
+      buildkite-agent oidc request-token --audience sts.amazonaws.com > "$AWS_WEB_IDENTITY_TOKEN_FILE"
+      client=$(uvx --from awscli aws secretsmanager get-secret-value \
+        --secret-id buildkite/pcb-build-perf/diode-client --query SecretString --output text)
+      DIODE_CLIENT_ID=$(jq -er .client_id <<< "$client")
+      DIODE_CLIENT_SECRET=$(jq -er .client_secret <<< "$client")
+      printf '%s' "$DIODE_CLIENT_SECRET" | buildkite-agent redactor add
+      export DIODE_CLIENT_ID DIODE_CLIENT_SECRET
+      unset client
+
+      git fetch --no-tags origin "${BUILDKITE_PULL_REQUEST_BASE_BRANCH:-$BUILDKITE_PIPELINE_DEFAULT_BRANCH}"
+      # Keep DM0001 before the AM32 redesign, which needs an unavailable INA199 symbol.
+      bash .buildkite/build-perf.sh FETCH_HEAD \
+        demo/b/Demeter \
+        demo/b/DM0001@a02803dbc47eb6a31ef6a511c77ec921ecf85a16 \
+        demo/b/DM0002 \
+        demo/b/DM0003 \
+        demo/b/Feign \
+        demo/b/Renfield \
+        demo/b/Seward \
+        arduino/b/Nano \
+        arduino/b/unoQ
+      buildkite-agent annotate --context build-perf --style info < target/build-perf/report.md
+    artifact_paths: target/build-perf/*

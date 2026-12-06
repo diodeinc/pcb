@@ -2,7 +2,6 @@ use std::io::{self, Write};
 
 use colored::Colorize;
 use comfy_table::{Cell, Color, Table};
-use terminal_hyperlink::Hyperlink as _;
 use urlencoding::encode as urlencode;
 
 use crate::bom::availability::BOARD_QUANTITY;
@@ -246,7 +245,7 @@ fn ceil_cents(value: f64) -> f64 {
 /// Create a hyperlink if the terminal supports it, otherwise return plain text
 fn hyperlink(url: &str, text: &str) -> String {
     if supports_hyperlinks::on(supports_hyperlinks::Stream::Stdout) {
-        text.hyperlink(url)
+        format!("\x1b]8;;{url}\x1b\\{text}\x1b]8;;\x1b\\")
     } else {
         text.to_string()
     }
@@ -452,8 +451,16 @@ impl Bom {
             // Build row
             let mut row = vec![qty_cell];
 
-            // Add stock columns (US and Global)
+            // The selected source follows the planner's US-first, then Global choice.
             if has_availability {
+                row.push(styled_cell(
+                    avail
+                        .and_then(|availability| availability.selected_offer())
+                        .map(|offer| offer.distributor.as_str())
+                        .unwrap_or_default(),
+                    is_dnp,
+                    None,
+                ));
                 row.push(styled_status_cell(
                     us_data.format_stock(),
                     is_dnp,
@@ -506,6 +513,7 @@ impl Bom {
         let mut headers = vec!["Qty"];
 
         if has_availability {
+            headers.push("Selected source");
             headers.push("Stock US (+alt)");
             headers.push("Stock Global (+alt)");
         }

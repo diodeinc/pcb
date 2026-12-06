@@ -2,9 +2,9 @@ use ipc2581::Ipc2581;
 use ipc2581::types::{Ecad, Step};
 use pcb_ir::dialects::ipc::{LayoutStepKind, layout_steps_by_kind};
 
-use crate::geometry::{self, GeometryDocument};
+use crate::geometry::{self, Document};
 
-mod board;
+pub(crate) mod board;
 mod bom;
 pub(crate) mod castellations;
 mod components;
@@ -30,7 +30,7 @@ pub use layers::{LayerStats, NetStats};
 pub use metadata::{FileMetadata, SoftwareInfo};
 pub use provenance::{
     ApprovalInfo, BomHeaderInfo, ChangeInfo, ConfigurationSpec, EnterpriseInfo, HistoryInfo,
-    PersonDetails, PersonInfo, PropertyValue, Provenance, RoleInfo,
+    PersonDetails, PersonInfo, PropertyQuantity, PropertyValue, Provenance, RoleInfo,
 };
 pub use stackup::{
     ColorInfo, ImpedanceControlInfo, MaterialInfo, StackupDetails, StackupLayerInfo,
@@ -38,13 +38,15 @@ pub use stackup::{
 };
 pub(crate) use stackup::{format_ounces, nominal_copper_weight, stated_copper_oz};
 
+pub(crate) const DIGIKEY_DEFINITION_SOURCE: &str = "urn:diode:ipc2581:digikey:v1";
+
 /// Main accessor for IPC-2581 data extraction
 ///
 /// Provides high-level methods to extract and transform IPC-2581 data
 /// into domain models suitable for CLI output and further processing.
 pub struct IpcAccessor<'a> {
     ipc: &'a Ipc2581,
-    layout: Option<GeometryDocument>,
+    layout: Option<Document>,
     board_step: Option<&'a Step>,
 }
 
@@ -78,7 +80,7 @@ impl<'a> IpcAccessor<'a> {
     }
 
     /// The layout graph of the primary step, when the file has one.
-    pub fn layout(&self) -> Option<&GeometryDocument> {
+    pub fn layout(&self) -> Option<&Document> {
         self.layout.as_ref()
     }
 

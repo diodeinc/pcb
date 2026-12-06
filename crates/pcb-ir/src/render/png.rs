@@ -10,57 +10,12 @@ use std::f64::consts::FRAC_PI_2;
 use tiny_skia::{BlendMode, PathBuilder, Pixmap, Stroke, Transform};
 
 use crate::dialects::artwork::{self, Placed, Primitive};
-use crate::dialects::{LayerRole, mask};
 use crate::geom::path::PathCmd;
 use crate::geom::{
     AccuracyError, Affine2, BBox, EllipticalArc, FillRule, GeometryAccuracy, LineCap, Paint, Point,
     Polarity, StrokeStyle,
 };
 use crate::render::{Drawn, LayerStyle, RenderOptions, SizeConstraint};
-
-/// Width of the outline a composed profile layer draws as.
-const PROFILE_STROKE_MM: f64 = 0.1;
-
-/// Rasterize mask layers to a PNG. `Auto` renders at the default maximum
-/// dimension; `MaxDimension`/`Fixed` control the output size.
-pub fn png<LayerMeta>(
-    doc: &mask::Document<LayerMeta>,
-    options: &RenderOptions,
-) -> Result<Vec<u8>, String> {
-    let layers = crate::render::layer_indices(doc.layers.len(), options.layers.as_deref());
-    let bbox = options.viewport_over(layers.iter().map(|&index| doc.layers[index].bbox));
-    let mut canvas = Canvas::new(bbox, options.size)?;
-    for &index in &layers {
-        let layer = &doc.layers[index];
-        let style = options.style(index, layer.role);
-        let ink = |rule| match layer.role {
-            LayerRole::Profile => Ink::Stroke(Stroke {
-                width: PROFILE_STROKE_MM as f32,
-                line_join: tiny_skia::LineJoin::Round,
-                ..Stroke::default()
-            }),
-            _ => Ink::Fill(fill_rule(rule)),
-        };
-        for shape in doc.shapes(layer) {
-            let contours = doc.arena.contours(shape.contours).iter();
-            let path = outline(
-                contours.map(|contour| doc.arena.cmds(*contour)),
-                canvas.px_per_mm(),
-            );
-            if let Some(path) = path {
-                let ink = ink(shape.fill_rule().expect("mask shapes are filled"));
-                canvas.paint(
-                    &Shape { path, ink },
-                    Polarity::Dark,
-                    style,
-                    Affine2::IDENTITY,
-                );
-            }
-        }
-        canvas.composite(style);
-    }
-    canvas.encode()
-}
 
 /// Rasterize artwork layers to a PNG.
 ///
@@ -305,6 +260,9 @@ fn path_shape<LayerMeta, ObjectMeta>(
     let shape = |path: Option<tiny_skia::Path>, ink| path.map(|path| Shape { path, ink });
     let ink = match path.paint {
         Paint::None => return Ok(None),
+        // A stroke of no width images nothing; left to the rasterizer it
+        // would draw a hairline.
+        Paint::Stroke(stroke) if stroke.width <= 0.0 => return Ok(None),
         // A raster stroke has no notion of IPC line patterns, so a patterned
         // stroke images through the same expansion the region fold uses.
         Paint::Stroke(stroke) if !stroke.is_solid() => {
@@ -432,8 +390,8 @@ fn arc_to(path: &mut PathBuilder, arc: EllipticalArc, px_per_unit: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dialects::Side;
     use crate::dialects::artwork::Geometry;
+    use crate::dialects::{LayerRole, Side};
     use crate::geom::path::ContourBuf;
     use crate::render::svg::tests::{assert_native_and_composed_samples, copper_artwork, square};
 
@@ -441,6 +399,14 @@ mod tests {
         let rule = FillRule::NonZero;
         Geometry::Region {
             path: doc.push_path(Paint::Fill { rule }, [contour]),
+        }
+    }
+
+    /// A round-capped stroke of `width` from `from` to `to`.
+    fn stroke(doc: &mut artwork::Document<(), ()>, width: f64, from: Point, to: Point) -> Geometry {
+        let centerline = ContourBuf::new(vec![PathCmd::move_to(from), PathCmd::line_to(to)]);
+        Geometry::Stroke {
+            path: doc.push_path(Paint::Stroke(StrokeStyle::round(width)), [centerline]),
         }
     }
 
@@ -490,17 +456,8 @@ mod tests {
         // its round ends stretched, reaches 1 mm past each end.
         let mut doc = copper_artwork();
         let block = doc.push_block();
-        let trace = doc.push_path(
-            Paint::Stroke(StrokeStyle::round(1.0)),
-            [ContourBuf::new(vec![
-                PathCmd::move_to(Point::new(1.0, 4.0)),
-                PathCmd::line_to(Point::new(4.0, 4.0)),
-            ])],
-        );
-        doc.push_block_object(
-            block,
-            artwork::Object::new(Polarity::Dark, Geometry::Stroke { path: trace }),
-        );
+        let trace = stroke(&mut doc, 1.0, Point::new(1.0, 4.0), Point::new(4.0, 4.0));
+        doc.push_block_object(block, artwork::Object::new(Polarity::Dark, trace));
         let transform = Affine2 {
             m00: 2.0,
             m11: 0.5,
@@ -679,19 +636,26 @@ mod tests {
     }
 
     #[test]
+    fn a_stroke_of_no_width_paints_nothing() {
+        let mut doc = copper_artwork();
+        let pad = fill(&mut doc, square(3.0));
+        doc.push_object(0, artwork::Object::new(Polarity::Dark, pad));
+        let line = stroke(&mut doc, 0.0, Point::new(0.0, 7.0), Point::new(10.0, 7.0));
+        doc.push_object(0, artwork::Object::new(Polarity::Dark, line));
+        artwork::normalize_bounds(&mut doc);
+
+        assert_native_and_composed_samples(
+            &doc,
+            BBox::new(Point::ZERO, Point::new(10.0, 10.0)),
+            &[(Point::new(2.0, 2.0), true), (Point::new(5.0, 7.0), false)],
+        );
+    }
+
+    #[test]
     fn a_zero_length_round_stroke_paints_a_dot() {
         let mut doc = copper_artwork();
-        let dot = doc.push_path(
-            Paint::Stroke(StrokeStyle::round(2.0)),
-            [ContourBuf::new(vec![
-                PathCmd::move_to(Point::new(5.0, 5.0)),
-                PathCmd::line_to(Point::new(5.0, 5.0)),
-            ])],
-        );
-        doc.push_object(
-            0,
-            artwork::Object::new(Polarity::Dark, Geometry::Stroke { path: dot }),
-        );
+        let dot = stroke(&mut doc, 2.0, Point::new(5.0, 5.0), Point::new(5.0, 5.0));
+        doc.push_object(0, artwork::Object::new(Polarity::Dark, dot));
         artwork::normalize_bounds(&mut doc);
 
         assert_native_and_composed_samples(

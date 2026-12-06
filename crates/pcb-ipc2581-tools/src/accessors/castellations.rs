@@ -1,9 +1,11 @@
 //! Castellated edges: plated half-holes the board outline cuts through.
 
 use ipc2581::types::LayerFunction;
-use pcb_ir::dialects::ipc::ArtworkScope;
-use pcb_ir::geom::{ContourSet, Point, Resolution};
-use pcb_ir::import::ipc2581::{ImportedDesign, LayerId};
+use std::collections::HashMap;
+
+use pcb_ir::dialects::ipc::{ArtworkScope, ProfileOccurrenceRole, profile_occurrences_for};
+use pcb_ir::dialects::ipc::{Design, LayerId};
+use pcb_ir::geom::{Affine2, BBox, ContourSet, FillRule, Point, PreparedRegion, Resolution};
 use serde::Serialize;
 
 use super::drills::{DrillHoleType, drill_hole};
@@ -39,7 +41,7 @@ pub struct JlcCastellationCheck {
 
 /// Plated holes, not vias, whose centre lies within a quarter of their
 /// diameter of the canonical board's outline.
-pub fn castellations(imported: &ImportedDesign) -> anyhow::Result<Castellations> {
+pub fn castellations(imported: &Design) -> anyhow::Result<Castellations> {
     let substrate = crate::commands::board_array::eligibility::board_substrate(
         imported,
         Resolution::default().strict(),
@@ -68,6 +70,66 @@ pub fn castellations(imported: &ImportedDesign) -> anyhow::Result<Castellations>
         hole_count: holes.len(),
         jlcpcb,
     })
+}
+
+/// Where the boards of a view are cut out: each placed board's outline, to
+/// tell the plated holes it cuts through, wherever the view places it.
+pub(crate) struct EdgeHoles {
+    /// Each board design's outline in its own frame, by layout step.
+    outlines: HashMap<u32, PreparedRegion>,
+    /// Each placed board: its design, bounds in the view, and the frame
+    /// that maps the view onto the board.
+    boards: Vec<(u32, BBox, Affine2)>,
+}
+
+impl EdgeHoles {
+    pub(crate) fn of(imported: &Design, view: ArtworkScope) -> anyhow::Result<Self> {
+        let doc = &imported.geometry;
+        let resolution = Resolution::default().strict();
+        let mut outlines = HashMap::new();
+        let mut boards = Vec::new();
+        for occurrence in profile_occurrences_for(doc, view.profile_set()) {
+            let board = matches!(
+                occurrence.role,
+                ProfileOccurrenceRole::RootBoard
+                    | ProfileOccurrenceRole::BoardDefinition
+                    | ProfileOccurrenceRole::BoardInstance
+            );
+            let (Some(step), Some(frame)) = (occurrence.step, occurrence.transform.inverse())
+            else {
+                continue;
+            };
+            if !board {
+                continue;
+            }
+            if let std::collections::hash_map::Entry::Vacant(entry) = outlines.entry(step) {
+                let contours =
+                    doc.transformed_path_contours(occurrence.profile.outer_path, Affine2::IDENTITY);
+                let mut region =
+                    ContourSet::from_contours(&contours, FillRule::EvenOdd, resolution)?;
+                for cutout in occurrence.profile.cutouts.slice(&doc.profile_cutouts) {
+                    let contours = doc.transformed_path_contours(cutout.path, Affine2::IDENTITY);
+                    let hole = ContourSet::from_contours(&contours, FillRule::EvenOdd, resolution)?;
+                    region = region.difference(&hole)?;
+                }
+                entry.insert(region.prepare_query());
+            }
+            let bounds =
+                doc.transformed_path_bbox(occurrence.profile.outer_path, occurrence.transform);
+            boards.push((step, bounds, frame));
+        }
+        Ok(Self { outlines, boards })
+    }
+
+    /// Whether a plated hole at `at` in the view is cut by a board's edge.
+    pub(crate) fn cuts(&self, at: Point, diameter: f64) -> bool {
+        self.boards.iter().any(|(step, bounds, frame)| {
+            bounds.expand(diameter).contains_point(at)
+                && self.outlines[step]
+                    .signed_distance(frame.transform_point(at))
+                    .is_some_and(|distance| on_edge(distance.mm, diameter))
+        })
+    }
 }
 
 fn jlc_check(holes: &[(Point, f64)], substrate: &ContourSet) -> JlcCastellationCheck {

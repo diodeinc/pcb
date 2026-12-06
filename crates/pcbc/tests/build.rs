@@ -217,7 +217,7 @@ Mode = enum("ONE", "TWO")
 enable_extra = config(bool, default=False)
 count = config(int, default=1)
 mode = config(Mode, default=Mode("ONE"))
-package = config(str, default="0603")
+package = config(Resistor.Package, default=Resistor.package)
 
 vcc = Power("VCC")
 gnd = Ground("GND")
@@ -1102,4 +1102,98 @@ fn test_inline_no_cross_line_contamination() {
         .write("test.zen", INLINE_NO_CROSS_LINE_CONTAMINATION_ZEN)
         .snapshot_run("pcbc", ["build", "test.zen"]);
     assert_snapshot!("inline_no_cross_line_contamination", output);
+}
+
+#[test]
+fn test_build_netlist_is_printed_on_failure() {
+    let mut sandbox = Sandbox::new().with_workspace();
+    sandbox
+        .write(
+            "board.zen",
+            r#"
+Component(
+    name = "U1",
+    prefix = "U",
+    footprint = File("test.kicad_mod"),
+    pin_defs = {"A": "1"},
+    pins = {"A": Net("A")},
+)
+"#,
+        )
+        .write("test.kicad_mod", TEST_ONE_PAD_KICAD_MOD);
+
+    let output = sandbox
+        // Missing part information is a warning; denying warnings fails the build.
+        .run(
+            "pcbc",
+            [
+                "build",
+                "--offline",
+                "--netlist",
+                "-D",
+                "warnings",
+                "board.zen",
+            ],
+        )
+        .stdout_capture()
+        .stderr_capture()
+        .unchecked()
+        .run()
+        .expect("build command should run");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("missing part information"), "{stderr}");
+    let netlist: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("stdout should be the netlist JSON");
+    assert!(!netlist["instances"].as_object().unwrap().is_empty());
+}
+
+#[test]
+fn invalid_schematic_links_are_diagnosed_even_when_preload_cannot_start() {
+    let args = [
+        "build",
+        "--offline",
+        "-D",
+        "warnings",
+        "--diagnostics",
+        "-",
+        "board.zen",
+    ];
+    for value in [r#""package://missing/project""#, "42"] {
+        let output = Sandbox::new()
+            .with_workspace()
+            .write(
+                "board.zen",
+                format!("builtin.add_property(\"schematic_path\", {value})"),
+            )
+            .snapshot_run("pcbc", args);
+        assert!(
+            output.contains("Exit Code: 1") && output.contains("sch.project"),
+            "{output}"
+        );
+    }
+}
+
+#[test]
+fn workspace_stdlib_directory_gets_the_prelude_and_binding_diagnostics() {
+    let build = Sandbox::new()
+        .with_workspace()
+        .write(
+            "stdlib/pins.zen",
+            "PIN = Net()\npart_value = 1\npart_value = 2\n",
+        )
+        .snapshot_run(
+            "pcbc",
+            [
+                "build",
+                "--offline",
+                "--diagnostics",
+                "-",
+                "stdlib/pins.zen",
+            ],
+        );
+    assert!(
+        build.contains("Exit Code: 0") && build.contains("binding.rebind"),
+        "{build}"
+    );
 }

@@ -18,9 +18,7 @@ pub struct PackageResolution {
     pub direct: BTreeMap<String, DependencySpec>,
     pub direct_remote_ids: BTreeSet<ResolvedDepId>,
     pub resolved_remote: BTreeMap<ResolvedDepId, Version>,
-    /// Sibling workspace packages reached only through other siblings, at the
-    /// pins an outside consumer sees. Recorded in `[dependencies.indirect]`;
-    /// inside the workspace they are always resolved locally.
+    /// Sibling workspace packages reached only through other siblings, at external pins.
     pub indirect_workspace: BTreeMap<ResolvedDepId, Version>,
 }
 
@@ -36,8 +34,8 @@ pub enum DepGraphNode {
 impl DepGraphNode {
     pub fn display(&self) -> String {
         match self {
-            Self::Package(package_url) => package_url.clone(),
-            Self::Remote { dep_id, version } => format!("{}@{}", dep_id.path, version),
+            Self::Package(url) => url.clone(),
+            Self::Remote { dep_id, version } => format!("{}@{version}", dep_id.path),
         }
     }
 }
@@ -60,75 +58,64 @@ impl DepGraph {
         self.edges.entry(from).or_default().insert(to);
     }
 
+    fn all_nodes(&self) -> impl Iterator<Item = &DepGraphNode> {
+        self.edges.keys().chain(self.edges.values().flatten())
+    }
+
     pub fn formatted_edges(&self) -> Vec<(String, String)> {
-        let mut edges = Vec::new();
-        for (from, children) in &self.edges {
-            for to in children {
-                edges.push((from.display(), to.display()));
-            }
-        }
-        edges
+        self.edges
+            .iter()
+            .flat_map(|(from, children)| children.iter().map(|to| (from.display(), to.display())))
+            .collect()
     }
 
     pub fn shortest_path_to(&self, target: &DepGraphNode) -> Option<Vec<DepGraphNode>> {
         let mut queue = VecDeque::from([self.root.clone()]);
-        let mut parents = BTreeMap::<DepGraphNode, Option<DepGraphNode>>::new();
-        parents.insert(self.root.clone(), None);
+        let mut parents = BTreeMap::from([(self.root.clone(), None)]);
 
         while let Some(node) = queue.pop_front() {
             if &node == target {
                 let mut path = Vec::new();
                 let mut current = Some(node);
-                while let Some(node) = current {
-                    current = parents.get(&node).cloned().flatten();
-                    path.push(node);
+                while let Some(n) = current {
+                    current = parents.get(&n).cloned().flatten();
+                    path.push(n);
                 }
                 path.reverse();
                 return Some(path);
             }
-
             for child in self.edges.get(&node).into_iter().flatten() {
-                if parents.contains_key(child) {
-                    continue;
+                if !parents.contains_key(child) {
+                    parents.insert(child.clone(), Some(node.clone()));
+                    queue.push_back(child.clone());
                 }
-                parents.insert(child.clone(), Some(node.clone()));
-                queue.push_back(child.clone());
             }
         }
-
         None
     }
 
     pub fn contains_package(&self, package_url: &str) -> bool {
-        self.edges
-            .keys()
-            .chain(self.edges.values().flatten())
-            .any(|node| matches!(node, DepGraphNode::Package(url) if url == package_url))
+        self.all_nodes()
+            .any(|n| matches!(n, DepGraphNode::Package(url) if url == package_url))
     }
 
     pub fn find_remote_exact(&self, path: &str, version: &Version) -> Option<DepGraphNode> {
-        self.remote_nodes()
-            .into_iter()
-            .find(|node| matches!(node, DepGraphNode::Remote { dep_id, version: node_version } if dep_id.path == path && node_version == version))
+        self.remote_nodes().into_iter().find(|n| {
+            matches!(n, DepGraphNode::Remote { dep_id, version: v } if dep_id.path == path && v == version)
+        })
     }
 
     pub fn find_remote_by_path(&self, path: &str) -> Vec<DepGraphNode> {
         self.remote_nodes()
             .into_iter()
-            .filter(
-                |node| matches!(node, DepGraphNode::Remote { dep_id, .. } if dep_id.path == path),
-            )
+            .filter(|n| matches!(n, DepGraphNode::Remote { dep_id, .. } if dep_id.path == path))
             .collect()
     }
 
     fn remote_nodes(&self) -> Vec<DepGraphNode> {
-        self.edges
-            .keys()
-            .chain(self.edges.values().flatten())
-            .filter_map(|node| match node {
-                DepGraphNode::Remote { .. } => Some(node.clone()),
-                DepGraphNode::Package(_) => None,
-            })
+        self.all_nodes()
+            .filter(|n| matches!(n, DepGraphNode::Remote { .. }))
+            .cloned()
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect()
@@ -164,25 +151,17 @@ impl PackageResolver {
     }
 
     pub fn resolve_package(&mut self, package_url: &str) -> Result<PackageResolution> {
-        if let Some(state) = self.package_states.get(package_url) {
-            match state {
-                PackageResolutionState::InProgress => {
-                    anyhow::bail!(
-                        "Detected workspace dependency cycle while resolving {}",
-                        package_url
-                    );
-                }
-                PackageResolutionState::Resolved(existing) => {
-                    return Ok(existing.clone());
-                }
+        match self.package_states.get(package_url) {
+            Some(PackageResolutionState::InProgress) => {
+                anyhow::bail!("Detected workspace dependency cycle while resolving {package_url}");
             }
+            Some(PackageResolutionState::Resolved(existing)) => return Ok(existing.clone()),
+            None => {}
         }
 
         self.package_states
             .insert(package_url.to_string(), PackageResolutionState::InProgress);
-
-        let result = self.build_package_resolution(package_url, None);
-        match result {
+        match self.build_package_resolution(package_url, None) {
             Ok(resolution) => {
                 self.package_states.insert(
                     package_url.to_string(),
@@ -218,8 +197,7 @@ impl PackageResolver {
     pub fn build_package_graph(&mut self, package_url: &str) -> Result<DepGraph> {
         let root_resolution = self.resolve_package(package_url)?;
         let mut graph = DepGraph::new(package_url);
-        let mut seen_packages = BTreeSet::new();
-        let mut seen_remote = BTreeSet::new();
+        let (mut seen_packages, mut seen_remote) = (BTreeSet::new(), BTreeSet::new());
         self.populate_package_graph(
             package_url,
             &root_resolution.resolved_remote,
@@ -244,28 +222,22 @@ impl PackageResolver {
             &current_config,
             &self.cache_index,
         )
-        .with_context(|| format!("while scanning package {}", package_url))?;
-        if let Some(direct_overrides) = direct_overrides {
-            for (module_path, spec) in direct_overrides {
-                scanned.remote.insert(module_path.clone(), spec.clone());
-            }
+        .with_context(|| format!("while scanning package {package_url}"))?;
+        if let Some(overrides) = direct_overrides {
+            scanned
+                .remote
+                .extend(overrides.iter().map(|(k, v)| (k.clone(), v.clone())));
         }
 
         let (imported_workspace_floors, workspace_floors) =
             self.import_workspace_closure(&scanned)?;
-
         self.run_remote_mvs(
             &scanned,
             &current_config.dependencies.direct,
             &imported_workspace_floors,
             workspace_floors,
         )
-        .with_context(|| {
-            format!(
-                "while resolving remote dependency closure for {}",
-                package_url
-            )
-        })
+        .with_context(|| format!("while resolving remote dependency closure for {package_url}"))
     }
 
     fn populate_package_graph(
@@ -279,14 +251,12 @@ impl PackageResolver {
         if !seen_packages.insert(package_url.to_string()) {
             return Ok(());
         }
-
         let resolution = self.resolve_package(package_url)?;
         let from = DepGraphNode::Package(package_url.to_string());
 
         for dep_path in resolution.direct.keys() {
             if let Some(workspace_dep) = self.workspace_package_dep(dep_path).map(str::to_string) {
-                let to = DepGraphNode::Package(workspace_dep.clone());
-                graph.add_edge(from.clone(), to);
+                graph.add_edge(from.clone(), DepGraphNode::Package(workspace_dep.clone()));
                 self.populate_package_graph(
                     &workspace_dep,
                     selected_remote,
@@ -296,19 +266,15 @@ impl PackageResolver {
                 )?;
             }
         }
-
         for dep_id in &resolution.direct_remote_ids {
-            let version = selected_remote.get(dep_id).ok_or_else(|| {
-                anyhow::anyhow!("Resolved closure is missing graph node {}", dep_id.path)
-            })?;
-            let to = DepGraphNode::Remote {
-                dep_id: dep_id.clone(),
-                version: version.clone(),
-            };
-            graph.add_edge(from.clone(), to.clone());
-            self.populate_remote_graph(dep_id, version, selected_remote, graph, seen_remote)?;
+            self.add_remote_graph_edge(
+                from.clone(),
+                dep_id.clone(),
+                selected_remote,
+                graph,
+                seen_remote,
+            )?;
         }
-
         Ok(())
     }
 
@@ -323,7 +289,6 @@ impl PackageResolver {
         if !seen_remote.insert((dep_id.clone(), version.clone())) {
             return Ok(());
         }
-
         let from = DepGraphNode::Remote {
             dep_id: dep_id.clone(),
             version: version.clone(),
@@ -331,7 +296,7 @@ impl PackageResolver {
         let loaded = self
             .manifest_loader
             .load(&self.workspace, &dep_id.path, version)
-            .with_context(|| format!("Failed to load {}@{}", dep_id.path, version))?;
+            .with_context(|| format!("Failed to load {}@{version}", dep_id.path))?;
 
         for (child_path, child_spec) in loaded.direct {
             if is_stdlib_module_path(&child_path) {
@@ -340,7 +305,7 @@ impl PackageResolver {
             let child_version = self
                 .spec_resolver
                 .resolve_spec(&child_path, &child_spec)
-                .with_context(|| format!("Failed to resolve graph dependency {}", child_path))?;
+                .with_context(|| format!("Failed to resolve graph dependency {child_path}"))?;
             let child_dep_id = ResolvedDepId::for_version(child_path, &child_version);
             self.add_remote_graph_edge(
                 from.clone(),
@@ -350,7 +315,6 @@ impl PackageResolver {
                 seen_remote,
             )?;
         }
-
         for (child_dep_id, _) in loaded.indirect {
             self.add_remote_graph_edge(
                 from.clone(),
@@ -360,7 +324,6 @@ impl PackageResolver {
                 seen_remote,
             )?;
         }
-
         Ok(())
     }
 
@@ -372,17 +335,19 @@ impl PackageResolver {
         graph: &mut DepGraph,
         seen_remote: &mut BTreeSet<(ResolvedDepId, Version)>,
     ) -> Result<()> {
-        let selected_version = selected_remote.get(&child_dep_id).ok_or_else(|| {
-            anyhow::anyhow!(
+        let selected_version = selected_remote.get(&child_dep_id).with_context(|| {
+            format!(
                 "Resolved closure is missing graph node {}",
                 child_dep_id.path
             )
         })?;
-        let to = DepGraphNode::Remote {
-            dep_id: child_dep_id.clone(),
-            version: selected_version.clone(),
-        };
-        graph.add_edge(from, to.clone());
+        graph.add_edge(
+            from,
+            DepGraphNode::Remote {
+                dep_id: child_dep_id.clone(),
+                version: selected_version.clone(),
+            },
+        );
         self.populate_remote_graph(
             &child_dep_id,
             selected_version,
@@ -393,14 +358,11 @@ impl PackageResolver {
     }
 
     fn workspace_package_dep<'a>(&'a self, dep_path: &'a str) -> Option<&'a str> {
-        if self.workspace.packages.contains_key(dep_path) {
-            return Some(dep_path);
-        }
-        (self.workspace.workspace_base_url().as_deref() == Some(dep_path)).then_some(dep_path)
+        (self.workspace.packages.contains_key(dep_path)
+            || self.workspace.workspace_base_url().as_deref() == Some(dep_path))
+        .then_some(dep_path)
     }
 
-    /// Merges what each direct sibling brings along: its remote floors and the
-    /// sibling packages it depends on (directly or transitively), per lane.
     fn import_workspace_closure(
         &mut self,
         scanned: &ScannedDirectDeps,
@@ -408,8 +370,7 @@ impl PackageResolver {
         BTreeMap<ResolvedDepId, Version>,
         BTreeMap<ResolvedDepId, Version>,
     )> {
-        let mut remote_floors = BTreeMap::new();
-        let mut workspace_floors = BTreeMap::new();
+        let (mut remote_floors, mut workspace_floors) = (BTreeMap::new(), BTreeMap::new());
         for workspace_dep in &scanned.workspace {
             let child = self.resolve_package(workspace_dep)?;
             for (dep_id, version) in child.resolved_remote {
@@ -431,18 +392,16 @@ impl PackageResolver {
         if let Some(pkg) = self.workspace.packages.get(package_url) {
             return Ok((pkg.dir(&self.workspace.root), pkg.config.clone()));
         }
-
-        let root_package_url = self
+        let root_url = self
             .workspace
             .workspace_base_url()
             .unwrap_or_else(|| "workspace".to_string());
-        if package_url == root_package_url
+        if package_url == root_url
             && let Some(config) = self.workspace.config.clone()
         {
             return Ok((self.workspace.root.clone(), config));
         }
-
-        anyhow::bail!("Unknown package target {}", package_url)
+        anyhow::bail!("Unknown package target {package_url}")
     }
 
     fn run_remote_mvs(
@@ -450,30 +409,30 @@ impl PackageResolver {
         scanned: &ScannedDirectDeps,
         existing_direct: &BTreeMap<String, DependencySpec>,
         imported_workspace_floors: &BTreeMap<ResolvedDepId, Version>,
-        workspace_floors: BTreeMap<ResolvedDepId, Version>,
+        mut workspace_floors: BTreeMap<ResolvedDepId, Version>,
     ) -> Result<PackageResolution> {
-        let mut selected = BTreeMap::<ResolvedDepId, Version>::new();
-        let mut queue = VecDeque::<ResolvedDepId>::new();
+        let mut selected = BTreeMap::new();
+        let mut queue = VecDeque::new();
+        let mut direct_remote_ids = BTreeSet::new();
 
-        let direct_remote_ids = self.seed_specs(
-            &scanned.remote,
-            "direct dependency",
-            &mut selected,
-            &mut queue,
-        )?;
+        for (module_path, spec) in &scanned.remote {
+            let version = self
+                .spec_resolver
+                .resolve_spec(module_path, spec)
+                .with_context(|| format!("Failed to resolve direct dependency {module_path}"))?;
+            let dep_id = ResolvedDepId::for_version(module_path.clone(), &version);
+            enqueue_floor_version(&mut selected, dep_id.clone(), version, &mut queue);
+            direct_remote_ids.insert(dep_id);
+        }
         for (dep_id, version) in imported_workspace_floors {
             enqueue_floor_version(&mut selected, dep_id.clone(), version.clone(), &mut queue);
         }
 
-        // Walk the graph one level at a time, materializing each level's
-        // packages together so their contents arrive in one fetch per repo.
         while !queue.is_empty() {
             let level: Vec<_> = queue.drain(..).collect();
             materialize_selected(
                 &self.workspace,
-                level
-                    .iter()
-                    .filter_map(|dep_id| Some((dep_id, selected.get(dep_id)?))),
+                level.iter().filter_map(|id| Some((id, selected.get(id)?))),
                 false,
             )?;
 
@@ -484,7 +443,7 @@ impl PackageResolver {
                 let loaded = self
                     .manifest_loader
                     .load(&self.workspace, &dep_id.path, &version)
-                    .with_context(|| format!("Failed to load {}@{}", dep_id.path, version))?;
+                    .with_context(|| format!("Failed to load {}@{version}", dep_id.path))?;
                 for (dep_path, dep_spec) in loaded.direct {
                     if is_stdlib_module_path(&dep_path) {
                         continue;
@@ -493,7 +452,7 @@ impl PackageResolver {
                         .spec_resolver
                         .resolve_spec(&dep_path, &dep_spec)
                         .with_context(|| {
-                            format!("Failed to resolve transitive dependency {}", dep_path)
+                            format!("Failed to resolve transitive dependency {dep_path}")
                         })?;
                     enqueue_floor_version(
                         &mut selected,
@@ -516,39 +475,17 @@ impl PackageResolver {
             &direct_remote_ids,
             &workspace_floors,
         )?;
-        // A lane a direct sibling pin already covers needs no indirect entry.
-        let mut indirect_workspace = workspace_floors;
         for path in &scanned.workspace {
             if let Some(version) = direct.get(path).and_then(pinned_version) {
-                indirect_workspace.remove(&ResolvedDepId::for_version(path.clone(), &version));
+                workspace_floors.remove(&ResolvedDepId::for_version(path.clone(), &version));
             }
         }
         Ok(PackageResolution {
             direct,
             direct_remote_ids,
             resolved_remote: selected,
-            indirect_workspace,
+            indirect_workspace: workspace_floors,
         })
-    }
-
-    fn seed_specs(
-        &mut self,
-        deps: &BTreeMap<String, DependencySpec>,
-        label: &str,
-        selected: &mut BTreeMap<ResolvedDepId, Version>,
-        queue: &mut VecDeque<ResolvedDepId>,
-    ) -> Result<BTreeSet<ResolvedDepId>> {
-        let mut dep_ids = BTreeSet::new();
-        for (module_path, spec) in deps {
-            let version = self
-                .spec_resolver
-                .resolve_spec(module_path, spec)
-                .with_context(|| format!("Failed to resolve {} {}", label, module_path))?;
-            let dep_id = ResolvedDepId::for_version(module_path.clone(), &version);
-            enqueue_floor_version(selected, dep_id.clone(), version, queue);
-            dep_ids.insert(dep_id);
-        }
-        Ok(dep_ids)
     }
 }
 
@@ -561,10 +498,9 @@ fn fold_direct_dependencies(
     workspace_floors: &BTreeMap<ResolvedDepId, Version>,
 ) -> Result<BTreeMap<String, DependencySpec>> {
     let mut direct = BTreeMap::new();
-
     for dep_id in direct_remote_ids {
-        let version = resolved_remote.get(dep_id).ok_or_else(|| {
-            anyhow::anyhow!(
+        let version = resolved_remote.get(dep_id).with_context(|| {
+            format!(
                 "Resolved closure is missing direct dependency {}",
                 dep_id.path
             )
@@ -574,11 +510,18 @@ fn fold_direct_dependencies(
             DependencySpec::Version(version.to_string()),
         );
     }
-
     for module_path in &scanned.workspace {
-        let mut version =
-            workspace_package_version(workspace, module_path, existing_direct.get(module_path))?;
-        // A sibling that pins this package higher in the same lane raises our pin.
+        let pkg = workspace.packages.get(module_path).with_context(|| {
+            format!("Workspace dependency {module_path} is not a workspace package")
+        })?;
+        let mut version = pkg
+            .version
+            .as_deref()
+            .and_then(parse_relaxed_version)
+            .unwrap_or_else(initial_package_version);
+        if let Some(pinned) = existing_direct.get(module_path).and_then(pinned_version) {
+            version = version.max(pinned);
+        }
         if let Some(floor) =
             workspace_floors.get(&ResolvedDepId::for_version(module_path.clone(), &version))
         {
@@ -589,40 +532,13 @@ fn fold_direct_dependencies(
             DependencySpec::Version(version.to_string()),
         );
     }
-
     Ok(direct)
-}
-
-fn workspace_package_version(
-    workspace: &crate::WorkspaceInfo,
-    package_url: &str,
-    existing_pin: Option<&DependencySpec>,
-) -> Result<Version> {
-    let Some(pkg) = workspace.packages.get(package_url) else {
-        anyhow::bail!(
-            "Workspace dependency {} is not a workspace package",
-            package_url
-        );
-    };
-    let mut version = pkg
-        .version
-        .as_deref()
-        .and_then(parse_relaxed_version)
-        .unwrap_or_else(initial_package_version);
-    // The tag-derived version lags reality whenever local tags haven't been
-    // fetched, so the existing manifest pin is a floor: sync never lowers it.
-    if let Some(pinned) = existing_pin.and_then(pinned_version) {
-        version = version.max(pinned);
-    }
-    Ok(version)
 }
 
 fn pinned_version(spec: &DependencySpec) -> Option<Version> {
     match spec {
         DependencySpec::Version(raw) => parse_relaxed_version(raw),
-        DependencySpec::Detailed(detail) => {
-            detail.version.as_deref().and_then(parse_relaxed_version)
-        }
+        DependencySpec::Detailed(d) => d.version.as_deref().and_then(parse_relaxed_version),
     }
 }
 
@@ -634,10 +550,7 @@ fn merge_floor_version(
     if is_stdlib_module_path(&dep_id.path) {
         return false;
     }
-    let should_update = match selected.get(&dep_id) {
-        Some(current) => version > *current,
-        None => true,
-    };
+    let should_update = selected.get(&dep_id).is_none_or(|cur| version > *cur);
     if should_update {
         selected.insert(dep_id, version);
     }

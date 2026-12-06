@@ -34,13 +34,13 @@
 //! ```text
 //! Phase 1: Explicit moved() renames      (moved.rs)
 //! Phase 2: Implicit net rename detection (this module)
-//! Phase 3: Python layout sync            (update_layout_file.py)
+//! Phase 3: Layout sync                   (sync)
 //! ```
 
 use anyhow::{Result, bail};
 use log::info;
 use pcb_sch::Schematic;
-use pcb_sexpr::Sexpr;
+use pcb_sexpr::Node;
 use pcb_sexpr::board::{is_net_name, is_zone_net_name, net_name_str};
 use std::collections::{HashMap, HashSet};
 
@@ -95,7 +95,7 @@ fn build_netlist_port_to_net(schematic: &Schematic) -> Result<HashMap<Port, Stri
 }
 
 /// Extract port-to-net mapping from the layout file.
-fn build_layout_port_to_net(board: &Sexpr) -> HashMap<Port, String> {
+fn build_layout_port_to_net(board: &Node<'_>) -> HashMap<Port, String> {
     let mut port_to_net: HashMap<Port, String> = HashMap::new();
 
     let Some(items) = board.as_list() else {
@@ -127,7 +127,7 @@ fn build_layout_port_to_net(board: &Sexpr) -> HashMap<Port, String> {
     port_to_net
 }
 
-fn extract_layout_net_names(board: &Sexpr) -> HashSet<String> {
+fn extract_layout_net_names(board: &Node<'_>) -> HashSet<String> {
     let mut names = HashSet::new();
     board.walk_strings(|value, _span, ctx| {
         if (is_net_name(&ctx) || is_zone_net_name(&ctx)) && !value.is_empty() {
@@ -139,7 +139,7 @@ fn extract_layout_net_names(board: &Sexpr) -> HashSet<String> {
 }
 
 /// Extract the Path property and pad->net mappings from a footprint.
-fn extract_footprint_ports(footprint: &[Sexpr]) -> Option<(String, Vec<(String, String)>)> {
+fn extract_footprint_ports(footprint: &[Node<'_>]) -> Option<(String, Vec<(String, String)>)> {
     let mut component_path: Option<String> = None;
     let mut pad_nets: Vec<(String, String)> = Vec::new();
 
@@ -224,7 +224,7 @@ fn build_unique_signature_index(
 /// Detect implicit net renames by comparing netlist and layout port assignments.
 pub fn detect_implicit_renames(
     schematic: &Schematic,
-    board: &Sexpr,
+    board: &Node<'_>,
 ) -> Result<ImplicitRenameResult> {
     let mut result = ImplicitRenameResult::default();
 
@@ -267,7 +267,7 @@ pub fn detect_implicit_renames(
             continue;
         }
 
-        // Skip unconnected nets - they're handled specially by the lens sync
+        // Skip unconnected nets - they're handled specially by the sync
         // and should not be auto-renamed to regular nets
         if layout_net.starts_with("unconnected-") {
             continue;
@@ -297,7 +297,7 @@ pub fn detect_implicit_renames(
 
     // Identify orphaned layout-only nets
     for layout_net in &layout_nets {
-        // Skip unconnected nets - they're handled specially by the lens sync
+        // Skip unconnected nets - they're handled specially by the sync
         // and are intentionally not in the netlist
         if layout_net.starts_with("unconnected-") {
             continue;
@@ -321,7 +321,7 @@ pub fn detect_implicit_renames(
 mod tests {
     use super::*;
     use pcb_sch::{AttributeValue, Instance, InstanceKind, InstanceRef, ModuleRef, Net};
-    use pcb_sexpr::parse;
+    use pcb_sexpr::Arena;
     use std::path::PathBuf;
 
     fn make_instance_ref(path: &[&str]) -> InstanceRef {
@@ -392,8 +392,10 @@ mod tests {
             },
         );
 
-        let layout = parse(
-            r#"(kicad_pcb
+        let arena = Arena::new();
+        let layout = arena
+            .parse(
+                r#"(kicad_pcb
             (net 1 "NET_OLD")
             (footprint "R_0603"
                 (property "Path" "R1")
@@ -401,10 +403,10 @@ mod tests {
                 (pad "2" smd rect (net 1 "NET_OLD"))
             )
         )"#,
-        )
-        .unwrap();
+            )
+            .unwrap();
 
-        let result = detect_implicit_renames(&schematic, &layout).expect("rename detection");
+        let result = detect_implicit_renames(&schematic, layout).expect("rename detection");
 
         assert_eq!(result.renames.len(), 1);
         assert_eq!(result.renames.get("NET_OLD"), Some(&"NET_NEW".to_string()));
@@ -429,18 +431,20 @@ mod tests {
             },
         );
 
-        let layout = parse(
-            r#"(kicad_pcb
+        let arena = Arena::new();
+        let layout = arena
+            .parse(
+                r#"(kicad_pcb
             (net 1 "VCC")
             (footprint "R_0603"
                 (property "Path" "R1")
                 (pad "1" smd rect (net 1 "VCC"))
             )
         )"#,
-        )
-        .unwrap();
+            )
+            .unwrap();
 
-        let result = detect_implicit_renames(&schematic, &layout).expect("rename detection");
+        let result = detect_implicit_renames(&schematic, layout).expect("rename detection");
 
         assert!(result.renames.is_empty());
         assert!(result.orphaned_layout_nets.is_empty());
@@ -465,8 +469,10 @@ mod tests {
             },
         );
 
-        let layout = parse(
-            r#"(kicad_pcb
+        let arena = Arena::new();
+        let layout = arena
+            .parse(
+                r#"(kicad_pcb
             (footprint "R_0603"
                 (property "Path" "R1")
                 (pad "1" smd rect (net "NET_OLD"))
@@ -475,10 +481,10 @@ mod tests {
             (segment (net "NET_OLD"))
             (zone (net "NET_OLD"))
         )"#,
-        )
-        .unwrap();
+            )
+            .unwrap();
 
-        let result = detect_implicit_renames(&schematic, &layout).expect("rename detection");
+        let result = detect_implicit_renames(&schematic, layout).expect("rename detection");
 
         assert_eq!(result.renames.get("NET_OLD"), Some(&"NET_NEW".to_string()));
         assert!(result.orphaned_layout_nets.is_empty());
@@ -502,8 +508,10 @@ mod tests {
             },
         );
 
-        let layout = parse(
-            r#"(kicad_pcb
+        let arena = Arena::new();
+        let layout = arena
+            .parse(
+                r#"(kicad_pcb
             (net 1 "NET_OLD")
             (footprint "R_0603"
                 (property "Path" "R1")
@@ -514,10 +522,10 @@ mod tests {
                 (pad "1" smd rect (net 1 "NET_OLD"))
             )
         )"#,
-        )
-        .unwrap();
+            )
+            .unwrap();
 
-        let result = detect_implicit_renames(&schematic, &layout).expect("rename detection");
+        let result = detect_implicit_renames(&schematic, layout).expect("rename detection");
 
         assert_eq!(result.renames.len(), 1);
         assert_eq!(result.renames.get("NET_OLD"), Some(&"NET_NEW".to_string()));
@@ -554,8 +562,10 @@ mod tests {
             },
         );
 
-        let layout = parse(
-            r#"(kicad_pcb
+        let arena = Arena::new();
+        let layout = arena
+            .parse(
+                r#"(kicad_pcb
             (net 1 "NET_A")
             (footprint "R_0603"
                 (property "Path" "R1")
@@ -566,10 +576,10 @@ mod tests {
                 (pad "1" smd rect (net 1 "NET_A"))
             )
         )"#,
-        )
-        .unwrap();
+            )
+            .unwrap();
 
-        let result = detect_implicit_renames(&schematic, &layout).expect("rename detection");
+        let result = detect_implicit_renames(&schematic, layout).expect("rename detection");
 
         assert!(result.renames.is_empty());
         assert!(result.orphaned_layout_nets.contains("NET_A"));
@@ -605,8 +615,10 @@ mod tests {
             },
         );
 
-        let layout = parse(
-            r#"(kicad_pcb
+        let arena = Arena::new();
+        let layout = arena
+            .parse(
+                r#"(kicad_pcb
             (net 1 "NET_OLD")
             (footprint "R_0603"
                 (property "Path" "R1")
@@ -617,10 +629,10 @@ mod tests {
                 (pad "1" smd rect (net 1 "NET_OLD"))
             )
         )"#,
-        )
-        .unwrap();
+            )
+            .unwrap();
 
-        let result = detect_implicit_renames(&schematic, &layout).expect("rename detection");
+        let result = detect_implicit_renames(&schematic, layout).expect("rename detection");
 
         assert!(result.renames.is_empty());
     }
@@ -644,8 +656,10 @@ mod tests {
             },
         );
 
-        let layout = parse(
-            r#"(kicad_pcb
+        let arena = Arena::new();
+        let layout = arena
+            .parse(
+                r#"(kicad_pcb
             (net 1 "NET_A")
             (net 2 "NET_B")
             (footprint "R_0603"
@@ -654,10 +668,10 @@ mod tests {
                 (pad "2" smd rect (net 2 "NET_B"))
             )
         )"#,
-        )
-        .unwrap();
+            )
+            .unwrap();
 
-        let result = detect_implicit_renames(&schematic, &layout).expect("rename detection");
+        let result = detect_implicit_renames(&schematic, layout).expect("rename detection");
 
         assert!(result.renames.is_empty());
         assert!(result.orphaned_layout_nets.contains("NET_A"));
@@ -666,20 +680,22 @@ mod tests {
 
     #[test]
     fn test_unconnected_nets_not_orphaned() {
-        // unconnected-(...) nets are handled by lens sync and should be
+        // unconnected-(...) nets are handled by the sync and should be
         // excluded from orphaned detection
         let schematic = Schematic::new();
 
-        let layout = parse(
-            r#"(kicad_pcb
+        let arena = Arena::new();
+        let layout = arena
+            .parse(
+                r#"(kicad_pcb
             (net 1 "unconnected-(Power.C1:1)")
             (net 2 "unconnected-(Power.C1:2)")
             (net 3 "REGULAR_ORPHAN")
         )"#,
-        )
-        .unwrap();
+            )
+            .unwrap();
 
-        let result = detect_implicit_renames(&schematic, &layout).expect("rename detection");
+        let result = detect_implicit_renames(&schematic, layout).expect("rename detection");
 
         // unconnected- nets should NOT be in orphaned list
         assert!(
@@ -697,15 +713,17 @@ mod tests {
     fn test_unconnected_nets_not_orphaned_kicad10_net_syntax() {
         let schematic = Schematic::new();
 
-        let layout = parse(
-            r#"(kicad_pcb
+        let arena = Arena::new();
+        let layout = arena
+            .parse(
+                r#"(kicad_pcb
             (segment (net "unconnected-(Power.C1:1)"))
             (zone (net "REGULAR_ORPHAN"))
         )"#,
-        )
-        .unwrap();
+            )
+            .unwrap();
 
-        let result = detect_implicit_renames(&schematic, &layout).expect("rename detection");
+        let result = detect_implicit_renames(&schematic, layout).expect("rename detection");
 
         assert!(
             !result
@@ -738,18 +756,20 @@ mod tests {
         );
 
         // Layout has unconnected- net on same pad (from previous NC assignment)
-        let layout = parse(
-            r#"(kicad_pcb
+        let arena = Arena::new();
+        let layout = arena
+            .parse(
+                r#"(kicad_pcb
             (net 1 "unconnected-(C1:1)")
             (footprint "C_0603"
                 (property "Path" "C1")
                 (pad "1" smd rect (net 1 "unconnected-(C1:1)"))
             )
         )"#,
-        )
-        .unwrap();
+            )
+            .unwrap();
 
-        let result = detect_implicit_renames(&schematic, &layout).expect("rename detection");
+        let result = detect_implicit_renames(&schematic, layout).expect("rename detection");
 
         // Should NOT rename unconnected- net to VCC
         assert!(!result.renames.contains_key("unconnected-(C1:1)"));
@@ -773,8 +793,9 @@ mod tests {
             },
         );
 
-        let layout = parse(r#"(kicad_pcb (net 1 "NET_OLD"))"#).unwrap();
-        let err = detect_implicit_renames(&schematic, &layout).expect_err("expected error");
+        let arena = Arena::new();
+        let layout = arena.parse(r#"(kicad_pcb (net 1 "NET_OLD"))"#).unwrap();
+        let err = detect_implicit_renames(&schematic, layout).expect_err("expected error");
         assert!(
             err.to_string()
                 .contains("missing component owner for netlist port")

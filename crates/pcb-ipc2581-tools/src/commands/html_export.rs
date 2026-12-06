@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use minijinja::value::Serde;
 use minijinja::{Environment, context};
 use pcb_ir::dialects::ipc::ArtworkScope;
-use pcb_ir::import::ipc2581::{ImportedDesign, LayerId};
+use pcb_ir::dialects::ipc::{Design, LayerId};
 use serde::Serialize;
 
 use crate::UnitFormat;
@@ -53,7 +53,7 @@ pub fn execute(
 
 pub fn generate_html(
     accessor: &IpcAccessor,
-    imported: &ImportedDesign,
+    imported: &Design,
     unit_format: UnitFormat,
     resolution: Resolution,
 ) -> Result<String> {
@@ -200,7 +200,7 @@ struct Color {
 
 fn extract_board_summary(
     accessor: &IpcAccessor,
-    imported: &ImportedDesign,
+    imported: &Design,
     unit_format: UnitFormat,
     resolution: Resolution,
 ) -> Result<BoardSummary> {
@@ -325,7 +325,7 @@ fn formatted_dimensions(
     }
 }
 
-fn extract_rendered_layers(imported: &ImportedDesign, resolution: Resolution) -> RenderedLayers {
+fn extract_rendered_layers(imported: &Design, resolution: Resolution) -> RenderedLayers {
     let layer_ids = imported
         .layer_definitions
         .iter()
@@ -396,7 +396,7 @@ fn extract_rendered_layers(imported: &ImportedDesign, resolution: Resolution) ->
 }
 
 fn rendered_source_layer(
-    imported: &ImportedDesign,
+    imported: &Design,
     id: LayerId,
     sequence: Option<String>,
     resolution: Resolution,
@@ -427,7 +427,7 @@ fn rendered_source_layer(
 
 fn render_layer(
     rendered: &mut RenderedLayer,
-    imported: &ImportedDesign,
+    imported: &Design,
     id: LayerId,
     resolution: Resolution,
 ) -> anyhow::Result<()> {

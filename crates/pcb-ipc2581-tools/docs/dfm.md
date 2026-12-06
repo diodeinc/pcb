@@ -42,7 +42,8 @@ complete accepted fields. The example is illustrative, not a qualified process.
 One PDK file is a kit with named profiles. A built-in name such as
 `jlcpcb-1oz` selects both a kit and one profile. A built-in name without a
 profile, such as `jlc`, and a custom file select the profile from the design:
-the first executable profile whose `profile.support` the design meets, trying
+the first executable profile whose `profile.support` the design meets,
+`drill_spans` included, trying
 `default_profile` first and then the other profiles in name order. The report
 records the selected profile and why each earlier profile did not fit. A kit
 of one executable profile always runs it, and its support rules report what
@@ -71,7 +72,8 @@ The schema gives each kind of constraint one place:
   (a count range), `outer_copper_weight` and `inner_copper_weight` (lists of
   allowed weights), `board_thickness` (a thickness limit as in
   `rules.stackup.board_thickness`), `surface_finish` and `soldermask_color`
-  (lists of allowed values). A design outside any bound fails profile
+  (lists of allowed values), and `drill_spans` (`blind`, `buried`; omitted
+  means through holes only). A design outside any bound fails profile
   qualification. The engine emits these checks as reserved
   `profile.support.*` report rules; PDK authors do not write layer-count DFM
   rules.
@@ -100,7 +102,10 @@ The schema gives each kind of constraint one place:
   compared without regard to case or repeated spaces.
 - `select` identifies the physical subjects a rule measures. Hole rules select
   `via`, `pth`, or `npth`; slots select `plated` or `nonplated`; hole-pair rules
-  state both classes. Hole-aspect-ratio rules accept only plated `via` or `pth`
+  state both classes. `rules.drilling.hole_diameter` also selects
+  `mouse_bite`, a declared breakaway perforation (see
+  [Rule semantics](#rule-semantics)); it is a schema error in every other
+  rule. Hole-aspect-ratio rules accept only plated `via` or `pth`
   holes; selecting `npth` is a schema error. A
   `rules.copper.hole_clearance` selector chooses the drill class measured to
   unrelated final copper.
@@ -136,8 +141,9 @@ an explicitly named profile qualifies it, no rule of the PDK applies and the
 check stops as `incomplete`, naming the materials and the missing process; it
 never judges a flex board against rigid copper-weight, thickness, or
 soldermask limits, nor passes it. A design that states no flexible material
-is not constrained: rigid stackups rarely name their material, and HDI is not
-yet detected.
+is not constrained: rigid stackups rarely name their material. Listing `hdi`
+does not state that a profile drills blind or buried spans;
+`support.drill_spans` does.
 
 A copper-weight condition names a standard weight (⅛, ¼, ⅓, ½, then whole
 ounces), while a stackup states a thickness that only approximates one: 1 oz
@@ -274,6 +280,21 @@ Each Step's findings apply at its placements; the report lists these in
   width its outline contradicts, is never silently discarded or measured as
   something it is not: it leaves every hole rule, or every slot rule,
   `incomplete`.
+  A hole's class is its IPC plating status, except that a `PLATED` hole of
+  at most 0.5 mm whose every land is a pad of a `SURFACE` package pin holds
+  no lead and is judged as a via.
+- A mouse bite is a `NONPLATED` hole in a Set that carries the
+  `NonstandardAttribute` `diode.array_separation` (`STRING`, value
+  `mouse_bite`); IPC-2581 has no standard element for one.
+  `pcb ipc2581 board-array create` writes it on the holes that perforate its
+  breakaway tabs. A mouse bite is drilled across a routed edge to be broken
+  away and has no land, so `npth` diameter, board-edge, and annular-ring
+  rules do not select it; a `rules.drilling.hole_diameter` rule that selects
+  `mouse_bite` limits it instead. Next to copper or another hole it is an
+  NPTH: hole-pair rules and `rules.copper.hole_clearance` that select `npth`
+  measure it. The attribute is a declaration, not an inference: perforations
+  without it, such as another tool's, are judged as NPTHs, and a plated hole
+  in such a Set, or any other value, fails import.
 - Hole aspect ratio is physical drilled-span thickness divided by finished
   circular hole diameter. A through hole uses IPC-2581 `overallThickness` when
   it is positive and finite, otherwise a complete sum of physical stackup
@@ -310,7 +331,9 @@ Each Step's findings apply at its placements; the report lists these in
   ring to measure. Both terminal layers, and any layer with a matching source
   land, must retain copper at the hole center;
   missing copper there is a zero-enclosure failure. One finding per hole
-  reports the worst layer.
+  reports the worst layer. With `select.hole = "npth"`, the rule measures
+  how far each NPTH's intentional land (see hole-to-copper clearance)
+  extends beyond the drill; an NPTH without one has no ring.
 - `rules.copper.plated_slot_enclosure` measures nominal artwork enclosure of
   plated slots only (no selector). It supports the same limits and copper-layer
   cases as annular ring. It measures the actual materialized slot, including
@@ -341,11 +364,16 @@ Each Step's findings apply at its placements; the report lists these in
   unattributed functional copper remains an offender. A copper object that a
   validated `NetShort` permits to meet the hole's net, such as a tied antenna
   graphic over its grounded pin, is exempt too; the tied nets are not merged.
-  NPTH copper is exempt only, layer by layer, when it is the land the hole is
-  drilled through by design: a component pad centred on the hole and at least
-  as wide, such as a mounting hole's annular land, with the copper joined to
-  it on that layer. A same-named net elsewhere, other copper on that layer,
-  and the land's net on a layer without the land are measured as before.
+  A tied graphic meets a via or PTH only where the hole is in the tied pad:
+  the pad is its own land, or it owns the pad's net and its whole drill lies
+  in the pad.
+  NPTH copper is exempt only, layer by layer, where it is an intentional
+  land of the hole, which the NPTH annular-ring rule judges instead: a pad
+  of the one component whose padstack instance drills the hole, whose
+  filled outline holds the whole drill and whose bore, if any, lies within
+  it, wherever its anchor is. A hole no padstack drills takes only a
+  component pad anchored on its centre. Only the land's own geometry is
+  exempt; the rest of its net is measured.
 - Slot-to-copper clearance (`rules.copper.slot_clearance`) measures the true
   materialized filled slot outline, including its ends, against unrelated
   final copper on its physical span. Touching or overlapping copper has zero
@@ -359,17 +387,28 @@ Each Step's findings apply at its placements; the report lists these in
   incomplete check, not a geometric shortfall or a valid pass.
   Copper layer declaration order does not determine the physical span.
 - Copper feature-width rules report narrow copper piece by piece after final
-  polarity composition. Copper-clearance rules measure the shortest
+  polarity composition. Each site note names the consequence of losing the
+  piece (`severed connection`, `narrowed conductor` or `lost detail`); it
+  never changes a verdict.
+  Copper-clearance rules measure the shortest
   boundary distance between distinct final conductor images. Same-net
   notches and same-net islands are not clearance subjects; touching or
-  overlapping distinct conductors have zero clearance. Functional copper
-  without a net leaves this rule `incomplete` instead of being guessed into an
-  electrical domain; rules that measure the composed image are unaffected. Fiducials, copper-balance
+  overlapping distinct conductors have zero clearance. Netless functional
+  copper forms islands as text does (below); one touching two nets, a drill
+  or other netless conductors leaves this rule `incomplete`. Rules that
+  measure the composed image are unaffected. Fiducials, copper-balance
   support, and netless pads remain explicit auxiliary conductors.
+- Netless `geometryUsage="TEXT"` copper, and the netless copper of an
+  unpopulated part none of whose copper has a net, forms text islands where it touches no drill and the
+  copper of at most one net, which it then joins (nor shares a feature with
+  copper that does not). Each copper width and clearance tier has a warning
+  companion, `<id>.text` or `<id>.text.preferred`, that measures their narrow
+  pieces and the gaps between two of them; the functional rule measures the
+  rest. Other `GRAPHIC` copper states no intent, so it stays functional.
 - Explicit IPC `NetShort` declarations permit validated net-tie contacts on the
   containing copper layer: a matching component graphic/pad contact permits
   that graphic to meet the declared nets; a pad-only tie permits only the pad
-  pair. The declaration must name two distinct nets and match actual contact.
+  pair. Copper, hole and slot clearance share these permissions. The declaration must name two distinct nets and match actual contact.
   It does not merge nets or exempt remote shorts, third-net clearances, or
   other layout occurrences. Unsupported or unmatched declarations leave the
   affected ownership-dependent checks `incomplete`, not silently passing.
@@ -403,7 +442,9 @@ Each Step's findings apply at its placements; the report lists these in
     layers. The design's build is its layer count, the listed thickness
     nearest its finished thickness, and its outer and inner copper weights;
     it conforms when a template for that build has every gap within
-    `tolerance`. A build with no template fails. A layer count with no build
+    `tolerance`. A build with no template is `incomplete`. A mismatch fails
+    only a `stackupStatus="SPECIFIED"` stackup; otherwise it is
+    `not_applicable`. A layer count with no build
     is `not_applicable`; missing thicknesses or weights leave the rule
     `incomplete`.
   - Surface finish reads the `SurfaceFinish` spec of each coating layer in
@@ -416,6 +457,11 @@ Each Step's findings apply at its placements; the report lists these in
     as KiCad writes it, takes the nearest named colour. A finish or colour the file does not
     state (KiCad writes `Not specified`) is left to the fab, so the rule is
     `not_applicable`. IPC `OTHER` finishes are never allowed.
+  - `profile.support.drill_spans` runs for every profile. A hole or slot
+    whose span stops short of one outer layer is blind, of both buried. A
+    span the profile does not list makes the rule `incomplete`, naming each
+    span and count, and no hole or slot rule measures those features: their
+    absence from other findings says nothing about their geometry.
   - Board size measures the extents of the checked layout: the board for
     `--layout-target board`, the array or panel for `board-array`. Extents
     and limits are both compared long side to long side. A layout without a
@@ -448,7 +494,7 @@ synchronizing it first, and checks the canonical board. Use `pcb ipc dfm check`
 to inspect existing manufacturing files.
 
 `--pdk` defaults to `standard` and accepts an exact built-in name or a TOML
-path. `standard`, `jlc`, `jlcpcb-1oz`, and `ipc-1a` through
+path. `standard`, `advanced`, `jlc`, `jlcpcb-1oz`, and `ipc-1a` through
 `ipc-3c` are bundled. `ipc` selects the opinionated Class 2 / Producibility Level B default.
 Use `./standard` to select a same-named file. Both sources use the same parser
 and checks. `--layout-target` accepts
@@ -463,10 +509,27 @@ The bundled TOML files own the exact thresholds and source citations:
   most relaxed JLCPCB 1 oz values. This is Diode policy, not a qualified
   manufacturer's process.
 - [`jlcpcb`](../pdks/jlcpcb.toml) covers a subset of JLCPCB's rigid FR-4 service
-  for 2–32 copper layers. `jlc` selects `one-ounce` or `two-ounce` by finished
+  for 2–32 copper layers, even counts only: JLCPCB quotes no 3-, 5- or
+  7-layer board. `jlc` selects `one-ounce` or `two-ounce` by finished
   outer copper weight; `jlcpcb-1oz` fixes `one-ounce`. Track width and spacing
   depend on each layer's weight. Profiles also check board thickness, finish,
   soldermask color, and size; outer copper outside 1 oz or 2 oz fails support.
+- [`advanced`](../pdks/advanced.toml) covers rigid boards a fine-line fab's
+  instant quote prices: 1–8 copper layers, 1 oz outer and 0.5–2 oz inner
+  copper, through holes only, ENIG or immersion silver, green or black mask.
+  Where those quotes priced a tighter design, its minimum sits just below that
+  design's value: 0.091 mm copper spacing on 1 oz outer and ½ oz inner copper
+  (warning below 5 mil, where the price rises), 0.074 mm via rings, 0.136 mm
+  NPTH-to-copper and 0.199 mm edge-to-copper clearance, and an 8.5 aspect
+  ratio (8 priced; 8.5 is the quote estimator's cutoff). Elsewhere it takes
+  the fab's published capability: 6 mil plated holes, 5 mil PTH rings, 8 mil
+  plated-hole-to-copper, trace width and heavier inner spacing by copper
+  weight, 15 mil V-score clearance and 100 mil array spacing. 2 oz outer
+  copper is left out: the fab priced it on two designs and quoted two
+  manually, so no safe spacing is known. Board thickness is not checked, since
+  the fab publishes a range per layer count rather than nominal values. Slot,
+  hole-to-hole and soldermask limits, which the fab does not publish, are the
+  standard kit's.
 - [`ipc`](../pdks/ipc.toml) preserves Classes 1–3 crossed with Producibility
   Levels A–C as executable **partial Diode baselines**, not IPC profile matrices.
   Aspect-ratio, hole-to-copper, and hole/slot-to-edge limits vary by level, not
@@ -495,30 +558,32 @@ below the target is a warning; the target or above passes.
 | Standard | Via annular ring | 0.115 | 0.125 |
 | Standard | NPTH-to-copper | 0.190 | 0.200 |
 | Standard | Routed-edge-to-copper | 0.371 | 0.381 (15 mil) |
+| Standard | PTH-to-PTH drill spacing | 0.400 | 0.450 |
 | JLC | NPTH-, nonplated-slot-, and routed-edge-to-copper | 0.190 | 0.200 |
 
-These 0.01 mm bands are Diode review policy, not manufacturer-qualified
+These bands are Diode review policy, not manufacturer-qualified
 fabrication tolerances. JLC's published clearance minimum remains 0.20 mm;
 a warning still calls for review of that requirement. Other limits and existing
 advisory tiers are unchanged.
 
-The JLC kit also lowers three error floors slightly below JLC's published
-minimums:
+The JLC kit also lowers five error floors below JLC's published minimums:
 
 | Profile | Check | Minimum (mm) | Target (mm) | JLC published (mm) |
 | --- | --- | --- | --- | --- |
 | Both | Via-to-via drill spacing | 0.199 | 0.200 | 0.200 |
-| Both | Outer-layer PTH-to-copper | 0.270 | 0.350 | 0.280 |
+| Both | PTH-to-PTH drill spacing | 0.400 | 0.450 | 0.450 |
+| Both | Outer-layer PTH-to-copper | 0.240 | 0.350 | 0.280 |
+| Both | Inner-layer PTH-to-copper | 0.240 | 0.300 | 0.300 |
 | 2 oz | PTH annular ring | 0.250 | 0.254 (10 mil) | 0.254 |
 
 These are Diode review allowances, not revised manufacturer guarantees. The
 via-pair floor absorbs layout and export precision, not finer drilling pitch;
 the ring floor absorbs a nominal 0.25 mm ring drawn against the 10 mil rule.
 A design inside a band warns until reviewed against JLC's published value.
-Inner-layer PTH-to-copper keeps JLC's 0.30 mm. Measurements whose geometric
+Measurements whose geometric
 uncertainty spans a floor stay unresolved, as for every other limit.
 
-Two JLC source ambiguities affect the kit:
+Three JLC source ambiguities affect the kit:
 
 - NPTH diameter retains the [published 0.50 mm minimum](https://jlcpcb.com/capabilities/pcb-capabilities).
   [Support calls it blockage guidance](https://jlcpcb.com/help/answers/detail/861-Regarding-the-Minimum-NPTH-Diameter)
@@ -527,6 +592,14 @@ Two JLC source ambiguities affect the kit:
   [Mouse bites allow smaller NPTH gaps](https://jlcpcb.com/blog/mouse-bite-panelization-guide);
   [POFV spacing requirements](https://jlcpcb.com/news/free-via-in-pad-6-20-layer-pcbs-pofv)
   are process-specific. Neither establishes ordinary mixed-pair limits.
+- JLC publishes no minimum mouse-bite diameter; its
+  [capabilities page](https://jlcpcb.com/capabilities/pcb-capabilities)
+  recommends 0.5–0.8 mm holes. Two orders of `board-array create` arrays
+  came back with their 15 mil perforations kept where they were uploaded
+  and drilled 0.35 mm, so the kit requires 15 mil as an observed floor, not
+  a published one, and the standard kit takes the same limit. Mouse-bite
+  spacing is NPTH spacing, so the 10 mil webs of a `board-array create` tab
+  still draw the advisory 0.45 mm warning.
 
 All nine IPC profiles pin earlier Diode `standard.toml` limits, cited as
 `diode-standard`; later standard changes do not propagate. These are Diode
@@ -563,8 +636,8 @@ source label.
 ## Summary
 
 The summary is a JSON object with `schema_version`, `generated_at`, `verdict`
-(`pass` or `fail`), `tool`, `input`, `pdk`, `layout_target`, `summary`, and
-`rules`, each as described for the [report](#report-database). It holds no
+(`pass` or `fail`), `tool`, `input`, `pdk`, `stackup_template`, `layout_target`,
+`summary`, and `rules`, each as described for the [report](#report-database). It holds no
 findings or geometry.
 
 - `input`: original IPC input path, SHA-256, and byte size; see
@@ -595,7 +668,7 @@ subject, role, note and shape is stored once and referred to by id.
 
 | Table | One row per | Columns |
 | --- | --- | --- |
-| `report` | report-level record | `key`, JSON `value`: `schema_version`, `generated_at`, `verdict`, `tool`, `input`, `pdk`, `layout_target`, `coordinate_system`, `layout`, `summary`, `frames`, `scene` (its `bounds`) |
+| `report` | report-level record | `key`, JSON `value`: `schema_version`, `generated_at`, `verdict`, `tool`, `input`, `pdk`, `stackup_template` (the stackup template the fab builds the board on with its build's `board_thickness_mm`, `outer_copper_oz` and `inner_copper_oz`, or null when the PDK has none for its build), `layout_target`, `coordinate_system`, `layout`, `summary`, `frames`, `scene` (its `bounds`) |
 | `rules` | lowered rule | `rule_id`, `title`, `finding_title`, `severity`, `tier`, `status`, `comparison`, `limit_value`, `limit_unit`, `limit_pdk_value`, `subject`, `quantity`, `method`, `checked`, `finding_count`, `skip_reason`, JSON `assumptions` and `view` |
 | `unresolved` | measurement below a limit by less than its uncertainty | `rule`, `frame`, `actual_mm`, `uncertainty_mm`, `x`, `y`, JSON layer names |
 | `findings` | violation | `finding_id`, `rule`, `frame`, JSON `measurement`, `message`, location `x`, `y`, bounds `min_x` … `max_y`, `layers`, `subjects` |

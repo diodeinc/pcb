@@ -142,10 +142,16 @@ const PANEL: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
   </Ecad>
 </IPC-2581>"#;
 
+fn import(xml: &str) -> pcb_ir::dialects::ipc::Design {
+    let ipc = ipc2581::Ipc2581::parse(xml).expect("panel fixture parses");
+    pcb_ir::import::ipc2581::import_design(&ipc, pcb_ir::geom::Resolution::default())
+        .expect("panel fixture imports")
+}
+
 #[test]
 fn generates_a_parseable_interposer() {
-    let ipc = ipc2581::Ipc2581::parse(PANEL).expect("panel fixture parses");
-    let panel = pcb_interposer::panel::extract(&ipc).expect("panel extracts");
+    let design = import(PANEL);
+    let panel = pcb_interposer::panel::extract(&design).expect("panel extracts");
 
     assert_eq!((panel.width, panel.height), (74.0, 105.0));
     // The hole at (3, 102) Y-up is (3, 3) Y-down — an exact A7-tile corner
@@ -159,7 +165,7 @@ fn generates_a_parseable_interposer() {
 
     let lands = pcb_interposer::pattern::oriented_s13(panel.width, panel.height);
     let contacts =
-        pcb_interposer::contacts::extract_contacts(&ipc, panel.height).expect("contacts");
+        pcb_interposer::contacts::extract_contacts(&design, panel.height).expect("contacts");
     let plan = pcb_interposer::plan::plan(contacts, &lands, &[]).expect("plan");
     let text = pcb_interposer::emit::board(&panel, &lands, Some(&plan), Layers::Two);
     let root = pcb_sexpr::parse(&text).expect("board parses");
@@ -214,8 +220,8 @@ fn generates_a_parseable_interposer() {
 
 #[test]
 fn four_layers_add_inner_gnd_planes() {
-    let ipc = ipc2581::Ipc2581::parse(PANEL).expect("panel fixture parses");
-    let panel = pcb_interposer::panel::extract(&ipc).expect("panel extracts");
+    let design = import(PANEL);
+    let panel = pcb_interposer::panel::extract(&design).expect("panel extracts");
     let lands = pcb_interposer::pattern::oriented_s13(panel.width, panel.height);
     let four = pcb_interposer::emit::board(&panel, &lands, None, Layers::Four);
     pcb_sexpr::parse(&four).expect("board parses");
@@ -228,11 +234,11 @@ fn four_layers_add_inner_gnd_planes() {
 
 #[test]
 fn plans_the_fixture_map() {
-    let ipc = ipc2581::Ipc2581::parse(PANEL).expect("panel fixture parses");
-    let panel = pcb_interposer::panel::extract(&ipc).expect("panel extracts");
+    let design = import(PANEL);
+    let panel = pcb_interposer::panel::extract(&design).expect("panel extracts");
     let lands = pcb_interposer::pattern::oriented_s13(panel.width, panel.height);
     let contacts =
-        pcb_interposer::contacts::extract_contacts(&ipc, panel.height).expect("contacts");
+        pcb_interposer::contacts::extract_contacts(&design, panel.height).expect("contacts");
     // 2 board instances × 6 marked components.
     assert_eq!(contacts.len(), 12);
     // Board 1 sits one grid pitch below board 0 in the Y-down frame.
@@ -294,16 +300,26 @@ fn plans_the_fixture_map() {
 
 #[test]
 fn refuses_non_standard_panel_sizes() {
-    let custom = PANEL.replace("74.0", "94.0").replace("105.0", "82.0");
-    let ipc = ipc2581::Ipc2581::parse(&custom).expect("fixture parses");
-    let err = pcb_interposer::panel::extract(&ipc).unwrap_err();
+    let profile = PANEL.find("<Profile>").unwrap()..PANEL.find("</Profile>").unwrap();
+    let mut custom = PANEL.to_owned();
+    custom.replace_range(
+        profile,
+        r#"<Profile><Polygon>
+            <PolyBegin x="0.0" y="0.0"/>
+            <PolyStepSegment x="94.0" y="0.0"/>
+            <PolyStepSegment x="94.0" y="82.0"/>
+            <PolyStepSegment x="0.0" y="82.0"/>
+            <PolyStepSegment x="0.0" y="0.0"/>
+          </Polygon>"#,
+    );
+    let err = pcb_interposer::panel::extract(&import(&custom)).unwrap_err();
     assert!(err.to_string().contains("unsupported panel size"), "{err}");
 }
 
 #[test]
 fn arc_midpoints_stay_on_the_radius() {
-    let ipc = ipc2581::Ipc2581::parse(PANEL).expect("panel fixture parses");
-    let panel = pcb_interposer::panel::extract(&ipc).expect("panel extracts");
+    let design = import(PANEL);
+    let panel = pcb_interposer::panel::extract(&design).expect("panel extracts");
     for outline in &panel.outline {
         if let pcb_interposer::panel::Outline::Arc { start, mid, end } = outline {
             // All fixture arcs are 3 mm corner rounds; the mid point must
@@ -315,4 +331,66 @@ fn arc_midpoints_stay_on_the_radius() {
             assert!((to_mid - 2.0 * 3.0 * (std::f64::consts::PI / 8.0).sin()).abs() < 1e-9);
         }
     }
+}
+
+/// Board-array creation packs the array in a Step of its own and may turn
+/// it on the sheet: here by a half turn about the sheet's centre, which
+/// carries (x, y) to (74 - x, 105 - y) in either frame.
+#[test]
+fn follows_an_array_the_sheet_turns() {
+    let profile = &PANEL[PANEL.find("<Profile>").unwrap()..PANEL.find("</Profile>").unwrap()];
+    let turned = PANEL
+        .replace(r#"<Step name="array">"#, r#"<Step name="array_packing">"#)
+        // A breakaway tab's perforation, on the tooling holes' layer.
+        .replace(
+            r#"<LayerFeature layerRef="Board_Array_Drill">"#,
+            r#"<LayerFeature layerRef="Board_Array_Drill">
+          <Set polarity="POSITIVE">
+            <NonstandardAttribute name="diode.array_separation" type="STRING" value="mouse_bite"/>
+            <Hole name="b0" type="CIRCLE" diameter="0.5" platingStatus="NONPLATED" plusTol="0" minusTol="0" x="30.0" y="50.0"/>
+          </Set>"#,
+        )
+        .replace(
+            "</CadData>",
+            &format!(
+                r#"<Step name="array">
+        <Datum x="0.0" y="0.0"/>
+        <StepRepeat stepRef="array_packing" x="74.0" y="105.0" nx="1" ny="1" dx="0" dy="0" angle="180.00" mirror="false"/>
+        {profile}</Profile>
+      </Step>
+    </CadData>"#
+            ),
+        );
+    let design = import(&turned);
+    let panel = pcb_interposer::panel::extract(&design).expect("panel extracts");
+    let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9;
+
+    // The tooling holes at (3, 102) and (20, 2.5), Y up, in the packing.
+    let hole = |at, diameter| {
+        panel
+            .holes
+            .iter()
+            .any(|&(hole, size)| near(hole, at) && size == diameter)
+    };
+    assert!(hole([71.0, 102.0], 2.1), "{:?}", panel.holes);
+    assert!(hole([54.0, 2.5], 2.0), "{:?}", panel.holes);
+    // The interposer registers on tooling holes; it is not perforated.
+    assert!(!hole([44.0, 50.0], 0.5), "{:?}", panel.holes);
+    // The bottom fiducial at (11, 3.85), Y up, in the packing.
+    assert!(near(panel.fids_bottom[0], [63.0, 3.85]));
+
+    // TP1 sits at (5, 5) in a board the cell places at (2, 3), in cells the
+    // packing places at (10, 10) and (10, 50).
+    let contacts =
+        pcb_interposer::contacts::extract_contacts(&design, panel.height).expect("contacts");
+    assert_eq!(contacts.len(), 12);
+    let tp1 = |board: u32| {
+        contacts
+            .iter()
+            .find(|c| c.board == board && c.refdes == "TP1")
+            .unwrap()
+            .xy
+    };
+    assert!(near(tp1(0), [57.0, 18.0]), "{:?}", tp1(0));
+    assert!(near(tp1(1), [57.0, 58.0]), "{:?}", tp1(1));
 }
