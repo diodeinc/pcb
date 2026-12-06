@@ -211,8 +211,19 @@ impl Loop {
         Self { edges, poly }
     }
 
+    /// Signed area, counter-clockwise positive: the polygon of the edge
+    /// ends plus the circular segment between each arc and its chord.
+    /// Exact, so the sign holds for slivers bounded by arcs shorter than
+    /// the tessellation step, which the polyline would drop.
     pub(crate) fn area(&self) -> f64 {
-        signed_area(&self.poly)
+        self.edges
+            .iter()
+            .map(|e| {
+                let chord = 0.5 * e.start().perp_dot(e.end());
+                let t = e.sweep();
+                chord + 0.5 * e.radius().powi(2) * (t - t.sin())
+            })
+            .sum()
     }
 
     /// The same loop walked the other way.

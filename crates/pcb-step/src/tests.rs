@@ -422,6 +422,43 @@ fn chains_outline_and_classifies_cutouts() {
 }
 
 #[test]
+fn arc_sliver_keeps_its_winding() {
+    // A sliver between a 4° arc of a circle of radius 10 and two chords
+    // just inside it, as a mask boolean leaves between a circle and a
+    // polygon drawn almost on it. The arc runs west along the bottom of the
+    // circle and the chords come back east above it, so the loop is
+    // clockwise; the arc is shorter than one tessellation step, and the
+    // triangle of its ends and the chord vertex winds the other way.
+    let at = |deg: f64, r: f64| Vec2::from_angle(deg.to_radians()) * r;
+    let (a, b, p) = (at(-88.0, 10.0), at(-92.0, 10.0), at(-91.0, 9.999));
+    let edges = vec![
+        Edge::Arc {
+            a,
+            b,
+            c: Vec2::ZERO,
+            ccw: false,
+        },
+        Edge::Line { a: b, b: p },
+        Edge::Line { a: p, b: a },
+    ];
+    let t = 4f64.to_radians();
+    let segment = 0.5 * 100.0 * (t - t.sin());
+    let triangle = 0.5 * (b - a).perp_dot(p - a);
+    let exact = triangle - segment;
+    assert!(triangle > 0.0 && exact < 0.0);
+    let area = Loop::new(edges.clone()).area();
+    assert!((area - exact).abs() < 1e-12, "{area} vs {exact}");
+    // Wound as an outer loop, it must come out counter-clockwise.
+    let outer = crate::outline::orient(edges, true);
+    assert!(
+        outer
+            .iter()
+            .any(|e| matches!(e, Edge::Arc { ccw: true, .. })),
+        "{outer:?}"
+    );
+}
+
+#[test]
 fn arcs_stay_analytic_with_the_right_sense() {
     // A 10x10 square with its top-right corner rounded by a 2 mm arc.
     let edges = r#"(gr_line (start 0 0) (end 8 0) (layer "Edge.Cuts"))
@@ -1646,8 +1683,7 @@ fn rounded_and_chamfered_pads_cut_inward() {
     let round = 2.0 - (4.0 - PI) * 0.25 * 0.25;
     let chamfered = 1.0 - 2.0 * 0.25 * 0.25 / 2.0;
     let oval = 2.0 - (4.0 - PI) * 0.5 * 0.5;
-    // Areas come from chords inside the arcs, so they fall a little short.
-    let close = |actual: f64, expected: f64| (0.0..0.005).contains(&(expected - actual));
+    let close = |actual: f64, expected: f64| (expected - actual).abs() < 1e-9;
     assert!(close(areas[0], round));
     assert!(close(areas[1], chamfered));
     assert!(close(areas[2], oval));
