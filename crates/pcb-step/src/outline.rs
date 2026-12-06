@@ -124,7 +124,7 @@ impl Edge {
         }
     }
 
-    fn point_at(&self, t: f64) -> Vec2 {
+    pub(crate) fn point_at(&self, t: f64) -> Vec2 {
         match *self {
             Edge::Line { a, b } => a.lerp(b, t),
             Edge::Arc { a, c, .. } => {

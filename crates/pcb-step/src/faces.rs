@@ -55,9 +55,9 @@ impl Drawn {
     pub(crate) fn silk_faces(&self) -> Vec<Face> {
         self.faces()
             .into_par_iter()
-            .map(|face| Face {
-                outer: miter_joints(&face.outer),
-                holes: face.holes.iter().map(miter_joints).collect(),
+            .map(|face| {
+                let (outer, holes) = miter_joints(&face.outer, &face.holes);
+                Face { outer, holes }
             })
             .collect()
     }

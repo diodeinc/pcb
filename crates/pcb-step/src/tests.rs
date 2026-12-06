@@ -3157,7 +3157,12 @@ fn shallow_joints_are_mitered_within_kicads_maximum_error() {
             Edge::Line { a: b, b: p2 },
             Edge::Line { a: p2, b: p0 },
         ];
-        (miter_joints(&Loop::new(edges.clone())).edges, edges, p0, p2)
+        (
+            miter_joints(&Loop::new(edges.clone()), &[]).0.edges,
+            edges,
+            p0,
+            p2,
+        )
     };
     let (mitered, _, p0, p2) = corner(KICAD_MAX_ERROR - 1e-4);
     let x = Vec2::new(r + KICAD_MAX_ERROR - 1e-4, 0.0);
@@ -3202,7 +3207,65 @@ fn shallow_joints_are_mitered_within_kicads_maximum_error() {
             b: a - Vec2::new(0.2, 0.25),
         },
     ];
-    assert_eq!(miter_joints(&Loop::new(edges.clone())).edges, edges);
+    assert_eq!(miter_joints(&Loop::new(edges.clone()), &[]).0.edges, edges);
+}
+
+#[test]
+fn mitered_corners_keep_clear_of_the_rest_of_the_face() {
+    use crate::rings::miter_joints;
+    // An hourglass whose two notches face each other across the waist.
+    // Each notch is rounded by an arc tangent to its sides that bows
+    // 4.8 um short of the notch's corner, so alone it is mitered; with
+    // the rounded tips `gap` apart, the corners pass each other when the
+    // gap is under 9.6 um.
+    let hourglass = |gap: f64| {
+        let (r, d) = (0.075_f64, 0.075 + 0.0048);
+        // The right notch: its corner at (s, 0), its sides at `half` either
+        // side of +x, its arc about (s + d, 0) tangent to both.
+        let half = (r / d).asin();
+        let x = Vec2::new(gap / 2.0 - 0.0048, 0.0);
+        let (up, down) = (Vec2::from_angle(half), Vec2::from_angle(-half));
+        let t = d * half.cos();
+        let (p, a, c, b, q) = (
+            x + down,
+            x + down * t,
+            x + Vec2::new(d, 0.0),
+            x + up * t,
+            x + up,
+        );
+        // The left notch mirrors it, walked the other way.
+        let m = |v: Vec2| Vec2::new(-v.x, v.y);
+        let edges = vec![
+            Edge::Line { a: p, b: a },
+            Edge::Arc {
+                a,
+                b,
+                c,
+                ccw: false,
+            },
+            Edge::Line { a: b, b: q },
+            Edge::Line { a: q, b: m(q) },
+            Edge::Line { a: m(q), b: m(b) },
+            Edge::Arc {
+                a: m(b),
+                b: m(a),
+                c: m(c),
+                ccw: false,
+            },
+            Edge::Line { a: m(a), b: m(p) },
+            Edge::Line { a: m(p), b: p },
+        ];
+        let l = Loop::new(edges.clone());
+        assert!(l.area() > 0.0);
+        (miter_joints(&l, &[]).0.edges, edges)
+    };
+    let (mitered, _) = hourglass(0.02);
+    assert!(
+        mitered.iter().all(|e| matches!(e, Edge::Line { .. })),
+        "{mitered:?}"
+    );
+    let (kept, edges) = hourglass(0.006);
+    assert_eq!(kept, edges);
 }
 
 #[test]
