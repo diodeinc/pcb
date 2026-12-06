@@ -17,6 +17,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 - `pcb open` reports an error when the KiCad editor it launched exits unsuccessfully, such as a KiCad build that macOS refuses to run, instead of treating it as a normal close. Open in KiCad then shows the failure; edits still get their final sync.
 - `pcb open` and `pcb layout` no longer fail after a finished sync when releasing the sandbox lock fails, such as during a brief sandbox platform outage. They warn instead; the lock expires on its own within 90 seconds.
 - `pcb step export` no longer adds near-full arcs or stray discs to the solder mask where mask openings meet or run along curved `Edge.Cuts` edges. Such mask faces reached off the board and gave CAD tools unbounded extents.
+- `pcb step export` winds every solder mask face the right way round. Thin slivers bounded by short arcs, such as where a mask ring meets a round pad, could come out inside out and fail OCCT's shape check, and their mask openings could leave stray mask behind.
 
 ## [0.4.110] - 2026-12-04
 
