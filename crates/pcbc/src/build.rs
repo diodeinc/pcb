@@ -539,11 +539,15 @@ pub fn execute(args: BuildArgs) -> Result<()> {
                 .unwrap_or(zen_path)
                 .display()
                 .to_string();
-            let entries =
-                pcb_zen_core::DiagnosticsReport::from_diagnostics(&diagnostics, &source_file)
-                    .files
-                    .remove(&source_file)
-                    .unwrap_or_default();
+            let entries: Vec<_> = diagnostics
+                .iter()
+                .map(|d| {
+                    let mut report = pcb_zen_core::DiagnosticReport::from_diagnostic(d);
+                    // Build gating uses the outer severity, not the nested cause's.
+                    report.severity = d.severity;
+                    report
+                })
+                .collect();
             diagnostics_report.insert(source_file, entries);
         }
         match output {
