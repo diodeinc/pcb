@@ -106,7 +106,7 @@ impl Edge {
     }
 
     /// Signed angular sweep: positive counter-clockwise.
-    fn sweep(&self) -> f64 {
+    pub(crate) fn sweep(&self) -> f64 {
         match *self {
             Edge::Line { .. } => 0.0,
             Edge::Arc { a, b, c, ccw } => {
@@ -124,7 +124,7 @@ impl Edge {
         }
     }
 
-    fn point_at(&self, t: f64) -> Vec2 {
+    pub(crate) fn point_at(&self, t: f64) -> Vec2 {
         match *self {
             Edge::Line { a, b } => a.lerp(b, t),
             Edge::Arc { a, c, .. } => {

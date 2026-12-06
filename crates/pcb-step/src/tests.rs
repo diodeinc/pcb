@@ -2114,7 +2114,9 @@ fn silkscreen_and_mask_are_flat_faces() {
     assert_eq!(text.matches("PRODUCT('board_silkscreen'").count(), 2);
     assert_eq!(text.matches("PRODUCT('board_soldermask'").count(), 2);
     assert!(text.contains("Top Silkscreen") && text.contains("Bottom Soldermask"));
-    assert!(count(&text, "SHELL_BASED_SURFACE_MODEL") > 4);
+    // One surface model per product, of one open shell per face.
+    assert_eq!(count(&text, "SHELL_BASED_SURFACE_MODEL"), 4);
+    assert!(count(&text, "OPEN_SHELL") > 4);
     assert_eq!(count(&text, "SURFACE_STYLE_TRANSPARENT"), 4);
     // With no copper the body is the full stackup; silk sits 0.04 mm and
     // mask 0.015 mm above its top face, and as far below its bottom.
@@ -2150,9 +2152,7 @@ fn silkscreen_and_mask_are_flat_faces() {
         },
     )
     .0;
-    assert!(
-        count(&literal, "SHELL_BASED_SURFACE_MODEL") > count(&text, "SHELL_BASED_SURFACE_MODEL")
-    );
+    assert!(count(&literal, "OPEN_SHELL") > count(&text, "OPEN_SHELL"));
 }
 
 #[test]
@@ -3218,6 +3218,144 @@ fn silk_strokes_share_one_arc_at_a_joint() {
 }
 
 #[test]
+fn shallow_joints_are_mitered_within_kicads_maximum_error() {
+    use crate::geom::KICAD_MAX_ERROR;
+    use crate::rings::miter_joints;
+    // A loop rounding one corner with an arc of a 0.075 mm pen's radius,
+    // tangent to the lines either side, that bows `bow` short of the
+    // lines' corner at (r / cos h, 0).
+    let r = 0.075;
+    let corner = |bow: f64| {
+        let h = (r / (r + bow)).acos();
+        let (a, b) = (
+            Vec2::new(r * h.cos(), -r * h.sin()),
+            Vec2::new(r * h.cos(), r * h.sin()),
+        );
+        let (into, out) = (Vec2::new(h.sin(), h.cos()), Vec2::new(-h.sin(), h.cos()));
+        let (p0, p2) = (a - into, b + out);
+        let edges = vec![
+            Edge::Line { a: p0, b: a },
+            Edge::Arc {
+                a,
+                b,
+                c: Vec2::ZERO,
+                ccw: true,
+            },
+            Edge::Line { a: b, b: p2 },
+            Edge::Line { a: p2, b: p0 },
+        ];
+        (
+            miter_joints(&Loop::new(edges.clone()), &[]).0.edges,
+            edges,
+            p0,
+            p2,
+        )
+    };
+    let (mitered, _, p0, p2) = corner(KICAD_MAX_ERROR - 1e-4);
+    let x = Vec2::new(r + KICAD_MAX_ERROR - 1e-4, 0.0);
+    let [
+        Edge::Line { a, b },
+        Edge::Line { a: c, b: d },
+        Edge::Line { .. },
+    ] = mitered[..]
+    else {
+        panic!("{mitered:?}");
+    };
+    assert!(
+        a.distance(p0) < 1e-12 && d.distance(p2) < 1e-12,
+        "{mitered:?}"
+    );
+    assert!(b.distance(x) < 1e-9 && c.distance(x) < 1e-9, "{mitered:?}");
+    let (kept, edges, ..) = corner(KICAD_MAX_ERROR + 1e-4);
+    assert_eq!(kept, edges);
+
+    // Lines that cross short of the arc meet 4.9 um off its circle, but
+    // the corner would cut 6.1 um off the incoming line: kept.
+    let r = 0.06;
+    let at = |deg: f64| Vec2::new(deg.to_radians().cos(), deg.to_radians().sin()) * r;
+    let (a, b) = (at(-90.0), at(-110.0));
+    let edges = vec![
+        Edge::Line {
+            a: a - Vec2::new(0.2, 0.25),
+            b: a,
+        },
+        Edge::Arc {
+            a,
+            b,
+            c: Vec2::ZERO,
+            ccw: false,
+        },
+        Edge::Line {
+            a: b,
+            b: b + Vec2::new(-0.08, 0.04),
+        },
+        Edge::Line {
+            a: b + Vec2::new(-0.08, 0.04),
+            b: a - Vec2::new(0.2, 0.25),
+        },
+    ];
+    assert_eq!(miter_joints(&Loop::new(edges.clone()), &[]).0.edges, edges);
+}
+
+#[test]
+fn mitered_corners_keep_clear_of_the_rest_of_the_face() {
+    use crate::rings::miter_joints;
+    // An hourglass whose two notches face each other across the waist.
+    // Each notch is rounded by an arc tangent to its sides that bows
+    // 4.8 um short of the notch's corner, so alone it is mitered; with
+    // the rounded tips `gap` apart, the corners pass each other when the
+    // gap is under 9.6 um.
+    let hourglass = |gap: f64| {
+        let (r, d) = (0.075_f64, 0.075 + 0.0048);
+        // The right notch: its corner at (s, 0), its sides at `half` either
+        // side of +x, its arc about (s + d, 0) tangent to both.
+        let half = (r / d).asin();
+        let x = Vec2::new(gap / 2.0 - 0.0048, 0.0);
+        let (up, down) = (Vec2::from_angle(half), Vec2::from_angle(-half));
+        let t = d * half.cos();
+        let (p, a, c, b, q) = (
+            x + down,
+            x + down * t,
+            x + Vec2::new(d, 0.0),
+            x + up * t,
+            x + up,
+        );
+        // The left notch mirrors it, walked the other way.
+        let m = |v: Vec2| Vec2::new(-v.x, v.y);
+        let edges = vec![
+            Edge::Line { a: p, b: a },
+            Edge::Arc {
+                a,
+                b,
+                c,
+                ccw: false,
+            },
+            Edge::Line { a: b, b: q },
+            Edge::Line { a: q, b: m(q) },
+            Edge::Line { a: m(q), b: m(b) },
+            Edge::Arc {
+                a: m(b),
+                b: m(a),
+                c: m(c),
+                ccw: false,
+            },
+            Edge::Line { a: m(a), b: m(p) },
+            Edge::Line { a: m(p), b: p },
+        ];
+        let l = Loop::new(edges.clone());
+        assert!(l.area() > 0.0);
+        (miter_joints(&l, &[]).0.edges, edges)
+    };
+    let (mitered, _) = hourglass(0.02);
+    assert!(
+        mitered.iter().all(|e| matches!(e, Edge::Line { .. })),
+        "{mitered:?}"
+    );
+    let (kept, edges) = hourglass(0.006);
+    assert_eq!(kept, edges);
+}
+
+#[test]
 fn edges_share_their_points_and_directions() {
     let one = front_silk(&silk_line("10 10", "15 10"));
     let two = front_silk(&format!(
@@ -3227,12 +3365,13 @@ fn edges_share_their_points_and_directions() {
     ));
     assert_eq!(count(&two, "EDGE_CURVE"), 2 * count(&one, "EDGE_CURVE"));
     // A line starts at its first vertex's point, and the second stroke
-    // runs the way the first does: it adds its four vertices, two cap
-    // centres and plane origin, and no direction.
+    // runs the way the first does on the same plane: it adds its four
+    // vertices and two cap centres, and no direction or plane.
     assert_eq!(
         count(&two, "CARTESIAN_POINT"),
-        count(&one, "CARTESIAN_POINT") + 7
+        count(&one, "CARTESIAN_POINT") + 6
     );
+    assert_eq!(count(&two, "PLANE"), count(&one, "PLANE"));
     assert_eq!(count(&two, "DIRECTION"), count(&one, "DIRECTION"));
     assert_eq!(count(&two, "VECTOR"), count(&one, "VECTOR"));
 }

@@ -386,6 +386,196 @@ pub(crate) fn fit(island: &Nested, known: &Circles) -> (Loop, Vec<Loop>) {
     (outer, loops.collect())
 }
 
+/// A face's loops with each arc between two lines replaced by the
+/// lines' corner wherever that moves the outline no further than KiCad's
+/// maximum error and keeps it clear of the rest of the face. Two strokes
+/// meeting at a shallow angle round their joint with such an arc, an
+/// edge and a circle the corner saves while looking the same.
+pub(crate) fn miter_joints(outer: &Loop, holes: &[Loop]) -> (Loop, Vec<Loop>) {
+    let loops: Vec<&[Edge]> = std::iter::once(outer)
+        .chain(holes)
+        .map(|l| l.edges.as_slice())
+        .collect();
+    // Each corner proposed, with the triangle of arc start, corner and
+    // arc end it sweeps: the arc lies inside it.
+    let proposed: Vec<(usize, usize, [Vec2; 3])> = loops
+        .iter()
+        .enumerate()
+        .flat_map(|(l, e)| {
+            (0..e.len()).filter_map(move |i| {
+                let x = joint_corner(e, i)?;
+                Some((l, i, [e[i].start(), x, e[i].end()]))
+            })
+        })
+        .collect();
+    if proposed.is_empty() {
+        return (outer.clone(), holes.to_vec());
+    }
+    // Every edge of the face as chords, kept apart by edge.
+    let mut chords: Vec<(usize, usize, Vec2, Vec2)> = Vec::new();
+    for (l, e) in loops.iter().enumerate() {
+        for (i, edge) in e.iter().enumerate() {
+            let pts = edge_points(edge);
+            chords.extend(pts.windows(2).map(|w| (l, i, w[0], w[1])));
+        }
+    }
+    let boxes: Vec<(Vec2, Vec2)> = chords
+        .iter()
+        .map(|&(_, _, p, q)| (p.min(q), p.max(q)))
+        .collect();
+    let grid = BoxGrid::new(&boxes);
+    let reach = |t: &[Vec2; 3]| {
+        let pad = Vec2::splat(VERTEX_TOLERANCE);
+        (
+            t[0].min(t[1]).min(t[2]) - pad,
+            t[0].max(t[1]).max(t[2]) + pad,
+        )
+    };
+    let corner_grid = BoxGrid::new(
+        &proposed
+            .iter()
+            .map(|(_, _, t)| reach(t))
+            .collect::<Vec<_>>(),
+    );
+    let clear: Vec<bool> = proposed
+        .iter()
+        .enumerate()
+        .map(|(k, &(l, i, t))| {
+            let n = loops[l].len();
+            let own = |cl: usize, ci: usize| {
+                cl == l && (ci == i || ci == (i + 1) % n || ci == (i + n - 1) % n)
+            };
+            let edges = grid.near(reach(&t)).all(|c| {
+                let (cl, ci, p, q) = chords[c];
+                own(cl, ci) || segment_triangle_distance(p, q, &t) > VERTEX_TOLERANCE
+            });
+            let corners = corner_grid.near(reach(&t)).all(|j| {
+                let u = proposed[j].2;
+                j == k
+                    || (0..3).all(|s| {
+                        segment_triangle_distance(u[s], u[(s + 1) % 3], &t) > VERTEX_TOLERANCE
+                    })
+            });
+            edges && corners
+        })
+        .collect();
+    let mut corners: Vec<Vec<Option<Vec2>>> = loops.iter().map(|e| vec![None; e.len()]).collect();
+    for (&(l, i, t), ok) in proposed.iter().zip(clear) {
+        if ok {
+            corners[l][i] = Some(t[1]);
+        }
+    }
+    let mut mitered = loops.iter().zip(&corners).map(|(e, corners)| {
+        let n = e.len();
+        let edges = (0..n)
+            .filter(|&i| corners[i].is_none())
+            .map(|i| match e[i] {
+                Edge::Line { a, b } => Edge::Line {
+                    a: corners[(i + n - 1) % n].unwrap_or(a),
+                    b: corners[(i + 1) % n].unwrap_or(b),
+                },
+                arc => arc,
+            })
+            .collect();
+        Loop::new(edges)
+    });
+    let outer = mitered.next().unwrap();
+    (outer, mitered.collect())
+}
+
+/// The corner that replaces arc `i` of a loop: where the lines either
+/// side of it meet, if that moves the outline no further than KiCad's
+/// maximum error.
+fn joint_corner(e: &[Edge], i: usize) -> Option<Vec2> {
+    let n = e.len();
+    let (prev, next) = (e[(i + n - 1) % n], e[(i + 1) % n]);
+    let (Edge::Arc { a, b, c, ccw }, Edge::Line { a: p, .. }, Edge::Line { b: q, .. }) =
+        (e[i], prev, next)
+    else {
+        return None;
+    };
+    if n < 3 || e[i].sweep().abs() >= PI / 2.0 {
+        return None;
+    }
+    let (d0, d1) = (a - p, q - b);
+    let den = d0.perp_dot(d1);
+    if den.abs() < 1e-12 {
+        return None;
+    }
+    let x = p + d0 * ((b - p).perp_dot(d1) / den);
+    // The lines only grow to meet at the corner, and it lies within the
+    // arc's span. Old and new outline then sweep that span in order, so
+    // how far the new one strays from the arc's circle is how far the
+    // outline moves.
+    let turn = if ccw { 1.0 } else { -1.0 };
+    let r = e[i].radius();
+    let within = (x - a).dot(d0) >= 0.0
+        && (b - x).dot(d1) >= 0.0
+        && turn * (a - c).perp_dot(x - c) >= 0.0
+        && turn * (x - c).perp_dot(b - c) >= 0.0;
+    // How far the segment from `p` to `q` comes inside the circle.
+    let inside = |p: Vec2, q: Vec2| r - c.distance(closest_on_segment(c, p, q));
+    let moved = (x.distance(c) - r).max(inside(a, x)).max(inside(x, b));
+    (within && moved <= KICAD_MAX_ERROR).then_some(x)
+}
+
+/// An edge as points along it: a line's ends, an arc's chords within a
+/// tenth of a micrometre.
+fn edge_points(edge: &Edge) -> Vec<Vec2> {
+    match *edge {
+        Edge::Line { a, b } => vec![a, b],
+        Edge::Arc { .. } => {
+            let r = edge.radius();
+            let step = 2.0 * (1.0 - (1e-4 / r).min(1.0)).acos();
+            let n = ((edge.sweep().abs() / step).ceil() as usize).clamp(1, 4096);
+            (0..=n)
+                .map(|k| edge.point_at(k as f64 / n as f64))
+                .collect()
+        }
+    }
+}
+
+fn closest_on_segment(p: Vec2, a: Vec2, b: Vec2) -> Vec2 {
+    let d = b - a;
+    let t = ((p - a).dot(d) / d.length_squared().max(1e-24)).clamp(0.0, 1.0);
+    a + d * t
+}
+
+/// The distance between the segment from `p` to `q` and triangle `t`,
+/// zero where they meet.
+fn segment_triangle_distance(p: Vec2, q: Vec2, t: &[Vec2; 3]) -> f64 {
+    let side = |a: Vec2, b: Vec2, x: Vec2| (b - a).perp_dot(x - a);
+    let inside = |x: Vec2| {
+        let s = [
+            side(t[0], t[1], x),
+            side(t[1], t[2], x),
+            side(t[2], t[0], x),
+        ];
+        s.iter().all(|v| *v >= 0.0) || s.iter().all(|v| *v <= 0.0)
+    };
+    if inside(p) || inside(q) {
+        return 0.0;
+    }
+    (0..3)
+        .map(|s| {
+            let (a, b) = (t[s], t[(s + 1) % 3]);
+            let crosses =
+                side(a, b, p) * side(a, b, q) < 0.0 && side(p, q, a) * side(p, q, b) < 0.0;
+            if crosses {
+                return 0.0;
+            }
+            [
+                p.distance(closest_on_segment(p, a, b)),
+                q.distance(closest_on_segment(q, a, b)),
+                a.distance(closest_on_segment(a, p, q)),
+                b.distance(closest_on_segment(b, p, q)),
+            ]
+            .into_iter()
+            .fold(f64::INFINITY, f64::min)
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
 /// Drop vertices that lie within `SIMPLIFY_TOLERANCE` of the line through
 /// their neighbours, as KiCad's `SimplifyOutlines` does before it refits
 /// arcs. The tolerance is the boolean's own resolution: a flattened arc

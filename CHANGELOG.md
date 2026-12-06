@@ -10,6 +10,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ### Changed
 
+- `pcb step export` writes silkscreen about a quarter smaller and faster to load. Shallow joints between silkscreen strokes become sharp corners where those stay within KiCad's 5 µm maximum error of the round joint, and the silkscreen and solder mask faces of each side share one plane and one surface model.
 - `pcb step export` without `--include-pads`, `--include-tracks` or `--include-zones` makes the board body the board's full manufactured thickness, outer copper and solder mask included, where KiCad's body leaves both out. Silkscreen, solder mask and component models move out to the new surfaces. Exports with copper keep KiCad's layout.
 
 ### Fixed

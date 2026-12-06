@@ -371,7 +371,7 @@ impl Scene {
                 .map(|(tech, drawn)| {
                     let mut notes = Vec::new();
                     let faces = if tech.silk() {
-                        drawn.faces()
+                        drawn.silk_faces()
                     } else {
                         faces::mask_coverage(&solids, tech.front(), &drawn, &mut notes)
                     };

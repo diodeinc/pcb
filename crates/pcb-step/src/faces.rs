@@ -22,7 +22,8 @@ use crate::geom::{
 use crate::outline::{Edge, Frame, Loop, Solid, cut_profile, flatten, orient};
 use crate::outline_font::Fonts;
 use crate::rings::{
-    Circles, IndexedRing, Nested, cleaned, fit, nest, nested_of, raw_islands, rings_of,
+    Circles, IndexedRing, Nested, cleaned, fit, miter_joints, nest, nested_of, raw_islands,
+    rings_of,
 };
 
 /// One face of a tech layer.
@@ -44,6 +45,18 @@ impl Drawn {
             .par_iter()
             .map(|island| {
                 let (outer, holes) = fit(island, &self.circles);
+                Face { outer, holes }
+            })
+            .collect()
+    }
+
+    /// The faces of a silkscreen, with every joint too shallow to tell
+    /// from a corner drawn as one.
+    pub(crate) fn silk_faces(&self) -> Vec<Face> {
+        self.faces()
+            .into_par_iter()
+            .map(|face| {
+                let (outer, holes) = miter_joints(&face.outer, &face.holes);
                 Face { outer, holes }
             })
             .collect()
