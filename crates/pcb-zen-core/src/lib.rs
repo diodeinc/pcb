@@ -2,7 +2,6 @@
 #[macro_use(eprintln)]
 extern crate anstream;
 
-#[cfg(feature = "native")]
 use std::{collections::HashMap, sync::RwLock};
 use std::{
     path::{Path, PathBuf},
@@ -290,13 +289,11 @@ pub enum SymbolKind {
 }
 
 /// Default implementation of FileProvider that uses the actual file system with caching
-#[cfg(feature = "native")]
 #[derive(Clone)]
 pub struct DefaultFileProvider {
     canonicalize_cache: Arc<RwLock<HashMap<PathBuf, Result<PathBuf, FileProviderError>>>>,
 }
 
-#[cfg(feature = "native")]
 impl DefaultFileProvider {
     pub fn new() -> Self {
         Self {
@@ -305,14 +302,12 @@ impl DefaultFileProvider {
     }
 }
 
-#[cfg(feature = "native")]
 impl Default for DefaultFileProvider {
     fn default() -> Self {
         Self::new()
     }
 }
 
-#[cfg(feature = "native")]
 impl std::fmt::Debug for DefaultFileProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let cache_size = self.canonicalize_cache.read().unwrap().len();
@@ -322,7 +317,6 @@ impl std::fmt::Debug for DefaultFileProvider {
     }
 }
 
-#[cfg(feature = "native")]
 impl FileProvider for DefaultFileProvider {
     fn read_file(&self, path: &std::path::Path) -> Result<String, FileProviderError> {
         std::fs::read_to_string(path).map_err(|e| match e.kind() {

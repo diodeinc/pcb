@@ -234,19 +234,13 @@ fn build_glob_set(patterns: &[String]) -> Result<GlobSet, globset::Error> {
 
 /// Run `f` with parallel iterators on a small reader thread pool (avoids kernel contention).
 pub fn with_readers<R: Send>(f: impl FnOnce() -> R + Send) -> R {
-    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
-    {
-        match rayon::ThreadPoolBuilder::new().num_threads(4).build() {
-            Ok(readers) => readers.install(f),
-            Err(_) => f(),
-        }
+    match rayon::ThreadPoolBuilder::new().num_threads(4).build() {
+        Ok(readers) => readers.install(f),
+        Err(_) => f(),
     }
-    #[cfg(not(all(feature = "native", not(target_arch = "wasm32"))))]
-    f()
 }
 
 fn par_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync + Send) -> Vec<R> {
-    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
     if items.len() >= 128 {
         use rayon::prelude::*;
         return items.par_iter().map(f).collect();

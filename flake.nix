@@ -169,7 +169,6 @@
                 "rustfmt"
                 "clippy"
               ];
-              targets = [ "wasm32-unknown-unknown" ];
             }
           );
         in
@@ -183,8 +182,6 @@
                 pkgs.uv
                 pkgs.ruff
                 pkgs.ty
-                pkgs.nodejs_24
-                pkgs.wasm-pack
                 pkgs.zstd
                 pkgs.hyperfine
               ]

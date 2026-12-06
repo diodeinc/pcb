@@ -695,15 +695,12 @@ fn pieces(components: Vec<TwoSidedResidualComponent>, minimum_mm: f64) -> Vec<Th
             candidate: c.region,
         })
     };
-    #[cfg(not(target_family = "wasm"))]
     let mut pieces: Vec<_> = if components.len() >= 16 {
         use rayon::prelude::*;
         components.into_par_iter().filter_map(measure).collect()
     } else {
         components.into_iter().filter_map(measure).collect()
     };
-    #[cfg(target_family = "wasm")]
-    let mut pieces: Vec<_> = components.into_iter().filter_map(measure).collect();
     pieces.sort_by(|a, b| b.area_mm2.total_cmp(&a.area_mm2));
     pieces
 }

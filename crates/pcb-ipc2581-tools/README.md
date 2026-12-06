@@ -141,13 +141,13 @@ in the drill table.
 The command supports up to 32 assembly panels and fails without writing an
 output when it cannot find a layout.
 
-## In-memory library and WebAssembly
+## In-memory library
 
-Disable the default `cli` feature for `wasm32-unknown-unknown`. This excludes
-terminal output, network availability lookups, native Zstandard, and file
-command wrappers; native CLI behavior remains enabled by default.
+Disable the default `cli` feature (`--no-default-features`) to exclude terminal
+output, network availability lookups, native Zstandard, and file command
+wrappers; native CLI behavior remains enabled by default.
 
-Import/export and DFM use the same implementations in both environments.
+Import/export and DFM use the same implementations in both configurations.
 `manufacturing::build_manufacturing_package` reuses an imported design; the
 resulting package exposes individual files and `to_zip()` for an in-memory
 archive. `geometry::render::layer_artwork` returns a `LayerView` containing
@@ -155,10 +155,4 @@ artwork for the shared SVG/PNG renderers.
 
 `assembly::build_report` builds the assembly report from the same imported design.
 
-For browser and Node.js bindings, see [`pcb-ipc-wasm`](../pcb-ipc-wasm/README.md).
-
-```bash
-cargo check -p pcb-ipc2581-tools --no-default-features --target wasm32-unknown-unknown
-```
-
-Run native tests with `cargo test -p pcb-ipc2581-tools`.
+Run tests with `cargo test -p pcb-ipc2581-tools`.

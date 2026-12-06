@@ -158,7 +158,6 @@ steps:
       - .cargo/**
       - rust-toolchain{,.toml}
       - .config/nextest.toml
-      - bin/build-wasm-bundle.sh
       - flake.{nix,lock}
       - .buildkite/**
     timeout_in_minutes: 20
@@ -179,10 +178,7 @@ steps:
       cargo nextest run --locked --workspace --profile ci
       cargo test --locked --workspace --doc
 
-      # Check WASM compatibility without optimizing or packaging a published product.
-      RUST_LOG=warn bin/build-wasm-bundle.sh zen --dev --no-opt --no-pack
-
-      # Reuse nextest's native binaries for CLI smoke and a publish -> WASM round trip.
+      # Reuse nextest's native binaries for CLI smoke and KiCad E2E checks.
       bash .buildkite/test-cli.sh
 
       # Keep the library-only build contract without rerunning the same tests.

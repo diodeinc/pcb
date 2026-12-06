@@ -15,21 +15,15 @@ pcb-sexpr = { workspace = true }
 
 [dependencies]
 anyhow = { workspace = true }
-boostvoronoi = { workspace = true }
-i_overlay = { workspace = true }
-i_triangle = { workspace = true }
-ipc2581 = { workspace = true }
-libm = { workspace = true }
-rayon = { workspace = true }
-rustc-hash = { workspace = true }
-tiny-skia = { workspace = true }
-
-[target.'cfg(not(target_family = "wasm"))'.dependencies]
 base64 = { workspace = true }
+boostvoronoi = { workspace = true }
 crossterm = { workspace = true }
 flate2 = { workspace = true }
 i_overlay = { workspace = true, features = ["allow_multithreading"] }
+i_triangle = { workspace = true }
+ipc2581 = { workspace = true }
+libm = { workspace = true }
 pdf-writer = { workspace = true }
-
-[target.'cfg(target_arch = "wasm32")'.dependencies]
-getrandom = { workspace = true }
+rayon = { workspace = true }
+rustc-hash = { workspace = true }
+tiny-skia = { workspace = true }

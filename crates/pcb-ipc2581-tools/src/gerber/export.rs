@@ -29,7 +29,6 @@ use pcb_ir::dialects::ipc::{Design, Document, LayerId};
 use pcb_ir::dialects::{LayerRole, Side as IrSide};
 use pcb_ir::geom::path::ContourBuf;
 use pcb_ir::geom::{BBox, Paint, Polarity, Span, StrokeStyle};
-#[cfg(not(target_family = "wasm"))]
 use rayon::prelude::*;
 
 /// The standard-primitive dictionary by entry id, built once per export:
@@ -148,11 +147,9 @@ pub fn build_gerber_x2_files(
             warnings,
         }))
     };
-    #[cfg(not(target_family = "wasm"))]
-    let exported = plans.par_iter().map(export);
-    #[cfg(target_family = "wasm")]
-    let exported = plans.iter().map(export);
-    let mut files = exported
+    let mut files = plans
+        .par_iter()
+        .map(export)
         .collect::<Result<Vec<_>>>()?
         .into_iter()
         .flatten()

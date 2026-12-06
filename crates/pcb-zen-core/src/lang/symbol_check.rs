@@ -22,13 +22,8 @@ use super::module::{ModulePath, ModuleValue};
 use super::symbol::{SymbolValue, loaded_symbol_library};
 
 fn par_into_map<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> R + Sync + Send) -> Vec<R> {
-    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
-    {
-        use rayon::prelude::*;
-        items.into_par_iter().map(f).collect()
-    }
-    #[cfg(not(all(feature = "native", not(target_arch = "wasm32"))))]
-    items.into_iter().map(f).collect()
+    use rayon::prelude::*;
+    items.into_par_iter().map(f).collect()
 }
 
 struct Library {
@@ -168,7 +163,6 @@ pub(crate) fn check_symbols<'v>(
             return (path, Vec::new(), Some(library));
         }
         let faults = unloadable_with(&library.library, |names| {
-            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
             if names.len() > 4 {
                 use rayon::prelude::*;
                 return names
@@ -202,15 +196,9 @@ pub(crate) fn check_symbols<'v>(
         (fp_path, numbers)
     };
 
-    #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
     let (lib_results, fp_results) = rayon::join(
         || par_into_map(unique_libs, check_lib),
         || par_into_map(unique_footprints, parse_fp),
-    );
-    #[cfg(not(all(feature = "native", not(target_arch = "wasm32"))))]
-    let (lib_results, fp_results) = (
-        par_into_map(unique_libs, check_lib),
-        par_into_map(unique_footprints, parse_fp),
     );
 
     let mut diagnostics = Vec::new();

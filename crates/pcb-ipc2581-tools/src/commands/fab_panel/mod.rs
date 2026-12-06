@@ -367,7 +367,6 @@ fn per_source<T: Send, R: Send>(
     items: Vec<T>,
     work: impl Fn(usize, T) -> Result<R> + Sync,
 ) -> Result<Vec<R>> {
-    #[cfg(not(target_family = "wasm"))]
     let results = std::thread::scope(|scope| {
         let work = &work;
         let handles = items
@@ -380,12 +379,6 @@ fn per_source<T: Send, R: Send>(
             .map(|handle| handle.join().expect("assembly panel preparation panicked"))
             .collect::<Vec<_>>()
     });
-    #[cfg(target_family = "wasm")]
-    let results = items
-        .into_iter()
-        .enumerate()
-        .map(|(index, item)| work(index, item))
-        .collect::<Vec<_>>();
     results.into_iter().collect()
 }
 

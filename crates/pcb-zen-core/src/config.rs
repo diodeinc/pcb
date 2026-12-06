@@ -731,7 +731,7 @@ load("@stdlib/foo.zen", "Bar")
     }
 
     #[test]
-    #[cfg(all(unix, feature = "native"))]
+    #[cfg(unix)]
     fn find_workspace_root_keeps_pcb_links_in_their_workspace() -> Result<()> {
         use std::os::unix::fs::symlink;
 

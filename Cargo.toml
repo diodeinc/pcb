@@ -100,16 +100,11 @@ assert_cmd = "2.2"
 assert_fs = "1.1"
 base64 = "0.23.1"
 bumpalo = "3.20"
-console_error_panic_hook = "0.1"
-console_log = "1.1.0"
 crossterm = "0.29"
 ctrlc = { version = "3.5", features = ["termination"] }
 
 derivative = "2.2"
 fixedbitset = "0.5"
-# Enable the JS backend for boostvoronoi -> cpp_map -> rand 0.9, which uses
-# getrandom 0.3. Moving this to 0.4 would leave that WASM dependency unconfigured.
-getrandom = { version = "0.3.4", features = ["wasm_js"] }
 globset = "0.4.20"
 lsp-server = "0.10.0"
 lsp-types = "0.97.0"
@@ -126,8 +121,6 @@ reqwest = { version = "0.13", default-features = false, features = ["blocking", 
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum"] }
 ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 rand = "0.10"
-js-sys = "0.3"
-serde-wasm-bindgen = "0.6"
 serde-value = "0.7"
 self-replace = "1.5"
 serial_test = "4.0"
@@ -140,8 +133,7 @@ ttf-parser = "0.25"
 subsetter = { version = "0.2", default-features = false }
 pdf-writer = "0.15"
 flate2 = "1"
-# Pure Rust and free of unsafe code. Its SIMD feature is off: it adds a dependency with
-# unsafe code and gains nothing on wasm32.
+# Pure Rust and free of unsafe code (used by pcb-sexpr, which downstream builds for wasm32).
 zrip = { version = "0.8.17", default-features = false, features = ["std"] }
 terminal_size = "0.4.4"
 uppsala = "0.12"
@@ -152,7 +144,6 @@ syntect = { version = "5", default-features = false, features = ["default-syntax
 textwrap = { version = "0.16", default-features = false, features = ["std"] }
 unicode-width = "0.2.2"
 urlencoding = "2.1"
-wasm-bindgen = "0.2.129"
 # ZIP 9 fixes unsafe extraction; Ruff 0.17.4 uses ZIP 9 for its virtual filesystem too,
 # so cargo unifies on one ZIP version. The default compression level uses flate2;
 # Zopfli's high levels are unused.

@@ -27,10 +27,7 @@
 //!
 //! All geometry is canonically in millimeters.
 //!
-//! All dialects, imports, geometry passes, and SVG/PNG renderers support
-//! `wasm32-unknown-unknown`. Copper balancing runs sequentially on WebAssembly;
-//! native builds retain parallel per-layer solves. Terminal renderers are
-//! available only on native targets. Rasterization requires no system fonts.
+//! Rasterization requires no system fonts.
 
 pub mod dialects;
 pub mod geom;

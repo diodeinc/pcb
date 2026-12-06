@@ -39,7 +39,7 @@ datamatrix = { workspace = true }
 ipc2581 = { workspace = true }
 gerberx2 = { workspace = true }
 hex = { workspace = true }
-jiff = { workspace = true, features = ["js"] }
+jiff = { workspace = true }
 log = { workspace = true }
 memchr = { workspace = true }
 minijinja = { workspace = true }
@@ -60,10 +60,8 @@ ttf-parser = { workspace = true, optional = true }
 uuid = { workspace = true, features = ["serde"], optional = true }
 zstd = { workspace = true, optional = true }
 pcb-ui = { workspace = true, optional = true }
-zip = { workspace = true }
-
-[target.'cfg(not(target_family = "wasm"))'.dependencies]
 rayon = { workspace = true }
+zip = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

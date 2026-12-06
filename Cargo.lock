@@ -819,26 +819,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "console_error_panic_hook"
-version = "0.1.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a06aeb73f470f66dcdbf7223caeebb85984942f22f1adb2a088cf9668146bbbc"
-dependencies = [
- "cfg-if",
- "wasm-bindgen",
-]
-
-[[package]]
-name = "console_log"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86919cef3e37b9356ccf54d4421208c17ecfda01beae61393e7ffd72916c0ef1"
-dependencies = [
- "log",
- "web-sys",
-]
-
-[[package]]
 name = "const-oid"
 version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1747,11 +1727,9 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "899def5c37c4fd7b2664648c28120ecec138e4d395b459e5ca34f9cce2dd77fd"
 dependencies = [
  "cfg-if",
- "js-sys",
  "libc",
  "r-efi 5.3.0",
  "wasip2",
- "wasm-bindgen",
 ]
 
 [[package]]
@@ -2537,12 +2515,10 @@ checksum = "fcefdcefac59ac8f8401852e3427d55610481fc41e6625c39bac62d2d771623a"
 dependencies = [
  "jiff-core 0.1.4",
  "jiff-static 0.2.41",
- "js-sys",
  "log",
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
- "wasm-bindgen",
 ]
 
 [[package]]
@@ -3687,26 +3663,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pcb-ipc-wasm"
-version = "0.4.110"
-dependencies = [
- "anyhow",
- "chrono",
- "console_error_panic_hook",
- "console_log",
- "ipc2581",
- "log",
- "pcb-ipc2581-tools",
- "pcb-ir",
- "serde",
- "serde-value",
- "serde-wasm-bindgen",
- "serde_json",
- "wasm-bindgen",
- "zrip",
-]
-
-[[package]]
 name = "pcb-ipc2581-tools"
 version = "0.4.110"
 dependencies = [
@@ -3757,7 +3713,6 @@ dependencies = [
  "boostvoronoi",
  "crossterm",
  "flate2",
- "getrandom 0.3.4",
  "i_overlay",
  "i_triangle",
  "ipc2581",
@@ -4058,28 +4013,6 @@ dependencies = [
  "toml",
  "tracing",
  "url",
-]
-
-[[package]]
-name = "pcb-zen-wasm"
-version = "0.4.110"
-dependencies = [
- "console_error_panic_hook",
- "console_log",
- "getrandom 0.4.3",
- "js-sys",
- "log",
- "pcb-sch",
- "pcb-zen-core",
- "semver",
- "serde",
- "serde_json",
- "starlark",
- "tar",
- "wasm-bindgen",
- "zip",
- "zrip",
- "zstd",
 ]
 
 [[package]]
@@ -5442,17 +5375,6 @@ checksum = "f3a1a3341211875ef120e117ea7fd5228530ae7e7036a779fdc9117be6b3282c"
 dependencies = [
  "ordered-float 2.10.1",
  "serde",
-]
-
-[[package]]
-name = "serde-wasm-bindgen"
-version = "0.6.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8302e169f0eddcc139c70f139d19d6467353af16f9fce27e8c30158036a1e16b"
-dependencies = [
- "js-sys",
- "serde",
- "wasm-bindgen",
 ]
 
 [[package]]
