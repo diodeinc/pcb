@@ -539,7 +539,7 @@ pub fn execute(args: BuildArgs) -> Result<()> {
                 .unwrap_or(zen_path)
                 .display()
                 .to_string();
-            let entries = diagnostics
+            let entries: Vec<_> = diagnostics
                 .iter()
                 .map(|d| {
                     let mut report = pcb_zen_core::DiagnosticReport::from_diagnostic(d);
