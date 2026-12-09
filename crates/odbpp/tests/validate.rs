@@ -317,6 +317,52 @@ fn each_violation_reports_its_rule() {
             )],
             (Warning, "info-product-model-name"),
         ),
+        (
+            "hole outside its island",
+            &[(
+                top,
+                Some((
+                    "OB 2 7 H\nOS 3 7\nOS 3 8\nOS 2 8\nOS 2 7",
+                    "OB 12 7 H\nOS 13 7\nOS 13 8\nOS 12 8\nOS 12 7",
+                )),
+            )],
+            (Error, "surface-hole-outside"),
+        ),
+        (
+            "two subnets claim one toeprint",
+            &[(
+                "steps/pcb/eda/data",
+                Some(("FID C 0 1\n", "FID C 0 1\nSNT TOP T 0 0\n")),
+            )],
+            (Error, "subnet-toeprint-ref"),
+        ),
+        (
+            "last package without outline",
+            &[(
+                "steps/pcb/eda/data",
+                Some(("CR 3 0 0.3\n", "CR 3 0 0.3\nPKG C0402 1 -1 -1 1 1\n")),
+            )],
+            (Error, "pkg-outline"),
+        ),
+        (
+            "netlist without header",
+            &[(
+                "steps/pcb/netlists/cadnet/netlist",
+                Some((
+                    "H optimize N staggered N\n$0 n1\n$1 n2\n0 0.002 2 2 T e e\n1 0.002 8 2 T e e\n",
+                    "",
+                )),
+            )],
+            (Error, "netlist-header"),
+        ),
+        (
+            "netlist point with a non-numeric height",
+            &[(
+                "steps/pcb/netlists/cadnet/netlist",
+                Some(("0 0.002 2 2 T e e", "0 0.002 2 2 T 1 x e e")),
+            )],
+            (Error, "netlist-point"),
+        ),
     ];
     for (name, edits, expected) in cases {
         let found = codes(edits);
@@ -329,4 +375,12 @@ fn each_violation_reports_its_rule() {
             "{name}: expected only {expected:?}, found {found:?}"
         );
     }
+}
+
+#[test]
+fn non_ascii_sibling_of_a_root_is_ignored() {
+    // "aéé" is longer than the root "job/" but byte 4 falls inside an "é".
+    let files = [("job/matrix/matrix", ""), ("aéé", "")];
+    let jobs = Job::from_files("fixture", files.map(|(p, t)| (p.to_string(), t.into())));
+    assert_eq!(jobs.len(), 1);
 }

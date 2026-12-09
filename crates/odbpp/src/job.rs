@@ -125,7 +125,10 @@ impl Job {
             .collect();
         for (path, data) in entries {
             let Some(index) = roots.iter().position(|root| {
-                path.len() > root.len() && path[..root.len()].eq_ignore_ascii_case(root)
+                path.len() > root.len()
+                    && path
+                        .get(..root.len())
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(root))
             }) else {
                 continue;
             };
@@ -239,7 +242,7 @@ fn read_dir_tree(root: &Path) -> Result<Vec<(String, Vec<u8>)>> {
 }
 
 fn read_archive(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
-    if bytes.starts_with(b"PK") {
+    if bytes.starts_with(b"PK\x03\x04") || bytes.starts_with(b"PK\x05\x06") {
         let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))?;
         let mut out = Vec::new();
         for index in 0..archive.len() {

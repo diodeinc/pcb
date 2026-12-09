@@ -395,6 +395,26 @@ impl Reader<'_> {
                     .into(),
             );
         }
+        let mut island = (first, None);
+        for polygon in &surface.polygons[1..] {
+            if !polygon.hole {
+                island = (polygon, None);
+            } else if !island.0.hole
+                && !crate::contour::hole_inside(
+                    island
+                        .1
+                        .get_or_insert_with(|| crate::contour::ring(island.0, self.mm)),
+                    polygon,
+                )
+            {
+                cx.error(
+                    "surface-hole-outside",
+                    path,
+                    Some(polygon.line),
+                    format!("hole is not inside the island at line {}", island.0.line),
+                );
+            }
+        }
         let islands = surface.polygons.iter().filter(|p| !p.hole).count();
         let holes = surface.polygons.len() - islands;
         self.surfaces.push((surface.line, islands, holes));

@@ -111,7 +111,7 @@ pub(crate) fn check(polygon: &Polygon, mm: f64) -> Vec<Problem> {
 
     let scale = bbox_size(polygon);
     // A self-intersecting polygon has no meaningful orientation.
-    if let Some(at) = self_intersection(&flatten(polygon), scale) {
+    if let Some(at) = self_intersection(&flatten(polygon, 0.001 / mm), scale) {
         problems.push(Problem::SelfIntersection(at));
         return problems;
     }
@@ -123,6 +123,29 @@ pub(crate) fn check(polygon: &Polygon, mm: f64) -> Vec<Problem> {
         problems.push(Problem::WrongOrientation);
     }
     problems
+}
+
+/// The island's outline as points, for [`hole_inside`].
+pub(crate) fn ring(island: &Polygon, mm: f64) -> Vec<P> {
+    flatten(island, 0.001 / mm)
+}
+
+/// Whether `hole` lies inside the island `ring`: one of its first vertices
+/// is strictly inside. Testing a few vertices tolerates holes that touch the
+/// boundary.
+pub(crate) fn hole_inside(ring: &[P], hole: &Polygon) -> bool {
+    let mut points = vec![hole.start];
+    points.extend(hole.edges.iter().take(7).map(|e| e.to()));
+    points.iter().any(|&p| {
+        let mut inside = false;
+        for (i, &a) in ring.iter().enumerate() {
+            let b = ring[(i + 1) % ring.len()];
+            if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x) {
+                inside = !inside;
+            }
+        }
+        inside
+    })
 }
 
 fn is_arc_problem(problem: &Problem) -> bool {
@@ -177,7 +200,7 @@ fn bbox_size(polygon: &Polygon) -> f64 {
 
 /// Vertices of the polygon with arcs replaced by chords, without repeated
 /// consecutive points, and without the closing point.
-fn flatten(polygon: &Polygon) -> Vec<P> {
+fn flatten(polygon: &Polygon, tolerance: f64) -> Vec<P> {
     let mut points = vec![polygon.start];
     let mut from = polygon.start;
     for edge in &polygon.edges {
@@ -187,7 +210,10 @@ fn flatten(polygon: &Polygon) -> Vec<P> {
                 let theta = sweep(from, to, center, cw);
                 let r = from.sub(center).len();
                 let a0 = (from.y - center.y).atan2(from.x - center.x);
-                let steps = ((theta.abs() / (PI / 16.0)).ceil() as usize).clamp(1, 64);
+                // Chords stay within `tolerance` of the arc, so an edge that
+                // clears the arc by more never crosses its chords.
+                let step = 2.0 * (1.0 - (tolerance / r).min(1.0)).acos();
+                let steps = ((theta.abs() / step.max(1e-6)).ceil() as usize).clamp(1, 1024);
                 for step in 1..steps {
                     let a = a0 + theta * step as f64 / steps as f64;
                     points.push(P {

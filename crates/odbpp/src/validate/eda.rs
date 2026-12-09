@@ -509,6 +509,19 @@ fn read_eda(
             }
         }
     }
+    if let Some(pkg_line) = awaiting_outline {
+        let message =
+            format!("package at line {pkg_line} must be followed at once by an outline record");
+        cx.error("pkg-outline", path, Some(pkg_line), message);
+    }
+    if let Some(pin_line) = pin_without_outline {
+        cx.warn(
+            "pin-outline",
+            path,
+            Some(pin_line),
+            "pin has no outline record".into(),
+        );
+    }
     if let Some((start, _)) = contour {
         cx.error(
             "record-order",
@@ -571,23 +584,39 @@ fn cross_check(
             }
         }
     }
-    for net in nets {
-        for subnet in &net.subnets {
+    for (net_index, net) in nets.iter().enumerate() {
+        for (subnet_index, subnet) in net.subnets.iter().enumerate() {
             let Some((side, comp, toep)) = subnet.toeprint else {
                 continue;
             };
             let toeprints = components
                 .get(&side)
                 .and_then(|c| c.list.get(comp))
-                .map(|c| c.toeprints.len());
+                .map(|c| &c.toeprints);
             let problem = match toeprints {
                 None => Some(format!("{} has no component {comp}", side.layer())),
-                Some(count) if toep >= count => Some(format!(
-                    "component {comp} on {} has {count} toeprints, not {}",
+                Some(list) if toep >= list.len() => Some(format!(
+                    "component {comp} on {} has {} toeprints, not {}",
                     side.layer(),
+                    list.len(),
                     toep + 1
                 )),
-                Some(_) => None,
+                // A toeprint whose own reference is a valid round trip to
+                // another subnet means two subnets claim it.
+                Some(list) => match (list[toep].net, list[toep].subnet) {
+                    (Some(n), Some(s))
+                        if (n, s) != (net_index, subnet_index)
+                            && nets.get(n).and_then(|n| n.subnets.get(s)).is_some_and(
+                                |other| other.toeprint == Some((side, comp, toep)),
+                            ) =>
+                    {
+                        Some(format!(
+                            "toeprint {toep} of component {comp} on {} belongs to net {n} subnet {s}",
+                            side.layer()
+                        ))
+                    }
+                    _ => None,
+                },
             };
             if let Some(problem) = problem {
                 cx.error("subnet-toeprint-ref", eda_path, Some(subnet.line), problem);
@@ -656,6 +685,14 @@ fn check_netlist(cx: &mut Cx, path: &str, text: &str) {
             first_bad_point.get_or_insert((n, problem));
         }
     }
+    if !header_seen {
+        cx.error(
+            "netlist-header",
+            path,
+            None,
+            "the first netlist line must be `H optimize <y|n> [staggered <y|n>]`".into(),
+        );
+    }
     if let Some((line, problem)) = first_bad_point {
         let more = if bad_points > 1 {
             format!(" ({} more points)", bad_points - 1)
@@ -704,7 +741,14 @@ fn netlist_point(f: &[&str], serials: &HashSet<usize>) -> Option<String> {
         return Some(format!("side must be T, D, B or I, not `{side}`"));
     }
     // Width and height follow only when both are numbers.
-    let at = if text::number(f[5]).is_some() { 7 } else { 5 };
+    let at = if text::number(f[5]).is_some() {
+        if text::number(f[6]).is_none() {
+            return Some("height must follow width as a number".into());
+        }
+        7
+    } else {
+        5
+    };
     match (f.get(at), f.get(at + 1)) {
         (Some(&("e" | "m")), Some(&("e" | "c" | "p" | "s"))) => None,
         _ => Some("end point must be e|m and exposure e|c|p|s".into()),
