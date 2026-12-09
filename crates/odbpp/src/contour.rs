@@ -2,7 +2,7 @@
 //! (ODB++Design 8.1, "Surfaces" and "Self-Intersecting Polygons").
 
 use std::collections::HashMap;
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::TAU;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct P {

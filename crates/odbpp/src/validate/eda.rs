@@ -31,12 +31,14 @@ pub(crate) struct Components {
 
 struct Component {
     line: usize,
+    name: String,
     package: Option<usize>,
     toeprints: Vec<Toeprint>,
 }
 
 struct Toeprint {
     line: usize,
+    pin: Option<usize>,
     net: Option<usize>,
     subnet: Option<usize>,
 }
@@ -67,7 +69,7 @@ pub(crate) fn read_components(cx: &mut Cx, path: &str, text: &str) -> Components
         let f = &record.fields;
         match f.first().copied() {
             Some("CMP") => {
-                if f.len() < 7 {
+                if f.len() < 8 {
                     let message = format!("CMP record needs 8 fields, has {}", f.len());
                     cx.error("record-fields", path, Some(n), message);
                     continue;
@@ -94,6 +96,7 @@ pub(crate) fn read_components(cx: &mut Cx, path: &str, text: &str) -> Components
                 attributes.check(cx, path, n, &record.attributes);
                 list.push(Component {
                     line: n,
+                    name: f[6].to_string(),
                     package,
                     toeprints: Vec::new(),
                 });
@@ -113,11 +116,17 @@ pub(crate) fn read_components(cx: &mut Cx, path: &str, text: &str) -> Components
                     cx.error("record-fields", path, Some(n), message);
                     continue;
                 }
+                let pin = text::index(f[1]);
+                if pin.is_none() {
+                    let message = format!("TOP pin number `{}` is not an index", f[1]);
+                    cx.error("record-fields", path, Some(n), message);
+                }
                 // SNT TOP records refer to a toeprint by its position in the
                 // component, not by its pin index, which writers may order
                 // freely (Valor writes pin 1 before pin 0).
                 component.toeprints.push(Toeprint {
                     line: n,
+                    pin,
                     net: text::index(f[6]),
                     subnet: text::index(f[7]),
                 });
@@ -139,8 +148,23 @@ pub(crate) fn read_components(cx: &mut Cx, path: &str, text: &str) -> Components
                     );
                 }
             }
-            Some("PRP") => property(cx, path, n, t),
-            Some(kind) if BOM_RECORDS.contains(&kind) => {}
+            Some("PRP") => {
+                if list.is_empty() {
+                    cx.error(
+                        "record-order",
+                        path,
+                        Some(n),
+                        "PRP record before any CMP record".into(),
+                    );
+                }
+                property(cx, path, n, t);
+            }
+            Some(kind) if BOM_RECORDS.contains(&kind) => {
+                if list.is_empty() {
+                    let message = format!("{kind} record before any CMP record");
+                    cx.error("record-order", path, Some(n), message);
+                }
+            }
             Some(kind) => {
                 let message = format!("`{kind}` is not a components record");
                 cx.error("record-unknown", path, Some(n), message);
@@ -182,6 +206,7 @@ struct Subnet {
 enum Owner {
     None,
     Net,
+    Subnet,
     Group,
     Package,
 }
@@ -192,13 +217,14 @@ pub(crate) fn check_step(
     layers: &[Layer],
     counts: &HashMap<String, usize>,
     components: &HashMap<Side, Components>,
+    matrix_layer_ids: &HashSet<u32>,
+    step_layer_ids: &HashSet<u32>,
 ) {
     let eda_path = format!("{base}/eda/data");
     let eda = match cx.job.file(&eda_path) {
         Some(file) => {
-            let path = file.path.clone();
-            let text = cx.text(file).into_owned();
-            Some(read_eda(cx, &path, &text, layers, counts))
+            let text = cx.text(file);
+            Some(read_eda(cx, &file.path, &text, layers, counts))
         }
         None => {
             if components.values().any(|c| !c.list.is_empty()) {
@@ -213,15 +239,19 @@ pub(crate) fn check_step(
         }
     };
     if let Some((packages, nets)) = &eda {
-        cross_check(cx, *packages, nets, components, &eda_path);
+        cross_check(cx, packages, nets, components, &eda_path);
     }
     for kind in ["cadnet", "refnet"] {
         if let Some(file) = cx.job.file(&format!("{base}/netlists/{kind}/netlist")) {
-            let path = file.path.clone();
-            let text = cx.text(file).into_owned();
-            check_netlist(cx, &path, &text);
+            let text = cx.text(file);
+            check_netlist(cx, &file.path, &text, step_layer_ids);
         }
     }
+    if let Some(file) = cx.job.file(&format!("{base}/zones")) {
+        let text = cx.text(file);
+        check_zones(cx, &file.path, &text, matrix_layer_ids);
+    }
+    check_boms(cx, base);
 }
 
 fn read_eda(
@@ -230,36 +260,31 @@ fn read_eda(
     text: &str,
     layers: &[Layer],
     counts: &HashMap<String, usize>,
-) -> (usize, Vec<Net>) {
+) -> (Vec<usize>, Vec<Net>) {
     let units = cx.units(path, text);
     let mut attributes = AttributeTable::default();
-    let mut lyr: Vec<String> = Vec::new();
+    let mut lyr: Vec<(String, Option<usize>)> = Vec::new();
     let mut nets: Vec<Net> = Vec::new();
-    let mut packages = 0usize;
+    let mut packages: Vec<usize> = Vec::new();
     let mut owner = Owner::None;
     let mut awaiting_outline: Option<usize> = None;
     let mut pin_without_outline: Option<usize> = None;
-    let mut contour: Option<(usize, Option<Polygon>)> = None;
+    let mut contour: Option<(usize, Option<Polygon>, Vec<Polygon>)> = None;
 
     for line in text::lines(text) {
         let (n, t) = (line.number, line.text);
-        if let Some((start, open)) = contour.as_mut() {
+        if let Some((start, open, polygons)) = contour.as_mut() {
             let f: Vec<&str> = t.split_whitespace().collect();
             match f.first().copied() {
                 Some("CE") => {
-                    if open.is_some() {
-                        cx.error(
-                            "polygon-not-closed",
-                            path,
-                            Some(n),
-                            "CE ends the contour inside a polygon".into(),
-                        );
-                    }
-                    contour = None;
+                    let c = contour.take().expect("inside contour");
+                    finish_contour(cx, path, n, c, "contour", "CE");
                     continue;
                 }
                 Some("OB" | "OS" | "OC" | "OE") => {
-                    polygon_record(cx, path, n, &f, open, units.mm());
+                    if let Some(polygon) = polygon_record(cx, path, n, &f, open, units.mm()) {
+                        polygons.push(polygon);
+                    }
                     continue;
                 }
                 _ => {
@@ -291,11 +316,11 @@ fn read_eda(
         if matches!(kind, "PIN" | "PKG" | "NET" | "FGR")
             && let Some(pin_line) = pin_without_outline.take()
         {
-            cx.warn(
+            cx.error(
                 "pin-outline",
                 path,
                 Some(pin_line),
-                "pin has no outline record".into(),
+                "pin must be followed by at least one outline record".into(),
             );
         }
         match kind {
@@ -307,18 +332,19 @@ fn read_eda(
                         let message = format!("LYR names `{name}`, which is not a matrix layer");
                         cx.error("eda-layer", path, Some(n), message);
                     }
-                    lyr.push(lower);
+                    let count = counts.get(&lower).copied();
+                    lyr.push((lower, count));
                 }
             }
             "PRP" => property(cx, path, n, t),
             "NET" => {
-                if f.len() < 2 {
-                    cx.error(
-                        "record-fields",
-                        path,
-                        Some(n),
-                        "NET record has no net name".into(),
-                    );
+                if f.len() != 2 {
+                    let message = if f.len() < 2 {
+                        "NET record has no net name".into()
+                    } else {
+                        "NET name may not contain spaces".into()
+                    };
+                    cx.error("record-fields", path, Some(n), message);
                 }
                 if let Some(id) = record.id {
                     cx.id(path, n, id);
@@ -330,7 +356,10 @@ fn read_eda(
                 owner = Owner::Net;
             }
             "SNT" => {
-                let Some(net) = nets.last_mut().filter(|_| owner == Owner::Net) else {
+                let Some(net) = nets
+                    .last_mut()
+                    .filter(|_| matches!(owner, Owner::Net | Owner::Subnet))
+                else {
                     cx.error(
                         "record-order",
                         path,
@@ -387,9 +416,10 @@ fn read_eda(
                     }
                 };
                 net.subnets.push(Subnet { line: n, toeprint });
+                owner = Owner::Subnet;
             }
             "FID" => {
-                if !matches!(owner, Owner::Net | Owner::Group) {
+                if !matches!(owner, Owner::Subnet | Owner::Group) {
                     cx.error(
                         "record-order",
                         path,
@@ -412,23 +442,29 @@ fn read_eda(
                         let message = format!("layer index {} is not in the LYR record", f[2]);
                         cx.error("fid-ref", path, Some(n), message);
                     }
-                    (Some(layer), Some(feature)) => {
-                        if let Some(&count) = counts.get(layer)
-                            && feature >= count
-                        {
-                            let message = format!(
-                                "feature {feature} is past the {count} features of layer {layer}"
-                            );
-                            cx.error("fid-ref", path, Some(n), message);
-                        }
+                    (Some((layer, Some(count))), Some(feature)) if feature >= *count => {
+                        let message = format!(
+                            "feature {feature} is past the {count} features of layer {layer}"
+                        );
+                        cx.error("fid-ref", path, Some(n), message);
                     }
+                    (Some(_), Some(_)) => {}
                     (Some(_), None) => {
                         let message = format!("feature index `{}` is not an index", f[3]);
                         cx.error("fid-ref", path, Some(n), message);
                     }
                 }
             }
-            "FGR" => owner = Owner::Group,
+            "FGR" => {
+                if f.get(1).copied() != Some("TEXT") {
+                    let message = format!(
+                        "FGR type must be TEXT, not `{}`",
+                        f.get(1).copied().unwrap_or("")
+                    );
+                    cx.error("record-fields", path, Some(n), message);
+                }
+                owner = Owner::Group;
+            }
             "PKG" => {
                 if f.len() < 7 {
                     let message = format!("PKG record needs 7 fields, has {}", f.len());
@@ -453,7 +489,7 @@ fn read_eda(
                     cx.id(path, n, id);
                 }
                 attributes.check(cx, path, n, &record.attributes);
-                packages += 1;
+                packages.push(0);
                 owner = Owner::Package;
                 awaiting_outline = Some(n);
             }
@@ -465,6 +501,8 @@ fn read_eda(
                         Some(n),
                         "PIN record outside a PKG".into(),
                     );
+                } else if let Some(pins) = packages.last_mut() {
+                    *pins += 1;
                 }
                 let ok = f.len() >= 8
                     && matches!(f[2], "T" | "B" | "S")
@@ -481,6 +519,7 @@ fn read_eda(
                 } else {
                     cx.number(path, n, "coordinate", f[3]);
                     cx.number(path, n, "coordinate", f[4]);
+                    cx.number(path, n, "finished hole size", f[5]);
                 }
                 if let Some(id) = record.id {
                     cx.id(path, n, id);
@@ -488,6 +527,10 @@ fn read_eda(
                 pin_without_outline = Some(n);
             }
             "RC" | "CR" | "SQ" => {
+                if owner != Owner::Package {
+                    let message = format!("{kind} outline record outside a PKG or PIN");
+                    cx.error("record-order", path, Some(n), message);
+                }
                 let want = if kind == "RC" { 5 } else { 4 };
                 if f.len() < want {
                     let message = format!("{kind} record needs {want} fields, has {}", f.len());
@@ -500,7 +543,15 @@ fn read_eda(
                 pin_without_outline = None;
             }
             "CT" => {
-                contour = Some((n, None));
+                if owner != Owner::Package {
+                    cx.error(
+                        "record-order",
+                        path,
+                        Some(n),
+                        "CT outline record outside a PKG or PIN".into(),
+                    );
+                }
+                contour = Some((n, None, Vec::new()));
                 pin_without_outline = None;
             }
             _ => {
@@ -515,14 +566,14 @@ fn read_eda(
         cx.error("pkg-outline", path, Some(pkg_line), message);
     }
     if let Some(pin_line) = pin_without_outline {
-        cx.warn(
+        cx.error(
             "pin-outline",
             path,
             Some(pin_line),
-            "pin has no outline record".into(),
+            "pin must be followed by at least one outline record".into(),
         );
     }
-    if let Some((start, _)) = contour {
+    if let Some((start, _, _)) = contour {
         cx.error(
             "record-order",
             path,
@@ -535,26 +586,59 @@ fn read_eda(
 
 fn cross_check(
     cx: &mut Cx,
-    packages: usize,
+    packages: &[usize],
     nets: &[Net],
     components: &HashMap<Side, Components>,
     eda_path: &str,
 ) {
-    for (&side, file) in components {
-        for (comp_index, component) in file.list.iter().enumerate() {
-            if let Some(package) = component.package
-                && package >= packages
-            {
-                let message =
-                    format!("package {package} is past the {packages} PKG records in eda/data");
+    // Reference designators must be unique across both sides of the board.
+    if let (Some(top), Some(bot)) = (components.get(&Side::Top), components.get(&Side::Bottom)) {
+        let top_names: HashSet<&str> = top.list.iter().map(|c| c.name.as_str()).collect();
+        for comp in &bot.list {
+            if top_names.contains(comp.name.as_str()) {
+                let message = format!(
+                    "reference designator `{}` is also used on {}",
+                    comp.name,
+                    Side::Top.layer()
+                );
                 cx.error(
-                    "component-package-ref",
-                    &file.path,
-                    Some(component.line),
+                    "component-duplicate-name",
+                    &bot.path,
+                    Some(comp.line),
                     message,
                 );
             }
+        }
+    }
+    for (&side, file) in components {
+        for (comp_index, component) in file.list.iter().enumerate() {
+            let pkg_pins = match component.package {
+                Some(package) if package >= packages.len() => {
+                    let message = format!(
+                        "package {package} is past the {} PKG records in eda/data",
+                        packages.len()
+                    );
+                    cx.error(
+                        "component-package-ref",
+                        &file.path,
+                        Some(component.line),
+                        message,
+                    );
+                    None
+                }
+                Some(package) => Some(packages[package]),
+                None => None,
+            };
             for (toep_index, toeprint) in component.toeprints.iter().enumerate() {
+                if let (Some(pin), Some(pin_count)) = (toeprint.pin, pkg_pins)
+                    && pin >= pin_count
+                {
+                    let message = format!(
+                        "pin {pin} is past the {pin_count} PIN records of package {}",
+                        component.package.unwrap_or(0)
+                    );
+                    cx.error("toeprint-pin-ref", &file.path, Some(toeprint.line), message);
+                }
                 let (Some(net), Some(subnet)) = (toeprint.net, toeprint.subnet) else {
                     continue;
                 };
@@ -625,7 +709,7 @@ fn cross_check(
     }
 }
 
-fn check_netlist(cx: &mut Cx, path: &str, text: &str) {
+fn check_netlist(cx: &mut Cx, path: &str, text: &str, step_layer_ids: &HashSet<u32>) {
     cx.units(path, text);
     let mut header_seen = false;
     let mut nets = 0usize;
@@ -661,10 +745,20 @@ fn check_netlist(cx: &mut Cx, path: &str, text: &str) {
             }
         }
         if let Some(serial) = f[0].strip_prefix('$') {
-            if text::index(serial) != Some(nets) {
-                let message =
-                    format!("net serial `{serial}` should be {nets}; nets are numbered from 0");
-                cx.warn("netlist-net-serial", path, Some(n), message);
+            match text::index(serial) {
+                Some(idx) => {
+                    if idx != nets {
+                        let message = format!(
+                            "net serial `{serial}` should be {nets}; nets are numbered from 0"
+                        );
+                        cx.warn("netlist-net-serial", path, Some(n), message);
+                    }
+                    serials.insert(idx);
+                }
+                None => {
+                    let message = format!("net serial `{serial}` is not a non-negative integer");
+                    cx.error("netlist-net-serial", path, Some(n), message);
+                }
             }
             if f.len() != 2 {
                 cx.error(
@@ -674,13 +768,10 @@ fn check_netlist(cx: &mut Cx, path: &str, text: &str) {
                     "net names may not contain spaces".into(),
                 );
             }
-            if let Some(serial) = text::index(serial) {
-                serials.insert(serial);
-            }
             nets += 1;
             continue;
         }
-        if let Some(problem) = netlist_point(&f, &serials) {
+        if let Some(problem) = netlist_point(&f, &serials, step_layer_ids) {
             bad_points += 1;
             first_bad_point.get_or_insert((n, problem));
         }
@@ -710,7 +801,11 @@ fn check_netlist(cx: &mut Cx, path: &str, text: &str) {
 
 /// Why a net point line is malformed.
 /// Points name nets by the serials declared in `$<serial>` records.
-fn netlist_point(f: &[&str], serials: &HashSet<usize>) -> Option<String> {
+fn netlist_point(
+    f: &[&str],
+    serials: &HashSet<usize>,
+    step_layer_ids: &HashSet<u32>,
+) -> Option<String> {
     if f.len() < 7 {
         return Some(format!(
             "net point needs at least 7 fields, has {}",
@@ -749,8 +844,312 @@ fn netlist_point(f: &[&str], serials: &HashSet<usize>) -> Option<String> {
     } else {
         5
     };
-    match (f.get(at), f.get(at + 1)) {
-        (Some(&("e" | "m")), Some(&("e" | "c" | "p" | "s"))) => None,
-        _ => Some("end point must be e|m and exposure e|c|p|s".into()),
+    if !matches!(
+        (f.get(at), f.get(at + 1)),
+        (Some(&("e" | "m")), Some(&("e" | "c" | "p" | "s")))
+    ) {
+        return Some("end point must be e|m and exposure e|c|p|s".into());
+    }
+    if side == "I" {
+        let Some(ld) = f[at + 2..].iter().find_map(|tok| tok.strip_prefix("ld=")) else {
+            return Some("inner-layer net point (side I) must specify `ld=<layer_id>`".into());
+        };
+        let Some(uid) = text::index(ld).and_then(|v| u32::try_from(v).ok()) else {
+            return Some(format!("`ld={ld}` is not a valid layer ID"));
+        };
+        if !step_layer_ids.is_empty() && !step_layer_ids.contains(&uid) {
+            return Some(format!("`ld={uid}` is not a matrix or layer ID"));
+        }
+    }
+    None
+}
+
+fn finish_contour(
+    cx: &mut Cx,
+    path: &str,
+    end_line: usize,
+    (start, open, polygons): (usize, Option<Polygon>, Vec<Polygon>),
+    kind: &str,
+    end_tag: &str,
+) {
+    if open.is_some() {
+        cx.error(
+            "polygon-not-closed",
+            path,
+            Some(end_line),
+            format!("{end_tag} ends the {kind} inside a polygon"),
+        );
+    }
+    if let Some(first) = polygons.first() {
+        if first.hole {
+            cx.error(
+                "surface-order",
+                path,
+                Some(first.line),
+                format!(
+                    "a {kind} must start with an island; holes follow the island that holds them"
+                ),
+            );
+        }
+    } else {
+        cx.error(
+            "surface-empty",
+            path,
+            Some(start),
+            format!("a {kind} must have at least one polygon"),
+        );
+    }
+}
+
+/// Validate `steps/<step>/zones`: `ZONE`, `LYR`, `PRP` and surface records.
+fn check_zones(cx: &mut Cx, path: &str, text: &str, matrix_layer_ids: &HashSet<u32>) {
+    let units = cx.units(path, text);
+    let mut zone_names = HashSet::new();
+    let mut zone_layers: Option<HashSet<u32>> = None;
+    let mut surface: Option<(usize, Option<Polygon>, Vec<Polygon>)> = None;
+
+    for line in text::lines(text) {
+        let (n, t) = (line.number, line.text);
+        if let Some((start, open, polygons)) = surface.as_mut() {
+            let f: Vec<&str> = t.split_whitespace().collect();
+            match f.first().copied() {
+                Some("SE") => {
+                    let s = surface.take().expect("inside surface");
+                    finish_contour(cx, path, n, s, "surface", "SE");
+                    continue;
+                }
+                Some("OB" | "OS" | "OC" | "OE") => {
+                    if let Some(polygon) = polygon_record(cx, path, n, &f, open, units.mm()) {
+                        polygons.push(polygon);
+                    }
+                    continue;
+                }
+                _ => {
+                    let message = format!("surface from line {start} has no SE before `{t}`");
+                    cx.error("surface-unclosed", path, Some(n), message);
+                    surface = None;
+                }
+            }
+        }
+        if super::is_units(t) {
+            continue;
+        }
+        if let Some(id) = t.strip_prefix("ID=") {
+            cx.id(path, n, id.trim());
+            continue;
+        }
+        let record = text::record(t);
+        let f = &record.fields;
+        match f.first().copied() {
+            Some("ZONE") => {
+                let Some(&name) = f.get(1) else {
+                    cx.error(
+                        "record-fields",
+                        path,
+                        Some(n),
+                        "ZONE record has no name".into(),
+                    );
+                    continue;
+                };
+                cx.name(path, Some(n), "zone", name);
+                if !zone_names.insert(name.to_ascii_lowercase()) {
+                    let message = format!("zone `{name}` is listed twice");
+                    cx.error("zone-duplicate", path, Some(n), message);
+                }
+                if let Some(uid) = t
+                    .split_once(';')
+                    .and_then(|(_, rest)| rest.trim().strip_prefix("UID="))
+                {
+                    cx.id(path, n, uid.trim());
+                } else if let Some(id) = record.id {
+                    cx.id(path, n, id);
+                }
+                zone_layers = Some(HashSet::new());
+            }
+            Some("LYR") => {
+                let Some(layers) = zone_layers.as_mut() else {
+                    cx.error(
+                        "record-order",
+                        path,
+                        Some(n),
+                        "LYR record before any ZONE".into(),
+                    );
+                    continue;
+                };
+                for tok in &f[1..] {
+                    match text::index(tok).and_then(|v| u32::try_from(v).ok()) {
+                        Some(uid)
+                            if matrix_layer_ids.is_empty() || matrix_layer_ids.contains(&uid) =>
+                        {
+                            layers.insert(uid);
+                        }
+                        Some(uid) => {
+                            let message = format!("zone LYR ID `{uid}` is not a matrix layer ID");
+                            cx.error("zone-layer", path, Some(n), message);
+                        }
+                        None => {
+                            let message = format!("zone LYR `{tok}` is not a layer ID");
+                            cx.error("zone-layer", path, Some(n), message);
+                        }
+                    }
+                }
+            }
+            Some("PRP") => {
+                let Some(layers) = &zone_layers else {
+                    cx.error(
+                        "record-order",
+                        path,
+                        Some(n),
+                        "PRP record before any ZONE".into(),
+                    );
+                    continue;
+                };
+                if f.len() < 5 || !matches!(f[1], "enlarge_zone" | "copper_area") {
+                    cx.error(
+                        "record-fields",
+                        path,
+                        Some(n),
+                        "zone PRP must be `PRP <enlarge_zone|copper_area> <value> <units> <layer_ids...>`"
+                            .into(),
+                    );
+                    continue;
+                }
+                cx.number(path, n, f[1], f[2]);
+                for tok in &f[4..] {
+                    match text::index(tok).and_then(|v| u32::try_from(v).ok()) {
+                        Some(uid) if layers.contains(&uid) => {}
+                        _ => {
+                            let message =
+                                format!("zone PRP layer `{tok}` is not in the zone's LYR record");
+                            cx.error("zone-layer", path, Some(n), message);
+                        }
+                    }
+                }
+            }
+            Some("S") => {
+                if zone_layers.is_none() {
+                    cx.error(
+                        "record-order",
+                        path,
+                        Some(n),
+                        "surface before any ZONE".into(),
+                    );
+                }
+                if let Some(id) = record.id {
+                    cx.id(path, n, id);
+                }
+                surface = Some((n, None, Vec::new()));
+            }
+            Some(kind) => {
+                let message = format!("`{kind}` is not a zones record");
+                cx.error("record-unknown", path, Some(n), message);
+            }
+            None => {}
+        }
+    }
+    if let Some((start, _, _)) = surface {
+        cx.error(
+            "surface-unclosed",
+            path,
+            Some(start),
+            "surface has no SE record".into(),
+        );
+    }
+}
+
+/// Validate `steps/<step>/boms/<bom>/bom` section structure, QLF values and
+/// LNFILE references.
+fn check_boms(cx: &mut Cx, base: &str) {
+    for name in cx.job.subdirs(&format!("{base}/boms")) {
+        let bom_dir = format!("{base}/boms/{name}");
+        let Some(file) = cx.job.file(&format!("{bom_dir}/bom")) else {
+            continue;
+        };
+        let path = &file.path;
+        let text = cx.text(file);
+        let mut section: Option<(&str, usize)> = None;
+        let mut ended = false;
+        for line in text::lines(&text) {
+            let (n, t) = (line.number, line.text);
+            let f: Vec<&str> = t.split_whitespace().collect();
+            let Some(&kind) = f.first() else {
+                continue;
+            };
+            match kind {
+                "HEADER" | "DESC_ALIASES" | "RD_CPN" | "CPN_MPN" | "CP" => {
+                    if let Some((open, open_line)) = section {
+                        cx.error(
+                            "bom-section",
+                            path,
+                            Some(n),
+                            format!("{kind} started before {open} (line {open_line}) ended"),
+                        );
+                    }
+                    section = Some((kind, n));
+                }
+                "HEADER_END" | "DESC_ALIASES_END" | "RD_CPN_END" | "CPN_MPN_END" | "CPN_MN_END"
+                | "CP_END" => {
+                    let expected = match section.map(|(s, _)| s) {
+                        Some("HEADER") => kind == "HEADER_END",
+                        Some("DESC_ALIASES") => kind == "DESC_ALIASES_END",
+                        Some("RD_CPN") => kind == "RD_CPN_END",
+                        Some("CPN_MPN") => matches!(kind, "CPN_MPN_END" | "CPN_MN_END"),
+                        Some("CP") => kind == "CP_END",
+                        _ => false,
+                    };
+                    if !expected {
+                        cx.error("bom-section", path, Some(n), format!("unexpected `{kind}`"));
+                    }
+                    section = None;
+                }
+                "FILE_END" => ended = true,
+                "QLF" => {
+                    if !matches!(f.get(1).copied(), Some("-1" | "0" | "1")) {
+                        let message = format!(
+                            "QLF must be -1, 0 or 1, not `{}`",
+                            f.get(1).copied().unwrap_or("")
+                        );
+                        cx.error("record-fields", path, Some(n), message);
+                    }
+                }
+                "LNFILE" => {
+                    if f.len() < 3 || text::index(f[1]).is_none() {
+                        cx.error(
+                            "record-fields",
+                            path,
+                            Some(n),
+                            "LNFILE must be `LNFILE <line> <filename>`".into(),
+                        );
+                    } else {
+                        let target = format!("{bom_dir}/files/{}", f[2]);
+                        if cx.job.file(&target).is_none() {
+                            cx.warn(
+                                "bom-lnfile",
+                                path,
+                                Some(n),
+                                format!("LNFILE `{}` is missing from {bom_dir}/files/", f[2]),
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some((open, open_line)) = section {
+            cx.error(
+                "bom-section",
+                path,
+                Some(open_line),
+                format!("BOM section `{open}` has no end record"),
+            );
+        }
+        if !ended {
+            cx.warn(
+                "bom-section",
+                path,
+                None,
+                "BOM file does not end with FILE_END".into(),
+            );
+        }
     }
 }
