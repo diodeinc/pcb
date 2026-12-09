@@ -112,14 +112,13 @@ pub(crate) fn check(polygon: &Polygon, mm: f64) -> Vec<Problem> {
         problems.push(Problem::TooFewEdges(real_edges));
         return problems;
     }
-    if !closed {
-        return problems;
-    }
-
     let scale = bbox_size(polygon);
     // A self-intersecting polygon has no meaningful orientation.
-    if let Some(at) = self_intersection(&flatten(polygon, 0.001 / mm), scale) {
+    if let Some(at) = self_intersection(&flatten(polygon, 0.001 / mm), scale, closed) {
         problems.push(Problem::SelfIntersection(at));
+        return problems;
+    }
+    if !closed {
         return problems;
     }
     let area = signed_area(polygon);
@@ -337,12 +336,14 @@ fn flatten(polygon: &Polygon, tolerance: f64) -> Vec<P> {
 }
 
 /// The first point where two non-consecutive edges meet or touch.
-fn self_intersection(points: &[P], scale: f64) -> Option<P> {
+/// An open chain has no edge from its last point back to its first.
+fn self_intersection(points: &[P], scale: f64, closed: bool) -> Option<P> {
     let n = points.len();
     if n < 4 {
         return None;
     }
     let edge = |i: usize| (points[i], points[(i + 1) % n]);
+    let n = if closed { n } else { n - 1 };
     let (mut min, mut max) = (points[0], points[0]);
     let (mut span_x, mut span_y) = (0.0, 0.0);
     for i in 0..n {
@@ -383,7 +384,7 @@ fn self_intersection(points: &[P], scale: f64) -> Option<P> {
                 continue;
             }
             let (i, j) = (i.min(j), i.max(j));
-            if j == i + 1 || (i == 0 && j == n - 1) {
+            if j == i + 1 || (closed && i == 0 && j == n - 1) {
                 continue;
             }
             if best.is_some_and(|(bi, bj, _)| (i, j) >= (bi, bj)) {
@@ -467,6 +468,20 @@ mod tests {
             ],
         );
         assert_eq!(check(&open, 1.0), vec![Problem::NotClosed]);
+        // Real edges of an open chain still may not cross.
+        let crossing = poly(
+            p(0.0, 0.0),
+            false,
+            vec![
+                Edge::Line { to: p(10.0, 10.0) },
+                Edge::Line { to: p(0.0, 10.0) },
+                Edge::Line { to: p(10.0, 0.0) },
+            ],
+        );
+        assert_eq!(
+            check(&crossing, 1.0),
+            vec![Problem::NotClosed, Problem::SelfIntersection(p(5.0, 5.0))]
+        );
     }
 
     #[test]

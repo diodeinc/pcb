@@ -269,7 +269,15 @@ fn field_line(array: &Array, key: &str) -> Option<usize> {
 
 fn check_matrix(cx: &mut Cx) -> Option<(Vec<String>, Vec<Layer>, HashSet<u32>)> {
     let path = "matrix/matrix";
-    let file = cx.job.file(path)?;
+    let Some(file) = cx.job.file(path) else {
+        cx.error(
+            "missing-file",
+            path,
+            None,
+            "matrix/matrix is unreadable".into(),
+        );
+        return None;
+    };
     let text = cx.text(file);
     let matrix = text::structured(&text);
     syntax(cx, path, &matrix);

@@ -150,7 +150,12 @@ impl Job {
     }
 
     fn insert(&mut self, path: String, data: Vec<u8>) {
-        let (path, data, compressed) = match path.strip_suffix(".Z") {
+        let stem = path
+            .len()
+            .checked_sub(2)
+            .filter(|&at| path.get(at..).is_some_and(|z| z.eq_ignore_ascii_case(".z")))
+            .map(|at| &path[..at]);
+        let (path, data, compressed) = match stem {
             Some(stem) => match decompress_member(&data) {
                 Ok((plain, note)) => {
                     if let Some(note) = note {

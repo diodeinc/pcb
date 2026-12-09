@@ -146,20 +146,23 @@ fn compressed_members_are_read() {
         0x90, 0xa1, 0x80, 0x04, 0x0c, 0x10, 0x72, 0x62, 0xc0, 0x80, 0xa1, 0x00, 0x0a, 0x88, 0x18,
         0x17, 0x41, 0x3c, 0xb4, 0xf8, 0x90, 0xa2, 0x45, 0x8c, 0x18, 0x37, 0x6a, 0xd4, 0xa8, 0x00,
     ];
-    let files = BASE
-        .iter()
-        .filter(|(path, _)| *path != "steps/pcb/layers/bottom/features")
-        .map(|(path, text)| (path.to_string(), text.as_bytes().to_vec()))
-        .chain([(
-            "steps/pcb/layers/bottom/features.Z".to_string(),
-            FEATURES_Z.to_vec(),
-        )]);
-    let job = &Job::from_files("fixture", files)[0];
-    let features = job.file("steps/pcb/layers/bottom/features").unwrap();
-    assert!(features.compressed);
-    assert!(features.data.ends_with(b"P 1 1 0 P 0 0\nP 1 1 0 P 0 0\n"));
-    let found = validate(job).diagnostics;
-    assert!(found.is_empty(), "{found:#?}");
+    // Writers use either case for the suffix.
+    for suffix in [".Z", ".z"] {
+        let files = BASE
+            .iter()
+            .filter(|(path, _)| *path != "steps/pcb/layers/bottom/features")
+            .map(|(path, text)| (path.to_string(), text.as_bytes().to_vec()))
+            .chain([(
+                format!("steps/pcb/layers/bottom/features{suffix}"),
+                FEATURES_Z.to_vec(),
+            )]);
+        let job = &Job::from_files("fixture", files)[0];
+        let features = job.file("steps/pcb/layers/bottom/features").unwrap();
+        assert!(features.compressed);
+        assert!(features.data.ends_with(b"P 1 1 0 P 0 0\nP 1 1 0 P 0 0\n"));
+        let found = validate(job).diagnostics;
+        assert!(found.is_empty(), "{suffix}: {found:#?}");
+    }
 }
 
 #[test]
