@@ -17,6 +17,7 @@ pub mod geometry;
 pub mod gerber;
 pub mod layers;
 pub mod manufacturing;
+pub mod odb;
 pub mod placement;
 mod steps;
 pub mod utils;

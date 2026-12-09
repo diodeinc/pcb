@@ -1,4 +1,4 @@
-mod drill;
+pub(crate) mod drill;
 mod export;
 
 pub use export::{

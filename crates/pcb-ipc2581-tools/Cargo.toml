@@ -38,6 +38,7 @@ comfy-table = { workspace = true, optional = true }
 datamatrix = { workspace = true }
 ipc2581 = { workspace = true }
 gerberx2 = { workspace = true }
+odbpp = { workspace = true }
 hex = { workspace = true }
 jiff = { workspace = true }
 log = { workspace = true }

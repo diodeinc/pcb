@@ -97,35 +97,7 @@ pub fn build_gerber_x2_files(
 
     // Layers are independent of one another.
     let export = |plan: &ExportLayerPlan<'_>| -> Result<Option<GerberX2File>> {
-        let source_layer = plan.layer;
-        let layer_name = imported.resolve(source_layer.name);
-        let spec = GerberArtworkSpec {
-            role: plan.role,
-            side: crate::layers::ir_side(source_layer.side),
-            meta: layer_attributes(plan.file_function.clone(), part, plan.role),
-            view,
-        };
-        let artwork = if view == ArtworkScope::ArrayFlattened {
-            hierarchical_artwork_from_ipc_layer(
-                imported,
-                &standard_primitives,
-                plan.layer_id,
-                layer_name,
-                spec,
-                resolution,
-            )?
-        } else {
-            let mut doc = imported
-                .materialize_layer(plan.layer_id, view)
-                .with_context(|| format!("failed to extract IPC-2581 layer '{layer_name}'"))?;
-            retain_gerber_features(&mut doc, spec.role);
-            pcb_ir::dialects::ipc::process::normalize_for_positive_artwork(&mut doc, resolution)
-                .with_context(|| format!("failed to normalize IPC-2581 layer '{layer_name}'"))?;
-            if let Err(error) = pcb_ir::dialects::ipc::validate_artwork_ready(&doc) {
-                bail!("IPC-2581 layer '{layer_name}' is not artwork-ready: {error}");
-            }
-            artwork_from_ipc_layer(imported, &standard_primitives, &doc, spec)
-        };
+        let artwork = plan_artwork(imported, &standard_primitives, plan, part, view, resolution)?;
         if matches!(plan.role, GerberLayerRole::Vcut | GerberLayerRole::Score)
             && artwork.layers[0].objects.is_empty()
         {
@@ -169,16 +141,60 @@ pub fn build_gerber_x2_files(
     Ok(files)
 }
 
-struct ExportLayerPlan<'a> {
+/// One planned layer's artwork, ready to lower to Gerber or ODB++.
+pub(crate) fn plan_artwork(
+    imported: &Design,
+    standard_primitives: &StandardPrimitives<'_>,
+    plan: &ExportLayerPlan<'_>,
+    part: GerberPart,
+    view: ArtworkScope,
+    resolution: Resolution,
+) -> Result<GerberArtwork> {
+    let source_layer = plan.layer;
+    let layer_name = imported.resolve(source_layer.name);
+    let spec = GerberArtworkSpec {
+        role: plan.role,
+        side: crate::layers::ir_side(source_layer.side),
+        meta: layer_attributes(plan.file_function.clone(), part, plan.role),
+        view,
+    };
+    if view == ArtworkScope::ArrayFlattened {
+        return hierarchical_artwork_from_ipc_layer(
+            imported,
+            standard_primitives,
+            plan.layer_id,
+            layer_name,
+            spec,
+            resolution,
+        );
+    }
+    let mut doc = imported
+        .materialize_layer(plan.layer_id, view)
+        .with_context(|| format!("failed to extract IPC-2581 layer '{layer_name}'"))?;
+    retain_gerber_features(&mut doc, spec.role);
+    pcb_ir::dialects::ipc::process::normalize_for_positive_artwork(&mut doc, resolution)
+        .with_context(|| format!("failed to normalize IPC-2581 layer '{layer_name}'"))?;
+    if let Err(error) = pcb_ir::dialects::ipc::validate_artwork_ready(&doc) {
+        bail!("IPC-2581 layer '{layer_name}' is not artwork-ready: {error}");
+    }
+    Ok(artwork_from_ipc_layer(
+        imported,
+        standard_primitives,
+        &doc,
+        spec,
+    ))
+}
+
+pub(crate) struct ExportLayerPlan<'a> {
     layer_id: LayerId,
-    layer: &'a Layer,
-    role: GerberLayerRole,
+    pub(crate) layer: &'a Layer,
+    pub(crate) role: GerberLayerRole,
     filename: String,
     file_function: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GerberLayerRole {
+pub(crate) enum GerberLayerRole {
     Copper,
     Paste,
     Soldermask,
@@ -192,7 +208,7 @@ enum GerberLayerRole {
     Score,
 }
 
-fn export_layer_plans<'a>(
+pub(crate) fn export_layer_plans<'a>(
     imported: &Design,
     layers: &'a [Layer],
     include_auxiliary_layers: bool,
@@ -420,7 +436,7 @@ fn drawing_filename(source_layer_name: &str, fallback_stem: &str) -> String {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GerberPart {
+pub(crate) enum GerberPart {
     Single,
     Array,
     FabricationPanel,
@@ -436,7 +452,10 @@ impl GerberPart {
     }
 }
 
-fn gerber_part_for_ipc_view(imported: &Design, view: ArtworkScope) -> Result<GerberPart> {
+pub(crate) fn gerber_part_for_ipc_view(
+    imported: &Design,
+    view: ArtworkScope,
+) -> Result<GerberPart> {
     let step = pcb_ir::dialects::ipc::step_graph::root_step(imported, false)?;
     Ok(if view == ArtworkScope::Board || !step.is_panel() {
         GerberPart::Single

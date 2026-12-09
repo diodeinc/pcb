@@ -12,7 +12,13 @@ pub(crate) fn build_xnc_drill_files_from_design(
     imported: &Design,
     view: ArtworkScope,
 ) -> Result<Vec<ManufacturingFile>> {
-    let copper_layers = imported.copper_stack();
+    let nc = nc_from_design(imported, view)?;
+    let edges = crate::accessors::castellations::EdgeHoles::of(imported, view)?;
+    xnc_files_from_nc(imported, &nc, &imported.copper_stack(), &edges)
+}
+
+/// Every hole and slot of the design's drill and rout layers.
+pub(crate) fn nc_from_design(imported: &Design, view: ArtworkScope) -> Result<nc::Document> {
     let mut nc = nc::Document::new();
 
     for (layer_index, layer) in imported.layer_definitions.iter().enumerate() {
@@ -30,9 +36,7 @@ pub(crate) fn build_xnc_drill_files_from_design(
             })?;
         pcb_ir::dialects::ipc::lower_to_nc(&doc, &mut nc).map_err(anyhow::Error::msg)?;
     }
-
-    let edges = crate::accessors::castellations::EdgeHoles::of(imported, view)?;
-    xnc_files_from_nc(imported, &nc, &copper_layers, &edges)
+    Ok(nc)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -42,7 +46,7 @@ struct XncGroupKey {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum XncSpanKey {
+pub(crate) enum XncSpanKey {
     ThroughBoard,
     FromTo { from: usize, to: usize },
 }
@@ -161,7 +165,7 @@ fn xnc_object_attributes(imported: &Design, object: &nc::Object) -> Vec<XncAttri
     attributes
 }
 
-fn xnc_span_key(copper_layers: &[ipc2581::Symbol], span: &nc::DrillSpan) -> XncSpanKey {
+pub(crate) fn xnc_span_key(copper_layers: &[ipc2581::Symbol], span: &nc::DrillSpan) -> XncSpanKey {
     match span {
         nc::DrillSpan::FromTo { from, to } => {
             let Some(from) = from.and_then(|layer| copper_layer_index(copper_layers, layer)) else {
@@ -197,7 +201,7 @@ fn xnc_span_suffix(copper_layers: &[ipc2581::Symbol], span: XncSpanKey) -> Strin
 }
 
 impl XncSpanKey {
-    fn layer_numbers(self, total_copper_layers: usize) -> (usize, usize) {
+    pub(crate) fn layer_numbers(self, total_copper_layers: usize) -> (usize, usize) {
         match self {
             XncSpanKey::ThroughBoard => (1, total_copper_layers),
             XncSpanKey::FromTo { from, to } => (from, to),

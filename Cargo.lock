@@ -3334,6 +3334,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "flate2",
+ "pcb-ir",
  "rayon",
  "tar",
  "zip",
@@ -3695,6 +3696,7 @@ dependencies = [
  "minijinja",
  "natord",
  "newstroke",
+ "odbpp",
  "pcb-ir",
  "pcb-step",
  "pcb-ui",
