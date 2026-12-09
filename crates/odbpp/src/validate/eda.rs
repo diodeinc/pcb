@@ -857,7 +857,8 @@ fn netlist_point(
         }
         None => None,
         Some(ld) => match text::index(ld).and_then(|v| u32::try_from(v).ok()) {
-            Some(uid) if step_layer_ids.contains(&uid) => None,
+            // Side B falls back to the TOP and BOTTOM layers.
+            Some(uid) if side == "B" || step_layer_ids.contains(&uid) => None,
             _ => Some(format!("`ld={ld}` is not a matrix or layer ID")),
         },
     }

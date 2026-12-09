@@ -121,6 +121,12 @@ fn compliant_model_is_clean() {
         Some(("P 5 8 0 P 0 0", "P 5 8 -1 0 -50 P 0 0")),
     )]);
     assert!(shrunk.is_empty(), "{shrunk:#?}");
+    // A both-side point with an unknown ld= falls back to TOP and BOTTOM.
+    let both = diagnostics(&[(
+        "steps/pcb/netlists/cadnet/netlist",
+        Some(("0 0.002 2 2 T e e", "0 0.002 2 2 B e e ld=99")),
+    )]);
+    assert!(both.is_empty(), "{both:#?}");
 }
 
 #[test]
