@@ -65,7 +65,10 @@ pub fn validate(job: &Job) -> Report {
         v8: true,
         default_units: Units::Inch,
         ids: HashMap::new(),
+        id_paths: Vec::new(),
+        max_id: None,
         user_symbols: HashMap::new(),
+        extra_attributes: HashMap::new(),
         unknown_attributes: HashSet::new(),
     };
     for problem in &job.load_problems {
@@ -116,11 +119,15 @@ pub(crate) struct Cx<'a> {
     /// in every file with measurements.
     pub v8: bool,
     pub default_units: Units,
-    /// Every unique ID seen, with where it was first seen.
-    pub ids: HashMap<u64, (String, usize)>,
+    /// Every unique ID seen, mapping to `(path_index, line)`.
+    pub ids: HashMap<u32, (u32, u32)>,
+    pub id_paths: Vec<String>,
+    pub max_id: Option<u32>,
     /// User-defined symbols referenced from features files, with the first
     /// reference.
     pub user_symbols: HashMap<String, (String, usize)>,
+    /// Attributes declared in `misc/sysattr*` and `misc/userattr`.
+    pub extra_attributes: HashMap<String, Kind>,
     /// System attribute names already reported as unknown.
     pub unknown_attributes: HashSet<String>,
 }
@@ -200,11 +207,11 @@ impl Cx<'_> {
         if let Some(line) = legacy
             && self.v8
         {
-            self.warn(
+            self.error(
                 "units-legacy",
                 path,
                 Some(line),
-                "`U <units>` is the version 7 directive; version 8 files use UNITS=".into(),
+                "`U <units>` is the version 7 directive; version 8 files must use UNITS=".into(),
             );
         }
         if found.len() > 1 {
@@ -247,7 +254,7 @@ impl Cx<'_> {
 
     /// Record a unique ID, reporting reuse.
     pub fn id(&mut self, path: &str, line: usize, value: &str) {
-        let Some(id) = text::index(value).and_then(|v| u64::try_from(v).ok()) else {
+        let Some(raw) = text::index(value).and_then(|v| u64::try_from(v).ok()) else {
             self.error(
                 "id-invalid",
                 path,
@@ -256,19 +263,26 @@ impl Cx<'_> {
             );
             return;
         };
-        if id > u64::from(u32::MAX) {
+        let Ok(id) = u32::try_from(raw) else {
             self.error(
                 "id-invalid",
                 path,
                 Some(line),
-                format!("ID {id} is above 4294967295"),
+                format!("ID {raw} is above 4294967295"),
             );
-        }
-        if let Some((first_path, first_line)) = self.ids.get(&id) {
+            return;
+        };
+        if let Some(&(first_path_idx, first_line)) = self.ids.get(&id) {
+            let first_path = &self.id_paths[first_path_idx as usize];
             let message = format!("ID {id} is already used at {first_path}:{first_line}");
             self.error("duplicate-id", path, Some(line), message);
         } else {
-            self.ids.insert(id, (path.to_string(), line));
+            if self.id_paths.last().map(String::as_str) != Some(path) {
+                self.id_paths.push(path.to_string());
+            }
+            let path_idx = (self.id_paths.len() - 1) as u32;
+            self.ids.insert(id, (path_idx, line as u32));
+            self.max_id = Some(self.max_id.map_or(id, |m| m.max(id)));
         }
     }
 
@@ -291,7 +305,7 @@ impl Cx<'_> {
         if let Some(angle) = self.number(path, line, what, token)
             && !(0.0..360.0).contains(&angle)
         {
-            self.warn(
+            self.error(
                 "angle-range",
                 path,
                 Some(line),
@@ -300,10 +314,10 @@ impl Cx<'_> {
         }
     }
 
-    /// Check that a system attribute name is in the specification, reporting
-    /// each unknown name once per model.
+    /// Check that a system attribute name is in the specification (or declared
+    /// in `misc/sysattr*`), reporting each unknown name once per model.
     pub fn system_attribute(&mut self, path: &str, line: usize, name: &str) -> Option<Kind> {
-        let kind = sysattr::kind(name);
+        let kind = sysattr::kind(name).or_else(|| self.extra_attributes.get(name).copied());
         if kind.is_none() && self.unknown_attributes.insert(name.to_string()) {
             self.warn(
                 "attribute-unknown",
@@ -406,9 +420,21 @@ impl AttributeTable {
             } else {
                 cx.name(path, Some(line), "user attribute", &name);
             }
-            self.names.insert(index, name);
-        } else {
-            self.strings.insert(index);
+            if self.names.insert(index, name).is_some() {
+                cx.error(
+                    "attribute-table",
+                    path,
+                    Some(line),
+                    format!("duplicate `@{index}` attribute table entry"),
+                );
+            }
+        } else if !self.strings.insert(index) {
+            cx.error(
+                "attribute-table",
+                path,
+                Some(line),
+                format!("duplicate `&{index}` text table entry"),
+            );
         }
         true
     }
@@ -438,7 +464,9 @@ impl AttributeTable {
                 );
                 continue;
             };
-            let Some(kind) = sysattr::kind(name) else {
+            let Some(kind) =
+                sysattr::kind(name).or_else(|| cx.extra_attributes.get(name.as_str()).copied())
+            else {
                 continue;
             };
             let bad = match (kind, value) {
@@ -451,11 +479,14 @@ impl AttributeTable {
                     Some(i) if self.strings.contains(&i) => None,
                     _ => Some(format!("value `{v}` refers to no `&` table entry")),
                 },
-                (Kind::Option | Kind::Integer, Some(v)) => (v
-                    .strip_prefix('-')
+                (Kind::Option, Some(v)) => text::index(v)
+                    .is_none()
+                    .then(|| format!("value `{v}` is not an option index")),
+                (Kind::Integer, Some(v)) => v
+                    .strip_prefix(['-', '+'])
                     .map_or(text::index(v), text::index)
-                    .is_none())
-                .then(|| format!("value `{v}` is not an integer")),
+                    .is_none()
+                    .then(|| format!("value `{v}` is not an integer")),
                 (Kind::Float, Some(v)) => text::number(v)
                     .is_none()
                     .then(|| format!("value `{v}` is not a number")),

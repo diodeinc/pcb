@@ -389,6 +389,15 @@ pub(crate) const SYSTEM_ATTRIBUTES: &[(&str, Kind)] = &[
 
 /// The value type of a system attribute, when the specification defines it.
 pub(crate) fn kind(name: &str) -> Option<Kind> {
+    if let Some(n) = name
+        .strip_prefix(".desc")
+        .or_else(|| name.strip_prefix(".part_desc"))
+        && !n.is_empty()
+        && n.bytes().all(|b| b.is_ascii_digit())
+        && n.bytes().any(|b| b != b'0')
+    {
+        return Some(Kind::Text);
+    }
     SYSTEM_ATTRIBUTES
         .binary_search_by(|(known, _)| known.cmp(&name))
         .ok()

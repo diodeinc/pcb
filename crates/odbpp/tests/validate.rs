@@ -453,10 +453,122 @@ fn each_violation_reports_its_rule() {
             (Error, "record-fields"),
         ),
         (
+            "legacy U units in version 8 file",
+            &[(
+                "steps/pcb/layers/bottom/features",
+                Some(("UNITS=MM", "U MM")),
+            )],
+            (Error, "units-legacy"),
+        ),
+        (
+            "angle outside [0, 360)",
+            &[(
+                top,
+                Some(("P 8 2 1 P 0 8 45;0,1=0", "P 8 2 1 P 0 8 360;0,1=0")),
+            )],
+            (Error, "angle-range"),
+        ),
+        (
+            "duplicate attribute table index",
+            &[(top, Some(("@0 .smd\n", "@0 .smd\n@0 .smd\n")))],
+            (Error, "attribute-table"),
+        ),
+        (
+            "negative option attribute index",
+            &[(top, Some((";0,1=0", ";0,1=-1")))],
+            (Error, "attribute-value"),
+        ),
+        (
+            "non-numeric MAX_UID",
+            &[("misc/info", Some(("UNITS=MM\n", "UNITS=MM\nMAX_UID=abc\n")))],
+            (Error, "max-uid"),
+        ),
+        (
+            "out-of-range timestamp month",
+            &[(
+                "misc/info",
+                Some((
+                    "CREATION_DATE=20261209.120000",
+                    "CREATION_DATE=20261309.120000",
+                )),
+            )],
+            (Warning, "info-date"),
+        ),
+        (
+            "matrix layer COLOR above 999999",
+            &[(
+                "matrix/matrix",
+                Some(("NAME=TOP\n", "NAME=TOP\nCOLOR=1000000\n")),
+            )],
+            (Error, "matrix-color"),
+        ),
+        (
+            "matrix REF on a SIGNAL layer",
+            &[(
+                "matrix/matrix",
+                Some((
+                    "NAME=TOP\nPOLARITY=POSITIVE\n",
+                    "NAME=TOP\nID=1\nPOLARITY=POSITIVE\nREF=1\n",
+                )),
+            )],
+            (Error, "matrix-ref"),
+        ),
+        (
+            "stephdr AFFECTING_BOM_CHANGED outside 0|1",
+            &[(
+                "steps/pcb/stephdr",
+                Some(("Y_DATUM=0\n", "Y_DATUM=0\nAFFECTING_BOM_CHANGED=2\n")),
+            )],
+            (Error, "stephdr-field"),
+        ),
+        (
+            "negative tool FINISH_SIZE other than -1",
+            &[(
+                "steps/pcb/layers/drill/tools",
+                Some(("FINISH_SIZE=300", "FINISH_SIZE=-2")),
+            )],
+            (Error, "tools-size"),
+        ),
+        (
+            "CMP missing part_name field",
+            &[(
+                "steps/pcb/layers/comp_+_top/components",
+                Some((
+                    "TOP 1 8 2 0 N 1 0 2\n",
+                    "TOP 1 8 2 0 N 1 0 2\nCMP 0 5 2 0 N R2\n",
+                )),
+            )],
+            (Error, "record-fields"),
+        ),
+        (
             "non-positive text character width",
             &[(
                 "steps/pcb/layers/bottom/features",
                 Some(("UNITS=MM\n", "UNITS=MM\nT 1 1 standard P 0 0 1 1 'HI' 1\n")),
+            )],
+            (Error, "record-fields"),
+        ),
+        (
+            "TOP pin index past package pin count",
+            &[(
+                "steps/pcb/layers/comp_+_top/components",
+                Some(("TOP 1 8 2 0 N 1 0 2", "TOP 2 8 2 0 N 1 0 2")),
+            )],
+            (Error, "toeprint-pin-ref"),
+        ),
+        (
+            "FID directly under NET without SNT",
+            &[(
+                "steps/pcb/eda/data",
+                Some(("NET n2\n", "NET n2\nFID C 0 1\n")),
+            )],
+            (Error, "record-order"),
+        ),
+        (
+            "FGR with non-TEXT type",
+            &[(
+                "steps/pcb/eda/data",
+                Some(("PKG R0603", "FGR OTHER\nPKG R0603")),
             )],
             (Error, "record-fields"),
         ),
@@ -472,6 +584,38 @@ fn each_violation_reports_its_rule() {
             "corner radius exceeds half of rectangle height",
             &[(top, Some(("$1 rect1000x600", "$1 rect1000x600xr400")))],
             (Error, "symbol-malformed"),
+        ),
+        (
+            "PIN without an outline record",
+            &[("steps/pcb/eda/data", Some(("CR 3 0 0.3\n", "")))],
+            (Error, "pin-outline"),
+        ),
+        (
+            "hole-first CT contour in eda/data",
+            &[(
+                "steps/pcb/eda/data",
+                Some((
+                    "CR 3 0 0.3\n",
+                    "CT\nOB 0 0 H\nOS 1 0\nOS 1 1\nOS 0 1\nOS 0 0\nOE\nCE\n",
+                )),
+            )],
+            (Error, "surface-order"),
+        ),
+        (
+            "non-numeric netlist serial",
+            &[(
+                "steps/pcb/netlists/cadnet/netlist",
+                Some(("$1 n2\n", "$1 n2\n$abc n3\n")),
+            )],
+            (Error, "netlist-net-serial"),
+        ),
+        (
+            "inner-layer netlist point missing ld=",
+            &[(
+                "steps/pcb/netlists/cadnet/netlist",
+                Some(("0 0.002 2 2 T e e", "0 0.002 2 2 I e e")),
+            )],
+            (Error, "netlist-point"),
         ),
     ];
     for (name, edits, expected) in cases {
@@ -568,4 +712,96 @@ fn non_ascii_sibling_of_a_root_is_ignored() {
     let files = [("job/matrix/matrix", ""), ("aéé", "")];
     let jobs = Job::from_files("fixture", files.map(|(p, t)| (p.to_string(), t.into())));
     assert_eq!(jobs.len(), 1);
+}
+
+#[test]
+fn extra_files_sysattr_zones_boms_and_cross_side_names() {
+    use Severity::{Error, Warning};
+    let with_extra = |extra: &[(&str, &str)]| {
+        let files = BASE
+            .iter()
+            .chain(extra.iter())
+            .map(|&(p, t)| (format!("job/{p}"), t.as_bytes().to_vec()));
+        let jobs = Job::from_files("fixture", files);
+        validate(&jobs[0])
+            .diagnostics
+            .into_iter()
+            .map(|d| (d.severity, d.code))
+            .collect::<Vec<_>>()
+    };
+
+    // Vendor sysattr definitions and unlimited .desc<N>/.part_desc<N> are accepted.
+    assert!(
+        with_extra(&[
+            ("misc/sysattr.vendor", "BOOLEAN {\nNAME=.vendor_flag\n}\n",),
+            (
+                "misc/attrlist",
+                "UNITS=MM\n.vendor_flag = yes\n.desc12 = twelve\n.part_desc10 = ten\n",
+            ),
+        ])
+        .is_empty()
+    );
+    assert_eq!(
+        with_extra(&[("misc/sysattr.bad", "BOGUS {\nNAME=.x\n}\n")]),
+        vec![(Error, "attr-def")]
+    );
+
+    // Valid zones and BOM files validate clean; defects report their rules.
+    assert!(
+        with_extra(&[(
+            "steps/pcb/zones",
+            "UNITS=MM\nZONE z1\nLYR 1\nS P 0\nOB 0 0 I\nOS 0 5\nOS 5 5\nOS 5 0\nOS 0 0\nOE\nSE\n",
+        )])
+        .is_empty()
+    );
+    assert_eq!(
+        with_extra(&[(
+            "steps/pcb/zones",
+            "UNITS=MM\nZONE z1\nLYR 1\nZONE z1\nLYR 1\n",
+        )]),
+        vec![(Error, "zone-duplicate")]
+    );
+    assert!(
+        with_extra(&[
+            ("steps/pcb/boms/bom/files/src.txt", "line1\n"),
+            (
+                "steps/pcb/boms/bom/bom",
+                "HEADER\nHEADER_END\nCPN_MPN\nQLF 1\nLNFILE 1 src.txt\nCPN_MPN_END\nFILE_END\n",
+            ),
+        ])
+        .is_empty()
+    );
+    assert_eq!(
+        with_extra(&[(
+            "steps/pcb/boms/bom/bom",
+            "HEADER\nHEADER_END\nLNFILE 1 missing.txt\nFILE_END\n",
+        )]),
+        vec![(Warning, "bom-lnfile")]
+    );
+
+    // Cross-side duplicate component reference designator.
+    let mut files: Vec<(String, Vec<u8>)> = BASE
+        .iter()
+        .map(|&(p, t)| {
+            let text = if p == "matrix/matrix" {
+                format!(
+                    "{t}LAYER {{\nROW=5\nCONTEXT=BOARD\nTYPE=COMPONENT\nNAME=COMP_+_BOT\nPOLARITY=POSITIVE\n}}\n"
+                )
+            } else {
+                t.to_string()
+            };
+            (format!("job/{p}"), text.into_bytes())
+        })
+        .collect();
+    files.push((
+        "job/steps/pcb/layers/comp_+_bot/components".into(),
+        b"UNITS=MM\nCMP 0 5 2 0 N R1 RES\n".to_vec(),
+    ));
+    let jobs = Job::from_files("fixture", files);
+    let codes: Vec<_> = validate(&jobs[0])
+        .diagnostics
+        .into_iter()
+        .map(|d| (d.severity, d.code))
+        .collect();
+    assert_eq!(codes, vec![(Error, "component-duplicate-name")]);
 }
