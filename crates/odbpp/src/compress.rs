@@ -3,7 +3,7 @@
 
 /// Decompress a `.Z` stream: LZW with codes growing from 9 bits up to the
 /// stream's maximum, and optional block mode, where code 256 clears the table.
-pub(crate) fn decompress(data: &[u8]) -> Result<Vec<u8>, String> {
+pub(crate) fn decompress(data: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
     if data.len() < 3 || data[0] != 0x1f || data[1] != 0x9d {
         return Err("not a UNIX compress stream".into());
     }
@@ -25,7 +25,7 @@ pub(crate) fn decompress(data: &[u8]) -> Result<Vec<u8>, String> {
     let mut group_start = 0usize;
     let mut previous: Option<u32> = None;
     let mut last_byte = 0u8;
-    let mut out = Vec::with_capacity(body.len() * 3);
+    let mut out = Vec::with_capacity(body.len().saturating_mul(3).min(max_bytes));
     let mut stack = Vec::new();
 
     loop {
@@ -51,7 +51,8 @@ pub(crate) fn decompress(data: &[u8]) -> Result<Vec<u8>, String> {
             align(&mut pos, group_start, n_bits);
             n_bits = 9;
             max_code = (1 << n_bits) - 1;
-            free_entry = 256;
+            free_entry = 257;
+            previous = None;
             group_start = pos;
             continue;
         }
@@ -73,7 +74,11 @@ pub(crate) fn decompress(data: &[u8]) -> Result<Vec<u8>, String> {
         }
         last_byte = current as u8;
         stack.push(last_byte);
-        out.extend(stack.iter().rev());
+        if out.len().saturating_add(stack.len()) > max_bytes {
+            return Err(format!("decompressed size exceeds {max_bytes} bytes"));
+        }
+        stack.reverse();
+        out.extend_from_slice(&stack);
 
         if let Some(previous) = previous
             && (free_entry as usize) < table_size
@@ -97,11 +102,58 @@ fn align(pos: &mut usize, group_start: usize, n_bits: u32) {
 
 fn read_bits(data: &[u8], pos: usize, n_bits: u32) -> u32 {
     let byte = pos / 8;
-    let mut value = 0u32;
-    for offset in 0..3 {
-        if let Some(&b) = data.get(byte + offset) {
-            value |= u32::from(b) << (8 * offset);
-        }
-    }
+    let value = if let Some(chunk) = data.get(byte..byte + 4) {
+        u32::from_le_bytes(chunk.try_into().unwrap())
+    } else {
+        let mut buf = [0u8; 4];
+        let rem = data.len() - byte;
+        buf[..rem].copy_from_slice(&data[byte..]);
+        u32::from_le_bytes(buf)
+    };
     (value >> (pos % 8)) & ((1 << n_bits) - 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pack_codes(codes: &[(u32, u32)], max_bits: u8, block_mode: bool) -> Vec<u8> {
+        let mut out = vec![0x1f, 0x9d, max_bits | if block_mode { 0x80 } else { 0 }];
+        let mut bit_pos = 0usize;
+        for &(code, width) in codes {
+            for b in 0..width as usize {
+                let idx = 3 + (bit_pos + b) / 8;
+                if idx >= out.len() {
+                    out.push(0);
+                }
+                if (code >> b) & 1 != 0 {
+                    out[idx] |= 1 << ((bit_pos + b) % 8);
+                }
+            }
+            bit_pos += width as usize;
+        }
+        out
+    }
+
+    #[test]
+    fn clear_code_at_start_resets_free_entry_to_257() {
+        // CLEAR (256) immediately followed by 8-code group padding, then "ABA".
+        let mut codes = vec![(256, 9)];
+        codes.extend(std::iter::repeat_n((0, 9), 7));
+        codes.extend([(u32::from(b'A'), 9), (u32::from(b'B'), 9), (257, 9)]);
+        let stream = pack_codes(&codes, 16, true);
+        assert_eq!(decompress(&stream, 1024).unwrap(), b"ABAB");
+    }
+
+    #[test]
+    fn lzw_bomb_hits_size_limit_without_oom() {
+        // Repeatedly extend a single-byte run: code 257 = "AA", 258 = "AAA", ...
+        let mut codes = vec![(u32::from(b'A'), 9)];
+        for code in 257u32..512 {
+            codes.push((code, 9));
+        }
+        let stream = pack_codes(&codes, 16, true);
+        let err = decompress(&stream, 1024).unwrap_err();
+        assert!(err.contains("exceeds 1024 bytes"), "{err}");
+    }
 }

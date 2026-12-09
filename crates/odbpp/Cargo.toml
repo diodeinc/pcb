@@ -12,5 +12,6 @@ categories = ["parsing", "hardware-support"]
 [dependencies]
 anyhow = { workspace = true }
 flate2 = { workspace = true }
+rayon = { workspace = true }
 tar = { workspace = true }
 zip = { workspace = true }

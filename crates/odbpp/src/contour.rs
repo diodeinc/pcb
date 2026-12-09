@@ -1,8 +1,7 @@
 //! Polygon legality for surfaces, profiles and package outlines
 //! (ODB++Design 8.1, "Surfaces" and "Self-Intersecting Polygons").
 
-use std::collections::HashMap;
-use std::f64::consts::TAU;
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct P {
@@ -68,7 +67,8 @@ pub(crate) fn check(polygon: &Polygon, mm: f64) -> Vec<Problem> {
     let mut problems = Vec::new();
 
     let end = polygon.edges.last().map_or(polygon.start, |e| e.to());
-    if end.sub(polygon.start).len() > same {
+    let closed = end.sub(polygon.start).len() <= same;
+    if !closed {
         problems.push(Problem::NotClosed);
     }
 
@@ -86,16 +86,20 @@ pub(crate) fn check(polygon: &Polygon, mm: f64) -> Vec<Problem> {
                 }
             }
             Edge::Arc { to, center, .. } => {
-                has_arc = true;
-                real_edges += 1;
                 let (r0, r1) = (from.sub(center).len(), to.sub(center).len());
-                // 1 µm, or 0.1% of the radius for large arcs.
-                let tolerance = (0.001 / mm).max(r0.max(r1) * 1e-3);
-                if (r0 - r1).abs() > tolerance && !problems.iter().any(is_arc_problem) {
-                    problems.push(Problem::InconsistentArc {
-                        start_radius: r0,
-                        end_radius: r1,
-                    });
+                if r0 <= same && r1 <= same {
+                    zero += 1;
+                } else {
+                    has_arc = true;
+                    real_edges += 1;
+                    // 1 µm, or 0.1% of the radius for large arcs.
+                    let tolerance = (0.001 / mm).max(r0.max(r1) * 1e-3);
+                    if (r0 - r1).abs() > tolerance && !problems.iter().any(is_arc_problem) {
+                        problems.push(Problem::InconsistentArc {
+                            start_radius: r0,
+                            end_radius: r1,
+                        });
+                    }
                 }
             }
         }
@@ -106,6 +110,9 @@ pub(crate) fn check(polygon: &Polygon, mm: f64) -> Vec<Problem> {
     }
     if !has_arc && real_edges < 3 {
         problems.push(Problem::TooFewEdges(real_edges));
+        return problems;
+    }
+    if !closed {
         return problems;
     }
 
@@ -226,16 +233,62 @@ fn signed_area(polygon: &Polygon) -> f64 {
 
 fn bbox_size(polygon: &Polygon) -> f64 {
     let (mut min, mut max) = (polygon.start, polygon.start);
+    let mut include = |p: P| {
+        min.x = min.x.min(p.x);
+        min.y = min.y.min(p.y);
+        max.x = max.x.max(p.x);
+        max.y = max.y.max(p.y);
+    };
+    let mut from = polygon.start;
     for edge in &polygon.edges {
-        let p = edge.to();
-        min = P {
-            x: min.x.min(p.x),
-            y: min.y.min(p.y),
-        };
-        max = P {
-            x: max.x.max(p.x),
-            y: max.y.max(p.y),
-        };
+        let to = edge.to();
+        include(to);
+        if let Edge::Arc { center, cw, .. } = *edge {
+            let r = from.sub(center).len().max(to.sub(center).len());
+            let theta = sweep(from, to, center, cw);
+            let a0 = (from.y - center.y).atan2(from.x - center.x);
+            let full = theta.abs() >= TAU - 1e-9;
+            for (angle, p) in [
+                (
+                    0.0,
+                    P {
+                        x: center.x + r,
+                        y: center.y,
+                    },
+                ),
+                (
+                    FRAC_PI_2,
+                    P {
+                        x: center.x,
+                        y: center.y + r,
+                    },
+                ),
+                (
+                    PI,
+                    P {
+                        x: center.x - r,
+                        y: center.y,
+                    },
+                ),
+                (
+                    -FRAC_PI_2,
+                    P {
+                        x: center.x,
+                        y: center.y - r,
+                    },
+                ),
+            ] {
+                let d = if cw {
+                    (a0 - angle).rem_euclid(TAU)
+                } else {
+                    (angle - a0).rem_euclid(TAU)
+                };
+                if full || d <= theta.abs() {
+                    include(p);
+                }
+            }
+        }
+        from = to;
     }
     (max.x - min.x).max(max.y - min.y).max(1e-12)
 }
@@ -243,25 +296,33 @@ fn bbox_size(polygon: &Polygon) -> f64 {
 /// Vertices of the polygon with arcs replaced by chords, without repeated
 /// consecutive points, and without the closing point.
 fn flatten(polygon: &Polygon, tolerance: f64) -> Vec<P> {
-    let mut points = vec![polygon.start];
+    let mut points = Vec::with_capacity(polygon.edges.len() + 1);
+    points.push(polygon.start);
     let mut from = polygon.start;
     for edge in &polygon.edges {
         match *edge {
             Edge::Line { to } => points.push(to),
             Edge::Arc { to, center, cw } => {
-                let theta = sweep(from, to, center, cw);
                 let r = from.sub(center).len();
-                let a0 = (from.y - center.y).atan2(from.x - center.x);
+                if r <= 1e-9 {
+                    from = to;
+                    continue;
+                }
+                let theta = sweep(from, to, center, cw);
                 // Chords stay within `tolerance` of the arc, so an edge that
                 // clears the arc by more never crosses its chords.
                 let step = 2.0 * (1.0 - (tolerance / r).min(1.0)).acos();
                 let steps = ((theta.abs() / step.max(1e-6)).ceil() as usize).clamp(1, 1024);
-                for step in 1..steps {
-                    let a = a0 + theta * step as f64 / steps as f64;
-                    points.push(P {
-                        x: center.x + r * a.cos(),
-                        y: center.y + r * a.sin(),
-                    });
+                if steps > 1 {
+                    let (mut rx, mut ry) = (from.x - center.x, from.y - center.y);
+                    let (s, c) = (theta / steps as f64).sin_cos();
+                    for _ in 1..steps {
+                        (rx, ry) = (rx * c - ry * s, rx * s + ry * c);
+                        points.push(P {
+                            x: center.x + rx,
+                            y: center.y + ry,
+                        });
+                    }
                 }
                 points.push(to);
             }
@@ -283,95 +344,59 @@ fn self_intersection(points: &[P], scale: f64) -> Option<P> {
     }
     let edge = |i: usize| (points[i], points[(i + 1) % n]);
     let (mut min, mut max) = (points[0], points[0]);
-    for p in points {
-        min = P {
-            x: min.x.min(p.x),
-            y: min.y.min(p.y),
-        };
-        max = P {
-            x: max.x.max(p.x),
-            y: max.y.max(p.y),
-        };
-    }
-    // Cells as large as the average edge keep each edge to a few cells, so
-    // the grid stays linear in size even for hatch fills whose perimeter is
-    // many times their extent.
-    let perimeter: f64 = (0..n).map(|i| edge(i).1.sub(edge(i).0).len()).sum();
-    let cell = (perimeter / n as f64).max(scale * 1e-6);
-    let key = |p: P| {
-        (
-            ((p.x - min.x) / cell).floor() as i64,
-            ((p.y - min.y) / cell).floor() as i64,
-        )
-    };
-    let mut grid: HashMap<(i64, i64), Vec<usize>> = HashMap::new();
+    let (mut span_x, mut span_y) = (0.0, 0.0);
     for i in 0..n {
         let (a, b) = edge(i);
-        traverse(a, b, min, cell, key(a), key(b), |k| {
-            grid.entry(k).or_default().push(i);
-        });
+        min.x = min.x.min(a.x);
+        min.y = min.y.min(a.y);
+        max.x = max.x.max(a.x);
+        max.y = max.y.max(a.y);
+        span_x += (b.x - a.x).abs();
+        span_y += (b.y - a.y).abs();
     }
+    // Sweep along whichever axis has narrower edges relative to the polygon's span.
+    let sweep_x = span_x / (max.x - min.x).max(1e-12) <= span_y / (max.y - min.y).max(1e-12);
+    let mut order: Vec<(f64, f64, f64, f64, usize)> = (0..n)
+        .map(|i| {
+            let (a, b) = edge(i);
+            let (x0, x1) = (a.x.min(b.x), a.x.max(b.x));
+            let (y0, y1) = (a.y.min(b.y), a.y.max(b.y));
+            if sweep_x {
+                (x0, x1, y0, y1, i)
+            } else {
+                (y0, y1, x0, x1, i)
+            }
+        })
+        .collect();
+    order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+
     let tolerance = scale * 1e-10;
-    let mut best: Option<(usize, P)> = None;
-    for members in grid.values() {
-        for (index, &i) in members.iter().enumerate() {
-            for &j in &members[index + 1..] {
-                let (i, j) = (i.min(j), i.max(j));
-                if j == i + 1 || (i == 0 && j == n - 1) {
-                    continue;
-                }
-                let (a, b) = edge(i);
-                let (c, d) = edge(j);
-                if let Some(at) = touch(a, b, c, d, tolerance)
-                    && best.is_none_or(|(k, _)| i < k)
-                {
-                    best = Some((i, at));
-                }
+    let mut best: Option<(usize, usize, P)> = None;
+    for p in 0..n {
+        let (_, hi, olo, ohi, i) = order[p];
+        let limit = hi + tolerance;
+        for &(qlo, _, qolo, qohi, j) in &order[p + 1..] {
+            if qlo > limit {
+                break;
+            }
+            if qohi + tolerance < olo || ohi + tolerance < qolo {
+                continue;
+            }
+            let (i, j) = (i.min(j), i.max(j));
+            if j == i + 1 || (i == 0 && j == n - 1) {
+                continue;
+            }
+            if best.is_some_and(|(bi, bj, _)| (i, j) >= (bi, bj)) {
+                continue;
+            }
+            let (a, b) = edge(i);
+            let (c, d) = edge(j);
+            if let Some(at) = touch(a, b, c, d, tolerance) {
+                best = Some((i, j, at));
             }
         }
     }
-    best.map(|(_, at)| at)
-}
-
-/// Visit every grid cell the segment from `a` to `b` passes through, from
-/// `start` (the cell of `a`) to `end` (the cell of `b`).
-fn traverse(
-    a: P,
-    b: P,
-    origin: P,
-    cell: f64,
-    start: (i64, i64),
-    end: (i64, i64),
-    mut visit: impl FnMut((i64, i64)),
-) {
-    let (mut x, mut y) = start;
-    visit((x, y));
-    // Per axis: the step direction, the segment parameter at which the next
-    // cell boundary is crossed, and the parameter span of one cell.
-    let axis = |delta: f64, from: f64, origin: f64, index: i64| {
-        if delta == 0.0 {
-            return (0, f64::INFINITY, f64::INFINITY);
-        }
-        let boundary = (index + i64::from(delta > 0.0)) as f64 * cell + origin;
-        let step = if delta > 0.0 { 1 } else { -1 };
-        (step, (boundary - from) / delta, cell / delta.abs())
-    };
-    let (step_x, mut next_x, delta_x) = axis(b.x - a.x, a.x, origin.x, x);
-    let (step_y, mut next_y, delta_y) = axis(b.y - a.y, a.y, origin.y, y);
-    let limit = (end.0 - start.0).abs() + (end.1 - start.1).abs();
-    for _ in 0..limit {
-        if (x, y) == end {
-            break;
-        }
-        if next_x < next_y {
-            x += step_x;
-            next_x += delta_x;
-        } else {
-            y += step_y;
-            next_y += delta_y;
-        }
-        visit((x, y));
-    }
+    best.map(|(_, _, at)| at)
 }
 
 /// Where segments `ab` and `cd` meet, touching included.
@@ -411,4 +436,90 @@ fn touch(a: P, b: P, c: P, d: P, tolerance: f64) -> Option<P> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(x: f64, y: f64) -> P {
+        P { x, y }
+    }
+
+    fn poly(start: P, hole: bool, edges: Vec<Edge>) -> Polygon {
+        Polygon {
+            line: 1,
+            start,
+            hole,
+            edges,
+        }
+    }
+
+    #[test]
+    fn open_polygon_does_not_report_phantom_orientation_or_crossing() {
+        let open = poly(
+            p(0.0, 0.0),
+            false,
+            vec![
+                Edge::Line { to: p(0.0, 10.0) },
+                Edge::Line { to: p(10.0, 10.0) },
+                Edge::Line { to: p(5.0, 5.0) },
+            ],
+        );
+        assert_eq!(check(&open, 1.0), vec![Problem::NotClosed]);
+    }
+
+    #[test]
+    fn zero_radius_arc_is_rejected_and_full_circle_uses_arc_bbox() {
+        let zero_arc = poly(
+            p(0.0, 0.0),
+            false,
+            vec![Edge::Arc {
+                to: p(0.0, 0.0),
+                center: p(0.0, 0.0),
+                cw: true,
+            }],
+        );
+        let probs = check(&zero_arc, 1.0);
+        assert!(probs.contains(&Problem::ZeroLengthEdges(1)), "{probs:?}");
+        assert!(probs.contains(&Problem::TooFewEdges(0)), "{probs:?}");
+
+        let circle = poly(
+            p(1000.0, 0.0),
+            false,
+            vec![Edge::Arc {
+                to: p(1000.0, 0.0),
+                center: p(0.0, 0.0),
+                cw: true,
+            }],
+        );
+        assert!((bbox_size(&circle) - 2000.0).abs() < 1e-6);
+        assert!(check(&circle, 1.0).is_empty());
+    }
+
+    #[test]
+    fn clustered_zigzag_stays_fast() {
+        // 5,000 tiny teeth plus two long edges spanning 100 units: used to blow up
+        // the average-edge-length uniform grid.
+        let teeth = 2500usize;
+        let mut edges = Vec::with_capacity(teeth * 2 + 3);
+        let step = 1.0 / teeth as f64;
+        for i in 0..teeth {
+            let x = i as f64 * step;
+            edges.push(Edge::Line {
+                to: p(x + step * 0.5, 0.01),
+            });
+            edges.push(Edge::Line {
+                to: p(x + step, 0.0),
+            });
+        }
+        edges.push(Edge::Line { to: p(100.0, 0.0) });
+        edges.push(Edge::Line {
+            to: p(100.0, -10.0),
+        });
+        edges.push(Edge::Line { to: p(0.0, -10.0) });
+        edges.push(Edge::Line { to: p(0.0, 0.0) });
+        let zigzag = poly(p(0.0, 0.0), false, edges);
+        assert!(check(&zigzag, 1.0).is_empty());
+    }
 }

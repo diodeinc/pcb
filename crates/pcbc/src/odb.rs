@@ -31,19 +31,20 @@ pub fn execute(args: OdbArgs) -> Result<()> {
 }
 
 fn validate(paths: &[PathBuf], all: bool) -> Result<()> {
-    let mut models = 0;
+    let mut total = 0;
     let mut failed = 0;
     for path in paths {
         let jobs = match Job::load(path) {
             Ok(jobs) => jobs,
             Err(err) => {
                 println!("{}: cannot read: {err:#}", path.display());
+                total += 1;
                 failed += 1;
                 continue;
             }
         };
         for job in jobs {
-            models += 1;
+            total += 1;
             let report = odbpp::validate(&job);
             print_report(&report, all);
             if report.errors() > 0 {
@@ -52,10 +53,7 @@ fn validate(paths: &[PathBuf], all: bool) -> Result<()> {
         }
     }
     if failed > 0 {
-        bail!(
-            "{failed} of {} inputs failed validation",
-            models.max(failed)
-        );
+        bail!("{failed} of {total} inputs failed validation");
     }
     Ok(())
 }

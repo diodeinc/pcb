@@ -3,6 +3,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use rayon::prelude::*;
+
 use super::eda::{self, Side};
 use super::features::{self, Mode};
 use super::{Cx, Units};
@@ -569,57 +571,40 @@ fn check_step(
     let mut counts = HashMap::new();
     let mut components = HashMap::new();
     let mut step_layer_ids = matrix_layer_ids.clone();
-    for layer in layers {
-        let dir = format!("{base}/layers/{}", layer.name);
-        if let Some(file) = cx.job.file(&format!("{dir}/attrlist")) {
-            attrlist(cx, file, "layer");
+    let layer_bytes: usize = layers
+        .iter()
+        .filter_map(|l| cx.job.file(&format!("{base}/layers/{}/features", l.name)))
+        .map(|f| f.data.len())
+        .sum();
+    let mut record = |(uid, layer_count, comp): LayerOutput| {
+        if let Some(uid) = uid {
+            step_layer_ids.insert(uid);
         }
-        match cx.job.file(&format!("{dir}/features")) {
-            Some(file) => {
-                let text = cx.text(file);
-                if let Some(uid) = file_header_id(&text) {
-                    step_layer_ids.insert(uid);
-                }
-                counts.insert(
-                    layer.name.clone(),
-                    features::check(cx, &file.path, &text, Mode::Layer),
-                );
-            }
-            None if matches!(layer.kind.as_str(), "COMPONENT" | "DIELECTRIC") => {}
-            None => cx.error(
-                "missing-file",
-                &format!("{dir}/features"),
-                None,
-                "every matrix layer must have a features file in every step".into(),
-            ),
+        if let Some((name, summary)) = layer_count {
+            counts.insert(name, summary);
         }
-        if let Some(file) = cx.job.file(&format!("{dir}/profile")) {
-            let text = cx.text(file);
-            features::check(cx, &file.path, &text, Mode::LayerProfile);
+        if let Some((side, comp_layer)) = comp {
+            components.insert(side, comp_layer);
         }
-        match layer.kind.as_str() {
-            "DRILL" | "ROUT" => check_tools(cx, &dir, layer),
-            "COMPONENT" => {
-                let side = if layer.name == "comp_+_bot" {
-                    Side::Bottom
-                } else {
-                    Side::Top
-                };
-                match cx.job.file(&format!("{dir}/components")) {
-                    Some(file) => {
-                        let text = cx.text(file);
-                        components.insert(side, eda::read_components(cx, &file.path, &text));
-                    }
-                    None => cx.error(
-                        "missing-file",
-                        &format!("{dir}/components"),
-                        None,
-                        "each component layer has a components file, even with no components"
-                            .into(),
-                    ),
-                }
-            }
-            _ => {}
+    };
+    if layers.len() >= 2 && layer_bytes >= 128 * 1024 {
+        let results: Vec<_> = crate::pool().install(|| {
+            layers
+                .par_iter()
+                .map(|layer| {
+                    let mut sub = cx.fork();
+                    let out = check_layer(&mut sub, &base, layer);
+                    (sub, out)
+                })
+                .collect()
+        });
+        for (sub, out) in results {
+            cx.merge(sub);
+            record(out);
+        }
+    } else {
+        for layer in layers {
+            record(check_layer(cx, &base, layer));
         }
     }
     for on_disk in cx.job.subdirs(&format!("{base}/layers")) {
@@ -642,6 +627,67 @@ fn check_step(
         matrix_layer_ids,
         &step_layer_ids,
     );
+}
+
+type LayerOutput = (
+    Option<u32>,
+    Option<(String, usize)>,
+    Option<(Side, eda::Components)>,
+);
+
+fn check_layer(cx: &mut Cx, base: &str, layer: &Layer) -> LayerOutput {
+    let dir = format!("{base}/layers/{}", layer.name);
+    if let Some(file) = cx.job.file(&format!("{dir}/attrlist")) {
+        attrlist(cx, file, "layer");
+    }
+    let mut uid = None;
+    let mut layer_count = None;
+    match cx.job.file(&format!("{dir}/features")) {
+        Some(file) => {
+            let text = cx.text(file);
+            uid = file_header_id(&text);
+            layer_count = Some((
+                layer.name.clone(),
+                features::check(cx, &file.path, &text, Mode::Layer),
+            ));
+        }
+        None if matches!(layer.kind.as_str(), "COMPONENT" | "DIELECTRIC") => {}
+        None => cx.error(
+            "missing-file",
+            &format!("{dir}/features"),
+            None,
+            "every matrix layer must have a features file in every step".into(),
+        ),
+    }
+    if let Some(file) = cx.job.file(&format!("{dir}/profile")) {
+        let text = cx.text(file);
+        features::check(cx, &file.path, &text, Mode::LayerProfile);
+    }
+    let mut comp = None;
+    match layer.kind.as_str() {
+        "DRILL" | "ROUT" => check_tools(cx, &dir, layer),
+        "COMPONENT" => {
+            let side = if layer.name == "comp_+_bot" {
+                Side::Bottom
+            } else {
+                Side::Top
+            };
+            match cx.job.file(&format!("{dir}/components")) {
+                Some(file) => {
+                    let text = cx.text(file);
+                    comp = Some((side, eda::read_components(cx, &file.path, &text)));
+                }
+                None => cx.error(
+                    "missing-file",
+                    &format!("{dir}/components"),
+                    None,
+                    "each component layer has a components file, even with no components".into(),
+                ),
+            }
+        }
+        _ => {}
+    }
+    (uid, layer_count, comp)
 }
 
 fn file_header_id(text: &str) -> Option<u32> {

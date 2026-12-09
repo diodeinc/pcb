@@ -96,8 +96,15 @@ pub(crate) fn structured(text: &str) -> Structured {
     let mut out = Structured::default();
     let mut open: Option<Array> = None;
     let mut pending_name: Option<(String, usize)> = None;
-    for line in lines(text) {
-        let t = line.text;
+    for (index, raw) in text.lines().enumerate() {
+        let t = raw.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let line = Line {
+            number: index + 1,
+            text: t,
+        };
         if let Some((name, at)) = pending_name.take() {
             if t == "{" {
                 open = Some(Array {
@@ -119,7 +126,9 @@ pub(crate) fn structured(text: &str) -> Structured {
             }
             continue;
         }
-        if let Some(name) = t.strip_suffix('{') {
+        if !t.contains('=')
+            && let Some(name) = t.strip_suffix('{')
+        {
             let name = name.trim().to_string();
             if open.is_some() {
                 out.problems
@@ -175,13 +184,16 @@ pub(crate) struct Record<'a> {
 }
 
 pub(crate) fn record(text: &str) -> Record<'_> {
-    let mut quoted = false;
-    let split = text.char_indices().find_map(|(at, c)| {
-        if c == '\'' {
-            quoted = !quoted;
-        }
-        (c == ';' && !quoted).then_some(at)
+    let quote = text.find('\'').and_then(|open| {
+        let close = text.rfind('\'')?;
+        (close > open).then_some(open..=close)
     });
+    let split = match &quote {
+        None => text.find(';'),
+        Some(q) => text[..*q.start()]
+            .find(';')
+            .or_else(|| text[*q.end() + 1..].find(';').map(|i| *q.end() + 1 + i)),
+    };
     let (positional, rest) = match split {
         Some(at) => (&text[..at], Some(&text[at + 1..])),
         None => (text, None),
@@ -203,8 +215,12 @@ pub(crate) fn record(text: &str) -> Record<'_> {
         }
     }
     // Some writers put `ID=` in the positional part, as PIN records do.
-    let mut fields: Vec<&str> = positional.split_whitespace().collect();
-    if let Some(pos) = fields.iter().position(|f| f.starts_with("ID=")) {
+    let mut fields: Vec<&str> = positional.split_ascii_whitespace().collect();
+    let base = positional.as_ptr() as usize;
+    if let Some(pos) = fields.iter().position(|f| {
+        let at = f.as_ptr() as usize - base;
+        f.starts_with("ID=") && quote.as_ref().is_none_or(|q| !q.contains(&at))
+    }) {
         id = Some(&fields[pos][3..]);
         fields.remove(pos);
     }
@@ -221,4 +237,30 @@ pub(crate) fn quoted(text: &str) -> Option<(&str, &str, &str)> {
     let open = text.find('\'')?;
     let close = open + 1 + text[open + 1..].rfind('\'')?;
     Some((&text[..open], &text[open + 1..close], &text[close + 1..]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_preserves_apostrophes_semicolons_and_id_inside_quotes() {
+        let r = record("T 0 0 'Don't;cut ID=42' 1;0=1;ID=99");
+        assert_eq!(r.id, Some("99"));
+        assert_eq!(r.attributes, vec!["0=1"]);
+        assert_eq!(r.fields, vec!["T", "0", "0", "'Don't;cut", "ID=42'", "1"]);
+
+        let r2 = record("T 0 0 'BOARD ID=42' 1");
+        assert_eq!(r2.id, None);
+        assert_eq!(r2.fields, vec!["T", "0", "0", "'BOARD", "ID=42'", "1"]);
+    }
+
+    #[test]
+    fn structured_handles_hash_comments_and_braces_in_values() {
+        let s = structured("#@comment\n#&comment\nODB_SOURCE=Cadence {\nSTEP {\n    NAME=pcb\n}\n");
+        assert!(s.problems.is_empty(), "{:?}", s.problems);
+        assert_eq!(s.get("ODB_SOURCE").unwrap().value, "Cadence {");
+        assert_eq!(s.arrays.len(), 1);
+        assert_eq!(s.arrays[0].get("NAME").unwrap().value, "pcb");
+    }
 }

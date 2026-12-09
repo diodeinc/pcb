@@ -132,7 +132,7 @@ pub(crate) struct Cx<'a> {
     pub unknown_attributes: HashSet<String>,
 }
 
-impl Cx<'_> {
+impl<'a> Cx<'a> {
     pub fn error(&mut self, code: &'static str, path: &str, line: Option<usize>, message: String) {
         self.push(Severity::Error, code, path, line, message);
     }
@@ -156,6 +156,72 @@ impl Cx<'_> {
             line,
             message,
         });
+    }
+
+    /// Fork an independent child context for parallel layer validation, to be
+    /// merged back in deterministic order with [`Cx::merge`].
+    pub fn fork(&self) -> Cx<'a> {
+        Cx {
+            job: self.job,
+            diagnostics: Vec::new(),
+            v8: self.v8,
+            default_units: self.default_units,
+            ids: HashMap::new(),
+            id_paths: Vec::new(),
+            max_id: None,
+            user_symbols: HashMap::new(),
+            extra_attributes: self.extra_attributes.clone(),
+            unknown_attributes: self.unknown_attributes.clone(),
+        }
+    }
+
+    /// Merge a forked child context back in order, preserving first-seen IDs,
+    /// symbol references, and one-per-model unknown attribute warnings.
+    pub fn merge(&mut self, mut other: Cx<'a>) {
+        if let Some(m) = other.max_id {
+            self.max_id = Some(self.max_id.map_or(m, |cur| cur.max(m)));
+        }
+        for (sym, first) in other.user_symbols {
+            self.user_symbols.entry(sym).or_insert(first);
+        }
+        for d in other.diagnostics {
+            if d.code == "attribute-unknown"
+                && let Some((name, _)) = d.message.strip_prefix('`').and_then(|s| s.split_once('`'))
+                && !self.unknown_attributes.insert(name.to_string())
+            {
+                continue;
+            }
+            self.diagnostics.push(d);
+        }
+        if other.ids.is_empty() {
+            return;
+        }
+        let swapped = other.ids.len() > self.ids.len();
+        if swapped {
+            std::mem::swap(&mut self.ids, &mut other.ids);
+            std::mem::swap(&mut self.id_paths, &mut other.id_paths);
+        }
+        let offset = self.id_paths.len() as u32;
+        self.id_paths.extend(other.id_paths);
+        for (id, (pidx, line)) in other.ids {
+            let pidx = pidx + offset;
+            if let Some(slot) = self.ids.get_mut(&id) {
+                let (early, later) = if swapped {
+                    ((pidx, line), *slot)
+                } else {
+                    (*slot, (pidx, line))
+                };
+                *slot = early;
+                let msg = format!(
+                    "ID {id} is already used at {}:{}",
+                    self.id_paths[early.0 as usize], early.1
+                );
+                let path = self.id_paths[later.0 as usize].clone();
+                self.error("duplicate-id", &path, Some(later.1 as usize), msg);
+            } else {
+                self.ids.insert(id, (pidx, line));
+            }
+        }
     }
 
     /// The file's text, reporting non-ASCII content and over-long lines.
