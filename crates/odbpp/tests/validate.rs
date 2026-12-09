@@ -106,6 +106,15 @@ fn compliant_model_is_clean() {
         )),
     )]);
     assert!(tangent.is_empty(), "{tangent:#?}");
+    // A hole hugging a curved island, 0.1 µm inside it.
+    let curved = diagnostics(&[(
+        "steps/pcb/layers/top/features",
+        Some((
+            "OB 1 6 I\nOS 1 9\nOS 4 9\nOS 4 6\nOS 1 6\nOE\nOB 2 7 H\nOS 3 7\nOS 3 8\nOS 2 8\nOS 2 7",
+            "OB 5 8 I\nOC 5 8 5 5 Y\nOE\nOB 7.9999 5 H\nOC 2.0201 5 5.01 5 N\nOC 7.9999 5 5.01 5 N",
+        )),
+    )]);
+    assert!(curved.is_empty(), "{curved:#?}");
 }
 
 #[test]
@@ -333,6 +342,17 @@ fn each_violation_reports_its_rule() {
                 Some((
                     "OB 2 7 H\nOS 3 7\nOS 3 8\nOS 2 8\nOS 2 7",
                     "OB 12 7 H\nOS 13 7\nOS 13 8\nOS 12 8\nOS 12 7",
+                )),
+            )],
+            (Error, "surface-hole-outside"),
+        ),
+        (
+            "hole crossing its island's edge",
+            &[(
+                top,
+                Some((
+                    "OB 2 7 H\nOS 3 7\nOS 3 8\nOS 2 8\nOS 2 7",
+                    "OB 4.1 8 H\nOC 4.1 8 4.1 7.5 N",
                 )),
             )],
             (Error, "surface-hole-outside"),

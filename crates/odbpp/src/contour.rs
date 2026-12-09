@@ -125,25 +125,68 @@ pub(crate) fn check(polygon: &Polygon, mm: f64) -> Vec<Problem> {
     problems
 }
 
-/// The island's outline as points, for [`hole_inside`].
-pub(crate) fn ring(island: &Polygon, mm: f64) -> Vec<P> {
-    flatten(island, 0.001 / mm)
+/// An island's outline as edges, bucketed into horizontal bands so a point
+/// tests only the edges at its height.
+pub(crate) struct Ring {
+    edges: Vec<(P, P)>,
+    min_y: f64,
+    band: f64,
+    bands: Vec<Vec<usize>>,
 }
 
-/// Whether `hole` lies inside the island `ring`: one of its first points
-/// is strictly inside. Testing a few vertices tolerates holes that touch the
-/// boundary.
-pub(crate) fn hole_inside(ring: &[P], hole: &Polygon, mm: f64) -> bool {
-    // Points along arcs too: a circle touching the island has one endpoint.
-    flatten(hole, 0.001 / mm).iter().take(8).any(|&p| {
+pub(crate) fn ring(island: &Polygon, mm: f64) -> Ring {
+    let points = flatten(island, 0.001 / mm);
+    let n = points.len();
+    let edges: Vec<(P, P)> = (0..n).map(|i| (points[i], points[(i + 1) % n])).collect();
+    let min_y = points.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
+    let max_y = points.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
+    let count = ((n as f64).sqrt().ceil() as usize).clamp(1, 1024);
+    let band = ((max_y - min_y) / count as f64).max(1e-12);
+    let mut bands = vec![Vec::new(); count];
+    for (i, (a, b)) in edges.iter().enumerate() {
+        let index = |y: f64| (((y - min_y) / band) as usize).min(count - 1);
+        for list in &mut bands[index(a.y.min(b.y))..=index(a.y.max(b.y))] {
+            list.push(i);
+        }
+    }
+    Ring {
+        edges,
+        min_y,
+        band,
+        bands,
+    }
+}
+
+/// Whether `hole` lies inside the island `ring`: every point of the hole is
+/// inside or within 2 µm of the outline, which absorbs the chords' 1 µm
+/// error on either side and lets holes touch the island.
+pub(crate) fn hole_inside(ring: &Ring, hole: &Polygon, mm: f64) -> bool {
+    let tolerance = 0.002 / mm;
+    // Coarse chords suffice for the hole: they stay inside its area.
+    flatten(hole, 0.05 / mm).iter().all(|&p| {
+        let band = (p.y - ring.min_y) / ring.band;
         let mut inside = false;
-        for (i, &a) in ring.iter().enumerate() {
-            let b = ring[(i + 1) % ring.len()];
-            if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x) {
-                inside = !inside;
+        if band >= 0.0 && (band as usize) < ring.bands.len() {
+            for &i in &ring.bands[band as usize] {
+                let (a, b) = ring.edges[i];
+                if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x)
+                {
+                    inside = !inside;
+                }
             }
         }
         inside
+            || ring.edges.iter().any(|&(a, b)| {
+                let (ab, ap) = (b.sub(a), p.sub(a));
+                let t = ((ap.x * ab.x + ap.y * ab.y) / (ab.x * ab.x + ab.y * ab.y).max(1e-300))
+                    .clamp(0.0, 1.0);
+                p.sub(P {
+                    x: a.x + ab.x * t,
+                    y: a.y + ab.y * t,
+                })
+                .len()
+                    <= tolerance
+            })
     })
 }
 
