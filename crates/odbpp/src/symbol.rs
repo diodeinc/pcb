@@ -91,7 +91,9 @@ pub(crate) fn classify(name: &str) -> SymbolName<'_> {
         if !starts_num {
             continue;
         }
-        return match validate(params, min, slots.as_bytes(), check) {
+        return match validate(params, min, slots.as_bytes(), check)
+            .and_then(|()| thermal_layout(prefix, params))
+        {
             Ok(()) => SymbolName::Standard { prefix },
             Err(reason) => SymbolName::MalformedStandard { prefix, reason },
         };
@@ -214,6 +216,37 @@ fn validate(params: &str, min: usize, slots: &[u8], check: Check) -> Result<(), 
         }
     }
     Ok(())
+}
+
+/// Appendix A's fixed gap angles and spoke counts for thermals; `validate`
+/// has already parsed the angle (third) and spoke count (fourth) parameters.
+fn thermal_layout(prefix: &str, params: &str) -> Result<(), String> {
+    let mut p = params.split('x').skip(2);
+    let (Some(angle), Some(spokes)) = (
+        p.next().and_then(text::number),
+        p.next().and_then(text::index),
+    ) else {
+        return Ok(());
+    };
+    let by45 = angle % 45.0 == 0.0;
+    let ok = match prefix {
+        "s_thr" => angle == 45.0 && spokes == 4,
+        "s_tho" => by45 && matches!(spokes, 1 | 2 | 4),
+        "rc_ths" | "rc_tho" => by45,
+        "oblong_ths" => match spokes {
+            2 => angle == 0.0 || angle == 90.0,
+            4 => angle == 0.0 || angle == 45.0 || angle == 90.0,
+            _ => true,
+        },
+        _ => true,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "angle {angle} with {spokes} spokes is not a layout {prefix} allows"
+        ))
+    }
 }
 
 fn eps(scale: f64) -> f64 {

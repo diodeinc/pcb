@@ -378,7 +378,8 @@ impl Reader<'_> {
                 return;
             }
             self.symbol_ref(cx, n, f[4]);
-            self.positive(cx, n, "resize factor", f[5]);
+            // A signed size change: negative shrinks the symbol.
+            cx.number(self.path, n, "resize factor", f[5]);
             6
         } else {
             self.symbol_ref(cx, n, f[3]);
@@ -629,45 +630,15 @@ impl Reader<'_> {
     }
 
     fn end_surface(&mut self, cx: &mut Cx, surface: Surface) {
-        let path = self.path;
-        let Some(first) = surface.polygons.first() else {
-            cx.error(
-                "surface-empty",
-                path,
-                Some(surface.line),
-                "a surface must have at least one polygon".into(),
-            );
+        if !polygon_set(
+            cx,
+            self.path,
+            surface.line,
+            &surface.polygons,
+            self.mm,
+            "surface",
+        ) {
             return;
-        };
-        if first.hole {
-            cx.error(
-                "surface-order",
-                path,
-                Some(first.line),
-                "a surface must start with an island; holes follow the island that holds them"
-                    .into(),
-            );
-        }
-        let mut island = (first, None);
-        for polygon in &surface.polygons[1..] {
-            if !polygon.hole {
-                island = (polygon, None);
-            } else if !island.0.hole
-                && !crate::contour::hole_inside(
-                    island
-                        .1
-                        .get_or_insert_with(|| crate::contour::ring(island.0, self.mm)),
-                    polygon,
-                    self.mm,
-                )
-            {
-                cx.error(
-                    "surface-hole-outside",
-                    path,
-                    Some(polygon.line),
-                    format!("hole is not inside the island at line {}", island.0.line),
-                );
-            }
         }
         let islands = surface.polygons.iter().filter(|p| !p.hole).count();
         let holes = surface.polygons.len() - islands;
@@ -738,11 +709,53 @@ fn coord(cx: &mut Cx, path: &str, n: usize, mm: f64, token: &str) -> Option<f64>
     Some(v)
 }
 
+/// Check the polygons of one surface or contour together: there is at least
+/// one, the first is an island, and each hole lies inside the island before
+/// it. Returns false when there are none.
+pub(crate) fn polygon_set(
+    cx: &mut Cx,
+    path: &str,
+    line: usize,
+    polygons: &[Polygon],
+    mm: f64,
+    kind: &str,
+) -> bool {
+    let Some(first) = polygons.first() else {
+        let message = format!("a {kind} must have at least one polygon");
+        cx.error("surface-empty", path, Some(line), message);
+        return false;
+    };
+    if first.hole {
+        let message =
+            format!("a {kind} must start with an island; holes follow the island that holds them");
+        cx.error("surface-order", path, Some(first.line), message);
+    }
+    let mut island = (first, None);
+    for polygon in &polygons[1..] {
+        if !polygon.hole {
+            island = (polygon, None);
+        } else if !island.0.hole
+            && !crate::contour::hole_inside(
+                island
+                    .1
+                    .get_or_insert_with(|| crate::contour::ring(island.0, mm)),
+                polygon,
+                mm,
+            )
+        {
+            let message = format!("hole is not inside the island at line {}", island.0.line);
+            cx.error("surface-hole-outside", path, Some(polygon.line), message);
+        }
+    }
+    true
+}
+
 fn check_symbol_cycle(cx: &mut Cx, path: &str, direct_refs: &[String]) {
-    let Some(start) = path
+    let lower = path.to_ascii_lowercase();
+    let Some(start) = lower
         .strip_prefix("symbols/")
         .and_then(|rest| rest.strip_suffix("/features"))
-        .map(str::to_ascii_lowercase)
+        .map(str::to_string)
     else {
         return;
     };

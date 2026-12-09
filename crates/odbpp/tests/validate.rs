@@ -18,7 +18,7 @@ const BASE: &[(&str, &str)] = &[
         "STEP {\nCOL=1\nNAME=PCB\n}\n\
          LAYER {\nROW=1\nCONTEXT=BOARD\nTYPE=COMPONENT\nNAME=COMP_+_TOP\nPOLARITY=POSITIVE\n}\n\
          LAYER {\nROW=2\nCONTEXT=BOARD\nTYPE=SIGNAL\nNAME=TOP\nPOLARITY=POSITIVE\n}\n\
-         LAYER {\nROW=3\nCONTEXT=BOARD\nTYPE=SIGNAL\nNAME=BOTTOM\nPOLARITY=POSITIVE\n}\n\
+         LAYER {\nROW=3\nCONTEXT=BOARD\nTYPE=SIGNAL\nNAME=BOTTOM\nID=2\nPOLARITY=POSITIVE\n}\n\
          LAYER {\nROW=4\nCONTEXT=BOARD\nTYPE=DRILL\nNAME=DRILL\nPOLARITY=POSITIVE\nSTART_NAME=TOP\nEND_NAME=BOTTOM\n}\n",
     ),
     ("steps/pcb/stephdr", "UNITS=MM\nX_DATUM=0\nY_DATUM=0\n"),
@@ -115,6 +115,12 @@ fn compliant_model_is_clean() {
         )),
     )]);
     assert!(curved.is_empty(), "{curved:#?}");
+    // A negative resize factor shrinks the pad.
+    let shrunk = diagnostics(&[(
+        "steps/pcb/layers/drill/features",
+        Some(("P 5 8 0 P 0 0", "P 5 8 -1 0 -50 P 0 0")),
+    )]);
+    assert!(shrunk.is_empty(), "{shrunk:#?}");
 }
 
 #[test]
@@ -617,6 +623,33 @@ fn each_violation_reports_its_rule() {
             )],
             (Error, "netlist-point"),
         ),
+        (
+            "line thermal with three spokes",
+            &[(
+                "steps/pcb/layers/bottom/features",
+                Some(("UNITS=MM\n", "UNITS=MM\n$0 s_thr100x60x45x3x10\n")),
+            )],
+            (Error, "symbol-malformed"),
+        ),
+        (
+            "top net point naming an unknown layer",
+            &[(
+                "steps/pcb/netlists/cadnet/netlist",
+                Some(("0 0.002 2 2 T e e", "0 0.002 2 2 T e e ld=99")),
+            )],
+            (Error, "netlist-point"),
+        ),
+        (
+            "package contour hole outside its island",
+            &[(
+                "steps/pcb/eda/data",
+                Some((
+                    "CR 3 0 0.3\n",
+                    "CT\nOB 0 0 I\nOS 0 1\nOS 1 1\nOS 1 0\nOS 0 0\nOE\nOB 5 5 H\nOS 6 5\nOS 6 6\nOS 5 6\nOS 5 5\nOE\nCE\n",
+                )),
+            )],
+            (Error, "surface-hole-outside"),
+        ),
     ];
     for (name, edits, expected) in cases {
         let found = codes(edits);
@@ -645,7 +678,7 @@ fn features_and_symbols_edge_cases() {
 
     // Circular user-defined symbols report `symbol-cycle`.
     let diags = run(&[
-        ("symbols/a/features", "UNITS=MM\n$0 b\nP 0 0 0 P 0 0\n"),
+        ("Symbols/a/features", "UNITS=MM\n$0 b\nP 0 0 0 P 0 0\n"),
         ("symbols/b/features", "UNITS=MM\n$0 a\nP 0 0 0 P 0 0\n"),
     ]);
     assert!(
@@ -750,14 +783,14 @@ fn extra_files_sysattr_zones_boms_and_cross_side_names() {
     assert!(
         with_extra(&[(
             "steps/pcb/zones",
-            "UNITS=MM\nZONE z1\nLYR 1\nS P 0\nOB 0 0 I\nOS 0 5\nOS 5 5\nOS 5 0\nOS 0 0\nOE\nSE\n",
+            "UNITS=MM\nZONE z1\nLYR 2\nS P 0\nOB 0 0 I\nOS 0 5\nOS 5 5\nOS 5 0\nOS 0 0\nOE\nSE\n",
         )])
         .is_empty()
     );
     assert_eq!(
         with_extra(&[(
             "steps/pcb/zones",
-            "UNITS=MM\nZONE z1\nLYR 1\nZONE z1\nLYR 1\n",
+            "UNITS=MM\nZONE z1\nLYR 2\nS P 0\nOB 0 0 I\nOS 0 5\nOS 5 5\nOS 5 0\nOS 0 0\nOE\nSE\nZONE z1\nLYR 2\nS P 0\nOB 0 0 I\nOS 0 5\nOS 5 5\nOS 5 0\nOS 0 0\nOE\nSE\n",
         )]),
         vec![(Error, "zone-duplicate")]
     );
@@ -777,6 +810,26 @@ fn extra_files_sysattr_zones_boms_and_cross_side_names() {
             "HEADER\nHEADER_END\nLNFILE 1 missing.txt\nFILE_END\n",
         )]),
         vec![(Warning, "bom-lnfile")]
+    );
+    assert_eq!(
+        with_extra(&[(
+            "steps/pcb/boms/bom/bom",
+            "HEADER\nHEADER_END\nFILE_END\nCP\nCP_END\n",
+        )]),
+        vec![(Error, "bom-section")]
+    );
+    // A zone is exactly one surface, and its holes lie inside its islands.
+    assert_eq!(
+        with_extra(&[("steps/pcb/zones", "UNITS=MM\nZONE z1\nLYR 2\n")]),
+        vec![(Error, "zone-surface")]
+    );
+    assert_eq!(
+        with_extra(&[(
+            "steps/pcb/zones",
+            "UNITS=MM\nZONE z1\nLYR 2\nS P 0\nOB 0 0 I\nOS 0 5\nOS 5 5\nOS 5 0\nOS 0 0\nOE\n\
+             OB 6 6 H\nOS 7 6\nOS 7 7\nOS 6 7\nOS 6 6\nOE\nSE\n",
+        )]),
+        vec![(Error, "surface-hole-outside")]
     );
 
     // Cross-side duplicate component reference designator.

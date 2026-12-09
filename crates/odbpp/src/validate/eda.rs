@@ -278,7 +278,7 @@ fn read_eda(
             match f.first().copied() {
                 Some("CE") => {
                     let c = contour.take().expect("inside contour");
-                    finish_contour(cx, path, n, c, "contour", "CE");
+                    finish_contour(cx, path, n, c, ("contour", "CE"), units.mm());
                     continue;
                 }
                 Some("OB" | "OS" | "OC" | "OE") => {
@@ -850,18 +850,17 @@ fn netlist_point(
     ) {
         return Some("end point must be e|m and exposure e|c|p|s".into());
     }
-    if side == "I" {
-        let Some(ld) = f[at + 2..].iter().find_map(|tok| tok.strip_prefix("ld=")) else {
-            return Some("inner-layer net point (side I) must specify `ld=<layer_id>`".into());
-        };
-        let Some(uid) = text::index(ld).and_then(|v| u32::try_from(v).ok()) else {
-            return Some(format!("`ld={ld}` is not a valid layer ID"));
-        };
-        if !step_layer_ids.is_empty() && !step_layer_ids.contains(&uid) {
-            return Some(format!("`ld={uid}` is not a matrix or layer ID"));
+    // `ld=` is required on inner points and must resolve wherever it appears.
+    match f[at + 2..].iter().find_map(|tok| tok.strip_prefix("ld=")) {
+        None if side == "I" => {
+            Some("inner-layer net point (side I) must specify `ld=<layer_id>`".into())
         }
+        None => None,
+        Some(ld) => match text::index(ld).and_then(|v| u32::try_from(v).ok()) {
+            Some(uid) if step_layer_ids.contains(&uid) => None,
+            _ => Some(format!("`ld={ld}` is not a matrix or layer ID")),
+        },
     }
-    None
 }
 
 fn finish_contour(
@@ -869,8 +868,8 @@ fn finish_contour(
     path: &str,
     end_line: usize,
     (start, open, polygons): (usize, Option<Polygon>, Vec<Polygon>),
-    kind: &str,
-    end_tag: &str,
+    (kind, end_tag): (&str, &str),
+    mm: f64,
 ) {
     if open.is_some() {
         cx.error(
@@ -880,25 +879,7 @@ fn finish_contour(
             format!("{end_tag} ends the {kind} inside a polygon"),
         );
     }
-    if let Some(first) = polygons.first() {
-        if first.hole {
-            cx.error(
-                "surface-order",
-                path,
-                Some(first.line),
-                format!(
-                    "a {kind} must start with an island; holes follow the island that holds them"
-                ),
-            );
-        }
-    } else {
-        cx.error(
-            "surface-empty",
-            path,
-            Some(start),
-            format!("a {kind} must have at least one polygon"),
-        );
-    }
+    super::features::polygon_set(cx, path, start, &polygons, mm, kind);
 }
 
 /// Validate `steps/<step>/zones`: `ZONE`, `LYR`, `PRP` and surface records.
@@ -907,6 +888,17 @@ fn check_zones(cx: &mut Cx, path: &str, text: &str, matrix_layer_ids: &HashSet<u
     let mut zone_names = HashSet::new();
     let mut zone_layers: Option<HashSet<u32>> = None;
     let mut surface: Option<(usize, Option<Polygon>, Vec<Polygon>)> = None;
+    // The current zone's line and its number of surfaces; a zone is one surface.
+    let mut zone_line = None;
+    let mut zone_surfaces = 0;
+    let one_surface = |cx: &mut Cx, zone: Option<usize>, count: usize| {
+        if let Some(line) = zone
+            && count != 1
+        {
+            let message = format!("a zone is one surface, this has {count}");
+            cx.error("zone-surface", path, Some(line), message);
+        }
+    };
 
     for line in text::lines(text) {
         let (n, t) = (line.number, line.text);
@@ -915,7 +907,8 @@ fn check_zones(cx: &mut Cx, path: &str, text: &str, matrix_layer_ids: &HashSet<u
             match f.first().copied() {
                 Some("SE") => {
                     let s = surface.take().expect("inside surface");
-                    finish_contour(cx, path, n, s, "surface", "SE");
+                    finish_contour(cx, path, n, s, ("surface", "SE"), units.mm());
+                    zone_surfaces += 1;
                     continue;
                 }
                 Some("OB" | "OS" | "OC" | "OE") => {
@@ -965,6 +958,7 @@ fn check_zones(cx: &mut Cx, path: &str, text: &str, matrix_layer_ids: &HashSet<u
                     cx.id(path, n, id);
                 }
                 zone_layers = Some(HashSet::new());
+                one_surface(cx, zone_line.replace(n), std::mem::take(&mut zone_surfaces));
             }
             Some("LYR") => {
                 let Some(layers) = zone_layers.as_mut() else {
@@ -978,9 +972,7 @@ fn check_zones(cx: &mut Cx, path: &str, text: &str, matrix_layer_ids: &HashSet<u
                 };
                 for tok in &f[1..] {
                     match text::index(tok).and_then(|v| u32::try_from(v).ok()) {
-                        Some(uid)
-                            if matrix_layer_ids.is_empty() || matrix_layer_ids.contains(&uid) =>
-                        {
+                        Some(uid) if matrix_layer_ids.contains(&uid) => {
                             layers.insert(uid);
                         }
                         Some(uid) => {
@@ -1055,6 +1047,7 @@ fn check_zones(cx: &mut Cx, path: &str, text: &str, matrix_layer_ids: &HashSet<u
             "surface has no SE record".into(),
         );
     }
+    one_surface(cx, zone_line, zone_surfaces);
 }
 
 /// Validate `steps/<step>/boms/<bom>/bom` section structure, QLF values and
@@ -1075,6 +1068,11 @@ fn check_boms(cx: &mut Cx, base: &str) {
             let Some(&kind) = f.first() else {
                 continue;
             };
+            if ended {
+                let message = format!("`{kind}` follows FILE_END, which must be the last record");
+                cx.error("bom-section", path, Some(n), message);
+                break;
+            }
             match kind {
                 "HEADER" | "DESC_ALIASES" | "RD_CPN" | "CPN_MPN" | "CP" => {
                     if let Some((open, open_line)) = section {
