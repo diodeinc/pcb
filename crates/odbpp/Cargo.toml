@@ -1,0 +1,16 @@
+[package]
+name = "odbpp"
+version = "0.1.0"
+edition.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "ODB++Design product model loading and specification validation"
+license = "MIT OR Apache-2.0"
+keywords = ["pcb", "odb", "eda", "validation"]
+categories = ["parsing", "hardware-support"]
+
+[dependencies]
+anyhow = { workspace = true }
+flate2 = { workspace = true }
+tar = { workspace = true }
+zip = { workspace = true }

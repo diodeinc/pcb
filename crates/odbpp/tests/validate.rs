@@ -1,0 +1,332 @@
+//! A small hand-written product model that follows the ODB++Design 8.1
+//! specification validates clean, and each single violation of a rule
+//! reports that rule.
+
+use odbpp::{Diagnostic, Job, Severity, validate};
+
+const BASE: &[(&str, &str)] = &[
+    (
+        "misc/info",
+        "UNITS=MM\nPRODUCT_MODEL_NAME=fixture\nODB_VERSION_MAJOR=8\nODB_VERSION_MINOR=1\nCREATION_DATE=20261209.120000\n",
+    ),
+    (
+        "fonts/standard",
+        "XSIZE 0.302000\nYSIZE 0.302000\nOFFSET 0.0\n",
+    ),
+    (
+        "matrix/matrix",
+        "STEP {\nCOL=1\nNAME=PCB\n}\n\
+         LAYER {\nROW=1\nCONTEXT=BOARD\nTYPE=COMPONENT\nNAME=COMP_+_TOP\nPOLARITY=POSITIVE\n}\n\
+         LAYER {\nROW=2\nCONTEXT=BOARD\nTYPE=SIGNAL\nNAME=TOP\nPOLARITY=POSITIVE\n}\n\
+         LAYER {\nROW=3\nCONTEXT=BOARD\nTYPE=SIGNAL\nNAME=BOTTOM\nPOLARITY=POSITIVE\n}\n\
+         LAYER {\nROW=4\nCONTEXT=BOARD\nTYPE=DRILL\nNAME=DRILL\nPOLARITY=POSITIVE\nSTART_NAME=TOP\nEND_NAME=BOTTOM\n}\n",
+    ),
+    ("steps/pcb/stephdr", "UNITS=MM\nX_DATUM=0\nY_DATUM=0\n"),
+    (
+        "steps/pcb/profile",
+        "UNITS=MM\nF 1\nS P 0\nOB 0 0 I\nOS 0 10\nOS 10 10\nOS 10 0\nOS 0 0\nOE\nSE\n",
+    ),
+    (
+        "steps/pcb/layers/top/features",
+        "UNITS=MM\nF 5\n$0 r500\n$1 rect1000x600\n@0 .smd\n@1 .pad_usage\n@2 .string\n&0 hello\n\
+         P 2 2 1 P 0 0;0,1=0\n\
+         P 8 2 1 P 0 8 45;0,1=0\n\
+         L 2 2 8 2 0 P 0\n\
+         A 5 5 6 5 5.5 5 0 P 0 Y\n\
+         S P 0;2=0\nOB 1 6 I\nOS 1 9\nOS 4 9\nOS 4 6\nOS 1 6\nOE\nOB 2 7 H\nOS 3 7\nOS 3 8\nOS 2 8\nOS 2 7\nOE\nSE\n",
+    ),
+    ("steps/pcb/layers/bottom/features", "UNITS=MM\n"),
+    (
+        "steps/pcb/layers/drill/features",
+        "UNITS=MM\n$0 r300\n@0 .drill\nP 5 8 0 P 0 0;0=0\n",
+    ),
+    (
+        "steps/pcb/layers/drill/tools",
+        "UNITS=MM\nTOOLS {\nNUM=1\nTYPE=PLATED\nTYPE2=STANDARD\nMIN_TOL=0\nMAX_TOL=0\nBIT=\nFINISH_SIZE=300\nDRILL_SIZE=350\n}\n",
+    ),
+    (
+        "steps/pcb/layers/comp_+_top/components",
+        "UNITS=MM\nCMP 0 5 2 0 N R1 RES\nTOP 0 2 2 0 N 0 0 1\nTOP 1 8 2 0 N 1 0 2\n",
+    ),
+    (
+        "steps/pcb/eda/data",
+        "HDR fixture\nUNITS=MM\nLYR top\n#@0 .critical_net\n\
+         NET n1;0\nSNT TOP T 0 0\nFID C 0 0\n\
+         NET n2\nSNT TOP T 0 1\nFID C 0 1\n\
+         PKG R0603 6 -3.5 -0.3 3.5 0.3\nRC -3.5 -0.3 7 0.6\n\
+         PIN 1 S -3 0 0 E S\nRC -3.5 -0.3 1 0.6\n\
+         PIN 2 S 3 0 0 E S\nCR 3 0 0.3\n",
+    ),
+    (
+        "steps/pcb/netlists/cadnet/netlist",
+        "UNITS=MM\nH optimize N staggered N\n$0 n1\n$1 n2\n0 0.002 2 2 T e e\n1 0.002 8 2 T e e\n",
+    ),
+];
+
+type Edit<'a> = (&'a str, Option<(&'a str, &'a str)>);
+
+/// The base model inside an archive root directory, with `edits` applied:
+/// `(path, Some((from, to)))` replaces text in a file, `(path, None)`
+/// removes it.
+fn diagnostics(edits: &[Edit]) -> Vec<Diagnostic> {
+    let files = BASE.iter().filter_map(|&(path, text)| {
+        let mut text = text.to_string();
+        for (edit_path, edit) in edits {
+            if *edit_path != path {
+                continue;
+            }
+            let (from, to) = (*edit)?;
+            assert!(text.contains(from), "{path} has no `{from}`");
+            text = text.replacen(from, to, 1);
+        }
+        Some((format!("job/{path}"), text.into_bytes()))
+    });
+    let jobs = Job::from_files("fixture", files);
+    assert_eq!(jobs.len(), 1);
+    validate(&jobs[0]).diagnostics
+}
+
+fn codes(edits: &[(&str, Option<(&str, &str)>)]) -> Vec<(Severity, &'static str)> {
+    diagnostics(edits)
+        .into_iter()
+        .map(|d| (d.severity, d.code))
+        .collect()
+}
+
+#[test]
+fn compliant_model_is_clean() {
+    let found = diagnostics(&[]);
+    assert!(found.is_empty(), "{found:#?}");
+}
+
+#[test]
+fn compressed_members_are_read() {
+    // `UNITS=MM`, `F 2`, `$0 r100` and two pads, UNIX compressed.
+    const FEATURES_Z: &[u8] = &[
+        0x1f, 0x9d, 0x90, 0x55, 0x9c, 0x24, 0xa1, 0x32, 0xa5, 0x47, 0x93, 0x26, 0x0a, 0x8c, 0x80,
+        0x90, 0xa1, 0x80, 0x04, 0x0c, 0x10, 0x72, 0x62, 0xc0, 0x80, 0xa1, 0x00, 0x0a, 0x88, 0x18,
+        0x17, 0x41, 0x3c, 0xb4, 0xf8, 0x90, 0xa2, 0x45, 0x8c, 0x18, 0x37, 0x6a, 0xd4, 0xa8, 0x00,
+    ];
+    let files = BASE
+        .iter()
+        .filter(|(path, _)| *path != "steps/pcb/layers/bottom/features")
+        .map(|(path, text)| (path.to_string(), text.as_bytes().to_vec()))
+        .chain([(
+            "steps/pcb/layers/bottom/features.Z".to_string(),
+            FEATURES_Z.to_vec(),
+        )]);
+    let job = &Job::from_files("fixture", files)[0];
+    let features = job.file("steps/pcb/layers/bottom/features").unwrap();
+    assert!(features.compressed);
+    assert!(features.data.ends_with(b"P 1 1 0 P 0 0\nP 1 1 0 P 0 0\n"));
+    let found = validate(job).diagnostics;
+    assert!(found.is_empty(), "{found:#?}");
+}
+
+#[test]
+fn each_violation_reports_its_rule() {
+    use Severity::{Error, Warning};
+    let top = "steps/pcb/layers/top/features";
+    let cases: &[(&str, &[Edit], (Severity, &str))] = &[
+        (
+            "island wound counterclockwise",
+            &[(
+                "steps/pcb/profile",
+                Some(("OS 0 10\nOS 10 10\nOS 10 0", "OS 10 0\nOS 10 10\nOS 0 10")),
+            )],
+            (Error, "polygon-orientation"),
+        ),
+        (
+            "hole wound clockwise",
+            &[(
+                top,
+                Some(("OS 3 7\nOS 3 8\nOS 2 8", "OS 2 8\nOS 3 8\nOS 3 7")),
+            )],
+            (Error, "polygon-orientation"),
+        ),
+        (
+            "bow tie island",
+            &[(
+                top,
+                Some(("OS 1 9\nOS 4 9\nOS 4 6", "OS 4 9\nOS 1 9\nOS 4 6")),
+            )],
+            (Error, "polygon-self-intersection"),
+        ),
+        (
+            "island whose vertex touches another edge",
+            &[(top, Some(("OS 4 9\nOS 4 6", "OS 4 9\nOS 2.5 9\nOS 4 6")))],
+            (Error, "polygon-self-intersection"),
+        ),
+        (
+            "repeated first point",
+            &[(top, Some(("OB 1 6 I\n", "OB 1 6 I\nOS 1 6\n")))],
+            (Warning, "polygon-zero-length-edge"),
+        ),
+        (
+            "unclosed polygon",
+            &[(top, Some(("OS 4 6\nOS 1 6\nOE", "OS 4 6\nOE")))],
+            (Error, "polygon-not-closed"),
+        ),
+        (
+            "arc ends off its circle",
+            &[(top, Some(("A 5 5 6 5 5.5 5", "A 5 5 6.2 5 5.5 5")))],
+            (Warning, "arc-inconsistent"),
+        ),
+        (
+            "arc drawn with a rectangle",
+            &[(top, Some(("A 5 5 6 5 5.5 5 0", "A 5 5 6 5 5.5 5 1")))],
+            (Error, "arc-symbol"),
+        ),
+        (
+            "number in exponent notation",
+            &[(top, Some(("P 2 2 1", "P 2e0 2 1")))],
+            (Error, "number-syntax"),
+        ),
+        (
+            "malformed standard symbol",
+            &[(top, Some(("$1 rect1000x600", "$1 rect1000")))],
+            (Error, "symbol-malformed"),
+        ),
+        (
+            "user symbol without a definition",
+            &[(top, Some(("$1 rect1000x600", "$1 my_pad")))],
+            (Error, "symbol-missing"),
+        ),
+        (
+            "TEXT attribute value outside the & table",
+            &[(top, Some(("S P 0;2=0", "S P 0;2=1")))],
+            (Error, "attribute-value"),
+        ),
+        (
+            "feature count that does not match",
+            &[(top, Some(("F 5", "F 4")))],
+            (Warning, "feature-count"),
+        ),
+        (
+            "drill sizes written in mm",
+            &[(
+                "steps/pcb/layers/drill/tools",
+                Some((
+                    "FINISH_SIZE=300\nDRILL_SIZE=350",
+                    "FINISH_SIZE=0.3\nDRILL_SIZE=0.35",
+                )),
+            )],
+            (Warning, "tools-size-units"),
+        ),
+        (
+            "illegal tool TYPE2",
+            &[(
+                "steps/pcb/layers/drill/tools",
+                Some(("TYPE2=STANDARD", "TYPE2=BLIND")),
+            )],
+            (Error, "tools-type2"),
+        ),
+        (
+            "FID past the end of its layer",
+            &[("steps/pcb/eda/data", Some(("FID C 0 1", "FID C 0 5")))],
+            (Error, "fid-ref"),
+        ),
+        (
+            "toeprint pointing at another pin's subnet",
+            &[(
+                "steps/pcb/layers/comp_+_top/components",
+                Some(("TOP 1 8 2 0 N 1 0 2", "TOP 1 8 2 0 N 0 0 2")),
+            )],
+            (Error, "toeprint-net-ref"),
+        ),
+        (
+            "component referring to a missing package",
+            &[(
+                "steps/pcb/layers/comp_+_top/components",
+                Some(("CMP 0", "CMP 1")),
+            )],
+            (Error, "component-package-ref"),
+        ),
+        (
+            "package without an outline",
+            &[("steps/pcb/eda/data", Some(("RC -3.5 -0.3 7 0.6\n", "")))],
+            (Error, "pkg-outline"),
+        ),
+        (
+            "missing standard font",
+            &[("fonts/standard", None)],
+            (Error, "missing-file"),
+        ),
+        (
+            "matrix layer without features",
+            &[("steps/pcb/layers/bottom/features", None)],
+            (Error, "missing-file"),
+        ),
+        (
+            "empty component layer without a components file",
+            &[
+                ("steps/pcb/layers/comp_+_top/components", None),
+                ("steps/pcb/eda/data", Some(("SNT TOP T 0 0", "SNT TRC"))),
+                ("steps/pcb/eda/data", Some(("SNT TOP T 0 1", "SNT TRC"))),
+            ],
+            (Error, "missing-file"),
+        ),
+        (
+            "file without UNITS",
+            &[("steps/pcb/stephdr", Some(("UNITS=MM\n", "")))],
+            (Error, "units-missing"),
+        ),
+        (
+            "drill span upside down",
+            &[(
+                "matrix/matrix",
+                Some((
+                    "START_NAME=TOP\nEND_NAME=BOTTOM",
+                    "START_NAME=BOTTOM\nEND_NAME=TOP",
+                )),
+            )],
+            (Error, "matrix-span"),
+        ),
+        (
+            "illegal product model name",
+            &[(
+                "misc/info",
+                Some(("PRODUCT_MODEL_NAME=fixture", "PRODUCT_MODEL_NAME=fix ture")),
+            )],
+            (Error, "illegal-name"),
+        ),
+        (
+            "step repeating an unknown step",
+            &[(
+                "steps/pcb/stephdr",
+                Some((
+                    "Y_DATUM=0\n",
+                    "Y_DATUM=0\nSTEP-REPEAT {\nNAME=board\nX=0\nY=0\nDX=1\nDY=1\nNX=2\nNY=1\nANGLE=0\nFLIP=NO\nMIRROR=NO\n}\n",
+                )),
+            )],
+            (Error, "step-repeat"),
+        ),
+        (
+            "netlist point on an unknown net",
+            &[(
+                "steps/pcb/netlists/cadnet/netlist",
+                Some(("1 0.002 8 2", "2 0.002 8 2")),
+            )],
+            (Error, "netlist-point"),
+        ),
+        (
+            "info without PRODUCT_MODEL_NAME",
+            &[(
+                "misc/info",
+                Some(("PRODUCT_MODEL_NAME=fixture", "JOB_NAME=fixture")),
+            )],
+            (Warning, "info-product-model-name"),
+        ),
+    ];
+    for (name, edits, expected) in cases {
+        let found = codes(edits);
+        assert!(
+            found.contains(expected),
+            "{name}: expected {expected:?}, found {found:?}"
+        );
+        assert!(
+            found.iter().all(|c| c.1 == expected.1),
+            "{name}: expected only {expected:?}, found {found:?}"
+        );
+    }
+}

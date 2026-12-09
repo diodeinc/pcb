@@ -3329,6 +3329,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "odbpp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "flate2",
+ "tar",
+ "zip",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4040,6 +4050,7 @@ dependencies = [
  "mimalloc",
  "minijinja",
  "notify",
+ "odbpp",
  "open",
  "pathdiff",
  "pcb-command-runner",
