@@ -405,6 +405,7 @@ impl Reader<'_> {
                         .1
                         .get_or_insert_with(|| crate::contour::ring(island.0, self.mm)),
                     polygon,
+                    self.mm,
                 )
             {
                 cx.error(

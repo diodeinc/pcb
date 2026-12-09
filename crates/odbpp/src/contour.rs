@@ -130,13 +130,12 @@ pub(crate) fn ring(island: &Polygon, mm: f64) -> Vec<P> {
     flatten(island, 0.001 / mm)
 }
 
-/// Whether `hole` lies inside the island `ring`: one of its first vertices
+/// Whether `hole` lies inside the island `ring`: one of its first points
 /// is strictly inside. Testing a few vertices tolerates holes that touch the
 /// boundary.
-pub(crate) fn hole_inside(ring: &[P], hole: &Polygon) -> bool {
-    let mut points = vec![hole.start];
-    points.extend(hole.edges.iter().take(7).map(|e| e.to()));
-    points.iter().any(|&p| {
+pub(crate) fn hole_inside(ring: &[P], hole: &Polygon, mm: f64) -> bool {
+    // Points along arcs too: a circle touching the island has one endpoint.
+    flatten(hole, 0.001 / mm).iter().take(8).any(|&p| {
         let mut inside = false;
         for (i, &a) in ring.iter().enumerate() {
             let b = ring[(i + 1) % ring.len()];

@@ -97,6 +97,15 @@ fn codes(edits: &[(&str, Option<(&str, &str)>)]) -> Vec<(Severity, &'static str)
 fn compliant_model_is_clean() {
     let found = diagnostics(&[]);
     assert!(found.is_empty(), "{found:#?}");
+    // A full-circle hole touching its island at its start point.
+    let tangent = diagnostics(&[(
+        "steps/pcb/layers/top/features",
+        Some((
+            "OB 2 7 H\nOS 3 7\nOS 3 8\nOS 2 8\nOS 2 7",
+            "OB 4 7.5 H\nOC 4 7.5 3.5 7.5 N",
+        )),
+    )]);
+    assert!(tangent.is_empty(), "{tangent:#?}");
 }
 
 #[test]
