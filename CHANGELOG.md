@@ -8,6 +8,10 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+### Added
+
+- `pcb odb validate` checks ODB++ product models, as directories or tar, tgz, `.tar.Z` or zip archives, against the ODB++Design 8.1 specification. It reports each broken rule with a stable code, as an error where the specification requires the rule and a warning where it recommends it, and exits non-zero when a model has errors.
+
 ### Changed
 
 - `pcb step export` writes silkscreen about a quarter smaller and faster to load. Shallow joints between silkscreen strokes become sharp corners where those stay within KiCad's 5 µm maximum error of the round joint, and the silkscreen and solder mask faces of each side share one plane and one surface model.

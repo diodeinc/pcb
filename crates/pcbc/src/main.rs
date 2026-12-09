@@ -40,6 +40,7 @@ mod lsp;
 mod migrate;
 mod mod_cmd;
 mod new;
+mod odb;
 mod open;
 #[path = "mod/mod.rs"]
 mod pcb_mod;
@@ -189,6 +190,9 @@ enum Commands {
     /// Gerber X2 parser and rendering tool
     Gerber(gerber::GerberArgs),
 
+    /// ODB++ product model tools
+    Odb(odb::OdbArgs),
+
     /// Export a KiCad board to STEP without kicad-cli
     Step(step::StepArgs),
 
@@ -276,6 +280,7 @@ fn run() -> anyhow::Result<()> {
         Commands::Simulate(args) => sim::execute(args),
         Commands::Ipc2581(args) => ipc2581::execute(args, resolution),
         Commands::Gerber(args) => gerber::execute(args, resolution),
+        Commands::Odb(args) => odb::execute(args),
         Commands::Step(args) => step::execute(args),
         Commands::Gltf(args) => gltf::execute(args),
         Commands::Rectify(args) => rectify::execute(args),
