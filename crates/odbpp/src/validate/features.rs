@@ -710,7 +710,7 @@ fn coord(cx: &mut Cx, path: &str, n: usize, mm: f64, token: &str) -> Option<f64>
 }
 
 /// Check the polygons of one surface or contour together: there is at least
-/// one, the first is an island, and each hole lies inside the island before
+/// one, the first is an island, and each hole lies inside an island before
 /// it. Returns false when there are none.
 pub(crate) fn polygon_set(
     cx: &mut Cx,
@@ -730,20 +730,19 @@ pub(crate) fn polygon_set(
             format!("a {kind} must start with an island; holes follow the island that holds them");
         cx.error("surface-order", path, Some(first.line), message);
     }
-    let mut island = (first, None);
-    for polygon in &polygons[1..] {
+    // Islands precede the holes they contain, though not always directly:
+    // Altium writes every island of a surface before its holes.
+    let mut islands: Vec<(&Polygon, Option<crate::contour::Ring>)> = Vec::new();
+    for polygon in polygons {
         if !polygon.hole {
-            island = (polygon, None);
-        } else if !island.0.hole
-            && !crate::contour::hole_inside(
-                island
-                    .1
-                    .get_or_insert_with(|| crate::contour::ring(island.0, mm)),
-                polygon,
-                mm,
-            )
+            islands.push((polygon, None));
+        } else if !islands.is_empty()
+            && !islands.iter_mut().rev().any(|(island, ring)| {
+                let ring = ring.get_or_insert_with(|| crate::contour::ring(island, mm));
+                crate::contour::hole_inside(ring, polygon, mm)
+            })
         {
-            let message = format!("hole is not inside the island at line {}", island.0.line);
+            let message = "hole is not inside any island before it".to_string();
             cx.error("surface-hole-outside", path, Some(polygon.line), message);
         }
     }

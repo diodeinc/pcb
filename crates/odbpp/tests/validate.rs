@@ -121,6 +121,15 @@ fn compliant_model_is_clean() {
         Some(("P 5 8 0 P 0 0", "P 5 8 -1 0 -50 P 0 0")),
     )]);
     assert!(shrunk.is_empty(), "{shrunk:#?}");
+    // Every island first, then the holes: the hole belongs to the first island.
+    let islands_first = diagnostics(&[(
+        "steps/pcb/layers/top/features",
+        Some((
+            "OE\nOB 2 7 H",
+            "OE\nOB 5 6 I\nOS 5 9\nOS 8 9\nOS 8 6\nOS 5 6\nOE\nOB 2 7 H",
+        )),
+    )]);
+    assert!(islands_first.is_empty(), "{islands_first:#?}");
     // A both-side point with an unknown ld= falls back to TOP and BOTTOM.
     let both = diagnostics(&[(
         "steps/pcb/netlists/cadnet/netlist",
