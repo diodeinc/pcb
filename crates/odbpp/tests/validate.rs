@@ -363,6 +363,87 @@ fn each_violation_reports_its_rule() {
             )],
             (Error, "netlist-point"),
         ),
+        (
+            "UNITS directive after symbol table",
+            &[(
+                top,
+                Some(("UNITS=MM\nF 5\n$0 r500\n", "F 5\n$0 r500\nUNITS=MM\n")),
+            )],
+            (Error, "units-order"),
+        ),
+        (
+            "coordinate outside ±2540 mm",
+            &[(top, Some(("L 2 2 8 2 0 P 0", "L 2 2 3000 2 0 P 0")))],
+            (Error, "coord-range"),
+        ),
+        (
+            "degenerate single-point arc",
+            &[(
+                top,
+                Some(("A 5 5 6 5 5.5 5 0 P 0 Y", "A 5 5 5 5 5 5 0 P 0 Y")),
+            )],
+            (Error, "arc-degenerate"),
+        ),
+        (
+            "obsolete hole standard symbol",
+            &[(
+                "steps/pcb/layers/bottom/features",
+                Some(("UNITS=MM\n", "UNITS=MM\n$0 hole20xpx1x1\n")),
+            )],
+            (Warning, "symbol-hole"),
+        ),
+        (
+            "symbol table entry after features",
+            &[(top, Some(("SE\n", "SE\n$2 r100\n")))],
+            (Error, "symbol-table"),
+        ),
+        (
+            "duplicate attribute table index",
+            &[(top, Some(("@0 .smd\n", "@0 .smd\n@0 .smd\n")))],
+            (Error, "attribute-table"),
+        ),
+        (
+            "non-numeric feature count",
+            &[(top, Some(("F 5\n", "F five\n")))],
+            (Error, "record-fields"),
+        ),
+        (
+            "non-numeric line dcode",
+            &[(top, Some(("L 2 2 8 2 0 P 0", "L 2 2 8 2 0 P bad")))],
+            (Error, "record-fields"),
+        ),
+        (
+            "invalid barcode type",
+            &[(
+                "steps/pcb/layers/bottom/features",
+                Some((
+                    "UNITS=MM\n",
+                    "UNITS=MM\nB 1 1 CODE128 standard P 0 E 0.1 1 N N N N T 'ABC'\n",
+                )),
+            )],
+            (Error, "record-fields"),
+        ),
+        (
+            "non-positive text character width",
+            &[(
+                "steps/pcb/layers/bottom/features",
+                Some(("UNITS=MM\n", "UNITS=MM\nT 1 1 standard P 0 0 1 1 'HI' 1\n")),
+            )],
+            (Error, "record-fields"),
+        ),
+        (
+            "negative standard symbol parameter",
+            &[(
+                "steps/pcb/layers/bottom/features",
+                Some(("UNITS=MM\n", "UNITS=MM\n$0 r-13.1234\n")),
+            )],
+            (Error, "symbol-malformed"),
+        ),
+        (
+            "corner radius exceeds half of rectangle height",
+            &[(top, Some(("$1 rect1000x600", "$1 rect1000x600xr400")))],
+            (Error, "symbol-malformed"),
+        ),
     ];
     for (name, edits, expected) in cases {
         let found = codes(edits);
@@ -375,6 +456,81 @@ fn each_violation_reports_its_rule() {
             "{name}: expected only {expected:?}, found {found:?}"
         );
     }
+}
+
+#[test]
+fn features_and_symbols_edge_cases() {
+    use Severity::Error;
+    let run = |extra: &[(&str, &str)]| {
+        let files = BASE
+            .iter()
+            .filter(|(p, _)| !extra.iter().any(|(ep, _)| ep == p))
+            .chain(extra.iter())
+            .map(|(p, t)| (format!("job/{p}"), t.as_bytes().to_vec()));
+        validate(&Job::from_files("fixture", files)[0]).diagnostics
+    };
+
+    // Circular user-defined symbols report `symbol-cycle`.
+    let diags = run(&[
+        ("symbols/a/features", "UNITS=MM\n$0 b\nP 0 0 0 P 0 0\n"),
+        ("symbols/b/features", "UNITS=MM\n$0 a\nP 0 0 0 P 0 0\n"),
+    ]);
+    assert!(
+        diags
+            .iter()
+            .all(|d| (d.severity, d.code) == (Error, "symbol-cycle"))
+            && !diags.is_empty(),
+        "expected symbol-cycle: {diags:#?}"
+    );
+
+    // User symbol with reserved standard prefix is an Error.
+    let diags = run(&[
+        (
+            "symbols/r043x075s/features",
+            "UNITS=MM\n$0 r10\nP 0 0 0 P 0 0\n",
+        ),
+        (
+            "steps/pcb/layers/bottom/features",
+            "UNITS=MM\n$0 r043x075s\nP 0 0 0 P 0 0\n",
+        ),
+    ]);
+    assert_eq!(
+        diags
+            .iter()
+            .map(|d| (d.severity, d.code))
+            .collect::<Vec<_>>(),
+        vec![(Error, "symbol-reserved-prefix")]
+    );
+
+    // Layer profile with two surfaces reports `profile-shape`.
+    let surf = "S P 0\nOB 0 0 I\nOS 0 5\nOS 5 5\nOS 5 0\nOS 0 0\nOE\nSE\n";
+    let diags = run(&[(
+        "steps/pcb/layers/top/profile",
+        &format!("UNITS=MM\n{surf}{surf}"),
+    )]);
+    assert_eq!(
+        diags
+            .iter()
+            .map(|d| (d.severity, d.code))
+            .collect::<Vec<_>>(),
+        vec![(Error, "profile-shape")]
+    );
+
+    // Valid T/B quoting & orientations and Appendix A families validate clean.
+    let diags = run(&[(
+        "steps/pcb/layers/bottom/features",
+        "UNITS=MM\n\
+         $0 oblong_ths100x60x45x4x10x15xr\n\
+         $1 dogbone100x80x20x20x10xr\n\
+         $2 dogbone100x80x20x20x10xsx5\n\
+         $3 cross100x100x20x20x50x50xs5\n\
+         $4 null0\n\
+         @0 .string\n&0 ok\n\
+         T 1 1 standard P 8 45 1 1 1 'BOARD ID=42' 1;0=0;ID=99\n\
+         T 1 2 standard P 0 1 1 1 'Don't;cut' 0;0=0\n\
+         B 1 3 UPC39 standard P 8 45 E 0.1 1 Y N N Y T 'BAR;ID=1';0=0\n",
+    )]);
+    assert!(diags.is_empty(), "expected clean: {diags:#?}");
 }
 
 #[test]
