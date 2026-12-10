@@ -280,7 +280,7 @@ fn run() -> anyhow::Result<()> {
         Commands::Simulate(args) => sim::execute(args),
         Commands::Ipc2581(args) => ipc2581::execute(args, resolution),
         Commands::Gerber(args) => gerber::execute(args, resolution),
-        Commands::Odb(args) => odb::execute(args),
+        Commands::Odb(args) => odb::execute(args, resolution),
         Commands::Step(args) => step::execute(args),
         Commands::Gltf(args) => gltf::execute(args),
         Commands::Rectify(args) => rectify::execute(args),

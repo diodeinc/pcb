@@ -28,18 +28,43 @@ pub(crate) fn lines(text: &str) -> impl Iterator<Item = Line<'_>> {
 /// A decimal number as ODB++ writes them: optional sign, digits, at most one
 /// period. Exponents, commas and other notations are not numbers.
 pub(crate) fn number(token: &str) -> Option<f64> {
-    let digits = token.strip_prefix(['-', '+']).unwrap_or(token);
-    let mut seen_digit = false;
+    const POW10: [f64; 16] = [
+        1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+    ];
+    let (neg, digits) = match token.as_bytes().first() {
+        Some(b'-') => (true, &token[1..]),
+        Some(b'+') => (false, &token[1..]),
+        _ => (false, token),
+    };
+    let mut mantissa: u64 = 0;
+    let mut digit_count: usize = 0;
+    let mut frac: usize = 0;
     let mut seen_point = false;
-    for c in digits.chars() {
-        match c {
-            '0'..='9' => seen_digit = true,
-            '.' if !seen_point => seen_point = true,
+    for b in digits.bytes() {
+        match b {
+            b'0'..=b'9' => {
+                digit_count += 1;
+                if digit_count <= 15 {
+                    mantissa = mantissa * 10 + u64::from(b - b'0');
+                }
+                if seen_point {
+                    frac += 1;
+                }
+            }
+            b'.' if !seen_point => seen_point = true,
             _ => return None,
         }
     }
-    if !seen_digit {
+    if digit_count == 0 {
         return None;
+    }
+    if digit_count <= 15 && frac < POW10.len() {
+        let val = if frac == 0 {
+            mantissa as f64
+        } else {
+            mantissa as f64 / POW10[frac]
+        };
+        return Some(if neg { -val } else { val });
     }
     token.parse().ok()
 }

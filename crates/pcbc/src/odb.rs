@@ -1,9 +1,14 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
+use odbpp::to_artwork::{Matrix, layer_artwork};
 use odbpp::{Diagnostic, Job, Report, Severity};
+use pcb_ipc2581_tools::commands::render::{RenderTarget, render_artwork};
+use pcb_ipc2581_tools::geometry::composite::odb::odb_composite;
+use pcb_ipc2581_tools::{BoardSide, RenderFormat};
+use pcb_ir::geom::Resolution;
 
 #[derive(Args)]
 pub struct OdbArgs {
@@ -22,12 +27,99 @@ enum Commands {
         #[arg(long)]
         all: bool,
     },
+    /// Render the finished board an ODB++ product model describes, or one of
+    /// its layers, to SVG, PNG, or terminal graphics
+    Render {
+        /// Product model directory, or .tgz, .tar or .zip archive
+        #[arg(value_hint = clap::ValueHint::AnyPath)]
+        path: PathBuf,
+        /// Step to render; defaults to the step no other step places
+        #[arg(long)]
+        step: Option<String>,
+        /// Render only this matrix layer's features
+        #[arg(long, conflicts_with = "side")]
+        layer: Option<String>,
+        /// Render only this side of the finished board
+        #[arg(long)]
+        side: Option<BoardSide>,
+        /// Output file path. If omitted, auto renders to the terminal when possible.
+        #[arg(short, long, value_hint = clap::ValueHint::FilePath)]
+        output: Option<PathBuf>,
+        /// Render format. Auto infers SVG/PNG from output extension or uses terminal graphics.
+        #[arg(short, long, default_value = "auto")]
+        format: RenderFormat,
+    },
 }
 
-pub fn execute(args: OdbArgs) -> Result<()> {
+pub fn execute(args: OdbArgs, resolution: Resolution) -> Result<()> {
     match args.command {
         Commands::Validate { paths, all } => validate(&paths, all),
+        Commands::Render {
+            path,
+            step,
+            layer,
+            side,
+            output,
+            format,
+        } => render(
+            &path,
+            step.as_deref(),
+            layer.as_deref(),
+            side,
+            output.as_deref(),
+            format,
+            resolution,
+        ),
     }
+}
+
+fn render(
+    path: &Path,
+    step: Option<&str>,
+    layer: Option<&str>,
+    side: Option<BoardSide>,
+    output: Option<&Path>,
+    format: RenderFormat,
+    resolution: Resolution,
+) -> Result<()> {
+    let sides = side.map_or(vec![BoardSide::Top, BoardSide::Bottom], |side| vec![side]);
+    let subject = match layer {
+        Some(layer) => format!("ODB++ layer {layer}"),
+        None => format!(
+            "ODB++ {} view",
+            sides
+                .iter()
+                .map(BoardSide::to_string)
+                .collect::<Vec<_>>()
+                .join(" and ")
+        ),
+    };
+    let target = RenderTarget::resolve(output, format, &subject)?;
+    let jobs = Job::load(path).with_context(|| format!("Failed to read {}", path.display()))?;
+    let [job] = jobs.as_slice() else {
+        bail!(
+            "{} holds {} product models; render one at a time",
+            path.display(),
+            jobs.len()
+        );
+    };
+    let step = match step {
+        Some(step) => step.to_ascii_lowercase(),
+        None => Matrix::read(job)?.root_step(job)?,
+    };
+    let options = pcb_ir::render::RenderOptions::default().with_accuracy(resolution.accuracy);
+    if let Some(layer) = layer {
+        let artwork = layer_artwork(job, &step, layer)?;
+        drop(jobs);
+        return render_artwork(&artwork, target, output, &subject, &options);
+    }
+    let composite = odb_composite(job, &step, &sides)
+        .with_context(|| format!("Failed to render {}", path.display()))?;
+    drop(jobs);
+    let options = options
+        .with_styles(composite.styles)
+        .with_viewport(composite.viewport);
+    render_artwork(&composite.artwork, target, output, &subject, &options)
 }
 
 fn validate(paths: &[PathBuf], all: bool) -> Result<()> {

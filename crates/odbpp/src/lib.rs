@@ -15,6 +15,7 @@ mod job;
 mod symbol;
 mod sysattr;
 mod text;
+pub mod to_artwork;
 mod validate;
 pub mod write;
 
