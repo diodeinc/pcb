@@ -1252,33 +1252,50 @@ pub(super) fn extract_slot(
 }
 
 /// The end centers and radius of a stadium outline: two half circles of one
-/// radius joined by straight sides.
+/// radius, bulging away from each other, joined by two tangent sides.
 fn stadium_axis(contour: &ContourBuf) -> Option<(Point, Point, f64)> {
     let mut current = contour.cmds.first().filter(|c| c.op == PathOp::MoveTo)?.p0;
-    let mut ends = Vec::new();
+    // Each cap: its center, radius, chord, and the point halfway along it.
+    let mut caps = Vec::new();
     let mut sides = Vec::new();
     for cmd in &contour.cmds[1..] {
         match cmd.op {
             PathOp::ArcTo => {
-                let center = cmd.p1;
+                let (center, from) = (cmd.p1, current - cmd.p1);
                 let half = Point::new((current.x + cmd.p0.x) / 2.0, (current.y + cmd.p0.y) / 2.0);
                 if (half - center).length() > tol::EPSILON_MM {
                     return None;
                 }
-                ends.push((center, (current - center).length()));
+                let crest = if cmd.clockwise {
+                    Point::new(from.y, -from.x)
+                } else {
+                    Point::new(-from.y, from.x)
+                };
+                caps.push((center, from.length(), cmd.p0 - current, crest));
             }
-            PathOp::LineTo => sides.push((current - cmd.p0).length()),
-            PathOp::Close => continue,
+            PathOp::LineTo if (current - cmd.p0).length() > tol::EPSILON_MM => {
+                sides.push((current - cmd.p0).length())
+            }
+            PathOp::LineTo | PathOp::Close => {}
             _ => return None,
         }
         current = cmd.p0;
     }
-    let [(a, ra), (b, rb)] = ends[..] else {
+    let [(a, ra, chord_a, crest_a), (b, rb, chord_b, crest_b)] = caps[..] else {
         return None;
     };
-    let length = (b - a).length();
-    let sides_fit = sides
-        .iter()
-        .all(|&side| side <= tol::EPSILON_MM || (side - length).abs() <= tol::EPSILON_MM);
-    ((ra - rb).abs() <= tol::EPSILON_MM && sides_fit).then_some((a, b, ra))
+    let axis = b - a;
+    let length = axis.length();
+    let dot = |u: Point, v: Point| u.x * v.x + u.y * v.y;
+    let fits = (ra - rb).abs() <= tol::EPSILON_MM
+        && length > tol::EPSILON_MM
+        && sides.len() == 2
+        && sides
+            .iter()
+            .all(|&side| (side - length).abs() <= tol::EPSILON_MM)
+        && dot(chord_a, axis).abs() <= tol::EPSILON_MM * length
+        && dot(chord_b, axis).abs() <= tol::EPSILON_MM * length
+        && dot(crest_a, axis) < 0.0
+        && dot(crest_b, axis) > 0.0;
+    fits.then_some((a, b, ra))
 }

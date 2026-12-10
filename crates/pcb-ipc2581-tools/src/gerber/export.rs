@@ -2071,8 +2071,7 @@ mod tests {
 
     #[test]
     fn gerber_export_writes_separate_nc_drill_files_with_routes() {
-        let ipc = ipc::Ipc2581::parse(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <IPC-2581 revision="C" xmlns="http://webstds.ipc.org/2581">
   <Content roleRef="owner">
     <FunctionMode mode="FABRICATION"/>
@@ -2125,9 +2124,8 @@ mod tests {
       </Step>
     </CadData>
   </Ecad>
-</IPC-2581>"#,
-        )
-        .unwrap();
+</IPC-2581>"#;
+        let ipc = ipc::Ipc2581::parse(xml).unwrap();
         let files = manufacturing_files(&ipc, ArtworkScope::Board);
         for absent in ["Drill.gbr", "Route.gbr", "Edge_Cuts.gm1", "PTH_Slots.drl"] {
             assert!(!files.contains_key(absent), "{absent} was exported");
@@ -2146,6 +2144,41 @@ mod tests {
         assert!(
             npth.contains("T01C0.6\n") && npth.contains("X5.0Y5.0G85X7.0Y5.0"),
             "{npth}"
+        );
+        // Drawn the other way round it is the same slot; with its caps
+        // bowing inward it is no oval, and the export refuses it.
+        let reversed = xml
+            .replace(
+                r#"<PolyBegin x="5" y="5.3"/>"#,
+                r#"<PolyBegin x="7" y="5.3"/>"#,
+            )
+            .replace(
+                r#"<PolyStepCurve x="5" y="4.7" centerX="5" centerY="5" clockwise="false"/>
+                <PolyStepSegment x="7" y="4.7"/>
+                <PolyStepCurve x="7" y="5.3" centerX="7" centerY="5" clockwise="false"/>
+                <PolyStepSegment x="5" y="5.3"/>"#,
+                r#"<PolyStepCurve x="7" y="4.7" centerX="7" centerY="5" clockwise="true"/>
+                <PolyStepSegment x="5" y="4.7"/>
+                <PolyStepCurve x="5" y="5.3" centerX="5" centerY="5" clockwise="true"/>
+                <PolyStepSegment x="7" y="5.3"/>"#,
+            );
+        let files = manufacturing_files(
+            &ipc::Ipc2581::parse(&reversed).unwrap(),
+            ArtworkScope::Board,
+        );
+        assert!(files["NPTH.drl"].contains("G85"), "{}", files["NPTH.drl"]);
+        let inward = xml.replace(r#"clockwise="false""#, r#"clockwise="true""#);
+        let design = import_design(
+            &ipc::Ipc2581::parse(&inward).unwrap(),
+            Resolution::default(),
+        );
+        let options = ManufacturingExportOptions {
+            view: ArtworkScope::Board,
+            relief_debug_dir: None,
+            include_auxiliary_layers: false,
+        };
+        assert!(
+            build_manufacturing_package(&design.unwrap(), &options, Resolution::default()).is_err()
         );
     }
 
