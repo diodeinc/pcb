@@ -10,15 +10,19 @@ use ipc2581::types::{LayerFunction, MountType, PackagePinMountType, Side as IpcS
 use odbpp::from_artwork::{Lowered, Tag, lower_artwork_layer};
 use odbpp::write::{Attr, Drill, DrillType2, Features, Layer, LayerType, Polygon, um};
 use pcb_ir::dialects::ipc::{
-    ArtworkScope, BoardArrayFabricationProfile, Design, FeatureKind, LayerId, LayoutPurpose,
-    LayoutStepKind, SpecRef,
+    ArtworkScope, BoardArrayFabricationProfile, Design, FeatureKind, FeatureRole, LayerId,
+    LayoutPurpose, LayoutStepKind, PlatingKind, SpecRef,
 };
 use pcb_ir::dialects::nc;
+use pcb_ir::geom::dfm::BBoxIndex;
 use pcb_ir::geom::path::ContourBuf;
 use pcb_ir::geom::region::simplify_shapes;
-use pcb_ir::geom::{Affine2, BBox, ContourSet, FillRule, Point, Polarity, Resolution};
+use pcb_ir::geom::{
+    Affine2, BBox, ContourSet, FillRule, GeometryAccuracy, Point, Polarity, Resolution,
+};
 use rayon::prelude::*;
 
+use super::nets::segment_distance;
 use super::{PlannedStep, stackup};
 use crate::accessors::castellations::EdgeHoles;
 use crate::gerber::{
@@ -37,11 +41,41 @@ pub(super) struct DrillSummary {
     pub has_castellated: bool,
     pub has_plated_slots: bool,
     pub step_has_pressfit: Vec<bool>,
+    pub step_plugs_vias: Vec<bool>,
 }
 
 pub(super) type StepRows = Vec<Vec<Lowered<String>>>;
-pub(super) type StepNc = Vec<Vec<(nc::Object, bool)>>;
+pub(super) type StepNc = Vec<Vec<(nc::Object, HoleSpecs)>>;
 type PlannedRow = (Layer, Vec<Lowered<String>>);
+/// The row of backdrills `bd`: the matrix runs top to bottom, so one drilled
+/// from the bottom is bottom2top, and its stop layer is named as its row is.
+fn backdrill_row(imported: &Design, copper: &[Symbol], bd: Backdrill, steps: usize) -> PlannedRow {
+    let name = |n: usize| imported.resolve(copper[n - 1]).to_string();
+    let stop = odbpp::write::legal_name(&name(bd.stop)).to_ascii_uppercase();
+    let mut attrs = vec![(".backdrill_penetrate_stop_layer".into(), stop)];
+    if bd.drilled_from_bottom() {
+        attrs.push((".drill_layer_direction".into(), "bottom2top".into()));
+    }
+    let layer = Layer {
+        name: format!("backdrill_l{}_l{}", bd.from, bd.to),
+        kind: LayerType::Backdrill,
+        dielectric_name: None,
+        span: Some((name(bd.from.min(bd.to)), name(bd.from.max(bd.to)))),
+        attrs,
+    };
+    (layer, vec![Lowered::default(); steps])
+}
+
+/// A hole fill or coating layer's protection, the copper it spans by number
+/// from 1 (`None` when it lies on a side), and its document row if it gets one.
+type Mark = (Protection, Option<(usize, usize)>, Option<Layer>);
+/// A [`Mark`] with the hole centres it marks in each step.
+type ProtectionLayer = (
+    Protection,
+    Option<(usize, usize)>,
+    Option<Layer>,
+    Vec<HashSet<(i64, i64)>>,
+);
 
 /// Plan every matrix row once for the model and lower each step onto it.
 #[allow(clippy::too_many_arguments)]
@@ -53,6 +87,7 @@ pub(super) fn lower_layers(
     fab_profile: Option<&BoardArrayFabricationProfile>,
     scope: ArtworkScope,
     include_auxiliary_layers: bool,
+    impedances: &[(Symbol, Symbol)],
     resolution: Resolution,
 ) -> Result<(Vec<Layer>, StepRows, StepNc, DrillSummary)> {
     let part = gerber_part_for_ipc_view(imported, scope)?;
@@ -128,6 +163,7 @@ pub(super) fn lower_layers(
                         part,
                         resolution,
                         is_vcut,
+                        impedances,
                     )?;
                     if is_vcut && per_step.iter().all(|l| l.features.is_empty()) {
                         return Ok(Vec::new());
@@ -173,8 +209,11 @@ pub(super) fn lower_layers(
         planned.push(((1, idx), layer, vec![Lowered::default(); steps.len()]));
     }
 
-    // 3. Drill rows across all steps, by plating and copper span.
-    let (drills, step_ncs, summary) = drill_rows_across_steps(imported, copper, steps, scope)?;
+    // 3. Drill rows across all steps, by plating and copper span, then the
+    // documents of the vias filled, capped or plugged, as KiCad orders them.
+    let protection = hole_protection(imported, copper, steps)?;
+    let (drills, step_ncs, summary) =
+        drill_rows_across_steps(imported, copper, steps, scope, protection)?;
     for (idx, (layer, per_step)) in drills.into_iter().enumerate() {
         planned.push(((3, idx), layer, per_step));
     }
@@ -209,6 +248,7 @@ pub(super) fn lower_layers(
 /// repeated instance also paints this layer, ODB++ cannot express cross-step
 /// final cutouts natively, so only that layer falls back to flattened artwork
 /// on the root step.
+#[allow(clippy::too_many_arguments)]
 fn lower_planned_layer_across_steps(
     imported: &Design,
     primitives: &StandardPrimitives<'_>,
@@ -217,11 +257,21 @@ fn lower_planned_layer_across_steps(
     part: GerberPart,
     resolution: Resolution,
     force_vcut: bool,
+    impedances: &[(Symbol, Symbol)],
 ) -> Result<Vec<Lowered<String>>> {
     let tag_fn = |meta: &ObjectAttributes| {
         let mut t = tag(meta);
         if force_vcut && !t.attrs.contains(&Attr::set(".vcut")) {
             t.attrs.push(Attr::set(".vcut"));
+        }
+        if let Some(spec) = &meta.impedance
+            && let Some(id) = impedances
+                .iter()
+                .position(|&(layer, s)| layer == plan.layer.name && imported.resolve(s) == spec)
+        {
+            t.attrs.push(Attr::set(".imp_line"));
+            t.attrs
+                .push(Attr::number(".imp_constraint_id", id as i64 + 1));
         }
         t
     };
@@ -290,6 +340,29 @@ fn placement_count(steps: &[PlannedStep<'_>], target: Symbol) -> usize {
         }
     }
     *counts.get(&target).unwrap_or(&0)
+}
+
+/// The (copper layer, impedance spec) of each impedance-controlled trace,
+/// by layer then spec name: `.imp_constraint_id` is the index plus one.
+pub(super) fn impedance_constraints(imported: &Design, copper: &[Symbol]) -> Vec<(Symbol, Symbol)> {
+    let doc = &imported.geometry;
+    let mut out: Vec<_> = doc
+        .features
+        .iter()
+        .filter_map(|f| {
+            let spec = doc.impedance_spec(f)?;
+            let layer = doc.layers.get(doc.feature_set(f)?.layer as usize)?;
+            Some((layer.source_layer_ref, spec))
+        })
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .filter(|(layer, _)| copper.contains(layer))
+        .collect();
+    out.sort_by_cached_key(|&(layer, spec)| {
+        let pos = copper.iter().position(|&c| c == layer);
+        (pos, imported.resolve(spec).to_string())
+    });
+    out
 }
 
 /// What an artwork object's Gerber attributes say in ODB++.
@@ -378,22 +451,106 @@ impl PressFitPins {
     }
 }
 
-fn has_laser_spec(imported: &Design, refs: &[SpecRef]) -> bool {
-    refs.iter().any(|s| {
-        imported.specs.get(&s.spec).is_some_and(|spec| {
-            spec.items.iter().any(|item| {
+/// What a hole's `SpecRef`s and plating say of how it is drilled.
+#[derive(Debug, Clone, Default)]
+pub(super) struct HoleSpecs {
+    pub laser: bool,
+    /// Plated `VIA_CAPPED`: capped when also filled.
+    pub capped: bool,
+    /// One per side at most, each from a `Spec` of its own.
+    pub backdrills: Vec<Backdrill>,
+}
+
+/// A backdrill removing a hole's plating from copper layer `from` through
+/// `to`, short of `stop`, by copper number from 1, and leaving at most
+/// `max_stub` mm of it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Backdrill {
+    pub from: usize,
+    pub to: usize,
+    pub stop: usize,
+    pub max_stub: f64,
+}
+
+impl HoleSpecs {
+    fn of<'a>(
+        imported: &Design,
+        copper: &[Symbol],
+        refs: impl Iterator<Item = &'a SpecRef>,
+    ) -> Self {
+        let mut specs = Self::default();
+        for spec in refs.filter_map(|r| imported.specs.get(&r.spec)) {
+            specs.laser |= spec.items.iter().any(|item| {
                 imported.resolve(item.element).eq_ignore_ascii_case("Tool")
                     && item
                         .item_type
                         .is_some_and(|ty| imported.resolve(ty).eq_ignore_ascii_case("LASER"))
-            })
-        })
-    })
+            });
+            specs
+                .backdrills
+                .extend(Backdrill::of(imported, copper, spec));
+        }
+        specs
+    }
 }
 
-/// Every NC hole/slot of one step's drill and rout layers paired with whether
-/// its source `SpecRef` chain declares a `Tool type="LASER"`.
-fn nc_with_laser_for_step(imported: &Design, step_id: u32) -> Result<Vec<(nc::Object, bool)>> {
+impl Backdrill {
+    /// Whether it is drilled from the bottom side, toward its stop layer.
+    pub fn drilled_from_bottom(&self) -> bool {
+        self.from > self.stop
+    }
+
+    /// The IPC-2581C `Backdrill` start and must-not-cut layers and maximum
+    /// stub of one `Spec`. It reaches the copper layer next to the one it must
+    /// not cut, so without that layer its depth is unknown and it is left out.
+    fn of(imported: &Design, copper: &[Symbol], spec: &ipc2581::types::Spec) -> Option<Self> {
+        let (mut start, mut stop, mut max_stub) = (None, None, 0.0);
+        let number =
+            |layer: Option<Symbol>| Some(copper.iter().position(|c| Some(*c) == layer)? + 1);
+        for item in spec
+            .items
+            .iter()
+            .filter(|item| imported.resolve(item.element) == "Backdrill")
+        {
+            let property = item.properties.first();
+            match item.item_type.map(|ty| imported.resolve(ty)) {
+                Some("START_LAYER") => start = number(property.and_then(|p| p.layer_ref)),
+                Some("MUST_NOT_CUT_LAYER") => stop = number(property.and_then(|p| p.layer_ref)),
+                Some("MAX_STUB_LENGTH") => {
+                    let mm_per_unit =
+                        match property.and_then(|p| p.unit).map(|u| imported.resolve(u)) {
+                            Some("INCH") => 25.4,
+                            Some("MILS") => 0.0254,
+                            Some("MICRON") => 0.001,
+                            _ => 1.0,
+                        };
+                    max_stub = property.and_then(|p| p.value).unwrap_or(0.0) * mm_per_unit;
+                }
+                _ => {}
+            }
+        }
+        let (from, stop) = (start?, stop?);
+        let to = match from.cmp(&stop) {
+            std::cmp::Ordering::Less => stop - 1,
+            std::cmp::Ordering::Greater => stop + 1,
+            std::cmp::Ordering::Equal => return None,
+        };
+        Some(Self {
+            from,
+            to,
+            stop,
+            max_stub,
+        })
+    }
+}
+
+/// Every NC hole/slot of one step's drill and rout layers, with what the
+/// `SpecRef`s of its layer, set and feature say of how it is drilled.
+fn nc_with_specs_for_step(
+    imported: &Design,
+    copper: &[Symbol],
+    step_id: u32,
+) -> Result<Vec<(nc::Object, HoleSpecs)>> {
     let mut out = Vec::new();
     for (layer_index, layer) in imported.layer_definitions.iter().enumerate() {
         if !matches!(
@@ -410,27 +567,35 @@ fn nc_with_laser_for_step(imported: &Design, step_id: u32) -> Result<Vec<(nc::Ob
             })?;
         let mut nc = nc::Document::new();
         pcb_ir::dialects::ipc::lower_to_nc(&doc, &mut nc).map_err(anyhow::Error::msg)?;
-        let layer_laser = doc
+        let layer_refs = doc
             .layers
             .first()
-            .is_some_and(|l| has_laser_spec(imported, l.spec_refs.slice(&doc.spec_refs)));
-        let mut feature_laser = doc
+            .map_or(&[][..], |l| l.spec_refs.slice(&doc.spec_refs));
+        let mut feature_specs = doc
             .layers
             .iter()
             .flat_map(|l| l.features.slice(&doc.features))
             .filter(|f| matches!(f.kind, FeatureKind::Hole | FeatureKind::Slot))
             .map(|f| {
-                layer_laser
-                    || has_laser_spec(imported, f.spec_refs.slice(&doc.spec_refs))
-                    || f.set.is_some_and(|idx| {
-                        let refs = doc.feature_sets[idx as usize]
-                            .spec_refs
-                            .slice(&doc.spec_refs);
-                        has_laser_spec(imported, refs)
-                    })
+                let set_refs = f.set.map_or(&[][..], |idx| {
+                    doc.feature_sets[idx as usize]
+                        .spec_refs
+                        .slice(&doc.spec_refs)
+                });
+                let refs = layer_refs
+                    .iter()
+                    .chain(set_refs)
+                    .chain(f.spec_refs.slice(&doc.spec_refs));
+                HoleSpecs {
+                    capped: f.intent.plating == PlatingKind::ViaCapped,
+                    ..HoleSpecs::of(imported, copper, refs)
+                }
             });
         for object in nc.objects {
-            out.push((object, feature_laser.next().unwrap_or(layer_laser)));
+            let specs = feature_specs
+                .next()
+                .unwrap_or_else(|| HoleSpecs::of(imported, copper, layer_refs.iter()));
+            out.push((object, specs));
         }
     }
     Ok(out)
@@ -442,20 +607,31 @@ fn drill_rows_across_steps(
     copper: &[Symbol],
     steps: &[PlannedStep<'_>],
     scope: ArtworkScope,
+    protection: Vec<ProtectionLayer>,
 ) -> Result<(Vec<PlannedRow>, StepNc, DrillSummary)> {
     let edges = EdgeHoles::of(imported, scope)?;
     let mut summary = DrillSummary {
         step_has_pressfit: vec![false; steps.len()],
+        step_plugs_vias: vec![false; steps.len()],
         ..DrillSummary::default()
     };
     let mut groups = BTreeMap::<(nc::Plating, XncSpanKey), (Layer, Vec<Lowered<String>>)>::new();
+    let mut backdrills = BTreeMap::<(usize, usize, usize), (Layer, Vec<Lowered<String>>)>::new();
+    let mut documents: Vec<_> = protection
+        .iter()
+        .map(|(_, _, row, _)| {
+            row.clone()
+                .map(|row| (row, vec![Lowered::default(); steps.len()]))
+        })
+        .collect();
     let mut step_ncs = Vec::with_capacity(steps.len());
 
     for (step_idx, step) in steps.iter().enumerate() {
-        let nc_objects = nc_with_laser_for_step(imported, step.id)?;
+        let nc_objects = nc_with_specs_for_step(imported, copper, step.id)?;
+        let in_pads = vias_in_pads(imported, copper, step.id, &nc_objects)?;
         let pressfit = PressFitPins::for_step(imported, step.id);
 
-        for &(ref object, laser) in &nc_objects {
+        for (index, (object, specs)) in nc_objects.iter().enumerate() {
             let drill = match (object.plating, object.function) {
                 (nc::Plating::NonPlated, _) => Drill::NonPlated,
                 (nc::Plating::Plated, nc::Function::Via) => Drill::Via,
@@ -474,7 +650,7 @@ fn drill_rows_across_steps(
             }
             let center = Point::new((start.x + end.x) / 2.0, (start.y + end.y) / 2.0);
             let type2 = match drill {
-                Drill::Via if laser => DrillType2::Laser,
+                Drill::Via if specs.laser => DrillType2::Laser,
                 Drill::Plated
                     if object.function == nc::Function::Component
                         && pressfit.matches(object, center) =>
@@ -489,13 +665,89 @@ fn drill_rows_across_steps(
                 && object.function == nc::Function::Component
                 && edges.cuts_in_step(step.id, start, diameter);
             summary.has_castellated |= castellated;
-            let attrs: &[Attr] = if castellated {
-                &[Attr::set("castellated")]
-            } else {
-                &[]
-            };
-
+            let mut attrs = Vec::new();
+            if castellated {
+                attrs.push(Attr::set("castellated"));
+            }
             let span = xnc_span_key(copper, &object.span);
+            if drill == Drill::Via && !is_slot {
+                if in_pads.contains(&index) {
+                    attrs.push(Attr::set(".via_in_pad"));
+                }
+                // A mark protects the via under it only where the via is: a
+                // mark on one copper layer the vias ending there, a spanned
+                // one the vias within its span, and a sided one the vias
+                // reaching its face, so stacked vias keep their own.
+                let (from, to) = span.layer_numbers(copper.len());
+                let key = hole_key(start);
+                let mut kinds: Vec<_> = specs
+                    .capped
+                    .then_some(Protection::Cap { top: None })
+                    .into_iter()
+                    .collect();
+                for ((kind, marked, _, centers), document) in protection.iter().zip(&mut documents)
+                {
+                    let reaches = match (*kind, *marked) {
+                        (_, Some((a, b))) if a == b => from == a || to == a,
+                        (_, Some((a, b))) => a <= from && to <= b,
+                        (Protection::Plug { top } | Protection::Cover { top }, None) => {
+                            if top {
+                                from == 1
+                            } else {
+                                to == copper.len()
+                            }
+                        }
+                        _ => true,
+                    };
+                    if reaches && centers[step_idx].contains(&key) {
+                        // A cap on one layer caps the end of the via there.
+                        kinds.push(match (*kind, *marked) {
+                            (Protection::Cap { .. }, Some((a, b))) if a == b => Protection::Cap {
+                                top: Some(from == a),
+                            },
+                            (kind, _) => kind,
+                        });
+                        summary.step_plugs_vias[step_idx] |=
+                            matches!(kind, Protection::Fill | Protection::Plug { .. });
+                        if let Some((_, per_step)) = document {
+                            per_step[step_idx].features.hole(
+                                start,
+                                end,
+                                diameter,
+                                drill,
+                                type2,
+                                &[],
+                            );
+                        }
+                    }
+                }
+                for (name, top) in [(".ipc_via_type_top", true), (".ipc_via_type_bottom", false)] {
+                    if let Some(kind) = ipc_via_type(&kinds, top) {
+                        attrs.push(Attr::text(name, kind));
+                    }
+                }
+            }
+
+            // A backdrill gets a row of its own.
+            if object.plating == nc::Plating::Plated {
+                for &bd in &specs.backdrills {
+                    let (_, per_step) = backdrills
+                        .entry((bd.from, bd.to, bd.stop))
+                        .or_insert_with(|| backdrill_row(imported, copper, bd, steps.len()));
+                    // IPC-2581 gives no backdrill diameter, so the hole is
+                    // drawn at its own, as KiCad's ODB++ draws it.
+                    let stub = (bd.max_stub * 1e3).round() as i64;
+                    per_step[step_idx].features.hole(
+                        start,
+                        end,
+                        diameter,
+                        Drill::NonPlated,
+                        DrillType2::Standard,
+                        &[Attr::number(".backdrill_max_stub_drill", stub)],
+                    );
+                }
+            }
+
             let (_, per_step) = groups.entry((object.plating, span)).or_insert_with(|| {
                 let (from, to) = span.layer_numbers(copper.len());
                 let plating = match object.plating {
@@ -524,7 +776,7 @@ fn drill_rows_across_steps(
             let lowered = &mut per_step[step_idx];
             let index = lowered
                 .features
-                .hole(start, end, diameter, drill, type2, attrs);
+                .hole(start, end, diameter, drill, type2, &attrs);
             if let Some(net) = object.net {
                 lowered
                     .nets
@@ -534,7 +786,251 @@ fn drill_rows_across_steps(
         step_ncs.push(nc_objects);
     }
 
-    Ok((groups.into_values().collect(), step_ncs, summary))
+    let documents = documents
+        .into_iter()
+        .flatten()
+        .filter(|(_, per_step)| per_step.iter().any(|lowered| !lowered.features.is_empty()));
+    Ok((
+        groups
+            .into_values()
+            .chain(backdrills.into_values())
+            .chain(documents)
+            .collect(),
+        step_ncs,
+        summary,
+    ))
+}
+
+/// What a hole fill or coating layer does to the holes it marks, after
+/// IPC-4761.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Protection {
+    Fill,
+    /// On one side only when it marks a single copper layer.
+    Cap {
+        top: Option<bool>,
+    },
+    Plug {
+        top: bool,
+    },
+    Cover {
+        top: bool,
+    },
+}
+
+impl Protection {
+    /// The protection a layer marks, the copper it spans, and its document
+    /// row if it gets one, by its function and whether it spans copper or
+    /// lies on its sides, one entry per side. Covering and tenting are both
+    /// sided nonconductive coatings, which the mask already images; a sided
+    /// conductive coating is surface finish.
+    fn of(imported: &Design, copper: &[Symbol], layer: &ipc2581::types::ecad::Layer) -> Vec<Mark> {
+        let ends = layer
+            .span
+            .as_ref()
+            .and_then(|span| Some((span.from_layer?, span.to_layer?)));
+        let span = ends.map(|(from, to)| {
+            (
+                imported.resolve(from).to_string(),
+                imported.resolve(to).to_string(),
+            )
+        });
+        let numbers = ends.and_then(|(from, to)| {
+            let number = |l: Symbol| Some(copper.iter().position(|&c| c == l)? + 1);
+            let (a, b) = (number(from)?, number(to)?);
+            Some((a.min(b), a.max(b)))
+        });
+        let row = |name: String| Layer {
+            name,
+            kind: LayerType::Document,
+            dielectric_name: None,
+            span: span.clone(),
+            attrs: Vec::new(),
+        };
+        let spanned = |name: &str| {
+            span.as_ref()
+                .map(|(from, to)| row(format!("{name}_{from}-{to}")))
+        };
+        let (top, bottom) = faces(layer.side);
+        let sides = [(top, true), (bottom, false)]
+            .into_iter()
+            .filter(|(on, _)| *on);
+        match (layer.layer_function, span.is_some()) {
+            (LayerFunction::HoleFill, true) => vec![(Self::Fill, numbers, spanned("filling"))],
+            (LayerFunction::CoatingCond, true) => {
+                vec![(Self::Cap { top: None }, numbers, spanned("capping"))]
+            }
+            (LayerFunction::HoleFill, false) => sides
+                .map(|(_, top)| {
+                    let face = if top { "front" } else { "back" };
+                    let row = row(format!("plugging_{face}"));
+                    (Self::Plug { top }, None, Some(row))
+                })
+                .collect(),
+            (LayerFunction::CoatingNonCond, false) => sides
+                .map(|(_, top)| (Self::Cover { top }, None, None))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// The IPC-4761 type of one side of a via, as KiCad derives it, where fill
+/// or plugging says it; covering alone is left to the mask.
+fn ipc_via_type(protection: &[Protection], top: bool) -> Option<&'static str> {
+    let covered = protection.contains(&Protection::Cover { top });
+    if protection.contains(&Protection::Fill) {
+        let capped = protection
+            .iter()
+            .any(|p| matches!(p, Protection::Cap { top: side } if side.is_none_or(|s| s == top)));
+        Some(if capped {
+            "7"
+        } else if covered {
+            "6"
+        } else {
+            "5"
+        })
+    } else if protection.contains(&Protection::Plug { top }) {
+        Some(if covered { "4" } else { "3" })
+    } else {
+        None
+    }
+}
+
+/// Every hole fill or coating layer that protects holes.
+fn hole_protection(
+    imported: &Design,
+    copper: &[Symbol],
+    steps: &[PlannedStep<'_>],
+) -> Result<Vec<ProtectionLayer>> {
+    let mut out = Vec::new();
+    for (index, layer) in imported.layer_definitions.iter().enumerate() {
+        let marks = Protection::of(imported, copper, layer);
+        if marks.is_empty() {
+            continue;
+        }
+        let centers: Vec<HashSet<_>> = steps
+            .iter()
+            .map(|step| {
+                let occurrences =
+                    imported.step_feature_occurrences(step.id, LayerId(index as u32))?;
+                Ok(occurrences
+                    .iter()
+                    .filter_map(|occurrence| {
+                        let feature = imported.feature_definition(occurrence.id.feature)?;
+                        let center = feature.bbox.center();
+                        Some(hole_key(occurrence.root_from_local.transform_point(center)))
+                    })
+                    .collect())
+            })
+            .collect::<Result<_>>()?;
+        for (kind, span, row) in marks {
+            out.push((kind, span, row, centers.clone()));
+        }
+    }
+    Ok(out)
+}
+
+/// The indices of the via holes of one step whose drill touches a component pad's copper
+/// on an outer layer they reach, as KiCad finds via-in-pad: neither a pour
+/// nor the land of a non-plated hole counts.
+fn vias_in_pads(
+    imported: &Design,
+    copper: &[Symbol],
+    step_id: u32,
+    nc_objects: &[(nc::Object, HoleSpecs)],
+) -> Result<HashSet<usize>> {
+    // IPC-2581 places features to the nanometre and KiCad's test is exact,
+    // so a drill within the default imaging's error of a pad's edge is
+    // decided again on its copper imaged to a nanometre: a drill touching a
+    // pad's corner reaches it by microns at most, and a tangent one not at all.
+    const EXACT_MM: f64 = 1e-6;
+    let exact = Resolution::new(0.0, GeometryAccuracy::new(EXACT_MM)?);
+    let coarse = Resolution::default();
+    let band = coarse.accuracy.max_error_mm() + coarse.tolerance_mm;
+    let distance = |region: &ContourSet, at: Point| {
+        if region.contains_point(at) {
+            return 0.0;
+        }
+        (region.edges())
+            .map(|(a, b)| segment_distance(at, a, b))
+            .fold(f64::INFINITY, f64::min)
+    };
+    let mut found = HashSet::new();
+    let mut outer = vec![1, copper.len()];
+    outer.dedup();
+    for number in outer {
+        let Some(layer) = copper
+            .get(number.wrapping_sub(1))
+            .and_then(|c| imported.layer_id(imported.resolve(*c)))
+        else {
+            continue;
+        };
+        let pads: Vec<_> = imported
+            .step_feature_occurrences(step_id, layer)?
+            .into_iter()
+            .filter_map(|occurrence| {
+                let feature = imported.feature_definition(occurrence.id.feature)?;
+                let component_pad = feature.kind == FeatureKind::Padstack
+                    && feature.polarity == Polarity::Dark
+                    && feature.intent.role != FeatureRole::Via
+                    && !matches!(
+                        feature.intent.plating,
+                        PlatingKind::NonPlated | PlatingKind::Via | PlatingKind::ViaCapped
+                    );
+                component_pad.then(|| {
+                    (
+                        occurrence,
+                        feature.bbox.transformed(occurrence.root_from_local),
+                    )
+                })
+            })
+            .collect();
+        if pads.is_empty() {
+            continue;
+        }
+        let index = BBoxIndex::new(pads.iter().map(|(_, bbox)| *bbox).collect());
+        let mut regions = [HashMap::new(), HashMap::new()];
+        let mut distance_to = |fine: bool, pad: usize, at: Point| -> Result<f64> {
+            let region = match regions[fine as usize].entry(pad) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    let resolution = if fine { exact } else { coarse };
+                    e.insert(imported.feature_region(pads[pad].0, resolution)?)
+                }
+            };
+            Ok(distance(region, at))
+        };
+        for (i, (object, _)) in nc_objects.iter().enumerate() {
+            let nc::Geometry::Drill { at, diameter } = object.geometry else {
+                continue;
+            };
+            let (from, to) = xnc_span_key(copper, &object.span).layer_numbers(copper.len());
+            if object.function != nc::Function::Via || !(from..=to).contains(&number) {
+                continue;
+            }
+            let r = diameter / 2.0;
+            let hole = BBox::new(at - Point::new(r, r), at + Point::new(r, r));
+            for pad in index.query(hole) {
+                let d = distance_to(false, pad, at)?;
+                let touches = if (d - r).abs() > band {
+                    d < r
+                } else {
+                    distance_to(true, pad, at)? < r - EXACT_MM
+                };
+                if touches {
+                    found.insert(i);
+                    break;
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// A hole centre to the micron, to find the protection marked over it.
+fn hole_key(at: Point) -> (i64, i64) {
+    ((at.x * 1e3).round() as i64, (at.y * 1e3).round() as i64)
 }
 
 fn copper_span_names(

@@ -31,6 +31,7 @@ pub(super) fn map_spec_item_kind(kind: ipc2581::types::ecad::SpecItemKind) -> Sp
         ipc2581::types::ecad::SpecItemKind::Conductor => SpecItemKind::Conductor,
         ipc2581::types::ecad::SpecItemKind::SurfaceFinish => SpecItemKind::SurfaceFinish,
         ipc2581::types::ecad::SpecItemKind::VCut => SpecItemKind::VCut,
+        ipc2581::types::ecad::SpecItemKind::Impedance => SpecItemKind::Impedance,
         ipc2581::types::ecad::SpecItemKind::Other => SpecItemKind::Other,
     }
 }

@@ -182,6 +182,7 @@ struct SpecSignature {
     copper_weight_oz: Option<u64>,
     color_term: Option<String>,
     color_rgb: Option<(u8, u8, u8)>,
+    impedance: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -195,6 +196,7 @@ struct SpecItemSignature {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SpecPropertySignature {
+    layer_ref: Option<String>,
     value: Option<u64>,
     text: Option<String>,
     unit: Option<String>,
@@ -588,6 +590,9 @@ fn spec_signature(ipc: &Ipc2581, spec: &Spec) -> SpecSignature {
                     .properties
                     .iter()
                     .map(|property| SpecPropertySignature {
+                        layer_ref: property
+                            .layer_ref
+                            .map(|layer| ipc.resolve(layer).to_string()),
                         value: float_bits(property.value),
                         text: property.text.map(|text| ipc.resolve(text).to_string()),
                         unit: property.unit.map(|unit| ipc.resolve(unit).to_string()),
@@ -632,6 +637,7 @@ fn spec_signature(ipc: &Ipc2581, spec: &Spec) -> SpecSignature {
             .color_term
             .map(|color_term| ipc.resolve(color_term).to_string()),
         color_rgb: spec.color_rgb,
+        impedance: spec.impedance.map(|impedance| format!("{impedance:?}")),
     }
 }
 

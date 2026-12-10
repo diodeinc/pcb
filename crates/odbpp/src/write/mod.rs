@@ -15,7 +15,7 @@ use pcb_ir::geom::{Point, Polarity};
 
 pub use eda::{Eda, Fid, FidKind, Net, PlaneCutout, PlaneFill, Subnet, SubnetKind};
 pub use features::{Attr, Drill, DrillType2, FeatureKind, Features, Polygon};
-pub use metadata::{Metadata, MetadataNode, StepMetadata, UserAttr};
+pub use metadata::{Impedance, Metadata, MetadataNode, StepMetadata, UserAttr};
 pub use netlist::{EndPoint, Exposure, NetPoint, Netlist, NetlistNet, Side};
 
 use crate::{Report, Severity};
@@ -31,6 +31,8 @@ pub enum LayerType {
     SolderPaste,
     SilkScreen,
     Drill,
+    /// A drill layer of the `BACKDRILL` subtype, which removes plating.
+    Backdrill,
     Rout,
     Document,
     Dielectric(Dielectric),
@@ -53,7 +55,7 @@ impl LayerType {
             Self::SolderMask => "SOLDER_MASK",
             Self::SolderPaste => "SOLDER_PASTE",
             Self::SilkScreen => "SILK_SCREEN",
-            Self::Drill => "DRILL",
+            Self::Drill | Self::Backdrill => "DRILL",
             Self::Rout => "ROUT",
             Self::Document => "DOCUMENT",
             Self::Dielectric(_) => "DIELECTRIC",
@@ -93,6 +95,8 @@ pub struct Step {
     pub eda: Option<Eda>,
     /// The step's `netlists/cadnet/netlist`, when present.
     pub netlist: Option<Netlist>,
+    /// The step's `impedance.xml` descriptors.
+    pub impedances: Vec<Impedance>,
 }
 
 /// A grid of another step placed in a step, as a `STEP-REPEAT` record.
@@ -199,7 +203,7 @@ impl Model {
                 let layer_dir = format!("{dir}/layers/{name}");
                 let features = step.features.get(row).unwrap_or(&empty);
                 files.push((format!("{layer_dir}/features"), features.text()));
-                if matches!(layer.kind, LayerType::Drill) {
+                if matches!(layer.kind, LayerType::Drill | LayerType::Backdrill) {
                     files.push((format!("{layer_dir}/tools"), tools_text(&features.tools)));
                 }
                 if !layer.attrs.is_empty() {
@@ -213,6 +217,18 @@ impl Model {
                 files.push((
                     format!("{dir}/netlists/cadnet/netlist"),
                     netlist.text(&layer_ids),
+                ));
+            }
+            if !step.impedances.is_empty() {
+                let layer_name = |layer: &str| {
+                    self.layers
+                        .iter()
+                        .position(|l| l.name == layer)
+                        .map_or_else(|| legal_name(layer), |row| names[row].clone())
+                };
+                files.push((
+                    format!("{dir}/impedance.xml"),
+                    metadata::impedance_xml(&step.impedances, layer_name),
                 ));
             }
         }
@@ -256,6 +272,9 @@ impl Model {
             );
             if let Some(&uid) = layer_ids.get(&row) {
                 let _ = writeln!(out, "ID={uid}");
+            }
+            if layer.kind == LayerType::Backdrill {
+                out.push_str("ADD_TYPE=BACKDRILL\n");
             }
             if let LayerType::Dielectric(material) = layer.kind {
                 match material {

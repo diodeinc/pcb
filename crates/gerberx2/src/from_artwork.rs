@@ -48,6 +48,9 @@ pub struct ObjectAttributes {
     /// IPC-2581 teardrop geometry. Gerber draws it as Conductor; ODB++
     /// tags it `.tear_drop`.
     pub teardrop: bool,
+    /// The IPC-2581 impedance spec a trace is routed to. Gerber has no
+    /// attribute for it; ODB++ tags the trace `.imp_line`.
+    pub impedance: Option<String>,
 }
 
 /// An artwork document annotated for Gerber export.
@@ -160,6 +163,7 @@ fn object_attributes(
         component: name(".C", 0).or_else(|| name(".P", 0)),
         pin: name(".P", 1),
         teardrop: false,
+        impedance: None,
     }
 }
 
@@ -1263,6 +1267,7 @@ mod tests {
                 component: component.map(str::to_string),
                 pin: pin.map(str::to_string),
                 teardrop: false,
+                impedance: None,
             })
             .into_iter()
             .map(|attribute| format!("{}={}", attribute.name, attribute.fields.join(",")))

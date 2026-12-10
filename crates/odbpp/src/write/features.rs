@@ -17,18 +17,44 @@ pub type Polygon = Vec<Point>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Attr {
     pub name: &'static str,
-    pub option: Option<usize>,
+    value: AttrValue,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttrValue {
+    Set,
+    Option(usize),
+    Number(i64),
+    Text(&'static str),
 }
 
 impl Attr {
     pub fn set(name: &'static str) -> Self {
-        Self { name, option: None }
+        Self {
+            name,
+            value: AttrValue::Set,
+        }
     }
 
     pub fn option(name: &'static str, index: usize) -> Self {
         Self {
             name,
-            option: Some(index),
+            value: AttrValue::Option(index),
+        }
+    }
+
+    /// A float or integer attribute, such as a length in microns.
+    pub fn number(name: &'static str, value: i64) -> Self {
+        Self {
+            name,
+            value: AttrValue::Number(value),
+        }
+    }
+
+    pub fn text(name: &'static str, text: &'static str) -> Self {
+        Self {
+            name,
+            value: AttrValue::Text(text),
         }
     }
 }
@@ -70,6 +96,7 @@ pub enum FeatureKind {
 pub struct Features {
     symbols: Table,
     attr_names: Table,
+    attr_texts: Table,
     records: String,
     kinds: Vec<FeatureKind>,
     /// The drill tools of the holes written, in first use.
@@ -128,9 +155,14 @@ impl Features {
             for (i, attr) in attrs.iter().enumerate() {
                 let name = self.attr_names.get(attr.name);
                 let sep = if i == 0 { "" } else { "," };
-                let _ = match attr.option {
-                    None => write!(self.records, "{sep}{name}"),
-                    Some(v) => write!(self.records, "{sep}{name}={v}"),
+                let _ = match attr.value {
+                    AttrValue::Set => write!(self.records, "{sep}{name}"),
+                    AttrValue::Option(v) => write!(self.records, "{sep}{name}={v}"),
+                    AttrValue::Number(v) => write!(self.records, "{sep}{name}={v}"),
+                    AttrValue::Text(text) => {
+                        let text = self.attr_texts.get(text);
+                        write!(self.records, "{sep}{name}={text}")
+                    }
                 };
             }
         }
@@ -298,6 +330,8 @@ impl Features {
         self.symbols.write(&mut out, "Feature symbol names", '$');
         self.attr_names
             .write(&mut out, "Feature attribute names", '@');
+        self.attr_texts
+            .write(&mut out, "Feature attribute text strings", '&');
         out.push_str("#\n#Layer features\n#\n");
         out.push_str(&self.records);
         out

@@ -8,6 +8,10 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+### Added
+
+- `pcb ipc2581 odb` exports the vias filled, plugged or capped, with their IPC-4761 type, backdrills, vias in pads, and the impedance targets of controlled-impedance traces.
+
 ## [0.4.111] - 2026-12-10
 
 ### Added
