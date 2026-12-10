@@ -43,7 +43,7 @@ pub(super) fn step_connectivity(
     copper: &[Symbol],
     layers: &[Layer],
     rows: &[Lowered<String>],
-    nc_objects: &[(nc::Object, bool)],
+    nc_objects: &[(nc::Object, super::layers::HoleSpecs)],
     resolution: Resolution,
 ) -> Result<(Eda, Netlist)> {
     let step_id = step.id;
@@ -127,7 +127,7 @@ pub(super) fn step_connectivity(
     let mut npth_drills = PointIndex::<f64>::default();
     let mut npth_holes = HashMap::<usize, Vec<(Point, f64)>>::new();
 
-    for (object, _) in nc_objects {
+    for (object, specs) in nc_objects {
         if object.plating != nc::Plating::Plated {
             if let nc::Geometry::Drill { at, diameter } = object.geometry {
                 let (from, to) =
@@ -174,8 +174,26 @@ pub(super) fn step_connectivity(
         }
 
         // Completely buried holes are inaccessible from top and bottom; ODB++
-        // 8.1 excludes internal holes from cadnet side `I` points.
-        let Some(side) = hole_side(span, &copper_sides) else {
+        // 8.1 excludes internal holes from cadnet side `I` points. A backdrill
+        // leaves the plating, and so the access, only on the side it spares;
+        // the pads it drills away stay claimed by the hole.
+        let (mut top, mut bottom) = (from, to);
+        for bd in &specs.backdrills {
+            if bd.drilled_from_bottom() {
+                bottom = bottom.min(bd.to - 1);
+            } else {
+                top = top.max(bd.to + 1);
+            }
+        }
+        let plated = if specs.backdrills.is_empty() {
+            span
+        } else {
+            XncSpanKey::FromTo {
+                from: top,
+                to: bottom,
+            }
+        };
+        let Some(side) = hole_side(plated, &copper_sides) else {
             continue;
         };
         let epoint = if is_via && trace_anchors.count_cell_neighbors(net.as_deref(), 0, at) >= 2 {
@@ -760,7 +778,7 @@ fn probe_point(
         .map_or(anchor, |(_, p)| p)
 }
 
-fn segment_distance(p: Point, a: Point, b: Point) -> f64 {
+pub(super) fn segment_distance(p: Point, a: Point, b: Point) -> f64 {
     let (d, v) = (b - a, p - a);
     let t =
         ((v.x * d.x + v.y * d.y) / (d.x * d.x + d.y * d.y).max(f64::MIN_POSITIVE)).clamp(0.0, 1.0);

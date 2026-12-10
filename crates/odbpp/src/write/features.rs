@@ -24,6 +24,7 @@ pub struct Attr {
 enum AttrValue {
     Set,
     Option(usize),
+    Number(i64),
     Text(&'static str),
 }
 
@@ -39,6 +40,14 @@ impl Attr {
         Self {
             name,
             value: AttrValue::Option(index),
+        }
+    }
+
+    /// A float or integer attribute, such as a length in microns.
+    pub fn number(name: &'static str, value: i64) -> Self {
+        Self {
+            name,
+            value: AttrValue::Number(value),
         }
     }
 
@@ -149,6 +158,7 @@ impl Features {
                 let _ = match attr.value {
                     AttrValue::Set => write!(self.records, "{sep}{name}"),
                     AttrValue::Option(v) => write!(self.records, "{sep}{name}={v}"),
+                    AttrValue::Number(v) => write!(self.records, "{sep}{name}={v}"),
                     AttrValue::Text(text) => {
                         let text = self.attr_texts.get(text);
                         write!(self.records, "{sep}{name}={text}")

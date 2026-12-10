@@ -300,6 +300,10 @@ pub(super) fn board_metadata(
                     None,
                 ));
             }
+            if drills.step_plugs_vias[idx] {
+                meta.manufacturing
+                    .push(node("plug_vias", "Plug Vias", "yes".into(), None));
+            }
             if drills.step_has_pressfit[idx] {
                 meta.assembly.push(node(
                     "pressfit_technology",

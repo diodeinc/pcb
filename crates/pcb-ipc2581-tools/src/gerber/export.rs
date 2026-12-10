@@ -1074,6 +1074,12 @@ fn object_attributes(
             && doc.feature_set(feature).is_some_and(|set| {
                 set.geometry_usage == Some(ipc2581::types::GeometryUsage::Teardrop)
             }),
+        impedance: if carries_netlist {
+            doc.impedance_spec(feature)
+                .map(|spec| imported.resolve(spec).to_string())
+        } else {
+            None
+        },
     }
 }
 

@@ -1,5 +1,5 @@
-//! Product model metadata (`misc/metadata.xml`) and user attribute
-//! declarations (`misc/userattr`).
+//! Product model metadata (`misc/metadata.xml`), user attribute
+//! declarations (`misc/userattr`) and step impedance (`impedance.xml`).
 
 use std::fmt::Write as _;
 
@@ -118,6 +118,59 @@ fn write_section(
         out.push_str("/>\n");
     }
     let _ = writeln!(out, "{indent}</{tag}>");
+}
+
+/// One `impedance.xml` descriptor: the impedance the traces tagged
+/// `.imp_constraint_id=id` on a layer must meet. Lengths are millimeters.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Impedance {
+    pub id: u32,
+    pub layer: String,
+    pub ohms: f64,
+    pub tol_plus: Option<f64>,
+    pub tol_minus: Option<f64>,
+    /// The tolerances are percent of `ohms`, not ohms.
+    pub tol_percent: bool,
+    pub trace_width: Option<f64>,
+    pub spacing: Option<f64>,
+}
+
+/// The step's `impedance.xml`, naming each layer by `layer_name`.
+pub(super) fn impedance_xml(rows: &[Impedance], layer_name: impl Fn(&str) -> String) -> String {
+    let max = rows.iter().map(|row| row.id).max().unwrap_or(0);
+    let mut out = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Impedances Version=\"8.1\" MaxImpIdValUsed=\"{max}\">\n"
+    );
+    for row in rows {
+        let _ = write!(
+            out,
+            "  <Descriptor Id=\"{}\" TraceLayerName=\"{}\">\n    <RequiredImpedance ValOhms=\"{}\"",
+            row.id,
+            xml_escape(&layer_name(&row.layer)),
+            row.ohms
+        );
+        for (name, value) in [("PlusVal", row.tol_plus), ("MinusVal", row.tol_minus)] {
+            if let Some(value) = value {
+                let _ = write!(out, " {name}=\"{value}\"");
+            }
+        }
+        let _ = writeln!(out, " ValPercent=\"{}\"/>", row.tol_percent);
+        for (name, value) in [
+            ("OriginalTraceWidth", row.trace_width),
+            ("OriginalSpacing", row.spacing),
+        ] {
+            if let Some(value) = value {
+                let _ = writeln!(
+                    out,
+                    "    <{name} Val=\"{}\" Units=\"MM\"/>",
+                    super::mm(value)
+                );
+            }
+        }
+        out.push_str("  </Descriptor>\n");
+    }
+    out.push_str("</Impedances>\n");
+    out
 }
 
 fn xml_escape(text: &str) -> String {

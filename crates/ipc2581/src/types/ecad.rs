@@ -36,6 +36,20 @@ pub struct Spec {
     pub color_term: Option<Symbol>,
     /// RGB color specified via Color element (r, g, b values 0-255)
     pub color_rgb: Option<(u8, u8, u8)>,
+    /// Controlled impedance the traces referencing this spec must meet.
+    pub impedance: Option<Impedance>,
+}
+
+/// An `Impedance` target. Lengths are in millimeters.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Impedance {
+    pub ohms: f64,
+    pub tol_plus: Option<f64>,
+    pub tol_minus: Option<f64>,
+    /// The tolerances are percent of `ohms`, not ohms.
+    pub tol_percent: bool,
+    pub line_width: Option<f64>,
+    pub spacing: Option<f64>,
 }
 
 /// A child item inside a CadHeader Spec.
@@ -55,12 +69,16 @@ pub enum SpecItemKind {
     Conductor,
     SurfaceFinish,
     VCut,
+    Impedance,
     Other,
 }
 
 #[derive(Debug, Clone)]
 pub struct SpecProperty {
     pub name: Option<Symbol>,
+    /// The layer or stackup group the value is for (`layerOrGroupRef`), as a
+    /// backdrill's start layer.
+    pub layer_ref: Option<Symbol>,
     pub comment: Option<Symbol>,
     pub value: Option<f64>,
     pub text: Option<Symbol>,

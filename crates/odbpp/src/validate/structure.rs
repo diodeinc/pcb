@@ -592,6 +592,28 @@ fn check_step(
             "the step has no profile, which many operations need".into(),
         ),
     }
+    if let Some(file) = cx.job.file(&format!("{base}/impedance.xml")) {
+        let text = cx.text(file);
+        if !text.contains("<Impedances") || !text.contains("</Impedances>") {
+            cx.error(
+                "impedance-syntax",
+                &file.path,
+                None,
+                "impedance.xml must contain an <Impedances> root element".into(),
+            );
+        }
+        for name in text.split("TraceLayerName=\"").skip(1) {
+            let name = name.split('"').next().unwrap_or_default();
+            if !layers.iter().any(|l| l.name.eq_ignore_ascii_case(name)) {
+                cx.error(
+                    "impedance-layer",
+                    &file.path,
+                    None,
+                    format!("impedance descriptor names layer {name}, which is not in the matrix"),
+                );
+            }
+        }
+    }
 
     let mut counts = HashMap::new();
     let mut components = HashMap::new();

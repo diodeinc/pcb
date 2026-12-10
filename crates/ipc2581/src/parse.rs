@@ -1109,6 +1109,7 @@ impl<'a> Parser<'a> {
         let mut copper_weight_oz = None;
         let mut color_term = None;
         let mut color_rgb = None;
+        let mut impedance = None;
         let mut items = Vec::new();
 
         for child in self.element_children(node) {
@@ -1166,6 +1167,7 @@ impl<'a> Parser<'a> {
                         .or(copper_weight_oz);
                 }
                 "SurfaceFinish" => surface_finish = Some(self.parse_surface_finish(&child)?),
+                "Impedance" => impedance = Some(self.parse_impedance(&child)?),
                 _ => {}
             }
             items.push(item);
@@ -1182,6 +1184,35 @@ impl<'a> Parser<'a> {
             copper_weight_oz,
             color_term,
             color_rgb,
+            impedance,
+        })
+    }
+
+    fn parse_impedance(&self, node: &Node) -> Result<Impedance> {
+        // The line width and spacing sit in the one transmission structure.
+        let structure = self.element_children(node).next();
+        let length = |name| -> Result<Option<f64>> {
+            let Some(length) = structure.and_then(|s| self.child(&s, name)) else {
+                return Ok(None);
+            };
+            let units = match self.attr(&length, "unit") {
+                None | Some("MM") => Units::Millimeter,
+                Some(unit) => Units::from_ipc(unit)?,
+            };
+            self.number(&length, "value", Sign::NonNegative, Some(units))
+        };
+        Ok(Impedance {
+            ohms: self
+                .opt_num(node, "value")?
+                .ok_or(Ipc2581Error::MissingAttribute {
+                    element: "Impedance",
+                    attr: "value",
+                })?,
+            tol_plus: self.opt_num(node, "tolPlus")?,
+            tol_minus: self.opt_num(node, "tolMinus")?,
+            tol_percent: self.opt_bool(node, "tolPercent")?.unwrap_or(false),
+            line_width: length("LineWidth")?,
+            spacing: length("Spacing")?,
         })
     }
 
@@ -1207,6 +1238,7 @@ impl<'a> Parser<'a> {
     fn parse_spec_property(&mut self, node: &Node) -> Result<SpecProperty> {
         Ok(SpecProperty {
             name: self.optional_attr(node, "name"),
+            layer_ref: self.optional_attr(node, "layerOrGroupRef"),
             comment: self.optional_attr(node, "comment"),
             value: self.opt_num(node, "value")?,
             text: self.optional_attr(node, "text"),
@@ -2645,6 +2677,7 @@ fn spec_item_kind(element: &str) -> SpecItemKind {
         "Conductor" => SpecItemKind::Conductor,
         "SurfaceFinish" => SpecItemKind::SurfaceFinish,
         "V_Cut" => SpecItemKind::VCut,
+        "Impedance" => SpecItemKind::Impedance,
         _ => SpecItemKind::Other,
     }
 }

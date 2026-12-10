@@ -17,7 +17,7 @@ use std::collections::HashSet;
 
 use anyhow::{Context, Result, bail};
 use ipc2581::Symbol;
-use odbpp::write::{Model, Repeat, Step};
+use odbpp::write::{Impedance, Model, Repeat, Step};
 use pcb_ir::dialects::ipc::{ArtworkScope, Design, LayoutStepKind, StepDefinition, step_graph};
 use pcb_ir::geom::{Point, Resolution};
 
@@ -109,6 +109,7 @@ pub fn build_odb_model(
 
     let profiles =
         layers::step_profiles(imported, &planned_steps, fab_profile.as_ref(), resolution)?;
+    let constraints = layers::impedance_constraints(imported, &copper);
     let (layers, step_rows, step_ncs, drills) = layers::lower_layers(
         imported,
         &build,
@@ -117,8 +118,26 @@ pub fn build_odb_model(
         fab_profile.as_ref(),
         scope,
         options.include_auxiliary_layers,
+        &constraints,
         resolution,
     )?;
+    let impedances: Vec<_> = constraints
+        .iter()
+        .zip(1..)
+        .filter_map(|(&(layer, spec), id)| {
+            let target = imported.specs.get(&spec)?.impedance?;
+            Some(Impedance {
+                id,
+                layer: imported.resolve(layer).to_string(),
+                ohms: target.ohms,
+                tol_plus: target.tol_plus,
+                tol_minus: target.tol_minus,
+                tol_percent: target.tol_percent,
+                trace_width: target.line_width,
+                spacing: target.spacing,
+            })
+        })
+        .collect();
     let (model_attrs, step_attrs) = stackup::thickness_attrs(&build);
     let metadata = stackup::board_metadata(imported, &build, &planned_steps, &drills);
     let user_attrs = stackup::user_attrs(&drills);
@@ -146,6 +165,7 @@ pub fn build_odb_model(
                 attrs: step_attrs.clone(),
                 eda,
                 netlist,
+                impedances: impedances.clone(),
             })
         })
         .collect::<Result<Vec<_>>>()?;
@@ -400,6 +420,7 @@ mod tests {
         <Dielectric type="LOSS_TANGENT"><Property value="0.018"/></Dielectric>
       </Spec>
       <Spec name="SPEC_LASER"><Tool type="LASER"/></Spec>
+      <Spec name="IMP_50"><Impedance value="50" tolPlus="10" tolMinus="5" tolPercent="true"><SingleEnded structure="MICROSTRIP_NO_MASK"><LineWidth value="7" unit="MILS"/></SingleEnded></Impedance></Spec>
     </CadHeader>
     <CadData>
       <Layer name="F.Mask" layerFunction="SOLDERMASK" side="TOP" polarity="POSITIVE"/>
@@ -464,7 +485,7 @@ mod tests {
             <Pad padstackDefRef="VIA_PS"><Location x="12" y="5"/><StandardPrimitiveRef id="C05"/></Pad>
             <Pad padstackDefRef="VIA_PS"><Location x="7" y="5"/><StandardPrimitiveRef id="C05"/></Pad>
           </Set>
-          <Set net="A B" geometryUsage="NONE"><Features>
+          <Set net="A B" geometryUsage="NONE"><SpecRef id="IMP_50"/><Features>
             <Line startX="5" startY="5" endX="12" endY="5"><LineDescRef id="L02"/></Line>
             <Line startX="12" startY="5" endX="7" endY="5"><LineDescRef id="L02"/></Line>
           </Features></Set>
@@ -647,6 +668,7 @@ mod tests {
             r#"name="top_soldermask_color" display="Top Soldermask Color" value="blue""#,
             r#"name="surface_finish_pads" display="Surface Finish Pads" value="ENIG""#,
             r#"name="pressfit_technology" display="Pressfit Technology" value="yes""#,
+            r#"name="plug_vias" display="Plug Vias" value="yes""#,
         ] {
             assert!(
                 metadata.contains(expected),
@@ -657,6 +679,27 @@ mod tests {
 
         // Feature attrs (.smd, .pad_usage 0..3), pressfit, castellation, laser, bottom2top.
         let fcu = read("steps/pcb/layers/f.cu/features");
+        // Only the traces of the impedance net's set are impedance lines.
+        let imp = |line: &str| {
+            fcu.lines()
+                .any(|l| l.starts_with(line) && l.ends_with(";2,3=1"))
+        };
+        assert!(
+            fcu.contains("@2 .imp_line\n@3 .imp_constraint_id\n"),
+            "{fcu}"
+        );
+        assert!(imp("L 5 5 12 5 ") && imp("L 12 5 7 5 ") && !imp("L 1 18 3 18 "));
+        assert_eq!(
+            read("steps/pcb/impedance.xml"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<Impedances Version="8.1" MaxImpIdValUsed="1">
+  <Descriptor Id="1" TraceLayerName="f.cu">
+    <RequiredImpedance ValOhms="50" PlusVal="10" MinusVal="5" ValPercent="true"/>
+    <OriginalTraceWidth Val="0.1778" Units="MM"/>
+  </Descriptor>
+</Impedances>
+"#
+        );
         let pad_usage_idx = fcu
             .lines()
             .find_map(|l| {
@@ -833,6 +876,56 @@ mod tests {
         assert!(nl.contains("A_B\n") && !nl.contains("A_B_2\n"), "{nl}");
         let eda = read("steps/pcb/eda/data");
         assert!(eda.contains("NET A_B\n") && eda.contains("NET A_B_2\n"));
+
+        // A backdrill from the bottom, short of In1.Cu, gets a row of its own
+        // and leaves V1 probed from the top. A via whose drill reaches into a
+        // pad's copper is via-in-pad even when its center is outside it.
+        let drilled = xml
+            .replace(
+                r#"<Spec name="SPEC_LASER">"#,
+                r#"<Spec name="BD"><Backdrill type="START_LAYER"><Property layerOrGroupRef="B.Cu"/></Backdrill><Backdrill type="MUST_NOT_CUT_LAYER"><Property layerOrGroupRef="In1.Cu"/></Backdrill><Backdrill type="MAX_STUB_LENGTH"><Property value="0.2" unit="MM"/></Backdrill></Spec>
+      <Spec name="SPEC_LASER">"#,
+            )
+            .replace(
+                r#"<Set net="A B" padUsage="VIA"><Hole name="V1""#,
+                r#"<Set><Hole name="V_IN" type="CIRCLE" diameter="0.2" platingStatus="VIA" plusTol="0" minusTol="0" x="5.55" y="5"/></Set>
+          <Set><Hole name="V_OUT" type="CIRCLE" diameter="0.2" platingStatus="VIA" plusTol="0" minusTol="0" x="5.65" y="5"/></Set>
+          <Set net="A B" padUsage="VIA"><SpecRef id="BD"/><Hole name="V1""#,
+            );
+        let drilled = parse_and_build(&drilled, "drilled", &OdbExportOptions::default());
+        let dir = tempfile::tempdir().unwrap();
+        let report = drilled.write(dir.path()).unwrap();
+        assert_eq!(
+            report.errors() + report.warnings(),
+            0,
+            "{:?}",
+            report.diagnostics
+        );
+        let read = |p: &str| std::fs::read_to_string(dir.path().join(p)).unwrap();
+        assert!(read("matrix/matrix").contains(
+            "TYPE=DRILL\nNAME=BACKDRILL_L4_L3\nPOLARITY=POSITIVE\nADD_TYPE=BACKDRILL\nSTART_NAME=IN2.CU\nEND_NAME=B.CU\n"
+        ));
+        assert_eq!(
+            read("steps/pcb/layers/backdrill_l4_l3/attrlist"),
+            "UNITS=MM\n.backdrill_penetrate_stop_layer=IN1.CU\n.drill_layer_direction=bottom2top\n"
+        );
+        let backdrill = read("steps/pcb/layers/backdrill_l4_l3/features");
+        assert!(backdrill.contains("@1 .backdrill_max_stub_drill\n"));
+        assert!(
+            backdrill.contains("P 12 5 0 P 0 0 ;0=1,1=200\n"),
+            "{backdrill}"
+        );
+        let nl = read("steps/pcb/netlists/cadnet/netlist");
+        assert!(nl.contains("0.15 12 5 T m c staggered 0 0 0 v\n"), "{nl}");
+        let thru = read("steps/pcb/layers/drill_pth/features");
+        let vip = (thru.lines())
+            .find_map(|l| l.strip_suffix(" .via_in_pad")?.strip_prefix('@'))
+            .unwrap();
+        let has_vip = |at: &str| {
+            let line = thru.lines().find(|l| l.starts_with(at)).unwrap();
+            line.split_once(';').unwrap().1.split(',').any(|a| a == vip)
+        };
+        assert!(has_vip("P 5.55 5 ") && !has_vip("P 5.65 5 ") && !has_vip("P 12 5 "));
     }
 
     #[test]
