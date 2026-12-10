@@ -101,8 +101,9 @@ pub fn build_odb_model(
         .zip(profiles)
         .map(|(((step, rows), ncs), profile)| {
             let (eda, netlist) = if step.is_board {
-                let (e, n) =
-                    nets::step_connectivity(imported, step.id, &copper, &layers, &rows, &ncs)?;
+                let (e, n) = nets::step_connectivity(
+                    imported, step.id, &copper, &layers, &rows, &ncs, resolution,
+                )?;
                 (Some(e), Some(n))
             } else {
                 (None, None)
@@ -344,6 +345,7 @@ mod tests {
       <EntryStandard id="C1"><Circle diameter="1.0"/></EntryStandard>
       <EntryStandard id="C05"><Circle diameter="0.5"/></EntryStandard>
       <EntryStandard id="MSK1"><Circle diameter="1.1"/></EntryStandard>
+      <EntryStandard id="C01"><Circle diameter="0.1"/></EntryStandard>
     </DictionaryStandard>
     <DictionaryLineDesc units="MILLIMETER">
       <EntryLineDesc id="L02"><LineDesc lineEnd="ROUND" lineWidth="0.2"/></EntryLineDesc>
@@ -418,6 +420,7 @@ mod tests {
             <Line startX="12" startY="5" endX="7" endY="5"><LineDescRef id="L02"/></Line>
           </Features></Set>
           <Set net="A_B" padUsage="TOEPRINT"><Pad><Location x="5" y="15"/><StandardPrimitiveRef id="C1"/></Pad></Set>
+          <Set net="A_B" padUsage="TOEPRINT"><Pad><Location x="5.5" y="5.5"/><StandardPrimitiveRef id="C01"/></Pad></Set>
           <Set>
             <GlobalFiducial><Location x="2" y="2"/><StandardPrimitiveRef id="C1"/></GlobalFiducial>
             <LocalFiducial><Location x="4" y="2"/><StandardPrimitiveRef id="C1"/></LocalFiducial>
@@ -583,6 +586,8 @@ mod tests {
         );
         assert_eq!(eda.lines().filter(|&l| l == "SNT VIA").count(), 4, "{eda}");
         assert!(nl.contains("0 5 5 T 1 1 e s\n"), "{nl}");
+        // Inside the round opening's bounding box, outside the opening.
+        assert!(nl.contains("0 5.5 5.5 T 0.1 0.1 e c\n"), "{nl}");
         assert!(nl.contains("0 8 10 I 1 1 e c ld="), "{nl}");
         assert!(!nl.contains("18 18 "), "NPTH must stay out of cadnet: {nl}");
     }

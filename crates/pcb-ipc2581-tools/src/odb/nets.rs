@@ -26,13 +26,13 @@ use pcb_ir::dialects::ipc::{
 };
 use pcb_ir::dialects::nc;
 use pcb_ir::geom::path::PathOp;
-use pcb_ir::geom::{BBox, Point, Polarity};
+use pcb_ir::geom::region::{PaintComposer, PreparedRegion};
+use pcb_ir::geom::{BBox, Point, Polarity, Resolution};
 
 use crate::manufacturing::drill::{XncSpanKey, xnc_span_key};
 
 /// Center match tolerance for joining copper pads to holes/vias and trace ends.
 const MATCH_TOL_MM: f64 = 0.01;
-const MASK_CELL_MM: f64 = 2.0;
 
 /// Build `eda/data` and `netlists/cadnet/netlist` for one board step from its
 /// own lowered rows and NC holes.
@@ -43,12 +43,13 @@ pub(super) fn step_connectivity(
     layers: &[Layer],
     rows: &[Lowered<String>],
     nc_objects: &[(nc::Object, bool)],
+    resolution: Resolution,
 ) -> Result<(Eda, Netlist)> {
     let copper_rows = map_copper_rows(imported, copper, layers);
     let copper_sides = copper_layer_sides(imported, copper, &copper_rows);
-    let top_mask = build_mask_grid(imported, step_id, IpcSide::Top)?;
-    let bot_mask = build_mask_grid(imported, step_id, IpcSide::Bottom)?;
-    let exposure = |at: Point| match (top_mask.contains(at), bot_mask.contains(at)) {
+    let top_mask = mask_openings(imported, step_id, IpcSide::Top, resolution)?;
+    let bot_mask = mask_openings(imported, step_id, IpcSide::Bottom, resolution)?;
+    let exposure = |at: Point| match (top_mask.exposes(at), bot_mask.exposes(at)) {
         (true, true) => Exposure::Exposed,
         (true, false) => Exposure::CoveredBottom,
         (false, true) => Exposure::CoveredTop,
@@ -659,74 +660,40 @@ impl<V> PointIndex<V> {
     }
 }
 
-/// Spatial index of soldermask openings (`dark` minus `clear`).
-#[derive(Default)]
-struct MaskGrid {
-    dark: BBoxGrid,
-    clear: BBoxGrid,
-}
+/// A face's soldermask openings, composed in paint order like the mask
+/// artwork; `None` when the face has no soldermask, so all of it is bare.
+struct MaskOpenings(Option<PreparedRegion>);
 
-impl MaskGrid {
-    fn contains(&self, p: Point) -> bool {
-        self.dark.contains(p) && !self.clear.contains(p)
+impl MaskOpenings {
+    fn exposes(&self, p: Point) -> bool {
+        self.0
+            .as_ref()
+            .is_none_or(|openings| openings.contains_regular_point(p))
     }
 }
 
-#[derive(Default)]
-struct BBoxGrid {
-    cells: HashMap<(i32, i32), Vec<BBox>>,
-    large: Vec<BBox>,
-}
-
-impl BBoxGrid {
-    fn insert(&mut self, bbox: BBox) {
-        if bbox.is_empty() {
-            return;
-        }
-        let x0 = (bbox.min.x / MASK_CELL_MM).floor() as i32;
-        let y0 = (bbox.min.y / MASK_CELL_MM).floor() as i32;
-        let x1 = (bbox.max.x / MASK_CELL_MM).floor() as i32;
-        let y1 = (bbox.max.y / MASK_CELL_MM).floor() as i32;
-        let count = (i64::from(x1) - i64::from(x0) + 1) * (i64::from(y1) - i64::from(y0) + 1);
-        if count > 16 {
-            self.large.push(bbox);
-            return;
-        }
-        for x in x0..=x1 {
-            for y in y0..=y1 {
-                self.cells.entry((x, y)).or_default().push(bbox);
-            }
-        }
-    }
-
-    fn contains(&self, p: Point) -> bool {
-        if self.large.iter().any(|&b| bbox_contains(b, p)) {
-            return true;
-        }
-        let cx = (p.x / MASK_CELL_MM).floor() as i32;
-        let cy = (p.y / MASK_CELL_MM).floor() as i32;
-        self.cells
-            .get(&(cx, cy))
-            .is_some_and(|list| list.iter().any(|&b| bbox_contains(b, p)))
-    }
-}
-
-fn build_mask_grid(imported: &Design, step_id: u32, side: IpcSide) -> Result<MaskGrid> {
-    let mut grid = MaskGrid::default();
+fn mask_openings(
+    imported: &Design,
+    step_id: u32,
+    side: IpcSide,
+    resolution: Resolution,
+) -> Result<MaskOpenings> {
+    let mut composer = None;
     for (index, layer) in imported.layer_definitions.iter().enumerate() {
         if layer.layer_function != LayerFunction::Soldermask || layer.side != Some(side) {
             continue;
         }
+        let composer = composer.get_or_insert_with(|| PaintComposer::new(resolution));
         for occ in imported.step_feature_occurrences(step_id, LayerId(index as u32))? {
             let Some(feature) = imported.feature_definition(occ.id.feature) else {
                 continue;
             };
-            let bbox = feature.bbox.transformed(occ.root_from_local);
-            match feature.polarity {
-                Polarity::Dark => grid.dark.insert(bbox),
-                Polarity::Clear => grid.clear.insert(bbox),
-            }
+            let polarity = feature.polarity;
+            composer.push(polarity, imported.feature_region(occ, resolution)?);
         }
     }
-    Ok(grid)
+    Ok(MaskOpenings(match composer {
+        Some(composer) => Some(composer.finish()?.prepare_query()),
+        None => None,
+    }))
 }

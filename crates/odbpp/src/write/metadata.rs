@@ -3,8 +3,6 @@
 
 use std::fmt::Write as _;
 
-use super::legal_name;
-
 /// One `<node>` in `misc/metadata.xml`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MetadataNode {
@@ -45,7 +43,8 @@ impl Metadata {
             && self.steps.iter().all(StepMetadata::is_empty)
     }
 
-    pub(super) fn to_xml(&self) -> String {
+    /// The XML, naming each step by `step_name` as the matrix does.
+    pub(super) fn to_xml(&self, step_name: impl Fn(&str) -> String) -> String {
         let mut out = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<metadata>\n");
         write_section(
             &mut out,
@@ -68,7 +67,7 @@ impl Metadata {
                 let _ = writeln!(
                     out,
                     "    <Step name=\"{}\">",
-                    xml_escape(&legal_name(&step.step))
+                    xml_escape(&step_name(&step.step))
                 );
                 write_section(
                     &mut out,

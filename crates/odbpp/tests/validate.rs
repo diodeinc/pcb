@@ -1063,7 +1063,9 @@ fn validates_dielectric_name_option_attributes_and_metadata_xml() {
 
 #[test]
 fn multi_step_repeat_hierarchy_and_cycles() {
-    use odbpp::write::{Features, Layer, LayerType, Model, Repeat, Step};
+    use odbpp::write::{
+        Features, Layer, LayerType, Metadata, MetadataNode, Model, Repeat, Step, StepMetadata,
+    };
     use pcb_ir::geom::{Point, Polarity};
 
     let square = |w: f64, h: f64| {
@@ -1114,7 +1116,21 @@ fn multi_step_repeat_hierarchy_and_cycles() {
             },
         ],
         attrs: Vec::new(),
-        metadata: Default::default(),
+        metadata: Metadata {
+            steps: ["Board A", "Board_A"]
+                .map(|step| StepMetadata {
+                    step: step.into(),
+                    header: vec![MetadataNode {
+                        name: "board_thickness",
+                        display: "Board Thickness",
+                        value: "1.6".into(),
+                        units: Some("MM"),
+                    }],
+                    ..StepMetadata::default()
+                })
+                .into(),
+            ..Metadata::default()
+        },
         user_attrs: Vec::new(),
         source: "test".into(),
         date: "20260101.000000".into(),
@@ -1130,6 +1146,11 @@ fn multi_step_repeat_hierarchy_and_cycles() {
     assert!(dir.join("steps/board_a_2/stephdr").is_file());
     let child_hdr = std::fs::read_to_string(dir.join("steps/board_a/stephdr")).unwrap();
     assert!(child_hdr.contains("X_DATUM=1\nY_DATUM=2\n"));
+    let metadata = std::fs::read_to_string(dir.join("misc/metadata.xml")).unwrap();
+    assert!(metadata.contains("<Step name=\"board_a\">"), "{metadata}");
+    assert!(metadata.contains("<Step name=\"board_a_2\">"), "{metadata}");
+    // A second export into the same directory would mix two models' files.
+    assert!(model.write(&dir).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 
     // A two-step cycle is rejected by the validator.

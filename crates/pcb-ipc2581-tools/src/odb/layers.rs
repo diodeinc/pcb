@@ -15,7 +15,7 @@ use pcb_ir::dialects::ipc::{
 };
 use pcb_ir::dialects::nc;
 use pcb_ir::geom::path::ContourBuf;
-use pcb_ir::geom::region::{ring_signed_area, simplify_shapes};
+use pcb_ir::geom::region::simplify_shapes;
 use pcb_ir::geom::{Affine2, BBox, ContourSet, FillRule, Point, Polarity, Resolution, Segment};
 use rayon::prelude::*;
 
@@ -729,16 +729,18 @@ fn profile_from_contours(
         };
         stock.difference(&removal)?
     };
-    let shapes = simplify_shapes(region.into_rings(), FillRule::NonZero);
-    let best = shapes
-        .into_iter()
-        .filter(|shape| !shape.is_empty())
-        .max_by(|a, b| {
-            ring_signed_area(&a[0])
-                .abs()
-                .total_cmp(&ring_signed_area(&b[0]).abs())
-        })
-        .context("step profile enclosed no area after subtracting cutouts")?;
+    let mut shapes = simplify_shapes(region.into_rings(), FillRule::NonZero);
+    shapes.retain(|shape| !shape.is_empty());
+    let best = match <[_; 1]>::try_from(shapes) {
+        Ok([shape]) => shape,
+        Err(shapes) if shapes.is_empty() => {
+            bail!("step profile enclosed no area after subtracting cutouts")
+        }
+        Err(shapes) => bail!(
+            "step profile splits into {} separate pieces; an ODB++ profile is one island",
+            shapes.len()
+        ),
+    };
 
     let mut out = Vec::with_capacity(best.len());
     for (i, ring) in best.into_iter().enumerate() {

@@ -173,7 +173,10 @@ impl Model {
             files.push(("misc/attrlist".to_string(), attrlist(&self.attrs)));
         }
         if !self.metadata.is_empty() {
-            files.push(("misc/metadata.xml".to_string(), self.metadata.to_xml()));
+            files.push((
+                "misc/metadata.xml".to_string(),
+                self.metadata.to_xml(step_name_of),
+            ));
         }
         if !self.user_attrs.is_empty() {
             files.push((
@@ -329,6 +332,13 @@ impl Model {
             }
             tar.into_inner()?.finish()?.flush()?;
         } else {
+            // Files of an earlier export would survive and contradict this one.
+            if std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_some()) {
+                bail!(
+                    "{} is not empty; write the ODB++ product model to a new directory",
+                    path.display()
+                );
+            }
             for (name, data) in &files {
                 let target = path.join(&name[root.len() + 1..]);
                 if let Some(parent) = target.parent() {
