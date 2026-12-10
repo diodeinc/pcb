@@ -2,6 +2,7 @@
 //! steps that image them, and the misc files around them.
 
 mod features;
+mod metadata;
 
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -10,7 +11,8 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use pcb_ir::geom::{Point, Polarity};
 
-pub use features::{Attr, Drill, Features, Polygon, Value};
+pub use features::{Attr, Drill, DrillType2, Features, Polygon, Value};
+pub use metadata::{Metadata, MetadataNode, StepMetadata, UserAttr};
 
 use crate::{Report, Severity};
 
@@ -33,6 +35,7 @@ pub enum LayerType {
 /// The material of a dielectric layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dielectric {
+    None,
     Core,
     Prepreg,
 }
@@ -59,6 +62,8 @@ impl LayerType {
 pub struct Layer {
     pub name: String,
     pub kind: LayerType,
+    /// The material name of a dielectric layer, written as `DIELECTRIC_NAME`.
+    pub dielectric_name: Option<String>,
     /// The copper layers a drill or rout layer runs between, top first.
     pub span: Option<(String, String)>,
     /// The layer's `attrlist`, such as `.copper_weight`, as written values.
@@ -104,6 +109,10 @@ pub struct Model {
     pub steps: Vec<Step>,
     /// The product model's `misc/attrlist`, as written values.
     pub attrs: Vec<(String, String)>,
+    /// Product and step fabrication metadata, written as `misc/metadata.xml`.
+    pub metadata: Metadata,
+    /// User-defined attributes declared in `misc/userattr`.
+    pub user_attrs: Vec<UserAttr>,
     /// The application that wrote the model, for `misc/info`.
     pub source: String,
     /// When it was written, `yyyymmdd.hhmmss`.
@@ -133,6 +142,15 @@ impl Model {
         ];
         if !self.attrs.is_empty() {
             files.push(("misc/attrlist".to_string(), attrlist(&self.attrs)));
+        }
+        if !self.metadata.is_empty() {
+            files.push(("misc/metadata.xml".to_string(), self.metadata.to_xml()));
+        }
+        if !self.user_attrs.is_empty() {
+            files.push((
+                "misc/userattr".to_string(),
+                metadata::userattr_text(&self.user_attrs),
+            ));
         }
         let empty = Features::default();
         for step in &self.steps {
@@ -205,11 +223,16 @@ impl Model {
                 name.to_ascii_uppercase()
             );
             if let LayerType::Dielectric(material) = layer.kind {
-                let material = match material {
-                    Dielectric::Core => "CORE",
-                    Dielectric::Prepreg => "PREPREG",
-                };
-                let _ = writeln!(out, "DIELECTRIC_TYPE={material}");
+                match material {
+                    Dielectric::None => {}
+                    Dielectric::Core => out.push_str("DIELECTRIC_TYPE=CORE\n"),
+                    Dielectric::Prepreg => out.push_str("DIELECTRIC_TYPE=PREPREG\n"),
+                }
+                if let Some(diel_name) = &layer.dielectric_name
+                    && !diel_name.is_empty()
+                {
+                    let _ = writeln!(out, "DIELECTRIC_NAME={diel_name}");
+                }
             }
             if let Some((start, end)) = &layer.span {
                 let _ = write!(
@@ -307,19 +330,25 @@ fn attrlist(attrs: &[(String, String)]) -> String {
     out
 }
 
-fn tools_text(tools: &[(Drill, String)]) -> String {
+fn tools_text(tools: &[(Drill, DrillType2, String)]) -> String {
     let mut out = "UNITS=MM\nTHICKNESS=0\nUSER_PARAMS=\n".to_string();
-    for (num, (drill, size)) in tools.iter().enumerate() {
+    for (num, (drill, type2, size)) in tools.iter().enumerate() {
         let kind = match drill {
             Drill::Plated => "PLATED",
             Drill::NonPlated => "NON_PLATED",
             Drill::Via => "VIA",
         };
+        let kind2 = match type2 {
+            DrillType2::Standard => "STANDARD",
+            DrillType2::PressFit => "PRESS_FIT",
+            DrillType2::Laser => "LASER",
+            DrillType2::Photo => "PHOTO",
+        };
         // Sizes are in microns whatever the file's units. The source gives
         // only finished sizes, so the drill bit is left to the fabricator.
         let _ = write!(
             out,
-            "TOOLS {{\nNUM={}\nTYPE={kind}\nTYPE2=STANDARD\nMIN_TOL=0\nMAX_TOL=0\nBIT=\nFINISH_SIZE={size}\n}}\n",
+            "TOOLS {{\nNUM={}\nTYPE={kind}\nTYPE2={kind2}\nMIN_TOL=0\nMAX_TOL=0\nBIT=\nFINISH_SIZE={size}\n}}\n",
             num + 1
         );
     }

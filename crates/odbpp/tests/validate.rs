@@ -876,3 +876,90 @@ fn extra_files_sysattr_zones_boms_and_cross_side_names() {
         .collect();
     assert_eq!(codes, vec![(Error, "component-duplicate-name")]);
 }
+
+#[test]
+fn validates_dielectric_name_option_attributes_and_metadata_xml() {
+    use Severity::*;
+    let with_extra = |extra: &[(&str, &str)]| {
+        let files = BASE
+            .iter()
+            .chain(extra.iter())
+            .map(|&(p, t)| (format!("job/{p}"), t.as_bytes().to_vec()));
+        let jobs = Job::from_files("fixture", files);
+        validate(&jobs[0])
+            .diagnostics
+            .into_iter()
+            .map(|d| (d.severity, d.code))
+            .collect::<Vec<_>>()
+    };
+
+    // Valid metadata.xml and known option attributes validate clean.
+    assert!(
+        with_extra(&[
+            (
+                "misc/metadata.xml",
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<metadata version=\"1.0\">\n</metadata>\n",
+            ),
+            (
+                "steps/pcb/layers/drill/attrlist",
+                "UNITS=MM\n.drill_layer_direction = bottom2top\n",
+            ),
+        ])
+        .is_empty()
+    );
+
+    // Malformed metadata.xml errors.
+    assert_eq!(
+        with_extra(&[("misc/metadata.xml", "<wrong/>\n")]),
+        vec![(Error, "metadata-syntax")]
+    );
+
+    // Invalid option string in attrlist errors.
+    assert_eq!(
+        with_extra(&[(
+            "steps/pcb/layers/drill/attrlist",
+            "UNITS=MM\n.drill_layer_direction = sideways\n",
+        )]),
+        vec![(Error, "attribute-value")]
+    );
+
+    // Out-of-range option index on a feature record errors.
+    let files: Vec<(String, Vec<u8>)> = BASE
+        .iter()
+        .map(|&(p, t)| {
+            let text = if p == "steps/pcb/layers/top/features" {
+                t.replacen(";0,1=0", ";0,1=99", 1)
+            } else {
+                t.to_string()
+            };
+            (format!("job/{p}"), text.into_bytes())
+        })
+        .collect();
+    let jobs = Job::from_files("fixture", files);
+    let codes: Vec<_> = validate(&jobs[0])
+        .diagnostics
+        .into_iter()
+        .map(|d| (d.severity, d.code))
+        .collect();
+    assert_eq!(codes, vec![(Error, "attribute-value")]);
+
+    // DIELECTRIC_NAME on a non-DIELECTRIC layer warns.
+    let files: Vec<(String, Vec<u8>)> = BASE
+        .iter()
+        .map(|&(p, t)| {
+            let text = if p == "matrix/matrix" {
+                t.replacen("TYPE=SIGNAL\n", "TYPE=SIGNAL\nDIELECTRIC_NAME=FR4\n", 1)
+            } else {
+                t.to_string()
+            };
+            (format!("job/{p}"), text.into_bytes())
+        })
+        .collect();
+    let jobs = Job::from_files("fixture", files);
+    let codes: Vec<_> = validate(&jobs[0])
+        .diagnostics
+        .into_iter()
+        .map(|d| (d.severity, d.code))
+        .collect();
+    assert_eq!(codes, vec![(Warning, "matrix-dielectric")]);
+}
