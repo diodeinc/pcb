@@ -1,14 +1,15 @@
 //! ODB++ export for bare-board fabrication: the layers the Gerber export
 //! images and the drill layers, as rows of the matrix, imaged by the board
-//! step within its profile.
+//! step or panel hierarchy within each step's profile.
 
 mod layers;
+mod panel;
 
 use std::ops::Range;
 
 use anyhow::Result;
 use odbpp::write::{Features, Layer, Model, Step};
-use pcb_ir::dialects::ipc::Design;
+use pcb_ir::dialects::ipc::{ArtworkScope, Design, LayoutStepKind};
 use pcb_ir::geom::Resolution;
 
 /// One matrix row as the board step images it: the layer, its features, and
@@ -20,8 +21,26 @@ pub(crate) struct Row {
     pub nets: Vec<(String, Range<usize>)>,
 }
 
-/// The board as an ODB++ product model named `name`.
+/// The design as an ODB++ product model named `name` at board-array scope.
 pub fn build_odb_model(imported: &Design, name: &str, resolution: Resolution) -> Result<Model> {
+    build_odb_model_for_scope(imported, name, ArtworkScope::ArrayFlattened, resolution)
+}
+
+/// The design as an ODB++ product model named `name` for `view`: the canonical
+/// single board, or the file's root step hierarchy with `STEP-REPEAT`.
+pub fn build_odb_model_for_scope(
+    imported: &Design,
+    name: &str,
+    view: ArtworkScope,
+    resolution: Resolution,
+) -> Result<Model> {
+    let single_board = view == ArtworkScope::Board
+        || (imported.geometry.layout.repeats.is_empty()
+            && pcb_ir::dialects::ipc::root_step(&imported.geometry)
+                .is_some_and(|(_, step)| step.kind == LayoutStepKind::Board));
+    if !single_board {
+        return panel::build_panel_model(imported, name, resolution);
+    }
     let (layers, features) = layers::board_rows(imported, resolution)?
         .into_iter()
         .map(|row| (row.layer, row.features))

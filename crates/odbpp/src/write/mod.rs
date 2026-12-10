@@ -69,6 +69,8 @@ pub struct Layer {
 #[derive(Debug, Clone, Default)]
 pub struct Step {
     pub name: String,
+    /// The step's datum point (`X_DATUM`, `Y_DATUM`), used for step and repeat.
+    pub datum: Point,
     /// The step's profile: islands, each followed by its holes.
     pub profile: Vec<(Polygon, bool)>,
     /// The step's own features on each matrix layer, by row; rows past the
@@ -114,8 +116,16 @@ impl Model {
     /// Every file of the model, by path below its root directory.
     fn files(&self) -> Vec<(String, String)> {
         let names = self.layer_names();
+        let step_names = self.step_names();
+        let step_name_of = |step: &str| {
+            let col = self.steps.iter().position(|s| s.name == step);
+            col.map_or_else(|| legal_name(step), |col| step_names[col].clone())
+        };
         let mut files = vec![
-            ("matrix/matrix".to_string(), self.matrix(&names)),
+            (
+                "matrix/matrix".to_string(),
+                self.matrix(&names, &step_names),
+            ),
             (
                 "misc/info".to_string(),
                 format!(
@@ -135,9 +145,9 @@ impl Model {
             files.push(("misc/attrlist".to_string(), attrlist(&self.attrs)));
         }
         let empty = Features::default();
-        for step in &self.steps {
-            let dir = format!("steps/{}", legal_name(&step.name));
-            files.push((format!("{dir}/stephdr"), stephdr(step)));
+        for (step, step_name) in self.steps.iter().zip(&step_names) {
+            let dir = format!("steps/{step_name}");
+            files.push((format!("{dir}/stephdr"), stephdr(step, &step_name_of)));
             let mut profile = Features::default();
             profile.surface(&step.profile, Polarity::Dark, &[]);
             files.push((format!("{dir}/profile"), profile.text()));
@@ -162,34 +172,28 @@ impl Model {
     /// Each layer's entity name: legal, and unique where legalizing would
     /// merge two.
     fn layer_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = Vec::new();
-        for layer in &self.layers {
-            let base = legal_name(&layer.name);
-            let mut name = base.clone();
-            for n in 2.. {
-                if !names.contains(&name) {
-                    break;
-                }
-                name = format!("{}_{n}", &base[..base.len().min(60)]);
-            }
-            names.push(name);
-        }
-        names
+        unique_legal_names(self.layers.iter().map(|layer| layer.name.as_str()))
     }
 
-    fn matrix(&self, names: &[String]) -> String {
+    /// Each step's entity name: legal, and unique where legalizing would
+    /// merge two.
+    fn step_names(&self) -> Vec<String> {
+        unique_legal_names(self.steps.iter().map(|step| step.name.as_str()))
+    }
+
+    fn matrix(&self, names: &[String], step_names: &[String]) -> String {
         let name_of = |layer: &str| {
             let row = self.layers.iter().position(|l| l.name == layer);
             row.map_or_else(|| legal_name(layer), |row| names[row].clone())
                 .to_ascii_uppercase()
         };
         let mut out = String::new();
-        for (col, step) in self.steps.iter().enumerate() {
+        for (col, step_name) in step_names.iter().enumerate() {
             let _ = write!(
                 out,
                 "STEP {{\nCOL={}\nNAME={}\n}}\n",
                 col + 1,
-                legal_name(&step.name).to_ascii_uppercase()
+                step_name.to_ascii_uppercase()
             );
         }
         for (row, (layer, name)) in self.layers.iter().zip(names).enumerate() {
@@ -279,20 +283,46 @@ impl Model {
     }
 }
 
-fn stephdr(step: &Step) -> String {
-    let mut out = "UNITS=MM\nX_DATUM=0\nY_DATUM=0\nX_ORIGIN=0\nY_ORIGIN=0\n".to_string();
+fn unique_legal_names<'a>(raw: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for item in raw {
+        let base = legal_name(item);
+        let mut name = base.clone();
+        for n in 2.. {
+            if !names.contains(&name) {
+                break;
+            }
+            name = format!("{}_{n}", &base[..base.len().min(60)]);
+        }
+        names.push(name);
+    }
+    names
+}
+
+fn stephdr(step: &Step, step_name_of: &dyn Fn(&str) -> String) -> String {
+    let mut out = format!(
+        "UNITS=MM\nX_DATUM={}\nY_DATUM={}\nX_ORIGIN=0\nY_ORIGIN=0\n",
+        mm(step.datum.x),
+        mm(step.datum.y)
+    );
     for r in &step.repeats {
+        let angle = r.angle.rem_euclid(360.0);
+        let angle = if angle < 0.5e-6 || (360.0 - angle) < 0.5e-6 {
+            0.0
+        } else {
+            angle
+        };
         let _ = write!(
             out,
             "STEP-REPEAT {{\nNAME={}\nX={}\nY={}\nDX={}\nDY={}\nNX={}\nNY={}\nANGLE={}\nFLIP=NO\nMIRROR={}\n}}\n",
-            legal_name(&r.step).to_ascii_uppercase(),
+            step_name_of(&r.step).to_ascii_uppercase(),
             mm(r.at.x),
             mm(r.at.y),
             mm(r.dx),
             mm(r.dy),
             r.nx,
             r.ny,
-            mm(r.angle),
+            mm(angle),
             if r.mirror { "YES" } else { "NO" }
         );
     }

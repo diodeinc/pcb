@@ -70,7 +70,7 @@ pub(super) fn board_rows(imported: &Design, resolution: Resolution) -> Result<Ve
 }
 
 /// What an artwork object's Gerber attributes say in ODB++.
-fn tag(meta: &ObjectAttributes) -> Tag<String> {
+pub(super) fn tag(meta: &ObjectAttributes) -> Tag<String> {
     Tag {
         attrs: Vec::new(),
         net: meta.net.clone(),

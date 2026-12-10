@@ -876,3 +876,90 @@ fn extra_files_sysattr_zones_boms_and_cross_side_names() {
         .collect();
     assert_eq!(codes, vec![(Error, "component-duplicate-name")]);
 }
+
+#[test]
+fn multi_step_repeat_hierarchy_and_cycles() {
+    use odbpp::write::{Features, Layer, LayerType, Model, Repeat, Step};
+    use pcb_ir::geom::{Point, Polarity};
+
+    let square = |w: f64, h: f64| {
+        vec![(
+            vec![
+                Point::new(0.0, 0.0),
+                Point::new(w, 0.0),
+                Point::new(w, h),
+                Point::new(0.0, h),
+            ],
+            false,
+        )]
+    };
+    let mut top = Features::default();
+    top.pad(Point::new(2.0, 3.0), "r1000", Polarity::Dark, &[]);
+
+    let model = Model {
+        name: "panel".into(),
+        layers: vec![Layer {
+            name: "F.Cu".into(),
+            kind: LayerType::Signal,
+            span: None,
+            attrs: Vec::new(),
+        }],
+        steps: vec![
+            Step {
+                name: "Board A".into(),
+                datum: Point::new(1.0, 2.0),
+                profile: square(10.0, 8.0),
+                features: vec![top],
+                ..Step::default()
+            },
+            Step {
+                name: "Board_A".into(),
+                profile: square(40.0, 20.0),
+                repeats: vec![Repeat {
+                    step: "Board A".into(),
+                    at: Point::new(5.0, 5.0),
+                    dx: 12.0,
+                    dy: 0.0,
+                    nx: 2,
+                    ny: 1,
+                    angle: 90.0,
+                    mirror: true,
+                }],
+                ..Step::default()
+            },
+        ],
+        attrs: Vec::new(),
+        source: "test".into(),
+        date: "20260101.000000".into(),
+    };
+    let dir = std::env::temp_dir().join(format!("odbpp-multi-step-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let report = model.write(&dir).unwrap();
+    assert_eq!(report.errors(), 0);
+    assert_eq!(report.warnings(), 0);
+    // Steps that collide after legalizing stay distinct and STEP-REPEAT targets
+    // the exact legalized child step.
+    assert!(dir.join("steps/board_a/stephdr").is_file());
+    assert!(dir.join("steps/board_a_2/stephdr").is_file());
+    let child_hdr = std::fs::read_to_string(dir.join("steps/board_a/stephdr")).unwrap();
+    assert!(child_hdr.contains("X_DATUM=1\nY_DATUM=2\n"));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // A two-step cycle is rejected by the validator.
+    let mut cycle = model.clone();
+    cycle.steps[0].repeats.push(Repeat {
+        step: "Board_A".into(),
+        at: Point::ZERO,
+        dx: 0.0,
+        dy: 0.0,
+        nx: 1,
+        ny: 1,
+        angle: 0.0,
+        mirror: false,
+    });
+    let dir2 = std::env::temp_dir().join(format!("odbpp-multi-cycle-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir2);
+    let err = cycle.write(&dir2).unwrap_err().to_string();
+    assert!(err.contains("step and repeat nesting is circular"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir2);
+}
