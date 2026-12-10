@@ -140,6 +140,38 @@ impl PathArena {
         path_id
     }
 
+    /// Append one contour from a command slice, returning its bounding box.
+    pub fn push_contour_cmds(&mut self, cmds: &[PathCmd]) -> BBox {
+        let bbox = contour_bbox(cmds);
+        let cmd_start = self.cmds.len() as u32;
+        self.cmds.extend_from_slice(cmds);
+        self.contours.push(Contour {
+            cmds: Span::new(cmd_start, cmds.len() as u32),
+            bbox,
+            uncertainty_mm: 0.0,
+        });
+        bbox
+    }
+
+    /// Finish a styled path over contours pushed since `contour_start`.
+    pub fn finish_path(&mut self, contour_start: u32, bbox: BBox, paint: Paint) -> u32 {
+        let path_id = self.paths.len() as u32;
+        self.paths.push(Path {
+            contours: Span::new(contour_start, self.contours.len() as u32 - contour_start),
+            bbox: painted_bbox(bbox, paint),
+            paint,
+        });
+        path_id
+    }
+
+    /// Append a single-contour styled path directly from a command slice without
+    /// allocating an intermediate [`ContourBuf`].
+    pub fn push_contour_path(&mut self, paint: Paint, cmds: &[PathCmd]) -> u32 {
+        let start = self.contours.len() as u32;
+        let bbox = self.push_contour_cmds(cmds);
+        self.finish_path(start, bbox, paint)
+    }
+
     /// Append contours without a styled path record (profiles reference
     /// contour geometry through unpainted paths; passes append raw runs).
     pub fn push_contours(

@@ -21,21 +21,21 @@ enum Check {
 ///
 /// Slot codes: `p` >0, `n` >=0, `i` uint, `I` uint>=1, `a` angle [0,360),
 /// `s` `r|s`, `S` `[r|s][rad]`, `h` `p|n|v`, `r` `r<rad>`, `c` `[r|c]<rad>`,
-/// `k` ascending corner digits `1..4`.
+/// `k` ascending corner digits `1..4`, `A`/`O` optional `ra`/`ro` prefix.
 const STANDARD: &[(&str, usize, &str, Check)] = &[
     ("oblong_ths", 7, "ppaInps", Check::LineWidth5),
-    ("radhplate", 3, "ppnn", Check::None),
+    ("radhplate", 3, "ppnA", Check::None),
     ("donut_rc", 3, "ppprk", Check::LineWidth2),
     ("donut_sr", 2, "pn", Check::InnerLtOuter),
-    ("dogbone", 6, "ppppnsn", Check::None),
-    ("fhplate", 4, "ppnnnn", Check::None),
-    ("rhplate", 3, "ppnnn", Check::None),
+    ("dogbone", 6, "ppppnsA", Check::None),
+    ("fhplate", 4, "ppnnAO", Check::None),
+    ("rhplate", 3, "ppnAO", Check::None),
     ("donut_o", 3, "ppp", Check::LineWidth2),
     ("donut_r", 2, "pn", Check::InnerLtOuter),
     ("donut_s", 2, "pnrk", Check::InnerLtOuter),
     ("sr_ths", 5, "pnaIn", Check::InnerLtOuter),
-    ("hplate", 3, "ppnnn", Check::None),
-    ("dshape", 3, "ppnn", Check::None),
+    ("hplate", 3, "ppnAO", Check::None),
+    ("dshape", 3, "ppnA", Check::None),
     ("oval_h", 2, "pp", Check::None),
     ("rc_ths", 6, "ppaInprk", Check::LineWidth5),
     ("rc_tho", 6, "ppaInp", Check::LineWidth5),
@@ -46,8 +46,8 @@ const STANDARD: &[(&str, usize, &str, Check)] = &[
     ("hex_l", 3, "ppn", Check::None),
     ("hex_s", 3, "ppn", Check::None),
     ("moire", 6, "pnInna", Check::None),
-    ("cross", 7, "ppppnnSn", Check::None),
-    ("dpack", 6, "ppnnIIn", Check::None),
+    ("cross", 7, "ppppnnSA", Check::None),
+    ("dpack", 6, "ppnnIIA", Check::None),
     ("rect", 2, "ppck", Check::None),
     ("oval", 2, "pp", Check::None),
     ("hole", 4, "phnn", Check::None),
@@ -130,6 +130,10 @@ fn validate(params: &str, min: usize, slots: &[u8], check: Check) -> Result<(), 
                 nums[i] = v;
             }
             b'n' => nums[i] = parse_non_neg(tok)?,
+            b'A' | b'O' => {
+                let prefix = if slot == b'A' { "ra" } else { "ro" };
+                nums[i] = parse_non_neg(tok.strip_prefix(prefix).unwrap_or(tok))?;
+            }
             b'i' => {
                 text::index(tok)
                     .ok_or_else(|| format!("parameter `{tok}` is not a non-negative integer"))?;
