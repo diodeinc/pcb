@@ -2162,11 +2162,34 @@ mod tests {
                 <PolyStepCurve x="5" y="5.3" centerX="5" centerY="5" clockwise="true"/>
                 <PolyStepSegment x="7" y="5.3"/>"#,
             );
-        let files = manufacturing_files(
-            &ipc::Ipc2581::parse(&reversed).unwrap(),
-            ArtworkScope::Board,
+        // Left implicitly closed, or rotated with six-decimal coordinates.
+        let implicit = xml.replacen(
+            r#"<PolyStepSegment x="5" y="5.3"/>
+              </Polygon>"#,
+            "</Polygon>",
+            1,
         );
-        assert!(files["NPTH.drl"].contains("G85"), "{}", files["NPTH.drl"]);
+        let rotated = xml.replace(
+            r#"<PolyBegin x="5" y="5.3"/>
+                <PolyStepCurve x="5" y="4.7" centerX="5" centerY="5" clockwise="false"/>
+                <PolyStepSegment x="7" y="4.7"/>
+                <PolyStepCurve x="7" y="5.3" centerX="7" centerY="5" clockwise="false"/>
+                <PolyStepSegment x="5" y="5.3"/>"#,
+            r#"<PolyBegin x="4.821115" y="5.089443"/>
+                <PolyStepCurve x="5.178885" y="4.910557" centerX="5" centerY="5" clockwise="false"/>
+                <PolyStepSegment x="6.178885" y="6.910557"/>
+                <PolyStepCurve x="5.821115" y="7.089443" centerX="6" centerY="7" clockwise="false"/>
+                <PolyStepSegment x="4.821115" y="5.089443"/>"#,
+        );
+        for (variant, slot) in [
+            (&reversed, "G85"),
+            (&implicit, "X5.0Y5.0G85X7.0Y5.0"),
+            (&rotated, "X5.0Y5.0G85X6.0Y7.0"),
+        ] {
+            let files =
+                manufacturing_files(&ipc::Ipc2581::parse(variant).unwrap(), ArtworkScope::Board);
+            assert!(files["NPTH.drl"].contains(slot), "{}", files["NPTH.drl"]);
+        }
         let inward = xml.replace(r#"clockwise="false""#, r#"clockwise="true""#);
         let design = import_design(
             &ipc::Ipc2581::parse(&inward).unwrap(),

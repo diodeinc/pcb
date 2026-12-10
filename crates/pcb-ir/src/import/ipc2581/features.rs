@@ -1254,7 +1254,10 @@ pub(super) fn extract_slot(
 /// The end centers and radius of a stadium outline: two half circles of one
 /// radius, bulging away from each other, joined by two tangent sides.
 fn stadium_axis(contour: &ContourBuf) -> Option<(Point, Point, f64)> {
-    let mut current = contour.cmds.first().filter(|c| c.op == PathOp::MoveTo)?.p0;
+    // Source coordinates carry about six decimals, so allow 1 µm.
+    const TOL: f64 = 1e-3;
+    let start = contour.cmds.first().filter(|c| c.op == PathOp::MoveTo)?.p0;
+    let mut current = start;
     // Each cap: its center, radius, chord, and the point halfway along it.
     let mut caps = Vec::new();
     let mut sides = Vec::new();
@@ -1263,7 +1266,7 @@ fn stadium_axis(contour: &ContourBuf) -> Option<(Point, Point, f64)> {
             PathOp::ArcTo => {
                 let (center, from) = (cmd.p1, current - cmd.p1);
                 let half = Point::new((current.x + cmd.p0.x) / 2.0, (current.y + cmd.p0.y) / 2.0);
-                if (half - center).length() > tol::EPSILON_MM {
+                if (half - center).length() > TOL {
                     return None;
                 }
                 let crest = if cmd.clockwise {
@@ -1273,13 +1276,18 @@ fn stadium_axis(contour: &ContourBuf) -> Option<(Point, Point, f64)> {
                 };
                 caps.push((center, from.length(), cmd.p0 - current, crest));
             }
-            PathOp::LineTo if (current - cmd.p0).length() > tol::EPSILON_MM => {
+            PathOp::LineTo if (current - cmd.p0).length() > TOL => {
                 sides.push((current - cmd.p0).length())
             }
-            PathOp::LineTo | PathOp::Close => {}
+            PathOp::LineTo => {}
+            PathOp::Close => break,
             _ => return None,
         }
         current = cmd.p0;
+    }
+    // An outline may close implicitly with its last side.
+    if (current - start).length() > TOL {
+        sides.push((current - start).length());
     }
     let [(a, ra, chord_a, crest_a), (b, rb, chord_b, crest_b)] = caps[..] else {
         return None;
@@ -1287,14 +1295,12 @@ fn stadium_axis(contour: &ContourBuf) -> Option<(Point, Point, f64)> {
     let axis = b - a;
     let length = axis.length();
     let dot = |u: Point, v: Point| u.x * v.x + u.y * v.y;
-    let fits = (ra - rb).abs() <= tol::EPSILON_MM
-        && length > tol::EPSILON_MM
+    let fits = (ra - rb).abs() <= TOL
+        && length > TOL
         && sides.len() == 2
-        && sides
-            .iter()
-            .all(|&side| (side - length).abs() <= tol::EPSILON_MM)
-        && dot(chord_a, axis).abs() <= tol::EPSILON_MM * length
-        && dot(chord_b, axis).abs() <= tol::EPSILON_MM * length
+        && sides.iter().all(|&side| (side - length).abs() <= TOL)
+        && dot(chord_a, axis).abs() <= TOL * length
+        && dot(chord_b, axis).abs() <= TOL * length
         && dot(crest_a, axis) < 0.0
         && dot(crest_b, axis) > 0.0;
     fits.then_some((a, b, ra))
