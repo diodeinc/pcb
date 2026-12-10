@@ -1,8 +1,11 @@
 //! Writing ODB++ product models in millimetres: the matrix of layers, the
 //! steps that image them, and the misc files around them.
 
+mod eda;
 mod features;
+mod netlist;
 
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::Path;
@@ -10,7 +13,9 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use pcb_ir::geom::{Point, Polarity};
 
-pub use features::{Attr, Drill, Features, Polygon, Value};
+pub use eda::{Eda, Fid, FidKind, Net, PlaneCutout, PlaneFill, Subnet, SubnetKind};
+pub use features::{Attr, Drill, FeatureKind, Features, Polygon, Value};
+pub use netlist::{EndPoint, Exposure, NetPoint, Netlist, NetlistNet, Side};
 
 use crate::{Report, Severity};
 
@@ -78,6 +83,10 @@ pub struct Step {
     pub repeats: Vec<Repeat>,
     /// The step's `attrlist`, as written values.
     pub attrs: Vec<(String, String)>,
+    /// The step's `eda/data` connectivity, when present.
+    pub eda: Option<Eda>,
+    /// The step's `netlists/cadnet/netlist`, when present.
+    pub netlist: Option<Netlist>,
 }
 
 /// A grid of another step placed in a step, as a `STEP-REPEAT` record.
@@ -114,8 +123,18 @@ impl Model {
     /// Every file of the model, by path below its root directory.
     fn files(&self) -> Vec<(String, String)> {
         let names = self.layer_names();
+        let mut inner_rows = BTreeSet::new();
+        for step in &self.steps {
+            if let Some(netlist) = &step.netlist {
+                netlist.inner_rows(&mut inner_rows);
+            }
+        }
+        let layer_ids: HashMap<usize, u32> = inner_rows
+            .into_iter()
+            .map(|row| (row, row as u32 + 1))
+            .collect();
         let mut files = vec![
-            ("matrix/matrix".to_string(), self.matrix(&names)),
+            ("matrix/matrix".to_string(), self.matrix(&names, &layer_ids)),
             (
                 "misc/info".to_string(),
                 format!(
@@ -155,6 +174,15 @@ impl Model {
                     files.push((format!("{layer_dir}/attrlist"), attrlist(&layer.attrs)));
                 }
             }
+            if let Some(eda) = &step.eda {
+                files.push((format!("{dir}/eda/data"), eda.text(&names, &self.source)));
+            }
+            if let Some(netlist) = &step.netlist {
+                files.push((
+                    format!("{dir}/netlists/cadnet/netlist"),
+                    netlist.text(&layer_ids),
+                ));
+            }
         }
         files
     }
@@ -177,7 +205,7 @@ impl Model {
         names
     }
 
-    fn matrix(&self, names: &[String]) -> String {
+    fn matrix(&self, names: &[String], layer_ids: &HashMap<usize, u32>) -> String {
         let name_of = |layer: &str| {
             let row = self.layers.iter().position(|l| l.name == layer);
             row.map_or_else(|| legal_name(layer), |row| names[row].clone())
@@ -204,6 +232,9 @@ impl Model {
                 layer.kind.name(),
                 name.to_ascii_uppercase()
             );
+            if let Some(&uid) = layer_ids.get(&row) {
+                let _ = writeln!(out, "ID={uid}");
+            }
             if let LayerType::Dielectric(material) = layer.kind {
                 let material = match material {
                     Dielectric::Core => "CORE",
@@ -344,6 +375,25 @@ pub fn legal_name(name: &str) -> String {
         out.pop();
     }
     out.truncate(64);
+    if out.is_empty() {
+        "unnamed".into()
+    } else {
+        out
+    }
+}
+
+/// A legal ODB++ net name: printable ASCII excluding space and `;`.
+pub fn legal_net_name(name: &str) -> String {
+    let out: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_graphic() && c != ';' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
     if out.is_empty() {
         "unnamed".into()
     } else {

@@ -298,7 +298,7 @@ pub(super) fn append_step_layer(
                     definition: None,
                 };
                 let mark = DocumentMark::of(doc);
-                let feature = match set_feature {
+                let mut feature = match set_feature {
                     SetFeature::Hole(hole) => {
                         let mut feature = extract_hole(source, set.geometry, hole, doc);
                         if mouse_bites {
@@ -316,6 +316,7 @@ pub(super) fn append_step_layer(
                     }
                     _ => continue,
                 };
+                feature.net = set.net;
                 emitted.extend(keep_finite(doc, mark, vec![feature], source));
             }
 
