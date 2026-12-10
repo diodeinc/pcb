@@ -74,6 +74,17 @@ pub enum DrillType2 {
     Photo,
 }
 
+/// What a recorded feature is, so EDA assembly can classify features written
+/// into a layer's `features` file without re-parsing it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FeatureKind {
+    Pad { at: Point, polarity: Polarity },
+    Line { polarity: Polarity },
+    Arc { polarity: Polarity },
+    Surface { center: Point, polarity: Polarity },
+    Hole { at: Point, drill: Drill },
+}
+
 /// A features file: its symbol and attribute tables and its records, in
 /// paint order. Each record method returns the record's index, by which the
 /// step's EDA data refers to it.
@@ -84,6 +95,7 @@ pub struct Features {
     attr_texts: Table,
     records: String,
     count: usize,
+    kinds: Vec<FeatureKind>,
     /// The drill tools of the holes written, in first use.
     pub(super) tools: Vec<(Drill, DrillType2, String)>,
 }
@@ -126,8 +138,14 @@ impl Features {
         self.count
     }
 
+    /// Each recorded feature's kind, indexed identically to `FID` feature
+    /// numbers.
+    pub fn kinds(&self) -> &[FeatureKind] {
+        &self.kinds
+    }
+
     /// End the record begun in `records` with its attributes, and count it.
-    fn finish(&mut self, attrs: &[Attr]) -> usize {
+    fn finish(&mut self, attrs: &[Attr], kind: FeatureKind) -> usize {
         if !attrs.is_empty() {
             self.records.push_str(" ;");
             for (i, attr) in attrs.iter().enumerate() {
@@ -146,6 +164,7 @@ impl Features {
             }
         }
         self.records.push('\n');
+        self.kinds.push(kind);
         self.count += 1;
         self.count - 1
     }
@@ -155,7 +174,7 @@ impl Features {
         let symbol = self.symbols.get(symbol);
         let p = polarity_code(polarity);
         let _ = write!(self.records, "P {} {} {symbol} {p} 0 0", mm(at.x), mm(at.y));
-        self.finish(attrs)
+        self.finish(attrs, FeatureKind::Pad { at, polarity })
     }
 
     /// A drilled hole of finished diameter `diameter`, or a slot when `end`
@@ -200,11 +219,16 @@ impl Features {
             DrillType2::Photo => all.push(Attr::option(".via_type", 2)),
         }
         all.extend_from_slice(attrs);
-        if start == end {
+        let index = if start == end {
             self.pad(start, &symbol, Polarity::Dark, &all)
         } else {
             self.line(start, end, &symbol, Polarity::Dark, &all)
-        }
+        };
+        self.kinds[index] = FeatureKind::Hole {
+            at: Point::new((start.x + end.x) / 2.0, (start.y + end.y) / 2.0),
+            drill,
+        };
+        index
     }
 
     /// A straight draw with a round or square standard symbol.
@@ -226,7 +250,7 @@ impl Features {
             mm(end.x),
             mm(end.y)
         );
-        self.finish(attrs)
+        self.finish(attrs, FeatureKind::Line { polarity })
     }
 
     /// A circular arc draw.
@@ -254,7 +278,7 @@ impl Features {
             mm(center.y),
             if clockwise { 'Y' } else { 'N' }
         );
-        self.finish(attrs)
+        self.finish(attrs, FeatureKind::Arc { polarity })
     }
 
     /// A surface of islands and holes, given in containment order: each
@@ -267,7 +291,8 @@ impl Features {
         attrs: &[Attr],
     ) -> usize {
         let _ = write!(self.records, "S {} 0", polarity_code(polarity));
-        let index = self.finish(attrs);
+        let center = surface_center(polygons);
+        let index = self.finish(attrs, FeatureKind::Surface { center, polarity });
         for (polygon, hole) in polygons {
             let Some(start) = polygon.first() else {
                 continue;
@@ -311,6 +336,29 @@ fn signed_area(polygon: &[Point]) -> f64 {
         .zip(polygon)
         .map(|(a, b)| a.x * b.y - b.x * a.y)
         .sum()
+}
+
+fn surface_center(polygons: &[(Polygon, bool)]) -> Point {
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for (poly, hole) in polygons {
+        if *hole {
+            continue;
+        }
+        for p in poly {
+            min_x = min_x.min(p.x);
+            min_y = min_y.min(p.y);
+            max_x = max_x.max(p.x);
+            max_y = max_y.max(p.y);
+        }
+    }
+    if min_x.is_finite() {
+        Point::new((min_x + max_x) / 2.0, (min_y + max_y) / 2.0)
+    } else {
+        Point::default()
+    }
 }
 
 fn polarity_code(polarity: Polarity) -> char {

@@ -200,6 +200,8 @@ pub(super) fn build_panel_model(
                 features,
                 repeats,
                 attrs: Vec::new(),
+                eda: None,
+                netlist: None,
             }
         })
         .collect();

@@ -136,6 +136,15 @@ fn compliant_model_is_clean() {
         Some(("0 0.002 2 2 T e e", "0 0.002 2 2 B e e ld=99")),
     )]);
     assert!(both.is_empty(), "{both:#?}");
+    // Staggered drill point with full trailing flags and attributes.
+    let attrs = diagnostics(&[(
+        "steps/pcb/netlists/cadnet/netlist",
+        Some((
+            "0 0.002 2 2 T e e",
+            "0 0.15 2 2 B e e staggered 0 0 0 v f t by=c arsize_top=0.1 arsize_bot=0.1 is_shrink=n",
+        )),
+    )]);
+    assert!(attrs.is_empty(), "{attrs:#?}");
 }
 
 #[test]
@@ -667,6 +676,94 @@ fn each_violation_reports_its_rule() {
                 )),
             )],
             (Error, "surface-hole-outside"),
+        ),
+        (
+            "FID H targeting a non-drill copper layer",
+            &[("steps/pcb/eda/data", Some(("FID C 0 0", "FID H 0 0")))],
+            (Error, "fid-ref"),
+        ),
+        (
+            "FID C targeting a drill layer",
+            &[(
+                "steps/pcb/eda/data",
+                Some((
+                    "LYR top\n#@0 .critical_net\nNET n1;0\nSNT TOP T 0 0\nFID C 0 0",
+                    "LYR top drill\n#@0 .critical_net\nNET n1;0\nSNT TOP T 0 0\nFID C 1 0",
+                )),
+            )],
+            (Error, "fid-ref"),
+        ),
+        (
+            "SNT TRC with extra parameters",
+            &[(
+                "steps/pcb/eda/data",
+                Some(("FID C 0 1\n", "FID C 0 1\nSNT TRC extra\n")),
+            )],
+            (Error, "record-fields"),
+        ),
+        (
+            "SNT PLN with negative fill size",
+            &[(
+                "steps/pcb/eda/data",
+                Some(("FID C 0 1\n", "FID C 0 1\nSNT PLN S E -1\n")),
+            )],
+            (Error, "record-fields"),
+        ),
+        (
+            "duplicate NET name in eda/data",
+            &[(
+                "steps/pcb/eda/data",
+                Some(("FID C 0 1\n", "FID C 0 1\nNET n2\n")),
+            )],
+            (Warning, "eda-duplicate-net"),
+        ),
+        (
+            "netlist declaration after net points",
+            &[(
+                "steps/pcb/netlists/cadnet/netlist",
+                Some(("1 0.002 8 2 T e e\n", "1 0.002 8 2 T e e\n$2 n3\n")),
+            )],
+            (Error, "netlist-order"),
+        ),
+        (
+            "duplicate netlist serial",
+            &[(
+                "steps/pcb/netlists/cadnet/netlist",
+                Some(("$1 n2\n", "$1 n2\n$1 n3\n")),
+            )],
+            (Error, "netlist-net-serial"),
+        ),
+        (
+            "duplicate netlist net name",
+            &[(
+                "steps/pcb/netlists/cadnet/netlist",
+                Some(("$1 n2\n", "$1 n2\n$2 n2\n")),
+            )],
+            (Warning, "netlist-duplicate-net"),
+        ),
+        (
+            "negative netlist point radius",
+            &[(
+                "steps/pcb/netlists/cadnet/netlist",
+                Some(("0 0.002 2 2 T e e", "0 -0.1 2 2 T e e")),
+            )],
+            (Error, "netlist-point"),
+        ),
+        (
+            "unknown netlist point attribute",
+            &[(
+                "steps/pcb/netlists/cadnet/netlist",
+                Some(("0 0.002 2 2 T e e", "0 0.002 2 2 T e e bogus")),
+            )],
+            (Error, "netlist-point"),
+        ),
+        (
+            "malformed staggered parameters",
+            &[(
+                "steps/pcb/netlists/cadnet/netlist",
+                Some(("0 0.002 2 2 T e e", "0 0.002 2 2 T e e staggered 0 0 -1")),
+            )],
+            (Error, "netlist-point"),
         ),
     ];
     for (name, edits, expected) in cases {
