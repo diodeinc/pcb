@@ -2110,6 +2110,17 @@ mod tests {
               <Oval width="1.7" height="0.6"/>
             </SlotCavity>
           </Set>
+          <Set>
+            <SlotCavity name="S2" platingStatus="NONPLATED" plusTol="0" minusTol="0">
+              <Outline><Polygon>
+                <PolyBegin x="5" y="5.3"/>
+                <PolyStepCurve x="5" y="4.7" centerX="5" centerY="5" clockwise="false"/>
+                <PolyStepSegment x="7" y="4.7"/>
+                <PolyStepCurve x="7" y="5.3" centerX="7" centerY="5" clockwise="false"/>
+                <PolyStepSegment x="5" y="5.3"/>
+              </Polygon><LineDesc lineEnd="ROUND" lineWidth="0"/></Outline>
+            </SlotCavity>
+          </Set>
         </LayerFeature>
       </Step>
     </CadData>
@@ -2129,8 +2140,13 @@ mod tests {
         assert!(pth.contains("X10.0Y19.45G85X10.0Y20.55\nG05"));
         let npth = &files["NPTH.drl"];
         assert!(npth.contains("; #@! TF.FileFunction,NonPlated,1,2,NPTH"));
-        assert!(npth.contains("T01C0.65"));
+        assert!(npth.contains("T02C0.65"));
         assert!(npth.contains("X3.0Y4.0"));
+        // A slot drawn as its stadium outline, as Allegro writes it.
+        assert!(
+            npth.contains("T01C0.6\n") && npth.contains("X5.0Y5.0G85X7.0Y5.0"),
+            "{npth}"
+        );
     }
 
     #[cfg(feature = "cli")]

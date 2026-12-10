@@ -1210,10 +1210,13 @@ pub(super) fn extract_slot(
     let placement = ipc_placement(Point::new(slot.x, slot.y), slot.xform);
     let path_start = doc.arena.paths.len() as u32;
     let mut shape = None;
+    let mut stadium = None;
 
     match &slot.shape {
         SlotShape::Outline(polygon) => {
-            push_filled_shape(doc, placement.transform, Some(polygon_contour(polygon)));
+            let contour = polygon_contour(polygon);
+            stadium = stadium_axis(&contour.clone().transformed(placement.transform));
+            push_filled_shape(doc, placement.transform, Some(contour));
         }
         SlotShape::Primitive(primitive) => {
             if let StandardPrimitive::Oval(oval) = primitive {
@@ -1232,7 +1235,50 @@ pub(super) fn extract_slot(
     take_pushed_paths(doc, &mut feature, path_start);
     feature.shape = shape;
     apply_ipc_placement(&mut feature, placement);
+    // Allegro draws an oval slot as its outline; give it the oval's shape.
+    if let Some((a, b, radius)) = stadium {
+        let center = Point::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0);
+        let angle = (b.y - a.y).atan2(b.x - a.x).to_degrees();
+        feature.center = center;
+        feature.transform = Affine2::placement(center, angle, Mirror::NONE, 1.0);
+        feature.shape = Some(SimpleShape::Oval {
+            width: (b - a).length() + 2.0 * radius,
+            height: 2.0 * radius,
+        });
+    }
     feature.padstack_ref = padstack_ref;
     feature.intent.plating = plating_kind(slot.plating_status);
     Ok(feature)
+}
+
+/// The end centers and radius of a stadium outline: two half circles of one
+/// radius joined by straight sides.
+fn stadium_axis(contour: &ContourBuf) -> Option<(Point, Point, f64)> {
+    let mut current = contour.cmds.first().filter(|c| c.op == PathOp::MoveTo)?.p0;
+    let mut ends = Vec::new();
+    let mut sides = Vec::new();
+    for cmd in &contour.cmds[1..] {
+        match cmd.op {
+            PathOp::ArcTo => {
+                let center = cmd.p1;
+                let half = Point::new((current.x + cmd.p0.x) / 2.0, (current.y + cmd.p0.y) / 2.0);
+                if (half - center).length() > tol::EPSILON_MM {
+                    return None;
+                }
+                ends.push((center, (current - center).length()));
+            }
+            PathOp::LineTo => sides.push((current - cmd.p0).length()),
+            PathOp::Close => continue,
+            _ => return None,
+        }
+        current = cmd.p0;
+    }
+    let [(a, ra), (b, rb)] = ends[..] else {
+        return None;
+    };
+    let length = (b - a).length();
+    let sides_fit = sides
+        .iter()
+        .all(|&side| side <= tol::EPSILON_MM || (side - length).abs() <= tol::EPSILON_MM);
+    ((ra - rb).abs() <= tol::EPSILON_MM && sides_fit).then_some((a, b, ra))
 }
