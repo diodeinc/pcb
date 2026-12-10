@@ -1210,10 +1210,13 @@ pub(super) fn extract_slot(
     let placement = ipc_placement(Point::new(slot.x, slot.y), slot.xform);
     let path_start = doc.arena.paths.len() as u32;
     let mut shape = None;
+    let mut stadium = None;
 
     match &slot.shape {
         SlotShape::Outline(polygon) => {
-            push_filled_shape(doc, placement.transform, Some(polygon_contour(polygon)));
+            let contour = polygon_contour(polygon);
+            stadium = stadium_axis(&contour.clone().transformed(placement.transform));
+            push_filled_shape(doc, placement.transform, Some(contour));
         }
         SlotShape::Primitive(primitive) => {
             if let StandardPrimitive::Oval(oval) = primitive {
@@ -1232,7 +1235,75 @@ pub(super) fn extract_slot(
     take_pushed_paths(doc, &mut feature, path_start);
     feature.shape = shape;
     apply_ipc_placement(&mut feature, placement);
+    // Allegro draws an oval slot as its outline; give it the oval's shape.
+    if let Some((a, b, radius)) = stadium {
+        let center = Point::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0);
+        let angle = (b.y - a.y).atan2(b.x - a.x).to_degrees();
+        feature.center = center;
+        feature.transform = Affine2::placement(center, angle, Mirror::NONE, 1.0);
+        feature.shape = Some(SimpleShape::Oval {
+            width: (b - a).length() + 2.0 * radius,
+            height: 2.0 * radius,
+        });
+    }
     feature.padstack_ref = padstack_ref;
     feature.intent.plating = plating_kind(slot.plating_status);
     Ok(feature)
+}
+
+/// The end centers and radius of a stadium outline: two half circles of one
+/// radius, bulging away from each other, joined by two tangent sides.
+fn stadium_axis(contour: &ContourBuf) -> Option<(Point, Point, f64)> {
+    // Source coordinates carry about six decimals, so allow 1 µm.
+    const TOL: f64 = 1e-3;
+    let start = contour.cmds.first().filter(|c| c.op == PathOp::MoveTo)?.p0;
+    let mut current = start;
+    // Each cap: its center, radius, chord, and the point halfway along it.
+    let mut caps = Vec::new();
+    let mut sides = Vec::new();
+    for cmd in &contour.cmds[1..] {
+        match cmd.op {
+            PathOp::ArcTo => {
+                let (center, from) = (cmd.p1, current - cmd.p1);
+                let half = Point::new((current.x + cmd.p0.x) / 2.0, (current.y + cmd.p0.y) / 2.0);
+                if (half - center).length() > TOL {
+                    return None;
+                }
+                let crest = if cmd.clockwise {
+                    Point::new(from.y, -from.x)
+                } else {
+                    Point::new(-from.y, from.x)
+                };
+                caps.push((center, from.length(), cmd.p0 - current, crest));
+            }
+            // Only a repeated point is skipped: a run of tiny steps could
+            // carry a side away from its tangent.
+            PathOp::LineTo if (current - cmd.p0).length() > tol::EPSILON_MM => {
+                sides.push((current - cmd.p0).length())
+            }
+            PathOp::LineTo => {}
+            PathOp::Close => break,
+            _ => return None,
+        }
+        current = cmd.p0;
+    }
+    // An outline may close implicitly with its last side.
+    if (current - start).length() > tol::EPSILON_MM {
+        sides.push((current - start).length());
+    }
+    let [(a, ra, chord_a, crest_a), (b, rb, chord_b, crest_b)] = caps[..] else {
+        return None;
+    };
+    let axis = b - a;
+    let length = axis.length();
+    let dot = |u: Point, v: Point| u.x * v.x + u.y * v.y;
+    let fits = (ra - rb).abs() <= TOL
+        && length > TOL
+        && sides.len() == 2
+        && sides.iter().all(|&side| (side - length).abs() <= TOL)
+        && dot(chord_a, axis).abs() <= TOL * length
+        && dot(chord_b, axis).abs() <= TOL * length
+        && dot(crest_a, axis) < 0.0
+        && dot(crest_b, axis) > 0.0;
+    fits.then_some((a, b, ra))
 }

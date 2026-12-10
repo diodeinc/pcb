@@ -379,6 +379,7 @@ mod tests {
       <EntryStandard id="C01"><Circle diameter="0.1"/></EntryStandard>
       <EntryStandard id="C3"><Circle diameter="3.0"/></EntryStandard>
       <EntryStandard id="OV1"><Oval width="1.2" height="0.6"/></EntryStandard>
+      <EntryStandard id="C04"><Circle diameter="0.4"/></EntryStandard>
       <EntryStandard id="EL1"><Ellipse width="1.0" height="0.8"/></EntryStandard>
       <EntryStandard id="SQ1"><RectCenter width="1.0" height="1.0"/></EntryStandard>
     </DictionaryStandard>
@@ -450,6 +451,7 @@ mod tests {
         </PadStackDef>
         <LayerFeature layerRef="F.Mask">
           <Set><Pad><Location x="5" y="5"/><StandardPrimitiveRef id="MSK1"/></Pad></Set>
+          <Set><Pad><Location x="8.25" y="13.5"/><StandardPrimitiveRef id="C04"/></Pad></Set>
         </LayerFeature>
         <LayerFeature layerRef="F.Cu">
           <Set net="A B" padUsage="TERMINATION"><Pad padstackDefRef="SMD"><Location x="5" y="5"/><StandardPrimitiveRef id="C1"/></Pad></Set>
@@ -466,6 +468,17 @@ mod tests {
           <Set><Pad padstackDefRef="NPTH_PS"><Location x="18" y="18"/><StandardPrimitiveRef id="C3"/></Pad></Set>
           <Set><Pad padstackDefRef="SLOT_PS"><Location x="3" y="12"/><StandardPrimitiveRef id="OV1"/></Pad></Set>
           <Set net="A_B"><Pad padstackDefRef="SLOT_PS"><Location x="3" y="15"/><StandardPrimitiveRef id="OV1"/></Pad></Set>
+          <Set net="N_VOID"><Pad><Location x="10" y="17"/><Contour><Polygon>
+            <PolyBegin x="0" y="0"/><PolyStepSegment x="0.5" y="0"/><PolyStepSegment x="0.5" y="0.5"/><PolyStepSegment x="0" y="0.5"/><PolyStepSegment x="0" y="0"/>
+          </Polygon><Cutout>
+            <PolyBegin x="0" y="0"/><PolyStepSegment x="0.5" y="0"/><PolyStepSegment x="0.5" y="0.5"/><PolyStepSegment x="0" y="0.5"/><PolyStepSegment x="0" y="0"/>
+          </Cutout></Contour></Pad></Set>
+          <Set net="N_R"><Pad><Location x="8" y="13"/><Contour><Polygon>
+            <PolyBegin x="0" y="0"/><PolyStepSegment x="0.5" y="0"/><PolyStepSegment x="0.5" y="2"/><PolyStepSegment x="0" y="2"/><PolyStepSegment x="0" y="0"/>
+          </Polygon></Contour></Pad></Set>
+          <Set net="N_L"><Pad><Location x="12" y="12"/><Contour><Polygon>
+            <PolyBegin x="0" y="0"/><PolyStepSegment x="2" y="0"/><PolyStepSegment x="2" y="0.5"/><PolyStepSegment x="0.5" y="0.5"/><PolyStepSegment x="0.5" y="2"/><PolyStepSegment x="0" y="2"/><PolyStepSegment x="0" y="0"/>
+          </Polygon></Contour></Pad></Set>
           <Set net="N_EL"><Pad><Location x="12" y="15"/><StandardPrimitiveRef id="EL1"/></Pad></Set>
           <Set net="N_SQ"><Pad><Location x="16" y="2"/><StandardPrimitiveRef id="SQ1"/></Pad></Set>
           <Set net="N_BLIND"><Pad><Location x="16" y="15"/><StandardPrimitiveRef id="C1"/></Pad></Set>
@@ -503,6 +516,7 @@ mod tests {
           <Set net="A_B"><Hole name="H_PF" type="CIRCLE" diameter="1.0" platingStatus="PLATED" plusTol="0.05" minusTol="0.05" x="10" y="10"/></Set>
           <Set><Hole name="H_CAST" type="CIRCLE" diameter="1.0" platingStatus="PLATED" plusTol="0.05" minusTol="0.05" x="0" y="10"/></Set>
           <Set><Hole name="M1" type="CIRCLE" diameter="3.0" platingStatus="NONPLATED" plusTol="0" minusTol="0" x="18" y="18"/></Set>
+          <Set><Hole name="M4" type="CIRCLE" diameter="0.2" platingStatus="NONPLATED" plusTol="0" minusTol="0" x="8.25" y="14"/></Set>
           <Set><Hole name="M3" type="CIRCLE" diameter="1.0" platingStatus="NONPLATED" plusTol="0" minusTol="0" x="12" y="15"/></Set>
           <Set><Hole name="M2" type="CIRCLE" diameter="1.0" platingStatus="NONPLATED" plusTol="0" minusTol="0" x="16" y="2"/></Set>
           <Set geometry="SLOT_PS"><SlotCavity name="S2" platingStatus="NONPLATED" plusTol="0" minusTol="0"><Location x="3" y="12"/><Oval width="1.0" height="0.4"/></SlotCavity></Set>
@@ -703,6 +717,40 @@ mod tests {
         // leaves the pads on layers it does not reach.
         assert!(nl.contains(" 16 2 T ") && nl.contains(" 16 15 T "), "{nl}");
         assert!(!nl.contains(" 12 15 "), "a drill covers the ellipse: {nl}");
+        // A pad anchored at its corner is probed on its copper: not at the
+        // L's empty bounding-box center, not in the rectangle's hole, and in
+        // its mask opening.
+        let point_of = |net: &str| {
+            let id =
+                (nl.lines()).find_map(|l| l.strip_suffix(&format!(" {net}"))?.strip_prefix('$'));
+            let line = nl
+                .lines()
+                .find(|l| l.split(' ').next() == id && !l.starts_with('$'));
+            let f: Vec<&str> = line.unwrap().split(' ').collect();
+            (
+                f[2].parse::<f64>().unwrap(),
+                f[3].parse::<f64>().unwrap(),
+                line.unwrap(),
+            )
+        };
+        let void = nl
+            .lines()
+            .find_map(|l| l.strip_suffix(" N_VOID")?.strip_prefix('$'));
+        assert!(
+            !nl.lines().any(|l| l.split(' ').next() == void),
+            "a pad without copper: {nl}"
+        );
+        let (rx, ry, r_line) = point_of("N_R");
+        assert!(
+            (rx - 8.25).hypot(ry - 14.0) > 0.1 && r_line.ends_with(" e s"),
+            "{r_line}"
+        );
+        let (lx, ly, l_point) = point_of("N_L");
+        let (x, y) = (lx - 12.0, ly - 12.0);
+        assert!(
+            (0.0..=2.0).contains(&x) && (0.0..=2.0).contains(&y) && x.min(y) < 0.5,
+            "{l_point}"
+        );
 
         // A soldermask on both faces covers the bottom too.
         let both = xml.replace(

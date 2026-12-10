@@ -2071,8 +2071,7 @@ mod tests {
 
     #[test]
     fn gerber_export_writes_separate_nc_drill_files_with_routes() {
-        let ipc = ipc::Ipc2581::parse(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <IPC-2581 revision="C" xmlns="http://webstds.ipc.org/2581">
   <Content roleRef="owner">
     <FunctionMode mode="FABRICATION"/>
@@ -2110,13 +2109,23 @@ mod tests {
               <Oval width="1.7" height="0.6"/>
             </SlotCavity>
           </Set>
+          <Set>
+            <SlotCavity name="S2" platingStatus="NONPLATED" plusTol="0" minusTol="0">
+              <Outline><Polygon>
+                <PolyBegin x="5" y="5.3"/>
+                <PolyStepCurve x="5" y="4.7" centerX="5" centerY="5" clockwise="false"/>
+                <PolyStepSegment x="7" y="4.7"/>
+                <PolyStepCurve x="7" y="5.3" centerX="7" centerY="5" clockwise="false"/>
+                <PolyStepSegment x="5" y="5.3"/>
+              </Polygon><LineDesc lineEnd="ROUND" lineWidth="0"/></Outline>
+            </SlotCavity>
+          </Set>
         </LayerFeature>
       </Step>
     </CadData>
   </Ecad>
-</IPC-2581>"#,
-        )
-        .unwrap();
+</IPC-2581>"#;
+        let ipc = ipc::Ipc2581::parse(xml).unwrap();
         let files = manufacturing_files(&ipc, ArtworkScope::Board);
         for absent in ["Drill.gbr", "Route.gbr", "Edge_Cuts.gm1", "PTH_Slots.drl"] {
             assert!(!files.contains_key(absent), "{absent} was exported");
@@ -2129,8 +2138,89 @@ mod tests {
         assert!(pth.contains("X10.0Y19.45G85X10.0Y20.55\nG05"));
         let npth = &files["NPTH.drl"];
         assert!(npth.contains("; #@! TF.FileFunction,NonPlated,1,2,NPTH"));
-        assert!(npth.contains("T01C0.65"));
+        assert!(npth.contains("T02C0.65"));
         assert!(npth.contains("X3.0Y4.0"));
+        // A slot drawn as its stadium outline, as Allegro writes it.
+        assert!(
+            npth.contains("T01C0.6\n") && npth.contains("X5.0Y5.0G85X7.0Y5.0"),
+            "{npth}"
+        );
+        // Drawn the other way round it is the same slot; with its caps
+        // bowing inward it is no oval, and the export refuses it.
+        let reversed = xml
+            .replace(
+                r#"<PolyBegin x="5" y="5.3"/>"#,
+                r#"<PolyBegin x="7" y="5.3"/>"#,
+            )
+            .replace(
+                r#"<PolyStepCurve x="5" y="4.7" centerX="5" centerY="5" clockwise="false"/>
+                <PolyStepSegment x="7" y="4.7"/>
+                <PolyStepCurve x="7" y="5.3" centerX="7" centerY="5" clockwise="false"/>
+                <PolyStepSegment x="5" y="5.3"/>"#,
+                r#"<PolyStepCurve x="7" y="4.7" centerX="7" centerY="5" clockwise="true"/>
+                <PolyStepSegment x="5" y="4.7"/>
+                <PolyStepCurve x="5" y="5.3" centerX="5" centerY="5" clockwise="true"/>
+                <PolyStepSegment x="7" y="5.3"/>"#,
+            );
+        // Left implicitly closed, or rotated with six-decimal coordinates.
+        let implicit = xml.replacen(
+            r#"<PolyStepSegment x="5" y="5.3"/>
+              </Polygon>"#,
+            "</Polygon>",
+            1,
+        );
+        let rotated = xml.replace(
+            r#"<PolyBegin x="5" y="5.3"/>
+                <PolyStepCurve x="5" y="4.7" centerX="5" centerY="5" clockwise="false"/>
+                <PolyStepSegment x="7" y="4.7"/>
+                <PolyStepCurve x="7" y="5.3" centerX="7" centerY="5" clockwise="false"/>
+                <PolyStepSegment x="5" y="5.3"/>"#,
+            r#"<PolyBegin x="4.821115" y="5.089443"/>
+                <PolyStepCurve x="5.178885" y="4.910557" centerX="5" centerY="5" clockwise="false"/>
+                <PolyStepSegment x="6.178885" y="6.910557"/>
+                <PolyStepCurve x="5.821115" y="7.089443" centerX="6" centerY="7" clockwise="false"/>
+                <PolyStepSegment x="4.821115" y="5.089443"/>"#,
+        );
+        for (variant, slot) in [
+            (&reversed, "G85"),
+            (&implicit, "X5.0Y5.0G85X7.0Y5.0"),
+            (&rotated, "X5.0Y5.0G85X6.0Y7.0"),
+        ] {
+            let files =
+                manufacturing_files(&ipc::Ipc2581::parse(variant).unwrap(), ArtworkScope::Board);
+            assert!(files["NPTH.drl"].contains(slot), "{}", files["NPTH.drl"]);
+        }
+        // Nor is one whose side climbs 0.1 mm wider in sub-micron steps.
+        let climb = |x: f64, from: f64, to: f64| {
+            (1..=200)
+                .map(|k| {
+                    let y = from + (to - from) * k as f64 / 200.0;
+                    format!(r#"<PolyStepSegment x="{x}" y="{y:.4}"/>"#)
+                })
+                .collect::<String>()
+        };
+        let shoulders = xml.replacen(
+            r#"<PolyStepSegment x="5" y="5.3"/>
+              </Polygon>"#,
+            &format!("{}{}</Polygon>", climb(7.0, 5.3, 5.4), climb(5.0, 5.4, 5.3)),
+            1,
+        );
+        let inward = xml.replace(r#"clockwise="false""#, r#"clockwise="true""#);
+        let options = ManufacturingExportOptions {
+            view: ArtworkScope::Board,
+            relief_debug_dir: None,
+            include_auxiliary_layers: false,
+        };
+        for refused in [&inward, &shoulders] {
+            let design = import_design(
+                &ipc::Ipc2581::parse(refused).unwrap(),
+                Resolution::default(),
+            );
+            assert!(
+                build_manufacturing_package(&design.unwrap(), &options, Resolution::default())
+                    .is_err()
+            );
+        }
     }
 
     #[cfg(feature = "cli")]

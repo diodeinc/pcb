@@ -22,8 +22,8 @@ use odbpp::write::{
     Netlist, NetlistNet, PlaneCutout, PlaneFill, Side, Subnet, SubnetKind, legal_net_name,
 };
 use pcb_ir::dialects::ipc::{
-    Design, FeatureKind as IrFeatureKind, FeatureRole, LayerId, PlatingKind, layer_role,
-    side_for_layer as ir_side,
+    Design, FeatureKind as IrFeatureKind, FeatureOccurrence, FeatureRole, LayerId, PlatingKind,
+    layer_role, side_for_layer as ir_side,
 };
 use pcb_ir::dialects::nc;
 use pcb_ir::geom::path::PathOp;
@@ -94,6 +94,7 @@ pub(super) fn step_connectivity(
                 let reach = pad_reach(imported, feature);
                 pads.push(PadEntry {
                     net,
+                    occ,
                     at,
                     bbox,
                     reach,
@@ -124,6 +125,7 @@ pub(super) fn step_connectivity(
     let mut via_holes = PointIndex::<(i64, i64)>::default();
     let mut plated_hole_bboxes = Vec::<(Option<String>, (usize, usize), Point)>::new();
     let mut npth_drills = PointIndex::<f64>::default();
+    let mut npth_holes = HashMap::<usize, Vec<(Point, f64)>>::new();
 
     for (object, _) in nc_objects {
         if object.plating != nc::Plating::Plated {
@@ -133,6 +135,10 @@ pub(super) fn step_connectivity(
                 for copper_idx in from.saturating_sub(1)..to.min(copper.len()) {
                     if let Some(&row) = copper_rows.get(&copper_idx) {
                         npth_drills.insert(None, row, at, diameter / 2.0);
+                        npth_holes
+                            .entry(row)
+                            .or_default()
+                            .push((at, diameter / 2.0));
                     }
                 }
             }
@@ -233,12 +239,16 @@ pub(super) fn step_connectivity(
         let Some(&side) = copper_sides.get(pad.copper_idx) else {
             continue;
         };
-        // Probe inside the copper: a custom pad's anchor can sit on its edge.
-        let at = if strictly_inside(pad.bbox, pad.at) {
-            pad.at
-        } else {
-            pad.bbox.center()
-        };
+        let holes = row
+            .and_then(|r| npth_holes.get(&r))
+            .map_or(&[][..], Vec::as_slice);
+        let copper = imported.feature_region(pad.occ, resolution)?;
+        if copper.is_empty() {
+            continue;
+        }
+        let at = probe_point(&copper, pad.at, holes, |p| {
+            exposure(p, side) != Exposure::Covered
+        });
         raw_points.push((
             pad.net.clone(),
             NetPoint {
@@ -268,6 +278,7 @@ pub(super) fn step_connectivity(
 
 struct PadEntry {
     net: Option<String>,
+    occ: FeatureOccurrence,
     at: Point,
     bbox: BBox,
     /// Distance from `at` to the pad's farthest copper.
@@ -698,8 +709,62 @@ fn bbox_contains(b: BBox, p: Point) -> bool {
         && p.y <= b.max.y + 1e-4
 }
 
-fn strictly_inside(b: BBox, p: Point) -> bool {
-    p.x > b.min.x + 1e-4 && p.x < b.max.x - 1e-4 && p.y > b.min.y + 1e-4 && p.y < b.max.y - 1e-4
+/// A test point on a pad's copper, clear of its edges and of non-plated
+/// holes: the anchor when it is clear and exposed, else the best of a few
+/// candidates, preferring exposed copper, then clearance, then the center.
+/// A custom pad's anchor can sit on its edge or in a recess.
+fn probe_point(
+    copper: &ContourSet,
+    anchor: Point,
+    holes: &[(Point, f64)],
+    exposed: impl Fn(Point) -> bool,
+) -> Point {
+    let b = copper.bbox();
+    let holes: Vec<_> = (holes.iter())
+        .filter(|(c, r)| b.expand(*r).contains_point(*c))
+        .collect();
+    let clearance = |p: Point| {
+        if !copper.contains_point(p) {
+            return 0.0;
+        }
+        let edge = copper.edges().map(|(a, e)| segment_distance(p, a, e));
+        let hole = holes.iter().map(|(c, r)| (p - *c).length() - r);
+        edge.chain(hole).fold(f64::INFINITY, f64::min).max(0.0)
+    };
+    if clearance(anchor) > MATCH_TOL_MM && exposed(anchor) {
+        return anchor;
+    }
+    let center = b.center();
+    let lines = (1..8).flat_map(|k| {
+        let t = k as f64 / 8.0;
+        let y = b.min.y + (b.max.y - b.min.y) * t;
+        let x = b.min.x + (b.max.x - b.min.x) * t;
+        [
+            (Point::new(b.min.x, y), Point::new(b.max.x, y)),
+            (Point::new(x, b.min.y), Point::new(x, b.max.y)),
+        ]
+    });
+    let chords = lines.flat_map(|(from, to)| copper.segment_spans(from, to));
+    let midpoints = chords.map(|(a, e)| Point::new((a.x + e.x) / 2.0, (a.y + e.y) / 2.0));
+    let candidates = [anchor, center].into_iter().chain(midpoints);
+    let key = |p: Point| {
+        let clear = clearance(p);
+        let usable = clear > MATCH_TOL_MM;
+        let micron = (clear * 1e3).round() as i64;
+        (usable, usable && exposed(p), micron, -(p - center).length())
+    };
+    candidates
+        .map(|p| (key(p), p))
+        .max_by(|(a, _), (b, _)| a.partial_cmp(b).unwrap())
+        .filter(|((usable, ..), _)| *usable)
+        .map_or(anchor, |(_, p)| p)
+}
+
+fn segment_distance(p: Point, a: Point, b: Point) -> f64 {
+    let (d, v) = (b - a, p - a);
+    let t =
+        ((v.x * d.x + v.y * d.y) / (d.x * d.x + d.y * d.y).max(f64::MIN_POSITIVE)).clamp(0.0, 1.0);
+    (v - d * t).length()
 }
 
 type CellBuckets<V> = HashMap<(usize, (i64, i64)), Vec<(Point, V)>>;
