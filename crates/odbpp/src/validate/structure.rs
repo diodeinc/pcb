@@ -613,7 +613,7 @@ fn check_step(
         }
     };
     if layers.len() >= 2 && layer_bytes >= 128 * 1024 {
-        let results: Vec<_> = crate::pool().install(|| {
+        let results: Vec<_> = pcb_ir::pool().install(|| {
             layers
                 .par_iter()
                 .map(|layer| {

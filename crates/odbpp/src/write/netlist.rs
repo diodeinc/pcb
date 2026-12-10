@@ -1,12 +1,12 @@
 //! Step CAD netlist (`steps/<step>/netlists/cadnet/netlist`): electrical test
 //! nets and endpoints for bare-board flying-probe and fixture testing.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use pcb_ir::geom::Point;
 
-use super::mm;
+use super::Mm;
 
 /// A step's `netlists/cadnet/netlist` file.
 #[derive(Debug, Clone, Default)]
@@ -73,25 +73,13 @@ pub enum Exposure {
 }
 
 impl Netlist {
-    /// Matrix rows referenced by inner-layer net points (`Side::Inner`).
-    pub(super) fn inner_rows(&self, out: &mut BTreeSet<usize>) {
-        for net in &self.nets {
-            for point in &net.points {
-                if let Side::Inner(row) = point.side {
-                    out.insert(row);
-                }
-            }
-        }
-    }
-
     /// The `cadnet/netlist` file text.
     pub(super) fn text(&self, layer_ids: &HashMap<usize, u32>) -> String {
         let mut out = "UNITS=MM\nH optimize n staggered n\n".to_string();
         for (serial, net) in self.nets.iter().enumerate() {
             let _ = writeln!(out, "${serial} {}", net.name);
         }
-        let has_points = self.nets.iter().any(|n| !n.points.is_empty());
-        if has_points {
+        if self.nets.iter().any(|n| !n.points.is_empty()) {
             out.push_str("#\n#Netlist points\n#\n");
         }
         for (serial, net) in self.nets.iter().enumerate() {
@@ -112,47 +100,34 @@ impl Netlist {
                     Exposure::CoveredTop => 'p',
                     Exposure::CoveredBottom => 's',
                 };
-                let _ = write!(out, "{serial} ");
-                match (point.drill_radius, point.size) {
-                    (Some(radius), _) => {
-                        let _ = write!(
-                            out,
-                            "{} {} {} {side} {epoint} {exp}",
-                            mm(radius),
-                            mm(point.at.x),
-                            mm(point.at.y)
-                        );
-                    }
-                    (None, Some((w, h))) => {
-                        let _ = write!(
-                            out,
-                            "0 {} {} {side} {} {} {epoint} {exp}",
-                            mm(point.at.x),
-                            mm(point.at.y),
-                            mm(w),
-                            mm(h)
-                        );
-                    }
-                    (None, None) => {
-                        let _ = write!(
-                            out,
-                            "0.002 {} {} {side} {epoint} {exp}",
-                            mm(point.at.x),
-                            mm(point.at.y)
-                        );
-                    }
+                let r =
+                    point
+                        .drill_radius
+                        .unwrap_or(if point.size.is_some() { 0.0 } else { 0.002 });
+                let _ = write!(
+                    out,
+                    "{serial} {} {} {} {side}",
+                    Mm(r),
+                    Mm(point.at.x),
+                    Mm(point.at.y)
+                );
+                if point.drill_radius.is_none()
+                    && let Some((w, h)) = point.size
+                {
+                    let _ = write!(out, " {} {}", Mm(w), Mm(h));
                 }
+                let _ = write!(out, " {epoint} {exp}");
                 if let Some((sx, sy, sr)) = point.staggered {
-                    let _ = write!(out, " staggered {} {} {}", mm(sx), mm(sy), mm(sr));
+                    let _ = write!(out, " staggered {} {} {}", Mm(sx), Mm(sy), Mm(sr));
                 }
-                if point.via {
-                    out.push_str(" v");
-                }
-                if point.fiducial {
-                    out.push_str(" f");
-                }
-                if point.testpoint {
-                    out.push_str(" t");
+                for (flag, tag) in [
+                    (point.via, " v"),
+                    (point.fiducial, " f"),
+                    (point.testpoint, " t"),
+                ] {
+                    if flag {
+                        out.push_str(tag);
+                    }
                 }
                 if let Side::Inner(row) = point.side
                     && let Some(&uid) = layer_ids.get(&row)

@@ -4,107 +4,180 @@ use super::*;
 
 /// Import the complete source design once, retaining step-local geometry.
 pub fn import_design(ipc: &Ipc2581, resolution: Resolution) -> Result<Design> {
-    let ecad = ipc.ecad().context("IPC-2581 file has no ECAD section")?;
     let mut geometry = extract_layout(ipc)?;
+    let slot_layer_order =
+        ExtractContext::for_layers(ipc, resolution, &mut geometry).slot_layer_order;
+    ipc.ecad().context("IPC-2581 file has no ECAD section")?;
+    import_design_inner(
+        ipc,
+        None,
+        geometry,
+        FlippedRotationDefect::of(ipc),
+        slot_layer_order,
+        resolution,
+        |_, _| true,
+    )
+}
 
-    // The layout traversal only needs reachable steps, while the canonical
-    // document retains every source step definition.
-    let step_ids = ecad
+/// Like [`import_design`], but consumes `ipc`, skips non-fabrication layers
+/// where `keep_layer` returns `false`, and frees each chunk's parsed
+/// `LayerFeature`s as soon as they are extracted so the IPC AST and IR
+/// geometry do not coexist at full size.
+pub fn import_design_owned(
+    mut ipc: Ipc2581,
+    resolution: Resolution,
+    keep_layer: impl Fn(&ipc2581::types::Step, &Layer) -> bool + Sync,
+) -> Result<Design> {
+    let mut geometry = extract_layout(&ipc)?;
+    let defect = FlippedRotationDefect::of(&ipc);
+    let slot_layer_order =
+        ExtractContext::for_layers(&ipc, resolution, &mut geometry).slot_layer_order;
+    let ecad = ipc
+        .take_ecad()
+        .context("IPC-2581 file has no ECAD section")?;
+    import_design_inner(
+        &ipc,
+        Some(ecad),
+        geometry,
+        defect,
+        slot_layer_order,
+        resolution,
+        keep_layer,
+    )
+}
+
+fn import_design_inner(
+    ipc: &Ipc2581,
+    mut owned_ecad: Option<ipc2581::types::Ecad>,
+    mut geometry: GeometryDocument,
+    flipped_rotation_defect: Option<FlippedRotationDefect>,
+    slot_layer_order: Option<Vec<Symbol>>,
+    resolution: Resolution,
+    keep_layer: impl Fn(&ipc2581::types::Step, &Layer) -> bool + Sync,
+) -> Result<Design> {
+    use rayon::prelude::*;
+
+    fn ecad_of<'a>(
+        ipc: &'a Ipc2581,
+        owned: &'a Option<ipc2581::types::Ecad>,
+    ) -> &'a ipc2581::types::Ecad {
+        owned.as_ref().unwrap_or_else(|| ipc.ecad().unwrap())
+    }
+    let step_ids: Vec<u32> = ecad_of(ipc, &owned_ecad)
         .cad_data
         .steps
         .iter()
         .map(|step| ensure_layout_step_for_step(&mut geometry, step))
-        .collect::<Vec<_>>();
+        .collect();
+    let step_net_shorts: Vec<Vec<(Symbol, ipc2581::types::NetShort)>> = ecad_of(ipc, &owned_ecad)
+        .cad_data
+        .steps
+        .iter()
+        .map(|step| {
+            step.layer_features
+                .iter()
+                .flat_map(|l| l.net_shorts.iter().cloned().map(|s| (l.layer_ref, s)))
+                .collect()
+        })
+        .collect();
 
-    let mut context = ExtractContext::for_layers(ipc, resolution, &mut geometry);
+    if let Some(e) = &mut owned_ecad {
+        let layers = &e.cad_data.layers;
+        for step in &mut e.cad_data.steps {
+            let kept: std::collections::HashSet<Symbol> = layers
+                .iter()
+                .filter(|l| l.layer_function.is_fabrication() || keep_layer(step, l))
+                .map(|l| l.name)
+                .collect();
+            step.layer_features
+                .retain(|lf| kept.contains(&lf.layer_ref));
+        }
+    }
+
     let global_diagnostics = Span::new(0, geometry.diagnostics.len() as u32);
     let mut layer_diagnostics = HashMap::new();
     let mut step_layers = Vec::new();
     geometry.arena.recompute_bounds();
-    for (step, &step_id) in ecad.cad_data.steps.iter().zip(&step_ids) {
-        context.enter_step(step);
-        use rayon::prelude::*;
-        let extracted: Vec<_> = ecad
-            .cad_data
-            .layers
-            .iter()
-            .enumerate()
-            .collect::<Vec<_>>()
-            .into_par_iter()
-            .map(|(layer_index, source_layer)| {
-                let mut local = GeometryDocument::new();
-                let doc_layer = append_step_layer(
-                    &context,
-                    &mut local,
-                    step,
-                    &ecad.cad_data.layers,
-                    source_layer,
-                    ipc.resolve(source_layer.name),
-                )?;
-                local.arena.recompute_bounds();
-                Ok::<_, anyhow::Error>((layer_index, doc_layer.is_some(), local))
-            })
-            .collect::<Result<Vec<_>>>()?;
 
-        geometry
-            .arena
-            .cmds
-            .reserve(extracted.iter().map(|(_, _, l)| l.arena.cmds.len()).sum());
-        geometry.arena.contours.reserve(
-            extracted
-                .iter()
-                .map(|(_, _, l)| l.arena.contours.len())
-                .sum(),
-        );
-        geometry
-            .arena
-            .paths
-            .reserve(extracted.iter().map(|(_, _, l)| l.arena.paths.len()).sum());
-        geometry
-            .features
-            .reserve(extracted.iter().map(|(_, _, l)| l.features.len()).sum());
-        geometry
-            .feature_sets
-            .reserve(extracted.iter().map(|(_, _, l)| l.feature_sets.len()).sum());
-        geometry
-            .pin_refs
-            .reserve(extracted.iter().map(|(_, _, l)| l.pin_refs.len()).sum());
-        geometry
-            .spec_refs
-            .reserve(extracted.iter().map(|(_, _, l)| l.spec_refs.len()).sum());
-
-        for (layer_index, has_layer, local) in extracted {
-            let feature_start = geometry.features.len() as u32;
-            let diagnostic_start = geometry.diagnostics.len() as u32;
-            let document_layer = merge_layer_doc(&mut geometry, local, has_layer);
-            let diagnostics = Span::new(
-                diagnostic_start,
-                geometry.diagnostics.len() as u32 - diagnostic_start,
-            );
-            if !diagnostics.is_empty() {
-                layer_diagnostics.insert((step_id, LayerId(layer_index as u32)), diagnostics);
-            }
-            let Some(document_layer) = document_layer else {
-                continue;
+    let chunk_size = crate::pool().current_num_threads().max(1);
+    for (step_idx, &step_id) in step_ids.iter().enumerate() {
+        let n_layers = ecad_of(ipc, &owned_ecad).cad_data.layers.len();
+        for base in (0..n_layers).step_by(chunk_size) {
+            let end = (base + chunk_size).min(n_layers);
+            let extracted = {
+                let cad = &ecad_of(ipc, &owned_ecad).cad_data;
+                let step = &cad.steps[step_idx];
+                let mut context = ExtractContext::new(ipc.interner(), ipc.content(), resolution);
+                context.slot_layer_order = slot_layer_order.clone();
+                context.enter_step(step);
+                crate::pool().install(|| {
+                    cad.layers[base..end]
+                        .par_iter()
+                        .enumerate()
+                        .filter(|(_, layer)| keep_layer(step, layer))
+                        .map(|(offset, source_layer)| {
+                            let mut local = GeometryDocument::new();
+                            let doc_layer = append_step_layer(
+                                &context,
+                                &mut local,
+                                step,
+                                &cad.layers,
+                                source_layer,
+                                ipc.resolve(source_layer.name),
+                            )?;
+                            local.arena.recompute_bounds();
+                            Ok::<_, anyhow::Error>((base + offset, doc_layer.is_some(), local))
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })?
             };
-            for definition in feature_start..geometry.features.len() as u32 {
-                let feature = &mut geometry.features[definition as usize];
-                feature.source.definition = Some(definition);
-                if let Some(group) = feature.placement_group {
-                    feature.source_placement = Some(
-                        geometry.feature_placement_groups[group as usize]
-                            .placements
-                            .start,
-                    );
+            if let Some(e) = &mut owned_ecad {
+                let chunk = &e.cad_data.layers[base..end];
+                for lf in &mut e.cad_data.steps[step_idx].layer_features {
+                    if chunk
+                        .iter()
+                        .any(|l| l.name == lf.layer_ref && !l.layer_function.is_fabrication())
+                    {
+                        lf.sets = Vec::new();
+                        lf.features = Vec::new();
+                    }
                 }
             }
-            step_layers.push(StepLayer {
-                step: step_id,
-                layer: LayerId(layer_index as u32),
-                document_layer,
-            });
+            for (layer_index, has_layer, local) in extracted {
+                let feature_start = geometry.features.len() as u32;
+                let diagnostic_start = geometry.diagnostics.len() as u32;
+                let document_layer = merge_layer_doc(&mut geometry, local, has_layer);
+                let diagnostics = Span::new(
+                    diagnostic_start,
+                    geometry.diagnostics.len() as u32 - diagnostic_start,
+                );
+                if !diagnostics.is_empty() {
+                    layer_diagnostics.insert((step_id, LayerId(layer_index as u32)), diagnostics);
+                }
+                let Some(document_layer) = document_layer else {
+                    continue;
+                };
+                for definition in feature_start..geometry.features.len() as u32 {
+                    let feature = &mut geometry.features[definition as usize];
+                    feature.source.definition = Some(definition);
+                    if let Some(group) = feature.placement_group {
+                        feature.source_placement = Some(
+                            geometry.feature_placement_groups[group as usize]
+                                .placements
+                                .start,
+                        );
+                    }
+                }
+                step_layers.push(StepLayer {
+                    step: step_id,
+                    layer: LayerId(layer_index as u32),
+                    document_layer,
+                });
+            }
         }
     }
+
+    let ecad = ecad_of(ipc, &owned_ecad);
     crate::dialects::ipc::process::normalize_doc_bounds(&mut geometry);
 
     let mut packages = Vec::new();
@@ -121,7 +194,6 @@ pub fn import_design(ipc: &Ipc2581, resolution: Resolution) -> Result<Design> {
         }
     }
 
-    let flipped_rotation_defect = FlippedRotationDefect::of(ipc);
     let bom_references = bom_references_by_designator(ipc.boms());
     let primary_bom = crate::dialects::ipc::design::primary_bom(ipc.content(), ipc.boms());
     let mut components = Vec::new();
@@ -196,22 +268,13 @@ pub fn import_design(ipc: &Ipc2581, resolution: Resolution) -> Result<Design> {
             .cad_data
             .steps
             .iter()
-            .map(|step| StepDefinition {
+            .zip(step_net_shorts)
+            .map(|(step, net_shorts)| StepDefinition {
                 name: step.name,
                 step_type: step.step_type,
                 datum: step.datum,
                 step_repeats: step.step_repeats.clone(),
-                net_shorts: step
-                    .layer_features
-                    .iter()
-                    .flat_map(|layer| {
-                        layer
-                            .net_shorts
-                            .iter()
-                            .cloned()
-                            .map(|short| (layer.layer_ref, short))
-                    })
-                    .collect(),
+                net_shorts,
             })
             .collect(),
         step_layers,

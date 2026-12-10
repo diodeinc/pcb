@@ -37,9 +37,9 @@ mod specs;
 #[cfg(test)]
 mod tests;
 
-pub use self::design::import_design;
 #[cfg(test)]
 use self::design::*;
+pub use self::design::{import_design, import_design_owned};
 #[cfg(test)]
 pub(crate) use self::features::extract_step_layer_local;
 pub use self::features::{StepFiducial, extract_step_fiducials};

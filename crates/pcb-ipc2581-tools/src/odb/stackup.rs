@@ -38,12 +38,10 @@ pub(super) fn dielectric_rows(build: &BoardBuild) -> Vec<(usize, Layer)> {
     else {
         return Vec::new();
     };
-    let Some(last) = stackup
+    let last = stackup
         .iter()
         .rposition(|m| crate::layers::is_copper(m.function))
-    else {
-        return Vec::new();
-    };
+        .unwrap_or(first);
     stackup
         .iter()
         .enumerate()
@@ -75,21 +73,21 @@ pub(super) fn layer_attrs(kind: LayerType, mat: &StackupMaterial) -> AttrList {
     let pos = |v: Option<f64>| v.filter(|&x| x.is_finite() && x > 0.0);
     match kind {
         LayerType::Signal | LayerType::PowerGround | LayerType::Mixed => {
-            let cu_mm = pos(mat.thickness)
-                .or_else(|| pos(mat.copper_weight_oz).map(|w| w * COPPER_MM_PER_OZ));
-            if let Some(t) = cu_mm {
+            if let Some(t) = pos(mat.thickness)
+                .or_else(|| pos(mat.copper_weight_oz).map(|w| w * COPPER_MM_PER_OZ))
+            {
                 attrs.push((".copper_weight".into(), um(t)));
             }
         }
         LayerType::Dielectric(_) | LayerType::SolderMask => {
-            if let Some(t) = pos(mat.thickness) {
-                attrs.push((".layer_dielectric".into(), mm(t)));
-            }
-            if let Some(er) = pos(mat.dielectric_constant) {
-                attrs.push((".dielectric_constant".into(), mm(er)));
-            }
-            if let Some(df) = pos(mat.loss_tangent) {
-                attrs.push((".loss_tangent".into(), mm(df)));
+            for (k, v) in [
+                (".layer_dielectric", mat.thickness),
+                (".dielectric_constant", mat.dielectric_constant),
+                (".loss_tangent", mat.loss_tangent),
+            ] {
+                if let Some(v) = pos(v) {
+                    attrs.push((k.into(), mm(v)));
+                }
             }
         }
         LayerType::SolderPaste => {
@@ -105,34 +103,31 @@ pub(super) fn layer_attrs(kind: LayerType, mat: &StackupMaterial) -> AttrList {
 /// `.board_thickness`, `.thickness_over_cu`, and `.thickness_over_sm` in
 /// microns (`UNITS=MIL_MICRON` under `UNITS=MM`).
 pub(super) fn thickness_attrs(build: &BoardBuild) -> (AttrList, AttrList) {
-    let mut model = Vec::new();
-    let mut step = Vec::new();
-    if let Some(t) = build
+    let Some(t) = build
         .overall_thickness
         .filter(|&t| t.is_finite() && t > 0.0)
-    {
-        let microns = um(t);
-        model.push((".board_thickness".into(), microns.clone()));
-        step.push((".board_thickness".into(), microns.clone()));
-        match build.where_measured {
-            Some(WhereMeasured::Metal) => step.push((".thickness_over_cu".into(), microns)),
-            Some(WhereMeasured::Mask) => step.push((".thickness_over_sm".into(), microns)),
-            _ => {}
-        }
+    else {
+        return (Vec::new(), Vec::new());
+    };
+    let microns = um(t);
+    let mut step = vec![(".board_thickness".into(), microns.clone())];
+    match build.where_measured {
+        Some(WhereMeasured::Metal) => step.push((".thickness_over_cu".into(), microns.clone())),
+        Some(WhereMeasured::Mask) => step.push((".thickness_over_sm".into(), microns.clone())),
+        _ => {}
     }
-    (model, step)
+    (vec![(".board_thickness".into(), microns)], step)
 }
 
 pub(super) fn user_attrs(drills: &DrillSummary) -> Vec<UserAttr> {
-    if drills.has_castellated {
-        vec![UserAttr {
-            name: "castellated".into(),
-            entity: "FEATURE",
-            prompt: "Castellated Hole".into(),
-        }]
-    } else {
-        Vec::new()
+    if !drills.has_castellated {
+        return Vec::new();
     }
+    vec![UserAttr {
+        name: "castellated".into(),
+        entity: "FEATURE",
+        prompt: "Castellated Hole".into(),
+    }]
 }
 
 pub(super) fn board_metadata(
@@ -168,12 +163,13 @@ pub(super) fn board_metadata(
             mm(t),
             Some("MM"),
         ));
-        if let Some(kind) = match build.where_measured {
+        let kind = match build.where_measured {
             Some(WhereMeasured::Metal) => Some("over plated copper"),
             Some(WhereMeasured::Mask) => Some("over mask on plated copper"),
             Some(WhereMeasured::Laminate) => Some("over laminate"),
             _ => None,
-        } {
+        };
+        if let Some(kind) = kind {
             requirements.push(node(
                 "board_thickness_type",
                 "Board Thickness Type",
@@ -199,59 +195,36 @@ pub(super) fn board_metadata(
         }
     }
 
+    let is_mask: fn(LayerFunction) -> bool = |f| f == LayerFunction::Soldermask;
+    let is_legend: fn(LayerFunction) -> bool =
+        |f| matches!(f, LayerFunction::Silkscreen | LayerFunction::Legend);
     let has_side = |pred: fn(LayerFunction) -> bool, target: IpcSide| {
         imported.layer_definitions.iter().any(|l| {
             pred(l.layer_function) && matches!(l.side, Some(s) if s == target || s == IpcSide::Both)
         })
     };
-    let sides = |top: bool, bottom: bool, none: &'static str| match (top, bottom) {
-        (true, true) => "Both",
-        (true, false) => "Top",
-        (false, true) => "Bottom",
-        (false, false) => none,
-    };
-    let is_mask = |f| f == LayerFunction::Soldermask;
-    let is_legend = |f| matches!(f, LayerFunction::Silkscreen | LayerFunction::Legend);
-    requirements.push(node(
-        "soldermask_sides",
-        "Soldermask Sides",
-        sides(
-            has_side(is_mask, IpcSide::Top),
-            has_side(is_mask, IpcSide::Bottom),
-            "None",
-        )
-        .into(),
-        None,
-    ));
-    requirements.push(node(
-        "legend_sides",
-        "Legend Sides",
-        sides(
-            has_side(is_legend, IpcSide::Top),
-            has_side(is_legend, IpcSide::Bottom),
-            "none",
-        )
-        .into(),
-        None,
-    ));
+    for (name, display, pred, none) in [
+        ("soldermask_sides", "Soldermask Sides", is_mask, "None"),
+        ("legend_sides", "Legend Sides", is_legend, "none"),
+    ] {
+        let side = match (
+            has_side(pred, IpcSide::Top),
+            has_side(pred, IpcSide::Bottom),
+        ) {
+            (true, true) => "Both",
+            (true, false) => "Top",
+            (false, true) => "Bottom",
+            (false, false) => none,
+        };
+        requirements.push(node(name, display, side.into(), None));
+    }
 
     if let Some(stackup) = &build.stackup {
-        let color_for = |pred: fn(LayerFunction) -> bool, side: IpcSide| -> Option<String> {
-            let mut found = stackup
-                .iter()
-                .filter(|m| {
-                    pred(m.function) && matches!(m.side, Some(s) if s == side || s == IpcSide::Both)
-                })
-                .filter_map(|m| m.color.as_deref())
-                .map(odb_color_name)
-                .collect::<BTreeSet<_>>();
-            (found.len() == 1).then(|| found.pop_first().unwrap())
-        };
         for (name, display, pred, side) in [
             (
                 "top_soldermask_color",
                 "Top Soldermask Color",
-                is_mask as fn(LayerFunction) -> bool,
+                is_mask,
                 IpcSide::Top,
             ),
             (
@@ -273,8 +246,16 @@ pub(super) fn board_metadata(
                 IpcSide::Bottom,
             ),
         ] {
-            if let Some(c) = color_for(pred, side) {
-                requirements.push(node(name, display, c, None));
+            let mut found: BTreeSet<String> = stackup
+                .iter()
+                .filter(|m| {
+                    pred(m.function) && matches!(m.side, Some(s) if s == side || s == IpcSide::Both)
+                })
+                .filter_map(|m| m.color.as_deref())
+                .map(odb_color_name)
+                .collect();
+            if found.len() == 1 {
+                requirements.push(node(name, display, found.pop_first().unwrap(), None));
             }
         }
     }
@@ -339,22 +320,20 @@ pub(super) fn board_metadata(
 }
 
 fn clean_material_name(raw: &str) -> Option<String> {
-    let cleaned: String = raw
+    let cleaned = raw
         .split_whitespace()
+        .map(|w| {
+            w.chars()
+                .filter(|c| c.is_ascii() && !c.is_ascii_control())
+                .collect::<String>()
+        })
+        .filter(|w| !w.is_empty())
         .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .filter(|c| c.is_ascii() && !c.is_ascii_control())
-        .collect();
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty()
-        || trimmed.eq_ignore_ascii_case("not specified")
-        || trimmed.eq_ignore_ascii_case("user defined")
-    {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
+        .join(" ");
+    (!cleaned.is_empty()
+        && !cleaned.eq_ignore_ascii_case("not specified")
+        && !cleaned.eq_ignore_ascii_case("user defined"))
+    .then_some(cleaned)
 }
 
 fn odb_color_name(color: &str) -> String {

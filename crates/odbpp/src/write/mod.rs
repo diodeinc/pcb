@@ -6,16 +6,15 @@ mod features;
 mod metadata;
 mod netlist;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::io::Write as _;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use pcb_ir::geom::{Point, Polarity};
 
 pub use eda::{Eda, Fid, FidKind, Net, PlaneCutout, PlaneFill, Subnet, SubnetKind};
-pub use features::{Attr, Drill, DrillType2, FeatureKind, Features, Polygon, Value};
+pub use features::{Attr, Drill, DrillType2, FeatureKind, Features, Polygon};
 pub use metadata::{Metadata, MetadataNode, StepMetadata, UserAttr};
 pub use netlist::{EndPoint, Exposure, NetPoint, Netlist, NetlistNet, Side};
 
@@ -133,29 +132,31 @@ pub struct Model {
 impl Model {
     /// Every file of the model, by path below its root directory.
     fn files(&self) -> Vec<(String, String)> {
-        let names = self.layer_names();
-        let step_names = self.step_names();
+        let names = unique_legal_names(self.layers.iter().map(|l| l.name.as_str()));
+        let step_names = unique_legal_names(self.steps.iter().map(|s| s.name.as_str()));
         let step_name_of = |step: &str| {
-            let col = self.steps.iter().position(|s| s.name == step);
-            col.map_or_else(|| legal_name(step), |col| step_names[col].clone())
+            self.steps
+                .iter()
+                .position(|s| s.name == step)
+                .map_or_else(|| legal_name(step), |col| step_names[col].clone())
         };
-        let mut inner_rows = BTreeSet::new();
-        for step in &self.steps {
-            if let Some(netlist) = &step.netlist {
-                netlist.inner_rows(&mut inner_rows);
-            }
-        }
-        let layer_ids: HashMap<usize, u32> = inner_rows
-            .into_iter()
-            .map(|row| (row, row as u32 + 1))
+        let layer_ids: HashMap<usize, u32> = self
+            .steps
+            .iter()
+            .filter_map(|s| s.netlist.as_ref())
+            .flat_map(|nl| nl.nets.iter().flat_map(|n| &n.points))
+            .filter_map(|p| match p.side {
+                Side::Inner(row) => Some((row, row as u32 + 1)),
+                _ => None,
+            })
             .collect();
         let mut files = vec![
             (
-                "matrix/matrix".to_string(),
+                "matrix/matrix".into(),
                 self.matrix(&names, &step_names, &layer_ids),
             ),
             (
-                "misc/info".to_string(),
+                "misc/info".into(),
                 format!(
                     "UNITS=MM\nPRODUCT_MODEL_NAME={0}\nJOB_NAME={0}\nODB_VERSION_MAJOR=8\nODB_VERSION_MINOR=1\nODB_SOURCE={1}\nCREATION_DATE={2}\nSAVE_DATE={2}\nSAVE_APP={1}\n",
                     legal_name(&self.name),
@@ -165,22 +166,22 @@ impl Model {
             ),
             // Text is drawn as strokes, so the font needs no characters.
             (
-                "fonts/standard".to_string(),
-                "XSIZE 0.302\nYSIZE 0.302\nOFFSET 0\n".to_string(),
+                "fonts/standard".into(),
+                "XSIZE 0.302\nYSIZE 0.302\nOFFSET 0\n".into(),
             ),
         ];
         if !self.attrs.is_empty() {
-            files.push(("misc/attrlist".to_string(), attrlist(&self.attrs)));
+            files.push(("misc/attrlist".into(), attrlist(&self.attrs)));
         }
         if !self.metadata.is_empty() {
             files.push((
-                "misc/metadata.xml".to_string(),
+                "misc/metadata.xml".into(),
                 self.metadata.to_xml(step_name_of),
             ));
         }
         if !self.user_attrs.is_empty() {
             files.push((
-                "misc/userattr".to_string(),
+                "misc/userattr".into(),
                 metadata::userattr_text(&self.user_attrs),
             ));
         }
@@ -218,18 +219,6 @@ impl Model {
         files
     }
 
-    /// Each layer's entity name: legal, and unique where legalizing would
-    /// merge two.
-    fn layer_names(&self) -> Vec<String> {
-        unique_legal_names(self.layers.iter().map(|layer| layer.name.as_str()))
-    }
-
-    /// Each step's entity name: legal, and unique where legalizing would
-    /// merge two.
-    fn step_names(&self) -> Vec<String> {
-        unique_legal_names(self.steps.iter().map(|step| step.name.as_str()))
-    }
-
     fn matrix(
         &self,
         names: &[String],
@@ -237,8 +226,10 @@ impl Model {
         layer_ids: &HashMap<usize, u32>,
     ) -> String {
         let name_of = |layer: &str| {
-            let row = self.layers.iter().position(|l| l.name == layer);
-            row.map_or_else(|| legal_name(layer), |row| names[row].clone())
+            self.layers
+                .iter()
+                .position(|l| l.name == layer)
+                .map_or_else(|| legal_name(layer), |row| names[row].clone())
                 .to_ascii_uppercase()
         };
         let mut out = String::new();
@@ -251,9 +242,10 @@ impl Model {
             );
         }
         for (row, (layer, name)) in self.layers.iter().zip(names).enumerate() {
-            let context = match layer.kind {
-                LayerType::Document => "MISC",
-                _ => "BOARD",
+            let context = if matches!(layer.kind, LayerType::Document) {
+                "MISC"
+            } else {
+                "BOARD"
             };
             let _ = write!(
                 out,
@@ -271,10 +263,8 @@ impl Model {
                     Dielectric::Core => out.push_str("DIELECTRIC_TYPE=CORE\n"),
                     Dielectric::Prepreg => out.push_str("DIELECTRIC_TYPE=PREPREG\n"),
                 }
-                if let Some(diel_name) = &layer.dielectric_name
-                    && !diel_name.is_empty()
-                {
-                    let _ = writeln!(out, "DIELECTRIC_NAME={diel_name}");
+                if let Some(d) = layer.dielectric_name.as_deref().filter(|s| !s.is_empty()) {
+                    let _ = writeln!(out, "DIELECTRIC_NAME={d}");
                 }
             }
             if let Some((start, end)) = &layer.span {
@@ -296,12 +286,27 @@ impl Model {
     /// validator finds errors in the files, and returns its report.
     pub fn write(&self, path: &Path) -> Result<Report> {
         let root = legal_name(&self.name);
-        let files: Vec<(String, Vec<u8>)> = self
-            .files()
-            .into_iter()
-            .map(|(name, text)| (format!("{root}/{name}"), text.into_bytes()))
-            .collect();
-        let report = crate::validate(&crate::Job::from_files(&root, files.clone())[0]);
+        let files = self.files();
+        let order: Vec<String> = files.iter().map(|(n, _)| n.clone()).collect();
+        let job = crate::Job::from_files(
+            &root,
+            files
+                .into_iter()
+                .map(|(name, text)| (name, text.into_bytes())),
+        )
+        .pop()
+        .unwrap();
+        let is_tgz = path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("tgz"));
+        let (report, tgz) = if is_tgz {
+            let (r, z) = pcb_ir::pool().install(|| {
+                rayon::join(|| crate::validate(&job), || write_tgz(&root, &job, &order))
+            });
+            (r, Some(z?))
+        } else {
+            (crate::validate(&job), None)
+        };
         let errors: Vec<_> = report
             .diagnostics
             .iter()
@@ -315,22 +320,9 @@ impl Model {
                 errors.join("\n")
             );
         }
-        if path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("tgz"))
-        {
-            let file = std::fs::File::create(path)
-                .with_context(|| format!("failed to create {}", path.display()))?;
-            let gzip = flate2::write::GzEncoder::new(file, flate2::Compression::default());
-            let mut tar = tar::Builder::new(gzip);
-            for (name, data) in &files {
-                let mut header = tar::Header::new_gnu();
-                header.set_size(data.len() as u64);
-                header.set_mode(0o644);
-                header.set_cksum();
-                tar.append_data(&mut header, name, data.as_slice())?;
-            }
-            tar.into_inner()?.finish()?.flush()?;
+        if let Some(tgz) = tgz {
+            std::fs::write(path, tgz)
+                .with_context(|| format!("failed to write {}", path.display()))?;
         } else {
             // Files of an earlier export would survive and contradict this one.
             if std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_some()) {
@@ -339,17 +331,31 @@ impl Model {
                     path.display()
                 );
             }
-            for (name, data) in &files {
-                let target = path.join(&name[root.len() + 1..]);
+            for entry in job.files() {
+                let target = path.join(&entry.path);
                 if let Some(parent) = target.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
-                std::fs::write(&target, data)
+                std::fs::write(&target, &entry.data)
                     .with_context(|| format!("failed to write {}", target.display()))?;
             }
         }
         Ok(report)
     }
+}
+
+fn write_tgz(root: &str, job: &crate::Job, order: &[String]) -> Result<Vec<u8>> {
+    let gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    let mut tar = tar::Builder::new(gzip);
+    for path in order {
+        let data = job.file(path).unwrap().data.as_slice();
+        let mut header = tar::Header::new_gnu();
+        header.set_size(data.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        tar.append_data(&mut header, format!("{root}/{path}"), data)?;
+    }
+    Ok(tar.into_inner()?.finish()?)
 }
 
 fn unique_legal_names<'a>(raw: impl IntoIterator<Item = &'a str>) -> Vec<String> {
@@ -434,32 +440,30 @@ fn tools_text(tools: &[(Drill, DrillType2, String)]) -> String {
 /// A legal entity name: lower case, with anything outside `a-z 0-9 - _ . +`
 /// replaced by `_`.
 pub fn legal_name(name: &str) -> String {
-    let mut out: String = name
+    let clean: String = name
         .to_ascii_lowercase()
         .chars()
-        .map(|c| match c {
-            'a'..='z' | '0'..='9' | '-' | '_' | '.' | '+' => c,
-            _ => '_',
+        .map(|c| {
+            if matches!(c, 'a'..='z' | '0'..='9' | '-' | '_' | '.' | '+') {
+                c
+            } else {
+                '_'
+            }
         })
         .collect();
-    while out.starts_with(['.', '-', '+']) {
-        out.remove(0);
-    }
-    while out.ends_with('.') {
-        out.pop();
-    }
-    out.truncate(64);
-    if out.is_empty() {
-        "unnamed".into()
-    } else {
-        out
-    }
+    let trimmed = clean
+        .trim_start_matches(['.', '-', '+'])
+        .trim_end_matches('.');
+    let out = &trimmed[..trimmed.len().min(64)];
+    if out.is_empty() { "unnamed" } else { out }.into()
 }
 
 /// A legal ODB++ net name: printable ASCII excluding space and `;`.
 pub fn legal_net_name(name: &str) -> String {
-    let out: String = name
-        .chars()
+    if name.is_empty() {
+        return "unnamed".into();
+    }
+    name.chars()
         .map(|c| {
             if c.is_ascii_graphic() && c != ';' {
                 c
@@ -467,17 +471,44 @@ pub fn legal_net_name(name: &str) -> String {
                 '_'
             }
         })
-        .collect();
-    if out.is_empty() {
-        "unnamed".into()
-    } else {
-        out
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Mm(pub(crate) f64);
+
+impl std::fmt::Display for Mm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let scaled = (self.0 * 1_000_000.0).round_ties_even();
+        if !scaled.is_finite() || scaled.abs() >= i64::MAX as f64 {
+            return f.write_str(&trim(format!("{:.6}", self.0)));
+        }
+        let n = scaled as i64;
+        let abs = n.unsigned_abs();
+        if n < 0 {
+            f.write_str("-")?;
+        }
+        write!(f, "{}", abs / 1_000_000)?;
+        let mut frac = abs % 1_000_000;
+        if frac > 0 {
+            let (mut buf, mut end) = (*b".000000", 7);
+            for i in (1..7).rev() {
+                let d = (frac % 10) as u8;
+                frac /= 10;
+                if d == 0 && end == i + 1 {
+                    end = i;
+                }
+                buf[i] = b'0' + d;
+            }
+            f.write_str(std::str::from_utf8(&buf[..end]).unwrap())?;
+        }
+        Ok(())
     }
 }
 
 /// Millimetres to the nanometre, without trailing zeros.
 pub fn mm(value: f64) -> String {
-    trim(format!("{:.6}", value))
+    Mm(value).to_string()
 }
 
 /// Millimetres as microns to the nanometre, the unit of symbol sizes in
@@ -488,12 +519,7 @@ pub fn um(value: f64) -> String {
 
 fn trim(mut text: String) -> String {
     if text.contains('.') {
-        while text.ends_with('0') {
-            text.pop();
-        }
-        if text.ends_with('.') {
-            text.pop();
-        }
+        text.truncate(text.trim_end_matches('0').trim_end_matches('.').len());
     }
     if text == "-0" { "0".into() } else { text }
 }

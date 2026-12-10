@@ -51,6 +51,33 @@ struct PlannedStep<'a> {
     pub is_board: bool,
 }
 
+/// Import only the IPC-2581 layers needed for ODB++ export, retaining
+/// auxiliary layers on steps with no `<Profile>` for fallback bounds.
+pub fn import_design_for_odb(
+    ipc: ipc2581::Ipc2581,
+    include_auxiliary_layers: bool,
+    resolution: Resolution,
+) -> Result<Design> {
+    use ipc2581::types::LayerFunction as F;
+    pcb_ir::import::ipc2581::import_design_owned(ipc, resolution, |step, layer| {
+        include_auxiliary_layers
+            || step.profile.is_none()
+            || layer.layer_function.is_fabrication()
+            || crate::layers::is_copper(layer.layer_function)
+            || matches!(
+                layer.layer_function,
+                F::Soldermask
+                    | F::Solderpaste
+                    | F::Pastemask
+                    | F::Silkscreen
+                    | F::Legend
+                    | F::BoardOutline
+                    | F::VCut
+                    | F::Score
+            )
+    })
+}
+
 /// The design as an ODB++ product model named `name`.
 pub fn build_odb_model(
     imported: &Design,
@@ -78,18 +105,18 @@ pub fn build_odb_model(
         )?)
     };
 
+    let profiles =
+        layers::step_profiles(imported, &planned_steps, fab_profile.as_ref(), resolution)?;
     let (layers, step_rows, step_ncs, drills) = layers::lower_layers(
         imported,
         &build,
         &copper,
         &planned_steps,
         fab_profile.as_ref(),
-        single_board,
+        scope,
         options.include_auxiliary_layers,
         resolution,
     )?;
-    let profiles =
-        layers::step_profiles(imported, &planned_steps, fab_profile.as_ref(), resolution)?;
     let (model_attrs, step_attrs) = stackup::thickness_attrs(&build);
     let metadata = stackup::board_metadata(imported, &build, &planned_steps, &drills);
     let user_attrs = stackup::user_attrs(&drills);
@@ -157,10 +184,14 @@ fn collect_steps(imported: &Design, scope: ArtworkScope) -> Result<(Vec<PlannedS
     }
 
     let root = step_graph::root_step(imported, false)?;
-    let mut visiting = HashSet::new();
-    let mut visited = HashSet::new();
     let mut raw = Vec::new();
-    visit_step(imported, root, &mut visiting, &mut visited, &mut raw)?;
+    visit_step(
+        imported,
+        root,
+        &mut HashSet::new(),
+        &mut HashSet::new(),
+        &mut raw,
+    )?;
 
     let steps = raw
         .into_iter()
@@ -221,10 +252,7 @@ fn visit_step<'a>(
             imported.resolve(step.name)
         );
     }
-    for repeat in &step.step_repeats {
-        if repeat.nx == 0 || repeat.ny == 0 {
-            continue;
-        }
+    for repeat in step.step_repeats.iter().filter(|r| r.nx > 0 && r.ny > 0) {
         let child = imported
             .steps
             .iter()
@@ -249,9 +277,10 @@ mod tests {
 
     fn parse_and_build(xml: &str, name: &str, options: &OdbExportOptions) -> Model {
         let resolution = Resolution::default();
-        let imported = pcb_ir::import::ipc2581::import_design(
-            &Ipc2581::parse(xml).unwrap(),
-            Resolution::default(),
+        let imported = import_design_for_odb(
+            Ipc2581::parse(xml).unwrap(),
+            options.include_auxiliary_layers,
+            resolution,
         )
         .unwrap();
         build_odb_model(&imported, name, options, resolution).unwrap()
@@ -1243,5 +1272,36 @@ mod tests {
         assert_eq!(board_only.steps[0].name, "pcb");
         assert!(board_only.steps[0].repeats.is_empty());
         assert!(board_only.layers.iter().all(|l| l.kind != LayerType::Rout));
+
+        // A profile-less panel keeps auxiliary bounds in its fallback outline even when auxiliary layers are omitted.
+        let no_profile = xml
+            .replace(
+                r#"<Layer name="Score_Layer" layerFunction="SCORE" side="NONE" polarity="POSITIVE"/>"#,
+                r#"<Layer name="Score_Layer" layerFunction="SCORE" side="NONE" polarity="POSITIVE"/><Layer name="Fab_Dwg" layerFunction="DOCUMENT" side="TOP" polarity="POSITIVE"/>"#,
+            )
+            .replace(
+                "        <Profile>\n          <Polygon><PolyBegin x=\"0\" y=\"0\"/><PolyStepSegment x=\"180\" y=\"0\"/><PolyStepSegment x=\"180\" y=\"130\"/><PolyStepSegment x=\"0\" y=\"130\"/><PolyStepSegment x=\"0\" y=\"0\"/></Polygon>\n          <Cutout><PolyBegin x=\"5\" y=\"5\"/><PolyStepSegment x=\"12\" y=\"5\"/><PolyStepSegment x=\"12\" y=\"12\"/><PolyStepSegment x=\"5\" y=\"12\"/><PolyStepSegment x=\"5\" y=\"5\"/></Cutout>\n        </Profile>\n",
+                "        <LayerFeature layerRef=\"Fab_Dwg\"><Set polarity=\"POSITIVE\"><Features><Line startX=\"0\" startY=\"0\" endX=\"250\" endY=\"150\"><LineDescRef id=\"l03\"/></Line></Features></Set></LayerFeature>\n",
+            );
+        let default_no_prof = parse_and_build(&no_profile, "p", &OdbExportOptions::default());
+        let aux_no_prof = parse_and_build(
+            &no_profile,
+            "p",
+            &OdbExportOptions {
+                include_auxiliary_layers: true,
+                ..OdbExportOptions::default()
+            },
+        );
+        assert_eq!(
+            default_no_prof.steps.last().unwrap().profile,
+            aux_no_prof.steps.last().unwrap().profile
+        );
+        assert!(default_no_prof.layers.iter().all(|l| l.name != "Fab_Dwg"));
+        assert!(
+            default_no_prof.steps.last().unwrap().profile[0]
+                .0
+                .iter()
+                .any(|p| p.x > 249.0)
+        );
     }
 }

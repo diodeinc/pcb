@@ -23,7 +23,14 @@ pub fn ipc_text<'a>(path: &Path, bytes: &'a [u8]) -> Result<std::borrow::Cow<'a,
 /// The one way commands read IPC-2581 input, plain or Zstandard-compressed.
 pub fn load_ipc_file(path: &Path) -> Result<String> {
     let bytes = std::fs::read(path).with_context(|| format!("Failed to read file: {path:?}"))?;
-    Ok(ipc_text(path, &bytes)?.into_owned())
+    if is_zstd(&bytes) {
+        let decoded = zstd::decode_all(bytes.as_slice())
+            .with_context(|| format!("Failed to decompress file: {path:?}"))?;
+        String::from_utf8(decoded)
+            .with_context(|| format!("Decompressed file is not UTF-8: {path:?}"))
+    } else {
+        String::from_utf8(bytes).with_context(|| format!("File is not UTF-8: {path:?}"))
+    }
 }
 
 /// A Zstandard or skippable frame, either of which may open a `.zst` file.
