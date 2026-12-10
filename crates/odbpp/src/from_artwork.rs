@@ -15,7 +15,22 @@ use pcb_ir::geom::{
     StrokeStyle,
 };
 
-use crate::write::{Features, Polygon, um};
+use crate::write::{Attr, Features, Polygon, um};
+
+/// What an artwork object carries into the records it lowers to: their
+/// attributes, and the net they join.
+#[derive(Debug, Clone, Default)]
+pub struct Tag<N> {
+    pub attrs: Vec<Attr>,
+    pub net: Option<N>,
+}
+
+/// A layer's features, and the records of each object on a net, as the
+/// object's net and its records' indices.
+pub struct Lowered<N> {
+    pub features: Features,
+    pub nets: Vec<(N, std::ops::Range<usize>)>,
+}
 
 /// The grid surfaces are regularized on, as for Gerber regions: CAM systems
 /// resolve a few nanometres at best, so a contour simple only at 1 nm can
@@ -23,15 +38,18 @@ use crate::write::{Features, Polygon, um};
 const SURFACE_GRID_MM: f64 = 0.001;
 const SURFACE_MAX_VERTICES: usize = 5000;
 
-/// The features of `doc`'s first layer, final cutouts painted last.
-pub fn lower_artwork_layer<L: Clone, O: Clone>(
+/// The features of `doc`'s first layer, final cutouts painted last, each
+/// object's records tagged by `tag` of its metadata.
+pub fn lower_artwork_layer<L: Clone, O: Clone, N>(
     doc: &Document<L, O>,
     accuracy: GeometryAccuracy,
-) -> Result<Features> {
+    tag: impl Fn(&O) -> Tag<N>,
+) -> Result<Lowered<N>> {
     let doc = pcb_ir::dialects::artwork::expand_instances(doc);
     let mut features = Features::default();
+    let mut nets = Vec::new();
     let Some(layer) = doc.layers.first() else {
-        return Ok(features);
+        return Ok(Lowered { features, nets });
     };
     let objects = layer.objects.slice(&doc.objects);
     let (cutouts, painted): (Vec<_>, Vec<_>) = objects
@@ -39,6 +57,9 @@ pub fn lower_artwork_layer<L: Clone, O: Clone>(
         .partition(|object| object.order.stage == PaintStage::FinalCutout);
     for object in painted.into_iter().chain(cutouts) {
         let polarity = object.polarity;
+        let Tag { attrs, net } = tag(&object.meta);
+        let attrs = &attrs[..];
+        let first = features.len();
         match object.geometry {
             Geometry::Region { path } => {
                 let path = &doc.arena.paths[path as usize];
@@ -48,6 +69,7 @@ pub fn lower_artwork_layer<L: Clone, O: Clone>(
                     &doc.arena.path_contours(path),
                     fill_rule,
                     polarity,
+                    attrs,
                     accuracy,
                 )?;
             }
@@ -57,7 +79,7 @@ pub fn lower_artwork_layer<L: Clone, O: Clone>(
                     anyhow!("artwork stroke references a path without stroke paint")
                 })?;
                 for contour in doc.arena.path_contours(path) {
-                    stroke_features(&mut features, contour, stroke, polarity, accuracy)?;
+                    stroke_features(&mut features, contour, stroke, polarity, attrs, accuracy)?;
                 }
             }
             Geometry::Flash {
@@ -75,7 +97,9 @@ pub fn lower_artwork_layer<L: Clone, O: Clone>(
                 let baked = bake_aperture_basis(aperture, basis);
                 let at = Point::new(transform.m02, transform.m12);
                 match standard_symbol(&baked.shape, baked.hole_diameter) {
-                    Some(symbol) => features.pad(at, &symbol, polarity),
+                    Some(symbol) => {
+                        features.pad(at, &symbol, polarity, attrs);
+                    }
                     None => {
                         let contours = baked
                             .contours()
@@ -87,6 +111,7 @@ pub fn lower_artwork_layer<L: Clone, O: Clone>(
                             &contours,
                             baked.fill_rule(),
                             polarity,
+                            attrs,
                             accuracy,
                         )?;
                     }
@@ -96,8 +121,13 @@ pub fn lower_artwork_layer<L: Clone, O: Clone>(
                 unreachable!("instance expansion leaves only primitive geometry")
             }
         }
+        if let Some(net) = net
+            && features.len() > first
+        {
+            nets.push((net, first..features.len()));
+        }
     }
-    Ok(features)
+    Ok(Lowered { features, nets })
 }
 
 /// The standard symbol of an axis-aligned aperture, sized in microns, or
@@ -143,6 +173,7 @@ fn stroke_features(
     contour: ContourBuf,
     stroke: StrokeStyle,
     polarity: Polarity,
+    attrs: &[Attr],
     accuracy: GeometryAccuracy,
 ) -> Result<()> {
     if stroke.width <= 0.0 {
@@ -154,7 +185,14 @@ fn stroke_features(
     };
     if stroke.cap != LineCap::Round && open_ends {
         let filled = stroke_to_fill(&[contour], stroke, accuracy)?.unwrap_or_default();
-        return surfaces(features, &filled, FillRule::NonZero, polarity, accuracy);
+        return surfaces(
+            features,
+            &filled,
+            FillRule::NonZero,
+            polarity,
+            attrs,
+            accuracy,
+        );
     }
     let symbol = format!("r{}", um(stroke.width));
     let segments = contour
@@ -167,7 +205,7 @@ fn stroke_features(
                 for segment in segments {
                     match segment {
                         Segment::Line { start, end } => {
-                            features.line(start, end, &symbol, polarity)
+                            features.line(start, end, &symbol, polarity, attrs)
                         }
                         Segment::Arc(arc) => features.arc(
                             arc.start,
@@ -176,14 +214,17 @@ fn stroke_features(
                             arc.clockwise,
                             &symbol,
                             polarity,
+                            attrs,
                         ),
                         Segment::Ellipse(_) => {
                             unreachable!("flattened curves are lines and circular arcs")
                         }
-                    }
+                    };
                 }
             }
-            StrokePatternMark::Dot(at) => features.pad(at, &symbol, polarity),
+            StrokePatternMark::Dot(at) => {
+                features.pad(at, &symbol, polarity, attrs);
+            }
         }
     }
     Ok(())
@@ -195,6 +236,7 @@ fn surfaces(
     contours: &[ContourBuf],
     fill_rule: FillRule,
     polarity: Polarity,
+    attrs: &[Attr],
     accuracy: GeometryAccuracy,
 ) -> Result<()> {
     if contours.is_empty() {
@@ -208,7 +250,7 @@ fn surfaces(
     accuracy.check(uncertainty_mm + rounding)?;
     for ring in region::decompose_on_grid(rings, fill_rule, SURFACE_GRID_MM, SURFACE_MAX_VERTICES)?
     {
-        features.surface(&[(ring_polygon(&ring), false)], polarity);
+        features.surface(&[(ring_polygon(&ring), false)], polarity, attrs);
     }
     Ok(())
 }
