@@ -6,10 +6,10 @@ use std::collections::BTreeMap;
 use anyhow::{Result, bail};
 use ipc2581::types::Side as IpcSide;
 use odbpp::from_artwork::{lower_artwork_layer, polygons};
-use odbpp::write::{Features, Layer, LayerType, Model, Tool};
+use odbpp::write::{Drill, Features, Layer, LayerType, Model};
 use pcb_ir::dialects::ipc::{ArtworkScope, Design, profile_occurrences_for};
 use pcb_ir::dialects::nc;
-use pcb_ir::geom::{Polarity, Resolution};
+use pcb_ir::geom::Resolution;
 use rayon::prelude::*;
 
 use crate::gerber::{
@@ -55,7 +55,6 @@ pub fn build_odb_model(imported: &Design, name: &str, resolution: Resolution) ->
                     kind,
                     span: None,
                     features,
-                    tools: Vec::new(),
                 },
             ))
         })
@@ -96,43 +95,30 @@ pub fn build_odb_model(imported: &Design, name: &str, resolution: Resolution) ->
 
 /// One drill layer per plating and span, between the copper layers it joins.
 fn drill_layers(imported: &Design, copper: &[ipc2581::Symbol]) -> Result<Vec<Layer>> {
-    let mut groups = BTreeMap::<(nc::Plating, XncSpanKey), (Features, Vec<Tool>)>::new();
+    let mut groups = BTreeMap::<(nc::Plating, XncSpanKey), Features>::new();
     for object in nc_from_design(imported, VIEW)?.objects {
-        let (features, tools) = groups
-            .entry((object.plating, xnc_span_key(copper, &object.span)))
-            .or_default();
-        let diameter = match object.geometry {
-            nc::Geometry::Drill { at, diameter } => {
-                features.pad(
-                    at,
-                    &format!("r{}", odbpp::write::um(diameter)),
-                    Polarity::Dark,
-                );
-                diameter
-            }
+        let drill = match (object.plating, object.function) {
+            (nc::Plating::NonPlated, _) => Drill::NonPlated,
+            (nc::Plating::Plated, nc::Function::Via) => Drill::Via,
+            (nc::Plating::Plated, _) => Drill::Plated,
+        };
+        let (start, end, diameter) = match object.geometry {
+            nc::Geometry::Drill { at, diameter } => (at, at, diameter),
             nc::Geometry::Slot {
                 start,
                 end,
                 diameter,
-            } => {
-                let symbol = format!("r{}", odbpp::write::um(diameter));
-                features.line(start, end, &symbol, Polarity::Dark);
-                diameter
-            }
+            } => (start, end, diameter),
         };
-        let tool = Tool {
-            plated: object.plating == nc::Plating::Plated,
-            via: object.function == nc::Function::Via,
-            diameter,
-        };
-        if !tools.contains(&tool) {
-            tools.push(tool);
-        }
+        groups
+            .entry((object.plating, xnc_span_key(copper, &object.span)))
+            .or_default()
+            .hole(start, end, diameter, drill);
     }
     let name = |index: usize| imported.resolve(copper[index - 1]).to_string();
     Ok(groups
         .into_iter()
-        .map(|((plating, span), (features, tools))| {
+        .map(|((plating, span), features)| {
             let (from, to) = span.layer_numbers(copper.len());
             let plating = match plating {
                 nc::Plating::Plated => "pth",
@@ -146,7 +132,6 @@ fn drill_layers(imported: &Design, copper: &[ipc2581::Symbol]) -> Result<Vec<Lay
                 kind: LayerType::Drill,
                 span: (!copper.is_empty()).then(|| (name(from), name(to))),
                 features,
-                tools,
             }
         })
         .collect())
@@ -195,17 +180,26 @@ mod tests {
         );
         let drill = model.layers.last().unwrap();
         assert_eq!(drill.span, Some(("F.Cu".into(), "B.Cu".into())));
-        // The four shield slots, the board's only holes, are drawn as lines.
+        // The four shield slots, the board's only holes, are drawn as lines
+        // typed as plated.
         let features =
             std::fs::read_to_string(dir.path().join("steps/pcb/layers/drill_pth/features"))
                 .unwrap();
-        assert_eq!(features.lines().filter(|l| l.starts_with("L ")).count(), 4);
+        let slots = features.lines().filter(|l| l.starts_with("L "));
+        assert_eq!(slots.filter(|l| l.ends_with(";0=0")).count(), 4);
+
+        // Names that legalize alike stay distinct layers.
+        let mut merged = model.clone();
+        merged.layers[0].name = "f.paste".into();
+        let dir = tempfile::tempdir().unwrap();
+        merged.write(dir.path()).unwrap();
+        assert!(dir.path().join("steps/pcb/layers/f.paste_2").is_dir());
     }
 
     #[test]
     fn a_model_the_validator_rejects_is_not_written() {
         let mut model = usb_micro_b();
-        model.layers.push(model.layers[0].clone());
+        model.profile.clear();
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("out.tgz");
         let error = model.write(&out).unwrap_err().to_string();

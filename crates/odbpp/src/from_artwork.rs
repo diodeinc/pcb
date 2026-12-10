@@ -200,8 +200,12 @@ fn surfaces(
     if contours.is_empty() {
         return Ok(());
     }
-    let (rings, uncertainty_mm) = region::flatten_within(contours, accuracy)?;
-    accuracy.check(uncertainty_mm + region::grid_rounding_error(SURFACE_GRID_MM))?;
+    // Snapping to the grid costs its rounding, so curves flatten within what
+    // remains.
+    let rounding = region::grid_rounding_error(SURFACE_GRID_MM);
+    let curves = GeometryAccuracy::new(accuracy.max_error_mm() - rounding)?;
+    let (rings, uncertainty_mm) = region::flatten_within(contours, curves)?;
+    accuracy.check(uncertainty_mm + rounding)?;
     for ring in region::decompose_on_grid(rings, fill_rule, SURFACE_GRID_MM, SURFACE_MAX_VERTICES)?
     {
         features.surface(&[(ring_polygon(&ring), false)], polarity);

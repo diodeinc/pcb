@@ -31,6 +31,16 @@ pub struct Features {
     index: HashMap<String, usize>,
     records: String,
     count: usize,
+    /// The drill tools of the holes written, in first use.
+    tools: Vec<(Drill, String)>,
+}
+
+/// What a drilled hole is, as its `.drill` attribute and tool `TYPE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Drill {
+    Plated,
+    NonPlated,
+    Via,
 }
 
 impl Features {
@@ -49,6 +59,26 @@ impl Features {
         let p = polarity_code(polarity);
         let _ = writeln!(self.records, "P {} {} {symbol} {p} 0 0", mm(at.x), mm(at.y));
         self.count += 1;
+    }
+
+    /// A drilled hole of finished diameter `diameter`, or a slot when `end`
+    /// differs from `start`, typed with the `.drill` attribute.
+    pub fn hole(&mut self, start: Point, end: Point, diameter: f64, drill: Drill) {
+        let size = um(diameter);
+        let symbol = self.symbol(&format!("r{size}"));
+        // The attribute's options run plated, non_plated, via.
+        let attr = drill as usize;
+        let (x, y) = (mm(start.x), mm(start.y));
+        let _ = if start == end {
+            writeln!(self.records, "P {x} {y} {symbol} P 0 0;0={attr}")
+        } else {
+            let (ex, ey) = (mm(end.x), mm(end.y));
+            writeln!(self.records, "L {x} {y} {ex} {ey} {symbol} P 0;0={attr}")
+        };
+        self.count += 1;
+        if !self.tools.contains(&(drill, size.clone())) {
+            self.tools.push((drill, size));
+        }
     }
 
     /// A straight draw with a round or square standard symbol.
@@ -125,6 +155,9 @@ impl Features {
         for (index, name) in self.symbols.iter().enumerate() {
             let _ = writeln!(out, "${index} {name}");
         }
+        if !self.tools.is_empty() {
+            out.push_str("#\n#Feature attribute names\n#\n@0 .drill\n");
+        }
         out.push_str("#\n#Layer features\n#\n");
         out.push_str(&self.records);
         out
@@ -153,15 +186,6 @@ impl LayerType {
     }
 }
 
-/// One drill tool, for a drill layer's `tools` file.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Tool {
-    pub plated: bool,
-    pub via: bool,
-    /// Finished hole diameter in millimetres.
-    pub diameter: f64,
-}
-
 /// A matrix layer and its features in the one step.
 #[derive(Debug, Clone)]
 pub struct Layer {
@@ -170,7 +194,6 @@ pub struct Layer {
     /// The copper layers a drill layer runs between, top first.
     pub span: Option<(String, String)>,
     pub features: Features,
-    pub tools: Vec<Tool>,
 }
 
 /// A product model with one step, in matrix row order top to bottom.
@@ -191,8 +214,9 @@ impl Model {
     /// Every file of the model, by path below its root directory.
     fn files(&self) -> Vec<(String, Vec<u8>)> {
         let step = legal_name(&self.step);
+        let names = self.layer_names();
         let mut files = vec![
-            ("matrix/matrix".to_string(), self.matrix()),
+            ("matrix/matrix".to_string(), self.matrix(&names)),
             (
                 "misc/info".to_string(),
                 format!(
@@ -215,11 +239,11 @@ impl Model {
         let mut profile = Features::default();
         profile.surface(&self.profile, Polarity::Dark);
         files.push((format!("steps/{step}/profile"), profile.text()));
-        for layer in &self.layers {
-            let dir = format!("steps/{step}/layers/{}", legal_name(&layer.name));
+        for (layer, name) in self.layers.iter().zip(&names) {
+            let dir = format!("steps/{step}/layers/{name}");
             files.push((format!("{dir}/features"), layer.features.text()));
             if layer.kind == LayerType::Drill {
-                files.push((format!("{dir}/tools"), tools_text(&layer.tools)));
+                files.push((format!("{dir}/tools"), tools_text(&layer.features.tools)));
             }
         }
         files
@@ -228,25 +252,48 @@ impl Model {
             .collect()
     }
 
-    fn matrix(&self) -> String {
+    /// Each layer's entity name: legal, and unique where legalizing would
+    /// merge two.
+    fn layer_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for layer in &self.layers {
+            let base = legal_name(&layer.name);
+            let mut name = base.clone();
+            for n in 2.. {
+                if !names.contains(&name) {
+                    break;
+                }
+                name = format!("{}_{n}", &base[..base.len().min(60)]);
+            }
+            names.push(name);
+        }
+        names
+    }
+
+    fn matrix(&self, names: &[String]) -> String {
+        let name_of = |layer: &str| {
+            let row = self.layers.iter().position(|l| l.name == layer);
+            row.map_or_else(|| legal_name(layer), |row| names[row].clone())
+                .to_ascii_uppercase()
+        };
         let mut out = format!(
             "STEP {{\nCOL=1\nNAME={}\n}}\n",
             legal_name(&self.step).to_ascii_uppercase()
         );
-        for (row, layer) in self.layers.iter().enumerate() {
+        for (row, (layer, name)) in self.layers.iter().zip(names).enumerate() {
             let _ = write!(
                 out,
                 "LAYER {{\nROW={}\nCONTEXT=BOARD\nTYPE={}\nNAME={}\nPOLARITY=POSITIVE\n",
                 row + 1,
                 layer.kind.name(),
-                legal_name(&layer.name).to_ascii_uppercase()
+                name.to_ascii_uppercase()
             );
             if let Some((start, end)) = &layer.span {
                 let _ = write!(
                     out,
                     "START_NAME={}\nEND_NAME={}\n",
-                    legal_name(start).to_ascii_uppercase(),
-                    legal_name(end).to_ascii_uppercase()
+                    name_of(start),
+                    name_of(end)
                 );
             }
             out.push_str("}\n");
@@ -309,19 +356,19 @@ impl Model {
     }
 }
 
-fn tools_text(tools: &[Tool]) -> String {
+fn tools_text(tools: &[(Drill, String)]) -> String {
     let mut out = "UNITS=MM\nTHICKNESS=0\nUSER_PARAMS=\n".to_string();
-    for (num, tool) in tools.iter().enumerate() {
-        let kind = match (tool.plated, tool.via) {
-            (_, true) => "VIA",
-            (true, false) => "PLATED",
-            (false, false) => "NON_PLATED",
+    for (num, (drill, size)) in tools.iter().enumerate() {
+        let kind = match drill {
+            Drill::Plated => "PLATED",
+            Drill::NonPlated => "NON_PLATED",
+            Drill::Via => "VIA",
         };
-        // Tool sizes are in microns whatever the file's units.
-        let size = um(tool.diameter);
+        // Sizes are in microns whatever the file's units. The source gives
+        // only finished sizes, so the drill bit is left to the fabricator.
         let _ = write!(
             out,
-            "TOOLS {{\nNUM={}\nTYPE={kind}\nTYPE2=STANDARD\nMIN_TOL=0\nMAX_TOL=0\nBIT=\nFINISH_SIZE={size}\nDRILL_SIZE={size}\n}}\n",
+            "TOOLS {{\nNUM={}\nTYPE={kind}\nTYPE2=STANDARD\nMIN_TOL=0\nMAX_TOL=0\nBIT=\nFINISH_SIZE={size}\n}}\n",
             num + 1
         );
     }
@@ -371,7 +418,7 @@ pub(crate) fn mm(value: f64) -> String {
 
 /// Millimetres as microns to the nanometre, the unit of symbol sizes in
 /// millimetre files.
-pub fn um(value: f64) -> String {
+pub(crate) fn um(value: f64) -> String {
     trim(format!("{:.3}", value * 1000.0))
 }
 
