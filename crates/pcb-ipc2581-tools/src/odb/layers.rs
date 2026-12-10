@@ -682,7 +682,7 @@ fn drill_rows_across_steps(
                 let key = hole_key(start);
                 let mut kinds: Vec<_> = specs
                     .capped
-                    .then_some(Protection::Cap)
+                    .then_some(Protection::Cap { top: None })
                     .into_iter()
                     .collect();
                 for ((kind, marked, _, centers), document) in protection.iter().zip(&mut documents)
@@ -700,7 +700,13 @@ fn drill_rows_across_steps(
                         _ => true,
                     };
                     if reaches && centers[step_idx].contains(&key) {
-                        kinds.push(*kind);
+                        // A cap on one layer caps the end of the via there.
+                        kinds.push(match (*kind, *marked) {
+                            (Protection::Cap { .. }, Some((a, b))) if a == b => Protection::Cap {
+                                top: Some(from == a),
+                            },
+                            (kind, _) => kind,
+                        });
                         summary.step_plugs_vias[step_idx] |=
                             matches!(kind, Protection::Fill | Protection::Plug { .. });
                         if let Some((_, per_step)) = document {
@@ -800,9 +806,16 @@ fn drill_rows_across_steps(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Protection {
     Fill,
-    Cap,
-    Plug { top: bool },
-    Cover { top: bool },
+    /// On one side only when it marks a single copper layer.
+    Cap {
+        top: Option<bool>,
+    },
+    Plug {
+        top: bool,
+    },
+    Cover {
+        top: bool,
+    },
 }
 
 impl Protection {
@@ -844,7 +857,9 @@ impl Protection {
             .filter(|(on, _)| *on);
         match (layer.layer_function, span.is_some()) {
             (LayerFunction::HoleFill, true) => vec![(Self::Fill, numbers, spanned("filling"))],
-            (LayerFunction::CoatingCond, true) => vec![(Self::Cap, numbers, spanned("capping"))],
+            (LayerFunction::CoatingCond, true) => {
+                vec![(Self::Cap { top: None }, numbers, spanned("capping"))]
+            }
             (LayerFunction::HoleFill, false) => sides
                 .map(|(_, top)| {
                     let face = if top { "front" } else { "back" };
@@ -865,7 +880,10 @@ impl Protection {
 fn ipc_via_type(protection: &[Protection], top: bool) -> Option<&'static str> {
     let covered = protection.contains(&Protection::Cover { top });
     if protection.contains(&Protection::Fill) {
-        Some(if protection.contains(&Protection::Cap) {
+        let capped = protection
+            .iter()
+            .any(|p| matches!(p, Protection::Cap { top: side } if side.is_none_or(|s| s == top)));
+        Some(if capped {
             "7"
         } else if covered {
             "6"

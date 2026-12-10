@@ -540,7 +540,7 @@ mod tests {
           <Set><Pad><Location x="5" y="5"/><StandardPrimitiveRef id="MSK1"/></Pad></Set>
         </LayerFeature>
         <LayerFeature layerRef="DRILL_THRU">
-          <Set net="A B" padUsage="VIA"><Hole name="V1" type="CIRCLE" diameter="0.3" platingStatus="VIA_CAPPED" plusTol="0" minusTol="0" x="12" y="5"/></Set>
+          <Set net="A B" padUsage="VIA"><Hole name="V1" type="CIRCLE" diameter="0.3" platingStatus="VIA" plusTol="0" minusTol="0" x="12" y="5"/></Set>
           <Set net="A_B"><Hole name="H_PF" type="CIRCLE" diameter="1.0" platingStatus="PLATED" plusTol="0.05" minusTol="0.05" x="10" y="10"/></Set>
           <Set><Hole name="H_CAST" type="CIRCLE" diameter="1.0" platingStatus="PLATED" plusTol="0.05" minusTol="0.05" x="0" y="10"/></Set>
           <Set><Hole name="M1" type="CIRCLE" diameter="3.0" platingStatus="NONPLATED" plusTol="0" minusTol="0" x="18" y="18"/></Set>
@@ -557,7 +557,7 @@ mod tests {
           <Set net="A B"><Hole name="V_BUR" type="CIRCLE" diameter="0.2" platingStatus="VIA" plusTol="0" minusTol="0" x="14" y="10"/></Set>
         </LayerFeature>
         <LayerFeature layerRef="DRILL_BOT">
-          <Set><Hole name="H_BOT" type="CIRCLE" diameter="0.2" platingStatus="VIA" plusTol="0.05" minusTol="0.05" x="15" y="5"/></Set>
+          <Set><Hole name="H_BOT" type="CIRCLE" diameter="0.2" platingStatus="VIA_CAPPED" plusTol="0.05" minusTol="0.05" x="15" y="5"/></Set>
           <Set><Hole name="M_BOT" type="CIRCLE" diameter="1.0" platingStatus="NONPLATED" plusTol="0" minusTol="0" x="16" y="15"/></Set>
         </LayerFeature>
         <LayerFeature layerRef="FAB_DWG">
@@ -565,6 +565,7 @@ mod tests {
         </LayerFeature>
         <LayerFeature layerRef="FILL">
           <Set><Pad><Location x="12" y="5"/><StandardPrimitiveRef id="C05"/></Pad></Set>
+          <Set><Pad><Location x="15" y="5"/><StandardPrimitiveRef id="C05"/></Pad></Set>
           <Set><Pad><Location x="10" y="10"/><StandardPrimitiveRef id="C05"/></Pad></Set>
         </LayerFeature>
         <LayerFeature layerRef="PLUG_T">
@@ -644,9 +645,9 @@ mod tests {
         assert!(matrix.contains("ID="));
 
         // Filled and plugged vias get KiCad's documents of their holes and
-        // their IPC-4761 type per side; V1 is capped, so 7 on both. A mark
-        // protects only the vias that reach it: the L1-L2 fill over buried
-        // V_BUR and the back plug over L1-L2 H_LASER protect nothing.
+        // their IPC-4761 type per side. A mark protects only the vias that
+        // reach it: the L1-L2 fill over buried V_BUR, the back plug over L1-L2
+        // H_LASER and the F.Cu cap over L3-L4 H_BOT protect nothing.
         let holes = |layer: &str| {
             read(&format!("steps/pcb/layers/{layer}/features"))
                 .lines()
@@ -654,20 +655,42 @@ mod tests {
                 .map(|l| l.split(" ;").next().unwrap().to_string())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(holes("filling_f.cu-b.cu"), ["P 12 5 0 P 0 0"]);
+        assert_eq!(
+            holes("filling_f.cu-b.cu"),
+            ["P 12 5 0 P 0 0", "P 15 5 1 P 0 0"]
+        );
         assert_eq!(holes("plugging_front"), ["P 12 5 0 P 0 0", "P 7 5 1 P 0 0"]);
         assert_eq!(holes("plugging_back"), ["P 12 5 0 P 0 0"]);
         // A cap on one copper layer caps the vias ending there, not H_BOT.
         assert_eq!(holes("capping_f.cu-f.cu"), ["P 12 5 0 P 0 0"]);
-        let thru = read("steps/pcb/layers/drill_pth/features");
-        assert!(thru.contains("@1 .ipc_via_type_top\n@2 .ipc_via_type_bottom\n"));
-        assert!(thru.contains("&0 7\n"));
-        assert!(thru.contains("P 12 5 0 P 0 0 ;0=2,1=0,2=0\n"));
-        let buried = read("steps/pcb/layers/drill_pth_l2_l3/features");
-        assert!(!buried.contains("ipc_via_type"), "{buried}");
-        let laser = read("steps/pcb/layers/drill_pth_l1_l2/features");
-        assert!(laser.contains("@2 .ipc_via_type_top\n") && laser.contains("&0 3\n"));
-        assert!(laser.contains(",2=0\n") && !laser.contains("bottom"));
+        // The (top, bottom) IPC-4761 types of the drill at `at`.
+        let types = |layer: &str, at: &str| {
+            let text = read(&format!("steps/pcb/layers/{layer}/features"));
+            let table = |c: char| -> std::collections::HashMap<&str, &str> {
+                (text.lines())
+                    .filter_map(|l| l.strip_prefix(c)?.split_once(' '))
+                    .collect()
+            };
+            let (names, texts) = (table('@'), table('&'));
+            let line = text.lines().find(|l| l.starts_with(at)).unwrap();
+            let mut out = ["", ""];
+            for (i, v) in (line.split_once(';').map_or("", |(_, a)| a).split(','))
+                .filter_map(|a| a.split_once('='))
+            {
+                match names[i] {
+                    ".ipc_via_type_top" => out[0] = texts[v],
+                    ".ipc_via_type_bottom" => out[1] = texts[v],
+                    _ => {}
+                }
+            }
+            out.map(str::to_string)
+        };
+        // V1 is filled, capped on F.Cu alone, and covered on the bottom.
+        assert_eq!(types("drill_pth", "P 12 5 "), ["7", "6"]);
+        // VIA_CAPPED H_BOT is capped at both ends.
+        assert_eq!(types("drill_pth_l3_l4", "P 15 5 "), ["7", "7"]);
+        assert_eq!(types("drill_pth_l1_l2", "P 7 5 "), ["3", ""]);
+        assert_eq!(types("drill_pth_l2_l3", "P 14 10 "), ["", ""]);
 
         let core_attrs = read("steps/pcb/layers/core_1/attrlist");
         assert!(core_attrs.contains(".layer_dielectric=1.2\n"));
