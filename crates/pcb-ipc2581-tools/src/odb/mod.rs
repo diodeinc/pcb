@@ -440,6 +440,7 @@ mod tests {
       <Layer name="FAB_DWG" layerFunction="DOCUMENT" side="TOP" polarity="POSITIVE"/>
       <Layer name="FILL" layerFunction="HOLEFILL" side="ALL" polarity="POSITIVE"><Span fromLayer="F.Cu" toLayer="B.Cu"/></Layer>
       <Layer name="PLUG_T" layerFunction="HOLEFILL" side="BOTH" polarity="POSITIVE"/>
+      <Layer name="CAP_F" layerFunction="COATINGCOND" side="TOP" polarity="POSITIVE"><Span fromLayer="F.Cu" toLayer="F.Cu"/></Layer>
       <Layer name="FILL_UVIA" layerFunction="HOLEFILL" side="ALL" polarity="POSITIVE"><Span fromLayer="F.Cu" toLayer="In1.Cu"/></Layer>
       <Layer name="COVER_B" layerFunction="COATINGNONCOND" side="BOTTOM" polarity="POSITIVE"/>
       <Stackup name="STACK" overallThickness="1.6" tolPlus="0.16" tolMinus="0.16" whereMeasured="METAL">
@@ -570,6 +571,10 @@ mod tests {
           <Set><Pad><Location x="7" y="5"/><StandardPrimitiveRef id="C05"/></Pad></Set>
           <Set><Pad><Location x="12" y="5"/><StandardPrimitiveRef id="C05"/></Pad></Set>
         </LayerFeature>
+        <LayerFeature layerRef="CAP_F">
+          <Set><Pad><Location x="12" y="5"/><StandardPrimitiveRef id="C05"/></Pad></Set>
+          <Set><Pad><Location x="15" y="5"/><StandardPrimitiveRef id="C05"/></Pad></Set>
+        </LayerFeature>
         <LayerFeature layerRef="FILL_UVIA">
           <Set><Pad><Location x="14" y="10"/><StandardPrimitiveRef id="C05"/></Pad></Set>
         </LayerFeature>
@@ -624,6 +629,7 @@ mod tests {
                 ("filling_F.Cu-B.Cu", LayerType::Document),
                 ("plugging_front", LayerType::Document),
                 ("plugging_back", LayerType::Document),
+                ("capping_F.Cu-F.Cu", LayerType::Document),
                 ("FAB_DWG", LayerType::Document),
             ]
         );
@@ -651,6 +657,8 @@ mod tests {
         assert_eq!(holes("filling_f.cu-b.cu"), ["P 12 5 0 P 0 0"]);
         assert_eq!(holes("plugging_front"), ["P 12 5 0 P 0 0", "P 7 5 1 P 0 0"]);
         assert_eq!(holes("plugging_back"), ["P 12 5 0 P 0 0"]);
+        // A cap on one copper layer caps the vias ending there, not H_BOT.
+        assert_eq!(holes("capping_f.cu-f.cu"), ["P 12 5 0 P 0 0"]);
         let thru = read("steps/pcb/layers/drill_pth/features");
         assert!(thru.contains("@1 .ipc_via_type_top\n@2 .ipc_via_type_bottom\n"));
         assert!(thru.contains("&0 7\n"));

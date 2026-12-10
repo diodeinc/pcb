@@ -675,7 +675,8 @@ fn drill_rows_across_steps(
                     attrs.push(Attr::set(".via_in_pad"));
                 }
                 // A mark protects the via under it only where the via is: a
-                // spanned mark the vias within its span, a sided one the vias
+                // mark on one copper layer the vias ending there, a spanned
+                // one the vias within its span, and a sided one the vias
                 // reaching its face, so stacked vias keep their own.
                 let (from, to) = span.layer_numbers(copper.len());
                 let key = hole_key(start);
@@ -687,6 +688,7 @@ fn drill_rows_across_steps(
                 for ((kind, marked, _, centers), document) in protection.iter().zip(&mut documents)
                 {
                     let reaches = match (*kind, *marked) {
+                        (_, Some((a, b))) if a == b => from == a || to == a,
                         (_, Some((a, b))) => a <= from && to <= b,
                         (Protection::Plug { top } | Protection::Cover { top }, None) => {
                             if top {
