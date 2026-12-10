@@ -468,6 +468,11 @@ mod tests {
           <Set><Pad padstackDefRef="NPTH_PS"><Location x="18" y="18"/><StandardPrimitiveRef id="C3"/></Pad></Set>
           <Set><Pad padstackDefRef="SLOT_PS"><Location x="3" y="12"/><StandardPrimitiveRef id="OV1"/></Pad></Set>
           <Set net="A_B"><Pad padstackDefRef="SLOT_PS"><Location x="3" y="15"/><StandardPrimitiveRef id="OV1"/></Pad></Set>
+          <Set net="N_VOID"><Pad><Location x="10" y="17"/><Contour><Polygon>
+            <PolyBegin x="0" y="0"/><PolyStepSegment x="0.5" y="0"/><PolyStepSegment x="0.5" y="0.5"/><PolyStepSegment x="0" y="0.5"/><PolyStepSegment x="0" y="0"/>
+          </Polygon><Cutout>
+            <PolyBegin x="0" y="0"/><PolyStepSegment x="0.5" y="0"/><PolyStepSegment x="0.5" y="0.5"/><PolyStepSegment x="0" y="0.5"/><PolyStepSegment x="0" y="0"/>
+          </Cutout></Contour></Pad></Set>
           <Set net="N_R"><Pad><Location x="8" y="13"/><Contour><Polygon>
             <PolyBegin x="0" y="0"/><PolyStepSegment x="0.5" y="0"/><PolyStepSegment x="0.5" y="2"/><PolyStepSegment x="0" y="2"/><PolyStepSegment x="0" y="0"/>
           </Polygon></Contour></Pad></Set>
@@ -728,6 +733,13 @@ mod tests {
                 line.unwrap(),
             )
         };
+        let void = nl
+            .lines()
+            .find_map(|l| l.strip_suffix(" N_VOID")?.strip_prefix('$'));
+        assert!(
+            !nl.lines().any(|l| l.split(' ').next() == void),
+            "a pad without copper: {nl}"
+        );
         let (rx, ry, r_line) = point_of("N_R");
         assert!(
             (rx - 8.25).hypot(ry - 14.0) > 0.1 && r_line.ends_with(" e s"),

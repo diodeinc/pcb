@@ -242,12 +242,13 @@ pub(super) fn step_connectivity(
         let holes = row
             .and_then(|r| npth_holes.get(&r))
             .map_or(&[][..], Vec::as_slice);
-        let at = probe_point(
-            &imported.feature_region(pad.occ, resolution)?,
-            pad.at,
-            holes,
-            |p| exposure(p, side) != Exposure::Covered,
-        );
+        let copper = imported.feature_region(pad.occ, resolution)?;
+        if copper.is_empty() {
+            continue;
+        }
+        let at = probe_point(&copper, pad.at, holes, |p| {
+            exposure(p, side) != Exposure::Covered
+        });
         raw_points.push((
             pad.net.clone(),
             NetPoint {
