@@ -102,7 +102,7 @@ pub fn build_odb_model(
         .map(|(((step, rows), ncs), profile)| {
             let (eda, netlist) = if step.is_board {
                 let (e, n) = nets::step_connectivity(
-                    imported, step.id, &copper, &layers, &rows, &ncs, resolution,
+                    imported, &step, &copper, &layers, &rows, &ncs, resolution,
                 )?;
                 (Some(e), Some(n))
             } else {
@@ -249,9 +249,11 @@ mod tests {
 
     fn parse_and_build(xml: &str, name: &str, options: &OdbExportOptions) -> Model {
         let resolution = Resolution::default();
-        let imported =
-            pcb_ir::import::ipc2581::import_design(&Ipc2581::parse(xml).unwrap(), resolution)
-                .unwrap();
+        let imported = pcb_ir::import::ipc2581::import_design(
+            &Ipc2581::parse(xml).unwrap(),
+            Resolution::default(),
+        )
+        .unwrap();
         build_odb_model(&imported, name, options, resolution).unwrap()
     }
 
@@ -346,6 +348,10 @@ mod tests {
       <EntryStandard id="C05"><Circle diameter="0.5"/></EntryStandard>
       <EntryStandard id="MSK1"><Circle diameter="1.1"/></EntryStandard>
       <EntryStandard id="C01"><Circle diameter="0.1"/></EntryStandard>
+      <EntryStandard id="C3"><Circle diameter="3.0"/></EntryStandard>
+      <EntryStandard id="OV1"><Oval width="1.2" height="0.6"/></EntryStandard>
+      <EntryStandard id="EL1"><Ellipse width="1.0" height="0.8"/></EntryStandard>
+      <EntryStandard id="SQ1"><RectCenter width="1.0" height="1.0"/></EntryStandard>
     </DictionaryStandard>
     <DictionaryLineDesc units="MILLIMETER">
       <EntryLineDesc id="L02"><LineDesc lineEnd="ROUND" lineWidth="0.2"/></EntryLineDesc>
@@ -406,6 +412,13 @@ mod tests {
           <PadstackHoleDef name="VH" diameter="0.1" platingStatus="VIA" plusTol="0.02" minusTol="0.02" x="0" y="0"/>
           <PadstackPadDef layerRef="F.Cu" padUse="REGULAR"><Location x="0" y="0"/><StandardPrimitiveRef id="C05"/></PadstackPadDef>
         </PadStackDef>
+        <PadStackDef name="SLOT_PS">
+          <PadstackPadDef layerRef="F.Cu" padUse="REGULAR"><Location x="0" y="0"/><StandardPrimitiveRef id="OV1"/></PadstackPadDef>
+        </PadStackDef>
+        <PadStackDef name="NPTH_PS">
+          <PadstackHoleDef name="NH" diameter="3.0" platingStatus="NONPLATED" plusTol="0" minusTol="0" x="0" y="0"/>
+          <PadstackPadDef layerRef="F.Cu" padUse="REGULAR"><Location x="0" y="0"/><StandardPrimitiveRef id="C3"/></PadstackPadDef>
+        </PadStackDef>
         <LayerFeature layerRef="F.Mask">
           <Set><Pad><Location x="5" y="5"/><StandardPrimitiveRef id="MSK1"/></Pad></Set>
         </LayerFeature>
@@ -421,6 +434,16 @@ mod tests {
           </Features></Set>
           <Set net="A_B" padUsage="TOEPRINT"><Pad><Location x="5" y="15"/><StandardPrimitiveRef id="C1"/></Pad></Set>
           <Set net="A_B" padUsage="TOEPRINT"><Pad><Location x="5.5" y="5.5"/><StandardPrimitiveRef id="C01"/></Pad></Set>
+          <Set><Pad padstackDefRef="NPTH_PS"><Location x="18" y="18"/><StandardPrimitiveRef id="C3"/></Pad></Set>
+          <Set><Pad padstackDefRef="SLOT_PS"><Location x="3" y="12"/><StandardPrimitiveRef id="OV1"/></Pad></Set>
+          <Set net="A_B"><Pad padstackDefRef="SLOT_PS"><Location x="3" y="15"/><StandardPrimitiveRef id="OV1"/></Pad></Set>
+          <Set net="N_EL"><Pad><Location x="12" y="15"/><StandardPrimitiveRef id="EL1"/></Pad></Set>
+          <Set net="N_SQ"><Pad><Location x="16" y="2"/><StandardPrimitiveRef id="SQ1"/></Pad></Set>
+          <Set net="N_BLIND"><Pad><Location x="16" y="15"/><StandardPrimitiveRef id="C1"/></Pad></Set>
+          <Set><Features><Line startX="1" startY="18" endX="3" endY="18"><LineDescRef id="L02"/></Line></Features></Set>
+          <Set net="A B" geometryUsage="TEARDROP"><Features><Polygon>
+            <PolyBegin x="11.5" y="4.9"/><PolyStepSegment x="11.8" y="4.9"/><PolyStepSegment x="11.8" y="5.1"/><PolyStepSegment x="11.5" y="5.1"/><PolyStepSegment x="11.5" y="4.9"/>
+          </Polygon></Features></Set>
           <Set>
             <GlobalFiducial><Location x="2" y="2"/><StandardPrimitiveRef id="C1"/></GlobalFiducial>
             <LocalFiducial><Location x="4" y="2"/><StandardPrimitiveRef id="C1"/></LocalFiducial>
@@ -443,12 +466,18 @@ mod tests {
         <LayerFeature layerRef="B.Cu">
           <Set net="A B"><Pad padstackDefRef="VIA_PS"><Location x="12" y="5"/><StandardPrimitiveRef id="C05"/></Pad></Set>
         </LayerFeature>
-        <LayerFeature layerRef="B.Mask"/>
+        <LayerFeature layerRef="B.Mask">
+          <Set><Pad><Location x="5" y="5"/><StandardPrimitiveRef id="MSK1"/></Pad></Set>
+        </LayerFeature>
         <LayerFeature layerRef="DRILL_THRU">
           <Set net="A B" padUsage="VIA"><Hole name="V1" type="CIRCLE" diameter="0.3" platingStatus="VIA" plusTol="0" minusTol="0" x="12" y="5"/></Set>
           <Set net="A_B"><Hole name="H_PF" type="CIRCLE" diameter="1.0" platingStatus="PLATED" plusTol="0.05" minusTol="0.05" x="10" y="10"/></Set>
           <Set><Hole name="H_CAST" type="CIRCLE" diameter="1.0" platingStatus="PLATED" plusTol="0.05" minusTol="0.05" x="0" y="10"/></Set>
           <Set><Hole name="M1" type="CIRCLE" diameter="3.0" platingStatus="NONPLATED" plusTol="0" minusTol="0" x="18" y="18"/></Set>
+          <Set><Hole name="M3" type="CIRCLE" diameter="1.0" platingStatus="NONPLATED" plusTol="0" minusTol="0" x="12" y="15"/></Set>
+          <Set><Hole name="M2" type="CIRCLE" diameter="1.0" platingStatus="NONPLATED" plusTol="0" minusTol="0" x="16" y="2"/></Set>
+          <Set geometry="SLOT_PS"><SlotCavity name="S2" platingStatus="NONPLATED" plusTol="0" minusTol="0"><Location x="3" y="12"/><Oval width="1.0" height="0.4"/></SlotCavity></Set>
+          <Set net="A_B" geometry="SLOT_PS"><SlotCavity name="S1" platingStatus="PLATED" plusTol="0" minusTol="0"><Location x="3" y="15"/><Oval width="1.0" height="0.4"/></SlotCavity></Set>
         </LayerFeature>
         <LayerFeature layerRef="DRILL_UVIA">
           <Set net="A B"><SpecRef id="SPEC_LASER"/><Hole name="H_LASER" type="CIRCLE" diameter="0.1" platingStatus="VIA" plusTol="0.02" minusTol="0.02" x="7" y="5"/></Set>
@@ -458,6 +487,7 @@ mod tests {
         </LayerFeature>
         <LayerFeature layerRef="DRILL_BOT">
           <Set><Hole name="H_BOT" type="CIRCLE" diameter="0.2" platingStatus="VIA" plusTol="0.05" minusTol="0.05" x="15" y="5"/></Set>
+          <Set><Hole name="M_BOT" type="CIRCLE" diameter="1.0" platingStatus="NONPLATED" plusTol="0" minusTol="0" x="16" y="15"/></Set>
         </LayerFeature>
         <LayerFeature layerRef="FAB_DWG">
           <Set><Features><Line startX="1" startY="1" endX="19" endY="1"><LineDescRef id="L02"/></Line></Features></Set>
@@ -505,6 +535,7 @@ mod tests {
                 ("drill_pth_l2_l3", LayerType::Drill),
                 ("drill_pth_l3_l4", LayerType::Drill),
                 ("drill_npth", LayerType::Drill),
+                ("drill_npth_l3_l4", LayerType::Drill),
                 ("FAB_DWG", LayerType::Document),
             ]
         );
@@ -555,7 +586,37 @@ mod tests {
                     .map(|(i, _)| i)
             })
             .unwrap();
-        assert!(fcu.contains(".smd\n"));
+        assert!(fcu.contains(".smd\n") && fcu.contains(".tear_drop\n"));
+        // A slot drawn for a hole-less padstack plates its pad; a washer pad
+        // rings a non-plated hole. Neither is SMD.
+        let smd_idx = fcu
+            .lines()
+            .find_map(|l| l.strip_suffix(" .smd")?.strip_prefix('@'));
+        let smd_idx = smd_idx.unwrap();
+        for at in ["P 3 15 ", "P 18 18 "] {
+            let line = fcu.lines().find(|l| l.starts_with(at)).unwrap();
+            let attrs = line.split_once(';').unwrap().1;
+            assert!(!attrs.split(',').any(|a| a == smd_idx), "{line}");
+        }
+        // Each slot of a shared hole-less padstack plates (or not) its own pad.
+        let imported = pcb_ir::import::ipc2581::import_design(
+            &Ipc2581::parse(xml).unwrap(),
+            Resolution::default(),
+        )
+        .unwrap();
+        let plating_at = |y: f64| {
+            let pads = imported.geometry.features.iter();
+            let mut pads = pads.filter(|f| f.kind == pcb_ir::dialects::ipc::FeatureKind::Padstack);
+            pads.find(|f| f.center == pcb_ir::geom::Point::new(3.0, y))
+                .unwrap()
+                .intent
+                .plating
+        };
+        assert_eq!(plating_at(15.0), pcb_ir::dialects::ipc::PlatingKind::Plated);
+        assert_eq!(
+            plating_at(12.0),
+            pcb_ir::dialects::ipc::PlatingKind::NonPlated
+        );
         for opt in 0..=3 {
             assert!(fcu.contains(&format!("{pad_usage_idx}={opt}")), "{fcu}");
         }
@@ -574,6 +635,21 @@ mod tests {
         let nl = read("steps/pcb/netlists/cadnet/netlist");
         let eda = read("steps/pcb/eda/data");
         assert!(nl.contains("A_B\n") && nl.contains("A_B_2\n"), "{nl}");
+        // Every F.Cu feature has a net, the unnetted line's being $NONE$.
+        let fcu_row = eda.lines().find(|l| l.starts_with("LYR ")).unwrap();
+        let fcu_row = fcu_row
+            .split(' ')
+            .skip(1)
+            .position(|n| n == "f.cu")
+            .unwrap();
+        let assigned: HashSet<&str> = (eda.lines())
+            .filter_map(|l| l.strip_prefix(&format!("FID C {fcu_row} ")))
+            .collect();
+        let fcu_count = fcu
+            .lines()
+            .filter(|l| ["P ", "L ", "A ", "S "].iter().any(|k| l.starts_with(k)))
+            .count();
+        assert_eq!(assigned.len(), fcu_count, "{eda}");
         assert!(
             eda.contains("NET A_B\n") && eda.contains("NET A_B_2\n"),
             "{eda}"
@@ -585,11 +661,19 @@ mod tests {
             "buried via must stay out of cadnet: {nl}"
         );
         assert_eq!(eda.lines().filter(|&l| l == "SNT VIA").count(), 4, "{eda}");
+        // The bottom opening under this top-only pad exposes no copper.
         assert!(nl.contains("0 5 5 T 1 1 e s\n"), "{nl}");
         // Inside the round opening's bounding box, outside the opening.
         assert!(nl.contains("0 5.5 5.5 T 0.1 0.1 e c\n"), "{nl}");
         assert!(nl.contains("0 8 10 I 1 1 e c ld="), "{nl}");
-        assert!(!nl.contains("18 18 "), "NPTH must stay out of cadnet: {nl}");
+        assert!(
+            !nl.contains("18 18 "),
+            "NPTH and its drilled-away pad stay out of cadnet: {nl}"
+        );
+        // A round drill leaves a square pad's corners, and a blind drill
+        // leaves the pads on layers it does not reach.
+        assert!(nl.contains(" 16 2 T ") && nl.contains(" 16 15 T "), "{nl}");
+        assert!(!nl.contains(" 12 15 "), "a drill covers the ellipse: {nl}");
 
         // A soldermask on both faces covers the bottom too.
         let both = xml.replace(
@@ -617,6 +701,24 @@ mod tests {
             .filter(|l| l.name == "F.Mask")
             .collect();
         assert_eq!(masks.len(), 1);
+
+        // A declared net tie makes one test net; the CAD nets stay apart.
+        let tied = xml.replace(
+            r#"<LayerFeature layerRef="In1.Cu">"#,
+            r#"<LayerFeature layerRef="F.Cu"><Set><NetShort>
+              <NetRef name="A B"/><NetRef name="A_B"/>
+              <Location x="5" y="5"/><LayerRef name="F.Cu"/>
+            </NetShort></Set></LayerFeature>
+        <LayerFeature layerRef="In1.Cu">"#,
+        );
+        let tied = parse_and_build(&tied, "tied", &OdbExportOptions::default());
+        let dir = tempfile::tempdir().unwrap();
+        tied.write(dir.path()).unwrap();
+        let read = |p: &str| std::fs::read_to_string(dir.path().join(p)).unwrap();
+        let nl = read("steps/pcb/netlists/cadnet/netlist");
+        assert!(nl.contains("A_B\n") && !nl.contains("A_B_2\n"), "{nl}");
+        let eda = read("steps/pcb/eda/data");
+        assert!(eda.contains("NET A_B\n") && eda.contains("NET A_B_2\n"));
     }
 
     #[test]

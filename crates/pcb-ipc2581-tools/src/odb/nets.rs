@@ -39,18 +39,23 @@ const MATCH_TOL_MM: f64 = 0.01;
 /// own lowered rows and NC holes.
 pub(super) fn step_connectivity(
     imported: &Design,
-    step_id: u32,
+    step: &super::PlannedStep<'_>,
     copper: &[Symbol],
     layers: &[Layer],
     rows: &[Lowered<String>],
     nc_objects: &[(nc::Object, bool)],
     resolution: Resolution,
 ) -> Result<(Eda, Netlist)> {
+    let step_id = step.id;
     let copper_rows = map_copper_rows(imported, copper, layers);
     let copper_sides = copper_layer_sides(imported, copper, &copper_rows);
     let top_mask = mask_openings(imported, step_id, false, resolution)?;
     let bot_mask = mask_openings(imported, step_id, true, resolution)?;
-    let exposure = |at: Point| match (top_mask.exposes(at), bot_mask.exposes(at)) {
+    // A face without the point's copper covers it, whatever its mask paints there.
+    let exposure = |at: Point, side: Side| match (
+        matches!(side, Side::Top | Side::Both) && top_mask.exposes(at),
+        matches!(side, Side::Bottom | Side::Both) && bot_mask.exposes(at),
+    ) {
         (true, true) => Exposure::Exposed,
         (true, false) => Exposure::CoveredBottom,
         (false, true) => Exposure::CoveredTop,
@@ -86,10 +91,12 @@ pub(super) fn step_connectivity(
                 if let Some(row) = row {
                     pad_index.insert(net.as_deref(), row, at, ());
                 }
+                let reach = pad_reach(imported, feature);
                 pads.push(PadEntry {
                     net,
                     at,
                     bbox,
+                    reach,
                     is_via,
                     is_plated,
                     is_fiducial: feature.is_fiducial(),
@@ -116,9 +123,19 @@ pub(super) fn step_connectivity(
     let mut comp_holes = PointIndex::<()>::default();
     let mut via_holes = PointIndex::<(i64, i64)>::default();
     let mut plated_hole_bboxes = Vec::<(Option<String>, (usize, usize), Point)>::new();
+    let mut npth_drills = PointIndex::<f64>::default();
 
     for (object, _) in nc_objects {
         if object.plating != nc::Plating::Plated {
+            if let nc::Geometry::Drill { at, diameter } = object.geometry {
+                let (from, to) =
+                    xnc_span_key(copper, &object.span).layer_numbers(copper.len().max(1));
+                for copper_idx in from.saturating_sub(1)..to.min(copper.len()) {
+                    if let Some(&row) = copper_rows.get(&copper_idx) {
+                        npth_drills.insert(None, row, at, diameter / 2.0);
+                    }
+                }
+            }
             continue;
         }
         let at = match object.geometry {
@@ -168,7 +185,7 @@ pub(super) fn step_connectivity(
                 size: None,
                 side,
                 epoint,
-                exposure: exposure(at),
+                exposure: exposure(at, side),
                 via: is_via,
                 fiducial: false,
                 testpoint: false,
@@ -200,23 +217,37 @@ pub(super) fn step_connectivity(
         } else if !pad.is_via
             && row.is_some_and(|r| comp_holes.find(pad.net.as_deref(), r, pad.at).is_some())
         {
-            // Copper land of a slotted PTH pad whose PadStackDef has no hole def.
+            // Copper land of a PTH whose PadStackDef has no hole def.
+            continue;
+        }
+        let w = (pad.bbox.max.x - pad.bbox.min.x).max(0.0);
+        let h = (pad.bbox.max.y - pad.bbox.min.y).max(0.0);
+        // A non-plated drill through the pad that reaches all its copper
+        // leaves nothing to probe.
+        if row
+            .and_then(|r| npth_drills.find(None, r, pad.at))
+            .is_some_and(|&r| r + MATCH_TOL_MM >= pad.reach)
+        {
             continue;
         }
         let Some(&side) = copper_sides.get(pad.copper_idx) else {
             continue;
         };
-        let w = (pad.bbox.max.x - pad.bbox.min.x).max(0.0);
-        let h = (pad.bbox.max.y - pad.bbox.min.y).max(0.0);
+        // Probe inside the copper: a custom pad's anchor can sit on its edge.
+        let at = if strictly_inside(pad.bbox, pad.at) {
+            pad.at
+        } else {
+            pad.bbox.center()
+        };
         raw_points.push((
             pad.net.clone(),
             NetPoint {
-                at: pad.at,
+                at,
                 drill_radius: None,
                 size: (w > 0.0 && h > 0.0).then_some((w, h)),
                 side,
                 epoint: EndPoint::End,
-                exposure: exposure(pad.at),
+                exposure: exposure(at, side),
                 via: pad.is_via,
                 fiducial: pad.is_fiducial,
                 testpoint: false,
@@ -228,7 +259,8 @@ pub(super) fn step_connectivity(
     // Shared canonical net name mapping across eda/data and cadnet/netlist.
     let net_map = build_net_name_map(layers, rows, &raw_points);
 
-    let netlist = assemble_netlist(&raw_points, &net_map);
+    let ties = tied_nets(imported, &step.def.net_shorts);
+    let netlist = assemble_netlist(&raw_points, &net_map, &ties);
     let eda = assemble_eda(layers, rows, &net_map, &via_holes, &pad_index);
 
     Ok((eda, netlist))
@@ -238,10 +270,48 @@ struct PadEntry {
     net: Option<String>,
     at: Point,
     bbox: BBox,
+    /// Distance from `at` to the pad's farthest copper.
+    reach: f64,
     is_via: bool,
     is_plated: bool,
     is_fiducial: bool,
     copper_idx: usize,
+}
+
+/// An upper bound on the distance from a pad's center to its copper.
+fn pad_reach(imported: &Design, feature: &pcb_ir::dialects::ipc::Feature) -> f64 {
+    let c = feature.center;
+    let b = feature.bbox;
+    let boxed = (b.min.x - c.x)
+        .abs()
+        .max((b.max.x - c.x).abs())
+        .hypot((b.min.y - c.y).abs().max((b.max.y - c.y).abs()));
+    let arena = &imported.geometry.arena;
+    let mut reach = 0.0f64;
+    for path in feature.paths.slice(&arena.paths) {
+        if !path.is_filled() {
+            return boxed;
+        }
+        for contour in arena.contours(path.contours) {
+            for cmd in arena.cmds(*contour) {
+                reach = reach.max(match cmd.op {
+                    PathOp::MoveTo | PathOp::LineTo => (cmd.p0 - c).length(),
+                    PathOp::ArcTo => (cmd.p1 - c).length() + (cmd.p0 - cmd.p1).length(),
+                    PathOp::EllipseTo => {
+                        // The axes' largest singular value is the ellipse's semimajor axis.
+                        let (u, v) = (cmd.p2, cmd.p3);
+                        let sum = u.x * u.x + u.y * u.y + v.x * v.x + v.y * v.y;
+                        let det = u.x * v.y - u.y * v.x;
+                        let major =
+                            ((sum + (sum * sum - 4.0 * det * det).max(0.0).sqrt()) / 2.0).sqrt();
+                        (cmd.p1 - c).length() + major
+                    }
+                    PathOp::Close => 0.0,
+                });
+            }
+        }
+    }
+    reach.min(boxed)
 }
 
 fn layer_id_of(imported: &Design, sym: ipc2581::Symbol) -> Option<LayerId> {
@@ -355,9 +425,41 @@ fn build_net_name_map(
     map
 }
 
+/// Each net a declared net tie joins to others, mapped to the tie group's
+/// first net by name: the copper joins them on purpose, so a bare-board
+/// tester must see one net.
+fn tied_nets(
+    imported: &Design,
+    shorts: &[(Symbol, ipc2581::types::NetShort)],
+) -> HashMap<String, String> {
+    let mut groups: Vec<BTreeSet<String>> = Vec::new();
+    for (_, short) in shorts {
+        let mut group: BTreeSet<String> = (short.nets.iter())
+            .map(|&net| imported.resolve(net).to_string())
+            .collect();
+        groups.retain(|other| {
+            let joins = !other.is_disjoint(&group);
+            if joins {
+                group.extend(other.iter().cloned());
+            }
+            !joins
+        });
+        groups.push(group);
+    }
+    let mut ties = HashMap::new();
+    for group in groups {
+        let first = group.first().cloned().unwrap_or_default();
+        for net in group {
+            ties.insert(net, first.clone());
+        }
+    }
+    ties
+}
+
 fn assemble_netlist(
     raw_points: &[(Option<String>, NetPoint)],
     net_map: &HashMap<String, String>,
+    ties: &HashMap<String, String>,
 ) -> Netlist {
     let mut unassigned = Vec::new();
     let mut by_net = BTreeMap::<String, Vec<NetPoint>>::new();
@@ -365,7 +467,8 @@ fn assemble_netlist(
         match net {
             None => unassigned.push(point.clone()),
             Some(raw) => {
-                let name = net_map[raw].clone();
+                let tied = ties.get(raw).filter(|net| net_map.contains_key(*net));
+                let name = net_map[tied.unwrap_or(raw)].clone();
                 by_net.entry(name).or_default().push(point.clone());
             }
         }
@@ -427,37 +530,40 @@ fn assemble_eda(
             }
         }
 
-        // Unassigned plated holes and copper pads belong to NET $NONE$.
+        // Every other plated hole and dark copper feature belongs to NET $NONE$.
         for (f_idx, &kind) in kinds.iter().enumerate() {
             if covered[f_idx] {
                 continue;
             }
             if is_hole_layer {
                 unassigned.record(true, row_idx, f_idx, kind, None, via_holes, pad_index);
-            } else {
-                let at = match kind {
-                    FeatureKind::Pad {
-                        at,
-                        polarity: Polarity::Dark,
-                    } => Some(at),
-                    FeatureKind::Surface {
-                        center,
-                        polarity: Polarity::Dark,
-                    } => Some(center),
-                    _ => None,
-                };
-                if let Some(at) = at {
-                    let fid = Fid {
-                        kind: FidKind::Copper,
-                        row: row_idx,
-                        feature: f_idx,
-                    };
-                    if let Some(&vkey) = via_holes.find(None, row_idx, at) {
-                        unassigned.vias.entry(vkey).or_default().push(fid);
-                    } else if pad_index.find(None, row_idx, at).is_some() {
-                        unassigned.traces.push(fid);
-                    }
+                continue;
+            }
+            let at = match kind {
+                FeatureKind::Pad {
+                    at,
+                    polarity: Polarity::Dark,
+                } => Some(at),
+                FeatureKind::Surface {
+                    center,
+                    polarity: Polarity::Dark,
+                } => Some(center),
+                FeatureKind::Line {
+                    polarity: Polarity::Dark,
                 }
+                | FeatureKind::Arc {
+                    polarity: Polarity::Dark,
+                } => None,
+                _ => continue,
+            };
+            let fid = Fid {
+                kind: FidKind::Copper,
+                row: row_idx,
+                feature: f_idx,
+            };
+            match at.and_then(|at| via_holes.find(None, row_idx, at)) {
+                Some(&vkey) => unassigned.vias.entry(vkey).or_default().push(fid),
+                None => unassigned.traces.push(fid),
             }
         }
     }
@@ -590,6 +696,10 @@ fn bbox_contains(b: BBox, p: Point) -> bool {
         && p.x <= b.max.x + 1e-4
         && p.y >= b.min.y - 1e-4
         && p.y <= b.max.y + 1e-4
+}
+
+fn strictly_inside(b: BBox, p: Point) -> bool {
+    p.x > b.min.x + 1e-4 && p.x < b.max.x - 1e-4 && p.y > b.min.y + 1e-4 && p.y < b.max.y - 1e-4
 }
 
 type CellBuckets<V> = HashMap<(usize, (i64, i64)), Vec<(Point, V)>>;

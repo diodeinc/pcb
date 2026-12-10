@@ -45,6 +45,9 @@ pub struct ObjectAttributes {
     pub net: Option<String>,
     pub component: Option<String>,
     pub pin: Option<String>,
+    /// IPC-2581 teardrop geometry. Gerber draws it as Conductor; ODB++
+    /// tags it `.tear_drop`.
+    pub teardrop: bool,
 }
 
 /// An artwork document annotated for Gerber export.
@@ -156,6 +159,7 @@ fn object_attributes(
         net: name(".N", 0),
         component: name(".C", 0).or_else(|| name(".P", 0)),
         pin: name(".P", 1),
+        teardrop: false,
     }
 }
 
@@ -1258,6 +1262,7 @@ mod tests {
                 net: net.map(str::to_string),
                 component: component.map(str::to_string),
                 pin: pin.map(str::to_string),
+                teardrop: false,
             })
             .into_iter()
             .map(|attribute| format!("{}={}", attribute.name, attribute.fields.join(",")))

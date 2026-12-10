@@ -1070,6 +1070,10 @@ fn object_attributes(
         } else {
             None
         },
+        teardrop: carries_netlist
+            && doc.feature_set(feature).is_some_and(|set| {
+                set.geometry_usage == Some(ipc2581::types::GeometryUsage::Teardrop)
+            }),
     }
 }
 
@@ -1130,6 +1134,7 @@ fn copper_aperture_function(
             return match feature.intent.plating {
                 PlatingKind::Plated => &["ComponentPad"],
                 PlatingKind::Via | PlatingKind::ViaCapped => &["ViaPad"],
+                PlatingKind::NonPlated => &["WasherPad"],
                 _ if matches!(side, IrSide::Top | IrSide::Bottom) => &["SMDPad", "CuDef"],
                 _ if !feature.pin_refs.is_empty() => &["ComponentPad"],
                 _ => &["OtherPad", "InnerLayerPad"],
