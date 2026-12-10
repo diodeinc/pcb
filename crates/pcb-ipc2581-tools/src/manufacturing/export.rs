@@ -96,6 +96,215 @@ pub fn build_manufacturing_package(
     Ok(ManufacturingPackage { files, warnings })
 }
 
+/// Bare-board build facts derived once from IPC-2581 for Gerber Job and ODB++
+/// exports. Anything the source does not state is `None`, never guessed.
+pub(crate) struct BoardBuild {
+    pub(crate) board_size: Option<(f64, f64)>,
+    pub(crate) copper_count: usize,
+    pub(crate) overall_thickness: Option<f64>,
+    pub(crate) where_measured: Option<ipc2581::types::WhereMeasured>,
+    pub(crate) thickness_tol_plus_mm: Option<f64>,
+    pub(crate) thickness_tol_minus_mm: Option<f64>,
+    /// Complete, ordered, unique stackup layers, when the design has one
+    /// unambiguous stackup.
+    pub(crate) stackup: Option<Vec<StackupMaterial>>,
+    /// Unambiguous surface finish shared by every coating layer in the stackup.
+    pub(crate) finish: Option<&'static str>,
+}
+
+pub(crate) struct StackupMaterial {
+    pub(crate) layer_ref: ipc2581::Symbol,
+    pub(crate) name: String,
+    pub(crate) function: ipc2581::types::LayerFunction,
+    pub(crate) side: Option<ipc2581::types::Side>,
+    pub(crate) material: Option<String>,
+    pub(crate) color: Option<String>,
+    pub(crate) thickness: Option<f64>,
+    pub(crate) copper_weight_oz: Option<f64>,
+    pub(crate) dielectric_constant: Option<f64>,
+    pub(crate) loss_tangent: Option<f64>,
+}
+
+pub(crate) fn board_build(imported: &Design, scope: ArtworkScope) -> BoardBuild {
+    use ipc2581::types::{FinishType, LayerFunction};
+
+    // Single-board dimensions for boards and repeated arrays; omit for panels
+    // containing distinct board steps. Unused boards are not a fallback.
+    let board_size = imported
+        .layout_occurrences(if scope == ArtworkScope::Board {
+            ArtworkScope::Board
+        } else {
+            ArtworkScope::ArrayFlattened
+        })
+        .ok()
+        .and_then(|occurrences| {
+            let boards = occurrences
+                .iter()
+                .map(|(step, _)| *step)
+                .filter(|step| {
+                    imported.geometry.layout.steps[*step as usize].kind == LayoutStepKind::Board
+                })
+                .collect::<std::collections::HashSet<_>>();
+            (boards.len() == 1).then(|| {
+                imported.geometry.layout.steps[*boards.iter().next().unwrap() as usize].bbox
+            })
+        })
+        .filter(|bounds| !bounds.is_empty())
+        .map(|bounds| (bounds.width(), bounds.height()));
+
+    let copper_count = imported
+        .layer_definitions
+        .iter()
+        .filter(|layer| crate::layers::is_copper(layer.layer_function))
+        .count();
+
+    let mut build = BoardBuild {
+        board_size,
+        copper_count,
+        overall_thickness: None,
+        where_measured: None,
+        thickness_tol_plus_mm: None,
+        thickness_tol_minus_mm: None,
+        stackup: None,
+        finish: None,
+    };
+
+    // Multiple stackups need region/substack associations that this importer
+    // does not expose. Do not arbitrarily choose one as the whole board.
+    let [stackup] = imported.stackups.as_slice() else {
+        return build;
+    };
+    build.overall_thickness = stackup.overall_thickness;
+    build.where_measured = stackup.where_measured;
+    let tol_mm = |tol: Option<f64>| {
+        let tol = tol?;
+        if stackup.tol_percent {
+            Some(stackup.overall_thickness? * tol / 100.0)
+        } else {
+            Some(tol)
+        }
+    };
+    build.thickness_tol_plus_mm = tol_mm(stackup.tol_plus);
+    build.thickness_tol_minus_mm = tol_mm(stackup.tol_minus);
+
+    let mut layers = stackup.layers.iter().collect::<Vec<_>>();
+    let numbers = layers
+        .iter()
+        .filter_map(|layer| layer.layer_number)
+        .collect::<std::collections::HashSet<_>>();
+    let ordered =
+        numbers.len() == layers.len() || layers.iter().all(|layer| layer.layer_number.is_none());
+    if numbers.len() == layers.len() {
+        layers.sort_by_key(|layer| layer.layer_number);
+    }
+    let unique = layers
+        .iter()
+        .map(|layer| layer.layer_ref)
+        .collect::<std::collections::HashSet<_>>()
+        .len()
+        == layers.len();
+    // Require coverage of known planar materials, not just resolution of
+    // the rows that happen to be present. Glue and hole-protection coating
+    // artwork are not necessarily layers in the bare-board stack.
+    let complete = imported.layer_definitions.iter().all(|definition| {
+        let function = definition.layer_function;
+        let planar = crate::layers::is_copper(function)
+            || function.is_dielectric()
+            || matches!(
+                function,
+                LayerFunction::Soldermask
+                    | LayerFunction::Silkscreen
+                    | LayerFunction::Legend
+                    | LayerFunction::Solderpaste
+                    | LayerFunction::Pastemask
+            );
+        !planar
+            || layers
+                .iter()
+                .any(|layer| layer.layer_ref == definition.name)
+    });
+    let mut finishes = std::collections::BTreeSet::new();
+    let mut unknown_finish = false;
+    let materials = layers
+        .iter()
+        .map(|layer| {
+            let definition = imported
+                .layer_definitions
+                .iter()
+                .find(|definition| definition.name == layer.layer_ref)?;
+            let function = definition.layer_function;
+            let spec = layer.spec_ref.and_then(|name| imported.specs.get(&name));
+            if matches!(
+                function,
+                LayerFunction::CoatingCond | LayerFunction::CoatingNonCond
+            ) {
+                if let Some(finish) = spec.and_then(|spec| spec.surface_finish.as_ref()) {
+                    // Preserve ambiguous IPC tokens rather than asserting, e.g.,
+                    // that solder type S is specifically lead-free HASL.
+                    finishes.insert(match finish.finish_type {
+                        FinishType::EnigN | FinishType::EnigG => "ENIG",
+                        FinishType::EnepigN | FinishType::EnepigG | FinishType::EnepigP => "ENEPIG",
+                        FinishType::IAg => "Immersion silver",
+                        FinishType::ISn => "Immersion tin",
+                        f => f.as_str(),
+                    });
+                } else {
+                    unknown_finish = true;
+                }
+            }
+            let material = layer
+                .material
+                .or_else(|| spec.and_then(|s| s.material))
+                .map(|name| imported.resolve(name).to_owned());
+            let color = spec.and_then(|s| {
+                // KiCad writes material colors as free-text IPC properties.
+                // Contradictory declarations must not become fabrication instructions.
+                let colors = s
+                    .color_rgb
+                    .and_then(|(r, g, b)| gerber_job_color(&format!("#{r:02X}{g:02X}{b:02X}")))
+                    .into_iter()
+                    .chain(
+                        s.color_term
+                            .and_then(|color| gerber_job_color(imported.resolve(color))),
+                    )
+                    .chain(s.properties.iter().filter_map(|property| {
+                        imported
+                            .resolve(*property)
+                            .strip_prefix("Color : ")
+                            .and_then(gerber_job_color)
+                    }))
+                    .collect::<std::collections::BTreeSet<_>>();
+                (colors.len() == 1).then(|| colors.into_iter().next().unwrap())
+            });
+            Some(StackupMaterial {
+                layer_ref: layer.layer_ref,
+                name: imported.resolve(layer.layer_ref).to_owned(),
+                function,
+                side: definition.side,
+                material,
+                color,
+                thickness: layer.thickness,
+                copper_weight_oz: spec.and_then(|s| s.copper_weight_oz),
+                dielectric_constant: layer
+                    .dielectric_constant
+                    .or_else(|| spec.and_then(|s| s.dielectric_constant)),
+                loss_tangent: layer
+                    .loss_tangent
+                    .or_else(|| spec.and_then(|s| s.loss_tangent)),
+            })
+        })
+        .collect::<Option<Vec<_>>>();
+    if let Some(materials) =
+        materials.filter(|layers| complete && ordered && unique && !layers.is_empty())
+    {
+        if !unknown_finish && finishes.len() == 1 && !finishes.contains("OTHER") {
+            build.finish = finishes.first().copied();
+        }
+        build.stackup = Some(materials);
+    }
+    build
+}
+
 /// Ucamco Gerber Job revision 2020.08, sections 2.4–2.7:
 /// https://www.ucamco.com/files/downloads/file_en/435/gerber-job-format-specification-revision-2020-08_en.pdf
 /// Missing characteristics are undefined, not defaults. In particular, IPC's
@@ -105,7 +314,7 @@ fn build_gerber_job(
     scope: ArtworkScope,
     files: &[ManufacturingFile],
 ) -> Result<ManufacturingFile> {
-    use ipc2581::types::{FinishType, LayerFunction, WhereMeasured};
+    use ipc2581::types::{LayerFunction, WhereMeasured};
     use serde_json::json;
 
     // Read the attributes we actually emitted, not a second filename/layer map.
@@ -133,39 +342,20 @@ fn build_gerber_job(
             entry
         })
         .collect::<Vec<_>>();
+    let build = board_build(imported, scope);
     let mut general = json!({});
-    // The job spec describes a single PCB, not its assembly panel. Keep the
-    // single-board dimensions for repeated arrays, but omit them for panels
-    // containing distinct board steps. Unused boards are not a fallback.
-    let board_bounds = imported
-        .layout_occurrences(if scope == ArtworkScope::Board {
-            ArtworkScope::Board
-        } else {
-            ArtworkScope::ArrayFlattened
-        })
-        .ok()
-        .and_then(|occurrences| {
-            let boards = occurrences
-                .iter()
-                .map(|(step, _)| *step)
-                .filter(|step| {
-                    imported.geometry.layout.steps[*step as usize].kind == LayoutStepKind::Board
-                })
-                .collect::<std::collections::HashSet<_>>();
-            (boards.len() == 1).then(|| {
-                imported.geometry.layout.steps[*boards.iter().next().unwrap() as usize].bbox
-            })
-        });
-    if let Some(bounds) = board_bounds.filter(|bounds| !bounds.is_empty()) {
-        general["Size"] = json!({ "X": bounds.width(), "Y": bounds.height() });
+    if let Some((x, y)) = build.board_size {
+        general["Size"] = json!({ "X": x, "Y": y });
     }
-    let copper_count = imported
-        .layer_definitions
-        .iter()
-        .filter(|layer| crate::layers::is_copper(layer.layer_function))
-        .count();
-    if copper_count > 0 {
-        general["LayerNumber"] = json!(copper_count);
+    if build.copper_count > 0 {
+        general["LayerNumber"] = json!(build.copper_count);
+    }
+    // Gerber BoardThickness includes copper but excludes mask. IPC can
+    // explicitly measure at mask or laminate instead; those are not equal.
+    if build.where_measured == Some(WhereMeasured::Metal)
+        && let Some(thickness) = build.overall_thickness
+    {
+        general["BoardThickness"] = json!(thickness);
     }
     let mut job = json!({
         "Header": {
@@ -177,63 +367,12 @@ fn build_gerber_job(
         "FilesAttributes": inventory,
     });
 
-    // Multiple stackups need region/substack associations that this importer
-    // does not expose. Do not arbitrarily choose one as the whole board.
-    if let [stackup] = imported.stackups.as_slice() {
-        // Gerber BoardThickness includes copper but excludes mask. IPC can
-        // explicitly measure at mask or laminate instead; those are not equal.
-        if stackup.where_measured == Some(WhereMeasured::Metal)
-            && let Some(thickness) = stackup.overall_thickness
-        {
-            general["BoardThickness"] = json!(thickness);
-        }
-        let mut layers = stackup.layers.iter().collect::<Vec<_>>();
-        let numbers = layers
-            .iter()
-            .filter_map(|layer| layer.layer_number)
-            .collect::<std::collections::HashSet<_>>();
-        let ordered = numbers.len() == layers.len()
-            || layers.iter().all(|layer| layer.layer_number.is_none());
-        if numbers.len() == layers.len() {
-            layers.sort_by_key(|layer| layer.layer_number);
-        }
-        let unique = layers
-            .iter()
-            .map(|layer| layer.layer_ref)
-            .collect::<std::collections::HashSet<_>>()
-            .len()
-            == layers.len();
-        // Require coverage of known planar materials, not just resolution of
-        // the rows that happen to be present. Glue and hole-protection coating
-        // artwork are not necessarily layers in the bare-board stack.
-        let complete = imported.layer_definitions.iter().all(|definition| {
-            let function = definition.layer_function;
-            let planar = crate::layers::is_copper(function)
-                || function.is_dielectric()
-                || matches!(
-                    function,
-                    LayerFunction::Soldermask
-                        | LayerFunction::Silkscreen
-                        | LayerFunction::Legend
-                        | LayerFunction::Solderpaste
-                        | LayerFunction::Pastemask
-                );
-            !planar
-                || layers
-                    .iter()
-                    .any(|layer| layer.layer_ref == definition.name)
-        });
-        let mut finishes = std::collections::BTreeSet::new();
-        let mut unknown_finish = false;
-        let materials = layers
+    // A partial material stack is forbidden by section 2.5.
+    if let Some(stackup) = &build.stackup {
+        let materials = stackup
             .iter()
             .map(|layer| {
-                let definition = imported
-                    .layer_definitions
-                    .iter()
-                    .find(|definition| definition.name == layer.layer_ref)?;
-                let function = definition.layer_function;
-                let kind = match function {
+                let kind = match layer.function {
                     f if crate::layers::is_copper(f) => "Copper",
                     LayerFunction::DielBase
                     | LayerFunction::DielCore
@@ -245,83 +384,28 @@ fn build_gerber_job(
                     LayerFunction::Silkscreen | LayerFunction::Legend => "Legend",
                     f => f.as_str(),
                 };
-                let spec = layer.spec_ref.and_then(|name| imported.specs.get(&name));
-                if matches!(
-                    function,
-                    LayerFunction::CoatingCond | LayerFunction::CoatingNonCond
-                ) {
-                    if let Some(finish) = spec.and_then(|spec| spec.surface_finish.as_ref()) {
-                        // Preserve ambiguous IPC tokens rather than asserting, e.g.,
-                        // that solder type S is specifically lead-free HASL.
-                        finishes.insert(match finish.finish_type {
-                            FinishType::EnigN | FinishType::EnigG => "ENIG",
-                            FinishType::EnepigN | FinishType::EnepigG | FinishType::EnepigP => {
-                                "ENEPIG"
-                            }
-                            FinishType::IAg => "Immersion silver",
-                            FinishType::ISn => "Immersion tin",
-                            f => f.as_str(),
-                        });
-                    } else {
-                        unknown_finish = true;
-                    }
+                let mut material = json!({"Type": kind, "Name": layer.name});
+                if let Some(name) = &layer.material {
+                    material["Material"] = json!(name);
                 }
-                let mut material = json!({"Type": kind, "Name": imported.resolve(layer.layer_ref)});
-                if let Some(name) = layer.material.or_else(|| spec.and_then(|s| s.material)) {
-                    material["Material"] = json!(imported.resolve(name));
-                }
-                if let Some(color) = spec.and_then(|s| {
-                    // KiCad writes material colors as free-text IPC properties.
-                    // Contradictory declarations must not become fabrication instructions.
-                    let colors = s
-                        .color_rgb
-                        .and_then(|(r, g, b)| gerber_job_color(&format!("#{r:02X}{g:02X}{b:02X}")))
-                        .into_iter()
-                        .chain(
-                            s.color_term
-                                .and_then(|color| gerber_job_color(imported.resolve(color))),
-                        )
-                        .chain(s.properties.iter().filter_map(|property| {
-                            imported
-                                .resolve(*property)
-                                .strip_prefix("Color : ")
-                                .and_then(gerber_job_color)
-                        }))
-                        .collect::<std::collections::BTreeSet<_>>();
-                    (colors.len() == 1).then(|| colors.into_iter().next().unwrap())
-                }) {
+                if let Some(color) = &layer.color {
                     material["Color"] = json!(color);
                 }
                 for (key, value) in [
                     ("Thickness", layer.thickness),
-                    (
-                        "DielectricConstant",
-                        layer
-                            .dielectric_constant
-                            .or_else(|| spec.and_then(|s| s.dielectric_constant)),
-                    ),
-                    (
-                        "LossTangent",
-                        layer
-                            .loss_tangent
-                            .or_else(|| spec.and_then(|s| s.loss_tangent)),
-                    ),
+                    ("DielectricConstant", layer.dielectric_constant),
+                    ("LossTangent", layer.loss_tangent),
                 ] {
                     if let Some(value) = value {
                         material[key] = json!(value);
                     }
                 }
-                Some(material)
+                material
             })
-            .collect::<Option<Vec<_>>>();
-        // A partial material stack is forbidden by section 2.5.
-        if let Some(materials) =
-            materials.filter(|layers| complete && ordered && unique && !layers.is_empty())
-        {
-            job["MaterialStackup"] = json!(materials);
-            if !unknown_finish && finishes.len() == 1 && !finishes.contains("OTHER") {
-                general["Finish"] = json!(finishes.first().unwrap());
-            }
+            .collect::<Vec<_>>();
+        job["MaterialStackup"] = json!(materials);
+        if let Some(finish) = build.finish {
+            general["Finish"] = json!(finish);
         }
     }
     job["GeneralSpecs"] = general;

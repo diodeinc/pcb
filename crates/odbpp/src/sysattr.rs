@@ -403,3 +403,25 @@ pub(crate) fn kind(name: &str) -> Option<Kind> {
         .ok()
         .map(|index| SYSTEM_ATTRIBUTES[index].1)
 }
+
+/// The legal option values of a system `Option` attribute, in 0-based index
+/// order, where the specification enumerates them.
+pub(crate) fn options(name: &str) -> Option<&'static [&'static str]> {
+    Some(match name {
+        ".board_mark" => &["bbm", "gpm"],
+        ".drill" => &["plated", "non_plated", "via"],
+        ".drill_layer_direction" => &["top2bottom", "bottom2top", "any"],
+        ".layer_side" => &["Top", "Bottom", "Inner", "None"],
+        ".pad_usage" => &[
+            "toeprint",
+            "via",
+            "g_fiducial",
+            "l_fiducial",
+            "tooling_hole",
+            "bond_finger",
+        ],
+        ".plated_type" => &["Standard", "Press_fit"],
+        ".via_type" => &["Drilled", "Laser", "Photo"],
+        _ => return None,
+    })
+}

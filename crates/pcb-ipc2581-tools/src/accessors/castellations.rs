@@ -121,6 +121,14 @@ impl EdgeHoles {
         Ok(Self { outlines, boards })
     }
 
+    /// Whether a plated hole at `at` in `step`'s local frame is cut by its outline.
+    pub(crate) fn cuts_in_step(&self, step: u32, at: Point, diameter: f64) -> bool {
+        self.outlines
+            .get(&step)
+            .and_then(|outline| outline.signed_distance(at))
+            .is_some_and(|distance| on_edge(distance.mm, diameter))
+    }
+
     /// Whether a plated hole at `at` in the view is cut by a board's edge.
     pub(crate) fn cuts(&self, at: Point, diameter: f64) -> bool {
         self.boards.iter().any(|(step, bounds, frame)| {

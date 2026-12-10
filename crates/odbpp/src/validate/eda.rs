@@ -263,8 +263,9 @@ fn read_eda(
 ) -> (Vec<usize>, Vec<Net>) {
     let units = cx.units(path, text);
     let mut attributes = AttributeTable::default();
-    let mut lyr: Vec<(String, Option<usize>)> = Vec::new();
+    let mut lyr: Vec<(String, bool, Option<usize>)> = Vec::new();
     let mut nets: Vec<Net> = Vec::new();
+    let mut net_names: HashSet<String> = HashSet::new();
     let mut packages: Vec<usize> = Vec::new();
     let mut owner = Owner::None;
     let mut awaiting_outline: Option<usize> = None;
@@ -328,12 +329,15 @@ fn read_eda(
             "LYR" => {
                 for name in &f[1..] {
                     let lower = name.to_ascii_lowercase();
-                    if !layers.iter().any(|l| l.name == lower) {
+                    let found = layers.iter().find(|l| l.name == lower);
+                    if found.is_none() {
                         let message = format!("LYR names `{name}`, which is not a matrix layer");
                         cx.error("eda-layer", path, Some(n), message);
                     }
+                    let is_hole_layer =
+                        found.is_some_and(|l| matches!(l.kind.as_str(), "DRILL" | "ROUT"));
                     let count = counts.get(&lower).copied();
-                    lyr.push((lower, count));
+                    lyr.push((lower, is_hole_layer, count));
                 }
             }
             "PRP" => property(cx, path, n, t),
@@ -345,6 +349,17 @@ fn read_eda(
                         "NET name may not contain spaces".into()
                     };
                     cx.error("record-fields", path, Some(n), message);
+                } else {
+                    let name = f[1];
+                    if !is_valid_net_name(name) {
+                        let message = format!(
+                            "NET name `{name}` must contain only printable ASCII without spaces or `;`"
+                        );
+                        cx.error("record-fields", path, Some(n), message);
+                    } else if name != "$NONE$" && !net_names.insert(name.to_string()) {
+                        let message = format!("NET `{name}` is declared more than once");
+                        cx.warn("eda-duplicate-net", path, Some(n), message);
+                    }
                 }
                 if let Some(id) = record.id {
                     cx.id(path, n, id);
@@ -390,17 +405,29 @@ fn read_eda(
                             }
                         }
                     }
-                    Some("VIA" | "TRC") => None,
+                    Some(kind @ ("VIA" | "TRC")) => {
+                        if f.len() != 2 {
+                            let message = format!(
+                                "SNT {kind} takes no extra parameters, has {}",
+                                f.len() - 2
+                            );
+                            cx.error("record-fields", path, Some(n), message);
+                        }
+                        None
+                    }
                     Some("PLN") => {
-                        let ok = matches!(f.get(2).copied(), Some("S" | "O"))
+                        let ok = f.len() == 5
+                            && matches!(f.get(2).copied(), Some("S" | "O"))
                             && matches!(f.get(3).copied(), Some("C" | "R" | "O" | "E"))
-                            && f.get(4).is_some_and(|v| text::number(v).is_some());
+                            && f.get(4)
+                                .and_then(|v| text::number(v))
+                                .is_some_and(|v| v >= 0.0);
                         if !ok {
                             cx.error(
                                 "record-fields",
                                 path,
                                 Some(n),
-                                "SNT PLN needs fill type S|O, cutout type C|R|O|E and a fill size"
+                                "SNT PLN needs fill type S|O, cutout type C|R|O|E and a non-negative fill size"
                                     .into(),
                             );
                         }
@@ -427,7 +454,7 @@ fn read_eda(
                         "FID record outside a subnet or feature group".into(),
                     );
                 }
-                if f.len() < 4 || !matches!(f[1], "C" | "L" | "H") {
+                if f.len() != 4 || !matches!(f[1], "C" | "L" | "H") {
                     cx.error(
                         "record-fields",
                         path,
@@ -442,7 +469,19 @@ fn read_eda(
                         let message = format!("layer index {} is not in the LYR record", f[2]);
                         cx.error("fid-ref", path, Some(n), message);
                     }
-                    (Some((layer, Some(count))), Some(feature)) if feature >= *count => {
+                    (Some((layer, is_hole_layer, _)), _) if f[1] == "H" && !*is_hole_layer => {
+                        let message = format!(
+                            "FID H references layer `{layer}`, which is not a DRILL or ROUT layer"
+                        );
+                        cx.error("fid-ref", path, Some(n), message);
+                    }
+                    (Some((layer, is_hole_layer, _)), _) if f[1] == "C" && *is_hole_layer => {
+                        let message = format!(
+                            "FID C references drill/rout layer `{layer}`; use FID H for holes"
+                        );
+                        cx.error("fid-ref", path, Some(n), message);
+                    }
+                    (Some((layer, _, Some(count))), Some(feature)) if feature >= *count => {
                         let message = format!(
                             "feature {feature} is past the {count} features of layer {layer}"
                         );
@@ -709,11 +748,17 @@ fn cross_check(
     }
 }
 
+fn is_valid_net_name(name: &str) -> bool {
+    !name.is_empty() && name.chars().all(|c| c.is_ascii_graphic() && c != ';')
+}
+
 fn check_netlist(cx: &mut Cx, path: &str, text: &str, step_layer_ids: &HashSet<u32>) {
     cx.units(path, text);
     let mut header_seen = false;
+    let mut points_seen = false;
     let mut nets = 0usize;
     let mut serials = HashSet::new();
+    let mut net_names = HashSet::new();
     let mut first_bad_point: Option<(usize, String)> = None;
     let mut bad_points = 0usize;
     for line in text::lines(text) {
@@ -745,15 +790,25 @@ fn check_netlist(cx: &mut Cx, path: &str, text: &str, step_layer_ids: &HashSet<u
             }
         }
         if let Some(serial) = f[0].strip_prefix('$') {
+            if points_seen {
+                cx.error(
+                    "netlist-order",
+                    path,
+                    Some(n),
+                    "net declarations `$<serial> <name>` must precede net points".into(),
+                );
+            }
             match text::index(serial) {
                 Some(idx) => {
-                    if idx != nets {
+                    if !serials.insert(idx) {
+                        let message = format!("net serial `{serial}` is declared more than once");
+                        cx.error("netlist-net-serial", path, Some(n), message);
+                    } else if idx != nets {
                         let message = format!(
                             "net serial `{serial}` should be {nets}; nets are numbered from 0"
                         );
                         cx.warn("netlist-net-serial", path, Some(n), message);
                     }
-                    serials.insert(idx);
                 }
                 None => {
                     let message = format!("net serial `{serial}` is not a non-negative integer");
@@ -767,10 +822,22 @@ fn check_netlist(cx: &mut Cx, path: &str, text: &str, step_layer_ids: &HashSet<u
                     Some(n),
                     "net names may not contain spaces".into(),
                 );
+            } else {
+                let name = f[1];
+                if !is_valid_net_name(name) {
+                    let message = format!(
+                        "net name `{name}` must contain only printable ASCII without spaces or `;`"
+                    );
+                    cx.error("netlist-net-name", path, Some(n), message);
+                } else if name != "$NONE$" && !net_names.insert(name.to_string()) {
+                    let message = format!("net name `{name}` is declared more than once");
+                    cx.warn("netlist-duplicate-net", path, Some(n), message);
+                }
             }
             nets += 1;
             continue;
         }
+        points_seen = true;
         if let Some(problem) = netlist_point(&f, &serials, step_layer_ids) {
             bad_points += 1;
             first_bad_point.get_or_insert((n, problem));
@@ -825,8 +892,14 @@ fn netlist_point(
             }
         },
     }
-    if f[1..4].iter().any(|v| text::number(v).is_none()) {
+    let Some(radius) = text::number(f[1]) else {
         return Some("radius, x and y must be numbers".into());
+    };
+    if text::number(f[2]).is_none() || text::number(f[3]).is_none() {
+        return Some("radius, x and y must be numbers".into());
+    }
+    if radius < 0.0 {
+        return Some(format!("radius `{}` must be non-negative", f[1]));
     }
     let side = f[4];
     let legacy_inner = side
@@ -836,9 +909,12 @@ fn netlist_point(
         return Some(format!("side must be T, D, B or I, not `{side}`"));
     }
     // Width and height follow only when both are numbers.
-    let at = if text::number(f[5]).is_some() {
-        if text::number(f[6]).is_none() {
+    let at = if let Some(w) = text::number(f[5]) {
+        let Some(h) = text::number(f[6]) else {
             return Some("height must follow width as a number".into());
+        };
+        if w < 0.0 || h < 0.0 {
+            return Some("width and height must be non-negative".into());
         }
         7
     } else {
@@ -850,18 +926,67 @@ fn netlist_point(
     ) {
         return Some("end point must be e|m and exposure e|c|p|s".into());
     }
-    // `ld=` is required on inner points and must resolve wherever it appears.
-    match f[at + 2..].iter().find_map(|tok| tok.strip_prefix("ld=")) {
-        None if side == "I" => {
-            Some("inner-layer net point (side I) must specify `ld=<layer_id>`".into())
+    let mut ld_seen = false;
+    let mut i = at + 2;
+    while i < f.len() {
+        let tok = f[i];
+        if tok == "staggered" {
+            if i + 3 >= f.len()
+                || text::number(f[i + 1]).is_none()
+                || text::number(f[i + 2]).is_none()
+                || text::number(f[i + 3]).is_none_or(|sr| sr < 0.0)
+            {
+                return Some(
+                    "`staggered` must be followed by three numbers <sx> <sy> <sr> (sr >= 0)".into(),
+                );
+            }
+            i += 4;
+            continue;
         }
-        None => None,
-        Some(ld) => match text::index(ld).and_then(|v| u32::try_from(v).ok()) {
-            // Side B falls back to the TOP and BOTTOM layers.
-            Some(uid) if side == "B" || step_layer_ids.contains(&uid) => None,
-            _ => Some(format!("`ld={ld}` is not a matrix or layer ID")),
-        },
+        if matches!(tok, "c" | "v" | "f" | "t" | "m" | "x" | "e") {
+            i += 1;
+            continue;
+        }
+        if let Some(by) = tok.strip_prefix("by=") {
+            if !matches!(by, "c" | "s" | "b" | "a" | "n") {
+                return Some(format!("`by={by}` must be c, s, b, a or n"));
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(val) = tok
+            .strip_prefix("arsize_top=")
+            .or_else(|| tok.strip_prefix("arsize_bot="))
+        {
+            if text::number(val).is_none_or(|v| v < 0.0) {
+                return Some(format!("`{tok}` must be a non-negative number"));
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(val) = tok.strip_prefix("is_shrink=") {
+            if !matches!(val, "y" | "n" | "yes" | "no") {
+                return Some(format!("`is_shrink={val}` must be y, n, yes or no"));
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(ld) = tok.strip_prefix("ld=") {
+            ld_seen = true;
+            match text::index(ld).and_then(|v| u32::try_from(v).ok()) {
+                // Side B falls back to the TOP and BOTTOM layers.
+                Some(uid) if side == "B" || step_layer_ids.contains(&uid) => {}
+                _ => return Some(format!("`ld={ld}` is not a matrix or layer ID")),
+            }
+            i += 1;
+            continue;
+        }
+        return Some(format!("unknown net point attribute `{tok}`"));
     }
+    if side == "I" && !ld_seen {
+        return Some("inner-layer net point (side I) must specify `ld=<layer_id>`".into());
+    }
+    None
 }
 
 fn finish_contour(

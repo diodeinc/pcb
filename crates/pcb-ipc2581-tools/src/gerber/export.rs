@@ -171,22 +171,71 @@ pub(crate) fn plan_artwork(
     let mut doc = imported
         .materialize_layer(plan.layer_id, view)
         .with_context(|| format!("failed to extract IPC-2581 layer '{layer_name}'"))?;
-    retain_gerber_features(&mut doc, spec.role);
-    pcb_ir::dialects::ipc::process::normalize_for_positive_artwork(&mut doc, resolution)
+    lower_ipc_doc_to_artwork(
+        imported,
+        standard_primitives,
+        &mut doc,
+        layer_name,
+        spec,
+        resolution,
+    )
+}
+
+/// One Step's own artwork on a planned layer, normalized to positive artwork
+/// in the Step's local frame (matching `hierarchical_artwork_from_ipc_layer`).
+pub(crate) fn step_plan_artwork(
+    imported: &Design,
+    standard_primitives: &StandardPrimitives<'_>,
+    plan: &ExportLayerPlan<'_>,
+    step_id: u32,
+    part: GerberPart,
+    resolution: Resolution,
+) -> Result<GerberArtwork> {
+    let source_layer = plan.layer;
+    let layer_name = imported.resolve(source_layer.name);
+    let spec = GerberArtworkSpec {
+        role: plan.role,
+        side: crate::layers::ir_side(source_layer.side),
+        meta: layer_attributes(plan.file_function.clone(), part, plan.role),
+        view: ArtworkScope::ArrayFlattened,
+    };
+    let mut local = imported
+        .materialize_step_layer(step_id, plan.layer_id)
+        .with_context(|| format!("failed to extract IPC-2581 layer '{layer_name}'"))?;
+    lower_ipc_doc_to_artwork(
+        imported,
+        standard_primitives,
+        &mut local,
+        layer_name,
+        spec,
+        resolution,
+    )
+}
+
+fn lower_ipc_doc_to_artwork(
+    imported: &Design,
+    standard_primitives: &StandardPrimitives<'_>,
+    doc: &mut pcb_ir::dialects::ipc::Document,
+    layer_name: &str,
+    spec: GerberArtworkSpec,
+    resolution: Resolution,
+) -> Result<GerberArtwork> {
+    retain_gerber_features(doc, spec.role);
+    pcb_ir::dialects::ipc::process::normalize_for_positive_artwork(doc, resolution)
         .with_context(|| format!("failed to normalize IPC-2581 layer '{layer_name}'"))?;
-    if let Err(error) = pcb_ir::dialects::ipc::validate_artwork_ready(&doc) {
+    if let Err(error) = pcb_ir::dialects::ipc::validate_artwork_ready(doc) {
         bail!("IPC-2581 layer '{layer_name}' is not artwork-ready: {error}");
     }
     Ok(artwork_from_ipc_layer(
         imported,
         standard_primitives,
-        &doc,
+        doc,
         spec,
     ))
 }
 
 pub(crate) struct ExportLayerPlan<'a> {
-    layer_id: LayerId,
+    pub(crate) layer_id: LayerId,
     pub(crate) layer: &'a Layer,
     pub(crate) role: GerberLayerRole,
     filename: String,

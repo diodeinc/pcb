@@ -169,14 +169,20 @@ enum Commands {
     },
     /// Export IPC-2581 fabrication layers as manufacturing files
     Gerber(GerberArgs),
-    /// Export the board as an ODB++ product model, refusing one that fails validation
+    /// Export the board or board array as an ODB++ product model, refusing one that fails validation
     Odb {
         /// IPC-2581 XML file to export from
         #[arg(value_hint = clap::ValueHint::FilePath)]
         file: PathBuf,
+        /// What to export: the canonical board, or the file's root step with its step-repeat hierarchy.
+        #[arg(long, default_value = "board-array")]
+        layout_target: LayoutTarget,
         /// Output directory, or a .tgz file
         #[arg(short, long, value_hint = clap::ValueHint::AnyPath)]
         output: PathBuf,
+        /// Include assembly/fabrication drawings, glue, courtyard, and document layers
+        #[arg(long)]
+        include_auxiliary_layers: bool,
     },
 }
 
@@ -888,17 +894,31 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
                 commands::dfm::CheckOutcome::Failed(error) => Err(error),
             },
         },
-        Commands::Odb { file, output } => {
+        Commands::Odb {
+            file,
+            layout_target,
+            output,
+            include_auxiliary_layers,
+        } => {
             let ipc =
                 pcb_ipc2581_tools::ipc2581::Ipc2581::parse(&utils::file::load_ipc_file(&file)?)?;
             let imported = pcb_ir::import::ipc2581::import_design(&ipc, resolution)?;
             let name = file
                 .file_stem()
                 .map_or("board".into(), |stem| stem.to_string_lossy());
-            let model = pcb_ipc2581_tools::odb::build_odb_model(&imported, &name, resolution)?;
+            let model = pcb_ipc2581_tools::odb::build_odb_model(
+                &imported,
+                &name,
+                &pcb_ipc2581_tools::odb::OdbExportOptions {
+                    scope: layout_target.artwork_scope(),
+                    include_auxiliary_layers,
+                },
+                resolution,
+            )?;
             let report = model.write(&output)?;
             println!(
-                "✓ IPC-2581 exported ODB++ with {} layer(s) and {} validator warning(s) to {}",
+                "✓ IPC-2581 exported ODB++ with {} step(s), {} layer(s) and {} validator warning(s) to {}",
+                model.steps.len(),
                 model.layers.len(),
                 report.warnings(),
                 output.display()

@@ -136,6 +136,15 @@ fn compliant_model_is_clean() {
         Some(("0 0.002 2 2 T e e", "0 0.002 2 2 B e e ld=99")),
     )]);
     assert!(both.is_empty(), "{both:#?}");
+    // Staggered drill point with full trailing flags and attributes.
+    let attrs = diagnostics(&[(
+        "steps/pcb/netlists/cadnet/netlist",
+        Some((
+            "0 0.002 2 2 T e e",
+            "0 0.15 2 2 B e e staggered 0 0 0 v f t by=c arsize_top=0.1 arsize_bot=0.1 is_shrink=n",
+        )),
+    )]);
+    assert!(attrs.is_empty(), "{attrs:#?}");
 }
 
 #[test]
@@ -668,6 +677,94 @@ fn each_violation_reports_its_rule() {
             )],
             (Error, "surface-hole-outside"),
         ),
+        (
+            "FID H targeting a non-drill copper layer",
+            &[("steps/pcb/eda/data", Some(("FID C 0 0", "FID H 0 0")))],
+            (Error, "fid-ref"),
+        ),
+        (
+            "FID C targeting a drill layer",
+            &[(
+                "steps/pcb/eda/data",
+                Some((
+                    "LYR top\n#@0 .critical_net\nNET n1;0\nSNT TOP T 0 0\nFID C 0 0",
+                    "LYR top drill\n#@0 .critical_net\nNET n1;0\nSNT TOP T 0 0\nFID C 1 0",
+                )),
+            )],
+            (Error, "fid-ref"),
+        ),
+        (
+            "SNT TRC with extra parameters",
+            &[(
+                "steps/pcb/eda/data",
+                Some(("FID C 0 1\n", "FID C 0 1\nSNT TRC extra\n")),
+            )],
+            (Error, "record-fields"),
+        ),
+        (
+            "SNT PLN with negative fill size",
+            &[(
+                "steps/pcb/eda/data",
+                Some(("FID C 0 1\n", "FID C 0 1\nSNT PLN S E -1\n")),
+            )],
+            (Error, "record-fields"),
+        ),
+        (
+            "duplicate NET name in eda/data",
+            &[(
+                "steps/pcb/eda/data",
+                Some(("FID C 0 1\n", "FID C 0 1\nNET n2\n")),
+            )],
+            (Warning, "eda-duplicate-net"),
+        ),
+        (
+            "netlist declaration after net points",
+            &[(
+                "steps/pcb/netlists/cadnet/netlist",
+                Some(("1 0.002 8 2 T e e\n", "1 0.002 8 2 T e e\n$2 n3\n")),
+            )],
+            (Error, "netlist-order"),
+        ),
+        (
+            "duplicate netlist serial",
+            &[(
+                "steps/pcb/netlists/cadnet/netlist",
+                Some(("$1 n2\n", "$1 n2\n$1 n3\n")),
+            )],
+            (Error, "netlist-net-serial"),
+        ),
+        (
+            "duplicate netlist net name",
+            &[(
+                "steps/pcb/netlists/cadnet/netlist",
+                Some(("$1 n2\n", "$1 n2\n$2 n2\n")),
+            )],
+            (Warning, "netlist-duplicate-net"),
+        ),
+        (
+            "negative netlist point radius",
+            &[(
+                "steps/pcb/netlists/cadnet/netlist",
+                Some(("0 0.002 2 2 T e e", "0 -0.1 2 2 T e e")),
+            )],
+            (Error, "netlist-point"),
+        ),
+        (
+            "unknown netlist point attribute",
+            &[(
+                "steps/pcb/netlists/cadnet/netlist",
+                Some(("0 0.002 2 2 T e e", "0 0.002 2 2 T e e bogus")),
+            )],
+            (Error, "netlist-point"),
+        ),
+        (
+            "malformed staggered parameters",
+            &[(
+                "steps/pcb/netlists/cadnet/netlist",
+                Some(("0 0.002 2 2 T e e", "0 0.002 2 2 T e e staggered 0 0 -1")),
+            )],
+            (Error, "netlist-point"),
+        ),
     ];
     for (name, edits, expected) in cases {
         let found = codes(edits);
@@ -875,4 +972,202 @@ fn extra_files_sysattr_zones_boms_and_cross_side_names() {
         .map(|d| (d.severity, d.code))
         .collect();
     assert_eq!(codes, vec![(Error, "component-duplicate-name")]);
+}
+
+#[test]
+fn validates_dielectric_name_option_attributes_and_metadata_xml() {
+    use Severity::*;
+    let with_extra = |extra: &[(&str, &str)]| {
+        let files = BASE
+            .iter()
+            .chain(extra.iter())
+            .map(|&(p, t)| (format!("job/{p}"), t.as_bytes().to_vec()));
+        let jobs = Job::from_files("fixture", files);
+        validate(&jobs[0])
+            .diagnostics
+            .into_iter()
+            .map(|d| (d.severity, d.code))
+            .collect::<Vec<_>>()
+    };
+
+    // Valid metadata.xml and known option attributes validate clean.
+    assert!(
+        with_extra(&[
+            (
+                "misc/metadata.xml",
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<metadata version=\"1.0\">\n</metadata>\n",
+            ),
+            (
+                "steps/pcb/layers/drill/attrlist",
+                "UNITS=MM\n.drill_layer_direction = bottom2top\n",
+            ),
+        ])
+        .is_empty()
+    );
+
+    // Malformed metadata.xml errors.
+    assert_eq!(
+        with_extra(&[("misc/metadata.xml", "<wrong/>\n")]),
+        vec![(Error, "metadata-syntax")]
+    );
+
+    // Invalid option string in attrlist errors.
+    assert_eq!(
+        with_extra(&[(
+            "steps/pcb/layers/drill/attrlist",
+            "UNITS=MM\n.drill_layer_direction = sideways\n",
+        )]),
+        vec![(Error, "attribute-value")]
+    );
+
+    // Out-of-range option index on a feature record errors.
+    let files: Vec<(String, Vec<u8>)> = BASE
+        .iter()
+        .map(|&(p, t)| {
+            let text = if p == "steps/pcb/layers/top/features" {
+                t.replacen(";0,1=0", ";0,1=99", 1)
+            } else {
+                t.to_string()
+            };
+            (format!("job/{p}"), text.into_bytes())
+        })
+        .collect();
+    let jobs = Job::from_files("fixture", files);
+    let codes: Vec<_> = validate(&jobs[0])
+        .diagnostics
+        .into_iter()
+        .map(|d| (d.severity, d.code))
+        .collect();
+    assert_eq!(codes, vec![(Error, "attribute-value")]);
+
+    // DIELECTRIC_NAME on a non-DIELECTRIC layer warns.
+    let files: Vec<(String, Vec<u8>)> = BASE
+        .iter()
+        .map(|&(p, t)| {
+            let text = if p == "matrix/matrix" {
+                t.replacen("TYPE=SIGNAL\n", "TYPE=SIGNAL\nDIELECTRIC_NAME=FR4\n", 1)
+            } else {
+                t.to_string()
+            };
+            (format!("job/{p}"), text.into_bytes())
+        })
+        .collect();
+    let jobs = Job::from_files("fixture", files);
+    let codes: Vec<_> = validate(&jobs[0])
+        .diagnostics
+        .into_iter()
+        .map(|d| (d.severity, d.code))
+        .collect();
+    assert_eq!(codes, vec![(Warning, "matrix-dielectric")]);
+}
+
+#[test]
+fn multi_step_repeat_hierarchy_and_cycles() {
+    use odbpp::write::{
+        Features, Layer, LayerType, Metadata, MetadataNode, Model, Repeat, Step, StepMetadata,
+    };
+    use pcb_ir::geom::{Point, Polarity};
+
+    let square = |w: f64, h: f64| {
+        vec![(
+            vec![
+                Point::new(0.0, 0.0),
+                Point::new(w, 0.0),
+                Point::new(w, h),
+                Point::new(0.0, h),
+            ],
+            false,
+        )]
+    };
+    let mut top = Features::default();
+    top.pad(Point::new(2.0, 3.0), "r1000", Polarity::Dark, &[]);
+
+    let model = Model {
+        name: "panel".into(),
+        layers: vec![Layer {
+            name: "F.Cu".into(),
+            kind: LayerType::Signal,
+            dielectric_name: None,
+            span: None,
+            attrs: Vec::new(),
+        }],
+        steps: vec![
+            Step {
+                name: "Board A".into(),
+                datum: Point::new(1.0, 2.0),
+                profile: square(10.0, 8.0),
+                features: vec![top],
+                ..Step::default()
+            },
+            Step {
+                name: "Board_A".into(),
+                profile: square(40.0, 20.0),
+                repeats: vec![Repeat {
+                    step: "Board A".into(),
+                    at: Point::new(5.0, 5.0),
+                    dx: 12.0,
+                    dy: 0.0,
+                    nx: 2,
+                    ny: 1,
+                    angle: 90.0,
+                    mirror: true,
+                }],
+                ..Step::default()
+            },
+        ],
+        attrs: Vec::new(),
+        metadata: Metadata {
+            steps: ["Board A", "Board_A"]
+                .map(|step| StepMetadata {
+                    step: step.into(),
+                    header: vec![MetadataNode {
+                        name: "board_thickness",
+                        display: "Board Thickness",
+                        value: "1.6".into(),
+                        units: Some("MM"),
+                    }],
+                    ..StepMetadata::default()
+                })
+                .into(),
+            ..Metadata::default()
+        },
+        user_attrs: Vec::new(),
+        source: "test".into(),
+        date: "20260101.000000".into(),
+    };
+    let dir = std::env::temp_dir().join(format!("odbpp-multi-step-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let report = model.write(&dir).unwrap();
+    assert_eq!(report.errors(), 0);
+    assert_eq!(report.warnings(), 0);
+    // Steps that collide after legalizing stay distinct and STEP-REPEAT targets
+    // the exact legalized child step.
+    assert!(dir.join("steps/board_a/stephdr").is_file());
+    assert!(dir.join("steps/board_a_2/stephdr").is_file());
+    let child_hdr = std::fs::read_to_string(dir.join("steps/board_a/stephdr")).unwrap();
+    assert!(child_hdr.contains("X_DATUM=1\nY_DATUM=2\n"));
+    let metadata = std::fs::read_to_string(dir.join("misc/metadata.xml")).unwrap();
+    assert!(metadata.contains("<Step name=\"board_a\">"), "{metadata}");
+    assert!(metadata.contains("<Step name=\"board_a_2\">"), "{metadata}");
+    // A second export into the same directory would mix two models' files.
+    assert!(model.write(&dir).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // A two-step cycle is rejected by the validator.
+    let mut cycle = model.clone();
+    cycle.steps[0].repeats.push(Repeat {
+        step: "Board_A".into(),
+        at: Point::ZERO,
+        dx: 0.0,
+        dy: 0.0,
+        nx: 1,
+        ny: 1,
+        angle: 0.0,
+        mirror: false,
+    });
+    let dir2 = std::env::temp_dir().join(format!("odbpp-multi-cycle-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir2);
+    let err = cycle.write(&dir2).unwrap_err().to_string();
+    assert!(err.contains("step and repeat nesting is circular"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir2);
 }
