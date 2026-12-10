@@ -439,7 +439,8 @@ mod tests {
       <Layer name="DRILL_BOT" layerFunction="DRILL" side="ALL" polarity="POSITIVE"><Span fromLayer="In2.Cu" toLayer="B.Cu"/></Layer>
       <Layer name="FAB_DWG" layerFunction="DOCUMENT" side="TOP" polarity="POSITIVE"/>
       <Layer name="FILL" layerFunction="HOLEFILL" side="ALL" polarity="POSITIVE"><Span fromLayer="F.Cu" toLayer="B.Cu"/></Layer>
-      <Layer name="PLUG_T" layerFunction="HOLEFILL" side="TOP" polarity="POSITIVE"/>
+      <Layer name="PLUG_T" layerFunction="HOLEFILL" side="BOTH" polarity="POSITIVE"/>
+      <Layer name="FILL_UVIA" layerFunction="HOLEFILL" side="ALL" polarity="POSITIVE"><Span fromLayer="F.Cu" toLayer="In1.Cu"/></Layer>
       <Layer name="COVER_B" layerFunction="COATINGNONCOND" side="BOTTOM" polarity="POSITIVE"/>
       <Stackup name="STACK" overallThickness="1.6" tolPlus="0.16" tolMinus="0.16" whereMeasured="METAL">
         <StackupGroup name="MAIN" thickness="1.6" tolPlus="0.16" tolMinus="0.16">
@@ -538,7 +539,7 @@ mod tests {
           <Set><Pad><Location x="5" y="5"/><StandardPrimitiveRef id="MSK1"/></Pad></Set>
         </LayerFeature>
         <LayerFeature layerRef="DRILL_THRU">
-          <Set net="A B" padUsage="VIA"><Hole name="V1" type="CIRCLE" diameter="0.3" platingStatus="VIA" plusTol="0" minusTol="0" x="12" y="5"/></Set>
+          <Set net="A B" padUsage="VIA"><Hole name="V1" type="CIRCLE" diameter="0.3" platingStatus="VIA_CAPPED" plusTol="0" minusTol="0" x="12" y="5"/></Set>
           <Set net="A_B"><Hole name="H_PF" type="CIRCLE" diameter="1.0" platingStatus="PLATED" plusTol="0.05" minusTol="0.05" x="10" y="10"/></Set>
           <Set><Hole name="H_CAST" type="CIRCLE" diameter="1.0" platingStatus="PLATED" plusTol="0.05" minusTol="0.05" x="0" y="10"/></Set>
           <Set><Hole name="M1" type="CIRCLE" diameter="3.0" platingStatus="NONPLATED" plusTol="0" minusTol="0" x="18" y="18"/></Set>
@@ -567,6 +568,10 @@ mod tests {
         </LayerFeature>
         <LayerFeature layerRef="PLUG_T">
           <Set><Pad><Location x="7" y="5"/><StandardPrimitiveRef id="C05"/></Pad></Set>
+          <Set><Pad><Location x="12" y="5"/><StandardPrimitiveRef id="C05"/></Pad></Set>
+        </LayerFeature>
+        <LayerFeature layerRef="FILL_UVIA">
+          <Set><Pad><Location x="14" y="10"/><StandardPrimitiveRef id="C05"/></Pad></Set>
         </LayerFeature>
         <LayerFeature layerRef="COVER_B">
           <Set><Pad><Location x="12" y="5"/><StandardPrimitiveRef id="C05"/></Pad></Set>
@@ -618,6 +623,7 @@ mod tests {
                 ("drill_npth_l3_l4", LayerType::Drill),
                 ("filling_F.Cu-B.Cu", LayerType::Document),
                 ("plugging_front", LayerType::Document),
+                ("plugging_back", LayerType::Document),
                 ("FAB_DWG", LayerType::Document),
             ]
         );
@@ -632,7 +638,9 @@ mod tests {
         assert!(matrix.contains("ID="));
 
         // Filled and plugged vias get KiCad's documents of their holes and
-        // their IPC-4761 type per side; the bottom covering makes V1's 6.
+        // their IPC-4761 type per side; V1 is capped, so 7 on both. A mark
+        // protects only the vias that reach it: the L1-L2 fill over buried
+        // V_BUR and the back plug over L1-L2 H_LASER protect nothing.
         let holes = |layer: &str| {
             read(&format!("steps/pcb/layers/{layer}/features"))
                 .lines()
@@ -641,11 +649,14 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(holes("filling_f.cu-b.cu"), ["P 12 5 0 P 0 0"]);
-        assert_eq!(holes("plugging_front"), ["P 7 5 0 P 0 0"]);
+        assert_eq!(holes("plugging_front"), ["P 12 5 0 P 0 0", "P 7 5 1 P 0 0"]);
+        assert_eq!(holes("plugging_back"), ["P 12 5 0 P 0 0"]);
         let thru = read("steps/pcb/layers/drill_pth/features");
         assert!(thru.contains("@1 .ipc_via_type_top\n@2 .ipc_via_type_bottom\n"));
-        assert!(thru.contains("&0 5\n&1 6\n"));
-        assert!(thru.contains("P 12 5 0 P 0 0 ;0=2,1=0,2=1\n"));
+        assert!(thru.contains("&0 7\n"));
+        assert!(thru.contains("P 12 5 0 P 0 0 ;0=2,1=0,2=0\n"));
+        let buried = read("steps/pcb/layers/drill_pth_l2_l3/features");
+        assert!(!buried.contains("ipc_via_type"), "{buried}");
         let laser = read("steps/pcb/layers/drill_pth_l1_l2/features");
         assert!(laser.contains("@2 .ipc_via_type_top\n") && laser.contains("&0 3\n"));
         assert!(laser.contains(",2=0\n") && !laser.contains("bottom"));

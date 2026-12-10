@@ -66,9 +66,16 @@ fn backdrill_row(imported: &Design, copper: &[Symbol], bd: Backdrill, steps: usi
     (layer, vec![Lowered::default(); steps])
 }
 
-/// A hole fill or coating layer's protection, its document row if it gets
-/// one, and the hole centres it marks in each step.
-type ProtectionLayer = (Protection, Option<Layer>, Vec<HashSet<(i64, i64)>>);
+/// A hole fill or coating layer's protection, the copper it spans by number
+/// from 1 (`None` when it lies on a side), and its document row if it gets one.
+type Mark = (Protection, Option<(usize, usize)>, Option<Layer>);
+/// A [`Mark`] with the hole centres it marks in each step.
+type ProtectionLayer = (
+    Protection,
+    Option<(usize, usize)>,
+    Option<Layer>,
+    Vec<HashSet<(i64, i64)>>,
+);
 
 /// Plan every matrix row once for the model and lower each step onto it.
 #[allow(clippy::too_many_arguments)]
@@ -204,7 +211,7 @@ pub(super) fn lower_layers(
 
     // 3. Drill rows across all steps, by plating and copper span, then the
     // documents of the vias filled, capped or plugged, as KiCad orders them.
-    let protection = hole_protection(imported, steps)?;
+    let protection = hole_protection(imported, copper, steps)?;
     let (drills, step_ncs, summary) =
         drill_rows_across_steps(imported, copper, steps, scope, protection)?;
     for (idx, (layer, per_step)) in drills.into_iter().enumerate() {
@@ -444,10 +451,12 @@ impl PressFitPins {
     }
 }
 
-/// What a hole's `SpecRef`s say of how it is drilled.
+/// What a hole's `SpecRef`s and plating say of how it is drilled.
 #[derive(Debug, Clone, Default)]
 pub(super) struct HoleSpecs {
     pub laser: bool,
+    /// Plated `VIA_CAPPED`: capped when also filled.
+    pub capped: bool,
     /// One per side at most, each from a `Spec` of its own.
     pub backdrills: Vec<Backdrill>,
 }
@@ -577,7 +586,10 @@ fn nc_with_specs_for_step(
                     .iter()
                     .chain(set_refs)
                     .chain(f.spec_refs.slice(&doc.spec_refs));
-                HoleSpecs::of(imported, copper, refs)
+                HoleSpecs {
+                    capped: f.intent.plating == PlatingKind::ViaCapped,
+                    ..HoleSpecs::of(imported, copper, refs)
+                }
             });
         for object in nc.objects {
             let specs = feature_specs
@@ -607,7 +619,7 @@ fn drill_rows_across_steps(
     let mut backdrills = BTreeMap::<(usize, usize, usize), (Layer, Vec<Lowered<String>>)>::new();
     let mut documents: Vec<_> = protection
         .iter()
-        .map(|(_, row, _)| {
+        .map(|(_, _, row, _)| {
             row.clone()
                 .map(|row| (row, vec![Lowered::default(); steps.len()]))
         })
@@ -619,7 +631,7 @@ fn drill_rows_across_steps(
         let in_pads = vias_in_pads(imported, copper, step.id, &nc_objects)?;
         let pressfit = PressFitPins::for_step(imported, step.id);
 
-        for (object, specs) in &nc_objects {
+        for (index, (object, specs)) in nc_objects.iter().enumerate() {
             let drill = match (object.plating, object.function) {
                 (nc::Plating::NonPlated, _) => Drill::NonPlated,
                 (nc::Plating::Plated, nc::Function::Via) => Drill::Via,
@@ -657,14 +669,35 @@ fn drill_rows_across_steps(
             if castellated {
                 attrs.push(Attr::set("castellated"));
             }
+            let span = xnc_span_key(copper, &object.span);
             if drill == Drill::Via && !is_slot {
-                let key = hole_key(start);
-                if in_pads.contains(&key) {
+                if in_pads.contains(&index) {
                     attrs.push(Attr::set(".via_in_pad"));
                 }
-                let mut kinds = Vec::new();
-                for ((kind, _, centers), document) in protection.iter().zip(&mut documents) {
-                    if centers[step_idx].contains(&key) {
+                // A mark protects the via under it only where the via is: a
+                // spanned mark the vias within its span, a sided one the vias
+                // reaching its face, so stacked vias keep their own.
+                let (from, to) = span.layer_numbers(copper.len());
+                let key = hole_key(start);
+                let mut kinds: Vec<_> = specs
+                    .capped
+                    .then_some(Protection::Cap)
+                    .into_iter()
+                    .collect();
+                for ((kind, marked, _, centers), document) in protection.iter().zip(&mut documents)
+                {
+                    let reaches = match (*kind, *marked) {
+                        (_, Some((a, b))) => a <= from && to <= b,
+                        (Protection::Plug { top } | Protection::Cover { top }, None) => {
+                            if top {
+                                from == 1
+                            } else {
+                                to == copper.len()
+                            }
+                        }
+                        _ => true,
+                    };
+                    if reaches && centers[step_idx].contains(&key) {
                         kinds.push(*kind);
                         summary.step_plugs_vias[step_idx] |=
                             matches!(kind, Protection::Fill | Protection::Plug { .. });
@@ -707,7 +740,6 @@ fn drill_rows_across_steps(
                 }
             }
 
-            let span = xnc_span_key(copper, &object.span);
             let (_, per_step) = groups.entry((object.plating, span)).or_insert_with(|| {
                 let (from, to) = span.layer_numbers(copper.len());
                 let plating = match object.plating {
@@ -772,17 +804,26 @@ enum Protection {
 }
 
 impl Protection {
-    /// The protection a layer marks, and its document row if it gets one,
-    /// by its function and whether it spans copper or lies on one side.
-    /// Covering and tenting are both sided nonconductive coatings, which the
-    /// mask already images; a sided conductive coating is surface finish.
-    fn of(imported: &Design, layer: &ipc2581::types::ecad::Layer) -> Option<(Self, Option<Layer>)> {
-        let top = layer.side != Some(IpcSide::Bottom);
-        let span = layer.span.as_ref().and_then(|span| {
-            Some((
-                imported.resolve(span.from_layer?).to_string(),
-                imported.resolve(span.to_layer?).to_string(),
-            ))
+    /// The protection a layer marks, the copper it spans, and its document
+    /// row if it gets one, by its function and whether it spans copper or
+    /// lies on its sides, one entry per side. Covering and tenting are both
+    /// sided nonconductive coatings, which the mask already images; a sided
+    /// conductive coating is surface finish.
+    fn of(imported: &Design, copper: &[Symbol], layer: &ipc2581::types::ecad::Layer) -> Vec<Mark> {
+        let ends = layer
+            .span
+            .as_ref()
+            .and_then(|span| Some((span.from_layer?, span.to_layer?)));
+        let span = ends.map(|(from, to)| {
+            (
+                imported.resolve(from).to_string(),
+                imported.resolve(to).to_string(),
+            )
+        });
+        let numbers = ends.and_then(|(from, to)| {
+            let number = |l: Symbol| Some(copper.iter().position(|&c| c == l)? + 1);
+            let (a, b) = (number(from)?, number(to)?);
+            Some((a.min(b), a.max(b)))
         });
         let row = |name: String| Layer {
             name,
@@ -795,15 +836,24 @@ impl Protection {
             span.as_ref()
                 .map(|(from, to)| row(format!("{name}_{from}-{to}")))
         };
+        let (top, bottom) = faces(layer.side);
+        let sides = [(top, true), (bottom, false)]
+            .into_iter()
+            .filter(|(on, _)| *on);
         match (layer.layer_function, span.is_some()) {
-            (LayerFunction::HoleFill, true) => Some((Self::Fill, spanned("filling"))),
-            (LayerFunction::CoatingCond, true) => Some((Self::Cap, spanned("capping"))),
-            (LayerFunction::HoleFill, false) => {
-                let face = if top { "front" } else { "back" };
-                Some((Self::Plug { top }, Some(row(format!("plugging_{face}")))))
-            }
-            (LayerFunction::CoatingNonCond, false) => Some((Self::Cover { top }, None)),
-            _ => None,
+            (LayerFunction::HoleFill, true) => vec![(Self::Fill, numbers, spanned("filling"))],
+            (LayerFunction::CoatingCond, true) => vec![(Self::Cap, numbers, spanned("capping"))],
+            (LayerFunction::HoleFill, false) => sides
+                .map(|(_, top)| {
+                    let face = if top { "front" } else { "back" };
+                    let row = row(format!("plugging_{face}"));
+                    (Self::Plug { top }, None, Some(row))
+                })
+                .collect(),
+            (LayerFunction::CoatingNonCond, false) => sides
+                .map(|(_, top)| (Self::Cover { top }, None, None))
+                .collect(),
+            _ => Vec::new(),
         }
     }
 }
@@ -828,13 +878,18 @@ fn ipc_via_type(protection: &[Protection], top: bool) -> Option<&'static str> {
 }
 
 /// Every hole fill or coating layer that protects holes.
-fn hole_protection(imported: &Design, steps: &[PlannedStep<'_>]) -> Result<Vec<ProtectionLayer>> {
+fn hole_protection(
+    imported: &Design,
+    copper: &[Symbol],
+    steps: &[PlannedStep<'_>],
+) -> Result<Vec<ProtectionLayer>> {
     let mut out = Vec::new();
     for (index, layer) in imported.layer_definitions.iter().enumerate() {
-        let Some((kind, row)) = Protection::of(imported, layer) else {
+        let marks = Protection::of(imported, copper, layer);
+        if marks.is_empty() {
             continue;
-        };
-        let centers = steps
+        }
+        let centers: Vec<HashSet<_>> = steps
             .iter()
             .map(|step| {
                 let occurrences =
@@ -849,12 +904,14 @@ fn hole_protection(imported: &Design, steps: &[PlannedStep<'_>]) -> Result<Vec<P
                     .collect())
             })
             .collect::<Result<_>>()?;
-        out.push((kind, row, centers));
+        for (kind, span, row) in marks {
+            out.push((kind, span, row, centers.clone()));
+        }
     }
     Ok(out)
 }
 
-/// The via holes of one step whose drill touches a component pad's copper
+/// The indices of the via holes of one step whose drill touches a component pad's copper
 /// on an outer layer they reach, as KiCad finds via-in-pad: neither a pour
 /// nor the land of a non-plated hole counts.
 fn vias_in_pads(
@@ -862,7 +919,7 @@ fn vias_in_pads(
     copper: &[Symbol],
     step_id: u32,
     nc_objects: &[(nc::Object, HoleSpecs)],
-) -> Result<HashSet<(i64, i64)>> {
+) -> Result<HashSet<usize>> {
     // IPC-2581 places features to the nanometre and KiCad's test is exact,
     // so a drill within the default imaging's error of a pad's edge is
     // decided again on its copper imaged to a nanometre: a drill touching a
@@ -924,7 +981,7 @@ fn vias_in_pads(
             };
             Ok(distance(region, at))
         };
-        for (object, _) in nc_objects {
+        for (i, (object, _)) in nc_objects.iter().enumerate() {
             let nc::Geometry::Drill { at, diameter } = object.geometry else {
                 continue;
             };
@@ -942,7 +999,7 @@ fn vias_in_pads(
                     distance_to(true, pad, at)? < r - EXACT_MM
                 };
                 if touches {
-                    found.insert(hole_key(at));
+                    found.insert(i);
                     break;
                 }
             }
