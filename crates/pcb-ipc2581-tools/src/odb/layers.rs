@@ -295,8 +295,8 @@ fn tag(meta: &ObjectAttributes) -> Tag<String> {
                     attrs.push(Attr::set(".soldermask_define_no_edits"));
                 }
             }
-            ["ComponentPad"] => attrs.push(Attr::option(".pad_usage", 0)), // toeprint
-            ["ViaPad"] => attrs.push(Attr::option(".pad_usage", 1)),       // via
+            ["ComponentPad" | "WasherPad"] => attrs.push(Attr::option(".pad_usage", 0)), // toeprint
+            ["ViaPad"] => attrs.push(Attr::option(".pad_usage", 1)),                     // via
             ["FiducialPad", "Global" | "Panel"] => attrs.push(Attr::option(".pad_usage", 2)),
             ["FiducialPad", "Local"] => attrs.push(Attr::option(".pad_usage", 3)),
             ["OtherPad", "BadBoardMark"] => attrs.push(Attr::option(".board_mark", 0)),
@@ -304,6 +304,9 @@ fn tag(meta: &ObjectAttributes) -> Tag<String> {
             ["Other", "Vcut" | "Score"] => attrs.push(Attr::set(".vcut")),
             _ => {}
         }
+    }
+    if meta.teardrop {
+        attrs.push(Attr::set(".tear_drop"));
     }
     Tag {
         attrs,

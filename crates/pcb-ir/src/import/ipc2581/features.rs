@@ -15,6 +15,7 @@ pub(super) struct ExtractContext<'a> {
     /// Physical layer order for slot spans; `None` when the stackup gives
     /// none, so a spanned slot reaches only the layers its span names.
     pub(super) slot_layer_order: Option<Vec<Symbol>>,
+    drilled_padstacks: HashMap<Symbol, PlatingKind>,
 }
 
 impl<'a> ExtractContext<'a> {
@@ -52,6 +53,7 @@ impl<'a> ExtractContext<'a> {
                 .map(|entry| (entry.id, &entry.primitive))
                 .collect(),
             slot_layer_order: None,
+            drilled_padstacks: HashMap::new(),
         }
     }
 
@@ -75,6 +77,42 @@ impl<'a> ExtractContext<'a> {
             .iter()
             .map(|padstack| (padstack.name, padstack))
             .collect();
+        // KiCad gives a slotted pad's padstack no hole def; the drill layer's
+        // set names the padstack its slot belongs to.
+        self.drilled_padstacks.clear();
+        for layer_feature in &step.layer_features {
+            for set in &layer_feature.sets {
+                let Some(padstack) = set.geometry else {
+                    continue;
+                };
+                for feature in set.features.slice(&layer_feature.features) {
+                    let status = match feature {
+                        SetFeature::Hole(hole) => hole.plating_status,
+                        SetFeature::Slot(slot) => slot.plating_status,
+                        _ => continue,
+                    };
+                    self.drilled_padstacks
+                        .entry(padstack)
+                        .or_insert(plating_kind(status));
+                }
+            }
+        }
+    }
+
+    /// A padstack's plating: its hole def's, else that of a drill-layer
+    /// hole or slot drawn for it.
+    fn padstack_plating(&self, padstack: Option<&ipc2581::types::PadStackDef>) -> PlatingKind {
+        let Some(padstack) = padstack else {
+            return PlatingKind::None;
+        };
+        match &padstack.hole_def {
+            Some(hole) => plating_kind(hole.plating_status),
+            None => self
+                .drilled_padstacks
+                .get(&padstack.name)
+                .copied()
+                .unwrap_or(PlatingKind::None),
+        }
     }
 }
 
@@ -734,10 +772,7 @@ pub(super) fn extract_pad(
     apply_ipc_placement(&mut feature, placement);
     feature.padstack_ref = pad.padstack_def_ref;
     feature.primitive_ref = primitive_ref;
-    feature.intent.plating = padstack
-        .and_then(|padstack| padstack.hole_def.as_ref())
-        .map(|hole| plating_kind(hole.plating_status))
-        .unwrap_or(PlatingKind::None);
+    feature.intent.plating = context.padstack_plating(padstack);
     feature.clears_previous_in_set = void;
     push_pin_ref(doc, &mut feature, pad.pin_ref.as_ref());
 

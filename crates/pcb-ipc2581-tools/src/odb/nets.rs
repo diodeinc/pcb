@@ -51,7 +51,11 @@ pub(super) fn step_connectivity(
     let copper_sides = copper_layer_sides(imported, copper, &copper_rows);
     let top_mask = mask_openings(imported, step_id, false, resolution)?;
     let bot_mask = mask_openings(imported, step_id, true, resolution)?;
-    let exposure = |at: Point| match (top_mask.exposes(at), bot_mask.exposes(at)) {
+    // A face without the point's copper covers it, whatever its mask paints there.
+    let exposure = |at: Point, side: Side| match (
+        matches!(side, Side::Top | Side::Both) && top_mask.exposes(at),
+        matches!(side, Side::Bottom | Side::Both) && bot_mask.exposes(at),
+    ) {
         (true, true) => Exposure::Exposed,
         (true, false) => Exposure::CoveredBottom,
         (false, true) => Exposure::CoveredTop,
@@ -117,9 +121,13 @@ pub(super) fn step_connectivity(
     let mut comp_holes = PointIndex::<()>::default();
     let mut via_holes = PointIndex::<(i64, i64)>::default();
     let mut plated_hole_bboxes = Vec::<(Option<String>, (usize, usize), Point)>::new();
+    let mut npth_drills = PointIndex::<f64>::default();
 
     for (object, _) in nc_objects {
         if object.plating != nc::Plating::Plated {
+            if let nc::Geometry::Drill { at, diameter } = object.geometry {
+                npth_drills.insert(None, 0, at, diameter / 2.0);
+            }
             continue;
         }
         let at = match object.geometry {
@@ -169,7 +177,7 @@ pub(super) fn step_connectivity(
                 size: None,
                 side,
                 epoint,
-                exposure: exposure(at),
+                exposure: exposure(at, side),
                 via: is_via,
                 fiducial: false,
                 testpoint: false,
@@ -201,23 +209,36 @@ pub(super) fn step_connectivity(
         } else if !pad.is_via
             && row.is_some_and(|r| comp_holes.find(pad.net.as_deref(), r, pad.at).is_some())
         {
-            // Copper land of a slotted PTH pad whose PadStackDef has no hole def.
+            // Copper land of a PTH whose PadStackDef has no hole def.
+            continue;
+        }
+        let w = (pad.bbox.max.x - pad.bbox.min.x).max(0.0);
+        let h = (pad.bbox.max.y - pad.bbox.min.y).max(0.0);
+        // A non-plated drill as wide as the pad leaves no copper to probe.
+        if npth_drills
+            .find(None, 0, pad.at)
+            .is_some_and(|&r| 2.0 * r + MATCH_TOL_MM >= w.max(h))
+        {
             continue;
         }
         let Some(&side) = copper_sides.get(pad.copper_idx) else {
             continue;
         };
-        let w = (pad.bbox.max.x - pad.bbox.min.x).max(0.0);
-        let h = (pad.bbox.max.y - pad.bbox.min.y).max(0.0);
+        // Probe inside the copper: a custom pad's anchor can sit on its edge.
+        let at = if strictly_inside(pad.bbox, pad.at) {
+            pad.at
+        } else {
+            pad.bbox.center()
+        };
         raw_points.push((
             pad.net.clone(),
             NetPoint {
-                at: pad.at,
+                at,
                 drill_radius: None,
                 size: (w > 0.0 && h > 0.0).then_some((w, h)),
                 side,
                 epoint: EndPoint::End,
-                exposure: exposure(pad.at),
+                exposure: exposure(at, side),
                 via: pad.is_via,
                 fiducial: pad.is_fiducial,
                 testpoint: false,
@@ -462,37 +483,40 @@ fn assemble_eda(
             }
         }
 
-        // Unassigned plated holes and copper pads belong to NET $NONE$.
+        // Every other plated hole and dark copper feature belongs to NET $NONE$.
         for (f_idx, &kind) in kinds.iter().enumerate() {
             if covered[f_idx] {
                 continue;
             }
             if is_hole_layer {
                 unassigned.record(true, row_idx, f_idx, kind, None, via_holes, pad_index);
-            } else {
-                let at = match kind {
-                    FeatureKind::Pad {
-                        at,
-                        polarity: Polarity::Dark,
-                    } => Some(at),
-                    FeatureKind::Surface {
-                        center,
-                        polarity: Polarity::Dark,
-                    } => Some(center),
-                    _ => None,
-                };
-                if let Some(at) = at {
-                    let fid = Fid {
-                        kind: FidKind::Copper,
-                        row: row_idx,
-                        feature: f_idx,
-                    };
-                    if let Some(&vkey) = via_holes.find(None, row_idx, at) {
-                        unassigned.vias.entry(vkey).or_default().push(fid);
-                    } else if pad_index.find(None, row_idx, at).is_some() {
-                        unassigned.traces.push(fid);
-                    }
+                continue;
+            }
+            let at = match kind {
+                FeatureKind::Pad {
+                    at,
+                    polarity: Polarity::Dark,
+                } => Some(at),
+                FeatureKind::Surface {
+                    center,
+                    polarity: Polarity::Dark,
+                } => Some(center),
+                FeatureKind::Line {
+                    polarity: Polarity::Dark,
                 }
+                | FeatureKind::Arc {
+                    polarity: Polarity::Dark,
+                } => None,
+                _ => continue,
+            };
+            let fid = Fid {
+                kind: FidKind::Copper,
+                row: row_idx,
+                feature: f_idx,
+            };
+            match at.and_then(|at| via_holes.find(None, row_idx, at)) {
+                Some(&vkey) => unassigned.vias.entry(vkey).or_default().push(fid),
+                None => unassigned.traces.push(fid),
             }
         }
     }
@@ -625,6 +649,10 @@ fn bbox_contains(b: BBox, p: Point) -> bool {
         && p.x <= b.max.x + 1e-4
         && p.y >= b.min.y - 1e-4
         && p.y <= b.max.y + 1e-4
+}
+
+fn strictly_inside(b: BBox, p: Point) -> bool {
+    p.x > b.min.x + 1e-4 && p.x < b.max.x - 1e-4 && p.y > b.min.y + 1e-4 && p.y < b.max.y - 1e-4
 }
 
 type CellBuckets<V> = HashMap<(usize, (i64, i64)), Vec<(Point, V)>>;
