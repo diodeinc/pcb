@@ -169,6 +169,15 @@ enum Commands {
     },
     /// Export IPC-2581 fabrication layers as manufacturing files
     Gerber(GerberArgs),
+    /// Export the board as an ODB++ product model, refusing one that fails validation
+    Odb {
+        /// IPC-2581 XML file to export from
+        #[arg(value_hint = clap::ValueHint::FilePath)]
+        file: PathBuf,
+        /// Output directory, or a .tgz file
+        #[arg(short, long, value_hint = clap::ValueHint::AnyPath)]
+        output: PathBuf,
+    },
 }
 
 #[derive(Args)]
@@ -879,6 +888,23 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
                 commands::dfm::CheckOutcome::Failed(error) => Err(error),
             },
         },
+        Commands::Odb { file, output } => {
+            let ipc =
+                pcb_ipc2581_tools::ipc2581::Ipc2581::parse(&utils::file::load_ipc_file(&file)?)?;
+            let imported = pcb_ir::import::ipc2581::import_design(&ipc, resolution)?;
+            let name = file
+                .file_stem()
+                .map_or("board".into(), |stem| stem.to_string_lossy());
+            let model = pcb_ipc2581_tools::odb::build_odb_model(&imported, &name, resolution)?;
+            let report = model.write(&output)?;
+            println!(
+                "✓ IPC-2581 exported ODB++ with {} layer(s) and {} validator warning(s) to {}",
+                model.layers.len(),
+                report.warnings(),
+                output.display()
+            );
+            Ok(())
+        }
         Commands::Warp { file, report } => {
             commands::warp::execute(&file, report.as_deref(), resolution)
         }
