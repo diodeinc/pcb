@@ -63,6 +63,17 @@ pub enum Drill {
     Via,
 }
 
+/// Secondary tool type (`TYPE2` in `tools`): `Standard` for all holes,
+/// `PressFit` for plated holes, `Laser` or `Photo` for vias.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DrillType2 {
+    #[default]
+    Standard,
+    PressFit,
+    Laser,
+    Photo,
+}
+
 /// A features file: its symbol and attribute tables and its records, in
 /// paint order. Each record method returns the record's index, by which the
 /// step's EDA data refers to it.
@@ -74,7 +85,7 @@ pub struct Features {
     records: String,
     count: usize,
     /// The drill tools of the holes written, in first use.
-    pub(super) tools: Vec<(Drill, String)>,
+    pub(super) tools: Vec<(Drill, DrillType2, String)>,
 }
 
 /// Names indexed in first use.
@@ -158,19 +169,41 @@ impl Features {
         drill: Drill,
         attrs: &[Attr],
     ) -> usize {
+        self.hole_typed(start, end, diameter, drill, DrillType2::Standard, attrs)
+    }
+
+    /// Like [`Self::hole`], with a secondary drill tool type (`TYPE2`) and
+    /// its matching `.plated_type` or `.via_type` feature attribute.
+    pub fn hole_typed(
+        &mut self,
+        start: Point,
+        end: Point,
+        diameter: f64,
+        drill: Drill,
+        type2: DrillType2,
+        attrs: &[Attr],
+    ) -> usize {
         let size = um(diameter);
         let symbol = format!("r{size}");
-        if !self.tools.contains(&(drill, size.clone())) {
-            self.tools.push((drill, size));
+        let tool = (drill, type2, size);
+        if !self.tools.contains(&tool) {
+            self.tools.push(tool);
         }
-        // The attribute's options run plated, non_plated, via.
-        let attrs: Vec<Attr> = std::iter::once(Attr::option(".drill", drill as usize))
-            .chain(attrs.iter().cloned())
-            .collect();
+        // `.drill` options: plated, non_plated, via.
+        // `.plated_type`: Standard, Press_fit. `.via_type`: Drilled, Laser, Photo.
+        let mut all = Vec::with_capacity(attrs.len() + 2);
+        all.push(Attr::option(".drill", drill as usize));
+        match type2 {
+            DrillType2::Standard => {}
+            DrillType2::PressFit => all.push(Attr::option(".plated_type", 1)),
+            DrillType2::Laser => all.push(Attr::option(".via_type", 1)),
+            DrillType2::Photo => all.push(Attr::option(".via_type", 2)),
+        }
+        all.extend_from_slice(attrs);
         if start == end {
-            self.pad(start, &symbol, Polarity::Dark, &attrs)
+            self.pad(start, &symbol, Polarity::Dark, &all)
         } else {
-            self.line(start, end, &symbol, Polarity::Dark, &attrs)
+            self.line(start, end, &symbol, Polarity::Dark, &all)
         }
     }
 

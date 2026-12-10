@@ -90,6 +90,17 @@ pub(crate) fn check(cx: &mut Cx) {
     if let Some(file) = cx.job.file("misc/attrlist") {
         attrlist(cx, file, "product model");
     }
+    if let Some(file) = cx.job.file("misc/metadata.xml") {
+        let text = cx.text(file);
+        if !text.contains("<metadata") || !text.contains("</metadata>") {
+            cx.error(
+                "metadata-syntax",
+                &file.path,
+                None,
+                "misc/metadata.xml must contain a <metadata> root element".into(),
+            );
+        }
+    }
     let Some((steps, layers, matrix_layer_ids)) = check_matrix(cx) else {
         return;
     };
@@ -414,6 +425,12 @@ fn check_matrix(cx: &mut Cx) -> Option<(Vec<String>, Vec<Layer>, HashSet<u32>)> 
                 );
                 cx.warn("matrix-dielectric", path, Some(diel.line), message);
             }
+        }
+        if let Some(diel_name) = field_entry(array, "DIELECTRIC_NAME")
+            && kind != "DIELECTRIC"
+        {
+            let message = format!("DIELECTRIC_NAME applies only to DIELECTRIC layers, not {kind}");
+            cx.warn("matrix-dielectric", path, Some(diel_name.line), message);
         }
         if let Some(form) = field_entry(array, "FORM")
             && !matches!(form.value.as_str(), "RIGID" | "FLEX")
@@ -890,7 +907,9 @@ fn attrlist(cx: &mut Cx, file: &crate::job::JobFile, entity: &str) {
                 .map_or(text::index(value), text::index)
                 .is_none(),
             Kind::Float => text::number(value).is_none(),
-            Kind::Text | Kind::Option => false,
+            Kind::Option => crate::sysattr::options(&field.key)
+                .is_some_and(|opts| !opts.iter().any(|o| o.eq_ignore_ascii_case(value))),
+            Kind::Text => false,
         };
         if bad {
             let message = format!(

@@ -545,9 +545,12 @@ impl AttributeTable {
                     Some(i) if self.strings.contains(&i) => None,
                     _ => Some(format!("value `{v}` refers to no `&` table entry")),
                 },
-                (Kind::Option, Some(v)) => text::index(v)
-                    .is_none()
-                    .then(|| format!("value `{v}` is not an option index")),
+                (Kind::Option, Some(v)) => match text::index(v) {
+                    None => Some(format!("value `{v}` is not an option index")),
+                    Some(i) => sysattr::options(name)
+                        .filter(|opts| i >= opts.len())
+                        .map(|opts| format!("option index {i} is outside 0..{}", opts.len())),
+                },
                 (Kind::Integer, Some(v)) => v
                     .strip_prefix(['-', '+'])
                     .map_or(text::index(v), text::index)
