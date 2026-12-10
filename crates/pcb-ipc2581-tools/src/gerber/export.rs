@@ -2190,19 +2190,37 @@ mod tests {
                 manufacturing_files(&ipc::Ipc2581::parse(variant).unwrap(), ArtworkScope::Board);
             assert!(files["NPTH.drl"].contains(slot), "{}", files["NPTH.drl"]);
         }
-        let inward = xml.replace(r#"clockwise="false""#, r#"clockwise="true""#);
-        let design = import_design(
-            &ipc::Ipc2581::parse(&inward).unwrap(),
-            Resolution::default(),
+        // Nor is one whose side climbs 0.1 mm wider in sub-micron steps.
+        let climb = |x: f64, from: f64, to: f64| {
+            (1..=200)
+                .map(|k| {
+                    let y = from + (to - from) * k as f64 / 200.0;
+                    format!(r#"<PolyStepSegment x="{x}" y="{y:.4}"/>"#)
+                })
+                .collect::<String>()
+        };
+        let shoulders = xml.replacen(
+            r#"<PolyStepSegment x="5" y="5.3"/>
+              </Polygon>"#,
+            &format!("{}{}</Polygon>", climb(7.0, 5.3, 5.4), climb(5.0, 5.4, 5.3)),
+            1,
         );
+        let inward = xml.replace(r#"clockwise="false""#, r#"clockwise="true""#);
         let options = ManufacturingExportOptions {
             view: ArtworkScope::Board,
             relief_debug_dir: None,
             include_auxiliary_layers: false,
         };
-        assert!(
-            build_manufacturing_package(&design.unwrap(), &options, Resolution::default()).is_err()
-        );
+        for refused in [&inward, &shoulders] {
+            let design = import_design(
+                &ipc::Ipc2581::parse(refused).unwrap(),
+                Resolution::default(),
+            );
+            assert!(
+                build_manufacturing_package(&design.unwrap(), &options, Resolution::default())
+                    .is_err()
+            );
+        }
     }
 
     #[cfg(feature = "cli")]

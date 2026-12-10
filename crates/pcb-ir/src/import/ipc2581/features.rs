@@ -1276,7 +1276,9 @@ fn stadium_axis(contour: &ContourBuf) -> Option<(Point, Point, f64)> {
                 };
                 caps.push((center, from.length(), cmd.p0 - current, crest));
             }
-            PathOp::LineTo if (current - cmd.p0).length() > TOL => {
+            // Only a repeated point is skipped: a run of tiny steps could
+            // carry a side away from its tangent.
+            PathOp::LineTo if (current - cmd.p0).length() > tol::EPSILON_MM => {
                 sides.push((current - cmd.p0).length())
             }
             PathOp::LineTo => {}
@@ -1286,7 +1288,7 @@ fn stadium_axis(contour: &ContourBuf) -> Option<(Point, Point, f64)> {
         current = cmd.p0;
     }
     // An outline may close implicitly with its last side.
-    if (current - start).length() > TOL {
+    if (current - start).length() > tol::EPSILON_MM {
         sides.push((current - start).length());
     }
     let [(a, ra, chord_a, crest_a), (b, rb, chord_b, crest_b)] = caps[..] else {
