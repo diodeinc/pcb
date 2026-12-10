@@ -297,7 +297,15 @@ fn pad_reach(imported: &Design, feature: &pcb_ir::dialects::ipc::Feature) -> f64
                 reach = reach.max(match cmd.op {
                     PathOp::MoveTo | PathOp::LineTo => (cmd.p0 - c).length(),
                     PathOp::ArcTo => (cmd.p1 - c).length() + (cmd.p0 - cmd.p1).length(),
-                    PathOp::EllipseTo => return boxed,
+                    PathOp::EllipseTo => {
+                        // The axes' largest singular value is the ellipse's semimajor axis.
+                        let (u, v) = (cmd.p2, cmd.p3);
+                        let sum = u.x * u.x + u.y * u.y + v.x * v.x + v.y * v.y;
+                        let det = u.x * v.y - u.y * v.x;
+                        let major =
+                            ((sum + (sum * sum - 4.0 * det * det).max(0.0).sqrt()) / 2.0).sqrt();
+                        (cmd.p1 - c).length() + major
+                    }
                     PathOp::Close => 0.0,
                 });
             }

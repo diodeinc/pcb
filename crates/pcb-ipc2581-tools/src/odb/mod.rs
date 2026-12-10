@@ -350,6 +350,7 @@ mod tests {
       <EntryStandard id="C01"><Circle diameter="0.1"/></EntryStandard>
       <EntryStandard id="C3"><Circle diameter="3.0"/></EntryStandard>
       <EntryStandard id="OV1"><Oval width="1.2" height="0.6"/></EntryStandard>
+      <EntryStandard id="EL1"><Ellipse width="1.0" height="0.8"/></EntryStandard>
       <EntryStandard id="SQ1"><RectCenter width="1.0" height="1.0"/></EntryStandard>
     </DictionaryStandard>
     <DictionaryLineDesc units="MILLIMETER">
@@ -436,6 +437,7 @@ mod tests {
           <Set><Pad padstackDefRef="NPTH_PS"><Location x="18" y="18"/><StandardPrimitiveRef id="C3"/></Pad></Set>
           <Set><Pad padstackDefRef="SLOT_PS"><Location x="3" y="12"/><StandardPrimitiveRef id="OV1"/></Pad></Set>
           <Set net="A_B"><Pad padstackDefRef="SLOT_PS"><Location x="3" y="15"/><StandardPrimitiveRef id="OV1"/></Pad></Set>
+          <Set net="N_EL"><Pad><Location x="12" y="15"/><StandardPrimitiveRef id="EL1"/></Pad></Set>
           <Set net="N_SQ"><Pad><Location x="16" y="2"/><StandardPrimitiveRef id="SQ1"/></Pad></Set>
           <Set net="N_BLIND"><Pad><Location x="16" y="15"/><StandardPrimitiveRef id="C1"/></Pad></Set>
           <Set><Features><Line startX="1" startY="18" endX="3" endY="18"><LineDescRef id="L02"/></Line></Features></Set>
@@ -472,6 +474,7 @@ mod tests {
           <Set net="A_B"><Hole name="H_PF" type="CIRCLE" diameter="1.0" platingStatus="PLATED" plusTol="0.05" minusTol="0.05" x="10" y="10"/></Set>
           <Set><Hole name="H_CAST" type="CIRCLE" diameter="1.0" platingStatus="PLATED" plusTol="0.05" minusTol="0.05" x="0" y="10"/></Set>
           <Set><Hole name="M1" type="CIRCLE" diameter="3.0" platingStatus="NONPLATED" plusTol="0" minusTol="0" x="18" y="18"/></Set>
+          <Set><Hole name="M3" type="CIRCLE" diameter="1.0" platingStatus="NONPLATED" plusTol="0" minusTol="0" x="12" y="15"/></Set>
           <Set><Hole name="M2" type="CIRCLE" diameter="1.0" platingStatus="NONPLATED" plusTol="0" minusTol="0" x="16" y="2"/></Set>
           <Set geometry="SLOT_PS"><SlotCavity name="S2" platingStatus="NONPLATED" plusTol="0" minusTol="0"><Location x="3" y="12"/><Oval width="1.0" height="0.4"/></SlotCavity></Set>
           <Set net="A_B" geometry="SLOT_PS"><SlotCavity name="S1" platingStatus="PLATED" plusTol="0" minusTol="0"><Location x="3" y="15"/><Oval width="1.0" height="0.4"/></SlotCavity></Set>
@@ -670,6 +673,7 @@ mod tests {
         // A round drill leaves a square pad's corners, and a blind drill
         // leaves the pads on layers it does not reach.
         assert!(nl.contains(" 16 2 T ") && nl.contains(" 16 15 T "), "{nl}");
+        assert!(!nl.contains(" 12 15 "), "a drill covers the ellipse: {nl}");
 
         // A soldermask on both faces covers the bottom too.
         let both = xml.replace(
