@@ -39,13 +39,14 @@ const MATCH_TOL_MM: f64 = 0.01;
 /// own lowered rows and NC holes.
 pub(super) fn step_connectivity(
     imported: &Design,
-    step_id: u32,
+    step: &super::PlannedStep<'_>,
     copper: &[Symbol],
     layers: &[Layer],
     rows: &[Lowered<String>],
     nc_objects: &[(nc::Object, bool)],
     resolution: Resolution,
 ) -> Result<(Eda, Netlist)> {
+    let step_id = step.id;
     let copper_rows = map_copper_rows(imported, copper, layers);
     let copper_sides = copper_layer_sides(imported, copper, &copper_rows);
     let top_mask = mask_openings(imported, step_id, false, resolution)?;
@@ -228,7 +229,8 @@ pub(super) fn step_connectivity(
     // Shared canonical net name mapping across eda/data and cadnet/netlist.
     let net_map = build_net_name_map(layers, rows, &raw_points);
 
-    let netlist = assemble_netlist(&raw_points, &net_map);
+    let ties = tied_nets(imported, &step.def.net_shorts);
+    let netlist = assemble_netlist(&raw_points, &net_map, &ties);
     let eda = assemble_eda(layers, rows, &net_map, &via_holes, &pad_index);
 
     Ok((eda, netlist))
@@ -355,9 +357,41 @@ fn build_net_name_map(
     map
 }
 
+/// Each net a declared net tie joins to others, mapped to the tie group's
+/// first net by name: the copper joins them on purpose, so a bare-board
+/// tester must see one net.
+fn tied_nets(
+    imported: &Design,
+    shorts: &[(Symbol, ipc2581::types::NetShort)],
+) -> HashMap<String, String> {
+    let mut groups: Vec<BTreeSet<String>> = Vec::new();
+    for (_, short) in shorts {
+        let mut group: BTreeSet<String> = (short.nets.iter())
+            .map(|&net| imported.resolve(net).to_string())
+            .collect();
+        groups.retain(|other| {
+            let joins = !other.is_disjoint(&group);
+            if joins {
+                group.extend(other.iter().cloned());
+            }
+            !joins
+        });
+        groups.push(group);
+    }
+    let mut ties = HashMap::new();
+    for group in groups {
+        let first = group.first().cloned().unwrap_or_default();
+        for net in group {
+            ties.insert(net, first.clone());
+        }
+    }
+    ties
+}
+
 fn assemble_netlist(
     raw_points: &[(Option<String>, NetPoint)],
     net_map: &HashMap<String, String>,
+    ties: &HashMap<String, String>,
 ) -> Netlist {
     let mut unassigned = Vec::new();
     let mut by_net = BTreeMap::<String, Vec<NetPoint>>::new();
@@ -365,7 +399,8 @@ fn assemble_netlist(
         match net {
             None => unassigned.push(point.clone()),
             Some(raw) => {
-                let name = net_map[raw].clone();
+                let tied = ties.get(raw).filter(|net| net_map.contains_key(*net));
+                let name = net_map[tied.unwrap_or(raw)].clone();
                 by_net.entry(name).or_default().push(point.clone());
             }
         }

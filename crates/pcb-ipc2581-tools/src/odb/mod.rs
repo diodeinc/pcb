@@ -102,7 +102,7 @@ pub fn build_odb_model(
         .map(|(((step, rows), ncs), profile)| {
             let (eda, netlist) = if step.is_board {
                 let (e, n) = nets::step_connectivity(
-                    imported, step.id, &copper, &layers, &rows, &ncs, resolution,
+                    imported, &step, &copper, &layers, &rows, &ncs, resolution,
                 )?;
                 (Some(e), Some(n))
             } else {
@@ -617,6 +617,24 @@ mod tests {
             .filter(|l| l.name == "F.Mask")
             .collect();
         assert_eq!(masks.len(), 1);
+
+        // A declared net tie makes one test net; the CAD nets stay apart.
+        let tied = xml.replace(
+            r#"<LayerFeature layerRef="In1.Cu">"#,
+            r#"<LayerFeature layerRef="F.Cu"><Set><NetShort>
+              <NetRef name="A B"/><NetRef name="A_B"/>
+              <Location x="5" y="5"/><LayerRef name="F.Cu"/>
+            </NetShort></Set></LayerFeature>
+        <LayerFeature layerRef="In1.Cu">"#,
+        );
+        let tied = parse_and_build(&tied, "tied", &OdbExportOptions::default());
+        let dir = tempfile::tempdir().unwrap();
+        tied.write(dir.path()).unwrap();
+        let read = |p: &str| std::fs::read_to_string(dir.path().join(p)).unwrap();
+        let nl = read("steps/pcb/netlists/cadnet/netlist");
+        assert!(nl.contains("A_B\n") && !nl.contains("A_B_2\n"), "{nl}");
+        let eda = read("steps/pcb/eda/data");
+        assert!(eda.contains("NET A_B\n") && eda.contains("NET A_B_2\n"));
     }
 
     #[test]
