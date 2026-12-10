@@ -7,7 +7,7 @@ use i_triangle::int::{triangulation::IntTriangulation, unchecked::IntUncheckedTr
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::{Ring, simplification::integer_shapes_on_grid};
+use super::{Ring, Shape, simplification::integer_shapes_on_grid};
 use crate::geom::FillRule;
 
 type Vertex = IntPoint<i64>;
@@ -28,6 +28,30 @@ pub fn decompose_on_grid(
     grid: f64,
     max_vertices: usize,
 ) -> Result<Vec<Ring>> {
+    let shapes = cover_on_grid(rings, fill_rule, grid, max_vertices, false)?;
+    Ok(shapes.into_iter().flatten().collect())
+}
+
+/// Like [`decompose_on_grid`], grouped by connected shape: each group covers
+/// one shape, its counterclockwise rings islands and its clockwise rings
+/// holes. A shape whose rings touch neither themselves nor each other keeps
+/// its outer ring and holes; any other becomes its simple pieces.
+pub fn shapes_on_grid(
+    rings: Vec<Ring>,
+    fill_rule: FillRule,
+    grid: f64,
+    max_vertices: usize,
+) -> Result<Vec<Shape>> {
+    cover_on_grid(rings, fill_rule, grid, max_vertices, true)
+}
+
+fn cover_on_grid(
+    rings: Vec<Ring>,
+    fill_rule: FillRule,
+    grid: f64,
+    max_vertices: usize,
+    keep_holes: bool,
+) -> Result<Vec<Shape>> {
     ensure!(grid.is_finite() && grid > 0.0, "invalid polygon grid");
     ensure!(
         max_vertices >= 3,
@@ -53,21 +77,25 @@ pub fn decompose_on_grid(
     );
     let mut output = Vec::new();
     for shape in shapes {
-        if shape.len() == 1 && shape[0].len() <= max_vertices && is_simple(&shape[0]) {
-            output.extend(shape);
+        let whole = (keep_holes || shape.len() == 1)
+            && shape.iter().map(Vec::len).sum::<usize>() <= max_vertices
+            && is_simple(&shape.concat());
+        if whole {
+            output.push(shape);
             continue;
         }
         let mesh: IntTriangulation<i64, u32> = shape.uncheck_triangulate().into_triangulation();
-        output.extend(coalesce(&shape, &mesh, max_vertices)?);
+        output.push(coalesce(&shape, &mesh, max_vertices)?);
     }
 
+    let to_mm = |ring: Vec<Vertex>| {
+        ring.into_iter()
+            .map(|p| [p.x as f64 * grid, p.y as f64 * grid])
+            .collect()
+    };
     Ok(output
         .into_iter()
-        .map(|ring| {
-            ring.into_iter()
-                .map(|p| [p.x as f64 * grid, p.y as f64 * grid])
-                .collect()
-        })
+        .map(|shape| shape.into_iter().map(to_mm).collect())
         .collect())
 }
 
@@ -574,5 +602,42 @@ mod tests {
             coalesce(&[shifted.to_vec()], &mesh(&square, &halves), 5000).is_err(),
             "equal area with displaced boundary"
         );
+    }
+
+    /// ODB++ surfaces keep holes, so an annulus stays one shape; a hole that
+    /// touches its outline cannot, yet its pieces stay one group, so the
+    /// copper they cover stays one feature.
+    #[test]
+    fn grid_shapes_keep_holes_and_group_the_pieces_of_touching_ones() {
+        let square = |lo: f64, hi: f64| vec![[lo, lo], [hi, lo], [hi, hi], [lo, hi]];
+        let area = |shape: &Shape| {
+            shape
+                .iter()
+                .map(super::super::ring_signed_area)
+                .sum::<f64>()
+        };
+
+        let annulus = shapes_on_grid(
+            vec![square(0., 4.), square(1., 3.)],
+            FillRule::EvenOdd,
+            1.,
+            5000,
+        )
+        .unwrap();
+        assert_eq!(annulus.len(), 1);
+        assert_eq!(annulus[0].len(), 2);
+        assert_eq!(area(&annulus[0]).abs(), 12.);
+
+        let notch = vec![[0., 2.], [2., 1.], [2., 3.]];
+        let pinched =
+            shapes_on_grid(vec![square(0., 4.), notch], FillRule::EvenOdd, 1., 5000).unwrap();
+        assert_eq!(pinched.len(), 1);
+        assert!(pinched[0].len() > 1);
+        assert!(
+            pinched[0]
+                .iter()
+                .all(|ring| super::super::ring_signed_area(ring) > 0.)
+        );
+        assert_eq!(area(&pinched[0]), 14.);
     }
 }

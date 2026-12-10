@@ -2,8 +2,9 @@
 //! counterpart of `gerberx2::from_artwork`.
 //!
 //! Standard apertures flash as standard symbols, round strokes draw as lines
-//! and arcs, and everything else becomes surfaces regularized on a 1 µm grid,
-//! so each surface is a simple polygon whatever its source fill rule.
+//! and arcs, and everything else becomes surfaces regularized on a 1 µm grid:
+//! one surface per connected region, with its holes, or as simple islands
+//! where its outlines touch.
 
 use anyhow::{Result, anyhow};
 use pcb_ir::dialects::artwork::legalize::bake_aperture_basis;
@@ -231,7 +232,8 @@ fn stroke_features(
     Ok(())
 }
 
-/// A filled set as surfaces, one simple island each.
+/// A filled set as surfaces, one per connected region, so copper that
+/// touches stays one feature.
 fn surfaces(
     features: &mut Features,
     contours: &[ContourBuf],
@@ -249,9 +251,11 @@ fn surfaces(
     let curves = GeometryAccuracy::new(accuracy.max_error_mm() - rounding)?;
     let (rings, uncertainty_mm) = region::flatten_within(contours, curves)?;
     accuracy.check(uncertainty_mm + rounding)?;
-    for ring in region::decompose_on_grid(rings, fill_rule, SURFACE_GRID_MM, SURFACE_MAX_VERTICES)?
-    {
-        features.surface(&[(ring_polygon(&ring), false)], polarity, attrs);
+    for shape in region::shapes_on_grid(rings, fill_rule, SURFACE_GRID_MM, SURFACE_MAX_VERTICES)? {
+        let polygons: Vec<_> = (shape.iter())
+            .map(|ring| (ring_polygon(ring), region::ring_signed_area(ring) < 0.0))
+            .collect();
+        features.surface(&polygons, polarity, attrs);
     }
     Ok(())
 }

@@ -11,7 +11,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 ### Added
 
 - `pcb odb validate` checks ODB++ product models, as directories or tar, tgz, `.tar.Z` or zip archives, against the ODB++Design 8.1 specification. It reports each broken rule with a stable code, as an error where the specification requires the rule and a warning where it recommends it, and exits non-zero when a model has errors.
-- `pcb ipc2581 odb` exports the board as an ODB++ product model, to a directory or a `.tgz` archive: the copper, solder mask, paste and silkscreen artwork of `pcb ipc2581 gerber`, one drill layer per plating and span, and the board profile. It writes nothing when `pcb odb validate` would report errors.
+- `pcb ipc2581 odb` exports the board as an ODB++ product model, to a directory or a `.tgz` archive: the copper, solder mask, paste and silkscreen artwork of `pcb ipc2581 gerber`, one drill layer per plating and span, the board profile, the stackup with its dielectrics and board thickness, and the netlist for bare-board electrical test. `--layout-target board-array` writes board arrays and fabrication panels as nested steps, and `--include-auxiliary-layers` adds drawing, glue, courtyard and document layers. It writes nothing when `pcb odb validate` would report errors.
 
 ### Changed
 
