@@ -21,7 +21,6 @@ use odbpp::write::{
     Drill, Eda, EndPoint, Exposure, FeatureKind, Fid, FidKind, Layer, LayerType, Net, NetPoint,
     Netlist, NetlistNet, PlaneCutout, PlaneFill, Side, Subnet, SubnetKind, legal_net_name,
 };
-use pcb_ir::dialects::Side as IrSide;
 use pcb_ir::dialects::ipc::{
     Design, FeatureKind as IrFeatureKind, FeatureRole, LayerId, PlatingKind, layer_role,
     side_for_layer as ir_side,
@@ -49,8 +48,8 @@ pub(super) fn step_connectivity(
 ) -> Result<(Eda, Netlist)> {
     let copper_rows = map_copper_rows(imported, copper, layers);
     let copper_sides = copper_layer_sides(imported, copper, &copper_rows);
-    let top_mask = mask_openings(imported, step_id, IrSide::Top, resolution)?;
-    let bot_mask = mask_openings(imported, step_id, IrSide::Bottom, resolution)?;
+    let top_mask = mask_openings(imported, step_id, false, resolution)?;
+    let bot_mask = mask_openings(imported, step_id, true, resolution)?;
     let exposure = |at: Point| match (top_mask.exposes(at), bot_mask.exposes(at)) {
         (true, true) => Exposure::Exposed,
         (true, false) => Exposure::CoveredBottom,
@@ -677,14 +676,14 @@ impl MaskOpenings {
 fn mask_openings(
     imported: &Design,
     step_id: u32,
-    side: IrSide,
+    bottom: bool,
     resolution: Resolution,
 ) -> Result<MaskOpenings> {
     let mut images = Vec::new();
     for (index, layer) in imported.layer_definitions.iter().enumerate() {
-        let layer_side = ir_side(layer.side);
+        let (on_top, on_bottom) = super::layers::faces(layer.side);
         if layer.layer_function != LayerFunction::Soldermask
-            || !matches!(layer_side, IrSide::None) && layer_side != side
+            || !if bottom { on_bottom } else { on_top }
         {
             continue;
         }
@@ -692,7 +691,7 @@ fn mask_openings(
         images.push(doc.into_layer_image(
             0,
             layer_role(layer.layer_function),
-            layer_side,
+            ir_side(layer.side),
             resolution,
         )?);
     }

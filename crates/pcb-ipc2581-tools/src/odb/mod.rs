@@ -606,6 +606,17 @@ mod tests {
         let matrix = std::fs::read_to_string(dir.path().join("matrix/matrix")).unwrap();
         let row = |name: &str| matrix.find(&format!("NAME={name}\n")).unwrap();
         assert!(row("B.MASK") < row("F.CU") && row("B.CU") < row("B.MASK_2"));
+
+        // A mask that omits its side stays one top row.
+        let unsided = xml.replace(
+            r#"name="F.Mask" layerFunction="SOLDERMASK" side="TOP""#,
+            r#"name="F.Mask" layerFunction="SOLDERMASK""#,
+        );
+        let unsided = parse_and_build(&unsided, "unsided", &OdbExportOptions::default());
+        let masks: Vec<_> = (unsided.layers.iter())
+            .filter(|l| l.name == "F.Mask")
+            .collect();
+        assert_eq!(masks.len(), 1);
     }
 
     #[test]

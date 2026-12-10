@@ -108,13 +108,15 @@ pub(super) fn lower_layers(
                 }
                 _ => return None,
             };
-            // A face layer without a side, such as a soldermask on both faces,
-            // gets a row on each face.
-            let places = match (place, plan.layer.side) {
-                (Some(place), _) => vec![place],
-                (None, Some(IpcSide::Top)) => vec![(0, rank)],
-                (None, Some(IpcSide::Bottom)) => vec![(2, 3 - rank)],
-                (None, _) => vec![(0, rank), (2, 3 - rank)],
+            let places = match place {
+                Some(place) => vec![place],
+                None => {
+                    let (top, bottom) = faces(plan.layer.side);
+                    [(top, (0, rank)), (bottom, (2, 3 - rank))]
+                        .into_iter()
+                        .filter_map(|(on, place)| on.then_some(place))
+                        .collect()
+                }
             };
             Some((places, kind, plan))
         })
@@ -238,6 +240,17 @@ fn lower_planned_layer_across_steps(
         .iter()
         .map(|art| lower_artwork_layer(art, resolution.accuracy, tag_fn))
         .collect()
+}
+
+/// The faces a mask, paste or legend layer lies on, as (top, bottom): both
+/// only when its side says so, the bottom when it says bottom, and otherwise
+/// the top.
+pub(super) fn faces(side: Option<IpcSide>) -> (bool, bool) {
+    match side {
+        Some(IpcSide::Both | IpcSide::All) => (true, true),
+        Some(IpcSide::Bottom) => (false, true),
+        _ => (true, false),
+    }
 }
 
 fn needs_layer_flattening(artworks: &[ArtworkDocument], steps: &[PlannedStep<'_>]) -> bool {
