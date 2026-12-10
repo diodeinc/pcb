@@ -178,22 +178,9 @@ impl Features {
     }
 
     /// A drilled hole of finished diameter `diameter`, or a slot when `end`
-    /// differs from `start`, typed with the `.drill` attribute ahead of
-    /// `attrs`.
+    /// differs from `start`, typed with `.drill`, its secondary tool type
+    /// (`TYPE2` and matching `.plated_type`/`.via_type`), and `attrs`.
     pub fn hole(
-        &mut self,
-        start: Point,
-        end: Point,
-        diameter: f64,
-        drill: Drill,
-        attrs: &[Attr],
-    ) -> usize {
-        self.hole_typed(start, end, diameter, drill, DrillType2::Standard, attrs)
-    }
-
-    /// Like [`Self::hole`], with a secondary drill tool type (`TYPE2`) and
-    /// its matching `.plated_type` or `.via_type` feature attribute.
-    pub fn hole_typed(
         &mut self,
         start: Point,
         end: Point,

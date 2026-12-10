@@ -466,13 +466,13 @@ pub fn legal_net_name(name: &str) -> String {
 }
 
 /// Millimetres to the nanometre, without trailing zeros.
-pub(crate) fn mm(value: f64) -> String {
+pub fn mm(value: f64) -> String {
     trim(format!("{:.6}", value))
 }
 
 /// Millimetres as microns to the nanometre, the unit of symbol sizes in
 /// millimetre files.
-pub(crate) fn um(value: f64) -> String {
+pub fn um(value: f64) -> String {
     trim(format!("{:.3}", value * 1000.0))
 }
 

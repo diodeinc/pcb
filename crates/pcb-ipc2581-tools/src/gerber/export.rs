@@ -171,18 +171,14 @@ pub(crate) fn plan_artwork(
     let mut doc = imported
         .materialize_layer(plan.layer_id, view)
         .with_context(|| format!("failed to extract IPC-2581 layer '{layer_name}'"))?;
-    retain_gerber_features(&mut doc, spec.role);
-    pcb_ir::dialects::ipc::process::normalize_for_positive_artwork(&mut doc, resolution)
-        .with_context(|| format!("failed to normalize IPC-2581 layer '{layer_name}'"))?;
-    if let Err(error) = pcb_ir::dialects::ipc::validate_artwork_ready(&doc) {
-        bail!("IPC-2581 layer '{layer_name}' is not artwork-ready: {error}");
-    }
-    Ok(artwork_from_ipc_layer(
+    lower_ipc_doc_to_artwork(
         imported,
         standard_primitives,
-        &doc,
+        &mut doc,
+        layer_name,
         spec,
-    ))
+        resolution,
+    )
 }
 
 /// One Step's own artwork on a planned layer, normalized to positive artwork
@@ -206,16 +202,34 @@ pub(crate) fn step_plan_artwork(
     let mut local = imported
         .materialize_step_layer(step_id, plan.layer_id)
         .with_context(|| format!("failed to extract IPC-2581 layer '{layer_name}'"))?;
-    retain_gerber_features(&mut local, spec.role);
-    pcb_ir::dialects::ipc::process::normalize_for_positive_artwork(&mut local, resolution)
+    lower_ipc_doc_to_artwork(
+        imported,
+        standard_primitives,
+        &mut local,
+        layer_name,
+        spec,
+        resolution,
+    )
+}
+
+fn lower_ipc_doc_to_artwork(
+    imported: &Design,
+    standard_primitives: &StandardPrimitives<'_>,
+    doc: &mut pcb_ir::dialects::ipc::Document,
+    layer_name: &str,
+    spec: GerberArtworkSpec,
+    resolution: Resolution,
+) -> Result<GerberArtwork> {
+    retain_gerber_features(doc, spec.role);
+    pcb_ir::dialects::ipc::process::normalize_for_positive_artwork(doc, resolution)
         .with_context(|| format!("failed to normalize IPC-2581 layer '{layer_name}'"))?;
-    if let Err(error) = pcb_ir::dialects::ipc::validate_artwork_ready(&local) {
+    if let Err(error) = pcb_ir::dialects::ipc::validate_artwork_ready(doc) {
         bail!("IPC-2581 layer '{layer_name}' is not artwork-ready: {error}");
     }
     Ok(artwork_from_ipc_layer(
         imported,
         standard_primitives,
-        &local,
+        doc,
         spec,
     ))
 }

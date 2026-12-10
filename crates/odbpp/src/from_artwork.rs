@@ -27,6 +27,7 @@ pub struct Tag<N> {
 
 /// A layer's features, and the records of each object on a net, as the
 /// object's net and its records' indices.
+#[derive(Debug, Clone, Default)]
 pub struct Lowered<N> {
     pub features: Features,
     pub nets: Vec<(N, std::ops::Range<usize>)>,
@@ -253,12 +254,6 @@ fn surfaces(
         features.surface(&[(ring_polygon(&ring), false)], polarity, attrs);
     }
     Ok(())
-}
-
-/// Closed contours as polygons, curves flattened within `accuracy`.
-pub fn polygons(contours: &[ContourBuf], accuracy: GeometryAccuracy) -> Result<Vec<Polygon>> {
-    let (rings, _) = region::flatten_within(contours, accuracy)?;
-    Ok(rings.iter().map(ring_polygon).collect())
 }
 
 fn ring_polygon(ring: &Ring) -> Polygon {

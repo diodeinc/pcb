@@ -285,6 +285,28 @@ impl Design {
         self.materialize(layer, &[alone], Some(step), &|_| true, &|_| true)
     }
 
+    /// Every feature occurrence of one canonical step's local layer, in the
+    /// step's own frame.
+    pub fn step_feature_occurrences(
+        &self,
+        step: u32,
+        layer: LayerId,
+    ) -> Result<Vec<FeatureOccurrence>> {
+        let definition = self
+            .geometry
+            .layout
+            .steps
+            .get(step as usize)
+            .context("step id is outside the imported design")?;
+        let mut occurrences = Vec::new();
+        self.push_step_feature_occurrences(
+            StepOccurrence::root(step, definition.kind),
+            layer,
+            &mut occurrences,
+        );
+        Ok(occurrences)
+    }
+
     pub fn feature_occurrences(
         &self,
         layer: LayerId,
@@ -293,37 +315,46 @@ impl Design {
         let step_occurrences = self.step_occurrences(scope)?;
         let mut occurrences = Vec::new();
         for step_occurrence in &step_occurrences {
-            let Some(step_layer) = self.step_layer(step_occurrence.step, layer) else {
-                continue;
-            };
-            let source_layer = &self.geometry.layers[step_layer.document_layer as usize];
-            for feature_index in source_layer.features.indices() {
-                let feature = &self.geometry.features[feature_index as usize];
-                match feature.placement_group {
-                    Some(group) => {
-                        let group = self.geometry.feature_placement_groups[group as usize];
-                        for placement in group.placements.indices() {
-                            let root_from_local = step_occurrence
-                                .root_from_step
-                                .concat(self.geometry.feature_placements[placement as usize]);
-                            occurrences.push(self.feature_occurrence(
-                                feature_index,
-                                Some(placement),
-                                *step_occurrence,
-                                root_from_local,
-                            ));
-                        }
-                    }
-                    None => occurrences.push(self.feature_occurrence(
-                        feature_index,
-                        None,
-                        *step_occurrence,
-                        step_occurrence.root_from_step,
-                    )),
-                }
-            }
+            self.push_step_feature_occurrences(*step_occurrence, layer, &mut occurrences);
         }
         Ok(occurrences)
+    }
+
+    fn push_step_feature_occurrences(
+        &self,
+        step_occurrence: StepOccurrence,
+        layer: LayerId,
+        occurrences: &mut Vec<FeatureOccurrence>,
+    ) {
+        let Some(step_layer) = self.step_layer(step_occurrence.step, layer) else {
+            return;
+        };
+        let source_layer = &self.geometry.layers[step_layer.document_layer as usize];
+        for feature_index in source_layer.features.indices() {
+            let feature = &self.geometry.features[feature_index as usize];
+            match feature.placement_group {
+                Some(group) => {
+                    let group = self.geometry.feature_placement_groups[group as usize];
+                    for placement in group.placements.indices() {
+                        let root_from_local = step_occurrence
+                            .root_from_step
+                            .concat(self.geometry.feature_placements[placement as usize]);
+                        occurrences.push(self.feature_occurrence(
+                            feature_index,
+                            Some(placement),
+                            step_occurrence,
+                            root_from_local,
+                        ));
+                    }
+                }
+                None => occurrences.push(self.feature_occurrence(
+                    feature_index,
+                    None,
+                    step_occurrence,
+                    step_occurrence.root_from_step,
+                )),
+            }
+        }
     }
 
     fn feature_occurrence(

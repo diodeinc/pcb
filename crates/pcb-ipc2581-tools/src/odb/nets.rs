@@ -14,33 +14,40 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use anyhow::Result;
+use ipc2581::Symbol;
 use ipc2581::types::{LayerFunction, Side as IpcSide};
+use odbpp::from_artwork::Lowered;
 use odbpp::write::{
-    Drill, Eda, EndPoint, Exposure, FeatureKind, Fid, FidKind, LayerType, Net, NetPoint, Netlist,
-    NetlistNet, PlaneCutout, PlaneFill, Side, Subnet, SubnetKind, legal_net_name,
+    Drill, Eda, EndPoint, Exposure, FeatureKind, Fid, FidKind, Layer, LayerType, Net, NetPoint,
+    Netlist, NetlistNet, PlaneCutout, PlaneFill, Side, Subnet, SubnetKind, legal_net_name,
 };
 use pcb_ir::dialects::ipc::{
-    ArtworkScope, Design, FeatureKind as IrFeatureKind, FeatureRole, LayerId, PlatingKind,
+    Design, FeatureKind as IrFeatureKind, FeatureRole, LayerId, PlatingKind,
 };
 use pcb_ir::dialects::nc;
 use pcb_ir::geom::path::PathOp;
 use pcb_ir::geom::{BBox, Point, Polarity};
 
-use super::Row;
-use crate::manufacturing::drill::{XncSpanKey, nc_from_design, xnc_span_key};
+use crate::manufacturing::drill::{XncSpanKey, xnc_span_key};
 
-const VIEW: ArtworkScope = ArtworkScope::Board;
 /// Center match tolerance for joining copper pads to holes/vias and trace ends.
 const MATCH_TOL_MM: f64 = 0.01;
 const MASK_CELL_MM: f64 = 2.0;
 
-/// Build `eda/data` and `netlists/cadnet/netlist` for the board step.
-pub(super) fn board_connectivity(imported: &Design, rows: &[Row]) -> Result<(Eda, Netlist)> {
-    let copper = imported.copper_stack();
-    let copper_rows = map_copper_rows(imported, &copper, rows);
-    let copper_sides = copper_layer_sides(imported, &copper, &copper_rows);
-    let top_mask = build_mask_grid(imported, IpcSide::Top)?;
-    let bot_mask = build_mask_grid(imported, IpcSide::Bottom)?;
+/// Build `eda/data` and `netlists/cadnet/netlist` for one board step from its
+/// own lowered rows and NC holes.
+pub(super) fn step_connectivity(
+    imported: &Design,
+    step_id: u32,
+    copper: &[Symbol],
+    layers: &[Layer],
+    rows: &[Lowered<String>],
+    nc_objects: &[(nc::Object, bool)],
+) -> Result<(Eda, Netlist)> {
+    let copper_rows = map_copper_rows(imported, copper, layers);
+    let copper_sides = copper_layer_sides(imported, copper, &copper_rows);
+    let top_mask = build_mask_grid(imported, step_id, IpcSide::Top)?;
+    let bot_mask = build_mask_grid(imported, step_id, IpcSide::Bottom)?;
     let exposure = |at: Point| match (top_mask.contains(at), bot_mask.contains(at)) {
         (true, true) => Exposure::Exposed,
         (true, false) => Exposure::CoveredBottom,
@@ -51,13 +58,13 @@ pub(super) fn board_connectivity(imported: &Design, rows: &[Row]) -> Result<(Eda
     // Single pass over copper layers: collect pads/fiducials and trace anchors.
     let mut pads = Vec::<PadEntry>::new();
     let mut pad_index = PointIndex::<()>::default();
-    let mut trace_anchors = AnchorIndex::default();
+    let mut trace_anchors = PointIndex::<()>::default();
     for (copper_idx, &sym) in copper.iter().enumerate() {
         let Some(layer_id) = layer_id_of(imported, sym) else {
             continue;
         };
         let row = copper_rows.get(&copper_idx).copied();
-        for occ in imported.feature_occurrences(layer_id, VIEW)? {
+        for occ in imported.step_feature_occurrences(step_id, layer_id)? {
             let Some(feature) = imported.feature_definition(occ.id.feature) else {
                 continue;
             };
@@ -94,7 +101,7 @@ pub(super) fn board_connectivity(imported: &Design, rows: &[Row]) -> Result<(Eda
                         let last = cmds.iter().rev().find(|c| c.op != PathOp::Close);
                         for cmd in first.into_iter().chain(last) {
                             let pt = occ.root_from_local.transform_point(cmd.p0);
-                            trace_anchors.insert(net.as_deref(), pt);
+                            trace_anchors.insert(net.as_deref(), 0, pt, ());
                         }
                     }
                 }
@@ -103,13 +110,12 @@ pub(super) fn board_connectivity(imported: &Design, rows: &[Row]) -> Result<(Eda
     }
 
     // Plated drill holes and slots from NC lowering.
-    let nc = nc_from_design(imported, VIEW)?;
     let mut raw_points = Vec::<(Option<String>, NetPoint)>::new();
     let mut comp_holes = PointIndex::<()>::default();
     let mut via_holes = PointIndex::<(i64, i64)>::default();
     let mut plated_hole_bboxes = Vec::<(Option<String>, (usize, usize), Point)>::new();
 
-    for object in &nc.objects {
+    for (object, _) in nc_objects {
         if object.plating != nc::Plating::Plated {
             continue;
         }
@@ -122,7 +128,7 @@ pub(super) fn board_connectivity(imported: &Design, rows: &[Row]) -> Result<(Eda
         let radius = object.geometry.diameter() / 2.0;
         let is_via = object.function == nc::Function::Via;
         let net = object.net.map(|s| imported.resolve(s).to_string());
-        let span = xnc_span_key(&copper, &object.span);
+        let span = xnc_span_key(copper, &object.span);
         let (from, to) = span.layer_numbers(copper.len().max(1));
         let span_0 = (from.saturating_sub(1), to.saturating_sub(1));
         let hole_key = quantize(at, 0.001);
@@ -147,7 +153,7 @@ pub(super) fn board_connectivity(imported: &Design, rows: &[Row]) -> Result<(Eda
         let Some(side) = hole_side(span, &copper_sides) else {
             continue;
         };
-        let epoint = if is_via && trace_anchors.count(net.as_deref(), at) >= 2 {
+        let epoint = if is_via && trace_anchors.count_cell_neighbors(net.as_deref(), 0, at) >= 2 {
             EndPoint::Mid
         } else {
             EndPoint::End
@@ -218,10 +224,10 @@ pub(super) fn board_connectivity(imported: &Design, rows: &[Row]) -> Result<(Eda
     }
 
     // Shared canonical net name mapping across eda/data and cadnet/netlist.
-    let net_map = build_net_name_map(rows, &raw_points);
+    let net_map = build_net_name_map(layers, rows, &raw_points);
 
     let netlist = assemble_netlist(&raw_points, &net_map);
-    let eda = assemble_eda(rows, &net_map, &via_holes, &pad_index);
+    let eda = assemble_eda(layers, rows, &net_map, &via_holes, &pad_index);
 
     Ok((eda, netlist))
 }
@@ -246,17 +252,17 @@ fn layer_id_of(imported: &Design, sym: ipc2581::Symbol) -> Option<LayerId> {
 
 fn map_copper_rows(
     imported: &Design,
-    copper: &[ipc2581::Symbol],
-    rows: &[Row],
+    copper: &[Symbol],
+    layers: &[Layer],
 ) -> HashMap<usize, usize> {
     let mut map = HashMap::new();
     for (copper_idx, &sym) in copper.iter().enumerate() {
         let name = imported.resolve(sym);
-        if let Some(row_idx) = rows.iter().position(|r| {
+        if let Some(row_idx) = layers.iter().position(|l| {
             matches!(
-                r.layer.kind,
+                l.kind,
                 LayerType::Signal | LayerType::PowerGround | LayerType::Mixed
-            ) && r.layer.name == name
+            ) && l.name == name
         }) {
             map.insert(copper_idx, row_idx);
         }
@@ -311,49 +317,14 @@ fn hole_side(span: XncSpanKey, copper_sides: &[Side]) -> Option<Side> {
     }
 }
 
-#[derive(Default)]
-struct AnchorIndex {
-    unassigned: HashMap<(i64, i64), u32>,
-    named: HashMap<String, HashMap<(i64, i64), u32>>,
-}
-
-impl AnchorIndex {
-    fn insert(&mut self, net: Option<&str>, at: Point) {
-        let cell = quantize(at, MATCH_TOL_MM);
-        let map = match net {
-            None => &mut self.unassigned,
-            Some(name) => self.named.entry(name.to_string()).or_default(),
-        };
-        *map.entry(cell).or_insert(0) += 1;
-    }
-
-    fn count(&self, net: Option<&str>, at: Point) -> u32 {
-        let Some(map) = (match net {
-            None => Some(&self.unassigned),
-            Some(name) => self.named.get(name),
-        }) else {
-            return 0;
-        };
-        let (cx, cy) = quantize(at, MATCH_TOL_MM);
-        let mut total = 0u32;
-        for dx in -1..=1 {
-            for dy in -1..=1 {
-                if let Some(&n) = map.get(&(cx + dx, cy + dy)) {
-                    total = total.saturating_add(n);
-                }
-            }
-        }
-        total
-    }
-}
-
 fn build_net_name_map(
-    rows: &[Row],
+    layers: &[Layer],
+    rows: &[Lowered<String>],
     points: &[(Option<String>, NetPoint)],
 ) -> HashMap<String, String> {
     let mut raw_names = BTreeSet::<String>::new();
-    for row in rows {
-        if is_eda_layer(row.layer.kind) {
+    for (layer, row) in layers.iter().zip(rows) {
+        if is_eda_layer(layer.kind) {
             for (name, _) in &row.nets {
                 raw_names.insert(name.clone());
             }
@@ -418,7 +389,8 @@ struct NetSubnets {
 }
 
 fn assemble_eda(
-    rows: &[Row],
+    layers: &[Layer],
+    rows: &[Lowered<String>],
     net_map: &HashMap<String, String>,
     via_holes: &PointIndex<(i64, i64)>,
     pad_index: &PointIndex<()>,
@@ -426,24 +398,22 @@ fn assemble_eda(
     let mut unassigned = NetSubnets::default();
     let mut by_net = BTreeMap::<String, NetSubnets>::new();
 
-    for (row_idx, row) in rows.iter().enumerate() {
-        if !is_eda_layer(row.layer.kind) {
+    for (row_idx, (layer, row)) in layers.iter().zip(rows).enumerate() {
+        if !is_eda_layer(layer.kind) {
             continue;
         }
-        let is_hole_layer = matches!(row.layer.kind, LayerType::Drill | LayerType::Rout);
+        let is_hole_layer = matches!(layer.kind, LayerType::Drill | LayerType::Rout);
         let kinds = row.features.kinds();
         let mut covered = vec![false; kinds.len()];
 
         for (raw_net, range) in &row.nets {
-            let legal = &net_map[raw_net];
-            let entry = by_net.entry(legal.clone()).or_default();
+            let entry = by_net.entry(net_map[raw_net].clone()).or_default();
             for f_idx in range.clone() {
                 if f_idx >= kinds.len() {
                     continue;
                 }
                 covered[f_idx] = true;
-                record_eda_feature(
-                    entry,
+                entry.record(
                     is_hole_layer,
                     row_idx,
                     f_idx,
@@ -461,16 +431,7 @@ fn assemble_eda(
                 continue;
             }
             if is_hole_layer {
-                record_eda_feature(
-                    &mut unassigned,
-                    true,
-                    row_idx,
-                    f_idx,
-                    kind,
-                    None,
-                    via_holes,
-                    pad_index,
-                );
+                unassigned.record(true, row_idx, f_idx, kind, None, via_holes, pad_index);
             } else {
                 let at = match kind {
                     FeatureKind::Pad {
@@ -484,18 +445,15 @@ fn assemble_eda(
                     _ => None,
                 };
                 if let Some(at) = at {
+                    let fid = Fid {
+                        kind: FidKind::Copper,
+                        row: row_idx,
+                        feature: f_idx,
+                    };
                     if let Some(&vkey) = via_holes.find(None, row_idx, at) {
-                        unassigned.vias.entry(vkey).or_default().push(Fid {
-                            kind: FidKind::Copper,
-                            row: row_idx,
-                            feature: f_idx,
-                        });
+                        unassigned.vias.entry(vkey).or_default().push(fid);
                     } else if pad_index.find(None, row_idx, at).is_some() {
-                        unassigned.traces.push(Fid {
-                            kind: FidKind::Copper,
-                            row: row_idx,
-                            feature: f_idx,
-                        });
+                        unassigned.traces.push(fid);
                     }
                 }
             }
@@ -503,7 +461,7 @@ fn assemble_eda(
     }
 
     let mut nets = Vec::with_capacity(by_net.len() + 1);
-    let unassigned_subnets = into_subnets(unassigned);
+    let unassigned_subnets = unassigned.into_subnets();
     if !unassigned_subnets.is_empty() {
         nets.push(Net {
             name: "$NONE$".to_string(),
@@ -511,7 +469,7 @@ fn assemble_eda(
         });
     }
     for (name, acc) in by_net {
-        let subnets = into_subnets(acc);
+        let subnets = acc.into_subnets();
         if !subnets.is_empty() {
             nets.push(Net { name, subnets });
         }
@@ -519,103 +477,94 @@ fn assemble_eda(
     Eda { nets }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn record_eda_feature(
-    entry: &mut NetSubnets,
-    is_hole_layer: bool,
-    row_idx: usize,
-    f_idx: usize,
-    kind: FeatureKind,
-    raw_net: Option<&str>,
-    via_holes: &PointIndex<(i64, i64)>,
-    pad_index: &PointIndex<()>,
-) {
-    if is_hole_layer {
+impl NetSubnets {
+    #[allow(clippy::too_many_arguments)]
+    fn record(
+        &mut self,
+        is_hole_layer: bool,
+        row_idx: usize,
+        f_idx: usize,
+        kind: FeatureKind,
+        raw_net: Option<&str>,
+        via_holes: &PointIndex<(i64, i64)>,
+        pad_index: &PointIndex<()>,
+    ) {
+        if is_hole_layer {
+            match kind {
+                FeatureKind::Hole {
+                    at,
+                    drill: Drill::Via,
+                } => self.vias.entry(quantize(at, 0.001)).or_default().push(Fid {
+                    kind: FidKind::Hole,
+                    row: row_idx,
+                    feature: f_idx,
+                }),
+                FeatureKind::Hole {
+                    drill: Drill::Plated,
+                    ..
+                } => self.traces.push(Fid {
+                    kind: FidKind::Hole,
+                    row: row_idx,
+                    feature: f_idx,
+                }),
+                _ => {}
+            }
+            return;
+        }
+
+        let fid = Fid {
+            kind: FidKind::Copper,
+            row: row_idx,
+            feature: f_idx,
+        };
         match kind {
-            FeatureKind::Hole {
-                at,
-                drill: Drill::Via,
-            } => {
-                let vkey = quantize(at, 0.001);
-                entry.vias.entry(vkey).or_default().push(Fid {
-                    kind: FidKind::Hole,
-                    row: row_idx,
-                    feature: f_idx,
-                });
+            FeatureKind::Line { .. } | FeatureKind::Arc { .. } => self.traces.push(fid),
+            FeatureKind::Pad { at, .. } => {
+                if let Some(&vkey) = via_holes.find(raw_net, row_idx, at) {
+                    self.vias.entry(vkey).or_default().push(fid);
+                } else {
+                    self.traces.push(fid);
+                }
             }
-            FeatureKind::Hole {
-                drill: Drill::Plated,
-                ..
-            } => {
-                entry.traces.push(Fid {
-                    kind: FidKind::Hole,
-                    row: row_idx,
-                    feature: f_idx,
-                });
+            FeatureKind::Surface { center, .. } => {
+                if let Some(&vkey) = via_holes.find(raw_net, row_idx, center) {
+                    self.vias.entry(vkey).or_default().push(fid);
+                } else if pad_index.find(raw_net, row_idx, center).is_some() {
+                    self.traces.push(fid);
+                } else {
+                    self.planes.entry(row_idx).or_default().push(fid);
+                }
             }
-            FeatureKind::Hole {
-                drill: Drill::NonPlated,
-                ..
-            } => {}
-            _ => {}
+            FeatureKind::Hole { .. } => {}
         }
-        return;
     }
 
-    let fid = Fid {
-        kind: FidKind::Copper,
-        row: row_idx,
-        feature: f_idx,
-    };
-    match kind {
-        FeatureKind::Line { .. } | FeatureKind::Arc { .. } => {
-            entry.traces.push(fid);
+    fn into_subnets(self) -> Vec<Subnet> {
+        let mut subnets = Vec::new();
+        if !self.traces.is_empty() {
+            subnets.push(Subnet {
+                kind: SubnetKind::Trace,
+                fids: self.traces,
+            });
         }
-        FeatureKind::Pad { at, .. } => {
-            if let Some(&vkey) = via_holes.find(raw_net, row_idx, at) {
-                entry.vias.entry(vkey).or_default().push(fid);
-            } else {
-                entry.traces.push(fid);
-            }
+        for (_, fids) in self.vias {
+            subnets.push(Subnet {
+                kind: SubnetKind::Via,
+                fids,
+            });
         }
-        FeatureKind::Surface { center, .. } => {
-            if let Some(&vkey) = via_holes.find(raw_net, row_idx, center) {
-                entry.vias.entry(vkey).or_default().push(fid);
-            } else if pad_index.find(raw_net, row_idx, center).is_some() {
-                entry.traces.push(fid);
-            } else {
-                entry.planes.entry(row_idx).or_default().push(fid);
-            }
+        for (_, fids) in self.planes {
+            subnets.push(Subnet {
+                kind: SubnetKind::Plane {
+                    fill: PlaneFill::Solid,
+                    cutout: PlaneCutout::Exact,
+                    fill_size: 0.0,
+                },
+                fids,
+            });
         }
-        FeatureKind::Hole { .. } => {}
+        subnets
     }
-}
-
-fn into_subnets(acc: NetSubnets) -> Vec<Subnet> {
-    let mut subnets = Vec::new();
-    if !acc.traces.is_empty() {
-        subnets.push(Subnet {
-            kind: SubnetKind::Trace,
-            fids: acc.traces,
-        });
-    }
-    for (_, fids) in acc.vias {
-        subnets.push(Subnet {
-            kind: SubnetKind::Via,
-            fids,
-        });
-    }
-    for (_, fids) in acc.planes {
-        subnets.push(Subnet {
-            kind: SubnetKind::Plane {
-                fill: PlaneFill::Solid,
-                cutout: PlaneCutout::Exact,
-                fill_size: 0.0,
-            },
-            fids,
-        });
-    }
-    subnets
 }
 
 fn is_eda_layer(kind: LayerType) -> bool {
@@ -666,6 +615,25 @@ impl<V> PointIndex<V> {
             Some(name) => self.named.entry(name.to_string()).or_default(),
         };
         map.entry((row, cell)).or_default().push((at, value));
+    }
+
+    fn count_cell_neighbors(&self, net: Option<&str>, row: usize, at: Point) -> usize {
+        let Some(map) = (match net {
+            None => Some(&self.unassigned),
+            Some(name) => self.named.get(name),
+        }) else {
+            return 0;
+        };
+        let (cx, cy) = quantize(at, MATCH_TOL_MM);
+        let mut total = 0;
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                if let Some(entries) = map.get(&(row, (cx + dx, cy + dy))) {
+                    total += entries.len();
+                }
+            }
+        }
+        total
     }
 
     fn find(&self, net: Option<&str>, row: usize, at: Point) -> Option<&V> {
@@ -743,13 +711,13 @@ impl BBoxGrid {
     }
 }
 
-fn build_mask_grid(imported: &Design, side: IpcSide) -> Result<MaskGrid> {
+fn build_mask_grid(imported: &Design, step_id: u32, side: IpcSide) -> Result<MaskGrid> {
     let mut grid = MaskGrid::default();
     for (index, layer) in imported.layer_definitions.iter().enumerate() {
         if layer.layer_function != LayerFunction::Soldermask || layer.side != Some(side) {
             continue;
         }
-        for occ in imported.feature_occurrences(LayerId(index as u32), VIEW)? {
+        for occ in imported.step_feature_occurrences(step_id, LayerId(index as u32))? {
             let Some(feature) = imported.feature_definition(occ.id.feature) else {
                 continue;
             };
