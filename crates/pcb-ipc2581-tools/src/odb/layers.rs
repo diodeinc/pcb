@@ -234,7 +234,7 @@ fn layer_attrs(kind: LayerType, mat: &StackupMaterial) -> Vec<(String, String)> 
 }
 
 /// What an artwork object's Gerber attributes say in ODB++.
-fn tag(meta: &ObjectAttributes) -> Tag<String> {
+pub(super) fn tag(meta: &ObjectAttributes) -> Tag<String> {
     let mut attrs = Vec::new();
     if let Some(func) = &meta.aperture_function {
         let parts: Vec<&str> = func.iter().map(String::as_str).collect();

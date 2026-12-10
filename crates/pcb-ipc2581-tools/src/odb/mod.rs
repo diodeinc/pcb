@@ -1,24 +1,38 @@
 //! ODB++ export for bare-board fabrication: the stackup and artwork layers the
 //! Gerber export images, the drill layers, board-level build metadata, and
-//! feature attributes, imaged by the board step within its profile.
+//! feature attributes, imaged by the board step or panel hierarchy within each
+//! step's profile.
 
 mod layers;
+mod panel;
 
 use std::ops::Range;
 
 use anyhow::Result;
 use ipc2581::types::{LayerFunction, Side as IpcSide, WhereMeasured};
 use odbpp::write::{Features, Layer, Metadata, MetadataNode, Model, Step, StepMetadata, UserAttr};
-use pcb_ir::dialects::ipc::{ArtworkScope, Design};
+use pcb_ir::dialects::ipc::{ArtworkScope, Design, LayoutStepKind};
 use pcb_ir::geom::Resolution;
 
 use crate::manufacturing::{BoardBuild, board_build};
 
-/// Options controlling ODB++ export.
-#[derive(Debug, Clone, Default)]
+/// What an ODB++ export covers.
+#[derive(Debug, Clone)]
 pub struct OdbExportOptions {
+    /// The canonical board, or the file's root step hierarchy as steps placed
+    /// by `STEP-REPEAT`.
+    pub scope: ArtworkScope,
     /// Include assembly, fabrication drawing, glue, courtyard, and document layers.
     pub include_auxiliary_layers: bool,
+}
+
+impl Default for OdbExportOptions {
+    fn default() -> Self {
+        Self {
+            scope: ArtworkScope::ArrayFlattened,
+            include_auxiliary_layers: false,
+        }
+    }
 }
 
 /// One matrix row as the board step images it: the layer, its features, and
@@ -30,18 +44,20 @@ pub(crate) struct Row {
     pub nets: Vec<(String, Range<usize>)>,
 }
 
-/// The board as an ODB++ product model named `name`.
-pub fn build_odb_model(imported: &Design, name: &str, resolution: Resolution) -> Result<Model> {
-    build_odb_model_with_options(imported, name, &OdbExportOptions::default(), resolution)
-}
-
-/// The board as an ODB++ product model named `name`, with `options`.
-pub fn build_odb_model_with_options(
+/// The design as an ODB++ product model named `name`.
+pub fn build_odb_model(
     imported: &Design,
     name: &str,
     options: &OdbExportOptions,
     resolution: Resolution,
 ) -> Result<Model> {
+    let single_board = options.scope == ArtworkScope::Board
+        || (imported.geometry.layout.repeats.is_empty()
+            && pcb_ir::dialects::ipc::root_step(&imported.geometry)
+                .is_some_and(|(_, step)| step.kind == LayoutStepKind::Board));
+    if !single_board {
+        return panel::build_panel_model(imported, name, resolution);
+    }
     let build = board_build(imported, ArtworkScope::Board);
     let (rows, drills) = layers::board_rows(
         imported,
@@ -321,7 +337,7 @@ mod tests {
         let imported =
             pcb_ir::import::ipc2581::import_design(&Ipc2581::parse(xml).unwrap(), resolution)
                 .unwrap();
-        build_odb_model_with_options(&imported, name, options, resolution).unwrap()
+        build_odb_model(&imported, name, options, resolution).unwrap()
     }
 
     fn usb_micro_b() -> Model {
@@ -584,6 +600,7 @@ mod tests {
             "stack4",
             &OdbExportOptions {
                 include_auxiliary_layers: true,
+                ..OdbExportOptions::default()
             },
         );
         let dir = tempfile::tempdir().unwrap();
