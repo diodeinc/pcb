@@ -22,8 +22,8 @@ use odbpp::write::{
     Netlist, NetlistNet, PlaneCutout, PlaneFill, Side, Subnet, SubnetKind, legal_net_name,
 };
 use pcb_ir::dialects::ipc::{
-    Design, FeatureKind as IrFeatureKind, FeatureRole, LayerId, PlatingKind, layer_role,
-    side_for_layer as ir_side,
+    Design, FeatureKind as IrFeatureKind, FeatureOccurrence, FeatureRole, LayerId, PlatingKind,
+    layer_role, side_for_layer as ir_side,
 };
 use pcb_ir::dialects::nc;
 use pcb_ir::geom::path::PathOp;
@@ -94,6 +94,7 @@ pub(super) fn step_connectivity(
                 let reach = pad_reach(imported, feature);
                 pads.push(PadEntry {
                     net,
+                    occ,
                     at,
                     bbox,
                     reach,
@@ -233,12 +234,7 @@ pub(super) fn step_connectivity(
         let Some(&side) = copper_sides.get(pad.copper_idx) else {
             continue;
         };
-        // Probe inside the copper: a custom pad's anchor can sit on its edge.
-        let at = if strictly_inside(pad.bbox, pad.at) {
-            pad.at
-        } else {
-            pad.bbox.center()
-        };
+        let at = probe_point(&imported.feature_region(pad.occ, resolution)?, pad.at);
         raw_points.push((
             pad.net.clone(),
             NetPoint {
@@ -268,6 +264,7 @@ pub(super) fn step_connectivity(
 
 struct PadEntry {
     net: Option<String>,
+    occ: FeatureOccurrence,
     at: Point,
     bbox: BBox,
     /// Distance from `at` to the pad's farthest copper.
@@ -698,8 +695,34 @@ fn bbox_contains(b: BBox, p: Point) -> bool {
         && p.y <= b.max.y + 1e-4
 }
 
-fn strictly_inside(b: BBox, p: Point) -> bool {
-    p.x > b.min.x + 1e-4 && p.x < b.max.x - 1e-4 && p.y > b.min.y + 1e-4 && p.y < b.max.y - 1e-4
+/// A test point inside a pad's copper: its anchor when that lies inside,
+/// else the most interior of a few candidates, since a custom pad's anchor
+/// can sit on its edge or in a recess.
+fn probe_point(copper: &ContourSet, anchor: Point) -> Point {
+    // The smaller distance to the copper's edge along x and along y.
+    let clearance = |p: Point| {
+        let reach = |from: Point, to: Point, t: fn(Point) -> f64| {
+            (copper.segment_spans(from, to).into_iter())
+                .find(|&(a, b)| t(a) <= t(p) && t(p) <= t(b))
+                .map_or(0.0, |(a, b)| (t(p) - t(a)).min(t(b) - t(p)))
+        };
+        let b = copper.bbox();
+        let x = reach(Point::new(b.min.x, p.y), Point::new(b.max.x, p.y), |q| q.x);
+        let y = reach(Point::new(p.x, b.min.y), Point::new(p.x, b.max.y), |q| q.y);
+        x.min(y)
+    };
+    if clearance(anchor) > MATCH_TOL_MM {
+        return anchor;
+    }
+    let b = copper.bbox();
+    let rows = (1..8).map(|k| b.min.y + (b.max.y - b.min.y) * k as f64 / 8.0);
+    let spans =
+        rows.flat_map(|y| copper.segment_spans(Point::new(b.min.x, y), Point::new(b.max.x, y)));
+    let candidates = spans.map(|(a, b)| Point::new((a.x + b.x) / 2.0, a.y));
+    candidates
+        .map(|p| (clearance(p), p))
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .map_or(anchor, |(_, p)| p)
 }
 
 type CellBuckets<V> = HashMap<(usize, (i64, i64)), Vec<(Point, V)>>;

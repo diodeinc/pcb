@@ -466,6 +466,9 @@ mod tests {
           <Set><Pad padstackDefRef="NPTH_PS"><Location x="18" y="18"/><StandardPrimitiveRef id="C3"/></Pad></Set>
           <Set><Pad padstackDefRef="SLOT_PS"><Location x="3" y="12"/><StandardPrimitiveRef id="OV1"/></Pad></Set>
           <Set net="A_B"><Pad padstackDefRef="SLOT_PS"><Location x="3" y="15"/><StandardPrimitiveRef id="OV1"/></Pad></Set>
+          <Set net="N_L"><Pad><Location x="12" y="12"/><Contour><Polygon>
+            <PolyBegin x="0" y="0"/><PolyStepSegment x="2" y="0"/><PolyStepSegment x="2" y="0.5"/><PolyStepSegment x="0.5" y="0.5"/><PolyStepSegment x="0.5" y="2"/><PolyStepSegment x="0" y="2"/><PolyStepSegment x="0" y="0"/>
+          </Polygon></Contour></Pad></Set>
           <Set net="N_EL"><Pad><Location x="12" y="15"/><StandardPrimitiveRef id="EL1"/></Pad></Set>
           <Set net="N_SQ"><Pad><Location x="16" y="2"/><StandardPrimitiveRef id="SQ1"/></Pad></Set>
           <Set net="N_BLIND"><Pad><Location x="16" y="15"/><StandardPrimitiveRef id="C1"/></Pad></Set>
@@ -703,6 +706,26 @@ mod tests {
         // leaves the pads on layers it does not reach.
         assert!(nl.contains(" 16 2 T ") && nl.contains(" 16 15 T "), "{nl}");
         assert!(!nl.contains(" 12 15 "), "a drill covers the ellipse: {nl}");
+        // An L-shaped pad anchored at its corner is probed on its copper,
+        // not at its bounding box's empty center.
+        let l_net = nl
+            .lines()
+            .find_map(|l| l.strip_suffix(" N_L")?.strip_prefix('$'));
+        let l_point = nl
+            .lines()
+            .find(|l| l.split(' ').next() == l_net && !l.starts_with('$'))
+            .unwrap();
+        let xy: Vec<f64> = l_point
+            .split(' ')
+            .skip(2)
+            .take(2)
+            .map(|v| v.parse().unwrap())
+            .collect();
+        let (x, y) = (xy[0] - 12.0, xy[1] - 12.0);
+        assert!(
+            (0.0..=2.0).contains(&x) && (0.0..=2.0).contains(&y) && x.min(y) < 0.5,
+            "{l_point}"
+        );
 
         // A soldermask on both faces covers the bottom too.
         let both = xml.replace(
