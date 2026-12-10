@@ -21,13 +21,15 @@ use odbpp::write::{
     Drill, Eda, EndPoint, Exposure, FeatureKind, Fid, FidKind, Layer, LayerType, Net, NetPoint,
     Netlist, NetlistNet, PlaneCutout, PlaneFill, Side, Subnet, SubnetKind, legal_net_name,
 };
+use pcb_ir::dialects::Side as IrSide;
 use pcb_ir::dialects::ipc::{
-    Design, FeatureKind as IrFeatureKind, FeatureRole, LayerId, PlatingKind,
+    Design, FeatureKind as IrFeatureKind, FeatureRole, LayerId, PlatingKind, layer_role,
+    side_for_layer as ir_side,
 };
 use pcb_ir::dialects::nc;
 use pcb_ir::geom::path::PathOp;
-use pcb_ir::geom::region::{PaintComposer, PreparedRegion};
-use pcb_ir::geom::{BBox, Point, Polarity, Resolution};
+use pcb_ir::geom::region::PreparedRegion;
+use pcb_ir::geom::{BBox, ContourSet, Point, Polarity, Resolution};
 
 use crate::manufacturing::drill::{XncSpanKey, xnc_span_key};
 
@@ -47,8 +49,8 @@ pub(super) fn step_connectivity(
 ) -> Result<(Eda, Netlist)> {
     let copper_rows = map_copper_rows(imported, copper, layers);
     let copper_sides = copper_layer_sides(imported, copper, &copper_rows);
-    let top_mask = mask_openings(imported, step_id, IpcSide::Top, resolution)?;
-    let bot_mask = mask_openings(imported, step_id, IpcSide::Bottom, resolution)?;
+    let top_mask = mask_openings(imported, step_id, IrSide::Top, resolution)?;
+    let bot_mask = mask_openings(imported, step_id, IrSide::Bottom, resolution)?;
     let exposure = |at: Point| match (top_mask.exposes(at), bot_mask.exposes(at)) {
         (true, true) => Exposure::Exposed,
         (true, false) => Exposure::CoveredBottom,
@@ -660,8 +662,8 @@ impl<V> PointIndex<V> {
     }
 }
 
-/// A face's soldermask openings, composed in paint order like the mask
-/// artwork; `None` when the face has no soldermask, so all of it is bare.
+/// A face's soldermask openings, as the step's mask artwork paints them;
+/// `None` when no soldermask reaches the face, so all of it is bare.
 struct MaskOpenings(Option<PreparedRegion>);
 
 impl MaskOpenings {
@@ -675,25 +677,28 @@ impl MaskOpenings {
 fn mask_openings(
     imported: &Design,
     step_id: u32,
-    side: IpcSide,
+    side: IrSide,
     resolution: Resolution,
 ) -> Result<MaskOpenings> {
-    let mut composer = None;
+    let mut images = Vec::new();
     for (index, layer) in imported.layer_definitions.iter().enumerate() {
-        if layer.layer_function != LayerFunction::Soldermask || layer.side != Some(side) {
+        let layer_side = ir_side(layer.side);
+        if layer.layer_function != LayerFunction::Soldermask
+            || !matches!(layer_side, IrSide::None) && layer_side != side
+        {
             continue;
         }
-        let composer = composer.get_or_insert_with(|| PaintComposer::new(resolution));
-        for occ in imported.step_feature_occurrences(step_id, LayerId(index as u32))? {
-            let Some(feature) = imported.feature_definition(occ.id.feature) else {
-                continue;
-            };
-            let polarity = feature.polarity;
-            composer.push(polarity, imported.feature_region(occ, resolution)?);
-        }
+        let doc = imported.materialize_step_layer(step_id, LayerId(index as u32))?;
+        images.push(doc.into_layer_image(
+            0,
+            layer_role(layer.layer_function),
+            layer_side,
+            resolution,
+        )?);
     }
-    Ok(MaskOpenings(match composer {
-        Some(composer) => Some(composer.finish()?.prepare_query()),
-        None => None,
-    }))
+    if images.is_empty() {
+        return Ok(MaskOpenings(None));
+    }
+    let openings = ContourSet::union_all(resolution, images)?;
+    Ok(MaskOpenings(Some(openings.prepare_query())))
 }

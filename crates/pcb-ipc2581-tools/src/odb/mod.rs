@@ -590,6 +590,18 @@ mod tests {
         assert!(nl.contains("0 5.5 5.5 T 0.1 0.1 e c\n"), "{nl}");
         assert!(nl.contains("0 8 10 I 1 1 e c ld="), "{nl}");
         assert!(!nl.contains("18 18 "), "NPTH must stay out of cadnet: {nl}");
+
+        // A soldermask on both faces covers the bottom too.
+        let both = xml.replace(
+            r#"name="B.Mask" layerFunction="SOLDERMASK" side="BOTTOM""#,
+            r#"name="B.Mask" layerFunction="SOLDERMASK" side="BOTH""#,
+        );
+        let both = parse_and_build(&both, "both", &OdbExportOptions::default());
+        let dir = tempfile::tempdir().unwrap();
+        both.write(dir.path()).unwrap();
+        let nl =
+            std::fs::read_to_string(dir.path().join("steps/pcb/netlists/cadnet/netlist")).unwrap();
+        assert!(nl.contains("0 5 5 T 1 1 e s\n"), "{nl}");
     }
 
     #[test]
