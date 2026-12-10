@@ -91,10 +91,12 @@ pub(super) fn step_connectivity(
                 if let Some(row) = row {
                     pad_index.insert(net.as_deref(), row, at, ());
                 }
+                let reach = pad_reach(imported, feature);
                 pads.push(PadEntry {
                     net,
                     at,
                     bbox,
+                    reach,
                     is_via,
                     is_plated,
                     is_fiducial: feature.is_fiducial(),
@@ -126,7 +128,13 @@ pub(super) fn step_connectivity(
     for (object, _) in nc_objects {
         if object.plating != nc::Plating::Plated {
             if let nc::Geometry::Drill { at, diameter } = object.geometry {
-                npth_drills.insert(None, 0, at, diameter / 2.0);
+                let (from, to) =
+                    xnc_span_key(copper, &object.span).layer_numbers(copper.len().max(1));
+                for copper_idx in from.saturating_sub(1)..to.min(copper.len()) {
+                    if let Some(&row) = copper_rows.get(&copper_idx) {
+                        npth_drills.insert(None, row, at, diameter / 2.0);
+                    }
+                }
             }
             continue;
         }
@@ -214,10 +222,11 @@ pub(super) fn step_connectivity(
         }
         let w = (pad.bbox.max.x - pad.bbox.min.x).max(0.0);
         let h = (pad.bbox.max.y - pad.bbox.min.y).max(0.0);
-        // A non-plated drill as wide as the pad leaves no copper to probe.
-        if npth_drills
-            .find(None, 0, pad.at)
-            .is_some_and(|&r| 2.0 * r + MATCH_TOL_MM >= w.max(h))
+        // A non-plated drill through the pad that reaches all its copper
+        // leaves nothing to probe.
+        if row
+            .and_then(|r| npth_drills.find(None, r, pad.at))
+            .is_some_and(|&r| r + MATCH_TOL_MM >= pad.reach)
         {
             continue;
         }
@@ -261,10 +270,40 @@ struct PadEntry {
     net: Option<String>,
     at: Point,
     bbox: BBox,
+    /// Distance from `at` to the pad's farthest copper.
+    reach: f64,
     is_via: bool,
     is_plated: bool,
     is_fiducial: bool,
     copper_idx: usize,
+}
+
+/// An upper bound on the distance from a pad's center to its copper.
+fn pad_reach(imported: &Design, feature: &pcb_ir::dialects::ipc::Feature) -> f64 {
+    let c = feature.center;
+    let b = feature.bbox;
+    let boxed = (b.min.x - c.x)
+        .abs()
+        .max((b.max.x - c.x).abs())
+        .hypot((b.min.y - c.y).abs().max((b.max.y - c.y).abs()));
+    let arena = &imported.geometry.arena;
+    let mut reach = 0.0f64;
+    for path in feature.paths.slice(&arena.paths) {
+        if !path.is_filled() {
+            return boxed;
+        }
+        for contour in arena.contours(path.contours) {
+            for cmd in arena.cmds(*contour) {
+                reach = reach.max(match cmd.op {
+                    PathOp::MoveTo | PathOp::LineTo => (cmd.p0 - c).length(),
+                    PathOp::ArcTo => (cmd.p1 - c).length() + (cmd.p0 - cmd.p1).length(),
+                    PathOp::EllipseTo => return boxed,
+                    PathOp::Close => 0.0,
+                });
+            }
+        }
+    }
+    reach.min(boxed)
 }
 
 fn layer_id_of(imported: &Design, sym: ipc2581::Symbol) -> Option<LayerId> {

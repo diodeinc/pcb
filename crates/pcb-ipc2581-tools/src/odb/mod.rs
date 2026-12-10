@@ -249,9 +249,11 @@ mod tests {
 
     fn parse_and_build(xml: &str, name: &str, options: &OdbExportOptions) -> Model {
         let resolution = Resolution::default();
-        let imported =
-            pcb_ir::import::ipc2581::import_design(&Ipc2581::parse(xml).unwrap(), resolution)
-                .unwrap();
+        let imported = pcb_ir::import::ipc2581::import_design(
+            &Ipc2581::parse(xml).unwrap(),
+            Resolution::default(),
+        )
+        .unwrap();
         build_odb_model(&imported, name, options, resolution).unwrap()
     }
 
@@ -348,6 +350,7 @@ mod tests {
       <EntryStandard id="C01"><Circle diameter="0.1"/></EntryStandard>
       <EntryStandard id="C3"><Circle diameter="3.0"/></EntryStandard>
       <EntryStandard id="OV1"><Oval width="1.2" height="0.6"/></EntryStandard>
+      <EntryStandard id="SQ1"><RectCenter width="1.0" height="1.0"/></EntryStandard>
     </DictionaryStandard>
     <DictionaryLineDesc units="MILLIMETER">
       <EntryLineDesc id="L02"><LineDesc lineEnd="ROUND" lineWidth="0.2"/></EntryLineDesc>
@@ -431,7 +434,10 @@ mod tests {
           <Set net="A_B" padUsage="TOEPRINT"><Pad><Location x="5" y="15"/><StandardPrimitiveRef id="C1"/></Pad></Set>
           <Set net="A_B" padUsage="TOEPRINT"><Pad><Location x="5.5" y="5.5"/><StandardPrimitiveRef id="C01"/></Pad></Set>
           <Set><Pad padstackDefRef="NPTH_PS"><Location x="18" y="18"/><StandardPrimitiveRef id="C3"/></Pad></Set>
+          <Set><Pad padstackDefRef="SLOT_PS"><Location x="3" y="12"/><StandardPrimitiveRef id="OV1"/></Pad></Set>
           <Set net="A_B"><Pad padstackDefRef="SLOT_PS"><Location x="3" y="15"/><StandardPrimitiveRef id="OV1"/></Pad></Set>
+          <Set net="N_SQ"><Pad><Location x="16" y="2"/><StandardPrimitiveRef id="SQ1"/></Pad></Set>
+          <Set net="N_BLIND"><Pad><Location x="16" y="15"/><StandardPrimitiveRef id="C1"/></Pad></Set>
           <Set><Features><Line startX="1" startY="18" endX="3" endY="18"><LineDescRef id="L02"/></Line></Features></Set>
           <Set net="A B" geometryUsage="TEARDROP"><Features><Polygon>
             <PolyBegin x="11.5" y="4.9"/><PolyStepSegment x="11.8" y="4.9"/><PolyStepSegment x="11.8" y="5.1"/><PolyStepSegment x="11.5" y="5.1"/><PolyStepSegment x="11.5" y="4.9"/>
@@ -466,6 +472,8 @@ mod tests {
           <Set net="A_B"><Hole name="H_PF" type="CIRCLE" diameter="1.0" platingStatus="PLATED" plusTol="0.05" minusTol="0.05" x="10" y="10"/></Set>
           <Set><Hole name="H_CAST" type="CIRCLE" diameter="1.0" platingStatus="PLATED" plusTol="0.05" minusTol="0.05" x="0" y="10"/></Set>
           <Set><Hole name="M1" type="CIRCLE" diameter="3.0" platingStatus="NONPLATED" plusTol="0" minusTol="0" x="18" y="18"/></Set>
+          <Set><Hole name="M2" type="CIRCLE" diameter="1.0" platingStatus="NONPLATED" plusTol="0" minusTol="0" x="16" y="2"/></Set>
+          <Set geometry="SLOT_PS"><SlotCavity name="S2" platingStatus="NONPLATED" plusTol="0" minusTol="0"><Location x="3" y="12"/><Oval width="1.0" height="0.4"/></SlotCavity></Set>
           <Set net="A_B" geometry="SLOT_PS"><SlotCavity name="S1" platingStatus="PLATED" plusTol="0" minusTol="0"><Location x="3" y="15"/><Oval width="1.0" height="0.4"/></SlotCavity></Set>
         </LayerFeature>
         <LayerFeature layerRef="DRILL_UVIA">
@@ -476,6 +484,7 @@ mod tests {
         </LayerFeature>
         <LayerFeature layerRef="DRILL_BOT">
           <Set><Hole name="H_BOT" type="CIRCLE" diameter="0.2" platingStatus="VIA" plusTol="0.05" minusTol="0.05" x="15" y="5"/></Set>
+          <Set><Hole name="M_BOT" type="CIRCLE" diameter="1.0" platingStatus="NONPLATED" plusTol="0" minusTol="0" x="16" y="15"/></Set>
         </LayerFeature>
         <LayerFeature layerRef="FAB_DWG">
           <Set><Features><Line startX="1" startY="1" endX="19" endY="1"><LineDescRef id="L02"/></Line></Features></Set>
@@ -523,6 +532,7 @@ mod tests {
                 ("drill_pth_l2_l3", LayerType::Drill),
                 ("drill_pth_l3_l4", LayerType::Drill),
                 ("drill_npth", LayerType::Drill),
+                ("drill_npth_l3_l4", LayerType::Drill),
                 ("FAB_DWG", LayerType::Document),
             ]
         );
@@ -585,6 +595,25 @@ mod tests {
             let attrs = line.split_once(';').unwrap().1;
             assert!(!attrs.split(',').any(|a| a == smd_idx), "{line}");
         }
+        // Each slot of a shared hole-less padstack plates (or not) its own pad.
+        let imported = pcb_ir::import::ipc2581::import_design(
+            &Ipc2581::parse(xml).unwrap(),
+            Resolution::default(),
+        )
+        .unwrap();
+        let plating_at = |y: f64| {
+            let pads = imported.geometry.features.iter();
+            let mut pads = pads.filter(|f| f.kind == pcb_ir::dialects::ipc::FeatureKind::Padstack);
+            pads.find(|f| f.center == pcb_ir::geom::Point::new(3.0, y))
+                .unwrap()
+                .intent
+                .plating
+        };
+        assert_eq!(plating_at(15.0), pcb_ir::dialects::ipc::PlatingKind::Plated);
+        assert_eq!(
+            plating_at(12.0),
+            pcb_ir::dialects::ipc::PlatingKind::NonPlated
+        );
         for opt in 0..=3 {
             assert!(fcu.contains(&format!("{pad_usage_idx}={opt}")), "{fcu}");
         }
@@ -638,6 +667,9 @@ mod tests {
             !nl.contains("18 18 "),
             "NPTH and its drilled-away pad stay out of cadnet: {nl}"
         );
+        // A round drill leaves a square pad's corners, and a blind drill
+        // leaves the pads on layers it does not reach.
+        assert!(nl.contains(" 16 2 T ") && nl.contains(" 16 15 T "), "{nl}");
 
         // A soldermask on both faces covers the bottom too.
         let both = xml.replace(

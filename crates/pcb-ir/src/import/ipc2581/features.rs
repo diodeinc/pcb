@@ -15,7 +15,13 @@ pub(super) struct ExtractContext<'a> {
     /// Physical layer order for slot spans; `None` when the stackup gives
     /// none, so a spanned slot reaches only the layers its span names.
     pub(super) slot_layer_order: Option<Vec<Symbol>>,
-    drilled_padstacks: HashMap<Symbol, PlatingKind>,
+    /// Plating of the drills drawn for hole-less padstacks, by padstack and
+    /// drill location, and by padstack alone when its drills agree.
+    drilled_padstacks: HashMap<(Symbol, Option<(i64, i64)>), PlatingKind>,
+}
+
+fn drill_key(x: f64, y: f64) -> Option<(i64, i64)> {
+    Some(((x * 1e3).round() as i64, (y * 1e3).round() as i64))
 }
 
 impl<'a> ExtractContext<'a> {
@@ -86,30 +92,44 @@ impl<'a> ExtractContext<'a> {
                     continue;
                 };
                 for feature in set.features.slice(&layer_feature.features) {
-                    let status = match feature {
-                        SetFeature::Hole(hole) => hole.plating_status,
-                        SetFeature::Slot(slot) => slot.plating_status,
+                    let (status, x, y) = match feature {
+                        SetFeature::Hole(hole) => (hole.plating_status, hole.x, hole.y),
+                        SetFeature::Slot(slot) => (slot.plating_status, slot.x, slot.y),
                         _ => continue,
                     };
+                    let kind = plating_kind(status);
                     self.drilled_padstacks
-                        .entry(padstack)
-                        .or_insert(plating_kind(status));
+                        .insert((padstack, drill_key(x, y)), kind);
+                    // Drills that disagree leave the padstack's own plating unknown.
+                    self.drilled_padstacks
+                        .entry((padstack, None))
+                        .and_modify(|known| {
+                            if *known != kind {
+                                *known = PlatingKind::None;
+                            }
+                        })
+                        .or_insert(kind);
                 }
             }
         }
     }
 
-    /// A padstack's plating: its hole def's, else that of a drill-layer
-    /// hole or slot drawn for it.
-    fn padstack_plating(&self, padstack: Option<&ipc2581::types::PadStackDef>) -> PlatingKind {
+    /// A padstack's plating: its hole def's, else that of the drill-layer
+    /// hole or slot drawn for it at the pad, else that all its drills share.
+    fn padstack_plating(
+        &self,
+        padstack: Option<&ipc2581::types::PadStackDef>,
+        x: f64,
+        y: f64,
+    ) -> PlatingKind {
         let Some(padstack) = padstack else {
             return PlatingKind::None;
         };
         match &padstack.hole_def {
             Some(hole) => plating_kind(hole.plating_status),
-            None => self
-                .drilled_padstacks
-                .get(&padstack.name)
+            None => [drill_key(x, y), None]
+                .into_iter()
+                .find_map(|at| self.drilled_padstacks.get(&(padstack.name, at)))
                 .copied()
                 .unwrap_or(PlatingKind::None),
         }
@@ -772,7 +792,7 @@ pub(super) fn extract_pad(
     apply_ipc_placement(&mut feature, placement);
     feature.padstack_ref = pad.padstack_def_ref;
     feature.primitive_ref = primitive_ref;
-    feature.intent.plating = context.padstack_plating(padstack);
+    feature.intent.plating = context.padstack_plating(padstack, x, y);
     feature.clears_previous_in_set = void;
     push_pin_ref(doc, &mut feature, pad.pin_ref.as_ref());
 
