@@ -602,6 +602,10 @@ mod tests {
         let nl =
             std::fs::read_to_string(dir.path().join("steps/pcb/netlists/cadnet/netlist")).unwrap();
         assert!(nl.contains("0 5 5 T 1 1 e s\n"), "{nl}");
+        // ...and the matrix gives it a row on each face.
+        let matrix = std::fs::read_to_string(dir.path().join("matrix/matrix")).unwrap();
+        let row = |name: &str| matrix.find(&format!("NAME={name}\n")).unwrap();
+        assert!(row("B.MASK") < row("F.CU") && row("B.CU") < row("B.MASK_2"));
     }
 
     #[test]

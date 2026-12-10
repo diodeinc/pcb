@@ -108,14 +108,17 @@ pub(super) fn lower_layers(
                 }
                 _ => return None,
             };
-            let place = place.unwrap_or(if plan.layer.side == Some(IpcSide::Bottom) {
-                (2, 3 - rank)
-            } else {
-                (0, rank)
-            });
-            Some((place, kind, plan))
+            // A face layer without a side, such as a soldermask on both faces,
+            // gets a row on each face.
+            let places = match (place, plan.layer.side) {
+                (Some(place), _) => vec![place],
+                (None, Some(IpcSide::Top)) => vec![(0, rank)],
+                (None, Some(IpcSide::Bottom)) => vec![(2, 3 - rank)],
+                (None, _) => vec![(0, rank), (2, 3 - rank)],
+            };
+            Some((places, kind, plan))
         })
-        .map(|(place, kind, plan)| {
+        .map(|(places, kind, plan)| {
             let is_vcut = matches!(plan.role, GerberLayerRole::Vcut | GerberLayerRole::Score);
             let per_step = lower_planned_layer_across_steps(
                 imported,
@@ -127,7 +130,7 @@ pub(super) fn lower_layers(
                 is_vcut,
             )?;
             if is_vcut && per_step.iter().all(|l| l.features.is_empty()) {
-                return Ok(None);
+                return Ok(Vec::new());
             }
             let span = is_vcut
                 .then(|| rout_span(imported, copper, plan.layer.span))
@@ -136,17 +139,17 @@ pub(super) fn lower_layers(
                 .get(&plan.layer.name)
                 .map(|&(_, mat)| stackup::layer_attrs(kind, mat))
                 .unwrap_or_default();
-            Ok(Some((
-                place,
-                Layer {
-                    name: imported.resolve(plan.layer.name).to_string(),
-                    kind,
-                    dielectric_name: None,
-                    span,
-                    attrs,
-                },
-                per_step,
-            )))
+            let layer = Layer {
+                name: imported.resolve(plan.layer.name).to_string(),
+                kind,
+                dielectric_name: None,
+                span,
+                attrs,
+            };
+            Ok(places
+                .into_iter()
+                .map(|place| (place, layer.clone(), per_step.clone()))
+                .collect::<Vec<_>>())
         })
         .collect::<Result<Vec<_>>>()?
         .into_iter()
