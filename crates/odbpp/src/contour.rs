@@ -135,7 +135,8 @@ pub(crate) fn check(polygon: &Polygon, mm: f64) -> Vec<Problem> {
 /// tests only the edges at its height.
 pub(crate) struct Ring {
     edges: Vec<(P, P)>,
-    min_y: f64,
+    min: P,
+    max: P,
     band: f64,
     bands: Vec<Vec<usize>>,
 }
@@ -144,9 +145,15 @@ pub(crate) fn ring(island: &Polygon, mm: f64) -> Ring {
     let points = flatten(island, 0.001 / mm);
     let n = points.len();
     let edges: Vec<(P, P)> = (0..n).map(|i| (points[i], points[(i + 1) % n])).collect();
-    let min_y = points.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
-    let max_y = points.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max);
-    let count = ((n as f64).sqrt().ceil() as usize).clamp(1, 1024);
+    let (mut min_x, mut min_y) = (f64::INFINITY, f64::INFINITY);
+    let (mut max_x, mut max_y) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for &p in &points {
+        min_x = min_x.min(p.x);
+        min_y = min_y.min(p.y);
+        max_x = max_x.max(p.x);
+        max_y = max_y.max(p.y);
+    }
+    let count = (n / 4).clamp(1, 2048);
     let band = ((max_y - min_y) / count as f64).max(1e-12);
     let mut bands = vec![Vec::new(); count];
     for (i, (a, b)) in edges.iter().enumerate() {
@@ -157,7 +164,8 @@ pub(crate) fn ring(island: &Polygon, mm: f64) -> Ring {
     }
     Ring {
         edges,
-        min_y,
+        min: P { x: min_x, y: min_y },
+        max: P { x: max_x, y: max_y },
         band,
         bands,
     }
@@ -167,13 +175,21 @@ pub(crate) fn ring(island: &Polygon, mm: f64) -> Ring {
 /// inside or within 2 µm of the outline, which absorbs the chords' 1 µm
 /// error on either side and lets holes touch the island.
 pub(crate) fn hole_inside(ring: &Ring, hole: &Polygon, mm: f64) -> bool {
-    let tolerance = 0.002 / mm;
-    // Coarse chords suffice for the hole: they stay inside its area.
-    flatten(hole, 0.05 / mm).iter().all(|&p| {
-        let band = (p.y - ring.min_y) / ring.band;
+    let tol = 0.002 / mm;
+    let tol2 = tol * tol;
+    let last = ring.bands.len() - 1;
+    let check = |p: P| {
+        if p.x < ring.min.x - tol
+            || p.x > ring.max.x + tol
+            || p.y < ring.min.y - tol
+            || p.y > ring.max.y + tol
+        {
+            return false;
+        }
+        let b = (p.y - ring.min.y) / ring.band;
         let mut inside = false;
-        if band >= 0.0 && (band as usize) < ring.bands.len() {
-            for &i in &ring.bands[band as usize] {
+        if b >= 0.0 && (b as usize) < ring.bands.len() {
+            for &i in &ring.bands[b as usize] {
                 let (a, b) = ring.edges[i];
                 if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x)
                 {
@@ -181,19 +197,29 @@ pub(crate) fn hole_inside(ring: &Ring, hole: &Polygon, mm: f64) -> bool {
                 }
             }
         }
-        inside
-            || ring.edges.iter().any(|&(a, b)| {
+        if inside {
+            return true;
+        }
+        let lo = (((p.y - tol - ring.min.y) / ring.band).max(0.0) as usize).min(last);
+        let hi = (((p.y + tol - ring.min.y) / ring.band).max(0.0) as usize).min(last);
+        (lo..=hi).any(|band| {
+            ring.bands[band].iter().any(|&i| {
+                let (a, b) = ring.edges[i];
                 let (ab, ap) = (b.sub(a), p.sub(a));
                 let t = ((ap.x * ab.x + ap.y * ab.y) / (ab.x * ab.x + ab.y * ab.y).max(1e-300))
                     .clamp(0.0, 1.0);
-                p.sub(P {
-                    x: a.x + ab.x * t,
-                    y: a.y + ab.y * t,
-                })
-                .len()
-                    <= tolerance
+                let (dx, dy) = (p.x - (a.x + ab.x * t), p.y - (a.y + ab.y * t));
+                dx * dx + dy * dy <= tol2
             })
-    })
+        })
+    };
+    if hole.edges.iter().all(|e| matches!(e, Edge::Line { .. })) {
+        std::iter::once(hole.start)
+            .chain(hole.edges.iter().map(|e| e.to()))
+            .all(check)
+    } else {
+        flatten(hole, 0.05 / mm).into_iter().all(check)
+    }
 }
 
 fn is_arc_problem(problem: &Problem) -> bool {

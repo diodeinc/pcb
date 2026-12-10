@@ -6,17 +6,17 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use anyhow::{Context, Result, bail};
 use gerberx2::from_artwork::{ArtworkDocument, ObjectAttributes};
 use ipc2581::Symbol;
-use ipc2581::types::{LayerFunction, LayerSpan, MountType, PackagePinMountType, Side as IpcSide};
+use ipc2581::types::{LayerFunction, MountType, PackagePinMountType, Side as IpcSide};
 use odbpp::from_artwork::{Lowered, Tag, lower_artwork_layer};
 use odbpp::write::{Attr, Drill, DrillType2, Features, Layer, LayerType, Polygon, um};
 use pcb_ir::dialects::ipc::{
     ArtworkScope, BoardArrayFabricationProfile, Design, FeatureKind, LayerId, LayoutPurpose,
-    LayoutStepKind, SpecRef, StepDefinition,
+    LayoutStepKind, SpecRef,
 };
 use pcb_ir::dialects::nc;
 use pcb_ir::geom::path::ContourBuf;
 use pcb_ir::geom::region::simplify_shapes;
-use pcb_ir::geom::{Affine2, BBox, ContourSet, FillRule, Point, Polarity, Resolution, Segment};
+use pcb_ir::geom::{Affine2, BBox, ContourSet, FillRule, Point, Polarity, Resolution};
 use rayon::prelude::*;
 
 use super::{PlannedStep, stackup};
@@ -51,15 +51,10 @@ pub(super) fn lower_layers(
     copper: &[Symbol],
     steps: &[PlannedStep<'_>],
     fab_profile: Option<&BoardArrayFabricationProfile>,
-    single_board: bool,
+    scope: ArtworkScope,
     include_auxiliary_layers: bool,
     resolution: Resolution,
 ) -> Result<(Vec<Layer>, StepRows, StepNc, DrillSummary)> {
-    let scope = if single_board {
-        ArtworkScope::Board
-    } else {
-        ArtworkScope::ArrayFlattened
-    };
     let part = gerber_part_for_ipc_view(imported, scope)?;
     let primitives = standard_primitives(imported);
     let plans = export_layer_plans(
@@ -78,85 +73,100 @@ pub(super) fn lower_layers(
         .collect();
 
     // 1. Physical artwork, V-cut/score rout, and auxiliary document layers.
-    let mut planned = plans
-        .par_iter()
-        .enumerate()
-        .filter_map(|(plan_idx, plan)| {
-            let (kind, rank, place) = match plan.role {
-                GerberLayerRole::Legend => (LayerType::SilkScreen, 0, None),
-                GerberLayerRole::Paste => (LayerType::SolderPaste, 1, None),
-                GerberLayerRole::Soldermask => (LayerType::SolderMask, 2, None),
-                GerberLayerRole::Copper => {
-                    let pos = stackup_by_ref
-                        .get(&plan.layer.name)
-                        .map(|&(idx, _)| idx)
-                        .or_else(|| copper.iter().position(|c| *c == plan.layer.name))?;
-                    (
-                        stackup::copper_layer_type(plan.layer.layer_function),
-                        3,
-                        Some((1, pos)),
-                    )
-                }
-                GerberLayerRole::Vcut | GerberLayerRole::Score => {
-                    (LayerType::Rout, 0, Some((4, plan_idx)))
-                }
-                GerberLayerRole::AssemblyDrawing
-                | GerberLayerRole::FabricationDrawing
-                | GerberLayerRole::Glue
-                | GerberLayerRole::AuxiliaryDrawing => {
-                    (LayerType::Document, 0, Some((5, plan_idx)))
-                }
-                _ => return None,
-            };
-            let places = match place {
-                Some(place) => vec![place],
-                None => {
-                    let (top, bottom) = faces(plan.layer.side);
-                    [(top, (0, rank)), (bottom, (2, 3 - rank))]
-                        .into_iter()
-                        .filter_map(|(on, place)| on.then_some(place))
-                        .collect()
-                }
-            };
-            Some((places, kind, plan))
-        })
-        .map(|(places, kind, plan)| {
-            let is_vcut = matches!(plan.role, GerberLayerRole::Vcut | GerberLayerRole::Score);
-            let per_step = lower_planned_layer_across_steps(
-                imported,
-                &primitives,
-                plan,
-                steps,
-                part,
-                resolution,
-                is_vcut,
-            )?;
-            if is_vcut && per_step.iter().all(|l| l.features.is_empty()) {
-                return Ok(Vec::new());
-            }
-            let span = is_vcut
-                .then(|| rout_span(imported, copper, plan.layer.span))
-                .flatten();
-            let attrs = stackup_by_ref
-                .get(&plan.layer.name)
-                .map(|&(_, mat)| stackup::layer_attrs(kind, mat))
-                .unwrap_or_default();
-            let layer = Layer {
-                name: imported.resolve(plan.layer.name).to_string(),
-                kind,
-                dielectric_name: None,
-                span,
-                attrs,
-            };
-            Ok(places
-                .into_iter()
-                .map(|place| (place, layer.clone(), per_step.clone()))
-                .collect::<Vec<_>>())
-        })
-        .collect::<Result<Vec<_>>>()?
+    let mut planned: Vec<_> = pcb_ir::pool()
+        .install(|| {
+            plans
+                .par_iter()
+                .enumerate()
+                .filter_map(|(plan_idx, plan)| {
+                    let (kind, rank, place) = match plan.role {
+                        GerberLayerRole::Legend => (LayerType::SilkScreen, 0, None),
+                        GerberLayerRole::Paste => (LayerType::SolderPaste, 1, None),
+                        GerberLayerRole::Soldermask => (LayerType::SolderMask, 2, None),
+                        GerberLayerRole::Copper => {
+                            let pos = stackup_by_ref
+                                .get(&plan.layer.name)
+                                .map(|&(idx, _)| idx)
+                                .or_else(|| copper.iter().position(|c| *c == plan.layer.name))?;
+                            (
+                                stackup::copper_layer_type(plan.layer.layer_function),
+                                3,
+                                Some((1, pos)),
+                            )
+                        }
+                        GerberLayerRole::Vcut | GerberLayerRole::Score => {
+                            (LayerType::Rout, 0, Some((4, plan_idx)))
+                        }
+                        GerberLayerRole::AssemblyDrawing
+                        | GerberLayerRole::FabricationDrawing
+                        | GerberLayerRole::Glue
+                        | GerberLayerRole::AuxiliaryDrawing => {
+                            (LayerType::Document, 0, Some((5, plan_idx)))
+                        }
+                        _ => return None,
+                    };
+                    let places = match place {
+                        Some(p) => vec![p],
+                        None => {
+                            let (top, bot) = faces(plan.layer.side);
+                            [(top, (0, rank)), (bot, (2, 3 - rank))]
+                                .into_iter()
+                                .filter_map(|(on, p)| on.then_some(p))
+                                .collect()
+                        }
+                    };
+                    Some((places, kind, plan))
+                })
+                .map(|(places, kind, plan)| {
+                    let is_vcut =
+                        matches!(plan.role, GerberLayerRole::Vcut | GerberLayerRole::Score);
+                    let per_step = lower_planned_layer_across_steps(
+                        imported,
+                        &primitives,
+                        plan,
+                        steps,
+                        part,
+                        resolution,
+                        is_vcut,
+                    )?;
+                    if is_vcut && per_step.iter().all(|l| l.features.is_empty()) {
+                        return Ok(Vec::new());
+                    }
+                    let span = is_vcut
+                        .then(|| {
+                            let ds = plan.layer.span.map_or(nc::DrillSpan::ThroughBoard, |s| {
+                                nc::DrillSpan::FromTo {
+                                    from: s.from_layer,
+                                    to: s.to_layer,
+                                }
+                            });
+                            copper_span_names(imported, copper, xnc_span_key(copper, &ds))
+                        })
+                        .flatten();
+                    let layer = Layer {
+                        name: imported.resolve(plan.layer.name).to_string(),
+                        kind,
+                        dielectric_name: None,
+                        span,
+                        attrs: stackup_by_ref
+                            .get(&plan.layer.name)
+                            .map(|&(_, m)| stackup::layer_attrs(kind, m))
+                            .unwrap_or_default(),
+                    };
+                    let mut rows = Vec::with_capacity(places.len());
+                    for &place in &places[..places.len() - 1] {
+                        rows.push((place, layer.clone(), per_step.clone()));
+                    }
+                    if let Some(&last) = places.last() {
+                        rows.push((last, layer, per_step));
+                    }
+                    Ok(rows)
+                })
+                .collect::<Result<Vec<_>>>()
+        })?
         .into_iter()
         .flatten()
-        .collect::<Vec<_>>();
+        .collect();
 
     // 2. Dielectric rows interleaved between copper layers.
     for (idx, layer) in stackup::dielectric_rows(build) {
@@ -221,7 +231,7 @@ fn lower_planned_layer_across_steps(
         .map(|step| step_plan_artwork(imported, primitives, plan, step.id, part, resolution))
         .collect::<Result<Vec<_>>>()?;
 
-    if steps.len() > 1 && needs_layer_flattening(&artworks, steps) {
+    if needs_layer_flattening(&artworks, steps) {
         let flat = plan_artwork(
             imported,
             primitives,
@@ -315,6 +325,7 @@ fn tag(meta: &ObjectAttributes) -> Tag<String> {
 }
 
 /// Press-fit components, pins, and their step-local positions.
+#[derive(Default)]
 struct PressFitPins {
     components: HashSet<Symbol>,
     pins: HashSet<(Symbol, Symbol)>,
@@ -323,55 +334,45 @@ struct PressFitPins {
 
 impl PressFitPins {
     fn for_step(imported: &Design, step_id: u32) -> Self {
-        let mut components = HashSet::new();
-        let mut pins = HashSet::new();
-        let mut locations = Vec::new();
+        let mut out = Self::default();
         for comp in imported.components.iter().filter(|c| c.step == step_id) {
-            let comp_pressfit = comp.source.mount_type == MountType::PressFit;
-            if comp_pressfit && let Some(ref_des) = comp.source.ref_des {
-                components.insert(ref_des);
+            let comp_pf = comp.source.mount_type == MountType::PressFit;
+            if comp_pf && let Some(ref_des) = comp.source.ref_des {
+                out.components.insert(ref_des);
             }
             let Some(pkg) = comp.package.and_then(|id| imported.package_definition(id)) else {
                 continue;
             };
-            let pkg_pins = pkg
+            let pins = pkg
                 .source
                 .pins
                 .iter()
-                .chain(pkg.source.topside.iter().flat_map(|t| t.pins.iter()));
-            for pin in pkg_pins {
-                if comp_pressfit || pin.mount_type == Some(PackagePinMountType::PressFit) {
-                    if let Some(ref_des) = comp.source.ref_des {
-                        pins.insert((ref_des, pin.number));
-                    }
-                    if let Some(loc) = pin.location {
-                        locations.push(
-                            comp.local_from_component
-                                .transform_point(Point::new(loc.x, loc.y)),
-                        );
-                    }
+                .chain(pkg.source.topside.iter().flat_map(|t| &t.pins));
+            for pin in
+                pins.filter(|p| comp_pf || p.mount_type == Some(PackagePinMountType::PressFit))
+            {
+                if let Some(ref_des) = comp.source.ref_des {
+                    out.pins.insert((ref_des, pin.number));
+                }
+                if let Some(loc) = pin.location {
+                    out.locations.push(
+                        comp.local_from_component
+                            .transform_point(Point::new(loc.x, loc.y)),
+                    );
                 }
             }
         }
-        Self {
-            components,
-            pins,
-            locations,
-        }
+        out
     }
 
     fn matches(&self, object: &nc::Object, center: Point) -> bool {
-        if let Some(comp) = object.component {
-            if self.components.contains(&comp) {
-                return true;
-            }
-            if let Some(pin) = object.pin
-                && self.pins.contains(&(comp, pin))
-            {
-                return true;
-            }
-        }
-        self.locations
+        object.component.is_some_and(|comp| {
+            self.components.contains(&comp)
+                || object
+                    .pin
+                    .is_some_and(|pin| self.pins.contains(&(comp, pin)))
+        }) || self
+            .locations
             .iter()
             .any(|p| (p.x - center.x).hypot(p.y - center.y) <= 0.01)
     }
@@ -413,7 +414,7 @@ fn nc_with_laser_for_step(imported: &Design, step_id: u32) -> Result<Vec<(nc::Ob
             .layers
             .first()
             .is_some_and(|l| has_laser_spec(imported, l.spec_refs.slice(&doc.spec_refs)));
-        let feature_laser: Vec<bool> = doc
+        let mut feature_laser = doc
             .layers
             .iter()
             .flat_map(|l| l.features.slice(&doc.features))
@@ -422,20 +423,14 @@ fn nc_with_laser_for_step(imported: &Design, step_id: u32) -> Result<Vec<(nc::Ob
                 layer_laser
                     || has_laser_spec(imported, f.spec_refs.slice(&doc.spec_refs))
                     || f.set.is_some_and(|idx| {
-                        has_laser_spec(
-                            imported,
-                            doc.feature_sets[idx as usize]
-                                .spec_refs
-                                .slice(&doc.spec_refs),
-                        )
+                        let refs = doc.feature_sets[idx as usize]
+                            .spec_refs
+                            .slice(&doc.spec_refs);
+                        has_laser_spec(imported, refs)
                     })
-            })
-            .collect();
-        for (idx, object) in nc.objects.into_iter().enumerate() {
-            out.push((
-                object,
-                feature_laser.get(idx).copied().unwrap_or(layer_laser),
-            ));
+            });
+        for object in nc.objects {
+            out.push((object, feature_laser.next().unwrap_or(layer_laser)));
         }
     }
     Ok(out)
@@ -493,11 +488,12 @@ fn drill_rows_across_steps(
                 && object.plating == nc::Plating::Plated
                 && object.function == nc::Function::Component
                 && edges.cuts_in_step(step.id, start, diameter);
-            let mut attrs = Vec::new();
-            if castellated {
-                summary.has_castellated = true;
-                attrs.push(Attr::set("castellated"));
-            }
+            summary.has_castellated |= castellated;
+            let attrs: &[Attr] = if castellated {
+                &[Attr::set("castellated")]
+            } else {
+                &[]
+            };
 
             let span = xnc_span_key(copper, &object.span);
             let (_, per_step) = groups.entry((object.plating, span)).or_insert_with(|| {
@@ -506,10 +502,9 @@ fn drill_rows_across_steps(
                     nc::Plating::Plated => "pth",
                     nc::Plating::NonPlated => "npth",
                 };
-                let copper_name = |index: usize| imported.resolve(copper[index - 1]).to_string();
-                let mut layer_attrs = Vec::new();
                 // A blind drill reaching the bottom copper layer without reaching
                 // the top layer is drilled from the bottom side.
+                let mut layer_attrs = Vec::new();
                 if matches!(span, XncSpanKey::FromTo { .. }) && from > 1 && to == copper.len() {
                     layer_attrs.push((".drill_layer_direction".into(), "bottom2top".into()));
                 }
@@ -520,7 +515,7 @@ fn drill_rows_across_steps(
                     },
                     kind: LayerType::Drill,
                     dielectric_name: None,
-                    span: (!copper.is_empty()).then(|| (copper_name(from), copper_name(to))),
+                    span: copper_span_names(imported, copper, span),
                     attrs: layer_attrs,
                 };
                 (layer, vec![Lowered::default(); steps.len()])
@@ -529,7 +524,7 @@ fn drill_rows_across_steps(
             let lowered = &mut per_step[step_idx];
             let index = lowered
                 .features
-                .hole(start, end, diameter, drill, type2, &attrs);
+                .hole(start, end, diameter, drill, type2, attrs);
             if let Some(net) = object.net {
                 lowered
                     .nets
@@ -542,22 +537,15 @@ fn drill_rows_across_steps(
     Ok((groups.into_values().collect(), step_ncs, summary))
 }
 
-fn rout_span(
+fn copper_span_names(
     imported: &Design,
     copper: &[Symbol],
-    span: Option<LayerSpan>,
+    span: XncSpanKey,
 ) -> Option<(String, String)> {
     if copper.is_empty() {
         return None;
     }
-    let drill_span = match span {
-        Some(span) => nc::DrillSpan::FromTo {
-            from: span.from_layer,
-            to: span.to_layer,
-        },
-        None => nc::DrillSpan::ThroughBoard,
-    };
-    let (from, to) = xnc_span_key(copper, &drill_span).layer_numbers(copper.len());
+    let (from, to) = span.layer_numbers(copper.len());
     Some((
         imported.resolve(copper[from - 1]).to_string(),
         imported.resolve(copper[to - 1]).to_string(),
@@ -580,53 +568,42 @@ fn assembly_panel_outline_row(
         return Ok(None);
     }
     let root_index = steps.len() - 1;
-    let direct_children: HashSet<Symbol> = steps[root_index]
-        .def
-        .step_repeats
-        .iter()
-        .filter(|r| r.nx > 0 && r.ny > 0)
-        .map(|r| r.step_ref)
-        .collect();
-    let deeper_children: HashSet<Symbol> = steps[..root_index]
-        .iter()
-        .flat_map(|s| s.def.step_repeats.iter())
-        .filter(|r| r.nx > 0 && r.ny > 0)
-        .map(|r| r.step_ref)
-        .collect();
+    let repeat_refs = |slice: &[PlannedStep<'_>]| -> HashSet<Symbol> {
+        slice
+            .iter()
+            .flat_map(|s| &s.def.step_repeats)
+            .filter(|r| r.nx > 0 && r.ny > 0)
+            .map(|r| r.step_ref)
+            .collect()
+    };
+    let direct_children = repeat_refs(&steps[root_index..]);
+    let deeper_children = repeat_refs(&steps[..root_index]);
 
     let mut per_step = vec![Lowered::default(); steps.len()];
     if direct_children.is_disjoint(&deeper_children) {
         let doc = &imported.geometry;
         for (idx, step) in steps[..root_index].iter().enumerate() {
-            if !direct_children.contains(&step.def.name) {
-                continue;
-            }
             let layout_step = &doc.layout.steps[step.id as usize];
-            if layout_step.kind != LayoutStepKind::Panel {
+            if !direct_children.contains(&step.def.name)
+                || layout_step.kind != LayoutStepKind::Panel
+            {
                 continue;
             }
-            let contours: Vec<ContourBuf> = layout_step
-                .profiles
-                .indices()
-                .flat_map(|p| {
-                    doc.transformed_path_contours(
-                        doc.profiles[p as usize].outer_path,
-                        Affine2::IDENTITY,
-                    )
-                })
-                .collect();
-            if !contours.is_empty() {
-                per_step[idx].features = stroke_contours(&contours, resolution)?;
-            }
+            let contours = layout_step.profiles.indices().flat_map(|p| {
+                doc.transformed_path_contours(
+                    doc.profiles[p as usize].outer_path,
+                    Affine2::IDENTITY,
+                )
+            });
+            per_step[idx].features = stroke_contours(contours, resolution)?;
         }
     } else {
-        let contours: Vec<ContourBuf> = fab_profile
+        let contours = fab_profile
             .assembly_panel_outlines
             .iter()
             .flatten()
-            .cloned()
-            .collect();
-        per_step[root_index].features = stroke_contours(&contours, resolution)?;
+            .cloned();
+        per_step[root_index].features = stroke_contours(contours, resolution)?;
     }
 
     if per_step.iter().all(|l| l.features.is_empty()) {
@@ -644,28 +621,15 @@ fn assembly_panel_outline_row(
     )))
 }
 
-fn stroke_contours(contours: &[ContourBuf], resolution: Resolution) -> Result<Features> {
+fn stroke_contours(
+    contours: impl IntoIterator<Item = ContourBuf>,
+    resolution: Resolution,
+) -> Result<Features> {
     let symbol = format!("r{}", um(PROFILE_STROKE_WIDTH_MM));
     let mut features = Features::default();
     for contour in contours {
         for segment in contour.flattened_curves(resolution.accuracy)?.segments() {
-            match segment {
-                Segment::Line { start, end } => {
-                    features.line(start, end, &symbol, Polarity::Dark, &[]);
-                }
-                Segment::Arc(arc) => {
-                    features.arc(
-                        arc.start,
-                        arc.end,
-                        arc.center,
-                        arc.clockwise,
-                        &symbol,
-                        Polarity::Dark,
-                        &[],
-                    );
-                }
-                Segment::Ellipse(_) => unreachable!("flattened curves are lines and arcs"),
-            }
+            features.segment(segment, &symbol, Polarity::Dark, &[]);
         }
     }
     Ok(features)
@@ -705,7 +669,7 @@ pub(super) fn step_profiles(
             if !outers.is_empty() {
                 profile_from_contours(&outers, &cutouts, false, resolution)?
             } else if !step.repeats.is_empty() {
-                fallback_bbox_profile(imported, step.def, &bboxes)?
+                fallback_bbox_profile(imported, step, &bboxes)?
             } else {
                 bail!("the board has no profile to bound its ODB++ step");
             }
@@ -761,14 +725,15 @@ fn profile_from_contours(
         ),
     };
 
-    let mut out = Vec::with_capacity(best.len());
-    for (i, ring) in best.into_iter().enumerate() {
-        let poly = clean_polygon(ring);
-        if poly.len() >= 3 {
-            out.push((poly, i > 0));
-        }
-    }
-    if out.is_empty() || out[0].1 {
+    let out: Vec<_> = best
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, ring)| {
+            let poly = clean_polygon(ring);
+            (poly.len() >= 3).then_some((poly, i > 0))
+        })
+        .collect();
+    if out.first().is_none_or(|(_, hole)| *hole) {
         bail!("step profile produced no valid outer island");
     }
     Ok(out)
@@ -778,13 +743,8 @@ fn profile_from_contours(
 /// identically at ODB++'s 1 nm coordinate precision.
 fn clean_polygon(ring: Vec<[f64; 2]>) -> Polygon {
     let key = |p: Point| ((p.x * 1e6).round() as i64, (p.y * 1e6).round() as i64);
-    let mut poly: Polygon = Vec::with_capacity(ring.len());
-    for [x, y] in ring {
-        let p = Point::new(x, y);
-        if poly.last().is_none_or(|&prev| key(prev) != key(p)) {
-            poly.push(p);
-        }
-    }
+    let mut poly: Polygon = ring.into_iter().map(|[x, y]| Point::new(x, y)).collect();
+    poly.dedup_by(|a, b| key(*a) == key(*b));
     while poly.len() > 1 && key(poly[0]) == key(*poly.last().unwrap()) {
         poly.pop();
     }
@@ -795,51 +755,45 @@ fn clean_polygon(ring: Vec<[f64; 2]>) -> Polygon {
 /// `<Profile>`, enclosing its placed child steps and its own layers.
 fn fallback_bbox_profile(
     imported: &Design,
-    step: &StepDefinition,
+    step: &PlannedStep<'_>,
     child_bboxes: &HashMap<Symbol, BBox>,
 ) -> Result<Vec<(Polygon, bool)>> {
-    let mut bbox = BBox::empty();
-    if let Some(step_id) = imported.step_id(step.name) {
-        bbox = bbox.union(imported.geometry.layout.steps[step_id as usize].bbox);
-        for sl in &imported.step_layers {
-            if sl.step == step_id {
-                bbox = bbox.union(imported.geometry.layers[sl.document_layer as usize].bbox);
-            }
-        }
+    let mut bbox = imported.geometry.layout.steps[step.id as usize].bbox;
+    for sl in imported.step_layers.iter().filter(|sl| sl.step == step.id) {
+        bbox = bbox.union(imported.geometry.layers[sl.document_layer as usize].bbox);
     }
-    for repeat in &step.step_repeats {
-        if repeat.nx == 0 || repeat.ny == 0 {
-            continue;
-        }
-        let Some(&child_bbox) = child_bboxes.get(&repeat.step_ref) else {
+    for r in step
+        .def
+        .step_repeats
+        .iter()
+        .filter(|r| r.nx > 0 && r.ny > 0)
+    {
+        let Some(&cb) = child_bboxes.get(&r.step_ref).filter(|b| !b.is_empty()) else {
             continue;
         };
-        if child_bbox.is_empty() {
-            continue;
-        }
-        let child_datum = imported
+        let datum = imported
             .steps
             .iter()
-            .find(|s| s.name == repeat.step_ref)
+            .find(|s| s.name == r.step_ref)
             .and_then(|s| s.datum)
             .map_or(Point::ZERO, |d| Point::new(d.x, d.y));
+        let (sin, cos) = r.angle.to_radians().sin_cos();
+        let mirror = if r.mirror { -1.0 } else { 1.0 };
         let corners = [
-            Point::new(child_bbox.min.x, child_bbox.min.y),
-            Point::new(child_bbox.max.x, child_bbox.min.y),
-            Point::new(child_bbox.max.x, child_bbox.max.y),
-            Point::new(child_bbox.min.x, child_bbox.max.y),
-        ];
-        let (sin, cos) = repeat.angle.to_radians().sin_cos();
-        for iy in 0..repeat.ny {
-            for ix in 0..repeat.nx {
-                let tx = repeat.x + f64::from(ix) * repeat.dx;
-                let ty = repeat.y + f64::from(iy) * repeat.dy;
+            (cb.min.x, cb.min.y),
+            (cb.max.x, cb.min.y),
+            (cb.max.x, cb.max.y),
+            (cb.min.x, cb.max.y),
+        ]
+        .map(|(x, y)| {
+            let (qx, qy) = (x - datum.x, y - datum.y);
+            Point::new(mirror * (cos * qx - sin * qy), sin * qx + cos * qy)
+        });
+        for iy in [0, r.ny - 1] {
+            for ix in [0, r.nx - 1] {
+                let (tx, ty) = (r.x + f64::from(ix) * r.dx, r.y + f64::from(iy) * r.dy);
                 for c in corners {
-                    let (qx, qy) = (c.x - child_datum.x, c.y - child_datum.y);
-                    let rx = cos * qx - sin * qy;
-                    let ry = sin * qx + cos * qy;
-                    let mx = if repeat.mirror { -rx } else { rx };
-                    bbox.include_point(Point::new(tx + mx, ty + ry));
+                    bbox.include_point(Point::new(tx + c.x, ty + c.y));
                 }
             }
         }
@@ -847,7 +801,7 @@ fn fallback_bbox_profile(
     if bbox.is_empty() {
         bail!(
             "Step '{}' has no profile or geometry to bound its ODB++ step",
-            imported.resolve(step.name)
+            step.name
         );
     }
     let pad = if bbox.width() <= 0.0 || bbox.height() <= 0.0 {
@@ -855,8 +809,12 @@ fn fallback_bbox_profile(
     } else {
         0.0
     };
-    let (x0, y0) = (bbox.min.x - pad, bbox.min.y - pad);
-    let (x1, y1) = (bbox.max.x + pad, bbox.max.y + pad);
+    let (x0, y0, x1, y1) = (
+        bbox.min.x - pad,
+        bbox.min.y - pad,
+        bbox.max.x + pad,
+        bbox.max.y + pad,
+    );
     Ok(vec![(
         vec![
             Point::new(x0, y0),

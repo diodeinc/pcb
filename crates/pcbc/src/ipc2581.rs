@@ -899,13 +899,16 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
             layout_target,
             output,
             include_auxiliary_layers,
-        } => {
-            let ipc =
-                pcb_ipc2581_tools::ipc2581::Ipc2581::parse(&utils::file::load_ipc_file(&file)?)?;
-            let imported = pcb_ir::import::ipc2581::import_design(&ipc, resolution)?;
-            let name = file
-                .file_stem()
-                .map_or("board".into(), |stem| stem.to_string_lossy());
+        } => pcb_ir::pool().install(|| {
+            let xml = utils::file::load_ipc_file(&file)?;
+            let ipc = pcb_ipc2581_tools::ipc2581::Ipc2581::parse(&xml)?;
+            drop(xml);
+            let imported = pcb_ipc2581_tools::odb::import_design_for_odb(
+                ipc,
+                include_auxiliary_layers,
+                resolution,
+            )?;
+            let name = file.file_stem().map_or("board".into(), |s| s.to_string_lossy());
             let model = pcb_ipc2581_tools::odb::build_odb_model(
                 &imported,
                 &name,
@@ -915,6 +918,7 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
                 },
                 resolution,
             )?;
+            drop(imported);
             let report = model.write(&output)?;
             println!(
                 "✓ IPC-2581 exported ODB++ with {} step(s), {} layer(s) and {} validator warning(s) to {}",
@@ -924,7 +928,7 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
                 output.display()
             );
             Ok(())
-        }
+        }),
         Commands::Warp { file, report } => {
             commands::warp::execute(&file, report.as_deref(), resolution)
         }

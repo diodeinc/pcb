@@ -33,3 +33,19 @@ pub mod dialects;
 pub mod geom;
 pub mod import;
 pub mod render;
+
+/// Shared worker pool capped at 4 threads to avoid per-thread allocator arena bloat.
+pub fn pool() -> &'static rayon::ThreadPool {
+    static POOL: std::sync::OnceLock<rayon::ThreadPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let env = std::env::var("RAYON_NUM_THREADS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok());
+        let avail = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let threads = env.unwrap_or(avail).clamp(1, 4);
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .expect("rayon thread pool")
+    })
+}

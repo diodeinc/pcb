@@ -4,9 +4,9 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use pcb_ir::geom::{Point, Polarity};
+use pcb_ir::geom::{Point, Polarity, Segment};
 
-use super::{mm, um};
+use super::{Mm, um};
 
 /// A closed surface polygon: its vertices, the last joining back to the
 /// first.
@@ -14,43 +14,21 @@ pub type Polygon = Vec<Point>;
 
 /// An attribute assignment on a feature, by system attribute name such as
 /// `.smd` or `.pad_usage`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Attr {
     pub name: &'static str,
-    pub value: Value,
-}
-
-/// An attribute's value, as its type in the attribute's definition writes it.
-#[derive(Debug, Clone, PartialEq)]
-pub enum Value {
-    /// A BOOLEAN attribute that is set.
-    Set,
-    /// An OPTION attribute, by the index of its option.
-    Option(usize),
-    Integer(i64),
-    Float(f64),
-    Text(String),
+    pub option: Option<usize>,
 }
 
 impl Attr {
     pub fn set(name: &'static str) -> Self {
-        Self {
-            name,
-            value: Value::Set,
-        }
+        Self { name, option: None }
     }
 
     pub fn option(name: &'static str, index: usize) -> Self {
         Self {
             name,
-            value: Value::Option(index),
-        }
-    }
-
-    pub fn text(name: &'static str, text: impl Into<String>) -> Self {
-        Self {
-            name,
-            value: Value::Text(text.into()),
+            option: Some(index),
         }
     }
 }
@@ -92,9 +70,7 @@ pub enum FeatureKind {
 pub struct Features {
     symbols: Table,
     attr_names: Table,
-    attr_texts: Table,
     records: String,
-    count: usize,
     kinds: Vec<FeatureKind>,
     /// The drill tools of the holes written, in first use.
     pub(super) tools: Vec<(Drill, DrillType2, String)>,
@@ -112,9 +88,10 @@ impl Table {
         if let Some(&index) = self.index.get(name) {
             return index;
         }
+        let id = self.names.len();
         self.names.push(name.to_string());
-        self.index.insert(name.to_string(), self.names.len() - 1);
-        self.names.len() - 1
+        self.index.insert(name.to_string(), id);
+        id
     }
 
     fn write(&self, out: &mut String, title: &str, sigil: char) {
@@ -130,12 +107,12 @@ impl Table {
 
 impl Features {
     pub fn is_empty(&self) -> bool {
-        self.count == 0
+        self.kinds.is_empty()
     }
 
     /// The number of records so far, and so the index of the next.
     pub fn len(&self) -> usize {
-        self.count
+        self.kinds.len()
     }
 
     /// Each recorded feature's kind, indexed identically to `FID` feature
@@ -151,29 +128,22 @@ impl Features {
             for (i, attr) in attrs.iter().enumerate() {
                 let name = self.attr_names.get(attr.name);
                 let sep = if i == 0 { "" } else { "," };
-                let _ = match &attr.value {
-                    Value::Set => write!(self.records, "{sep}{name}"),
-                    Value::Option(v) => write!(self.records, "{sep}{name}={v}"),
-                    Value::Integer(v) => write!(self.records, "{sep}{name}={v}"),
-                    Value::Float(v) => write!(self.records, "{sep}{name}={}", mm(*v)),
-                    Value::Text(text) => {
-                        let text = self.attr_texts.get(text);
-                        write!(self.records, "{sep}{name}={text}")
-                    }
+                let _ = match attr.option {
+                    None => write!(self.records, "{sep}{name}"),
+                    Some(v) => write!(self.records, "{sep}{name}={v}"),
                 };
             }
         }
         self.records.push('\n');
         self.kinds.push(kind);
-        self.count += 1;
-        self.count - 1
+        self.kinds.len() - 1
     }
 
     /// A standard symbol stamped at `at`.
     pub fn pad(&mut self, at: Point, symbol: &str, polarity: Polarity, attrs: &[Attr]) -> usize {
         let symbol = self.symbols.get(symbol);
         let p = polarity_code(polarity);
-        let _ = write!(self.records, "P {} {} {symbol} {p} 0 0", mm(at.x), mm(at.y));
+        let _ = write!(self.records, "P {} {} {symbol} {p} 0 0", Mm(at.x), Mm(at.y));
         self.finish(attrs, FeatureKind::Pad { at, polarity })
     }
 
@@ -232,10 +202,10 @@ impl Features {
         let _ = write!(
             self.records,
             "L {} {} {} {} {symbol} {p} 0",
-            mm(start.x),
-            mm(start.y),
-            mm(end.x),
-            mm(end.y)
+            Mm(start.x),
+            Mm(start.y),
+            Mm(end.x),
+            Mm(end.y)
         );
         self.finish(attrs, FeatureKind::Line { polarity })
     }
@@ -257,15 +227,24 @@ impl Features {
         let _ = write!(
             self.records,
             "A {} {} {} {} {} {} {symbol} {p} 0 {}",
-            mm(start.x),
-            mm(start.y),
-            mm(end.x),
-            mm(end.y),
-            mm(center.x),
-            mm(center.y),
+            Mm(start.x),
+            Mm(start.y),
+            Mm(end.x),
+            Mm(end.y),
+            Mm(center.x),
+            Mm(center.y),
             if clockwise { 'Y' } else { 'N' }
         );
         self.finish(attrs, FeatureKind::Arc { polarity })
+    }
+
+    /// A line or circular arc drawn with `symbol`.
+    pub fn segment(&mut self, seg: Segment, sym: &str, pol: Polarity, attrs: &[Attr]) {
+        match seg {
+            Segment::Line { start, end } => self.line(start, end, sym, pol, attrs),
+            Segment::Arc(a) => self.arc(a.start, a.end, a.center, a.clockwise, sym, pol, attrs),
+            Segment::Ellipse(_) => unreachable!("flattened curves are lines and circular arcs"),
+        };
     }
 
     /// A surface of islands and holes, given in containment order: each
@@ -278,25 +257,35 @@ impl Features {
         attrs: &[Attr],
     ) -> usize {
         let _ = write!(self.records, "S {} 0", polarity_code(polarity));
-        let center = surface_center(polygons);
+        let (mut min, mut max) = (
+            Point::new(f64::INFINITY, f64::INFINITY),
+            Point::new(f64::NEG_INFINITY, f64::NEG_INFINITY),
+        );
+        for p in polygons.iter().filter(|(_, h)| !*h).flat_map(|(p, _)| p) {
+            min = Point::new(min.x.min(p.x), min.y.min(p.y));
+            max = Point::new(max.x.max(p.x), max.y.max(p.y));
+        }
+        let center = if min.x.is_finite() {
+            Point::new((min.x + max.x) / 2.0, (min.y + max.y) / 2.0)
+        } else {
+            Point::default()
+        };
         let index = self.finish(attrs, FeatureKind::Surface { center, polarity });
         for (polygon, hole) in polygons {
-            let Some(start) = polygon.first() else {
+            let Some(&start) = polygon.first() else {
                 continue;
             };
             let kind = if *hole { 'H' } else { 'I' };
-            let _ = writeln!(self.records, "OB {} {} {kind}", mm(start.x), mm(start.y));
-            let rest = polygon[1..].iter().chain([start]);
-            let rest: Vec<_> = if (signed_area(polygon) > 0.0) == *hole {
-                rest.collect()
-            } else {
-                // The reverse outline from the same start.
-                polygon[1..].iter().rev().chain([start]).collect()
+            let _ = writeln!(self.records, "OB {} {} {kind}", Mm(start.x), Mm(start.y));
+            let mut emit = |p: &Point| {
+                let _ = writeln!(self.records, "OS {} {}", Mm(p.x), Mm(p.y));
             };
-            for to in rest {
-                let _ = writeln!(self.records, "OS {} {}", mm(to.x), mm(to.y));
+            if (signed_area(polygon) > 0.0) == *hole {
+                polygon[1..].iter().for_each(&mut emit);
+            } else {
+                polygon[1..].iter().rev().for_each(&mut emit);
             }
-            self.records.push_str("OE\n");
+            let _ = writeln!(self.records, "OS {} {}\nOE", Mm(start.x), Mm(start.y));
         }
         self.records.push_str("SE\n");
         index
@@ -304,12 +293,11 @@ impl Features {
 
     /// The file's text.
     pub fn text(&self) -> String {
-        let mut out = format!("UNITS=MM\nF {}\n", self.count);
+        let mut out = String::with_capacity(self.records.len() + 256);
+        let _ = write!(out, "UNITS=MM\nF {}\n", self.kinds.len());
         self.symbols.write(&mut out, "Feature symbol names", '$');
         self.attr_names
             .write(&mut out, "Feature attribute names", '@');
-        self.attr_texts
-            .write(&mut out, "Feature attribute text strings", '&');
         out.push_str("#\n#Layer features\n#\n");
         out.push_str(&self.records);
         out
@@ -325,32 +313,6 @@ fn signed_area(polygon: &[Point]) -> f64 {
         .sum()
 }
 
-fn surface_center(polygons: &[(Polygon, bool)]) -> Point {
-    let mut min_x = f64::INFINITY;
-    let mut min_y = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
-    for (poly, hole) in polygons {
-        if *hole {
-            continue;
-        }
-        for p in poly {
-            min_x = min_x.min(p.x);
-            min_y = min_y.min(p.y);
-            max_x = max_x.max(p.x);
-            max_y = max_y.max(p.y);
-        }
-    }
-    if min_x.is_finite() {
-        Point::new((min_x + max_x) / 2.0, (min_y + max_y) / 2.0)
-    } else {
-        Point::default()
-    }
-}
-
 fn polarity_code(polarity: Polarity) -> char {
-    match polarity {
-        Polarity::Dark => 'P',
-        Polarity::Clear => 'N',
-    }
+    if polarity == Polarity::Dark { 'P' } else { 'N' }
 }

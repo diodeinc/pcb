@@ -166,6 +166,11 @@ impl Ipc2581 {
         self.ecad.as_ref()
     }
 
+    /// Take the Ecad section out of the document, leaving `None` in its place.
+    pub fn take_ecad(&mut self) -> Option<Ecad> {
+        self.ecad.take()
+    }
+
     /// Get the Content-referenced BOM, or the first BOM if no reference matches.
     pub fn bom(&self) -> Option<&Bom> {
         self.content
