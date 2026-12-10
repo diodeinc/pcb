@@ -63,6 +63,7 @@ pub fn import_design_for_odb(
         include_auxiliary_layers
             || step.profile.is_none()
             || layer.layer_function.is_fabrication()
+            || layer.layer_function.is_coating()
             || crate::layers::is_copper(layer.layer_function)
             || matches!(
                 layer.layer_function,
@@ -74,6 +75,7 @@ pub fn import_design_for_odb(
                     | F::BoardOutline
                     | F::VCut
                     | F::Score
+                    | F::HoleFill
             )
     })
 }
@@ -415,6 +417,9 @@ mod tests {
       <Layer name="DRILL_BURIED" layerFunction="DRILL" side="INTERNAL" polarity="POSITIVE"><Span fromLayer="In1.Cu" toLayer="In2.Cu"/></Layer>
       <Layer name="DRILL_BOT" layerFunction="DRILL" side="ALL" polarity="POSITIVE"><Span fromLayer="In2.Cu" toLayer="B.Cu"/></Layer>
       <Layer name="FAB_DWG" layerFunction="DOCUMENT" side="TOP" polarity="POSITIVE"/>
+      <Layer name="FILL" layerFunction="HOLEFILL" side="ALL" polarity="POSITIVE"><Span fromLayer="F.Cu" toLayer="B.Cu"/></Layer>
+      <Layer name="PLUG_T" layerFunction="HOLEFILL" side="TOP" polarity="POSITIVE"/>
+      <Layer name="COVER_B" layerFunction="COATINGNONCOND" side="BOTTOM" polarity="POSITIVE"/>
       <Stackup name="STACK" overallThickness="1.6" tolPlus="0.16" tolMinus="0.16" whereMeasured="METAL">
         <StackupGroup name="MAIN" thickness="1.6" tolPlus="0.16" tolMinus="0.16">
           <StackupLayer layerOrGroupRef="FINISH" thickness="0" tolPlus="0" tolMinus="0" sequence="1"><SpecRef id="SPEC_FINISH"/></StackupLayer>
@@ -535,6 +540,16 @@ mod tests {
         <LayerFeature layerRef="FAB_DWG">
           <Set><Features><Line startX="1" startY="1" endX="19" endY="1"><LineDescRef id="L02"/></Line></Features></Set>
         </LayerFeature>
+        <LayerFeature layerRef="FILL">
+          <Set><Pad><Location x="12" y="5"/><StandardPrimitiveRef id="C05"/></Pad></Set>
+          <Set><Pad><Location x="10" y="10"/><StandardPrimitiveRef id="C05"/></Pad></Set>
+        </LayerFeature>
+        <LayerFeature layerRef="PLUG_T">
+          <Set><Pad><Location x="7" y="5"/><StandardPrimitiveRef id="C05"/></Pad></Set>
+        </LayerFeature>
+        <LayerFeature layerRef="COVER_B">
+          <Set><Pad><Location x="12" y="5"/><StandardPrimitiveRef id="C05"/></Pad></Set>
+        </LayerFeature>
       </Step>
     </CadData>
   </Ecad>
@@ -542,6 +557,7 @@ mod tests {
 
         let base = parse_and_build(xml, "stack4", &OdbExportOptions::default());
         assert!(!base.layers.iter().any(|l| l.name == "FAB_DWG"));
+        assert!(base.layers.iter().any(|l| l.name == "filling_F.Cu-B.Cu"));
 
         let model = parse_and_build(
             xml,
@@ -579,6 +595,8 @@ mod tests {
                 ("drill_pth_l3_l4", LayerType::Drill),
                 ("drill_npth", LayerType::Drill),
                 ("drill_npth_l3_l4", LayerType::Drill),
+                ("filling_F.Cu-B.Cu", LayerType::Document),
+                ("plugging_front", LayerType::Document),
                 ("FAB_DWG", LayerType::Document),
             ]
         );
@@ -591,6 +609,25 @@ mod tests {
         assert!(matrix.contains("DIELECTRIC_TYPE=CORE\nDIELECTRIC_NAME=FR4-TG170\n"));
         assert!(matrix.contains("CONTEXT=MISC\nTYPE=DOCUMENT\nNAME=FAB_DWG\n"));
         assert!(matrix.contains("ID="));
+
+        // Filled and plugged vias get KiCad's documents of their holes and
+        // their IPC-4761 type per side; the bottom covering makes V1's 6.
+        let holes = |layer: &str| {
+            read(&format!("steps/pcb/layers/{layer}/features"))
+                .lines()
+                .filter(|l| l.starts_with("P "))
+                .map(|l| l.split(" ;").next().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(holes("filling_f.cu-b.cu"), ["P 12 5 0 P 0 0"]);
+        assert_eq!(holes("plugging_front"), ["P 7 5 0 P 0 0"]);
+        let thru = read("steps/pcb/layers/drill_pth/features");
+        assert!(thru.contains("@1 .ipc_via_type_top\n@2 .ipc_via_type_bottom\n"));
+        assert!(thru.contains("&0 5\n&1 6\n"));
+        assert!(thru.contains("P 12 5 0 P 0 0 ;0=2,1=0,2=1\n"));
+        let laser = read("steps/pcb/layers/drill_pth_l1_l2/features");
+        assert!(laser.contains("@2 .ipc_via_type_top\n") && laser.contains("&0 3\n"));
+        assert!(laser.contains(",2=0\n") && !laser.contains("bottom"));
 
         let core_attrs = read("steps/pcb/layers/core_1/attrlist");
         assert!(core_attrs.contains(".layer_dielectric=1.2\n"));
