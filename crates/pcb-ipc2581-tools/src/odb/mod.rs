@@ -837,7 +837,10 @@ mod tests {
         );
         // A round drill leaves a square pad's corners, and a blind drill
         // leaves the pads on layers it does not reach.
-        assert!(nl.contains(" 16 2 T ") && nl.contains(" 16 15 T "), "{nl}");
+        assert!(
+            nl.contains(" 15.625 1.58629 T ") && nl.contains(" 16 15 T "),
+            "{nl}"
+        );
         assert!(!nl.contains(" 12 15 "), "a drill covers the ellipse: {nl}");
         // A pad anchored at its corner is probed on its copper: not at the
         // L's empty bounding-box center, not in the rectangle's hole, and in
@@ -1523,5 +1526,52 @@ mod tests {
                 .iter()
                 .any(|p| p.x > 249.0)
         );
+
+        // A profile-less root still loses the material its children route out.
+        let inside = no_profile.replace(r#"x="170.0" y="20.0""#, r#"x="100.0" y="20.0""#);
+        let inside = parse_and_build(&inside, "p", &OdbExportOptions::default());
+        let root = &inside.steps.last().unwrap().profile;
+        assert_eq!(root.iter().filter(|(_, hole)| *hole).count(), 2);
+
+        let export = |xml: &str, path: &str| {
+            let model = parse_and_build(xml, "p", &OdbExportOptions::default());
+            let dir = tempfile::tempdir().unwrap();
+            model.write(dir.path()).unwrap();
+            std::fs::read_to_string(dir.path().join(path)).unwrap()
+        };
+        let netlist = "steps/unit_board/netlists/cadnet/netlist";
+        assert!(export(xml, netlist).contains(" 8 6 T "));
+        // No netlist point on a pad a later clear erases, or in an unplated slot.
+        let erased = xml
+            .replace(
+                r#"<EntryStandard id="r1">"#,
+                r#"<EntryStandard id="r4"><Circle diameter="4.0"/></EntryStandard><EntryStandard id="r1">"#,
+            )
+            .replace(
+                "</Set>\n        </LayerFeature>\n        <LayerFeature layerRef=\"Drill_Thru\">",
+                "</Set><Set polarity=\"NEGATIVE\"><Pad><Location x=\"8\" y=\"6\"/><StandardPrimitiveRef id=\"r4\"/></Pad></Set>\n        </LayerFeature>\n        <LayerFeature layerRef=\"Drill_Thru\">",
+            );
+        assert!(!export(&erased, netlist).contains(" 8 6 T "));
+        // A set's void erases only its own set's pads.
+        let voided = erased
+            .replace(
+                r#"<EntryStandard id="r4"><Circle diameter="4.0"/>"#,
+                r#"<EntryStandard id="r4"><Circle diameter="4.0"><FillDesc fillProperty="VOID"/></Circle>"#,
+            )
+            .replace(r#"<Set polarity="NEGATIVE">"#, "<Set>");
+        assert!(export(&voided, netlist).contains(" 8 6 T "));
+        let slot = xml.replace(
+            r#"name="s1" platingStatus="PLATED""#,
+            r#"name="s1" platingStatus="NONPLATED""#,
+        );
+        let slot = slot.replace(r#"x="12.0" y="8.0"/><Xform"#, r#"x="8.0" y="6.0"/><Xform"#);
+        assert!(!export(&slot, netlist).contains(" 8 6 T "));
+        // A lone unplated slot removes copper and never adds any.
+        let lone = slot.replace(
+            "            <SlotCavity",
+            "          </Set><Set>\n            <SlotCavity",
+        );
+        let inner = export(&lone, "steps/unit_board/layers/in1.cu/features");
+        assert!(!inner.contains("\nS "), "{inner}");
     }
 }
