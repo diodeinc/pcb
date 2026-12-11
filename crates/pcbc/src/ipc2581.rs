@@ -222,7 +222,8 @@ struct AssemblyArgs {
 #[derive(Args)]
 struct InterposerArgs {
     /// Board-array IPC-2581 XML file (`board-array create` output), or a
-    /// board export with --single-board
+    /// board export with --single-board. The fixture probes the face the
+    /// ICT test points are on; a panel probed on top goes on it face down
     #[arg(value_hint = clap::ValueHint::FilePath)]
     input: PathBuf,
     /// Test one singulated board in a nest instead of the panel: the

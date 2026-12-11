@@ -235,6 +235,7 @@ pub fn fit(panel: Panel, lay: &Lay, bed: Bed, front_strip: f64) -> Panel {
         envelope: Some(envelope),
         // The DUT plate stops just short of the strip.
         shrouded: (front_strip > 0.0).then_some([x0, y0 + front_strip + STRIP_GAP_MM, x1, y1]),
+        face_down: panel.face_down,
     }
 }
 

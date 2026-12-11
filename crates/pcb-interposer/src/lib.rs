@@ -185,6 +185,12 @@ fn report(built: &Built) {
             eprintln!("\x1b[1;31mWARNING:\x1b[0m {issue}");
         }
     }
+    if placement.is_none() && panel.face_down {
+        eprintln!(
+            "note: the panel's test points are on its top face: it goes on the fixture face \
+             down, turned over left to right"
+        );
+    }
     if let Some(placement) = placement {
         eprintln!(
             "note: board placed {} {}° at ({:.2}, {:.2}); interposer spans x {:.1}–{:.1} mm",
@@ -397,6 +403,22 @@ fn build(panel_xml: &Path, options: &Options) -> Result<Built> {
             let height = raw.height;
             let mut contacts = contacts::extract_contacts(&ipc, &design, height, footprints)?;
             let mut boards = contacts::board_outlines(&ipc, &design, height)?;
+            // A panel probed on its top face lies face down: everything
+            // of it turns over, left to right.
+            let face = contacts::probed_face(&ipc, &design, footprints)?;
+            let face_down = face == ipc2581::types::Side::Top;
+            let width = raw.width;
+            let over = move |[x, y]: [f64; 2]| {
+                if face_down { [width - x, y] } else { [x, y] }
+            };
+            let raw = if face_down { raw.mirrored() } else { raw };
+            for contact in &mut contacts {
+                contact.xy = over(contact.xy);
+            }
+            for [x0, _, x1, _] in &mut boards {
+                let (a, b) = (over([*x0, 0.0])[0], over([*x1, 0.0])[0]);
+                (*x0, *x1) = (a.min(b), a.max(b));
+            }
             if sheet::needed(&raw, bed) {
                 // Another sheet than the bed's zone: laid over it.
                 let lay = sheet::lay(&raw, &contacts, bed)?;
@@ -414,12 +436,13 @@ fn build(panel_xml: &Path, options: &Options) -> Result<Built> {
                 let (step, transforms) = contacts::board_instances(&ipc, &design)?;
                 let mut parts = Vec::new();
                 for (board, transform) in transforms.into_iter().enumerate() {
-                    let place =
-                        move |p: [f64; 2]| lay.apply(contacts::to_sheet(&transform, height, p));
+                    let place = move |p: [f64; 2]| {
+                        lay.apply(over(contacts::to_sheet(&transform, height, p)))
+                    };
                     parts.extend(parts::probed_parts(
                         &design,
                         ipc.resolve(step.name),
-                        ipc2581::types::Side::Bottom,
+                        face,
                         &[(board as u32, &place)],
                     )?);
                 }
@@ -437,11 +460,11 @@ fn build(panel_xml: &Path, options: &Options) -> Result<Built> {
                 let (step, transforms) = contacts::board_instances(&ipc, &design)?;
                 let mut parts = Vec::new();
                 for (board, transform) in transforms.into_iter().enumerate() {
-                    let place = move |p: [f64; 2]| contacts::to_sheet(&transform, height, p);
+                    let place = move |p: [f64; 2]| over(contacts::to_sheet(&transform, height, p));
                     parts.extend(parts::probed_parts(
                         &design,
                         ipc.resolve(step.name),
-                        ipc2581::types::Side::Bottom,
+                        face,
                         &[(board as u32, &place)],
                     )?);
                 }

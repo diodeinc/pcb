@@ -132,8 +132,9 @@ pub fn board_outlines(ipc: &Ipc2581, design: &Design, sheet_height: f64) -> Resu
         .collect())
 }
 
-/// Extract every board instance's ICT contacts. `sheet_height` is the
-/// panel height used for the Y flip (from [`crate::panel::extract`]).
+/// Extract every board instance's ICT contacts, in the sheet frame seen
+/// from the panel's top. `sheet_height` is the panel height used for the
+/// Y flip (from [`crate::panel::extract`]).
 pub fn extract_contacts(
     ipc: &Ipc2581,
     design: &Design,
@@ -153,21 +154,38 @@ pub fn extract_contacts(
             });
         }
     }
-    // The bed probes the panel's bottom face; a panel laid face down would
-    // need its tooling mirrored too.
-    let top: Vec<&str> = found
-        .iter()
-        .filter(|contact| contact.side == Some(Side::Top))
-        .map(|contact| contact.contact.refdes.as_str())
-        .collect();
-    if !top.is_empty() {
+    // A fixture probes one face; which one is the caller's to lay down
+    // ([`probed_face`]).
+    probed_face(ipc, design, footprints)?;
+    Ok(contacts)
+}
+
+/// The face of the boards the panel's ICT contacts are on, which the
+/// fixture probes: the bottom, or the top for a panel to lay face down.
+/// Contacts on both faces fail.
+pub fn probed_face(ipc: &Ipc2581, design: &Design, footprints: Footprints) -> Result<Side> {
+    let (board_step, _) = board_instances(ipc, design)?;
+    let found = board_contacts(ipc, board_step, footprints);
+    let on = |side: Side| -> Vec<&str> {
+        found
+            .iter()
+            .filter(|contact| contact.side == Some(side))
+            .map(|contact| contact.contact.refdes.as_str())
+            .collect()
+    };
+    let (top, bottom) = (on(Side::Top), on(Side::Bottom));
+    if !top.is_empty() && !bottom.is_empty() {
         bail!(
-            "the panel's ICT contacts {} are on its top face; a panel fixture probes the bottom \
-             face (test one board face down with --single-board)",
-            top.join(", ")
+            "the panel has ICT contacts on both faces (top: {}; bottom: {}); a fixture probes one",
+            top.join(", "),
+            bottom.join(", ")
         );
     }
-    Ok(contacts)
+    Ok(if top.is_empty() {
+        Side::Bottom
+    } else {
+        Side::Top
+    })
 }
 
 /// One probed test point of the board step, in the board's own (Y-up)
