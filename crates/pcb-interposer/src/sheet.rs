@@ -1,0 +1,268 @@
+//! A panel that is not the bed's zone, laid over it.
+//!
+//! A bed with an envelope cuts the interposer to its own zone
+//! ([`crate::bed::Bed::fit`]), which is the whole panel when the panel is
+//! the zone's sheet. Any other sheet is laid over the zone here. It turns
+//! by quarter turns and slides in [`STEP_MM`] steps until no pogo sits on
+//! one of the bed's alignment features or fiducials. The sheet may
+//! overhang the zone on three sides; past the zone's far edge (largest y)
+//! the bench has no room. Among the lays that fit, the
+//! sheet's long side runs along the zone's, for the least overhang; then
+//! the smallest interposer wins, counting each pogo over one of the bed's
+//! lands as so much more board (a pogo and a land back to back leave
+//! neither a via beside it); then the lay whose contacts sit nearest the
+//! zone's middle.
+//!
+//! The interposer then covers the sheet and the zone both, plus a strip
+//! along the front (smallest y) for parts added by hand, which the
+//! fixture's upper shroud stops short of.
+
+use anyhow::{Result, bail};
+
+use crate::bed::Bed;
+use crate::contacts::PanelContact;
+use crate::geom::distance;
+use crate::panel::{Outline, Panel};
+use crate::pattern::{A7_H, A7_W};
+
+/// Lay search resolution.
+const STEP_MM: f64 = 0.5;
+
+/// How far short of the zone's far edge the search slides a sheet before
+/// giving up.
+const SLIDE_MM: f64 = 20.0;
+
+/// A pogo nearer than this to a land's centre, on the board's other
+/// face, leaves neither a via site beside it: the fewer the better.
+const LAND_CLEAR_MM: f64 = 3.0;
+
+/// The board area worth spending to move one pogo off a land.
+const CROWDED_MM2: f64 = 200.0;
+
+/// How the sheet's frame maps onto the bed's: the sheet turned
+/// `quarter_turns` clockwise (Y down) about its own corner, then moved so
+/// that the turned sheet's near corner sits at `offset`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Lay {
+    pub quarter_turns: u8,
+    pub offset: [f64; 2],
+    /// The sheet's own width and height.
+    pub size: [f64; 2],
+}
+
+impl Lay {
+    /// A sheet-frame point in the bed's frame.
+    pub fn apply(&self, p: [f64; 2]) -> [f64; 2] {
+        let [x, y] = turn(p, self.size, self.quarter_turns);
+        [x + self.offset[0], y + self.offset[1]]
+    }
+
+    /// The turned sheet's width and height.
+    fn turned(&self) -> [f64; 2] {
+        let [w, h] = self.size;
+        if self.quarter_turns.is_multiple_of(2) {
+            [w, h]
+        } else {
+            [h, w]
+        }
+    }
+
+    /// The sheet's rectangle `[x0, y0, x1, y1]` in the bed's frame.
+    pub fn rect(&self) -> [f64; 4] {
+        let [w, h] = self.turned();
+        let [x, y] = self.offset;
+        [x, y, x + w, y + h]
+    }
+
+    /// A sheet-frame box in the bed's frame.
+    pub fn apply_box(&self, [x0, y0, x1, y1]: [f64; 4]) -> [f64; 4] {
+        let (a, b) = (self.apply([x0, y0]), self.apply([x1, y1]));
+        [
+            a[0].min(b[0]),
+            a[1].min(b[1]),
+            a[0].max(b[0]),
+            a[1].max(b[1]),
+        ]
+    }
+}
+
+/// A point of a `w` × `h` sheet after `quarter_turns`, with the turned
+/// sheet's near corner back at the origin.
+fn turn([x, y]: [f64; 2], [w, h]: [f64; 2], quarter_turns: u8) -> [f64; 2] {
+    match quarter_turns % 4 {
+        0 => [x, y],
+        1 => [h - y, x],
+        2 => [w - x, h - y],
+        _ => [y, w - x],
+    }
+}
+
+/// Whether `bed` needs `panel` laid over its zone: it has a zone, and the
+/// panel is some other sheet.
+pub fn needed(panel: &Panel, bed: Bed) -> bool {
+    bed.envelope().is_some_and(|[x0, y0, x1, y1]| {
+        (panel.width - (x1 - x0)).abs() > 0.1 || (panel.height - (y1 - y0)).abs() > 0.1
+    })
+}
+
+/// Lay `panel`, with its `contacts` in the sheet frame, over `bed`'s
+/// zone.
+pub fn lay(panel: &Panel, contacts: &[PanelContact], bed: Bed) -> Result<Lay> {
+    let Some([ex0, ey0, ex1, ey1]) = bed.envelope() else {
+        bail!("the {bed:?} bed has no zone to lay a panel over");
+    };
+    let size = [panel.width, panel.height];
+    let r = crate::pogo::COURTYARD_RADIUS_MM;
+    let alignment = bed.alignment();
+    let fiducials: Vec<([f64; 2], f64)> = bed
+        .fiducials()
+        .into_iter()
+        .map(|at| (at, 1.0 + r + 0.5))
+        .collect();
+    let center = [(ex0 + ex1) / 2.0, (ey0 + ey1) / 2.0];
+    let lands: Vec<[f64; 2]> = bed.lands(A7_H, A7_W)?.iter().map(|land| land.xy).collect();
+    let um = |d: f64| (d * 1000.0).round() as i64;
+
+    let mut best: Option<((i64, i64, i64), Lay)> = None;
+    for quarter_turns in 0..4u8 {
+        let pts: Vec<[f64; 2]> = contacts
+            .iter()
+            .map(|contact| turn(contact.xy, size, quarter_turns))
+            .collect();
+        let mut lay = Lay {
+            quarter_turns,
+            offset: [0.0, 0.0],
+            size,
+        };
+        let [w, h] = lay.turned();
+        // Along x the sheet covers the zone or sits inside it; along y it
+        // ends at the zone's far edge, or slides short of it.
+        let (ox0, ox1) = ((ex1 - w).min(ex0), (ex1 - w).max(ex0));
+        let (oy0, oy1) = if h >= ey1 - ey0 {
+            (ey1 - h - SLIDE_MM, ey1 - h)
+        } else {
+            (ey0, ey1 - h)
+        };
+        let steps = |lo: f64, hi: f64| ((hi - lo) / STEP_MM).floor() as i64;
+        for i in 0..=steps(ox0, ox1) {
+            for j in 0..=steps(oy0, oy1) {
+                // From the far edge back, so a flush sheet is tried first.
+                lay.offset = [ox0 + i as f64 * STEP_MM, oy1 - j as f64 * STEP_MM];
+                let at = |p: [f64; 2]| [p[0] + lay.offset[0], p[1] + lay.offset[1]];
+                let fits = pts.iter().all(|&p| {
+                    let p = at(p);
+                    alignment
+                        .iter()
+                        .all(|a| distance(p, a.at) >= a.keepout_dia / 2.0 + r)
+                        && fiducials.iter().all(|(f, reach)| distance(p, *f) >= *reach)
+                });
+                if !fits {
+                    continue;
+                }
+                let [x0, y0, x1, y1] = lay.rect();
+                let area = (x1.max(ex1) - x0.min(ex0)) * (y1.max(ey1) - y0.min(ey0));
+                let middle = {
+                    let n = pts.len().max(1) as f64;
+                    let sum = pts
+                        .iter()
+                        .fold([0.0, 0.0], |s, p| [s[0] + p[0], s[1] + p[1]]);
+                    at([sum[0] / n, sum[1] / n])
+                };
+                let crowded = pts
+                    .iter()
+                    .filter(|&&p| {
+                        let p = at(p);
+                        (p[0] - ex0 > -LAND_CLEAR_MM && p[0] - ex1 < LAND_CLEAR_MM)
+                            && lands.iter().any(|&l| distance(p, l) < LAND_CLEAR_MM)
+                    })
+                    .count() as i64;
+                // The sheet's long side along the zone's, for the least
+                // overhang; then a small interposer with few pogos over
+                // lands, a pogo worth CROWDED_MM2 of board.
+                let across = i64::from((w >= h) != (ex1 - ex0 >= ey1 - ey0));
+                let score = (
+                    across,
+                    um((area + CROWDED_MM2 * crowded as f64) / 100.0),
+                    um(distance(middle, center)),
+                );
+                if best.as_ref().is_none_or(|(s, _)| score < *s) {
+                    best = Some((score, lay));
+                }
+            }
+        }
+    }
+    let Some((_, lay)) = best else {
+        bail!(
+            "no way to lay the {} × {} mm panel over the {bed:?} bed keeps every pogo clear of \
+             its alignment features and fiducials",
+            panel.width,
+            panel.height
+        );
+    };
+    Ok(lay)
+}
+
+/// What the DUT plate keeps back from the front strip.
+const STRIP_GAP_MM: f64 = 0.5;
+
+/// The interposer for a panel laid by `lay`: cut to the sheet and the
+/// bed's zone together, with `front_strip` mm more along the front. The
+/// panel's own holes and fiducials go, as [`Bed::fit`] has it.
+pub fn fit(panel: Panel, lay: &Lay, bed: Bed, front_strip: f64) -> Panel {
+    let [ex0, ey0, ex1, ey1] = bed.envelope().expect("a laid panel's bed has a zone");
+    let [sx0, sy0, sx1, sy1] = lay.rect();
+    let envelope = [
+        sx0.min(ex0),
+        sy0.min(ey0) - front_strip,
+        sx1.max(ex1),
+        sy1.max(ey1),
+    ];
+    let [x0, y0, x1, y1] = envelope;
+    let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    Panel {
+        width: A7_H,
+        height: A7_W,
+        outline: (0..4)
+            .map(|i| Outline::Line {
+                start: corners[i],
+                end: corners[(i + 1) % 4],
+            })
+            .collect(),
+        holes: Vec::new(),
+        fids_top: bed.fiducials(),
+        fids_bottom: Vec::new(),
+        mouse_bites: panel.mouse_bites.iter().map(|&at| lay.apply(at)).collect(),
+        envelope: Some(envelope),
+        // The DUT plate stops just short of the strip.
+        shrouded: (front_strip > 0.0).then_some([x0, y0 + front_strip + STRIP_GAP_MM, x1, y1]),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_turned_sheet_keeps_its_corner_at_the_offset() {
+        let lay = Lay {
+            quarter_turns: 1,
+            offset: [-10.0, 5.0],
+            size: [148.0, 210.0],
+        };
+        // The sheet's far-left corner turns to the near-left one.
+        assert_eq!(lay.apply([0.0, 210.0]), [-10.0, 5.0]);
+        assert_eq!(lay.apply([148.0, 0.0]), [200.0, 153.0]);
+        assert_eq!(lay.rect(), [-10.0, 5.0, 200.0, 153.0]);
+        for quarter_turns in 0..4 {
+            let lay = Lay {
+                quarter_turns,
+                ..lay
+            };
+            let [x0, y0, x1, y1] = lay.rect();
+            for corner in [[0.0, 0.0], [148.0, 0.0], [148.0, 210.0], [0.0, 210.0]] {
+                let [x, y] = lay.apply(corner);
+                assert!((x == x0 || x == x1) && (y == y0 || y == y1));
+            }
+        }
+    }
+}

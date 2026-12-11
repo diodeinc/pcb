@@ -1,0 +1,112 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- An A5 panel, portrait: three columns and seven rows of a 20 x 20 mm
+     board with six ICT test points on its bottom face. -->
+<IPC-2581 revision="C" xmlns="http://webstds.ipc.org/2581">
+  <Content roleRef="Owner">
+    <FunctionMode mode="FABRICATION"/>
+    <StepRef name="array"/>
+    <DictionaryStandard units="MILLIMETER"/>
+  </Content>
+  <Bom name="BOM_board">
+    <BomHeader assembly="board" revision="1.0">
+      <StepRef name="array"/>
+    </BomHeader>
+    <BomItem OEMDesignNumberRef="TP1" quantity="1" pinCount="1" category="ELECTRICAL">
+      <RefDes name="TP1" packageRef="TestPoint_ICT" populate="true" layerRef="BOTTOM"/>
+      <Characteristics category="ELECTRICAL">
+        <Textual textualCharacteristicName="Ict" textualCharacteristicValue="vtarget"/>
+      </Characteristics>
+    </BomItem>
+    <BomItem OEMDesignNumberRef="TP2" quantity="1" pinCount="1" category="ELECTRICAL">
+      <RefDes name="TP2" packageRef="TestPoint_ICT" populate="true" layerRef="BOTTOM"/>
+      <Characteristics category="ELECTRICAL">
+        <Textual textualCharacteristicName="Ict" textualCharacteristicValue="gnd"/>
+      </Characteristics>
+    </BomItem>
+    <BomItem OEMDesignNumberRef="TP3" quantity="1" pinCount="1" category="ELECTRICAL">
+      <RefDes name="TP3" packageRef="TestPoint_ICT" populate="true" layerRef="BOTTOM"/>
+      <Characteristics category="ELECTRICAL">
+        <Textual textualCharacteristicName="Ict" textualCharacteristicValue="nrst"/>
+      </Characteristics>
+    </BomItem>
+    <BomItem OEMDesignNumberRef="TP4" quantity="1" pinCount="1" category="ELECTRICAL">
+      <RefDes name="TP4" packageRef="TestPoint_ICT" populate="true" layerRef="BOTTOM"/>
+      <Characteristics category="ELECTRICAL">
+        <Textual textualCharacteristicName="Ict" textualCharacteristicValue="swclk"/>
+      </Characteristics>
+    </BomItem>
+    <BomItem OEMDesignNumberRef="TP5" quantity="1" pinCount="1" category="ELECTRICAL">
+      <RefDes name="TP5" packageRef="TestPoint_ICT" populate="true" layerRef="BOTTOM"/>
+      <Characteristics category="ELECTRICAL">
+        <Textual textualCharacteristicName="Ict" textualCharacteristicValue="swdio"/>
+      </Characteristics>
+    </BomItem>
+    <BomItem OEMDesignNumberRef="TP6" quantity="1" pinCount="1" category="ELECTRICAL">
+      <RefDes name="TP6" packageRef="TestPoint_ICT" populate="true" layerRef="BOTTOM"/>
+      <Characteristics category="ELECTRICAL">
+        <Textual textualCharacteristicName="Ict" textualCharacteristicValue="ls"/>
+      </Characteristics>
+    </BomItem>
+  </Bom>
+  <Ecad name="ecad">
+    <CadHeader units="MILLIMETER"/>
+    <CadData>
+      <Layer name="TOP" layerFunction="CONDUCTOR" side="TOP" polarity="POSITIVE"/>
+      <Layer name="BOTTOM" layerFunction="CONDUCTOR" side="BOTTOM" polarity="POSITIVE"/>
+      <Layer name="Board_Array_Drill" layerFunction="DRILL" polarity="POSITIVE"/>
+      <Step name="layout">
+        <Datum x="0.0" y="0.0"/>
+        <Profile>
+          <Polygon>
+            <PolyBegin x="0.0" y="0.0"/>
+            <PolyStepSegment x="20.0" y="0.0"/>
+            <PolyStepSegment x="20.0" y="20.0"/>
+            <PolyStepSegment x="0.0" y="20.0"/>
+            <PolyStepSegment x="0.0" y="0.0"/>
+          </Polygon>
+        </Profile>
+        <Component refDes="TP1" packageRef="TestPoint_ICT" layerRef="BOTTOM" part="TP1" mountType="SMT">
+          <Location x="4.0" y="16.0"/>
+        </Component>
+        <Component refDes="TP2" packageRef="TestPoint_ICT" layerRef="BOTTOM" part="TP2" mountType="SMT">
+          <Location x="8.0" y="16.0"/>
+        </Component>
+        <Component refDes="TP3" packageRef="TestPoint_ICT" layerRef="BOTTOM" part="TP3" mountType="SMT">
+          <Location x="12.0" y="16.0"/>
+        </Component>
+        <Component refDes="TP4" packageRef="TestPoint_ICT" layerRef="BOTTOM" part="TP4" mountType="SMT">
+          <Location x="4.0" y="6.0"/>
+        </Component>
+        <Component refDes="TP5" packageRef="TestPoint_ICT" layerRef="BOTTOM" part="TP5" mountType="SMT">
+          <Location x="8.0" y="6.0"/>
+        </Component>
+        <Component refDes="TP6" packageRef="TestPoint_ICT" layerRef="BOTTOM" part="TP6" mountType="SMT">
+          <Location x="14.0" y="6.0"/>
+        </Component>
+      </Step>
+      <Step name="board_cell">
+        <Datum x="0.0" y="0.0"/>
+        <StepRepeat stepRef="layout" x="0.0" y="0.0" nx="1" ny="1" dx="0" dy="0" angle="0.00" mirror="false"/>
+      </Step>
+      <Step name="array">
+        <Datum x="0.0" y="0.0"/>
+        <StepRepeat stepRef="board_cell" x="20.0" y="12.0" nx="3" ny="7" dx="44.0" dy="28.0" angle="0.00" mirror="false"/>
+        <Profile>
+          <Polygon>
+            <PolyBegin x="0.0" y="0.0"/>
+            <PolyStepSegment x="148.0" y="0.0"/>
+            <PolyStepSegment x="148.0" y="210.0"/>
+            <PolyStepSegment x="0.0" y="210.0"/>
+            <PolyStepSegment x="0.0" y="0.0"/>
+          </Polygon>
+        </Profile>
+        <LayerFeature layerRef="Board_Array_Drill">
+          <Set polarity="POSITIVE">
+            <Hole name="c0" type="CIRCLE" diameter="2.1" platingStatus="NONPLATED" plusTol="0" minusTol="0" x="3.0" y="3.0"/>
+            <Hole name="c1" type="CIRCLE" diameter="2.1" platingStatus="NONPLATED" plusTol="0" minusTol="0" x="145.0" y="207.0"/>
+          </Set>
+        </LayerFeature>
+      </Step>
+    </CadData>
+  </Ecad>
+</IPC-2581>

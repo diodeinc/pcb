@@ -14,7 +14,7 @@
 use anyhow::{Context, Result, bail};
 
 /// The vendored template, compiled in.
-const TEMPLATE: &str = include_str!("../footprints/806-22-001-30-0xx191.kicad_mod");
+pub(crate) const TEMPLATE: &str = include_str!("../footprints/806-22-001-30-0xx191.kicad_mod");
 const LIB_NICKNAME: &str = "Interposer";
 /// The vendored footprint's courtyard radius: the cap is wider than the
 /// solder land, so the courtyard governs interference.
