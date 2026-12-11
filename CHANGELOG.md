@@ -11,6 +11,23 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 ### Added
 
 - `pcb ipc2581 fab-drawing` notes hole and slot sizes the design holds to a tolerance of their own.
+- `pcb ipc interposer --bed switchyard-rev1` targets the Switchyard rev-1 bench: cells sized to each board's contacts, 60 V clearances, stack-dowel and clamp-screw keep-outs, and the bench interposer zone.
+- `pcb ipc interposer --interposer-id` (or `--order`) straps the Switchyard interposer ID; `--primary-cell` keeps a board's supplies and SWD on one cell.
+- `pcb ipc interposer --single-board` builds the interposer for one singulated board, laid face down when its test points are on top.
+- `pcb ipc interposer --layers 4-signal` leaves In2 for routing; `--layers 4` holds the Switchyard 60 V clearance on every net.
+- `pcb ipc interposer --probe-non-ict-footprints` probes `ict` test points on other footprints; each is warned about either way.
+- `pcb ipc interposer --ipc` states the Switchyard stack-dowel hole and slot tolerance.
+- TestPoint `ict="analog"` marks an analog-only contact.
+
+### Changed
+
+- `pcb ipc interposer` names an ENIG finish on two-layer boards too and gives each pogo its exact part number.
+- `pcb ipc interposer` fails when a panel's ICT test points are on its top face.
+
+### Fixed
+
+- `pcb ipc interposer` puts USB pairs in the USB net class.
+- `pcb ipc interposer --route` keeps traces off GND pad escapes, fiducials, alignment keep-outs and the board edge, sets GND vias on the land rim, and repairs GND islands, retrying up to 3 times.
 
 ## [0.4.119] - 2026-12-18
 

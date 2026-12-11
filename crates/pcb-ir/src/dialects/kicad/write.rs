@@ -114,6 +114,9 @@ pub fn write(document: &Document) -> String {
         w.xy_line("start", segment.start);
         w.xy_line("end", segment.end);
         w.num_line("width", segment.width);
+        if segment.locked {
+            w.line("(locked yes)");
+        }
         w.quoted_line("layer", &segment.layer);
         w.net_line(document, segment.net);
         w.quoted_line("uuid", &segment.uuid);
