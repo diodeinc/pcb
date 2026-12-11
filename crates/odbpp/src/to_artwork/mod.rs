@@ -8,10 +8,11 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
 use anyhow::{Context, Result, bail};
 use pcb_ir::dialects::artwork::{
-    ApertureShape, Document, Geometry, GridRepeat, Layer, Object, compose_layer_image,
+    Aperture, ApertureShape, Document, Geometry, GridRepeat, Layer, Object, compose_layer_image,
 };
 use pcb_ir::dialects::{LayerRole, Side};
 use pcb_ir::geom::{
@@ -238,7 +239,7 @@ fn file_text<'a>(job: &'a Job, path: &str) -> Result<Cow<'a, str>> {
 }
 
 /// What a symbol draws when a pad or line uses it.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Image {
     Aperture(u32),
     Block(u32),
@@ -262,6 +263,72 @@ struct Symbol {
     sweep: Sweep,
 }
 
+/// A font file: its character cell and each character's lines, in font units.
+#[derive(Debug)]
+struct Font {
+    xsize: f64,
+    ysize: f64,
+    offset: f64,
+    /// Lower left of the widest character, which a text's place names.
+    origin: Point,
+    /// Each line: start, end, clear, square ends.
+    chars: HashMap<char, Vec<(Point, Point, bool, bool)>>,
+}
+
+impl Font {
+    fn parse(text: &str) -> Option<Font> {
+        let mut font = Font {
+            xsize: 0.0,
+            ysize: 0.0,
+            offset: 0.0,
+            origin: Point::new(0.0, 0.0),
+            chars: HashMap::new(),
+        };
+        let mut current = None;
+        for line in text::lines(text) {
+            let mut f = line.text.split_ascii_whitespace();
+            match f.next()? {
+                "XSIZE" => font.xsize = text::number(f.next()?)?,
+                "YSIZE" => font.ysize = text::number(f.next()?)?,
+                "OFFSET" => font.offset = text::number(f.next()?)?,
+                "CHAR" => current = line.text[4..].trim().chars().next(),
+                "ECHAR" => current = None,
+                "LINE" => {
+                    let mut v = [0.0; 4];
+                    for x in &mut v {
+                        *x = text::number(f.next()?)?;
+                    }
+                    let (clear, square) = (f.next() == Some("N"), f.next() == Some("S"));
+                    font.chars.entry(current?).or_default().push((
+                        Point::new(v[0], v[1]),
+                        Point::new(v[2], v[3]),
+                        clear,
+                        square,
+                    ));
+                }
+                _ => return None,
+            }
+        }
+        let extent = |lines: &[(Point, Point, bool, bool)]| {
+            let points = || lines.iter().flat_map(|l| [l.0, l.1]);
+            let min = points().fold(Point::new(f64::MAX, f64::MAX), |m, p| {
+                Point::new(m.x.min(p.x), m.y.min(p.y))
+            });
+            (points().map(|p| p.x).fold(f64::MIN, f64::max) - min.x, min)
+        };
+        // The widest character is "usually an M or a W", and many others tie
+        // with them in width, so ties go to M, then W, then the lowest code.
+        let rank = |c: char| (c != 'M', c != 'W', c);
+        let (_, widest) = font
+            .chars
+            .iter()
+            .map(|(&c, lines)| (c, extent(lines)))
+            .max_by(|(c, a), (d, b)| a.0.total_cmp(&b.0).then(rank(*d).cmp(&rank(*c))))?;
+        font.origin = widest.1;
+        (font.xsize > 0.0 && font.ysize > 0.0).then_some(font)
+    }
+}
+
 /// Reads matrix layers of one product model directly into an artwork document,
 /// sharing the parsed model units and symbol definitions across layers.
 pub struct LayerReader<'a> {
@@ -275,6 +342,10 @@ pub struct LayerReader<'a> {
     /// without colliding across namespaces.
     reading_steps: Vec<String>,
     reading_symbols: Vec<String>,
+    fonts: HashMap<String, Rc<Font>>,
+    /// Each image as a region, for sweeps and resizes it has no aperture for.
+    regions: HashMap<Image, ContourSet>,
+    resized: HashMap<(Image, u64), Image>,
 }
 
 impl<'a> LayerReader<'a> {
@@ -287,6 +358,9 @@ impl<'a> LayerReader<'a> {
             symbols: HashMap::new(),
             reading_steps: Vec::new(),
             reading_symbols: Vec::new(),
+            fonts: HashMap::new(),
+            regions: HashMap::new(),
+            resized: HashMap::new(),
         }
     }
 
@@ -495,41 +569,30 @@ impl<'a> LayerReader<'a> {
             }
             match kind {
                 "F" => (),
-                "T" | "B" => {
-                    warnings.insert(Cow::Borrowed(if kind == "T" {
-                        "text records are not drawn"
-                    } else {
-                        "barcode records are not drawn"
-                    }));
+                "T" => objects.extend(self.text(doc, path, t, scale, &mut warnings, bad)?),
+                "B" => {
+                    warnings.insert(Cow::Borrowed(
+                        "barcode records are not drawn: the specification does not define their bars",
+                    ));
                 }
                 "P" => {
-                    let (sym_idx, rest, resized) = match f.get(3).copied() {
-                        Some("-1") => (index(4)?, 6, true),
-                        _ => (index(3)?, 4, false),
+                    // A resize is in thousandths of the layer's unit: mils or microns.
+                    let (sym_idx, rest, resize) = match f.get(3).copied() {
+                        Some("-1") => (index(4)?, 6, num(5)? * 0.001 * scale),
+                        _ => (index(3)?, 4, 0.0),
                     };
-                    let (angle, mirror) = match f.get(rest + 2).copied() {
-                        Some("8") => (num(rest + 3)?, false),
-                        Some("9") => (num(rest + 3)?, true),
-                        Some(code) => {
-                            let code = text::index(code).filter(|c| *c < 8).ok_or_else(bad)?;
-                            ((code % 4) as f64 * 90.0, code >= 4)
-                        }
-                        None => (0.0, false),
-                    };
+                    let (angle, mirror, _) = orientation(f, rest + 2).ok_or_else(bad)?;
                     let (at, pol) = (point(1)?, polarity(rest)?);
                     let Some(&symbol) = table.get(&sym_idx) else {
                         warnings
                             .insert(Cow::Owned(format!("a pad uses undefined symbol {sym_idx}")));
                         continue;
                     };
-                    if resized {
-                        warnings.insert(Cow::Borrowed("a pad's symbol resize is not drawn"));
-                    }
-                    if let Some(object) =
-                        place(symbol.image, placement(at * scale, angle, mirror), pol)
-                    {
-                        objects.push(object);
-                    }
+                    let image = match resize {
+                        0.0 => symbol.image,
+                        delta => self.resize(doc, symbol.image, delta)?,
+                    };
+                    objects.extend(place(image, placement(at * scale, angle, mirror), pol));
                 }
                 "L" | "A" => {
                     let is_arc = kind == "A";
@@ -551,12 +614,14 @@ impl<'a> LayerReader<'a> {
                     };
                     match draw_line(doc, symbol, start, end, center, pol) {
                         Some(object) => objects.push(object),
+                        None if !is_arc => {
+                            objects.extend(self.swept(doc, symbol.image, start, end, pol)?)
+                        }
                         None => {
-                            warnings.insert(Cow::Borrowed(if is_arc {
-                                "a arc drawn with a symbol other than a round or square one is not drawn"
-                            } else {
-                                "a line drawn with a symbol other than a round or square one is not drawn"
-                            }));
+                            warnings.insert(Cow::Borrowed(
+                                "an arc drawn with a symbol other than a round one is not drawn: \
+                                 the specification allows only round symbols for arcs",
+                            ));
                         }
                     }
                 }
@@ -573,6 +638,236 @@ impl<'a> LayerReader<'a> {
             doc.warn(format!("{path}: {warning}"));
         }
         Ok(())
+    }
+
+    /// A text record drawn with its font's lines in the text's own frame,
+    /// placed like a pad. The place is the lower left of the font's widest
+    /// character, or of the text's own lines for version 0; each character
+    /// advances by the x size; the lines are the width factor times 12 mil
+    /// wide. `$$JOB`, `$$STEP` and `$$LAYER` read the record's own; the date
+    /// and time variables stay as written.
+    fn text(
+        &mut self,
+        doc: &mut Document,
+        path: &str,
+        t: &str,
+        scale: f64,
+        warnings: &mut BTreeSet<Cow<'static, str>>,
+        bad: impl Fn() -> anyhow::Error,
+    ) -> Result<Option<Object>> {
+        let (head, rest) = t.split_once('\'').ok_or_else(&bad)?;
+        let (string, tail) = rest.rsplit_once('\'').ok_or_else(&bad)?;
+        let version0 = tail.split([';', ' ', '\t']).find(|v| !v.is_empty()) == Some("0");
+        let mut string = string.to_owned();
+        let job = self.job_name();
+        let mut vars = vec![("JOB", job.as_str())];
+        // `steps/<step>/layers/<layer>/features`; a symbol's text has neither.
+        if let ["steps", step, "layers", layer, ..] = path.split('/').collect::<Vec<_>>()[..] {
+            vars.extend([("STEP", step), ("LAYER", layer)]);
+        }
+        for (name, value) in vars {
+            string = string.replace(&format!("$${name}"), value);
+        }
+        let f: Vec<&str> = head.split_ascii_whitespace().collect();
+        let num = |i: usize| f.get(i).and_then(|v| text::number(v)).ok_or_else(&bad);
+        let polarity = match f.get(4).copied() {
+            Some("P") => Polarity::Dark,
+            Some("N") => Polarity::Clear,
+            _ => return Err(bad()),
+        };
+        let (angle, mirror, i) = orientation(&f, 5).ok_or_else(&bad)?;
+        let (at, xsize, ysize, width) = (
+            Point::new(num(1)?, num(2)?) * scale,
+            num(i)?,
+            num(i + 1)?,
+            num(i + 2)? * 0.3048,
+        );
+        let font = self.font(f.get(3).copied().ok_or_else(&bad)?, warnings);
+        let pen = |doc: &mut Document, shape, sweep| Symbol {
+            image: Image::Aperture(doc.push_aperture(Aperture::solid(shape))),
+            sweep,
+        };
+        let round = pen(
+            doc,
+            ApertureShape::Circle { diameter: width },
+            Sweep::Round(width),
+        );
+        let square = pen(
+            doc,
+            ApertureShape::Rectangle {
+                width,
+                height: width,
+            },
+            Sweep::Rect(width, width),
+        );
+        // The record's x size spans the font's cell and its offset.
+        let (sx, sy) = (xsize / (font.xsize + font.offset), ysize / font.ysize);
+        let mut lines = Vec::new();
+        for (n, ch) in string.chars().enumerate() {
+            let Some(glyph) = font.chars.get(&ch) else {
+                if !ch.is_whitespace() {
+                    warnings.insert(Cow::Owned(format!("character `{ch}` is not in the font")));
+                }
+                continue;
+            };
+            let x0 = n as f64 * xsize;
+            let local = |p: Point| {
+                Point::new(x0 + (p.x - font.origin.x) * sx, (p.y - font.origin.y) * sy) * scale
+            };
+            lines.extend(
+                glyph
+                    .iter()
+                    .map(|&(a, b, clear, sq)| (local(a), local(b), clear, sq)),
+            );
+        }
+        let shift = match version0 {
+            true => lines
+                .iter()
+                .flat_map(|l| [l.0, l.1])
+                .fold(Point::new(f64::MAX, f64::MAX), |m, p| {
+                    Point::new(m.x.min(p.x), m.y.min(p.y))
+                }),
+            false => Point::new(0.0, 0.0),
+        };
+        let mut glyphs = Vec::new();
+        for (a, b, clear, sq) in lines {
+            let pol = if clear {
+                Polarity::Clear
+            } else {
+                Polarity::Dark
+            };
+            let pen = if sq { square } else { round };
+            glyphs.extend(draw_line(doc, pen, a - shift, b - shift, None, pol));
+        }
+        if glyphs.is_empty() {
+            return Ok(None);
+        }
+        let glyphs = positive_objects(doc, glyphs)?;
+        let block = push_block(doc, glyphs);
+        Ok(place(
+            Image::Block(block),
+            placement(at, angle, mirror),
+            polarity,
+        ))
+    }
+
+    /// The product model's name from `misc/info`, or its older `JOB_NAME`.
+    fn job_name(&self) -> String {
+        let Ok(info) = file_text(self.job, "misc/info") else {
+            return String::new();
+        };
+        let info = text::structured(&info);
+        ["PRODUCT_MODEL_NAME", "JOB_NAME"]
+            .iter()
+            .find_map(|key| info.get(key))
+            .map_or_else(String::new, |field| field.value.clone())
+    }
+
+    /// The font `fonts/<name>`, or the standard font when the job's file has
+    /// no characters, as KiCad's and our writer's files do.
+    fn font(&mut self, name: &str, warnings: &mut BTreeSet<Cow<'static, str>>) -> Rc<Font> {
+        let name = name.to_ascii_lowercase();
+        if let Some(font) = self.fonts.get(&name) {
+            return font.clone();
+        }
+        let parsed = self
+            .job
+            .file(&format!("fonts/{name}"))
+            .and_then(|file| Font::parse(&String::from_utf8_lossy(&file.data)));
+        let font = Rc::new(parsed.unwrap_or_else(|| {
+            if name != "standard" {
+                warnings.insert(Cow::Owned(format!(
+                    "font `{name}` has no characters; its texts use the standard font"
+                )));
+            }
+            Font::parse(include_str!("standard_font")).expect("the standard font parses")
+        }));
+        self.fonts.insert(name, font.clone());
+        font
+    }
+
+    /// `image` as a region, once per image.
+    fn region(&mut self, doc: &mut Document, image: Image) -> Result<ContourSet> {
+        if let Some(region) = self.regions.get(&image) {
+            return Ok(region.clone());
+        }
+        let objects = place(image, Affine2::IDENTITY, Polarity::Dark);
+        let region = compose_objects(doc, objects.into_iter().collect())?;
+        self.regions.insert(image, region.clone());
+        Ok(region)
+    }
+
+    /// `image` grown by `delta` mm in size, or shrunk when it is negative. An
+    /// aperture's dimensions change by `delta`, keeping its corners; any other
+    /// image grows by half of it on every side.
+    fn resize(&mut self, doc: &mut Document, image: Image, delta: f64) -> Result<Image> {
+        if let Some(&resized) = self.resized.get(&(image, delta.to_bits())) {
+            return Ok(resized);
+        }
+        // An annulus resizes as a region, so its hole stays inside it.
+        let mut aperture = match image {
+            Image::Aperture(id) if doc.apertures[id as usize].hole_diameter == 0.0 => {
+                Some(doc.apertures[id as usize].clone())
+            }
+            _ => None,
+        };
+        let sized = aperture.as_mut().and_then(|a| match &mut a.shape {
+            ApertureShape::Circle { diameter } => {
+                *diameter += delta;
+                Some(*diameter > 0.0)
+            }
+            ApertureShape::Rectangle { width, height }
+            | ApertureShape::Obround { width, height }
+            | ApertureShape::RoundRect { width, height, .. } => {
+                (*width, *height) = (*width + delta, *height + delta);
+                Some(*width > 0.0 && *height > 0.0)
+            }
+            _ => None,
+        });
+        let resized = match (sized, aperture) {
+            (Some(true), Some(aperture)) => Image::Aperture(doc.push_aperture(aperture)),
+            (Some(false), _) => Image::Empty,
+            _ => {
+                let region = self.region(doc, image)?;
+                let region = if delta > 0.0 {
+                    region.disk_dilate(delta / 2.0)?
+                } else {
+                    region.disk_erode(-delta / 2.0)?
+                };
+                match region_object(doc, &region, Polarity::Dark) {
+                    Some(object) => Image::Block(push_block(doc, vec![object])),
+                    None => Image::Empty,
+                }
+            }
+        };
+        self.resized.insert((image, delta.to_bits()), resized);
+        Ok(resized)
+    }
+
+    /// A line drawn with a symbol that is neither round nor square: the
+    /// symbol dragged from `start` to `end` without turning, which is the
+    /// symbol at both ends and every edge of it swept along the line.
+    fn swept(
+        &mut self,
+        doc: &mut Document,
+        image: Image,
+        start: Point,
+        end: Point,
+        polarity: Polarity,
+    ) -> Result<Option<Object>> {
+        let region = self.region(doc, image)?;
+        let resolution = composition_resolution();
+        let mut parts = vec![region.translated(start)?, region.translated(end)?];
+        for (a, b) in region.edges() {
+            let quad = [a + start, b + start, b + end, a + end].map(|p| [p.x, p.y]);
+            parts.push(ContourSet::from_rings(
+                vec![quad.to_vec()],
+                FillRule::NonZero,
+                resolution,
+            )?);
+        }
+        let swept = ContourSet::union_all(resolution, parts)?;
+        Ok(region_object(doc, &swept, polarity))
     }
 
     /// What symbol `name` draws, sized in units of `unit` mm, once per name.
@@ -647,6 +942,14 @@ pub fn positive_objects(doc: &mut Document, objects: Vec<Object>) -> Result<Vec<
     if !has_clear(doc, &objects) {
         return Ok(objects);
     }
+    let image = compose_objects(doc, objects)?;
+    Ok(region_object(doc, &image, Polarity::Dark)
+        .into_iter()
+        .collect())
+}
+
+/// The image `objects` paint, composed in a scratch layer of `doc`.
+fn compose_objects(doc: &mut Document, objects: Vec<Object>) -> Result<ContourSet> {
     let saved_layers = std::mem::take(&mut doc.layers);
     let obj_start = doc.objects.len();
     let id = doc.push_layer(Layer::new("", LayerRole::Other, Side::None));
@@ -656,17 +959,20 @@ pub fn positive_objects(doc: &mut Document, objects: Vec<Object>) -> Result<Vec<
     let image = compose_layer_image(doc, composition_resolution());
     doc.objects.truncate(obj_start);
     doc.layers = saved_layers;
-    let contours = image?.to_contours();
+    Ok(image?)
+}
+
+/// `region` as one even-odd filled object, or nothing when it is empty.
+fn region_object(doc: &mut Document, region: &ContourSet, polarity: Polarity) -> Option<Object> {
+    let contours = region.to_contours();
     if contours.is_empty() {
-        return Ok(Vec::new());
+        return None;
     }
-    let path = doc.push_path(
-        Paint::Fill {
-            rule: FillRule::EvenOdd,
-        },
-        contours,
-    );
-    Ok(vec![Object::new(Polarity::Dark, Geometry::Region { path })])
+    let fill = Paint::Fill {
+        rule: FillRule::EvenOdd,
+    };
+    let path = doc.push_path(fill, contours);
+    Some(Object::new(polarity, Geometry::Region { path }))
 }
 
 /// Keep intermediate polygons within 0.1 µm, leaving headroom for the
@@ -867,6 +1173,20 @@ fn place(image: Image, transform: Affine2, polarity: Polarity) -> Option<Object>
         Image::Empty => return None,
     };
     Some(Object::new(polarity, geometry))
+}
+
+/// The `orient_def` at `f[i]`: clockwise degrees, whether it mirrors, and
+/// the index of the next field. A missing one is no turn.
+fn orientation(f: &[&str], i: usize) -> Option<(f64, bool, usize)> {
+    match f.get(i).copied() {
+        Some("8") => Some((text::number(f.get(i + 1)?)?, false, i + 2)),
+        Some("9") => Some((text::number(f.get(i + 1)?)?, true, i + 2)),
+        Some(code) => {
+            let code = text::index(code).filter(|c| *c < 8)?;
+            Some(((code % 4) as f64 * 90.0, code >= 4, i + 1))
+        }
+        None => Some((0.0, false, i)),
+    }
 }
 
 /// Positional fields of a non-quoted record line, stopping at `;` and omitting
@@ -1256,13 +1576,9 @@ SE\n";
         ]);
         let doc = layer_artwork(&job, "pcb", "top").unwrap();
         assert_eq!(doc.layers.len(), 1);
-        assert_eq!(doc.objects.len(), 1);
-        assert_eq!(flashes(&doc)[0].0, Point::new(4.0, 2.0));
-        assert!(
-            doc.diagnostics
-                .iter()
-                .any(|d| d.message.contains("text records"))
-        );
+        // The tab-separated text draws; the barcode is skipped with a warning.
+        assert_eq!(doc.objects.len(), 2);
+        assert!(flashes(&doc).iter().any(|f| f.0 == Point::new(4.0, 2.0)));
         assert!(
             doc.diagnostics
                 .iter()
@@ -1366,5 +1682,142 @@ LAYER {\nROW=1\nCONTEXT=BOARD\nTYPE=SIGNAL\nNAME=TOP\nPOLARITY=POSITIVE\n}\n";
             ],
         );
         assert!(layer_artwork(&nested, "a", "top").is_err());
+    }
+
+    /// The layer's image, composed.
+    fn image(features: &str) -> ContourSet {
+        let job = job(&[("steps/pcb/layers/top/features", features)]);
+        let doc = layer_artwork(&job, "pcb", "top").unwrap();
+        compose_layer_image(&doc, Resolution::default()).unwrap()
+    }
+
+    fn assert_bbox(img: &ContourSet, min: (f64, f64), max: (f64, f64)) {
+        let b = img.bbox();
+        // Within the flattening of the round stroke ends.
+        let near = |a: f64, b: f64| (a - b).abs() < 5e-3;
+        assert!(
+            near(b.min.x, min.0)
+                && near(b.min.y, min.1)
+                && near(b.max.x, max.0)
+                && near(b.max.y, max.1),
+            "{b:?}"
+        );
+    }
+
+    #[test]
+    fn texts_draw_the_standard_font_from_the_widest_characters_corner() {
+        // `M` spans the standard font's -0.1..0.1 by -0.1..0.2 of a 0.302 cell;
+        // 2 x 3 mm characters scale it by 2/0.302 and 3/0.302, and a width
+        // factor of 1 strokes 12 mil (0.3048 mm) wide.
+        let (w, h, r) = (0.2 * 2.0 / 0.302, 0.3 * 3.0 / 0.302, 0.1524);
+        let text = |orient: &str| format!("UNITS=MM\nT 1 2 standard P {orient} 2 3 1 'MM' 1\n");
+        assert_bbox(
+            &image(&text("0")),
+            (1.0 - r, 2.0 - r),
+            (3.0 + w + r, 2.0 + h + r),
+        );
+        // Turned 90 degrees clockwise, then mirrored as pads are.
+        assert_bbox(
+            &image(&text("8 90")),
+            (1.0 - r, -w - r),
+            (1.0 + h + r, 2.0 + r),
+        );
+        assert_bbox(
+            &image(&text("9 0")),
+            (-1.0 - w - r, 2.0 - r),
+            (1.0 + r, 2.0 + h + r),
+        );
+    }
+
+    #[test]
+    fn lines_with_other_symbols_sweep_the_symbol() {
+        // A 2 x 1 mm oval dragged 10 mm diagonally covers the oval plus the
+        // line's length times the oval's width across it: 1 + |n.x| = 1.7071.
+        let img = image("UNITS=MM\n$0 oval2000x1000\nL 0 0 10 10 0 P 0\n");
+        let oval = 1.0 + std::f64::consts::PI / 4.0;
+        let expected = oval + 200f64.sqrt() * (1.0 + std::f64::consts::FRAC_1_SQRT_2);
+        assert!((img.area() - expected).abs() < 1e-2, "{}", img.area());
+    }
+
+    #[test]
+    fn resized_pads_change_the_symbol_size() {
+        // Resizes are thousandths of the unit: 200 microns on a 1 mm square
+        // makes a 1.2 mm square with its corners kept.
+        let img = image("UNITS=MM\n$0 s1000\nP 0 0 -1 0 200 P 0 0\n");
+        assert!((img.area() - 1.44).abs() < 1e-6, "{}", img.area());
+        // Shapes without an aperture grow by half the resize on every side.
+        let img = image("UNITS=MM\n$0 tri1000x1000\nP 0 0 -1 0 200 P 0 0\n");
+        // Area, plus perimeter times 0.1 mm, plus a 0.1 mm disk.
+        let grown = 0.5 + 0.1 * (1.0 + 2.0 * 1.25f64.sqrt()) + std::f64::consts::PI * 0.01;
+        assert!((img.area() - grown).abs() < 1e-3, "{}", img.area());
+    }
+
+    #[test]
+    fn version_0_texts_place_their_own_lines_lower_left() {
+        // `1` starts 0.05 right of the widest character's corner.
+        let (sx, r) = (2.0 / 0.302, 0.1524);
+        let one = |version| format!("UNITS=MM\nT 0 0 standard P 0 2 3 1 '1' {version}\n");
+        assert!((image(&one(0)).bbox().min.x + r).abs() < 5e-3);
+        let min = image(&one(1)).bbox().min;
+        assert!(
+            (min.x - (0.05 * sx - r)).abs() < 5e-3 && (min.y + r).abs() < 5e-3,
+            "{min:?}"
+        );
+    }
+
+    #[test]
+    fn text_variables_read_the_records_layer_and_model() {
+        let text = |s: &str| image(&format!("UNITS=MM\nT 0 0 standard P 0 2 3 1 '{s}' 1\n"));
+        assert!((text("L $$LAYER").area() - text("L top").area()).abs() < 1e-9);
+        let named = |info: &str, s: &str| {
+            let features = format!("UNITS=MM\nT 0 0 standard P 0 2 3 1 '{s}' 1\n");
+            let job = job(&[
+                ("misc/info", info),
+                ("steps/pcb/layers/top/features", &features),
+            ]);
+            let doc = layer_artwork(&job, "pcb", "top").unwrap();
+            compose_layer_image(&doc, Resolution::default())
+                .unwrap()
+                .area()
+        };
+        let info = "UNITS=MM\nPRODUCT_MODEL_NAME = board\n";
+        assert!((named(info, "$$JOB") - named(info, "board")).abs() < 1e-9);
+    }
+
+    #[test]
+    fn custom_fonts_scale_their_offset_and_anchor_the_widest_character() {
+        // W is wider than M and starts at (-0.2, -0.3); a 3 mm x size spans
+        // the 1 wide cell plus its 0.5 offset, so the font scales by 2.
+        let font = "XSIZE 1\nYSIZE 1\nOFFSET 0.5\nCHAR M\nLINE 0 0 0.4 0 P R 0.012\nECHAR\n\
+            CHAR W\nLINE -0.2 -0.3 0.4 -0.3 P R 0.012\nECHAR\n";
+        let job = job(&[
+            ("fonts/custom", font),
+            (
+                "steps/pcb/layers/top/features",
+                "UNITS=MM\nT 0 0 custom P 0 3 1 1 'MM' 1\n",
+            ),
+        ]);
+        let doc = layer_artwork(&job, "pcb", "top").unwrap();
+        let img = compose_layer_image(&doc, Resolution::default()).unwrap();
+        let r = 0.1524;
+        assert_bbox(&img, (0.4 - r, 0.3 - r), (4.2 + r, 0.3 + r));
+    }
+
+    #[test]
+    fn resized_annuli_keep_their_hole() {
+        // A 1 mm ring with a 0.4 mm hole shrunk by 0.2 mm loses 0.1 mm on
+        // each edge; shrunk by 0.5 mm it vanishes.
+        let ring = |resize| {
+            image(&format!(
+                "UNITS=MM\n$0 donut_r1000x400\nP 0 0 -1 0 {resize} P 0 0\n"
+            ))
+        };
+        let expected = std::f64::consts::PI * (0.4f64.powi(2) - 0.3f64.powi(2));
+        assert!(
+            (ring(-200).area() - expected).abs() < 1e-3,
+            "{}",
+            ring(-200).area()
+        );
+        assert!(ring(-500).is_empty());
     }
 }
