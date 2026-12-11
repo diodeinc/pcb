@@ -185,6 +185,9 @@ fn write_footprint(w: &mut Writer, footprint: &super::Footprint) {
         w.line("(effects (font (size 1 1) (thickness 0.15)))");
         w.close();
     }
+    if let Some(path) = &footprint.sheet_path {
+        w.quoted_line("path", path);
+    }
     let attrs = &footprint.attrs;
     if attrs.mount.is_some() || attrs.exclude_from_pos_files || attrs.exclude_from_bom {
         w.begin_line("(attr");

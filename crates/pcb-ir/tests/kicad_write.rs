@@ -52,6 +52,7 @@ fn sample() -> Document {
                 uuid: uuids.next_uuid(),
             },
         ],
+        sheet_path: None,
         attrs: FootprintAttrs {
             mount: Some(Mount::Smd),
             exclude_from_pos_files: true,
@@ -78,6 +79,7 @@ fn sample() -> Document {
         uuid: uuids.next_uuid(),
         at: At::xy(3.0, 3.0),
         properties: Vec::new(),
+        sheet_path: None,
         attrs: FootprintAttrs {
             mount: None,
             exclude_from_pos_files: true,
