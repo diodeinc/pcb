@@ -33,7 +33,7 @@ use pcb_step::{
 };
 
 use crate::BoardSide;
-use crate::accessors::{IpcAccessor, StackupLayerType};
+use crate::accessors::{IpcAccessor, StackupLayerInfo, StackupLayerType};
 use crate::geometry::composite::{design_style, outer_copper};
 use crate::layers::{ir_side, layer_role};
 use crate::models::{component_model_refs, extract_step_models};
@@ -195,9 +195,6 @@ fn layers(
     let stackup = accessor
         .stackup_details()
         .context("IPC-2581 design has no stackup")?;
-    let thickness = stackup
-        .overall_thickness_mm
-        .context("IPC-2581 stackup has no thickness")?;
     let sides = [Side::Top, Side::Bottom];
     let layers_of = |role: LayerRole, side: Side| {
         (design.layer_definitions.iter().enumerate())
@@ -218,12 +215,34 @@ fn layers(
             .unwrap_or(DEFAULT_COPPER_MM)
     });
     let foil = [0, 1].map(|i| copper[i].map_or(0.0, |_| foil[i]));
-    let core = thickness - foil[0] - foil[1];
+    // The core is the dielectrics and inner copper between the outer foils,
+    // as pcb-step builds a KiCad board's, else the stated thickness less the
+    // foils, whatever it was measured over.
+    let conductor = |layer: &StackupLayerInfo| layer.layer_type == StackupLayerType::Conductor;
+    let first = stackup.layers.iter().position(conductor);
+    let last = stackup.layers.iter().rposition(conductor);
+    let inner = match (first, last) {
+        (Some(first), Some(last)) if first < last => (stackup.layers[first + 1..last].iter())
+            .map(|layer| layer.thickness_mm)
+            .sum::<Option<f64>>()
+            .filter(|core| *core > 0.0),
+        _ => None,
+    };
+    let core = match inner {
+        Some(core) => core,
+        None => {
+            stackup
+                .overall_thickness_mm
+                .context("IPC-2581 stackup has no thickness")?
+                - foil[0]
+                - foil[1]
+        }
+    };
     let surface = (-foil[1], core + foil[0]);
 
     let profile =
         ContourSet::from_contours(&profile_contours(design), FillRule::EvenOdd, resolution)?;
-    let drills = design.surface_drills(ArtworkScope::Board, outer_copper(design)?, resolution)?;
+    let (through, drills) = holes(design, resolution)?;
     let style = sides.map(|side| {
         design_style(
             &accessor,
@@ -243,7 +262,7 @@ fn layers(
         color: DEFAULT_CORE_COLOR,
         transparency: None,
         shape: Shape::Solids(
-            Solid::of_region(&profile.difference(&through_holes(design, resolution)?)?)
+            Solid::of_region(&profile.difference(&through)?)
                 .into_iter()
                 .map(|solid| prism(0.0, core, solid))
                 .collect(),
@@ -318,6 +337,18 @@ fn layers(
             shape: face(side, MASK_ABOVE_SURFACE, &mask),
         });
     }
+    // A STEP part needs a shape: a side with no copper, or with its mask
+    // open everywhere, has none of it.
+    layers.retain(|layer| match &layer.shape {
+        Shape::Solids(prisms) => !prisms.is_empty(),
+        Shape::Faces { faces, .. } => !faces.is_empty(),
+    });
+    if layers
+        .first()
+        .is_none_or(|layer| layer.kind != LayerKind::Body)
+    {
+        bail!("IPC-2581 board profile is empty");
+    }
     Ok((layers, surface))
 }
 
@@ -344,12 +375,14 @@ fn profile_contours(design: &Design) -> Vec<pcb_ir::geom::ContourBuf> {
         .collect()
 }
 
-/// Plated and unplated holes and slots through the board. Vias are left in
-/// the body, as KiCad's STEP export leaves them; a blind hole is left to the
-/// surface it opens onto.
-fn through_holes(design: &Design, resolution: Resolution) -> Result<ContourSet> {
+/// The holes of `design`: `(through, open)`. `through` cuts the body:
+/// plated and unplated holes and slots through the board, but not vias,
+/// which KiCad's STEP export leaves in the body, or a blind hole. `open` is
+/// each side's, top first, holes that open onto it and so through its copper,
+/// mask and legend; a capped via's copper seals it.
+fn holes(design: &Design, resolution: Resolution) -> Result<(ContourSet, [ContourSet; 2])> {
     let outer = outer_copper(design)?;
-    let mut holes = Vec::new();
+    let (mut through, mut open) = (Vec::new(), [Vec::new(), Vec::new()]);
     for (index, layer) in design.layer_definitions.iter().enumerate() {
         if !matches!(
             layer.layer_function,
@@ -361,21 +394,30 @@ fn through_holes(design: &Design, resolution: Resolution) -> Result<ContourSet> 
             let feature = design
                 .feature_definition(occurrence.id.feature)
                 .context("hole references a missing feature definition")?;
-            let through = outer.into_iter().all(|surface| {
+            if !matches!(feature.kind, FeatureKind::Hole | FeatureKind::Slot) {
+                continue;
+            }
+            let region = design.feature_region(occurrence, resolution)?;
+            let opens = outer.map(|surface| {
                 (design.span_opens_onto(feature.intent.span, surface, outer)).unwrap_or(true)
             });
-            if matches!(feature.kind, FeatureKind::Hole | FeatureKind::Slot)
-                && !matches!(
-                    feature.intent.plating,
-                    PlatingKind::Via | PlatingKind::ViaCapped
-                )
-                && through
+            let plating = feature.intent.plating;
+            if opens == [true, true]
+                && !matches!(plating, PlatingKind::Via | PlatingKind::ViaCapped)
             {
-                holes.push(design.feature_region(occurrence, resolution)?);
+                through.push(region.clone());
+            }
+            if plating != PlatingKind::ViaCapped {
+                for (open, opens) in open.iter_mut().zip(opens) {
+                    if opens {
+                        open.push(region.clone());
+                    }
+                }
             }
         }
     }
-    Ok(ContourSet::union_all(resolution, holes)?)
+    let [top, bottom] = open.map(|open| ContourSet::union_all(resolution, open));
+    Ok((ContourSet::union_all(resolution, through)?, [top?, bottom?]))
 }
 
 #[cfg(test)]
@@ -539,6 +581,76 @@ mod tests {
                 .center
                 .is_some_and(|c| c.distance(DVec2::new(6.0, 2.0)) < 1e-9)),
             "{hole:?}"
+        );
+    }
+
+    #[test]
+    fn the_core_is_what_the_stackup_lists_between_the_outer_foils() {
+        let layer = |name: &str, thickness: f64, sequence: u32| {
+            format!(
+                r#"<StackupLayer layerOrGroupRef="{name}" thickness="{thickness}" sequence="{sequence}"/>"#
+            )
+        };
+        let stackup = [
+            ("MASK", 0.02),
+            ("TOP", 0.035),
+            ("D1", 0.5),
+            ("IN1", 0.02),
+            ("D2", 0.5),
+            ("BOTTOM", 0.035),
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, (name, thickness))| layer(name, *thickness, i as u32))
+        .collect::<String>();
+        let xml = file()
+            .0
+            .replace(
+                r#"<Stackup name="s" overallThickness="1.2" whereMeasured="MASK"/>"#,
+                &format!(
+                    r#"<Stackup name="s" overallThickness="1.2" whereMeasured="MASK"><StackupGroup name="g" thickness="1.2">{stackup}</StackupGroup></Stackup>"#
+                ),
+            )
+            .replace(
+                r#"<Layer name="IN1""#,
+                r#"<Layer name="D1" layerFunction="DIELCORE" side="INTERNAL" polarity="POSITIVE"/>
+      <Layer name="D2" layerFunction="DIELCORE" side="INTERNAL" polarity="POSITIVE"/>
+      <Layer name="IN1""#,
+            );
+        let IpcScene { scene, .. } = built(&xml);
+        let [body] = solids(&scene, LayerKind::Body)[..] else {
+            panic!("one body solid");
+        };
+        // Not the 1.2 mm over the mask less the foils, 1.13 mm.
+        assert!(
+            (body.z1 - body.z0 - 1.02).abs() < 1e-9,
+            "{}",
+            body.z1 - body.z0
+        );
+    }
+
+    #[test]
+    fn a_capped_via_seals_its_copper_and_a_bare_mask_side_is_left_out() {
+        // The whole top is open to the mask.
+        let xml = file().0.replace(
+            r#"<LayerFeature layerRef="MASK">"#,
+            r#"<LayerFeature layerRef="MASK">
+          <Set><Features><Contour><Polygon><PolyBegin x="-1" y="-1"/><PolyStepSegment x="20" y="-1"/><PolyStepSegment x="20" y="20"/><PolyStepSegment x="-1" y="20"/><PolyStepSegment x="-1" y="-1"/></Polygon></Contour></Features></Set>"#,
+        );
+        let IpcScene { scene, .. } = built(&xml);
+        let holes: Vec<DVec2> = (solids(&scene, LayerKind::Copper { layer: 0 }).iter())
+            .flat_map(|prism| &prism.solid.holes)
+            .map(|hole| {
+                let ring = hole.polyline(1e-3);
+                ring.iter().map(|v| v.point).sum::<DVec2>() / ring.len() as f64
+            })
+            .collect();
+        let near = |x: f64| holes.iter().any(|c| c.distance(DVec2::new(x, 2.0)) < 0.05);
+        assert!(near(2.2) && !near(1.8), "{holes:?}");
+        let kinds: Vec<_> = scene.layers.iter().map(|layer| layer.kind).collect();
+        assert!(
+            !kinds.contains(&LayerKind::Soldermask { front: true }),
+            "{kinds:?}"
         );
     }
 
