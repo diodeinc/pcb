@@ -205,7 +205,7 @@ impl Design {
     /// end the span leaves out is the outer copper on its side, as the import
     /// reads slot spans; `None` when the span is unknown or an end names no
     /// copper layer, unless the other end is `surface`.
-    fn span_opens_onto(
+    pub fn span_opens_onto(
         &self,
         span: FeatureSpan,
         surface: Symbol,

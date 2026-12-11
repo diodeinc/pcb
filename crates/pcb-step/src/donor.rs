@@ -163,6 +163,9 @@ pub(crate) struct Analysis {
     reps: Vec<Rep>,
     /// Indices into `reps` of the top-level representations.
     roots: Vec<u32>,
+    /// Ranks in `closure` of the styled items, which one presentation
+    /// representation lists so readers find their colours.
+    styled: Vec<u32>,
 }
 
 struct Rep {
@@ -337,6 +340,7 @@ impl Donor {
             let scales = vec![self.unit_scale; closure.len()];
             let (closure, scales, aliases) = self.shared(closure, scales, aliases);
             return Ok(Analysis {
+                styled: self.styled_ranks(&closure),
                 closure,
                 scales,
                 aliases,
@@ -422,6 +426,7 @@ impl Donor {
             .map(|r| reps.iter().position(|rep| rep.id == *r).unwrap() as u32)
             .collect();
         Ok(Analysis {
+            styled: self.styled_ranks(&closure),
             closure,
             scales,
             aliases,
@@ -862,6 +867,14 @@ impl Donor {
         basis
     }
 
+    /// Ranks in `closure` of its styled items.
+    fn styled_ranks(&self, closure: &[u32]) -> Vec<u32> {
+        (closure.iter().enumerate())
+            .filter(|(_, id)| self.kind(**id) == Kind::StyledItem)
+            .map(|(rank, _)| rank as u32)
+            .collect()
+    }
+
     /// Styled items with a surface style, grouped by the item they style.
     /// Curve and point styles are left behind: they colour edges, which
     /// nothing downstream of a solid model shows.
@@ -945,7 +958,8 @@ impl Analysis {
         } else {
             13 + 9 * self.roots.len()
         };
-        (self.closure.len() + reps + wrapper + 2) as u32
+        let presentation = usize::from(!self.styled.is_empty());
+        (self.closure.len() + reps + wrapper + presentation + 2) as u32
     }
 
     /// Copy the closure and rebuild the representation tree, with ids
@@ -1109,6 +1123,10 @@ impl Analysis {
             w.shape_representation(representation, &items, geom_context);
             part
         };
+        if !self.styled.is_empty() {
+            let styled: Vec<u32> = self.styled.iter().map(|rank| base + rank).collect();
+            w.presentation_representation(&styled, geom_context);
+        }
         debug_assert_eq!(w.next_id, end);
         text.push(std::mem::take(&mut w.buf));
         Ok(Emitted { part, text })
@@ -1659,6 +1677,7 @@ ENDSEC;"#
         let (closure, aliases) =
             donor.closure(&donor.references(), &donor.surface_style_index(), &[4, 5]);
         let mut analysis = Analysis {
+            styled: Vec::new(),
             scales: vec![1.0; closure.len()],
             closure,
             aliases,

@@ -3688,6 +3688,7 @@ dependencies = [
  "comfy-table",
  "datamatrix",
  "gerberx2",
+ "glam 0.34.3",
  "hex",
  "ipc2581",
  "jiff 0.2.41",

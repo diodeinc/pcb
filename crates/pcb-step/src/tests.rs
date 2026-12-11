@@ -1130,10 +1130,25 @@ END-ISO-10303-21;
     assert_eq!(count(&text, "SURFACE_CURVE"), 0);
     assert_eq!(count(&text, "DEFINITIONAL_REPRESENTATION"), 0);
     assert!(text.contains("EDGE_CURVE('',#108,#108,#107,.T.)"));
-    // The surface style survives, the curve style does not.
+    // The surface style survives, the curve style does not, and a
+    // presentation representation lists it, as readers that look for
+    // colours there need.
     assert_eq!(count(&text, "STYLED_ITEM"), 1);
     assert_eq!(count(&text, "CURVE_STYLE"), 0);
     assert_eq!(count(&text, "SURFACE_STYLE_USAGE"), 1);
+    let styled = text
+        .lines()
+        .find(|l| l.contains("= STYLED_ITEM("))
+        .and_then(|l| l.split(' ').next())
+        .unwrap();
+    let presentation = text
+        .lines()
+        .find(|l| l.contains("MECHANICAL_DESIGN_GEOMETRIC_PRESENTATION_REPRESENTATION"))
+        .unwrap();
+    assert!(
+        presentation.contains(&format!("({styled})")),
+        "{presentation}"
+    );
 }
 
 #[test]

@@ -4,7 +4,8 @@
 //!
 //! The library is in-memory only. [`Board::parse`] borrows the board text
 //! and [`export`] streams STEP to any writer. Models come from the board's
-//! embedded files.
+//! embedded files. [`export_scene`] writes a [`Scene`] built from another
+//! source, such as an IPC-2581 file, with its models read by the caller.
 
 mod board;
 #[cfg(feature = "cli")]
@@ -187,6 +188,20 @@ pub struct ModelFile {
     embedded: Option<usize>,
 }
 
+impl ModelFile {
+    /// A model known by `path` alone, for a scene whose models are not a
+    /// KiCad board's: its loader reads it by that path.
+    pub fn new(path: String) -> Self {
+        Self {
+            path,
+            embedded: None,
+        }
+    }
+}
+
+/// Reads one of a scene's model files.
+pub type LoadModel<'a> = dyn Fn(&ModelFile) -> Result<LoadedModel, ModelError> + Sync + 'a;
+
 impl Board<'_> {
     fn model_file(&self, fp: &board::Footprint, path: std::borrow::Cow<'_, str>) -> ModelFile {
         let name = path.strip_prefix("kicad-embed://").unwrap_or(&path);
@@ -270,19 +285,9 @@ pub fn export(
         return Err(Error::NothingToExport);
     }
     let mut scene = Scene::components(board, options, &mut report.warnings);
+    let load = |file: &ModelFile| board.load_model(&options.models, file);
 
-    let mut w = Writer::new(1);
-    let root = Root::reserve(&mut w);
-    w.text(
-        "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('KiCad electronic assembly'),'2;1');\n\
-FILE_NAME('",
-    );
-    w.text(&options.name.replace('\'', "''"));
-    w.text(
-        ".step','',('pcb-step'),(''),'pcb-step','pcb-step','');\n\
-FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\n\
-ENDSEC;\nDATA;\n",
-    );
+    let (mut w, root) = start(&options.name);
     let mut placements: Vec<u32> = Vec::new();
     // The models need only the components, so they are copied while the
     // layers are built. The layers' warnings still come first.
@@ -291,16 +296,7 @@ ENDSEC;\nDATA;\n",
     let mut built = None;
     let outcomes = rayon::in_place_scope(|scope| {
         scope.spawn(|_| built = Some(Scene::layers(board, options, &mut layer_warnings)));
-        export_components(
-            board,
-            options,
-            &scene,
-            &root,
-            &mut w,
-            sink,
-            report,
-            &mut placements,
-        )
+        export_components(&load, &scene, &root, &mut w, sink, report, &mut placements)
     });
     report
         .warnings
@@ -311,7 +307,56 @@ ENDSEC;\nDATA;\n",
     scene.synthetic_outline = built.synthetic_outline;
     scene.resolve(board, options, &outcomes);
     report.coverage = scene.coverage.clone();
+    write_layers(&scene, &options.name, &root, &mut w, sink, &mut placements)?;
+    finish(w, &root, &options.name, &placements, sink)
+}
 
+/// Write `scene` as a STEP assembly named `name` to `sink`, reading its
+/// models with `load`: a scene built from something other than a KiCad
+/// board. Records what became of each model in the scene's coverage and
+/// in `report`.
+pub fn export_scene(
+    scene: &mut Scene,
+    load: &LoadModel,
+    name: &str,
+    sink: &mut dyn Write,
+    report: &mut Report,
+) -> Result<(), Error> {
+    let (mut w, root) = start(name);
+    let mut placements = Vec::new();
+    let outcomes = export_components(load, scene, &root, &mut w, sink, report, &mut placements)?;
+    scene.record(&outcomes);
+    report.coverage = scene.coverage.clone();
+    write_layers(scene, name, &root, &mut w, sink, &mut placements)?;
+    finish(w, &root, name, &placements, sink)
+}
+
+/// The file's header, with the root's ids reserved first.
+fn start(name: &str) -> (Writer, Root) {
+    let mut w = Writer::new(1);
+    let root = Root::reserve(&mut w);
+    w.text(
+        "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('KiCad electronic assembly'),'2;1');\n\
+FILE_NAME('",
+    );
+    w.text(&name.replace('\'', "''"));
+    w.text(
+        ".step','',('pcb-step'),(''),'pcb-step','pcb-step','');\n\
+FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\n\
+ENDSEC;\nDATA;\n",
+    );
+    (w, root)
+}
+
+/// One part per layer group, placed in the assembly.
+fn write_layers(
+    scene: &Scene,
+    name: &str,
+    root: &Root,
+    w: &mut Writer,
+    sink: &mut dyn Write,
+    placements: &mut Vec<u32>,
+) -> Result<(), Error> {
     // Merge adjacent per-layer Copper/Pads slices back into one STEP part each.
     for group in scene.layers.chunk_by(|a, b| {
         matches!(a.kind, LayerKind::Copper { .. } | LayerKind::Pads { .. })
@@ -365,7 +410,7 @@ ENDSEC;\nDATA;\n",
                     .iter()
                     .map(|s| loop_edges(&s.solid.outer, &s.solid.holes))
                     .collect();
-                let ids = write_batched(&mut w, sink, &weights, |local, idx| {
+                let ids = write_batched(w, sink, &weights, |local, idx| {
                     let s = solids[idx];
                     local.solid(&format!("{suffix} {}", idx + 1), &s.solid, s.z0, s.z1)
                 })?;
@@ -385,7 +430,7 @@ ENDSEC;\nDATA;\n",
                     .iter()
                     .map(|f| loop_edges(&f.outer, &f.holes))
                     .collect();
-                let shells = write_batched(&mut w, sink, &weights, |local, idx| {
+                let shells = write_batched(w, sink, &weights, |local, idx| {
                     let face = &faces[idx];
                     local.flat_face(&face.outer, &face.holes, *z, *up)
                 })?;
@@ -398,14 +443,9 @@ ENDSEC;\nDATA;\n",
                 representation
             }
         };
-        let part = w.part(
-            &root,
-            &format!("{}_{suffix}", options.name),
-            representation,
-            placement,
-        );
+        let part = w.part(root, &format!("{name}_{suffix}"), representation, placement);
         let axis = w.occurrence(
-            &root,
+            root,
             part,
             placements.len() + 1,
             occurrence,
@@ -414,10 +454,20 @@ ENDSEC;\nDATA;\n",
         placements.push(axis);
     }
 
+    Ok(())
+}
+
+fn finish(
+    mut w: Writer,
+    root: &Root,
+    name: &str,
+    placements: &[u32],
+    sink: &mut dyn Write,
+) -> Result<(), Error> {
     if placements.is_empty() {
         return Err(Error::NothingToExport);
     }
-    root.emit(&mut w, &options.name, &placements);
+    root.emit(&mut w, name, placements);
     w.text("ENDSEC;\nEND-ISO-10303-21;\n");
     sink.write_all(&w.buf)?;
     Ok(())
@@ -525,18 +575,14 @@ struct Ready {
 }
 
 /// Decode and analyze one model. Runs on a worker thread.
-fn load_model(
-    board: &Board,
-    resolver: &ModelResolver,
-    model: &scene::Model,
-) -> Result<Box<Ready>, ModelError> {
+fn load_model(load: &LoadModel, model: &scene::Model) -> Result<Box<Ready>, ModelError> {
     if model.uniform_scale().is_none() {
         return Err(ModelError::Unsupported(format!(
             "non-uniform scale {} cannot be placed in a STEP assembly",
             model.scale
         )));
     }
-    let loaded = board.load_model(resolver, &model.file)?;
+    let loaded = load(&model.file)?;
     if loaded.format != ModelFormat::Step {
         return Err(ModelError::Unsupported(
             "VRML models cannot be written to STEP".to_owned(),
@@ -560,8 +606,7 @@ fn load_model(
 /// Copy each distinct model into the file and place its occurrences.
 #[allow(clippy::too_many_arguments)]
 fn export_components(
-    board: &Board,
-    options: &Options,
+    load: &LoadModel,
     scene: &Scene,
     root: &Root,
     w: &mut Writer,
@@ -592,7 +637,7 @@ fn export_components(
         let loaded: Vec<_> = models
             .par_iter()
             .with_max_len(1)
-            .map(|model| load_model(board, &options.models, model))
+            .map(|model| load_model(load, model))
             .collect();
 
         let mut jobs: Vec<Job> = Vec::new();

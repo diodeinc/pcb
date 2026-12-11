@@ -564,7 +564,8 @@ const DEFAULT_MASK_THICKNESS: f64 = 0.01;
 const DEFAULT_DASH_RATIO: f64 = 12.0;
 const DEFAULT_GAP_RATIO: f64 = 3.0;
 const DEFAULT_MASK_COLOR: [f64; 3] = [0.08, 0.2, 0.14];
-const DEFAULT_CORE_COLOR: [f64; 3] = [0.42, 0.45, 0.29];
+/// KiCad's board core, the body's colour when the mask is a layer of its own.
+pub const DEFAULT_CORE_COLOR: [f64; 3] = [0.42, 0.45, 0.29];
 const MASK_DARKEN: f64 = 0.2;
 
 /// Z extents derived from the stackup the way KiCad's exporter derives

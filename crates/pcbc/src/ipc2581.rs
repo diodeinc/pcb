@@ -137,6 +137,16 @@ enum Commands {
         #[arg(short, long, value_hint = clap::ValueHint::FilePath)]
         output: PathBuf,
     },
+    /// Export the board as a STEP assembly: its body and holes, outer copper,
+    /// solder mask and legend, and the component models embedded in the file
+    Step {
+        /// IPC-2581 XML file to export from
+        #[arg(value_hint = clap::ValueHint::FilePath)]
+        file: PathBuf,
+        /// Output STEP file path
+        #[arg(short, long, value_hint = clap::ValueHint::FilePath)]
+        output: PathBuf,
+    },
     /// Render the finished board, top and bottom side by side, or one side, or one IPC-2581 layer
     Render(RenderArgs),
     /// Draw the fabrication drawing a bare-board shop builds to, as a PDF
@@ -836,6 +846,17 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
             },
             resolution,
         ),
+        Commands::Step { file, output } => pcb_ir::pool().install(|| {
+            let xml = utils::file::load_ipc_file(&file)?;
+            let name = file.file_stem().map_or("board".into(), |s| s.to_string_lossy());
+            let mut step = Vec::new();
+            let report = pcb_ipc2581_tools::step::export(&xml, &name, resolution, &mut step)?;
+            for warning in &report.warnings {
+                eprintln!("warning: {warning}");
+            }
+            std::fs::write(&output, step)
+                .with_context(|| format!("Failed to write {}", output.display()))
+        }),
         Commands::Render(RenderArgs {
             file,
             layer,
