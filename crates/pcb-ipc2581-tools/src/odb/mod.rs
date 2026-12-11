@@ -1552,6 +1552,14 @@ mod tests {
                 "</Set><Set polarity=\"NEGATIVE\"><Pad><Location x=\"8\" y=\"6\"/><StandardPrimitiveRef id=\"r4\"/></Pad></Set>\n        </LayerFeature>\n        <LayerFeature layerRef=\"Drill_Thru\">",
             );
         assert!(!export(&erased, netlist).contains(" 8 6 T "));
+        // A set's void erases only its own set's pads.
+        let voided = erased
+            .replace(
+                r#"<EntryStandard id="r4"><Circle diameter="4.0"/>"#,
+                r#"<EntryStandard id="r4"><Circle diameter="4.0"><FillDesc fillProperty="VOID"/></Circle>"#,
+            )
+            .replace(r#"<Set polarity="NEGATIVE">"#, "<Set>");
+        assert!(export(&voided, netlist).contains(" 8 6 T "));
         let slot = xml.replace(
             r#"name="s1" platingStatus="PLATED""#,
             r#"name="s1" platingStatus="NONPLATED""#,

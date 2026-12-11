@@ -67,8 +67,9 @@ pub(super) fn step_connectivity(
     let mut pad_index = PointIndex::<()>::default();
     let mut trace_anchors = PointIndex::<()>::default();
     // Clear features per copper layer, in paint order: each erases the pads
-    // painted before it.
-    let mut clears = vec![Vec::<(usize, BBox, FeatureOccurrence)>::new(); copper.len()];
+    // painted before it, a set's void only those of its own set.
+    let mut clears =
+        vec![Vec::<(usize, BBox, Option<u32>, FeatureOccurrence)>::new(); copper.len()];
     for (copper_idx, &sym) in copper.iter().enumerate() {
         let Some(layer_id) = layer_id_of(imported, sym) else {
             continue;
@@ -84,7 +85,8 @@ pub(super) fn step_connectivity(
             };
             if feature.polarity != Polarity::Dark {
                 let bbox = feature.bbox.transformed(occ.root_from_local);
-                clears[copper_idx].push((order, bbox, occ));
+                let scope = feature.set.filter(|_| feature.clears_previous_in_set);
+                clears[copper_idx].push((order, bbox, scope, occ));
                 continue;
             }
             let net = feature.net.map(|s| imported.resolve(s).to_string());
@@ -105,6 +107,7 @@ pub(super) fn step_connectivity(
                     net,
                     occ,
                     order,
+                    set: feature.set,
                     at,
                     bbox,
                     reach,
@@ -274,9 +277,13 @@ pub(super) fn step_connectivity(
         };
         // Probe the copper left after later clears and non-plated holes.
         let mut copper = imported.feature_region(pad.occ, resolution)?;
-        for &(_, _, occ) in clears[pad.copper_idx]
+        for &(_, _, _, occ) in clears[pad.copper_idx]
             .iter()
-            .filter(|(order, bbox, _)| *order > pad.order && bbox.intersects(pad.bbox))
+            .filter(|(order, bbox, scope, _)| {
+                *order > pad.order
+                    && bbox.intersects(pad.bbox)
+                    && scope.is_none_or(|set| pad.set == Some(set))
+            })
         {
             copper = copper.difference(&imported.feature_region(occ, resolution)?)?;
         }
@@ -329,6 +336,7 @@ struct PadEntry {
     occ: FeatureOccurrence,
     /// Paint order on its layer.
     order: usize,
+    set: Option<u32>,
     at: Point,
     bbox: BBox,
     /// Distance from `at` to the pad's farthest copper.
