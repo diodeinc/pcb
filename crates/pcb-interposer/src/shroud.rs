@@ -116,6 +116,8 @@ const PIN_PRESS_MM: f64 = 0.1;
 const PIN_RECESS_MM: f64 = 0.3;
 /// Interposer relief for a pin: drilled, so no allowance.
 pub const PIN_RELIEF_MM: f64 = 2.2;
+/// A fiducial's solder-mask opening, which a relief must not break.
+const FIDUCIAL_MASK_MM: f64 = 2.0;
 /// At first pogo contact the pin is already this deep in the DUT hole.
 const PIN_LEAD_MM: f64 = 1.0;
 /// Pins this far apart or more register rotation well enough.
@@ -266,21 +268,9 @@ fn counterbore_radius() -> f64 {
 /// The wall a screw-head counterbore keeps to the shroud's outside.
 const COUNTERBORE_WALL_MM: f64 = 1.2;
 
-/// The shroud's footprint `[x0, y0, x1, y1]`: the interposer's, grown on
-/// any side where a screw-head counterbore would break out of it (the
-/// bench's corner screws sit 3.2 mm in from the zone's edges), and along
-/// the pogo rows to carry a single board's `nest` (its outline) past the
-/// interposer's ends. Across the rows the shroud keeps to the bed.
-pub fn footprint(panel: &Panel, bed: Bed, nest: Option<[f64; 4]>) -> [f64; 4] {
-    let [mut x0, mut y0, mut x1, mut y1] =
-        panel
-            .shrouded
-            .or(panel.envelope)
-            .unwrap_or([0.0, 0.0, panel.width, panel.height]);
-    if let Some([nx0, _, nx1, _]) = nest {
-        x0 = x0.min(nx0 - nest_reach());
-        x1 = x1.max(nx1 + nest_reach());
-    }
+/// `rect` grown on any side where a screw-head counterbore of `bed`
+/// would break out of it.
+pub fn grown([mut x0, mut y0, mut x1, mut y1]: [f64; 4], bed: Bed) -> [f64; 4] {
     let reach = counterbore_radius() + PRINT_ALLOWANCE_MM / 2.0 + COUNTERBORE_WALL_MM;
     for screw in bed.alignment().iter().filter(|a| a.clamps) {
         let [x, y] = screw.at;
@@ -290,6 +280,24 @@ pub fn footprint(panel: &Panel, bed: Bed, nest: Option<[f64; 4]>) -> [f64; 4] {
         y1 = y1.max(y + reach);
     }
     [x0, y0, x1, y1]
+}
+
+/// The shroud's footprint `[x0, y0, x1, y1]`: the interposer's, grown on
+/// any side where a screw-head counterbore would break out of it (the
+/// bench's corner screws sit 3.2 mm in from the zone's edges), and along
+/// the pogo rows to carry a single board's `nest` (its outline) past the
+/// interposer's ends. Across the rows the shroud keeps to the bed.
+pub fn footprint(panel: &Panel, bed: Bed, nest: Option<[f64; 4]>) -> [f64; 4] {
+    let [mut x0, y0, mut x1, y1] =
+        panel
+            .shrouded
+            .or(panel.envelope)
+            .unwrap_or([0.0, 0.0, panel.width, panel.height]);
+    if let Some([nx0, _, nx1, _]) = nest {
+        x0 = x0.min(nx0 - nest_reach());
+        x1 = x1.max(nx1 + nest_reach());
+    }
+    grown([x0, y0, x1, y1], bed)
 }
 
 /// Choose the DUT's two locating pins among the panel's tooling holes:
@@ -382,6 +390,17 @@ pub fn choose_pins(
             blocked = Some(format!(
                 "its interposer relief is too close to bed land {}",
                 land.label
+            ));
+        }
+        if blocked.is_none()
+            && let Some(fid) = bed
+                .fiducials()
+                .into_iter()
+                .find(|&fid| distance(fid, at) < PIN_RELIEF_MM / 2.0 + FIDUCIAL_MASK_MM / 2.0 + 0.6)
+        {
+            blocked = Some(format!(
+                "its interposer relief is too close to the fiducial at ({:.2}, {:.2})",
+                fid[0], fid[1]
             ));
         }
         match blocked {
@@ -1024,5 +1043,17 @@ mod tests {
         };
         assert!(why[0].contains("too small"), "{why:?}");
         assert!(why[1].contains("MH1"), "{why:?}");
+        // A relief through the interposer must leave its fiducials whole.
+        let Locating::Missing(why) = choose_pins(
+            &[([28.5, 9.5], 2.1), ([90.0, 40.0], 2.1)],
+            [0.0, 0.0, 105.0, 74.0],
+            Bed::SwitchyardRev1,
+            &[],
+            &[],
+            &[],
+        ) else {
+            panic!();
+        };
+        assert!(why[0].contains("fiducial at (28.50, 7.00)"), "{why:?}");
     }
 }

@@ -277,10 +277,17 @@ pub fn fixture_map(panel_xml: &Path, options: &Options) -> Result<String> {
         lands,
         plan,
         placement,
+        lay,
         ..
     } = build(panel_xml, options)?;
     let plan = plan.context("panel has no ICT contacts to plan")?;
-    Ok(plan::to_json(&plan, &panel, &lands, placement.as_ref()))
+    Ok(plan::to_json(
+        &plan,
+        &panel,
+        &lands,
+        placement.as_ref(),
+        lay.as_ref(),
+    ))
 }
 
 /// The bench fixture's printed and bought parts for a panel file, on a
@@ -557,7 +564,18 @@ fn build(panel_xml: &Path, options: &Options) -> Result<Built> {
                         why.join("\n    ")
                     ));
                 }
-                shroud::Locating::Nest => {}
+                shroud::Locating::Nest => {
+                    let [_, y0, _, y1] = shroud::footprint(&panel, bed, boards.first().copied());
+                    let [_, by0, _, by1] = boards[0];
+                    let short =
+                        (y0 + shroud::nest_reach() - by0).max(by1 - (y1 - shroud::nest_reach()));
+                    if short > 1e-6 {
+                        issues.push(format!(
+                            "the board reaches {short:.2} mm past what the shroud can rim across \
+                             the pogo rows: the nest's rim is cut there and may not locate it"
+                        ));
+                    }
+                }
             }
             Some(Fixture {
                 stack,

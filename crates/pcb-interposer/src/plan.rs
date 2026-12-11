@@ -1124,6 +1124,7 @@ pub fn to_json(
     panel: &crate::panel::Panel,
     lands: &[Land],
     placement: Option<&crate::single::Placement>,
+    lay: Option<&crate::sheet::Lay>,
 ) -> String {
     let bindings: Vec<serde_json::Value> = plan
         .bindings
@@ -1153,11 +1154,25 @@ pub fn to_json(
         })
         .collect();
     let doc = serde_json::json!({
-        "panel": { "width": panel.width, "height": panel.height },
-        // The face of the boards the pogos touch. A panel probed on top
-        // lies face down, and every position here is as the bed sees it:
-        // the panel's own x, from its top, is `panel.width - x`.
+        // The DUT panel's own sheet, which a laid panel's is not the
+        // bed's zone.
+        "panel": {
+            "width": lay.map_or(panel.width, |lay| lay.size[0]),
+            "height": lay.map_or(panel.height, |lay| lay.size[1]),
+        },
+        // The face of the boards the pogos touch. Every position here is
+        // in the bed's frame, as the bed sees the panel. A panel probed
+        // on top lies face down: a point at x on the sheet seen from its
+        // top (Y down) is first taken to `panel.width - x`.
         "probed_face": if panel.face_down { "top" } else { "bottom" },
+        // How a panel larger than the bed's zone lies over it: the sheet,
+        // turned over first when face down, is turned `quarter_turns`
+        // clockwise about its own corner, and the turned sheet's near
+        // corner put at `offset`.
+        "lay": lay.map(|lay| serde_json::json!({
+            "quarter_turns": lay.quarter_turns,
+            "offset": lay.offset,
+        })),
         "boards_total": plan.boards_total,
         "boards_tested": plan.tested,
         "cells": plan.cells,

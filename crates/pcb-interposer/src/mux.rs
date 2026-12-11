@@ -573,20 +573,31 @@ fn along(at: &[(u32, [f64; 2])], axis: usize) -> Vec<Vec<u32>> {
         .collect()
 }
 
-/// The boards cut into `count` even runs, left to right.
+/// The boards cut into `count` runs, left to right, their sizes within
+/// one of each other; one run a board when there are fewer boards.
 fn runs(at: &[(u32, [f64; 2])], count: usize) -> Vec<Vec<u32>> {
     let mut sorted = at.to_vec();
     sorted.sort_by(|a, b| a.1[0].total_cmp(&b.1[0]).then(a.1[1].total_cmp(&b.1[1])));
     let boards: Vec<u32> = sorted.into_iter().map(|(board, _)| board).collect();
-    boards
-        .chunks(boards.len().div_ceil(count).max(1))
-        .map(<[u32]>::to_vec)
+    let count = count.min(boards.len());
+    (0..count)
+        .map(|run| boards[run * boards.len() / count..(run + 1) * boards.len() / count].to_vec())
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runs_are_as_many_as_asked() {
+        let at: Vec<(u32, [f64; 2])> = (0..9).map(|b| (b, [f64::from(b), 0.0])).collect();
+        let sizes = |count| runs(&at, count).iter().map(Vec::len).collect::<Vec<_>>();
+        assert_eq!(sizes(4), [2, 2, 2, 3]);
+        assert_eq!(sizes(8), [1, 1, 1, 1, 1, 1, 1, 2]);
+        assert_eq!(sizes(12), [1; 9]);
+        assert_eq!(runs(&at, 4).concat(), (0..9).collect::<Vec<_>>());
+    }
     use crate::bed::Bed;
 
     /// `boards` boards, 12 mm apart along x, each with the debug port's

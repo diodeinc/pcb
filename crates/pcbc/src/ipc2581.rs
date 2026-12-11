@@ -742,10 +742,14 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
                         .with_context(|| format!("write {}", output.display()))?;
                     std::fs::write(output.with_extension("kicad_pro"), pro)
                         .with_context(|| format!("write project beside {}", output.display()))?;
-                    if let Some(rules) = rules {
-                        let dru_path = output.with_extension("kicad_dru");
-                        std::fs::write(&dru_path, rules)
-                            .with_context(|| format!("write {}", dru_path.display()))?;
+                    // Rules an earlier run left would bind this board too.
+                    let dru_path = output.with_extension("kicad_dru");
+                    match rules {
+                        Some(rules) => std::fs::write(&dru_path, rules)
+                            .with_context(|| format!("write {}", dru_path.display()))?,
+                        None if dru_path.exists() => std::fs::remove_file(&dru_path)
+                            .with_context(|| format!("remove stale {}", dru_path.display()))?,
+                        None => {}
                     }
                     println!(
                         "✓ Wrote interposer {} and {}",
@@ -1363,7 +1367,14 @@ fn interposer_project(
     if source.exists() {
         println!("Keeping {}", source.display());
     } else {
-        for (path, contents) in pcb_interposer::project(input, options, &name)? {
+        let files = pcb_interposer::project(input, options, &name)?;
+        // Rules an earlier project left there would bind this board too.
+        let rules = format!("layout/{name}.kicad_dru");
+        if !files.iter().any(|(path, _)| *path == rules) && dir.join(&rules).exists() {
+            std::fs::remove_file(dir.join(&rules))
+                .with_context(|| format!("remove stale {rules}"))?;
+        }
+        for (path, contents) in files {
             let path = dir.join(path);
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)
