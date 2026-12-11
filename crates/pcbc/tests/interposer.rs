@@ -82,3 +82,46 @@ fn interposer_project_builds_and_stays_in_sync() {
     assert_eq!(read("fixture/fixture.zen"), source);
     assert_eq!(read("fixture/layout/fixture.kicad_pcb"), board);
 }
+
+/// Design rules an earlier run wrote do not outlive a run that needs
+/// none: KiCad would hold the new board to them.
+#[test]
+fn interposer_drops_stale_design_rules() {
+    let mut sandbox = Sandbox::new();
+    sandbox.write("panel.xml", PANEL);
+    let root = sandbox.default_cwd().to_path_buf();
+    let mut run = |layers: &str| {
+        let output = sandbox
+            .run(
+                "pcbc",
+                [
+                    "ipc2581",
+                    "interposer",
+                    "panel.xml",
+                    "-o",
+                    "out.kicad_pcb",
+                    "--bed",
+                    "switchyard-rev1",
+                    "--interposer-id",
+                    "433",
+                    "--mux-swd",
+                    "--layers",
+                    layers,
+                ],
+            )
+            .stderr_to_stdout()
+            .stdout_capture()
+            .unchecked()
+            .run()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    };
+    run("4-signal");
+    assert!(root.join("out.kicad_dru").exists());
+    run("4");
+    assert!(!root.join("out.kicad_dru").exists());
+}

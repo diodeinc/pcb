@@ -144,7 +144,14 @@ pub fn place(ipc: &Ipc2581, design: &Design, bed: Bed, footprints: Footprints) -
     let center = [(ex0 + ex1) / 2.0, (ey0 + ey1) / 2.0];
     let um = |d: f64| (d * 1000.0).round() as i64;
 
-    let mut best: Option<((i64, i64, i64), Placement)> = None;
+    // Across the pogo rows the shroud keeps to the bed, and a nest's rim
+    // needs its reach of shroud past the board's outline.
+    let [_, sy0, _, sy1] = crate::shroud::grown([ex0, ey0, ex1, ey1], bed);
+    let (rim0, rim1) = (
+        sy0 + crate::shroud::nest_reach(),
+        sy1 - crate::shroud::nest_reach(),
+    );
+    let mut best: Option<((i64, i64, i64, i64), Placement)> = None;
     for quarter_turns in 0..4u8 {
         let pts: Vec<[f64; 2]> = found
             .iter()
@@ -198,7 +205,13 @@ pub fn place(ipc: &Ipc2581, design: &Design, bed: Bed, footprints: Footprints) -
                 // layers.
                 let overhang = (ex0 - (lo_x + offset[0] - POGO_EDGE_MM)).max(0.0)
                     + (hi_x + offset[0] + POGO_EDGE_MM - ex1).max(0.0);
+                let (top, bottom) = corners
+                    .iter()
+                    .map(|&c| at(turn(local(c, mirrored), quarter_turns))[1])
+                    .fold((f64::MAX, f64::MIN), |(lo, hi), y| (lo.min(y), hi.max(y)));
+                let clipped = (rim0 - top).max(0.0) + (bottom - rim1).max(0.0);
                 let score = (
+                    um(clipped),
                     overhang.floor() as i64,
                     um(wire),
                     um(distance(at([mid_x, (lo_y + hi_y) / 2.0]), center)),

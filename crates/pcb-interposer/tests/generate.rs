@@ -391,7 +391,7 @@ fn plans_the_fixture_map() {
     assert_eq!(class_of("B0.TP_SWDIO.TP"), None);
 
     // The JSON document is deterministic.
-    let json = pcb_interposer::plan::to_json(&plan, &panel, &lands, None);
+    let json = pcb_interposer::plan::to_json(&plan, &panel, &lands, None, None);
     let value: serde_json::Value = serde_json::from_str(&json).expect("valid json");
     assert_eq!(value["boards_total"], 2);
     assert_eq!(value["bindings"].as_array().unwrap().len(), 12);
@@ -1097,6 +1097,11 @@ fn larger_panel_lies_over_the_bed() {
     let map: serde_json::Value = serde_json::from_str(&map).unwrap();
     assert_eq!(map["boards_total"], 21);
     assert_eq!(map["boards_tested"].as_array().unwrap().len(), 8);
+    // The map gives the DUT's own sheet, and how it lies over the bed.
+    let sheet = [&map["panel"]["width"], &map["panel"]["height"]].map(|v| v.as_f64().unwrap());
+    assert_eq!(sheet[0].max(sheet[1]), 210.0);
+    assert_eq!(sheet[0].min(sheet[1]), 148.0);
+    assert!(map["lay"]["quarter_turns"].is_u64(), "{}", map["lay"]);
     for binding in map["bindings"].as_array().unwrap() {
         let at = [
             binding["x"].as_f64().unwrap(),

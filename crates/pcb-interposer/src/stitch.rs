@@ -419,9 +419,15 @@ def gnd_clusters():
 # the islands then go too.
 nodes, find, via_nodes, pad_nodes = gnd_clusters()
 anchored = {find(node) for _, touching in pad_nodes for node in touching}
+# The count reported is of stitch vias; a dead via of the router's goes
+# too, and was never one of them.
+stitched = set(accepted)
 pruned = 0
 for track, touching in via_nodes:
     if not any(find(node) in anchored for node in touching):
+        at = track.GetPosition()
+        if (at.x, at.y) in stitched:
+            stitched.discard((at.x, at.y))
         board.Remove(track)
         pruned += 1
 if pruned and not filler.Fill(board.Zones()):
@@ -494,7 +500,7 @@ if not pcbnew.SaveBoard(board_path, board):
     sys.exit("Failed to save stitched board")
 
 with open(report_path, "w") as report:
-    report.write(f"{len(accepted) - pruned}\n")
+    report.write(f"{len(stitched)}\n")
     for x, y in orphans:
         report.write(f"{pcbnew.ToMM(x):.2f} {pcbnew.ToMM(y):.2f}\n")
 "#;
