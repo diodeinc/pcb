@@ -109,6 +109,29 @@ pub(crate) fn to_sheet(transform: &Affine2, sheet_height: f64, [x, y]: [f64; 2])
     [at.x, sheet_height - at.y]
 }
 
+/// Every board instance's bounding box `[x0, y0, x1, y1]` in the Y-down
+/// sheet frame, in the order the layout places them.
+pub fn board_outlines(ipc: &Ipc2581, design: &Design, sheet_height: f64) -> Result<Vec<[f64; 4]>> {
+    let (board_step, transforms) = board_instances(ipc, design)?;
+    let profile = board_step
+        .profile
+        .as_ref()
+        .context("board step has no profile")?;
+    let points = profile.polygon.points();
+    Ok(transforms
+        .iter()
+        .map(|transform| {
+            points.iter().fold(
+                [f64::MAX, f64::MAX, f64::MIN, f64::MIN],
+                |[x0, y0, x1, y1], p| {
+                    let [x, y] = to_sheet(transform, sheet_height, [p.x, p.y]);
+                    [x0.min(x), y0.min(y), x1.max(x), y1.max(y)]
+                },
+            )
+        })
+        .collect())
+}
+
 /// Extract every board instance's ICT contacts. `sheet_height` is the
 /// panel height used for the Y flip (from [`crate::panel::extract`]).
 pub fn extract_contacts(

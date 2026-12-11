@@ -207,7 +207,7 @@ impl Bed {
     /// Fit the panel's features to the bed. A bed with an envelope cuts the
     /// interposer to it: the outline becomes the envelope, the panel's
     /// holes and fiducials go (the bed registers on its own alignment, and
-    /// the DUT's tooling pins get their own reliefs, in the upper shroud),
+    /// the DUT's tooling pins get their own reliefs, [`crate::shroud`]),
     /// and the bed's own top fiducials replace them. The bottom face
     /// carries no assembled parts, so it gets none.
     pub fn fit(self, mut panel: Panel) -> Panel {
