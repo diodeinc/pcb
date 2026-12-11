@@ -444,6 +444,7 @@ fn switchyard_rev1_carries_its_alignment() {
         mouse_bites: Vec::new(),
         envelope: None,
         shrouded: None,
+        face_down: false,
     };
     let bed = Bed::SwitchyardRev1;
     let panel = bed.fit(panel);
@@ -706,7 +707,7 @@ fn single_board_overhangs_the_bed_in_a_nest() {
 }
 
 #[test]
-fn panel_probed_on_top_fails() {
+fn panel_probed_on_both_faces_fails() {
     let top = PANEL.replace(
         r#"<Component refDes="TP3" layerRef="BOTTOM""#,
         r#"<Component refDes="TP3" layerRef="TOP""#,
@@ -716,9 +717,68 @@ fn panel_probed_on_top_fails() {
         .unwrap_err()
         .to_string();
     assert!(
-        err.contains("TP3") && err.contains("--single-board"),
+        err.contains("top: TP3") && err.contains("both faces"),
         "{err}"
     );
+}
+
+/// A panel with its test points on top lies face down on the fixture,
+/// turned over left to right: its pogos, locating pins and part pockets
+/// are those of the same panel probed from below, mirrored in x.
+#[test]
+fn panel_probed_on_top_lies_face_down() {
+    let options = Options {
+        mode: pcb_interposer::Mode::Panel,
+        footprints: Footprints::IctOnly,
+        layers: Layers::Four,
+        bed: Bed::SwitchyardRev1,
+        cell_use: CellUse::Split,
+        ..Options::default()
+    };
+    let path = std::env::temp_dir().join(format!("top-panel-{}.xml", std::process::id()));
+    let pogos = |xml: &str| -> (String, Vec<(i64, i64)>) {
+        std::fs::write(&path, xml).unwrap();
+        let map: serde_json::Value =
+            serde_json::from_str(&pcb_interposer::fixture_map(&path, &options).expect("map"))
+                .unwrap();
+        let mut at: Vec<(i64, i64)> = map["bindings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|binding| {
+                let um = |v: &serde_json::Value| (v.as_f64().unwrap() * 1000.0).round() as i64;
+                (um(&binding["x"]), um(&binding["y"]))
+            })
+            .collect();
+        at.sort();
+        (map["probed_face"].as_str().unwrap().to_string(), at)
+    };
+    let bottom = bench_panel(2.1);
+    let top = bottom.replace(r#"layerRef="BOTTOM""#, r#"layerRef="TOP""#);
+    let (face, below) = pogos(&bottom);
+    assert_eq!(face, "bottom");
+    let (face, above) = pogos(&top);
+    assert_eq!(face, "top");
+    let mut turned: Vec<(i64, i64)> = below.iter().map(|&(x, y)| (105_000 - x, y)).collect();
+    turned.sort();
+    assert_eq!(above, turned);
+    assert_eq!(above.len(), 10);
+
+    let files = pcb_interposer::fixture(&path, &options).expect("fixture");
+    std::fs::remove_file(&path).ok();
+    // The rail holes at (17.5, 2.5) and (87.5, 71.5) turn over to
+    // (87.5, 2.5) and (17.5, 71.5).
+    assert!(files.shroud.contains("DUT locating pins"), "{}", files.bom);
+    for pin in ["87.500, 2.500", "17.500, 71.500"] {
+        assert!(
+            files.shroud.contains(&format!(
+                "translate([{pin}, -1]) cylinder(h = thickness + 2, d = 2.40);"
+            )),
+            "{pin}"
+        );
+    }
+    // A pocket for each board's R1, which is on the probed face.
+    assert_eq!(files.shroud.matches("polygon([").count(), 2);
 }
 
 /// A landscape A7 panel on Switchyard's bench: two 30 × 20 mm boards with

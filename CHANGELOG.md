@@ -23,11 +23,12 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 - `pcb ipc interposer --mux-swd` tests every board of a panel with more boards than Switchyard has cells: boards share a cell as a bus, and shared reset lines pick one board of each bus.
 - `pcb ipc interposer --probe-swd` tests every board of such a panel with probes plugged into the interposer: SWCLK and SWDIO run as a few long buses to nets for a connector added to the project, each board has a reset line of its own, and each bus's other lines one land. `--supply-from-vlogic` feeds `vtarget` test points from the bed's logic supply.
 - `pcb ipc interposer --bed switchyard-rev1` takes panels larger than the bench's A7 zone, laid over it clear of the dowels and screws; `--front-strip` adds board in front, clear of the upper shroud, for hand-added parts.
+- `pcb ipc interposer` takes a panel whose ICT test points are on its top face: the panel goes on the fixture face down, turned over left to right, and the pogos, locating pins and part pockets follow. The fixture map names the `probed_face`.
 
 ### Changed
 
 - `pcb ipc interposer` names an ENIG finish on two-layer boards too and gives each pogo its exact part number.
-- `pcb ipc interposer` fails when a panel's ICT test points are on its top face.
+- `pcb ipc interposer` fails when a panel has ICT test points on both faces.
 
 ### Fixed
 

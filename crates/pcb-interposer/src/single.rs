@@ -263,6 +263,7 @@ pub fn place(ipc: &Ipc2581, design: &Design, bed: Bed, footprints: Footprints) -
         mouse_bites: Vec::new(),
         envelope: Some(envelope),
         shrouded: None,
+        face_down: mirrored,
     };
     Ok(Placed {
         panel,
