@@ -3669,6 +3669,7 @@ dependencies = [
  "ipc2581",
  "pcb-ir",
  "pcb-kicad",
+ "pcb-sch",
  "pcb-sexpr",
  "serde_json",
  "tempfile",

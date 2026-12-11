@@ -14,6 +14,7 @@ anstream = { workspace = true }
 ipc2581 = { workspace = true }
 pcb-ir = { workspace = true }
 pcb-kicad = { workspace = true }
+pcb-sch = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }
 

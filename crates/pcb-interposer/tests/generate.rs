@@ -1,6 +1,6 @@
 //! End-to-end: a board-array style panel in, a parseable interposer out.
 
-use pcb_interposer::{Bed, CellUse, Footprints, Layers};
+use pcb_interposer::{Bed, CellUse, Footprints, Layers, Options};
 use pcb_sexpr::SexprKind;
 
 /// A miniature "panel": A7-sized rounded-rect profile, two NPTH tooling
@@ -184,9 +184,18 @@ fn generates_a_parseable_interposer() {
         None,
         Bed::S13,
         pcb_interposer::CellUse::Split,
+        pcb_interposer::Share::None,
     )
     .expect("plan");
-    let text = pcb_interposer::emit::board(&panel, &lands, Bed::S13, Some(&plan), &[], Layers::Two);
+    let text = pcb_interposer::emit::board(
+        &panel,
+        &lands,
+        Bed::S13,
+        Some(&plan),
+        &[],
+        Layers::Two,
+        None,
+    );
     let root = pcb_sexpr::parse(&text).expect("board parses");
     let SexprKind::List(items) = &root.kind else {
         panic!("root is a list");
@@ -233,11 +242,19 @@ fn generates_a_parseable_interposer() {
     // Deterministic output.
     assert_eq!(
         text,
-        pcb_interposer::emit::board(&panel, &lands, Bed::S13, Some(&plan), &[], Layers::Two)
+        pcb_interposer::emit::board(
+            &panel,
+            &lands,
+            Bed::S13,
+            Some(&plan),
+            &[],
+            Layers::Two,
+            None
+        )
     );
 
     // Without a plan the board stays bare: no pogos, no planned nets.
-    let bare = pcb_interposer::emit::board(&panel, &lands, Bed::S13, None, &[], Layers::Two);
+    let bare = pcb_interposer::emit::board(&panel, &lands, Bed::S13, None, &[], Layers::Two, None);
     assert!(!bare.contains("Pogo_Pad"));
     assert!(!bare.contains("B0.TP_DP.TP"));
 }
@@ -247,7 +264,7 @@ fn four_layers_add_inner_gnd_planes() {
     let (_, design) = import(PANEL);
     let panel = pcb_interposer::panel::extract(&design).expect("panel extracts");
     let lands = pcb_interposer::pattern::oriented_s13(panel.width, panel.height);
-    let four = pcb_interposer::emit::board(&panel, &lands, Bed::S13, None, &[], Layers::Four);
+    let four = pcb_interposer::emit::board(&panel, &lands, Bed::S13, None, &[], Layers::Four, None);
     pcb_sexpr::parse(&four).expect("board parses");
     // One GND pour per copper layer, on the default 4-layer stackup.
     for layer in ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"] {
@@ -261,7 +278,15 @@ fn four_signal_layers_route_on_in2() {
     let (_, design) = import(PANEL);
     let panel = pcb_interposer::panel::extract(&design).expect("panel extracts");
     let lands = pcb_interposer::pattern::oriented_s13(panel.width, panel.height);
-    let four = pcb_interposer::emit::board(&panel, &lands, Bed::S13, None, &[], Layers::FourSignal);
+    let four = pcb_interposer::emit::board(
+        &panel,
+        &lands,
+        Bed::S13,
+        None,
+        &[],
+        Layers::FourSignal,
+        None,
+    );
     pcb_sexpr::parse(&four).expect("board parses");
     // GND under the top face; In2 a pour-free signal layer.
     for layer in ["F.Cu", "In1.Cu", "B.Cu"] {
@@ -304,6 +329,7 @@ fn plans_the_fixture_map() {
         None,
         Bed::S13,
         pcb_interposer::CellUse::Split,
+        pcb_interposer::Share::None,
     )
     .expect("plan");
     assert_eq!(plan.boards_total, 2);
@@ -417,6 +443,7 @@ fn switchyard_rev1_carries_its_alignment() {
         fids_bottom: Vec::new(),
         mouse_bites: Vec::new(),
         envelope: None,
+        shrouded: None,
     };
     let bed = Bed::SwitchyardRev1;
     let panel = bed.fit(panel);
@@ -425,7 +452,7 @@ fn switchyard_rev1_carries_its_alignment() {
     assert_eq!(panel.fids_top.len(), 3);
     let lands = bed.lands(panel.width, panel.height).expect("rev-1 lands");
     let straps = bed.id_straps(&lands, Some(433)).expect("straps");
-    let text = pcb_interposer::emit::board(&panel, &lands, bed, None, &straps, Layers::Two);
+    let text = pcb_interposer::emit::board(&panel, &lands, bed, None, &straps, Layers::Two, None);
     // ID 433 (digits 1 2 3 0 1, check 1) straps ID1, ID5 and ID6 to ID7,
     // ID2 to ID8 and ID4 to GND, and leaves ID3 open.
     // Each strapped land, a stub from it to its net's lane, and the lane:
@@ -478,7 +505,7 @@ fn switchyard_rev1_carries_its_alignment() {
         assert_eq!(class["clearance"], 0.6, "{}", class["name"]);
     }
     assert!(pcb_interposer::emit::rules(bed, Layers::Four).is_none());
-    let four = pcb_interposer::emit::board(&panel, &lands, bed, None, &straps, Layers::Four);
+    let four = pcb_interposer::emit::board(&panel, &lands, bed, None, &straps, Layers::Four, None);
     pcb_sexpr::parse(&four).expect("board parses");
     assert_eq!(four.matches("(net \"ID7\")").count(), 4 + 4 + 1);
     assert_eq!(four.matches("(locked yes)").count(), 2 + 4 + 1 + 2 + 1);
@@ -625,11 +652,14 @@ fn single_board_overhangs_the_bed_in_a_nest() {
     let mode = pcb_interposer::Mode::SingleBoard;
     let map = pcb_interposer::fixture_map(
         &path,
-        mode,
-        Footprints::Any,
-        Layers::Four,
-        bed,
-        CellUse::Split,
+        &Options {
+            mode,
+            footprints: Footprints::Any,
+            layers: Layers::Four,
+            bed,
+            cell_use: CellUse::Split,
+            ..Options::default()
+        },
     )
     .expect("fixture map");
     let map: serde_json::Value = serde_json::from_str(&map).unwrap();
@@ -639,11 +669,14 @@ fn single_board_overhangs_the_bed_in_a_nest() {
     assert_eq!(map["placement"]["mirrored"], true);
     let files = pcb_interposer::fixture(
         &path,
-        mode,
-        Footprints::Any,
-        Layers::Four,
-        bed,
-        CellUse::Split,
+        &Options {
+            mode,
+            footprints: Footprints::Any,
+            layers: Layers::Four,
+            bed,
+            cell_use: CellUse::Split,
+            ..Options::default()
+        },
     )
     .expect("fixture");
     // A single board sits in a nest, between five sunk screw heads and
@@ -657,12 +690,15 @@ fn single_board_overhangs_the_bed_in_a_nest() {
     assert_eq!(relief["reliefs_required"], 0);
     let (pcb, _, _) = pcb_interposer::generate(
         &path,
-        mode,
-        Footprints::Any,
-        Layers::Four,
-        bed,
-        CellUse::Split,
-        Some(433),
+        &Options {
+            mode,
+            footprints: Footprints::Any,
+            layers: Layers::Four,
+            bed,
+            cell_use: CellUse::Split,
+            interposer_id: Some(433),
+            ..Options::default()
+        },
     )
     .expect("interposer");
     std::fs::remove_file(&path).ok();
@@ -805,11 +841,14 @@ fn bench_panel_locates_on_its_own_tooling() {
     std::fs::write(&path, bench_panel(2.0)).unwrap();
     let files = pcb_interposer::fixture(
         &path,
-        mode,
-        Footprints::IctOnly,
-        Layers::Four,
-        bed,
-        CellUse::Split,
+        &Options {
+            mode,
+            footprints: Footprints::IctOnly,
+            layers: Layers::Four,
+            bed,
+            cell_use: CellUse::Split,
+            ..Options::default()
+        },
     )
     .expect("fixture");
     assert!(
@@ -833,11 +872,14 @@ fn bench_panel_locates_on_its_own_tooling() {
     std::fs::write(&path, bench_panel(2.1)).unwrap();
     let files = pcb_interposer::fixture(
         &path,
-        mode,
-        Footprints::IctOnly,
-        Layers::Four,
-        bed,
-        CellUse::Split,
+        &Options {
+            mode,
+            footprints: Footprints::IctOnly,
+            layers: Layers::Four,
+            bed,
+            cell_use: CellUse::Split,
+            ..Options::default()
+        },
     )
     .expect("fixture");
     // The shroud's y is 74 − Switchyard y, which is the panel's own y.
@@ -864,12 +906,15 @@ fn bench_panel_locates_on_its_own_tooling() {
     assert_eq!(relief["features"][0]["protrusion_mm"], -0.3);
     let (pcb, _, _) = pcb_interposer::generate(
         &path,
-        mode,
-        Footprints::IctOnly,
-        Layers::Four,
-        bed,
-        CellUse::Split,
-        Some(433),
+        &Options {
+            mode,
+            footprints: Footprints::IctOnly,
+            layers: Layers::Four,
+            bed,
+            cell_use: CellUse::Split,
+            interposer_id: Some(433),
+            ..Options::default()
+        },
     )
     .expect("interposer");
     std::fs::remove_file(&path).ok();
@@ -948,4 +993,285 @@ fn follows_an_array_the_sheet_turns() {
     };
     assert!(near(tp1(0), [57.0, 18.0]), "{:?}", tp1(0));
     assert!(near(tp1(1), [57.0, 58.0]), "{:?}", tp1(1));
+}
+
+/// An A5 panel as the board-array generator lays it, portrait: three
+/// columns and seven rows of a 20 × 20 mm board with six test points on
+/// its bottom face, the debug port among them.
+const MODULE_PANEL: &str = include_str!("assets/module-panel.xml");
+
+fn module_options() -> Options {
+    Options {
+        footprints: Footprints::IctOnly,
+        layers: Layers::FourSignal,
+        bed: Bed::SwitchyardRev1,
+        interposer_id: Some(433),
+        ..Options::default()
+    }
+}
+
+#[test]
+fn larger_panel_lies_over_the_bed() {
+    let path = std::env::temp_dir().join(format!("module-panel-{}.xml", std::process::id()));
+    std::fs::write(&path, MODULE_PANEL).unwrap();
+    let options = Options {
+        front_strip: 12.0,
+        ..module_options()
+    };
+    let map = pcb_interposer::fixture_map(&path, &options).expect("fixture map");
+    let (pcb, _, _) = pcb_interposer::generate(&path, &options).expect("interposer");
+    let regions = pcb_interposer::regions(&path, &options).expect("regions");
+    std::fs::remove_file(&path).ok();
+
+    // The sheet turns to lie along the bed and ends at the zone's far
+    // edge or a little short of it, where its pogos stand clear of the
+    // bed's lands; the interposer covers both, and the strip in front.
+    let [x0, y0, x1, y1] = regions.dut;
+    assert_eq!([x1 - x0, y1 - y0], [210.0, 148.0]);
+    assert!((60.0..=74.0).contains(&y1), "{y1}");
+    assert_eq!(regions.board, [x0, y0 - 12.0, x1, 74.0]);
+    assert!(x0 <= 0.0 && x1 >= 105.0);
+
+    // Without sharing, eight cells test eight of the 21 boards, and every
+    // pogo is clear of the bed's dowels and screws.
+    let map: serde_json::Value = serde_json::from_str(&map).unwrap();
+    assert_eq!(map["boards_total"], 21);
+    assert_eq!(map["boards_tested"].as_array().unwrap().len(), 8);
+    for binding in map["bindings"].as_array().unwrap() {
+        let at = [
+            binding["x"].as_f64().unwrap(),
+            binding["y"].as_f64().unwrap(),
+        ];
+        for feature in Bed::SwitchyardRev1.alignment() {
+            let gap = (at[0] - feature.at[0]).hypot(at[1] - feature.at[1]);
+            assert!(
+                gap >= feature.keepout_dia / 2.0 + 1.5,
+                "{binding} at {}",
+                feature.name
+            );
+        }
+    }
+    let board = pcb_sexpr::parse(&pcb).expect("board parses");
+    assert!(board.as_list().is_some());
+    assert!(
+        pcb.contains(&format!("(start {x0} {})", y0 - 12.0)),
+        "outline"
+    );
+}
+
+#[test]
+fn boards_share_buses_picked_by_reset() {
+    let path = std::env::temp_dir().join(format!("module-mux-{}.xml", std::process::id()));
+    std::fs::write(&path, MODULE_PANEL).unwrap();
+    let options = Options {
+        share: pcb_interposer::Share::Bed,
+        ..module_options()
+    };
+    let map = pcb_interposer::fixture_map(&path, &options).expect("fixture map");
+    std::fs::remove_file(&path).ok();
+    let map: serde_json::Value = serde_json::from_str(&map).unwrap();
+
+    // Seven buses of three, one for each column of the turned sheet, and
+    // a reset line for each row.
+    assert_eq!(map["boards_tested"].as_array().unwrap().len(), 21);
+    let buses = map["buses"].as_array().unwrap();
+    assert_eq!(buses.len(), 7);
+    let mut cells = std::collections::BTreeSet::new();
+    for bus in buses {
+        assert_eq!(bus["boards"].as_array().unwrap().len(), 3);
+        cells.insert(bus["cell"].as_u64().unwrap());
+    }
+    assert_eq!(cells.len(), 7);
+    let resets = map["resets"].as_array().unwrap();
+    assert_eq!(resets.len(), 3);
+    for reset in resets {
+        assert_eq!(reset["boards"].as_array().unwrap().len(), 7);
+        // On the one cell no bus took.
+        assert!(!cells.contains(&reset["land"]["block"].as_u64().unwrap()));
+        // One board of every bus.
+        for bus in buses {
+            let shared = bus["boards"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|board| reset["boards"].as_array().unwrap().contains(board))
+                .count();
+            assert_eq!(shared, 1);
+        }
+    }
+
+    // A net is one land: a bus's SWCLK on its cell's S0, across its three
+    // boards.
+    let mut nets: std::collections::BTreeMap<&str, Vec<&serde_json::Value>> = Default::default();
+    for binding in map["bindings"].as_array().unwrap() {
+        nets.entry(binding["net"].as_str().unwrap())
+            .or_default()
+            .push(binding);
+    }
+    // Four bus nets a cell, three resets and ground.
+    assert_eq!(nets.len(), 7 * 4 + 3 + 1);
+    for bus in buses {
+        let cell = bus["cell"].as_u64().unwrap();
+        let swclk = &nets[format!("BUS{cell}.TP4").as_str()];
+        assert_eq!(swclk.len(), 3);
+        for binding in swclk {
+            assert_eq!(binding["land"]["block"], cell);
+            assert_eq!(binding["land"]["index"], swclk[0]["land"]["index"]);
+        }
+    }
+    assert_eq!(nets["RST0"].len(), 7);
+    assert!(map["dropped"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn writes_a_zener_project() {
+    let path = std::env::temp_dir().join(format!("module-project-{}.xml", std::process::id()));
+    std::fs::write(&path, MODULE_PANEL).unwrap();
+    let options = Options {
+        share: pcb_interposer::Share::Bed,
+        ..module_options()
+    };
+    let files = pcb_interposer::project(&path, &options, "fixture").expect("project");
+    let map = pcb_interposer::fixture_map(
+        &path,
+        &Options {
+            project: true,
+            ..options
+        },
+    )
+    .expect("fixture map");
+    std::fs::remove_file(&path).ok();
+    let file = |name: &str| {
+        &files
+            .iter()
+            .find(|(path, _)| path == name)
+            .unwrap_or_else(|| panic!("no {name}"))
+            .1
+    };
+    let source = file("fixture.zen");
+    let board = file("layout/fixture.kicad_pcb");
+    file("layout/fixture.kicad_pro");
+    file("pcb.toml");
+    for module in ["Pogo", "Land", "Hole"] {
+        file(&format!("src/{module}.zen"));
+    }
+    file("src/footprints/806-22-001-30-0xx191.kicad_mod");
+    file("src/footprints/Mate_Pad_D2mm.kicad_mod");
+    file("src/footprints/Alignment_DW2.kicad_mod");
+
+    // One pin a probed test point, one land a bed position, and the
+    // board's holes and fiducials: each a component of the source and a
+    // footprint of the board under that component's path.
+    assert_eq!(source.matches("\nPogo(name=").count(), 21 * 6);
+    assert_eq!(source.matches("\nLand(name=").count(), 128);
+    // The bed's seven dowels and screws, and two reliefs for the panel's
+    // locating pins.
+    assert_eq!(source.matches("\nHole(name=").count(), 9);
+    assert_eq!(source.matches("\nFiducial(name=").count(), 3);
+    assert_eq!(
+        board.matches("(property \"Path\" ").count(),
+        21 * 6 + 128 + 9 + 3
+    );
+    for path in [
+        "B0_TP4.J",
+        "DUT0_S0.TP",
+        "SENSE_ID6.TP",
+        "DW1.H",
+        "FID3.FID",
+    ] {
+        assert!(
+            board.contains(&format!("(property \"Path\" \"{path}\"")),
+            "{path}"
+        );
+        let kiid = pcb_sch::kicad_identity::footprint_kiid_path(path);
+        assert!(board.contains(&format!("(path \"{kiid}\")")), "{path}");
+    }
+    pcb_sexpr::parse(board).expect("board parses");
+
+    // Nets are identifiers, the same in the source, the board and the
+    // fixture map.
+    let map: serde_json::Value = serde_json::from_str(&map).unwrap();
+    for binding in map["bindings"].as_array().unwrap() {
+        let net = binding["net"].as_str().unwrap();
+        assert!(
+            net.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
+            "{net}"
+        );
+        assert!(board.contains(&format!("(net \"{net}\")")), "{net}");
+        if net != "GND" {
+            assert!(source.contains(&format!("{net} = Net(\"{net}\")")), "{net}");
+        }
+    }
+    assert!(source.contains("Land(name=\"DUT0_VT_A\", role=\"vtarget\", P1="));
+    assert!(source.contains("role=\"analog\", P1=NotConnected())"));
+    assert!(source.contains(pcb_interposer::zen::HAND_MARKER));
+    assert!(source.contains("    layout_path=\"layout\",\n    layers=4,"));
+}
+
+#[test]
+fn probe_buses_leave_the_debug_port_to_a_connector() {
+    let path = std::env::temp_dir().join(format!("module-probe-{}.xml", std::process::id()));
+    std::fs::write(&path, MODULE_PANEL).unwrap();
+    let options = Options {
+        share: pcb_interposer::Share::Probe(None),
+        supply_from_logic: true,
+        front_strip: 12.0,
+        project: true,
+        ..module_options()
+    };
+    let map = pcb_interposer::fixture_map(&path, &options).expect("fixture map");
+    let files = pcb_interposer::project(&path, &options, "fixture").expect("project");
+    std::fs::remove_file(&path).ok();
+    let map: serde_json::Value = serde_json::from_str(&map).unwrap();
+    let source = &files
+        .iter()
+        .find(|(path, _)| path == "fixture.zen")
+        .unwrap()
+        .1;
+
+    // Three buses of seven along the turned sheet, on no cell.
+    assert_eq!(map["boards_tested"].as_array().unwrap().len(), 21);
+    let buses = map["buses"].as_array().unwrap();
+    assert_eq!(buses.len(), 3);
+    for (n, bus) in buses.iter().enumerate() {
+        assert_eq!(bus["boards"].as_array().unwrap().len(), 7);
+        assert!(bus["cell"].is_null());
+        assert_eq!(
+            bus["probe_nets"],
+            serde_json::json!([format!("BUS{n}_TP4"), format!("BUS{n}_TP5")])
+        );
+        // Nets of the source for a connector, and on no land.
+        for net in bus["probe_nets"].as_array().unwrap() {
+            let net = net.as_str().unwrap();
+            assert!(source.contains(&format!("{net} = Net(\"{net}\")")), "{net}");
+            assert!(!source.contains(&format!("P1={net})")), "{net}");
+        }
+    }
+    // A reset line a board, and seven cells' logic supplies feeding three
+    // boards each: the target supply's lands stay open.
+    assert_eq!(map["resets"].as_array().unwrap().len(), 21);
+    let supplies = map["supplies"].as_array().unwrap();
+    assert_eq!(supplies.len(), 7);
+    for supply in supplies {
+        assert_eq!(supply["boards"].as_array().unwrap().len(), 3);
+        let cell = supply["cell"].as_u64().unwrap();
+        assert!(source.contains(&format!(
+            "Land(name=\"DUT{cell}_VL\", role=\"vusb\", P1=PWR{cell}_TP1)"
+        )));
+    }
+    assert_eq!(
+        source
+            .matches("role=\"vtarget\", P1=NotConnected())")
+            .count(),
+        16
+    );
+    for binding in map["bindings"].as_array().unwrap() {
+        let probed = matches!(binding["refdes"].as_str().unwrap(), "TP4" | "TP5");
+        assert_eq!(
+            binding["land"].is_null(),
+            probed || binding["net"] == "GND",
+            "{binding}"
+        );
+    }
+    assert!(map["dropped"].as_array().unwrap().is_empty());
 }

@@ -238,8 +238,14 @@ struct InterposerArgs {
     probe_non_ict_footprints: bool,
     /// Output `.kicad_pcb` path; a sibling `.kicad_pro` is written too, and a
     /// `.kicad_dru` on a bed with high voltage
-    #[arg(short, long, value_hint = clap::ValueHint::FilePath)]
-    output: PathBuf,
+    #[arg(short, long, value_hint = clap::ValueHint::FilePath, required_unless_present = "project")]
+    output: Option<PathBuf>,
+    /// Write the interposer as a Zener project in this directory instead:
+    /// `<dir>/<name>.zen` owns the netlist and `<dir>/layout/` holds the
+    /// board. With a project already there, keep its source, sync its
+    /// layout, and find parts added to the source a place on the board
+    #[arg(long, value_hint = clap::ValueHint::DirPath, conflicts_with = "output")]
+    project: Option<PathBuf>,
     /// Also write the fixture map (tested boards + contact→land bindings) as JSON
     #[arg(long, value_hint = clap::ValueHint::FilePath)]
     fixture_map: Option<PathBuf>,
@@ -268,6 +274,28 @@ struct InterposerArgs {
     /// putting each on whichever of its cells is nearest
     #[arg(long)]
     primary_cell: bool,
+    /// On switchyard-rev1, test every board of a panel with more boards
+    /// than the bed has cells: boards share a cell's supply, SWD and other
+    /// lines as a bus, and one reset line per group of boards, one from
+    /// each bus, picks which group is out of reset
+    #[arg(long, conflicts_with = "probe_swd")]
+    mux_swd: bool,
+    /// On switchyard-rev1, test every board of a panel with probes plugged
+    /// into the interposer doing the programming: boards share SWCLK and
+    /// SWDIO on this many buses (by default the fewer of the panel grid's
+    /// rows and columns), which reach no land and want a connector added
+    /// to the project; each board has a reset line of its own from the
+    /// bed, and each bus's other lines one land
+    #[arg(long, value_name = "BUSES", num_args = 0..=1, default_missing_value = "0")]
+    probe_swd: Option<usize>,
+    /// Feed test points marked `vtarget` from the bed's logic supply: for
+    /// boards whose one rail is their I/O rail
+    #[arg(long)]
+    supply_from_vlogic: bool,
+    /// Extra board in mm along the front of a panel larger than the bed's
+    /// zone, for parts added by hand
+    #[arg(long, default_value = "0")]
+    front_strip: f64,
     /// Interposer number (1-1023) the bed's ID straps encode; required by switchyard-rev1
     #[arg(long)]
     interposer_id: Option<u16>,
@@ -644,6 +672,7 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
             single_board,
             probe_non_ict_footprints,
             output,
+            project,
             fixture_map,
             upper_shroud,
             lower_relief,
@@ -651,6 +680,10 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
             layers,
             bed,
             primary_cell,
+            mux_swd,
+            probe_swd,
+            supply_from_vlogic,
+            front_strip,
             interposer_id,
             order,
             route,
@@ -683,32 +716,49 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
             } else {
                 pcb_interposer::Mode::Panel
             };
-            let (pcb, pro, rules) = pcb_interposer::generate(
-                &input,
+            let options = pcb_interposer::Options {
                 mode,
                 footprints,
                 layers,
                 bed,
                 cell_use,
                 interposer_id,
-            )?;
-            std::fs::write(&output, pcb).with_context(|| format!("write {}", output.display()))?;
+                share: match (mux_swd, probe_swd) {
+                    (true, _) => pcb_interposer::Share::Bed,
+                    (false, Some(0)) => pcb_interposer::Share::Probe(None),
+                    (false, Some(buses)) => pcb_interposer::Share::Probe(Some(buses)),
+                    (false, None) => pcb_interposer::Share::None,
+                },
+                supply_from_logic: supply_from_vlogic,
+                front_strip,
+                project: project.is_some(),
+            };
+            let output = match (&project, output) {
+                (Some(dir), _) => interposer_project(&input, &options, dir, route)?,
+                (None, Some(output)) => {
+                    let (pcb, pro, rules) = pcb_interposer::generate(&input, &options)?;
+                    std::fs::write(&output, pcb)
+                        .with_context(|| format!("write {}", output.display()))?;
+                    std::fs::write(output.with_extension("kicad_pro"), pro)
+                        .with_context(|| format!("write project beside {}", output.display()))?;
+                    if let Some(rules) = rules {
+                        let dru_path = output.with_extension("kicad_dru");
+                        std::fs::write(&dru_path, rules)
+                            .with_context(|| format!("write {}", dru_path.display()))?;
+                    }
+                    println!(
+                        "✓ Wrote interposer {} and {}",
+                        output.display(),
+                        output.with_extension("kicad_pro").display()
+                    );
+                    output
+                }
+                (None, None) => unreachable!("clap requires --output without --project"),
+            };
             let pro_path = output.with_extension("kicad_pro");
-            std::fs::write(&pro_path, pro)
-                .with_context(|| format!("write {}", pro_path.display()))?;
-            if let Some(rules) = rules {
-                let dru_path = output.with_extension("kicad_dru");
-                std::fs::write(&dru_path, rules)
-                    .with_context(|| format!("write {}", dru_path.display()))?;
-            }
-            println!(
-                "✓ Wrote interposer {} and {}",
-                output.display(),
-                pro_path.display()
-            );
             if upper_shroud.is_some() || lower_relief.is_some() || fixture_bom.is_some() {
                 let files =
-                    pcb_interposer::fixture(&input, mode, footprints, layers, bed, cell_use)?;
+                    pcb_interposer::fixture(&input, &options)?;
                 for (path, text, what) in [
                     (upper_shroud, files.shroud, "upper shroud"),
                     (lower_relief, files.relief, "lower-shroud relief map"),
@@ -723,7 +773,7 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
             }
             if let Some(map_path) = fixture_map {
                 let map =
-                    pcb_interposer::fixture_map(&input, mode, footprints, layers, bed, cell_use)?;
+                    pcb_interposer::fixture_map(&input, &options)?;
                 std::fs::write(&map_path, map)
                     .with_context(|| format!("write {}", map_path.display()))?;
                 println!("✓ Wrote fixture map {}", map_path.display());
@@ -742,6 +792,8 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
                 const ATTEMPTS: usize = 3;
                 let generated =
                     std::fs::read(&output).with_context(|| format!("read {}", output.display()))?;
+                // Placement is not routing's to change.
+                let poses = pcb_interposer::place::poses(&String::from_utf8_lossy(&generated));
                 // FreeRouting does not always hold the clearance it is
                 // given at vias; each offender's net is ripped up and
                 // rerouted around a guard, a bounded number of times.
@@ -802,6 +854,20 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
                     let vias = pcb_interposer::stitch::stitch(&output, &sites)?;
                     println!("✓ Stitched {vias} GND vias");
                     routed?;
+                    let moved = pcb_interposer::place::moved(
+                        &poses,
+                        &std::fs::read_to_string(&output)
+                            .with_context(|| format!("read {}", output.display()))?,
+                    );
+                    if !moved.is_empty() {
+                        std::fs::write(&output, &generated)
+                            .with_context(|| format!("write {}", output.display()))?;
+                        anyhow::bail!(
+                            "routing moved or dropped {}; the board is back as it was before \
+                             routing",
+                            moved.join(", ")
+                        );
+                    }
                     let gaps = pcb_interposer::stitch::unconnected(&output)?;
                     let faults = pcb_interposer::repair::violations(&output, bed)?;
                     if best
@@ -1274,6 +1340,73 @@ fn extract_bom_from_ipc(accessor: &IpcAccessor) -> Bom {
         designators.insert(line.path, line.designator);
     }
     Bom::new(entries, designators)
+}
+
+/// Write, or bring up to date, the interposer's Zener project in `dir`,
+/// and return its layout board. A new project is written whole. One
+/// already there keeps its source: its layout is synced to it, and parts
+/// the source gained are found a place on the board.
+fn interposer_project(
+    input: &Path,
+    options: &pcb_interposer::Options,
+    dir: &Path,
+    route: bool,
+) -> anyhow::Result<PathBuf> {
+    let name = dir
+        .file_name()
+        .context("the project directory has no name")?
+        .to_string_lossy()
+        .to_string();
+    let source = dir.join(format!("{name}.zen"));
+    let board = dir.join("layout").join(format!("{name}.kicad_pcb"));
+    if source.exists() {
+        println!("Keeping {}", source.display());
+    } else {
+        for (path, contents) in pcb_interposer::project(input, options, &name)? {
+            let path = dir.join(path);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("create {}", parent.display()))?;
+            }
+            std::fs::write(&path, contents).with_context(|| format!("write {}", path.display()))?;
+        }
+        println!("✓ Wrote interposer project {}", source.display());
+    }
+    crate::layout::execute(crate::layout::LayoutArgs {
+        file: source,
+        no_open: true,
+        ..Default::default()
+    })?;
+    if route {
+        let ripped = pcb_interposer::place::unroute(&board)?;
+        if ripped > 0 {
+            println!("Removed {ripped} tracks and vias to route again");
+        }
+    }
+    let found =
+        pcb_interposer::place::place(&board, pcb_interposer::regions(input, options)?, route)?;
+    for part in &found.placed {
+        println!("✓ Placed {part}");
+    }
+    if !found.placed.is_empty() {
+        println!(
+            "  These places are a first guess. Move the parts in KiCad to where they belong; a \
+             part on the board stays where it is put, and routing moves none."
+        );
+    }
+    if !found.under.is_empty() {
+        let message = format!(
+            "{} on the top face under the DUT, where the fixture's upper shroud lies (drawn on \
+             Dwgs.User); move {} to the strip in front",
+            found.under.join(", "),
+            if found.under.len() == 1 { "it" } else { "them" }
+        );
+        if route {
+            anyhow::bail!("{message}");
+        }
+        eprintln!("warning: {message}");
+    }
+    Ok(board)
 }
 
 #[cfg(test)]

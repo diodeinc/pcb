@@ -26,6 +26,7 @@ use crate::panel::{Outline, Panel};
 use crate::pattern::{Land, Role};
 use crate::plan::Plan;
 use crate::pogo::PogoTemplate;
+use crate::zen::Names;
 
 /// Copper layer count of the generated board.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -77,7 +78,7 @@ const STRAP_TRACK_MM: f64 = 0.25;
 const STRAP_GAP_MM: f64 = 0.25;
 /// Copper-to-edge clearance (the project's `min_copper_edge_clearance`),
 /// clear of the standard PDK's 0.381 mm preferred minimum.
-const EDGE_CLEARANCE_MM: f64 = 0.4;
+pub(crate) const EDGE_CLEARANCE_MM: f64 = 0.4;
 
 /// The ID straps' fixed routes, as (lane y, (net, land x positions)): the
 /// strap nets' lands share one row, and the two nets' terminals
@@ -156,7 +157,10 @@ fn stackup(layers: Layers) -> Stackup {
 }
 
 /// Build the `.kicad_pcb` source for `bed`'s lands and alignment;
-/// `straps` nets the bed's ID lands, as (land index, net).
+/// `straps` nets the bed's ID lands, as (land index, net). With `names`,
+/// every footprint carries the path of its component in the Zener
+/// project ([`crate::zen`]), so a layout sync takes it for that
+/// component and keeps it where it is.
 pub fn board(
     panel: &Panel,
     lands: &[Land],
@@ -164,6 +168,7 @@ pub fn board(
     plan: Option<&Plan>,
     straps: &[(usize, &str)],
     layers: Layers,
+    names: Option<&Names>,
 ) -> String {
     let land_dia = bed.land_dia();
     // Both stackups name ENIG: the bed's pogos land on the bottom lands,
@@ -219,22 +224,60 @@ pub fn board(
         });
     }
 
+    // Where the fixture's upper shroud lies, on a board with a strip left
+    // open beside it: parts added by hand go outside this.
+    if let Some([x0, y0, x1, y1]) = panel.shrouded {
+        let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+        for i in 0..4 {
+            let (start, end) = (corners[i], corners[(i + 1) % 4]);
+            doc.graphics.push(Graphic::Line {
+                start: Point::new(start[0], start[1]),
+                end: Point::new(end[0], end[1]),
+                stroke: Stroke::solid(0.15),
+                layer: "Dwgs.User".into(),
+                uuid: uuids.next_uuid(),
+            });
+        }
+    }
+
+    // A footprint that stands for a component of the Zener project.
+    let identify = |uuids: &mut UuidGen, mut footprint: Footprint, path: Option<String>| {
+        if let Some(path) = path {
+            footprint.sheet_path = Some(pcb_sch::kicad_identity::footprint_kiid_path(&path));
+            footprint.properties.push(Property {
+                key: "Path".into(),
+                value: path,
+                at: At::default(),
+                layer: footprint.properties[0].layer.clone(),
+                hide: true,
+                uuid: uuids.next_uuid(),
+            });
+        }
+        footprint
+    };
     for (index, (at, dia)) in panel.holes.iter().enumerate() {
-        doc.footprints
-            .push(hole_footprint(&mut uuids, index, *at, *dia));
+        let hole = hole_footprint(&mut uuids, index, *at, *dia);
+        let path = names.map(|names| names.hole_path(index));
+        doc.footprints.push(identify(&mut uuids, hole, path));
     }
     for alignment in bed.alignment() {
-        doc.raw_footprints
-            .push(alignment_footprint(&mut uuids, &alignment));
+        let path = names.map(|names| names.alignment_path(alignment.name));
+        doc.raw_footprints.push(identify_raw(
+            alignment_footprint(&mut uuids, &alignment),
+            path.as_deref(),
+            &mut uuids,
+        ));
     }
     for (index, at) in panel.fids_top.iter().enumerate() {
-        doc.footprints
-            .push(fid_footprint(&mut uuids, index, *at, true));
+        let fid = fid_footprint(&mut uuids, index, *at, true);
+        let path = names.map(|names| names.fiducial_path(index));
+        doc.footprints.push(identify(&mut uuids, fid, path));
     }
     for (index, at) in panel.fids_bottom.iter().enumerate() {
         let ordinal = panel.fids_top.len() + index;
-        doc.footprints
-            .push(fid_footprint(&mut uuids, ordinal, *at, false));
+        let fid = fid_footprint(&mut uuids, ordinal, *at, false);
+        let path = names.map(|names| names.fiducial_path(ordinal));
+        doc.footprints.push(identify(&mut uuids, fid, path));
     }
     // Mate-detect loops: each pair is one isolated net, shorted on this
     // face so the bed proves seating by continuity through the mated
@@ -256,8 +299,9 @@ pub fn board(
             .cloned()
             .or_else(|| (land.role == Role::Gnd).then(|| (gnd, "GND".to_string())))
             .or_else(|| (land.role == Role::Detect).then(|| detect_nets[&land.block].clone()));
-        doc.footprints
-            .push(land_footprint(&mut uuids, index, land, land_dia, net));
+        let land = land_footprint(&mut uuids, index, land, land_dia, net);
+        let path = names.map(|names| names.land_path(index));
+        doc.footprints.push(identify(&mut uuids, land, path));
     }
     for (block, net) in &detect_nets {
         let pair: Vec<&Land> = lands
@@ -352,10 +396,15 @@ pub fn board(
         let template = PogoTemplate::load().expect("vendored pogo template is valid");
         for (ordinal, (contact_index, net)) in contact_nets.iter().enumerate() {
             let contact = &plan.contacts[*contact_index];
-            doc.raw_footprints.push(template.stamp(
-                contact.xy,
-                &format!("P{}", ordinal + 1),
-                net.clone(),
+            let path = names.map(|names| names.pogo_path(*contact_index));
+            doc.raw_footprints.push(identify_raw(
+                template.stamp(
+                    contact.xy,
+                    &format!("P{}", ordinal + 1),
+                    net.clone(),
+                    &mut uuids,
+                ),
+                path.as_deref(),
                 &mut uuids,
             ));
         }
@@ -420,6 +469,26 @@ pub fn board(
     }
 
     pcb_ir::dialects::kicad::write(&doc)
+}
+
+/// A footprint written as text, standing for the Zener component at
+/// `path`: its `Path` field and schematic path go in ahead of its
+/// attributes.
+fn identify_raw(footprint: String, path: Option<&str>, uuids: &mut UuidGen) -> String {
+    let Some(path) = path else {
+        return footprint;
+    };
+    let at = footprint
+        .find("\n\t(attr")
+        .expect("a text footprint states its attributes");
+    format!(
+        "{}\n\t(property \"Path\" {}\n\t\t(at 0 0 0)\n\t\t(layer \"F.Fab\")\n\t\t(hide yes)\n\t\t(uuid \"{}\")\n\t\t(effects (font (size 1 1) (thickness 0.15)))\n\t)\n\t(path \"{}\"){}",
+        &footprint[..at],
+        pcb_ir::dialects::kicad::quote(path),
+        uuids.next_uuid(),
+        pcb_sch::kicad_identity::footprint_kiid_path(path),
+        &footprint[at..],
+    )
 }
 
 /// The stdlib's `BASE_2L_STACKUP` (`lib/std/board_config.zen`): 1.6 mm,
@@ -498,6 +567,7 @@ fn hole_footprint(uuids: &mut UuidGen, index: usize, at: [f64; 2], dia: f64) -> 
         uuid: uuids.next_uuid(),
         at: At::xy(at[0], at[1]),
         properties: hidden_properties(uuids, &format!("H{}", index + 1), true),
+        sheet_path: None,
         attrs: FootprintAttrs {
             mount: None,
             exclude_from_pos_files: true,
@@ -587,6 +657,7 @@ fn fid_footprint(uuids: &mut UuidGen, index: usize, at: [f64; 2], top: bool) -> 
         uuid: uuids.next_uuid(),
         at: At::xy(at[0], at[1]),
         properties: hidden_properties(uuids, &format!("FID{}", index + 1), top),
+        sheet_path: None,
         attrs: FootprintAttrs {
             mount: Some(Mount::Smd),
             exclude_from_pos_files: true,
@@ -630,6 +701,7 @@ fn land_footprint(
         uuid: uuids.next_uuid(),
         at: At::xy(land.xy[0], land.xy[1]),
         properties,
+        sheet_path: None,
         attrs: FootprintAttrs {
             mount: Some(Mount::Smd),
             exclude_from_pos_files: true,
@@ -655,6 +727,9 @@ fn land_footprint(
 /// contacts; 0.8 mm of 1 oz outer copper carries ~2 A at a 10 °C rise
 /// (IPC-2221).
 pub(crate) const POWER_TRACK_MM: f64 = 0.8;
+/// Track width of a logic supply several boards share ([`crate::mux`]):
+/// as wide as a pogo's land, to keep a long feed to tens of milliohms.
+pub(crate) const SHARED_SUPPLY_TRACK_MM: f64 = 2.0;
 
 /// Default signal track width.
 pub(crate) const SIGNAL_TRACK_MM: f64 = 0.25;
@@ -670,41 +745,34 @@ pub(crate) const SIGNAL_TRACK_MM: f64 = 0.25;
 /// ID straps stay low-voltage. A stackup with a uniform clearance
 /// ([`Layers::uniform_clearance`]) gives every class that one.
 pub fn project(bed: Bed, plan: Option<&Plan>, layers: Layers) -> String {
-    let uniform = layers.uniform_clearance(bed);
-    let clearance = uniform.or(bed.hv_clearance().map(|hv| hv.coated));
-    let class = |name: &str, clearance: f64, track_width: f64| {
-        serde_json::json!({
-            "name": name,
-            "clearance": clearance,
-            "track_width": track_width,
-            "via_diameter": 0.6,
-            "via_drill": 0.3,
+    let clearance = hv_class_clearance(bed, layers);
+    let shared = plan.is_some_and(|plan| plan.mux.is_some());
+    let classes: Vec<serde_json::Value> = classes(bed, layers, shared)
+        .into_iter()
+        .map(|class| {
+            serde_json::json!({
+                "name": class.name,
+                "clearance": class.clearance,
+                "track_width": class.track_width,
+                "via_diameter": VIA_DIA_MM,
+                "via_drill": VIA_DRILL_MM,
+            })
         })
-    };
-    let mut classes = vec![
-        class("Default", uniform.unwrap_or(0.2), SIGNAL_TRACK_MM),
-        class("Power", clearance.unwrap_or(0.2), POWER_TRACK_MM),
-        // FS USB is electrically short here; at the uniform clearance a
-        // 0.25 mm pair routes as easily as any signal.
-        class(
-            "USB",
-            uniform.unwrap_or(0.1),
-            if uniform.is_some() { 0.25 } else { 0.2 },
-        ),
-    ];
-    if let Some(clearance) = clearance {
-        classes.push(class("HV", clearance, 0.25));
-    }
+        .collect();
     let mut patterns: Vec<(&str, String)> = Vec::new();
     if let Some(plan) = plan {
         for binding in plan.bindings.iter().filter(|b| b.land.is_some()) {
             let class = match (plan.contacts[binding.contact].role, clearance) {
                 (Role::Vtarget, _) => "Power",
+                // A logic supply that feeds several boards.
+                (Role::Vusb, _) if shared => "Supply",
                 (Role::UsbDp | Role::UsbDm, _) => "USB",
                 (Role::Ls | Role::Analog, Some(_)) => "HV",
                 _ => continue,
             };
-            patterns.push((class, binding.net.clone()));
+            if !patterns.iter().any(|(_, net)| *net == binding.net) {
+                patterns.push((class, binding.net.clone()));
+            }
         }
     }
     let doc = serde_json::json!({
@@ -740,6 +808,57 @@ pub fn project(bed: Bed, plan: Option<&Plan>, layers: Layers) -> String {
         "meta": { "version": 3 }
     });
     serde_json::to_string_pretty(&doc).expect("project serializes") + "\n"
+}
+
+/// Every net class's via.
+pub(crate) const VIA_DIA_MM: f64 = 0.6;
+pub(crate) const VIA_DRILL_MM: f64 = 0.3;
+
+/// One net class of the generated board.
+pub(crate) struct Class {
+    pub name: &'static str,
+    pub clearance: f64,
+    pub track_width: f64,
+}
+
+/// The clearance the high-voltage classes keep, on a bed with any.
+fn hv_class_clearance(bed: Bed, layers: Layers) -> Option<f64> {
+    layers
+        .uniform_clearance(bed)
+        .or(bed.hv_clearance().map(|hv| hv.coated))
+}
+
+/// The board's net classes ([`project`]).
+pub(crate) fn classes(bed: Bed, layers: Layers, shared: bool) -> Vec<Class> {
+    let uniform = layers.uniform_clearance(bed);
+    let clearance = hv_class_clearance(bed, layers);
+    let class = |name, clearance, track_width| Class {
+        name,
+        clearance,
+        track_width,
+    };
+    let mut classes = vec![
+        class("Default", uniform.unwrap_or(0.2), SIGNAL_TRACK_MM),
+        class("Power", clearance.unwrap_or(0.2), POWER_TRACK_MM),
+        // FS USB is electrically short here; at the uniform clearance a
+        // 0.25 mm pair routes as easily as any signal.
+        class(
+            "USB",
+            uniform.unwrap_or(0.1),
+            if uniform.is_some() { 0.25 } else { 0.2 },
+        ),
+    ];
+    if let Some(clearance) = clearance {
+        classes.push(class("HV", clearance, 0.25));
+    }
+    if shared {
+        classes.push(class(
+            "Supply",
+            uniform.unwrap_or(0.2),
+            SHARED_SUPPLY_TRACK_MM,
+        ));
+    }
+    classes
 }
 
 /// Net classes that carry the bed's high voltage, when it has any.

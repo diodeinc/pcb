@@ -8,13 +8,8 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
-## [0.4.112] - 2026-12-11
-
 ### Added
 
-- `pcb ipc2581 odb` exports the vias filled, plugged or capped, with their IPC-4761 type, backdrills, vias in pads, and the impedance targets of controlled-impedance traces.
-- `pcb odb render` renders an ODB++ product model to PNG or SVG: the top or bottom of the board with its solder mask, surface finish, legend and drilled holes, or one layer's artwork with `--layer`. Nested steps such as panels render in place. Texts draw with the job's font, or the ODB++ standard font when the job's font file is empty; resized pads and lines drawn with any symbol render too. Barcodes are skipped with a warning.
-- `pcb ipc2581 step` exports the board of an IPC-2581 file as a STEP assembly, without its KiCad project: the body cut by the holes through it, the outer copper, the solder mask and legend in the colours of the file's stackup, and each fitted part with the STEP models `pcb release` embeds in the file.
 - `pcb ipc2581 fab-drawing` notes hole and slot sizes the design holds to a tolerance of their own.
 - `pcb ipc interposer --bed switchyard-rev1` targets the Switchyard rev-1 bench: cells sized to each board's contacts, 60 V clearances, stack-dowel and clamp-screw keep-outs, and the bench interposer zone.
 - `pcb ipc interposer --interposer-id` (or `--order`) straps the Switchyard interposer ID; `--primary-cell` keeps a board's supplies and SWD on one cell.
@@ -24,6 +19,10 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 - `pcb ipc interposer --ipc` states the Switchyard stack-dowel hole and slot tolerance.
 - TestPoint `ict="analog"` marks an analog-only contact.
 - `pcb ipc interposer --upper-shroud`, `--lower-relief` and `--fixture-bom` write the Switchyard bench fixture's printed upper shroud, lower-shroud relief map and hardware BOM.
+- `pcb ipc interposer --project <dir>` writes the interposer as a Zener project whose layout is the generated board. Run again after adding parts to its source, it syncs the layout and puts each new part on the board as a first guess; parts placed in KiCad stay where they are, and `--route` routes around them, moving none.
+- `pcb ipc interposer --mux-swd` tests every board of a panel with more boards than Switchyard has cells: boards share a cell as a bus, and shared reset lines pick one board of each bus.
+- `pcb ipc interposer --probe-swd` tests every board of such a panel with probes plugged into the interposer: SWCLK and SWDIO run as a few long buses to nets for a connector added to the project, each board has a reset line of its own, and each bus's other lines one land. `--supply-from-vlogic` feeds `vtarget` test points from the bed's logic supply.
+- `pcb ipc interposer --bed switchyard-rev1` takes panels larger than the bench's A7 zone, laid over it clear of the dowels and screws; `--front-strip` adds board in front, clear of the upper shroud, for hand-added parts.
 
 ### Changed
 
@@ -34,6 +33,14 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 - `pcb ipc interposer` puts USB pairs in the USB net class.
 - `pcb ipc interposer --route` keeps traces off GND pad escapes, fiducials, alignment keep-outs and the board edge, sets GND vias on the land rim, and repairs GND islands, retrying up to 3 times.
+
+## [0.4.112] - 2026-12-11
+
+### Added
+
+- `pcb ipc2581 odb` exports the vias filled, plugged or capped, with their IPC-4761 type, backdrills, vias in pads, and the impedance targets of controlled-impedance traces.
+- `pcb odb render` renders an ODB++ product model to PNG or SVG: the top or bottom of the board with its solder mask, surface finish, legend and drilled holes, or one layer's artwork with `--layer`. Nested steps such as panels render in place. Texts draw with the job's font, or the ODB++ standard font when the job's font file is empty; resized pads and lines drawn with any symbol render too. Barcodes are skipped with a warning.
+- `pcb ipc2581 step` exports the board of an IPC-2581 file as a STEP assembly, without its KiCad project: the body cut by the holes through it, the outer copper, the solder mask and legend in the colours of the file's stackup, and each fitted part with the STEP models `pcb release` embeds in the file.
 
 ### Fixed
 

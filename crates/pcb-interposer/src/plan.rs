@@ -55,12 +55,16 @@
 //! and lands form one net, `B{board}.VTARGET`.
 //!
 //! Every binding gets a stable net name, `B{board}.{path}`.
+//!
+//! With sharing on, Switchyard's cells each take several boards as a bus
+//! instead ([`crate::mux`]).
 
 use anyhow::{Result, bail};
 
 use crate::bed::Bed;
 use crate::contacts::PanelContact;
 use crate::geom::distance;
+use crate::mux::Share;
 use crate::pattern::{Land, Role};
 
 /// One assignment row: a contact bound to a land under a net name.
@@ -94,6 +98,9 @@ pub struct Plan {
     /// board draws its current through all of them in parallel
     /// ([`parallel_vtarget`]). (land index, net name).
     pub paralleled: Vec<(usize, String)>,
+    /// The buses and reset groups, when boards share cells
+    /// ([`crate::mux`]).
+    pub mux: Option<crate::mux::Mux>,
 }
 
 /// Where a board spanning several Switchyard cells lands its supplies
@@ -149,6 +156,7 @@ pub fn plan(
     envelope: Option<[f64; 4]>,
     bed: Bed,
     cell_use: CellUse,
+    share: Share,
 ) -> Result<Plan> {
     if contacts.is_empty() {
         bail!("panel has no ICT contacts; mark test points with the TestPoint `ict` config");
@@ -216,12 +224,26 @@ pub fn plan(
         );
     }
 
-    let (tested, cells, mut bindings, dropped) = match bed {
-        Bed::S13 => {
+    let (tested, cells, mut bindings, dropped, mux) = match (bed, share) {
+        (Bed::S13, Share::None) => {
             let (tested, bindings, dropped) = by_kind(&contacts, lands, &valid)?;
-            (tested, Vec::new(), bindings, dropped)
+            (tested, Vec::new(), bindings, dropped, None)
         }
-        Bed::SwitchyardRev1 => by_cell(&contacts, lands, &valid, cell_use),
+        (Bed::S13, _) => bail!("the S13 bed has no cells for boards to share"),
+        (Bed::SwitchyardRev1, Share::None) => {
+            let (tested, cells, bindings, dropped) = by_cell(&contacts, lands, &valid, cell_use);
+            (tested, cells, bindings, dropped, None)
+        }
+        (Bed::SwitchyardRev1, Share::Bed) => {
+            let (tested, cells, bindings, dropped, mux) =
+                crate::mux::by_bus(&contacts, lands, &valid)?;
+            (tested, cells, bindings, dropped, Some(mux))
+        }
+        (Bed::SwitchyardRev1, Share::Probe(count)) => {
+            let (tested, cells, bindings, dropped, mux) =
+                crate::mux::by_probe(&contacts, lands, &valid, count)?;
+            (tested, cells, bindings, dropped, Some(mux))
+        }
     };
     for (index, contact) in contacts.iter().enumerate() {
         if contact.role == Role::Gnd && tested.contains(&contact.board) {
@@ -243,6 +265,7 @@ pub fn plan(
         bindings,
         dropped,
         paralleled,
+        mux,
     })
 }
 
@@ -406,7 +429,7 @@ fn by_cell(
 /// Matches each of `rows` to a distinct one of `columns` at least total
 /// `cost`, squaring the matrix with zero-cost dummies: each row's column,
 /// or `None` where a row drew a dummy.
-fn assign<R: Copy, C: Copy>(
+pub(crate) fn assign<R: Copy, C: Copy>(
     rows: &[R],
     columns: &[C],
     cost: impl Fn(R, C) -> i64,
@@ -433,11 +456,11 @@ fn assign<R: Copy, C: Copy>(
 }
 
 /// The Switchyard bed's cells and the panel's contacts on them.
-struct Cells<'a> {
+pub(crate) struct Cells<'a> {
     contacts: &'a [PanelContact],
     lands: &'a [Land],
     /// Cell (block) ids, ascending; indexed by `j` below.
-    cells: Vec<u32>,
+    pub(crate) cells: Vec<u32>,
 }
 
 /// Where one board's anchor groups land, and its cells.
@@ -450,7 +473,7 @@ struct Homes {
 }
 
 impl<'a> Cells<'a> {
-    fn new(contacts: &'a [PanelContact], lands: &'a [Land]) -> Self {
+    pub(crate) fn new(contacts: &'a [PanelContact], lands: &'a [Land]) -> Self {
         let mut cells: Vec<u32> = lands
             .iter()
             .filter(|land| land.role == Role::Vtarget)
@@ -465,19 +488,19 @@ impl<'a> Cells<'a> {
         }
     }
 
-    fn cell_lands(&self, cell: u32) -> Vec<usize> {
+    pub(crate) fn cell_lands(&self, cell: u32) -> Vec<usize> {
         (0..self.lands.len())
             .filter(|&i| self.lands[i].block == cell)
             .collect()
     }
 
-    fn board_contacts(&self, board: u32) -> Vec<usize> {
+    pub(crate) fn board_contacts(&self, board: u32) -> Vec<usize> {
         (0..self.contacts.len())
             .filter(|&i| self.contacts[i].board == board)
             .collect()
     }
 
-    fn board_at(&self, board: u32) -> [f64; 2] {
+    pub(crate) fn board_at(&self, board: u32) -> [f64; 2] {
         centroid(
             self.board_contacts(board)
                 .iter()
@@ -485,7 +508,7 @@ impl<'a> Cells<'a> {
         )
     }
 
-    fn cell_at(&self, j: usize) -> [f64; 2] {
+    pub(crate) fn cell_at(&self, j: usize) -> [f64; 2] {
         centroid(
             self.cell_lands(self.cells[j])
                 .iter()
@@ -878,11 +901,11 @@ fn buses(
 const VTARGET_WEIGHT: f64 = crate::emit::POWER_TRACK_MM / crate::emit::SIGNAL_TRACK_MM;
 
 /// Integer matching cost: distance in µm.
-fn cost_of(a: [f64; 2], b: [f64; 2]) -> i64 {
+pub(crate) fn cost_of(a: [f64; 2], b: [f64; 2]) -> i64 {
     (distance(a, b) * 1000.0) as i64
 }
 
-fn centroid(points: impl Iterator<Item = [f64; 2]>) -> [f64; 2] {
+pub(crate) fn centroid(points: impl Iterator<Item = [f64; 2]>) -> [f64; 2] {
     let (mut sum, mut n) = ([0.0, 0.0], 0.0);
     for p in points {
         sum[0] += p[0];
@@ -1134,6 +1157,34 @@ pub fn to_json(
         "boards_total": plan.boards_total,
         "boards_tested": plan.tested,
         "cells": plan.cells,
+        // Boards that share a cell, and the reset line that picks one
+        // board of each bus.
+        "buses": plan.mux.as_ref().map(|mux| mux.buses.iter().map(|bus| {
+            serde_json::json!({
+                "name": bus.name,
+                "cell": bus.cell,
+                "boards": bus.boards,
+                // Nets with no land: a probe's, on a connector.
+                "probe_nets": bus.probed,
+            })
+        }).collect::<Vec<_>>()),
+        "supplies": plan.mux.as_ref().map(|mux| mux.supplies.iter().map(|supply| {
+            serde_json::json!({ "cell": supply.cell, "boards": supply.boards })
+        }).collect::<Vec<_>>()),
+        "resets": plan.mux.as_ref().map(|mux| mux.resets.iter().map(|reset| {
+            let land = &lands[reset.land];
+            serde_json::json!({
+                "net": reset.net,
+                "boards": reset.boards,
+                "land": {
+                    "index": reset.land,
+                    "x": land.xy[0],
+                    "y": land.xy[1],
+                    "label": land.label,
+                    "block": land.block,
+                },
+            })
+        }).collect::<Vec<_>>()),
         // A single board's frame on the sheet: sheet = R(quarter_turns ·
         // 90°) · M · (x, -y) + offset, M negating x face down.
         "placement": placement.map(|p| serde_json::json!({
@@ -1197,8 +1248,16 @@ mod tests {
                 xy: [32.0, 50.0],
             },
         ];
-        let plan = plan(contacts, &lands, &[], None, Bed::S13, CellUse::Split)
-            .expect("plans without panicking");
+        let plan = plan(
+            contacts,
+            &lands,
+            &[],
+            None,
+            Bed::S13,
+            CellUse::Split,
+            Share::None,
+        )
+        .expect("plans without panicking");
         assert_eq!(plan.bindings.len(), 2);
         for binding in &plan.bindings {
             // Both bind to ordinary LS lands.
@@ -1226,6 +1285,7 @@ mod tests {
             Bed::SwitchyardRev1.envelope(),
             Bed::SwitchyardRev1,
             CellUse::Split,
+            Share::None,
         )
         .unwrap_err()
         .to_string();
@@ -1238,6 +1298,7 @@ mod tests {
             Bed::SwitchyardRev1.envelope(),
             Bed::SwitchyardRev1,
             CellUse::Split,
+            Share::None,
         )
         .unwrap_err()
         .to_string();
@@ -1252,6 +1313,7 @@ mod tests {
                 Bed::SwitchyardRev1.envelope(),
                 Bed::SwitchyardRev1,
                 CellUse::Split,
+                Share::None,
             )
             .is_ok()
         );
@@ -1297,6 +1359,7 @@ mod tests {
             Bed::SwitchyardRev1.envelope(),
             Bed::SwitchyardRev1,
             CellUse::Split,
+            Share::None,
         )
         .unwrap();
         assert_eq!(plan.tested, vec![0]);
@@ -1365,6 +1428,7 @@ mod tests {
             Bed::SwitchyardRev1.envelope(),
             Bed::SwitchyardRev1,
             cell_use,
+            Share::None,
         )
         .unwrap();
         (plan, lands)
@@ -1440,6 +1504,7 @@ mod tests {
             Bed::SwitchyardRev1.envelope(),
             Bed::SwitchyardRev1,
             CellUse::Split,
+            Share::None,
         )
         .unwrap();
         assert!(plan.dropped.is_empty());
@@ -1551,6 +1616,7 @@ mod tests {
             Bed::SwitchyardRev1.envelope(),
             Bed::SwitchyardRev1,
             CellUse::Primary,
+            Share::None,
         )
         .unwrap();
         // Two USB pairs and five digital lines need two cells a board, so

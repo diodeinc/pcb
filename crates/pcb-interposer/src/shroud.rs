@@ -274,7 +274,8 @@ const COUNTERBORE_WALL_MM: f64 = 1.2;
 pub fn footprint(panel: &Panel, bed: Bed, nest: Option<[f64; 4]>) -> [f64; 4] {
     let [mut x0, mut y0, mut x1, mut y1] =
         panel
-            .envelope
+            .shrouded
+            .or(panel.envelope)
             .unwrap_or([0.0, 0.0, panel.width, panel.height]);
     if let Some([nx0, _, nx1, _]) = nest {
         x0 = x0.min(nx0 - nest_reach());
