@@ -163,7 +163,7 @@ fn face(
 }
 
 /// The top and bottom outer copper layers; a board with one has it on both.
-fn outer_copper(imported: &Design) -> Result<[Symbol; 2]> {
+pub(crate) fn outer_copper(imported: &Design) -> Result<[Symbol; 2]> {
     let [top, bottom] =
         [Side::Top, Side::Bottom].map(|side| first_layer(imported, LayerRole::Copper, side));
     top.or(bottom)

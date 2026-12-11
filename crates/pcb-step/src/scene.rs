@@ -4,6 +4,7 @@
 //! dielectric, as KiCad places it).
 
 use glam::{DMat4, DVec3};
+use pcb_ir::geom::ContourSet;
 use rayon::prelude::*;
 
 use crate::board::{self, Board, Physical, Tech};
@@ -15,6 +16,7 @@ use crate::outline_font::Fonts;
 use crate::rings::loops_of;
 use crate::{Error, Options, Origin, copper, faces, glob_match, holes};
 
+pub use crate::board::DEFAULT_CORE_COLOR;
 pub use crate::faces::Face;
 pub use crate::geom::{KICAD_MAX_ERROR, chord_count};
 pub use crate::holes::RoundHole;
@@ -26,9 +28,9 @@ const PROXY_HEIGHT: f64 = 1.0;
 pub(crate) const PASTE_RGB: [f64; 3] = [0.5; 3];
 /// Heights of the tech layers' faces above the board's surface, so they
 /// stay visible over the copper or the body face they lie on.
-pub(crate) const MASK_ABOVE_SURFACE: f64 = 0.015;
+pub const MASK_ABOVE_SURFACE: f64 = 0.015;
 pub(crate) const PASTE_ABOVE_SURFACE: f64 = 0.025;
-pub(crate) const SILK_ABOVE_SURFACE: f64 = 0.04;
+pub const SILK_ABOVE_SURFACE: f64 = 0.04;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ProxyMode {
@@ -427,13 +429,7 @@ impl Scene {
         options: &Options,
         outcomes: &[Result<(), ModelError>],
     ) {
-        for component in &self.components {
-            if let Err(err) = &outcomes[component.model] {
-                let entry = &mut self.coverage.models[component.coverage];
-                entry.status = err.status();
-                entry.detail = Some(err.to_string());
-            }
-        }
+        self.record(outcomes);
         if options.proxies != ProxyMode::Missing {
             return;
         }
@@ -455,6 +451,17 @@ impl Scene {
                 .into_iter()
                 .filter_map(|fp| proxy(board, fp, frame, &physical)),
         );
+    }
+
+    /// Record the writer's outcome for each of [`Scene::models`].
+    pub(crate) fn record(&mut self, outcomes: &[Result<(), ModelError>]) {
+        for component in &self.components {
+            if let Err(err) = &outcomes[component.model] {
+                let entry = &mut self.coverage.models[component.coverage];
+                entry.status = err.status();
+                entry.detail = Some(err.to_string());
+            }
+        }
     }
 
     /// Place every selected footprint's models with KiCad's transform:
@@ -532,32 +539,75 @@ impl Scene {
                         self.models.len() - 1
                     }
                 };
-                let position = frame.point(fp.at);
-                let mut offset = model.offset;
-                offset.z += MODEL_STANDOFF;
-                let mut transform = Transform::translation(position.extend(0.0))
-                    .then(&Transform::rotation_z(fp.rotation.to_radians()));
-                if fp.back {
-                    offset.z -= bottom;
-                    transform = transform.then(&Transform::rotation_x(std::f64::consts::PI));
-                } else {
-                    offset.z += top;
-                }
-                let rotate = model.rotate;
-                let transform = transform
-                    .then(&Transform::translation(offset))
-                    .then(&Transform::rotation_z(-rotate.z.to_radians()))
-                    .then(&Transform::rotation_y(-rotate.y.to_radians()))
-                    .then(&Transform::rotation_x(-rotate.x.to_radians()));
                 self.components.push(Component {
                     model: index_of,
                     reference: fp.reference.to_owned(),
                     footprint: index,
                     coverage: self.coverage.models.len() - 1,
-                    transform: transform.0,
+                    transform: model_transform(
+                        frame.point(fp.at),
+                        fp.rotation,
+                        fp.back,
+                        model.offset,
+                        model.rotate,
+                        (bottom, top),
+                    ),
                 });
             }
         }
+    }
+}
+
+/// A model's frame to the output frame, as KiCad places it: a footprint at
+/// `at` (output frame) turned `rotation` degrees, flipped over when on the
+/// `back`, then the model's own `offset` (mm) and `rotate` (degrees, x y z),
+/// [`MODEL_STANDOFF`] off the board surface `(bottom, top)` on its side.
+pub fn model_transform(
+    at: glam::DVec2,
+    rotation: f64,
+    back: bool,
+    mut offset: DVec3,
+    rotate: DVec3,
+    (bottom, top): (f64, f64),
+) -> DMat4 {
+    offset.z += MODEL_STANDOFF;
+    let mut transform =
+        Transform::translation(at.extend(0.0)).then(&Transform::rotation_z(rotation.to_radians()));
+    if back {
+        offset.z -= bottom;
+        transform = transform.then(&Transform::rotation_x(std::f64::consts::PI));
+    } else {
+        offset.z += top;
+    }
+    transform
+        .then(&Transform::translation(offset))
+        .then(&Transform::rotation_z(-rotate.z.to_radians()))
+        .then(&Transform::rotation_y(-rotate.y.to_radians()))
+        .then(&Transform::rotation_x(-rotate.x.to_radians()))
+        .0
+}
+
+impl Solid {
+    /// The solids of a pcb-ir region, one per island, arcs refitted.
+    pub fn of_region(region: &ContourSet) -> Vec<Solid> {
+        loops_of(region)
+            .into_iter()
+            .map(|(outer, holes)| Solid {
+                outer,
+                holes,
+                round: Vec::new(),
+            })
+            .collect()
+    }
+}
+
+impl Face {
+    /// The faces of a pcb-ir region, one per island, arcs refitted.
+    pub fn of_region(region: &ContourSet) -> Vec<Face> {
+        loops_of(region)
+            .into_iter()
+            .map(|(outer, holes)| Face { outer, holes })
+            .collect()
     }
 }
 

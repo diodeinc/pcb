@@ -11,11 +11,9 @@ default = ["cli"]
 cli = [
     "dep:anstream",
     "dep:atomicwrites",
-    "dep:base64",
     "dep:clap",
     "dep:colored",
     "dep:comfy-table",
-    "dep:pcb-step",
     "pcb-step/cli",
     "dep:pcb-ui",
     "dep:pdf-writer",
@@ -23,14 +21,13 @@ cli = [
     "dep:subsetter",
     "dep:ttf-parser",
     "dep:uuid",
-    "dep:zstd",
 ]
 
 [dependencies]
 anyhow = { workspace = true }
 anstream = { workspace = true, optional = true }
 atomicwrites = { workspace = true, optional = true }
-base64 = { workspace = true, optional = true }
+base64 = { workspace = true }
 chrono = { workspace = true }
 clap = { workspace = true, optional = true }
 colored = { workspace = true, optional = true }
@@ -39,6 +36,7 @@ datamatrix = { workspace = true }
 ipc2581 = { workspace = true }
 gerberx2 = { workspace = true }
 odbpp = { workspace = true }
+glam = { workspace = true }
 hex = { workspace = true }
 jiff = { workspace = true }
 log = { workspace = true }
@@ -47,7 +45,7 @@ minijinja = { workspace = true }
 natord = { workspace = true }
 newstroke = { workspace = true }
 pcb-ir = { workspace = true }
-pcb-step = { workspace = true, optional = true }
+pcb-step = { workspace = true }
 pdf-writer = { workspace = true, optional = true }
 rusqlite = { workspace = true, optional = true, features = ["serialize"] }
 serde = { workspace = true }
@@ -59,14 +57,13 @@ subsetter = { workspace = true, optional = true }
 toml = { workspace = true }
 ttf-parser = { workspace = true, optional = true }
 uuid = { workspace = true, features = ["serde"], optional = true }
-zstd = { workspace = true, optional = true }
+zstd = { workspace = true }
 pcb-ui = { workspace = true, optional = true }
 rayon = { workspace = true }
 zip = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-zstd = { workspace = true }
 
 [[example]]
 name = "board_array_balancing_region"

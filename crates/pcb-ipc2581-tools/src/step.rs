@@ -1,0 +1,720 @@
+//! An IPC-2581 board as a 3D [`Scene`]: the board body with the holes
+//! through it, the outer copper, the solder mask and the legend in the
+//! file's colours, and every fitted part with the STEP models
+//! `pcb ipc embed-models` put in the file. [`export`] writes it as a STEP
+//! assembly with pcb-step's writer.
+//!
+//! The scene is laid out as pcb-step lays out a KiCad board: millimetres in
+//! the board step's frame, y up, the dielectric from z = 0 up and the outer
+//! copper outside it, the mask and legend as faces just above the copper.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+
+use anyhow::{Context, Result, bail};
+use glam::{DVec2, DVec3};
+use ipc2581::Ipc2581;
+use ipc2581::types::LayerFunction;
+use pcb_ir::dialects::assembly::{Population, Scope};
+use pcb_ir::dialects::ipc::analysis::board_step;
+use pcb_ir::dialects::ipc::{
+    ArtworkScope, Design, FeatureKind, LayerId, PlatingKind, ProfileSet, profile_occurrences_for,
+};
+use pcb_ir::dialects::placement::{PlacementSide, lower_single_board};
+use pcb_ir::dialects::{LayerRole, Side};
+use pcb_ir::geom::{ContourSet, FillRule, Resolution};
+use pcb_ir::import::ipc2581::import_design;
+use pcb_step::scene::{
+    Component, DEFAULT_CORE_COLOR, Face, Layer, LayerKind, MASK_ABOVE_SURFACE, Model, Prism,
+    SILK_ABOVE_SURFACE, Scene, Shape, Solid, model_transform,
+};
+use pcb_step::{
+    Coverage, LoadedModel, ModelCoverage, ModelError, ModelFile, ModelFormat, Report, Status,
+};
+
+use crate::BoardSide;
+use crate::accessors::{IpcAccessor, StackupLayerInfo, StackupLayerType};
+use crate::geometry::composite::{design_style, outer_copper};
+use crate::layers::{ir_side, layer_role};
+use crate::models::{component_model_refs, extract_step_models};
+
+/// Outer copper a stackup leaves unsaid: one ounce.
+const DEFAULT_COPPER_MM: f64 = 0.035;
+/// How much of the mask and legend lets what is under it show, as pcb-step
+/// draws a KiCad board's.
+const MASK_TRANSPARENCY: f64 = 0.17;
+const SILK_TRANSPARENCY: f64 = 0.1;
+
+/// A board's scene and the STEP files its parts use.
+pub struct IpcScene {
+    pub scene: Scene,
+    pub models: EmbeddedModels,
+}
+
+/// STEP files by lowercase hex SHA-256; each of a scene's models has the
+/// path `<sha256>.step`.
+pub struct EmbeddedModels(pub BTreeMap<String, Vec<u8>>);
+
+impl EmbeddedModels {
+    /// The bytes of one of [`Scene::models`].
+    pub fn load(&self, file: &ModelFile) -> Result<LoadedModel, ModelError> {
+        let sha = file.path.strip_suffix(".step").unwrap_or(&file.path);
+        let bytes = self
+            .0
+            .get(sha)
+            .ok_or_else(|| ModelError::Absent("not embedded in the IPC-2581 file".to_owned()))?;
+        Ok(LoadedModel {
+            bytes: bytes.clone(),
+            format: ModelFormat::Step,
+        })
+    }
+}
+
+/// Write the board of `xml` as a STEP assembly named `name`.
+pub fn export(
+    xml: &str,
+    name: &str,
+    resolution: Resolution,
+    sink: &mut dyn Write,
+) -> Result<Report> {
+    let IpcScene { mut scene, models } = scene(xml, resolution)?;
+    let mut report = Report::default();
+    let load = |file: &ModelFile| models.load(file);
+    pcb_step::export_scene(&mut scene, &load, name, sink, &mut report)?;
+    Ok(report)
+}
+
+/// The board of `xml` as a scene.
+pub fn scene(xml: &str, resolution: Resolution) -> Result<IpcScene> {
+    let ipc = Ipc2581::parse(xml).context("Failed to parse IPC-2581 XML")?;
+    let design = import_design(&ipc, resolution).context("Failed to import IPC-2581 design")?;
+    // The board's own components, wherever its array puts others. Their
+    // models' payloads come from the same step, and so must the outline.
+    let assembly = design.assembly_document(Scope::Board)?;
+    let step = assembly
+        .root_step
+        .and_then(|index| assembly.steps.get(index as usize))
+        .context("IPC-2581 design has no board step")?;
+    let outline_step = board_step(&design.geometry).map(|(_, step)| step.source_step_ref);
+    if outline_step.map(|symbol| design.resolve(symbol)) != Some(step.name.as_str()) {
+        bail!("IPC-2581 board outline and components come from different steps");
+    }
+    let (layers, models) = rayon::join(
+        || layers(&ipc, &design, resolution),
+        || extract_step_models(xml, &step.name),
+    );
+    let (layers, surface) = layers?;
+    let models = models?;
+
+    let mut scene = empty_scene();
+    scene.layers = layers;
+    for (index, placement) in lower_single_board(&assembly)?
+        .components
+        .into_iter()
+        .enumerate()
+    {
+        if placement.population == Population::DoNotPopulate {
+            continue;
+        }
+        let attributes =
+            &assembly.components[placement.id.component.0 as usize].nonstandard_attributes;
+        let refs =
+            component_model_refs((attributes.iter()).filter_map(|attribute| {
+                Some((attribute.name.as_str(), attribute.value.as_deref()?))
+            }))?;
+        let back = placement.side == PlacementSide::Bottom;
+        // IPC-2581 turns a part and then mirrors it in X, so a footprint
+        // KiCad has on the bottom at orientation `o` is written `-o - 180`.
+        let rotation = match placement.mirror {
+            true => 180.0 - placement.rotation_degrees,
+            false => placement.rotation_degrees,
+        };
+        for model in &refs {
+            scene.coverage.models.push(ModelCoverage {
+                footprint: index,
+                reference: placement.designator.clone(),
+                model: model.sha256.clone(),
+                status: Status::Rendered,
+                detail: None,
+            });
+            let file = ModelFile::new(format!("{}.step", model.sha256));
+            let scale = DVec3::from_array(model.scale);
+            let model_index =
+                match (scene.models.iter()).position(|m| m.file == file && m.scale == scale) {
+                    Some(i) => i,
+                    None => {
+                        scene.models.push(Model { file, scale });
+                        scene.models.len() - 1
+                    }
+                };
+            scene.components.push(Component {
+                model: model_index,
+                reference: placement.designator.clone(),
+                footprint: index,
+                coverage: scene.coverage.models.len() - 1,
+                transform: model_transform(
+                    DVec2::new(placement.at.x, placement.at.y),
+                    rotation,
+                    back,
+                    DVec3::from_array(model.offset_mm),
+                    DVec3::from_array(model.rotate_deg),
+                    surface,
+                ),
+            });
+        }
+    }
+    Ok(IpcScene {
+        scene,
+        models: EmbeddedModels(models.models),
+    })
+}
+
+fn empty_scene() -> Scene {
+    Scene {
+        models: Vec::new(),
+        components: Vec::new(),
+        proxies: Vec::new(),
+        layers: Vec::new(),
+        coverage: Coverage::default(),
+        synthetic_outline: false,
+    }
+}
+
+/// The body, outer copper, legend and mask, and the board's surfaces
+/// `(bottom, top)`.
+fn layers(
+    ipc: &Ipc2581,
+    design: &Design,
+    resolution: Resolution,
+) -> Result<(Vec<Layer>, (f64, f64))> {
+    // Which stackup a board uses is a region association this does not read.
+    if design.stackups.len() != 1 {
+        bail!("IPC-2581 design must have exactly one stackup");
+    }
+    let accessor = IpcAccessor::new(ipc);
+    let stackup = accessor
+        .stackup_details()
+        .context("IPC-2581 design has no stackup")?;
+    let sides = [Side::Top, Side::Bottom];
+    let layers_of = |role: LayerRole, side: Side| {
+        (design.layer_definitions.iter().enumerate())
+            .filter(move |(_, layer)| {
+                layer_role(layer.layer_function) == role && ir_side(layer.side) == side
+            })
+            .map(|(index, _)| LayerId(index as u32))
+    };
+    // Each side's outer copper and its thickness, which the stackup's outer
+    // conductors give when it lists them.
+    let conductors: Vec<_> = (stackup.layers.iter())
+        .filter(|layer| layer.layer_type == StackupLayerType::Conductor)
+        .collect();
+    let copper = sides.map(|side| layers_of(LayerRole::Copper, side).next());
+    let foil = [conductors.first(), conductors.last()].map(|layer| {
+        layer
+            .and_then(|layer| layer.thickness_mm)
+            .unwrap_or(DEFAULT_COPPER_MM)
+    });
+    let foil = [0, 1].map(|i| copper[i].map_or(0.0, |_| foil[i]));
+    // The core is the dielectrics and inner copper between the outer foils,
+    // as pcb-step builds a KiCad board's, when the stackup gives each layer
+    // its thickness and puts a dielectric between every two foils; else the
+    // stated thickness less the foils, whatever it was measured over.
+    let conductor = |layer: &StackupLayerInfo| layer.layer_type == StackupLayerType::Conductor;
+    let inner = match (
+        stackup.layers.iter().position(conductor),
+        stackup.layers.iter().rposition(conductor),
+    ) {
+        (Some(first), Some(last)) if first < last => {
+            let between = &stackup.layers[first + 1..last];
+            let separated = between.split(conductor).all(|gap| {
+                gap.iter().any(|layer| {
+                    layer.layer_type.is_dielectric() && layer.thickness_mm.is_some_and(|t| t > 0.0)
+                })
+            });
+            (between.iter().map(|layer| layer.thickness_mm))
+                .sum::<Option<f64>>()
+                .filter(|_| separated)
+        }
+        _ => None,
+    };
+    let core = match inner {
+        Some(core) => core,
+        None => {
+            stackup
+                .overall_thickness_mm
+                .context("IPC-2581 stackup has no thickness")?
+                - foil[0]
+                - foil[1]
+        }
+    };
+    let surface = (-foil[1], core + foil[0]);
+
+    let profile =
+        ContourSet::from_contours(&profile_contours(design), FillRule::EvenOdd, resolution)?;
+    let (through, drills) = holes(design, resolution)?;
+    let style = sides.map(|side| {
+        design_style(
+            &accessor,
+            match side {
+                Side::Top => BoardSide::Top,
+                _ => BoardSide::Bottom,
+            },
+        )
+    });
+    let color = |rgb: u32| {
+        let [_, r, g, b] = rgb.to_be_bytes();
+        [r, g, b].map(|channel| f64::from(channel) / 255.0)
+    };
+
+    let mut layers = vec![Layer {
+        kind: LayerKind::Body,
+        color: DEFAULT_CORE_COLOR,
+        transparency: None,
+        shape: Shape::Solids(
+            Solid::of_region(&profile.difference(&through)?)
+                .into_iter()
+                .map(|solid| prism(0.0, core, solid))
+                .collect(),
+        ),
+    }];
+    for (index, side) in sides.into_iter().enumerate() {
+        let Some(layer) = copper[index] else { continue };
+        let region = design
+            .composed_layer_image(layer, ArtworkScope::Board, resolution)?
+            .intersection(&profile)?
+            .difference(&drills[index])?;
+        let (z0, z1) = match side {
+            Side::Top => (core, core + foil[0]),
+            _ => (-foil[1], 0.0),
+        };
+        layers.push(Layer {
+            kind: LayerKind::Copper {
+                layer: index as u32,
+            },
+            color: color(style[index].finish.color),
+            transparency: None,
+            shape: Shape::Solids(
+                (Solid::of_region(&region).into_iter())
+                    .map(|solid| prism(z0, z1, solid))
+                    .collect(),
+            ),
+        });
+    }
+    let face = |side: Side, above: f64, region: &ContourSet| Shape::Faces {
+        z: match side {
+            Side::Top => surface.1 + above,
+            _ => surface.0 - above,
+        },
+        up: side == Side::Top,
+        faces: Face::of_region(region),
+    };
+    let image = |role: LayerRole, side: Side| {
+        let images = layers_of(role, side)
+            .map(|layer| design.composed_layer_image(layer, ArtworkScope::Board, resolution))
+            .collect::<Result<Vec<_>>>()?;
+        Ok::<_, anyhow::Error>(ContourSet::union_all(resolution, images)?)
+    };
+    for (index, side) in sides.into_iter().enumerate() {
+        let legend = image(LayerRole::Legend, side)?
+            .intersection(&profile)?
+            .difference(&drills[index])?;
+        if !legend.is_empty() {
+            layers.push(Layer {
+                kind: LayerKind::Silkscreen {
+                    front: side == Side::Top,
+                },
+                color: color(style[index].legend.color),
+                transparency: Some(SILK_TRANSPARENCY),
+                shape: face(side, SILK_ABOVE_SURFACE, &legend),
+            });
+        }
+    }
+    for (index, side) in sides.into_iter().enumerate() {
+        if layers_of(LayerRole::Soldermask, side).next().is_none() {
+            continue;
+        }
+        // The mask image is where the mask is open.
+        let mask = profile
+            .difference(&image(LayerRole::Soldermask, side)?)?
+            .difference(&drills[index])?;
+        layers.push(Layer {
+            kind: LayerKind::Soldermask {
+                front: side == Side::Top,
+            },
+            color: color(style[index].mask.color),
+            transparency: Some(MASK_TRANSPARENCY),
+            shape: face(side, MASK_ABOVE_SURFACE, &mask),
+        });
+    }
+    // A STEP part needs a shape: a side with no copper, or with its mask
+    // open everywhere, has none of it.
+    layers.retain(|layer| match &layer.shape {
+        Shape::Solids(prisms) => !prisms.is_empty(),
+        Shape::Faces { faces, .. } => !faces.is_empty(),
+    });
+    if layers
+        .first()
+        .is_none_or(|layer| layer.kind != LayerKind::Body)
+    {
+        bail!("IPC-2581 board profile is empty");
+    }
+    Ok((layers, surface))
+}
+
+fn prism(z0: f64, z1: f64, solid: Solid) -> Prism {
+    Prism {
+        z0,
+        z1,
+        net: 0,
+        solid,
+    }
+}
+
+/// The board profile's outer edges and cutouts.
+fn profile_contours(design: &Design) -> Vec<pcb_ir::geom::ContourBuf> {
+    let geometry = &design.geometry;
+    profile_occurrences_for(geometry, ProfileSet::BoardOutlines)
+        .iter()
+        .flat_map(|occurrence| {
+            let cutouts = occurrence.profile.cutouts.slice(&geometry.profile_cutouts);
+            std::iter::once(occurrence.profile.outer_path)
+                .chain(cutouts.iter().map(|cutout| cutout.path))
+                .flat_map(|path| geometry.transformed_path_contours(path, occurrence.transform))
+        })
+        .collect()
+}
+
+/// The holes of `design`: `(through, open)`. `through` cuts the body:
+/// plated and unplated holes and slots through the board, but not vias,
+/// which KiCad's STEP export leaves in the body, or a blind hole. `open` is
+/// each side's, top first, holes that open onto it and so through its copper,
+/// mask and legend; a capped via's copper seals it.
+fn holes(design: &Design, resolution: Resolution) -> Result<(ContourSet, [ContourSet; 2])> {
+    let outer = outer_copper(design)?;
+    let (mut through, mut open) = (Vec::new(), [Vec::new(), Vec::new()]);
+    for (index, layer) in design.layer_definitions.iter().enumerate() {
+        if !matches!(
+            layer.layer_function,
+            LayerFunction::Drill | LayerFunction::Rout
+        ) {
+            continue;
+        }
+        for occurrence in design.feature_occurrences(LayerId(index as u32), ArtworkScope::Board)? {
+            let feature = design
+                .feature_definition(occurrence.id.feature)
+                .context("hole references a missing feature definition")?;
+            if !matches!(feature.kind, FeatureKind::Hole | FeatureKind::Slot) {
+                continue;
+            }
+            let region = design.feature_region(occurrence, resolution)?;
+            let opens = outer.map(|surface| {
+                (design.span_opens_onto(feature.intent.span, surface, outer)).unwrap_or(true)
+            });
+            let plating = feature.intent.plating;
+            if opens == [true, true]
+                && !matches!(plating, PlatingKind::Via | PlatingKind::ViaCapped)
+            {
+                through.push(region.clone());
+            }
+            if plating != PlatingKind::ViaCapped {
+                for (open, opens) in open.iter_mut().zip(opens) {
+                    if opens {
+                        open.push(region.clone());
+                    }
+                }
+            }
+        }
+    }
+    let [top, bottom] = open.map(|open| ContourSet::union_all(resolution, open));
+    Ok((ContourSet::union_all(resolution, through)?, [top?, bottom?]))
+}
+
+#[cfg(test)]
+mod tests {
+    use base64::Engine as _;
+    use glam::DVec3;
+    use sha2::{Digest, Sha256};
+
+    use super::*;
+
+    /// A 2 × 2 × 1.51 mm box.
+    const STEP: &[u8] = include_bytes!("../../pcb-gltf/tests/fixtures/authored-materials.step");
+
+    /// The assembly report's board, repeated in a panel that places a part of
+    /// its own: U1 on top at 17 degrees, a part on the bottom that KiCad has at
+    /// 135 degrees, LOGO not populated, all with a model, a plated hole at
+    /// (6, 2), a blind one from the top at (4, 6) and vias.
+    fn file() -> (String, String) {
+        let sha = hex::encode(Sha256::digest(STEP));
+        let payload =
+            base64::engine::general_purpose::STANDARD.encode(zstd::encode_all(STEP, 3).unwrap());
+        let model = format!(
+            r#"<NonstandardAttribute name="diode.model.0.sha256" type="STRING" value="{sha}"/>"#
+        );
+        let xml = include_str!("assembly/testdata/report.xml")
+            .replacen(
+                r#"<Step name="board" type="BOARD">"#,
+                &format!(
+                    r#"<Stackup name="s" overallThickness="1.2" whereMeasured="MASK"/>
+      <Step name="board" type="BOARD">
+        <NonstandardAttribute name="diode.model.{sha}" type="STRING" value="{payload}"/>"#
+                ),
+                1,
+            )
+            .replace(
+                r#"part="part-u1" layerRef="TOP" mountType="SMT">"#,
+                &format!(r#"part="part-u1" layerRef="TOP" mountType="SMT">{model}"#),
+            )
+            .replace(
+                r#"part="artwork" layerRef="BOTTOM" mountType="OTHER">"#,
+                &format!(r#"part="artwork" layerRef="BOTTOM" mountType="OTHER">{model}"#),
+            )
+            .replace(
+                r#"<Component refDes="LOGO""#,
+                &format!(
+                    r#"<Component refDes="R9" packageRef="pkg-smt" part="part-u2" layerRef="BOTTOM" mountType="SMT">{model}<Xform rotation="-315" mirror="true"/><Location x="7" y="3"/></Component>
+        <Component refDes="LOGO""#
+                ),
+            )
+            .replace(
+                r#"angle="13" mirror="true"/>"#,
+                &format!(
+                    r#"angle="13" mirror="true"/>
+        <Component refDes="FID1" packageRef="pkg-smt" part="part-u2" layerRef="TOP" mountType="SMT">{model}<Location x="2" y="2"/></Component>"#
+                ),
+            )
+            .replace(
+                r#"<LayerFeature layerRef="DRILL">"#,
+                r#"<LayerFeature layerRef="BLIND">
+          <Set><Hole name="B1" diameter="0.6" platingStatus="PLATED" plusTol="0" minusTol="0" x="4" y="6"/></Set>
+        </LayerFeature>
+        <LayerFeature layerRef="DRILL">
+          <Set><Hole name="J1-H" diameter="0.4" platingStatus="PLATED" plusTol="0" minusTol="0" x="6" y="2"/></Set>"#,
+            )
+            .replace(
+                r#"<Layer name="DRILL""#,
+                r#"<Layer name="IN1" layerFunction="SIGNAL" side="INTERNAL" polarity="POSITIVE"/>
+      <Layer name="BLIND" layerFunction="DRILL" side="ALL" polarity="POSITIVE">
+        <Span fromLayer="TOP" toLayer="IN1"/>
+      </Layer>
+      <Layer name="DRILL""#,
+            );
+        (xml, sha)
+    }
+
+    fn built(xml: &str) -> IpcScene {
+        scene(xml, Resolution::default()).unwrap()
+    }
+
+    fn solids(scene: &Scene, kind: LayerKind) -> Vec<&Prism> {
+        (scene.layers.iter())
+            .filter(|layer| layer.kind == kind)
+            .flat_map(|layer| match &layer.shape {
+                Shape::Solids(prisms) => prisms.iter().collect(),
+                Shape::Faces { .. } => Vec::new(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn places_each_part_on_its_side_of_the_board() {
+        let IpcScene { scene, models } = built(&file().0);
+        let round = |v: f64| (v * 1e6).round() / 1e6;
+        // U1 on top at 17 degrees, R9 on the bottom at KiCad's 135, each on
+        // the copper surface; not LOGO, which is not fitted, or the panel's FID1.
+        let parts: Vec<_> = (scene.components.iter())
+            .map(|component| {
+                let at = component.transform.transform_point3(DVec3::ZERO);
+                let x = component.transform.transform_vector3(DVec3::X);
+                let angle = round(x.y.atan2(x.x).to_degrees().rem_euclid(360.0));
+                let at = (round(at.x), round(at.y), round(at.z));
+                (component.reference.as_str(), at, angle)
+            })
+            .collect();
+        let (top, bottom) = (1.13 + 0.035 + 0.05, -0.035 - 0.05);
+        assert_eq!(
+            parts,
+            [
+                ("U1", (2.0, 2.0, round(top)), 17.0),
+                ("R9", (7.0, 3.0, round(bottom)), 135.0)
+            ]
+        );
+        assert_eq!(scene.models.len(), 1);
+        assert_eq!(models.load(&scene.models[0].file).unwrap().bytes, STEP);
+    }
+
+    #[test]
+    fn parts_sharing_a_designator_keep_their_own_models() {
+        let xml = file().0.replace(r#"refDes="R9""#, r#"refDes="U1""#);
+        let IpcScene { scene, .. } = built(&xml);
+        let sides: Vec<_> = (scene.components.iter())
+            .map(|component| component.transform.transform_point3(DVec3::ZERO).z > 0.0)
+            .collect();
+        assert_eq!(sides, [true, false]);
+    }
+
+    #[test]
+    fn the_body_is_cut_by_holes_through_the_board_alone() {
+        let IpcScene { scene, .. } = built(&file().0);
+        let [body] = solids(&scene, LayerKind::Body)[..] else {
+            panic!("one body solid");
+        };
+        // The stackup's 1.2 mm less two default copper foils.
+        assert!((body.z1 - body.z0 - 1.13).abs() < 1e-9);
+        // The round cutout and the plated hole at (6, 2); not the blind
+        // hole at (4, 6) or the vias.
+        let holes: Vec<_> = (body.solid.holes.iter())
+            .map(|hole| {
+                let points: Vec<_> = hole.polyline(1e-3).iter().map(|v| v.point).collect();
+                let (low, high) = points.iter().fold(
+                    (DVec2::splat(f64::INFINITY), DVec2::splat(f64::NEG_INFINITY)),
+                    |(low, high), &p| (low.min(p), high.max(p)),
+                );
+                ((low + high) / 2.0, high.x - low.x)
+            })
+            .collect();
+        assert_eq!(holes.len(), 2, "{holes:?}");
+        assert!(
+            holes.iter().any(|(center, width)| {
+                center.distance(DVec2::new(6.0, 2.0)) < 1e-3 && (width - 0.4).abs() < 1e-3
+            }),
+            "{holes:?}"
+        );
+        // The hole is a circle, not chords of one.
+        let hole = (body.solid.holes.iter())
+            .map(|hole| hole.polyline(1e-3))
+            .find(|ring| ring[0].point.distance(DVec2::new(6.0, 2.0)) < 0.21)
+            .unwrap();
+        assert!(
+            (hole.iter()).all(|v| v
+                .center
+                .is_some_and(|c| c.distance(DVec2::new(6.0, 2.0)) < 1e-9)),
+            "{hole:?}"
+        );
+    }
+
+    #[test]
+    fn the_core_is_what_the_stackup_lists_between_the_outer_foils() {
+        let layer = |name: &str, thickness: f64, sequence: u32| {
+            format!(
+                r#"<StackupLayer layerOrGroupRef="{name}" thickness="{thickness}" sequence="{sequence}"/>"#
+            )
+        };
+        let core = |rows: &[(&str, f64)]| {
+            let stackup = (rows.iter().enumerate())
+                .map(|(i, (name, thickness))| layer(name, *thickness, i as u32))
+                .collect::<String>();
+            let xml = file()
+                .0
+                .replace(
+                    r#"<Stackup name="s" overallThickness="1.2" whereMeasured="MASK"/>"#,
+                    &format!(
+                        r#"<Stackup name="s" overallThickness="1.2" whereMeasured="MASK"><StackupGroup name="g" thickness="1.2">{stackup}</StackupGroup></Stackup>"#
+                    ),
+                )
+                .replace(
+                    r#"<Layer name="IN1""#,
+                    r#"<Layer name="D1" layerFunction="DIELCORE" side="INTERNAL" polarity="POSITIVE"/>
+      <Layer name="D2" layerFunction="DIELCORE" side="INTERNAL" polarity="POSITIVE"/>
+      <Layer name="IN1""#,
+                );
+            let IpcScene { scene, .. } = built(&xml);
+            let [body] = solids(&scene, LayerKind::Body)[..] else {
+                panic!("one body solid");
+            };
+            ((body.z1 - body.z0) * 1e6).round() / 1e6
+        };
+        let (top, bottom, inner) = (("TOP", 0.035), ("BOTTOM", 0.035), ("IN1", 0.02));
+        // Not the 1.2 mm over the mask less the foils, 1.13 mm.
+        let full = [("MASK", 0.02), top, ("D1", 0.5), inner, ("D2", 0.5), bottom];
+        assert_eq!(core(&full), 1.02);
+        // A stackup with no dielectric between two foils says too little:
+        // the stated thickness is the better guess.
+        assert_eq!(core(&[top, ("D1", 0.5), inner, bottom]), 1.13);
+    }
+
+    #[test]
+    fn a_capped_via_seals_its_copper_and_a_bare_mask_side_is_left_out() {
+        // The whole top is open to the mask.
+        let xml = file().0.replace(
+            r#"<LayerFeature layerRef="MASK">"#,
+            r#"<LayerFeature layerRef="MASK">
+          <Set><Features><Contour><Polygon><PolyBegin x="-1" y="-1"/><PolyStepSegment x="20" y="-1"/><PolyStepSegment x="20" y="20"/><PolyStepSegment x="-1" y="20"/><PolyStepSegment x="-1" y="-1"/></Polygon></Contour></Features></Set>"#,
+        );
+        let IpcScene { scene, .. } = built(&xml);
+        let holes: Vec<DVec2> = (solids(&scene, LayerKind::Copper { layer: 0 }).iter())
+            .flat_map(|prism| &prism.solid.holes)
+            .map(|hole| {
+                let ring = hole.polyline(1e-3);
+                ring.iter().map(|v| v.point).sum::<DVec2>() / ring.len() as f64
+            })
+            .collect();
+        let near = |x: f64| holes.iter().any(|c| c.distance(DVec2::new(x, 2.0)) < 0.05);
+        assert!(near(2.2) && !near(1.8), "{holes:?}");
+        let kinds: Vec<_> = scene.layers.iter().map(|layer| layer.kind).collect();
+        assert!(
+            !kinds.contains(&LayerKind::Soldermask { front: true }),
+            "{kinds:?}"
+        );
+    }
+
+    #[test]
+    fn models_come_from_the_board_its_parts_do() {
+        // The panel repeats an untyped board, without models, before the typed
+        // one. Both have a U1; the untyped board's has no model to borrow.
+        let xml = file().0.replace(
+            r#"<StepRepeat stepRef="board""#,
+            r#"<StepRepeat stepRef="other" x="1" y="1" nx="1" ny="1" dx="0" dy="0" angle="0" mirror="false"/>
+        <StepRepeat stepRef="board""#,
+        ).replace(
+            r#"<Step name="panel" type="PALLET">"#,
+            r#"<Step name="other">
+        <Profile><Polygon><PolyBegin x="0" y="0"/><PolyStepSegment x="5" y="0"/><PolyStepSegment x="5" y="5"/><PolyStepSegment x="0" y="5"/><PolyStepSegment x="0" y="0"/></Polygon></Profile>
+        <Component refDes="U1" packageRef="pkg-smt" part="part-u1" layerRef="TOP" mountType="SMT"><Location x="3" y="3"/></Component>
+      </Step>
+      <Step name="panel" type="PALLET">"#,
+        );
+        let IpcScene { scene, models } = built(&xml);
+        assert!(scene.components.is_empty());
+        assert!(models.0.is_empty());
+    }
+
+    #[test]
+    fn a_single_sided_board_has_no_bottom_copper_or_mask() {
+        let xml = file().0.replace(
+            r#"<Layer name="BOTTOM" layerFunction="SIGNAL" side="BOTTOM""#,
+            r#"<Layer name="BOTTOM" layerFunction="SIGNAL" side="INTERNAL""#,
+        );
+        let IpcScene { scene, .. } = built(&xml);
+        let kinds: Vec<_> = scene.layers.iter().map(|layer| layer.kind).collect();
+        assert!(kinds.contains(&LayerKind::Copper { layer: 0 }), "{kinds:?}");
+        assert!(
+            !kinds.contains(&LayerKind::Copper { layer: 1 }),
+            "{kinds:?}"
+        );
+        assert!(!kinds.contains(&LayerKind::Soldermask { front: false }));
+    }
+
+    #[test]
+    fn exports_the_board_and_reports_a_model_the_file_does_not_embed() {
+        let (xml, sha) = file();
+        let mut step = Vec::new();
+        let report = export(&xml, "board", Resolution::default(), &mut step).unwrap();
+        let text = String::from_utf8_lossy(&step);
+        assert!(report.coverage.is_complete(), "{:?}", report.warnings);
+        for part in ["board_PCB", "board_copper", "board_soldermask", &sha] {
+            assert!(text.contains(&format!("PRODUCT('{part}'")), "{part}");
+        }
+
+        let xml = xml.replacen(
+            &format!(r#"name="diode.model.{sha}""#),
+            r#"name="other""#,
+            1,
+        );
+        let report = export(&xml, "board", Resolution::default(), &mut Vec::new()).unwrap();
+        let missing: Vec<_> = (report.coverage.incomplete())
+            .map(|model| (model.reference.as_str(), model.model.as_str()))
+            .collect();
+        assert_eq!(missing, [("U1", sha.as_str()), ("R9", sha.as_str())]);
+    }
+}
