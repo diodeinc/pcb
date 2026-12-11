@@ -3,7 +3,9 @@
 //! The interposer stacks under the assembly panel on the same tooling
 //! pins, so its outline, tooling holes, and global fiducials are
 //! *inherited* from the generated panel (`pcbc ipc2581 board-array
-//! create` output) rather than recomputed — they cannot drift. On top of
+//! create` output) rather than recomputed — they cannot drift. Mouse-bite
+//! perforations share the panel's drill layer but are not tooling, so
+//! they are left out. On top of
 //! the panel's holes we add the folded A7 tile's corner tooling, the
 //! fixture connector plate's registration; exactly coincident holes
 //! collapse, so holes either overlap perfectly or not at all.
@@ -38,6 +40,13 @@ pub struct Panel {
     /// Global fiducial centers per face.
     pub fids_top: Vec<[f64; 2]>,
     pub fids_bottom: Vec<[f64; 2]>,
+    /// Mouse-bite perforation centers: where the boards' break-away tabs
+    /// bridge the channels around them.
+    pub mouse_bites: Vec<[f64; 2]>,
+    /// The region `[x0, y0, x1, y1]` the interposer is cut to, where every
+    /// pogo must sit and the DUT plate covers, when the bed constrains it
+    /// ([`crate::bed::Bed::fit`]).
+    pub envelope: Option<[f64; 4]>,
 }
 
 /// One outline primitive. Arcs carry a KiCad-style mid point.
@@ -134,6 +143,7 @@ pub fn extract(design: &Design) -> Result<Panel> {
     let mut holes: Vec<([f64; 2], f64)> = Vec::new();
     let mut fids_top = Vec::new();
     let mut fids_bottom = Vec::new();
+    let mut mouse_bites = Vec::new();
     for (index, layer) in design.layer_definitions.iter().enumerate() {
         let drill = layer.layer_function == LayerFunction::Drill;
         let fiducials = match layer.side {
@@ -153,15 +163,25 @@ pub fn extract(design: &Design) -> Result<Panel> {
                     .map(|feature| flip(feature.center)),
             );
         } else {
-            holes.extend(features.filter_map(|feature| {
-                let diameter = feature.shape.and_then(SimpleShape::hole_size)?;
-                // A breakaway tab's perforations share the tooling holes'
-                // layer and plating.
-                (feature.kind == FeatureKind::Hole
-                    && feature.intent.plating == PlatingKind::NonPlated
-                    && !feature.is_mouse_bite())
-                .then(|| (flip(feature.center), diameter))
-            }));
+            for feature in features {
+                let Some(diameter) = feature.shape.and_then(SimpleShape::hole_size) else {
+                    continue;
+                };
+                if feature.kind != FeatureKind::Hole
+                    || feature.intent.plating != PlatingKind::NonPlated
+                {
+                    continue;
+                }
+                // Mouse-bite perforations break the panel apart; they share
+                // the tooling holes' layer and plating, but the interposer
+                // has no tabs, and drilling them would cut lands and pogo
+                // pads.
+                if feature.is_mouse_bite() {
+                    mouse_bites.push(flip(feature.center));
+                } else {
+                    holes.push((flip(feature.center), diameter));
+                }
+            }
         }
     }
     if holes.is_empty() {
@@ -207,5 +227,7 @@ pub fn extract(design: &Design) -> Result<Panel> {
         holes,
         fids_top,
         fids_bottom,
+        mouse_bites,
+        envelope: None,
     })
 }

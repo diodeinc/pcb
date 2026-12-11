@@ -1,10 +1,11 @@
 //! End-to-end: a board-array style panel in, a parseable interposer out.
 
-use pcb_interposer::Layers;
+use pcb_interposer::{Bed, CellUse, Footprints, Layers};
 use pcb_sexpr::SexprKind;
 
 /// A miniature "panel": A7-sized rounded-rect profile, two NPTH tooling
-/// holes (one exactly on an A7-tile corner spot, which must dedupe), one
+/// holes (one exactly on an A7-tile corner spot, which must dedupe) and
+/// one mouse-bite perforation (which must be left out), one
 /// global fiducial per face, and a second top fiducial sitting on a tile
 /// corner spot (which must yield to the tile hole).
 const PANEL: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -116,6 +117,10 @@ const PANEL: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
             <Hole name="t0" type="CIRCLE" diameter="2.1" platingStatus="NONPLATED" plusTol="0" minusTol="0" x="3.0" y="102.0"/>
             <Hole name="t1" type="CIRCLE" diameter="2.0" platingStatus="NONPLATED" plusTol="0" minusTol="0" x="20.0" y="2.5"/>
           </Set>
+          <Set polarity="POSITIVE">
+            <NonstandardAttribute name="diode.array_separation" type="STRING" value="mouse_bite"/>
+            <Hole name="t2" type="CIRCLE" diameter="0.381" platingStatus="NONPLATED" plusTol="0" minusTol="0" x="30.0" y="40.0"/>
+          </Set>
         </LayerFeature>
         <LayerFeature layerRef="TOP">
           <Set polarity="POSITIVE">
@@ -142,15 +147,16 @@ const PANEL: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
   </Ecad>
 </IPC-2581>"#;
 
-fn import(xml: &str) -> pcb_ir::dialects::ipc::Design {
+fn import(xml: &str) -> (ipc2581::Ipc2581, pcb_ir::dialects::ipc::Design) {
     let ipc = ipc2581::Ipc2581::parse(xml).expect("panel fixture parses");
-    pcb_ir::import::ipc2581::import_design(&ipc, pcb_ir::geom::Resolution::default())
-        .expect("panel fixture imports")
+    let design = pcb_ir::import::ipc2581::import_design(&ipc, pcb_ir::geom::Resolution::default())
+        .expect("panel fixture imports");
+    (ipc, design)
 }
 
 #[test]
 fn generates_a_parseable_interposer() {
-    let design = import(PANEL);
+    let (ipc, design) = import(PANEL);
     let panel = pcb_interposer::panel::extract(&design).expect("panel extracts");
 
     assert_eq!((panel.width, panel.height), (74.0, 105.0));
@@ -164,14 +170,31 @@ fn generates_a_parseable_interposer() {
     assert_eq!(panel.outline.len(), 8);
 
     let lands = pcb_interposer::pattern::oriented_s13(panel.width, panel.height);
-    let contacts =
-        pcb_interposer::contacts::extract_contacts(&design, panel.height).expect("contacts");
-    let plan = pcb_interposer::plan::plan(contacts, &lands, &[]).expect("plan");
-    let text = pcb_interposer::emit::board(&panel, &lands, Some(&plan), Layers::Two);
+    let contacts = pcb_interposer::contacts::extract_contacts(
+        &ipc,
+        &design,
+        panel.height,
+        Footprints::IctOnly,
+    )
+    .expect("contacts");
+    let plan = pcb_interposer::plan::plan(
+        contacts,
+        &lands,
+        &[],
+        None,
+        Bed::S13,
+        pcb_interposer::CellUse::Split,
+    )
+    .expect("plan");
+    let text = pcb_interposer::emit::board(&panel, &lands, Bed::S13, Some(&plan), &[], Layers::Two);
     let root = pcb_sexpr::parse(&text).expect("board parses");
     let SexprKind::List(items) = &root.kind else {
         panic!("root is a list");
     };
+    // The bed's pogos land on bare bottom copper: ENIG, on two layers too.
+    assert!(text.contains("(copper_finish \"ENIG\")"));
+    // The assembly BOM line names the exact pogo part.
+    assert!(text.contains("(property \"Value\" \"806-22-001-30-012191\""));
     let count = |name: &str| {
         items
             .iter()
@@ -186,8 +209,9 @@ fn generates_a_parseable_interposer() {
     assert_eq!(count("zone"), 2);
     // Stitch vias are the route step's job; the emitted board has none.
     assert_eq!(count("via"), 0);
-    // The four corner mate-detect pairs come pre-shorted.
-    assert_eq!(count("segment"), 4);
+    // The four corner mate-detect pairs come pre-shorted, and each
+    // board's one VTarget contact ties its bank's second land in.
+    assert_eq!(count("segment"), 6);
     assert_eq!(
         text.matches("\"DETECT_").count(),
         12,
@@ -209,21 +233,21 @@ fn generates_a_parseable_interposer() {
     // Deterministic output.
     assert_eq!(
         text,
-        pcb_interposer::emit::board(&panel, &lands, Some(&plan), Layers::Two)
+        pcb_interposer::emit::board(&panel, &lands, Bed::S13, Some(&plan), &[], Layers::Two)
     );
 
     // Without a plan the board stays bare: no pogos, no planned nets.
-    let bare = pcb_interposer::emit::board(&panel, &lands, None, Layers::Two);
+    let bare = pcb_interposer::emit::board(&panel, &lands, Bed::S13, None, &[], Layers::Two);
     assert!(!bare.contains("Pogo_Pad"));
     assert!(!bare.contains("B0.TP_DP.TP"));
 }
 
 #[test]
 fn four_layers_add_inner_gnd_planes() {
-    let design = import(PANEL);
+    let (_, design) = import(PANEL);
     let panel = pcb_interposer::panel::extract(&design).expect("panel extracts");
     let lands = pcb_interposer::pattern::oriented_s13(panel.width, panel.height);
-    let four = pcb_interposer::emit::board(&panel, &lands, None, Layers::Four);
+    let four = pcb_interposer::emit::board(&panel, &lands, Bed::S13, None, &[], Layers::Four);
     pcb_sexpr::parse(&four).expect("board parses");
     // One GND pour per copper layer, on the default 4-layer stackup.
     for layer in ["F.Cu", "In1.Cu", "In2.Cu", "B.Cu"] {
@@ -233,12 +257,34 @@ fn four_layers_add_inner_gnd_planes() {
 }
 
 #[test]
-fn plans_the_fixture_map() {
-    let design = import(PANEL);
+fn four_signal_layers_route_on_in2() {
+    let (_, design) = import(PANEL);
     let panel = pcb_interposer::panel::extract(&design).expect("panel extracts");
     let lands = pcb_interposer::pattern::oriented_s13(panel.width, panel.height);
-    let contacts =
-        pcb_interposer::contacts::extract_contacts(&design, panel.height).expect("contacts");
+    let four = pcb_interposer::emit::board(&panel, &lands, Bed::S13, None, &[], Layers::FourSignal);
+    pcb_sexpr::parse(&four).expect("board parses");
+    // GND under the top face; In2 a pour-free signal layer.
+    for layer in ["F.Cu", "In1.Cu", "B.Cu"] {
+        assert!(four.contains(&format!("(net \"GND\")\n\t\t(layer \"{layer}\")")));
+    }
+    assert!(!four.contains("(net \"GND\")\n\t\t(layer \"In2.Cu\")"));
+    assert!(four.contains("\"In1.Cu\" power"));
+    assert!(four.contains("\"In2.Cu\" signal"));
+    assert_eq!("4-signal".parse::<Layers>(), Ok(Layers::FourSignal));
+}
+
+#[test]
+fn plans_the_fixture_map() {
+    let (ipc, design) = import(PANEL);
+    let panel = pcb_interposer::panel::extract(&design).expect("panel extracts");
+    let lands = pcb_interposer::pattern::oriented_s13(panel.width, panel.height);
+    let contacts = pcb_interposer::contacts::extract_contacts(
+        &ipc,
+        &design,
+        panel.height,
+        Footprints::IctOnly,
+    )
+    .expect("contacts");
     // 2 board instances × 6 marked components.
     assert_eq!(contacts.len(), 12);
     // Board 1 sits one grid pitch below board 0 in the Y-down frame.
@@ -251,7 +297,15 @@ fn plans_the_fixture_map() {
     assert_eq!(tp1(0).xy[0], tp1(1).xy[0]);
     assert!((tp1(0).xy[1] - tp1(1).xy[1] - 40.0).abs() < 1e-9);
 
-    let plan = pcb_interposer::plan::plan(contacts, &lands, &[]).expect("plan");
+    let plan = pcb_interposer::plan::plan(
+        contacts,
+        &lands,
+        &[],
+        None,
+        Bed::S13,
+        pcb_interposer::CellUse::Split,
+    )
+    .expect("plan");
     assert_eq!(plan.boards_total, 2);
     assert_eq!(plan.tested, vec![0, 1]);
     // 12 contacts bound: 10 to lands, 2 gnd to the pour.
@@ -291,8 +345,27 @@ fn plans_the_fixture_map() {
     };
     assert_eq!(block_of("TP1"), block_of("TP2"));
 
+    // Net classes bind by exact net name: VTarget wide, the USB pair USB.
+    let project: serde_json::Value = serde_json::from_str(&pcb_interposer::emit::project(
+        Bed::S13,
+        Some(&plan),
+        Layers::Two,
+    ))
+    .expect("project is json");
+    let class_of = |net: &str| {
+        project["net_settings"]["netclass_patterns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["pattern"] == net)
+            .map(|entry| entry["netclass"].as_str().unwrap().to_string())
+    };
+    assert_eq!(class_of("B0.TP_DP.TP").as_deref(), Some("USB"));
+    assert_eq!(class_of("B1.TP_VT.TP").as_deref(), Some("Power"));
+    assert_eq!(class_of("B0.TP_SWDIO.TP"), None);
+
     // The JSON document is deterministic.
-    let json = pcb_interposer::plan::to_json(&plan, &panel, &lands);
+    let json = pcb_interposer::plan::to_json(&plan, &panel, &lands, None);
     let value: serde_json::Value = serde_json::from_str(&json).expect("valid json");
     assert_eq!(value["boards_total"], 2);
     assert_eq!(value["bindings"].as_array().unwrap().len(), 12);
@@ -312,13 +385,13 @@ fn refuses_non_standard_panel_sizes() {
             <PolyStepSegment x="0.0" y="0.0"/>
           </Polygon>"#,
     );
-    let err = pcb_interposer::panel::extract(&import(&custom)).unwrap_err();
+    let err = pcb_interposer::panel::extract(&import(&custom).1).unwrap_err();
     assert!(err.to_string().contains("unsupported panel size"), "{err}");
 }
 
 #[test]
 fn arc_midpoints_stay_on_the_radius() {
-    let design = import(PANEL);
+    let (_, design) = import(PANEL);
     let panel = pcb_interposer::panel::extract(&design).expect("panel extracts");
     for outline in &panel.outline {
         if let pcb_interposer::panel::Outline::Arc { start, mid, end } = outline {
@@ -331,6 +404,255 @@ fn arc_midpoints_stay_on_the_radius() {
             assert!((to_mid - 2.0 * 3.0 * (std::f64::consts::PI / 8.0).sin()).abs() < 1e-9);
         }
     }
+}
+
+#[test]
+fn switchyard_rev1_carries_its_alignment() {
+    let panel = pcb_interposer::panel::Panel {
+        width: 105.0,
+        height: 74.0,
+        outline: Vec::new(),
+        holes: Vec::new(),
+        fids_top: Vec::new(),
+        fids_bottom: Vec::new(),
+        mouse_bites: Vec::new(),
+        envelope: None,
+    };
+    let bed = Bed::SwitchyardRev1;
+    let panel = bed.fit(panel);
+    // Cut to the bench interposer zone, with its own three fiducials.
+    assert_eq!(panel.outline.len(), 4);
+    assert_eq!(panel.fids_top.len(), 3);
+    let lands = bed.lands(panel.width, panel.height).expect("rev-1 lands");
+    let straps = bed.id_straps(&lands, Some(433)).expect("straps");
+    let text = pcb_interposer::emit::board(&panel, &lands, bed, None, &straps, Layers::Two);
+    // ID 433 (digits 1 2 3 0 1, check 1) straps ID1, ID5 and ID6 to ID7,
+    // ID2 to ID8 and ID4 to GND, and leaves ID3 open.
+    // Each strapped land, a stub from it to its net's lane, and the lane:
+    // ID7 just above the ID row (y 67), ID8 just below it, both locked.
+    assert_eq!(text.matches("(net \"ID7\")").count(), 4 + 4 + 1);
+    assert_eq!(text.matches("(net \"ID8\")").count(), 2 + 2 + 1);
+    assert!(text.contains("(start 16 65.625)\n\t\t(end 80.5 65.625)"));
+    assert!(text.contains("(start 26.5 68.375)\n\t\t(end 83.5 68.375)"));
+    assert_eq!(text.matches("(locked yes)").count(), 2 + 4 + 1 + 2 + 1);
+    pcb_sexpr::parse(&text).expect("board parses");
+    // DW1 and the five M3 clearances are round, DW2 a slot along x; each
+    // keeps copper outside its Ø6 keep-out.
+    assert_eq!(text.matches("Interposer:Alignment_").count(), 7);
+    assert_eq!(text.matches("(drill 3.4)").count(), 5);
+    assert!(text.contains("(drill 3.05)"));
+    assert!(text.contains("(drill oval 4 3.05)"));
+    assert!(text.contains("(drill 3.4)"));
+    assert!(text.contains("(clearance 1.475)"));
+    assert!(text.contains("(clearance 1.3)"));
+    assert_eq!(text.matches("Interposer:Mate_Pad_D2mm").count(), 128);
+    assert!(text.contains("(start 0 0)\n\t\t(end 105 0)"));
+
+    // VTarget and the signal lanes may carry 60 V: their classes keep the
+    // coated 0.13 mm, and the custom rules 0.6 mm at bare pads.
+    let project: serde_json::Value =
+        serde_json::from_str(&pcb_interposer::emit::project(bed, None, Layers::Two))
+            .expect("project is json");
+    let classes = project["net_settings"]["classes"].as_array().unwrap();
+    for name in ["HV", "Power"] {
+        let class = classes.iter().find(|c| c["name"] == name).unwrap();
+        assert_eq!(class["clearance"], 0.13, "{name}");
+    }
+    let usb = classes.iter().find(|c| c["name"] == "USB").unwrap();
+    assert_eq!(usb["clearance"], 0.1);
+    let rules = pcb_interposer::emit::rules(bed, Layers::Two).expect("rev-1 has high voltage");
+    assert_eq!(rules.matches("(min 0.6mm)").count(), 2);
+    assert!(rules.contains("B.hasNetclass('HV') || B.hasNetclass('Power')"));
+    assert!(pcb_interposer::emit::rules(Bed::S13, Layers::Two).is_none());
+
+    // Over two inner GND planes every class keeps the exposed 0.6 mm, so
+    // no custom rules; the bench zone's edge at y 74 still leaves room for
+    // the strap lanes at that clearance.
+    assert_eq!(Layers::Four.uniform_clearance(bed), Some(0.6));
+    assert_eq!(Layers::Four.uniform_clearance(Bed::S13), None);
+    assert_eq!(Layers::FourSignal.uniform_clearance(bed), None);
+    let project: serde_json::Value =
+        serde_json::from_str(&pcb_interposer::emit::project(bed, None, Layers::Four))
+            .expect("project is json");
+    for class in project["net_settings"]["classes"].as_array().unwrap() {
+        assert_eq!(class["clearance"], 0.6, "{}", class["name"]);
+    }
+    assert!(pcb_interposer::emit::rules(bed, Layers::Four).is_none());
+    let four = pcb_interposer::emit::board(&panel, &lands, bed, None, &straps, Layers::Four);
+    pcb_sexpr::parse(&four).expect("board parses");
+    assert_eq!(four.matches("(net \"ID7\")").count(), 4 + 4 + 1);
+    assert_eq!(four.matches("(locked yes)").count(), 2 + 4 + 1 + 2 + 1);
+}
+
+/// A single board export: a 150 × 30 mm board probed on its top face,
+/// its test points spread wider (130 mm) than the Switchyard bed (95 mm),
+/// and more digital lines than one cell's lanes.
+fn single_board() -> String {
+    let roles = [
+        ("vtarget", 10.0, 5.0),
+        ("vusb", 25.0, 25.0),
+        ("gnd", 40.0, 5.0),
+        ("swclk", 60.0, 15.0),
+        ("swdio", 64.0, 15.0),
+        ("nrst", 68.0, 15.0),
+        ("ls", 80.0, 5.0),
+        ("ls", 100.0, 25.0),
+        ("ls", 120.0, 5.0),
+        ("ls", 140.0, 20.0),
+    ];
+    let mut bom = String::new();
+    let mut components = String::new();
+    for (i, (ict, x, y)) in roles.iter().enumerate() {
+        let n = i + 1;
+        // TP10 keeps its role on a plain pad footprint: still probed.
+        let package = if n == 10 {
+            "TestPoint_Pad_D1.0mm"
+        } else {
+            "TestPoint_ICT"
+        };
+        bom += &format!(
+            r#"    <BomItem OEMDesignNumberRef="TP{n}" quantity="1" pinCount="1" category="ELECTRICAL">
+      <RefDes name="TP{n}" packageRef="{package}" populate="true" layerRef="TOP"/>
+      <Characteristics category="ELECTRICAL">
+        <Textual textualCharacteristicName="Ict" textualCharacteristicValue="{ict}"/>
+        <Textual textualCharacteristicName="Path" textualCharacteristicValue="TP{n}.TP"/>
+      </Characteristics>
+    </BomItem>
+"#
+        );
+        components += &format!(
+            r#"        <Component refDes="TP{n}" layerRef="TOP" part="TP{n}" mountType="SMT">
+          <Location x="{x}" y="{y}"/>
+        </Component>
+"#
+        );
+    }
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<IPC-2581 revision="C" xmlns="http://webstds.ipc.org/2581">
+  <Content roleRef="Owner">
+    <FunctionMode mode="FABRICATION"/>
+    <StepRef name="board"/>
+    <DictionaryStandard units="MILLIMETER"/>
+  </Content>
+  <Bom name="BOM_board">
+    <BomHeader assembly="board" revision="1.0">
+      <StepRef name="board"/>
+    </BomHeader>
+{bom}  </Bom>
+  <Ecad name="ecad">
+    <CadHeader units="MILLIMETER"/>
+    <CadData>
+      <Layer name="TOP" layerFunction="CONDUCTOR" side="TOP" polarity="POSITIVE"/>
+      <Layer name="BOTTOM" layerFunction="CONDUCTOR" side="BOTTOM" polarity="POSITIVE"/>
+      <Step name="board">
+        <Datum x="0.0" y="0.0"/>
+        <Profile>
+          <Polygon>
+            <PolyBegin x="0.0" y="0.0"/>
+            <PolyStepSegment x="150.0" y="0.0"/>
+            <PolyStepSegment x="150.0" y="30.0"/>
+            <PolyStepSegment x="0.0" y="30.0"/>
+            <PolyStepSegment x="0.0" y="0.0"/>
+          </Polygon>
+        </Profile>
+{components}      </Step>
+    </CadData>
+  </Ecad>
+</IPC-2581>"#
+    )
+}
+
+#[test]
+fn single_board_overhangs_the_bed_in_a_nest() {
+    let bed = Bed::SwitchyardRev1;
+    let (ipc, design) = import(&single_board());
+    let placed = pcb_interposer::single::place(&ipc, &design, bed, Footprints::Any)
+        .expect("the board places");
+    // TP10 sits on a plain pad footprint: probed only when asked.
+    let strict =
+        pcb_interposer::single::place(&ipc, &design, bed, Footprints::IctOnly).expect("places");
+    assert!(strict.contacts.iter().all(|c| c.refdes != "TP10"));
+    assert!(placed.contacts.iter().any(|c| c.refdes == "TP10"));
+    // Probed on top, so laid face down; its 130 mm of contacts run along
+    // the pogo rows (x), the only way past the bed's 64 mm across them.
+    assert!(placed.placement.mirrored);
+    assert_eq!(placed.placement.quarter_turns % 2, 0);
+    let [ex0, ey0, ex1, ey1] = placed.panel.envelope.expect("an envelope");
+    assert!(ex0 < 0.0 && ex1 > 105.0, "{ex0} {ex1}");
+    assert_eq!((ey0, ey1), (0.0, 74.0));
+    // The interposer reaches just past the outermost pogos.
+    let edge = pcb_interposer::single::POGO_EDGE_MM;
+    let (lo, hi) = placed
+        .contacts
+        .iter()
+        .fold((f64::MAX, f64::MIN), |(lo, hi), c| {
+            (lo.min(c.xy[0]), hi.max(c.xy[0]))
+        });
+    assert!((ex0 - (lo - edge).min(0.0)).abs() < 1e-9, "{ex0} {lo}");
+    assert!((ex1 - (hi + edge).max(105.0)).abs() < 1e-9, "{ex1} {hi}");
+    let [bx0, _, bx1, _] = placed.board;
+    let r = pcb_interposer::pogo::COURTYARD_RADIUS_MM;
+    for contact in &placed.contacts {
+        let [x, y] = contact.xy;
+        assert!(y - r >= ey0 - 1e-9 && y + r <= ey1 + 1e-9, "{contact:?}");
+        assert!(x >= bx0 && x <= bx1, "{contact:?}");
+        for feature in bed.alignment() {
+            let gap = (x - feature.at[0]).hypot(y - feature.at[1]);
+            assert!(gap >= feature.keepout_dia / 2.0 + r - 1e-9, "{contact:?}");
+        }
+    }
+    // Face down mirrors the pattern: TP1 (x 10) and TP10 (x 140) swap
+    // ends unless the board also turned half way.
+    let x_of = |refdes: &str| {
+        placed
+            .contacts
+            .iter()
+            .find(|c| c.refdes == refdes)
+            .map(|c| c.xy[0])
+            .unwrap()
+    };
+    let flipped = placed.placement.quarter_turns == 0;
+    assert_eq!(x_of("TP1") > x_of("TP10"), flipped);
+
+    let path = std::env::temp_dir().join(format!("single-board-{}.xml", std::process::id()));
+    std::fs::write(&path, single_board()).unwrap();
+    let mode = pcb_interposer::Mode::SingleBoard;
+    let map = pcb_interposer::fixture_map(&path, mode, Footprints::Any, bed, CellUse::Split)
+        .expect("fixture map");
+    let map: serde_json::Value = serde_json::from_str(&map).unwrap();
+    // Seven digital lines need two cells' S lanes.
+    assert_eq!(map["cells"][0].as_array().unwrap().len(), 2);
+    assert_eq!(map["dropped"].as_array().unwrap().len(), 0);
+    assert_eq!(map["placement"]["mirrored"], true);
+    let (pcb, _, _) = pcb_interposer::generate(
+        &path,
+        mode,
+        Footprints::Any,
+        Layers::Four,
+        bed,
+        CellUse::Split,
+        Some(433),
+    )
+    .expect("interposer");
+    std::fs::remove_file(&path).ok();
+    pcb_sexpr::parse(&pcb).expect("interposer parses");
+}
+
+#[test]
+fn panel_probed_on_top_fails() {
+    let top = PANEL.replace(
+        r#"<Component refDes="TP3" layerRef="BOTTOM""#,
+        r#"<Component refDes="TP3" layerRef="TOP""#,
+    );
+    let (ipc, design) = import(&top);
+    let err = pcb_interposer::contacts::extract_contacts(&ipc, &design, 105.0, Footprints::IctOnly)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("TP3") && err.contains("--single-board"),
+        "{err}"
+    );
 }
 
 /// Board-array creation packs the array in a Step of its own and may turn
@@ -361,7 +683,7 @@ fn follows_an_array_the_sheet_turns() {
     </CadData>"#
             ),
         );
-    let design = import(&turned);
+    let (ipc, design) = import(&turned);
     let panel = pcb_interposer::panel::extract(&design).expect("panel extracts");
     let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9;
 
@@ -374,15 +696,26 @@ fn follows_an_array_the_sheet_turns() {
     };
     assert!(hole([71.0, 102.0], 2.1), "{:?}", panel.holes);
     assert!(hole([54.0, 2.5], 2.0), "{:?}", panel.holes);
-    // The interposer registers on tooling holes; it is not perforated.
+    // The interposer registers on tooling holes; perforations are not
+    // drilled, only kept clear of.
     assert!(!hole([44.0, 50.0], 0.5), "{:?}", panel.holes);
+    assert!(
+        panel.mouse_bites.iter().any(|&at| near(at, [44.0, 50.0])),
+        "{:?}",
+        panel.mouse_bites
+    );
     // The bottom fiducial at (11, 3.85), Y up, in the packing.
     assert!(near(panel.fids_bottom[0], [63.0, 3.85]));
 
     // TP1 sits at (5, 5) in a board the cell places at (2, 3), in cells the
     // packing places at (10, 10) and (10, 50).
-    let contacts =
-        pcb_interposer::contacts::extract_contacts(&design, panel.height).expect("contacts");
+    let contacts = pcb_interposer::contacts::extract_contacts(
+        &ipc,
+        &design,
+        panel.height,
+        Footprints::IctOnly,
+    )
+    .expect("contacts");
     assert_eq!(contacts.len(), 12);
     let tp1 = |board: u32| {
         contacts

@@ -16,6 +16,15 @@ use anyhow::{Context, Result, bail};
 /// The vendored template, compiled in.
 const TEMPLATE: &str = include_str!("../footprints/806-22-001-30-0xx191.kicad_mod");
 const LIB_NICKNAME: &str = "Interposer";
+/// The vendored footprint's courtyard radius: the cap is wider than the
+/// solder land, so the courtyard governs interference.
+pub const COURTYARD_RADIUS_MM: f64 = 1.5;
+/// The part's solder land.
+pub const LAND_DIA_MM: f64 = 2.08;
+/// The plunger tip's free height above the board, and its full stroke
+/// (Mill-Max 806-22-001-30-012191 data sheet).
+pub const FREE_HEIGHT_MM: f64 = 6.48;
+pub const STROKE_MM: f64 = 1.40;
 
 /// A parsed-and-validated stamping template.
 pub struct PogoTemplate {
@@ -60,6 +69,22 @@ impl PogoTemplate {
             if !pad.contains("(layers ") {
                 bail!("footprint template pad {index} has no (layers …) list");
             }
+        }
+        // An assembly BOM keys a line on the value, so the instance's
+        // value is the exact part number when the template names one,
+        // not the footprint's family name.
+        let property = |body: &str, key: &str| -> Option<(usize, usize, String)> {
+            let open = format!("(property \"{key}\" \"");
+            let start = body.find(&open)? + open.len();
+            let len = body[start..].find('"')?;
+            Some((start, len, body[start..start + len].to_string()))
+        };
+        let mut body = body;
+        if let (Some((start, len, _)), Some((_, _, mpn))) =
+            (property(&body, "Value"), property(&body, "Mpn"))
+            && !mpn.is_empty()
+        {
+            body.replace_range(start..start + len, &mpn);
         }
         Ok(Self {
             body,
@@ -142,6 +167,7 @@ mod tests {
         assert!(text.starts_with("(footprint \"Interposer:806-22-001-30-0xx191\"\n"));
         assert!(text.contains("(at 12.5 30)"));
         assert!(text.contains("(property \"Reference\" \"P7\""));
+        assert!(text.contains("(property \"Value\" \"806-22-001-30-012191\""));
         assert!(text.contains("(net \"B0.TP_X.TP\")"));
         // File-only header lines are stripped; the embedded STEP model
         // rides along verbatim.
