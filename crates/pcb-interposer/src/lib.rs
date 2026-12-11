@@ -17,6 +17,11 @@
 //! generator places it on the bed and the upper shroud nests it. On
 //! Switchyard's bench the fixture's printed upper shroud, the lower
 //! shroud's relief map and the hardware list come from [`shroud`].
+//!
+//! A panel that is not the bed's zone is laid over it ([`sheet`]), and a
+//! panel with more boards than the bed has cells can share them
+//! ([`mux`]). The interposer can also be written as a Zener project
+//! ([`zen`]) whose source takes parts added by hand ([`place`]).
 
 // Use pipe-safe replacements for standard printing macros in CLI output paths.
 #[macro_use(eprintln)]
@@ -28,20 +33,24 @@ pub mod dsn;
 pub mod emit;
 mod geom;
 pub mod guard;
+pub mod mux;
 pub mod panel;
 pub mod parts;
 pub mod pattern;
+pub mod place;
 pub mod plan;
 pub mod pogo;
 pub mod repair;
+pub mod sheet;
 pub mod shroud;
 pub mod single;
 pub mod stitch;
 pub mod tolerance;
+pub mod zen;
 
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use pcb_ir::dialects::ipc::step_graph::root_step;
 use pcb_ir::geom::Resolution;
 use pcb_ir::import::ipc2581::import_design;
@@ -49,6 +58,7 @@ use pcb_ir::import::ipc2581::import_design;
 pub use bed::Bed;
 pub use contacts::Footprints;
 pub use emit::Layers;
+pub use mux::Share;
 pub use plan::CellUse;
 
 /// What the interposer tests: a board-array panel, or one singulated
@@ -60,32 +70,117 @@ pub enum Mode {
     SingleBoard,
 }
 
+/// What to build an interposer for, and how.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Options {
+    pub mode: Mode,
+    /// Which role-tagged test points get a pogo.
+    pub footprints: Footprints,
+    pub layers: Layers,
+    pub bed: Bed,
+    pub cell_use: CellUse,
+    /// The number the bed's ID straps encode, for beds that read one.
+    pub interposer_id: Option<u16>,
+    /// How boards share the bed's cells, to test more boards than it
+    /// has cells ([`mux`]).
+    pub share: Share,
+    /// Feed test points marked as the target supply from the bed's logic
+    /// supply: for boards whose one rail is their I/O rail, which the
+    /// bed's digital lines follow.
+    pub supply_from_logic: bool,
+    /// Extra board along the front of a panel laid over the bed's zone
+    /// ([`sheet`]), in mm, for parts added by hand.
+    pub front_strip: f64,
+    /// Name nets as the Zener project does ([`zen::rename`]), so a
+    /// fixture map agrees with the project's source.
+    pub project: bool,
+}
+
 /// Generate the interposer board for a panel file, returning the
 /// `.kicad_pcb` and `.kicad_pro` sources, and the `.kicad_dru` source on
 /// a bed with high voltage whose stackup holds per-item clearances. When the panel carries ICT
 /// contacts, the board is populated from the fixture plan: pogo pads on
 /// the top face for every tested contact, and nets bound on both ends —
 /// the unrouted airwires are the routing pass's specification.
-/// `interposer_id` is the number the bed's ID straps encode, for beds that
-/// read one. `footprints` picks which role-tagged test points get a pogo.
-pub fn generate(
-    panel_xml: &Path,
-    mode: Mode,
-    footprints: Footprints,
-    layers: Layers,
-    bed: Bed,
-    cell_use: CellUse,
-    interposer_id: Option<u16>,
-) -> Result<(String, String, Option<String>)> {
+pub fn generate(panel_xml: &Path, options: &Options) -> Result<(String, String, Option<String>)> {
+    let built = build(panel_xml, options)?;
+    report(&built);
+    let Options {
+        bed,
+        layers,
+        interposer_id,
+        ..
+    } = *options;
+    let straps = bed.id_straps(&built.lands, interposer_id)?;
+    let plan = built.plan.as_ref();
+    Ok((
+        emit::board(&built.panel, &built.lands, bed, plan, &straps, layers, None),
+        emit::project(bed, plan, layers),
+        emit::rules(bed, layers),
+    ))
+}
+
+/// Generate the interposer as a Zener project named `name` ([`zen`]):
+/// its files, as (path inside the project, contents).
+pub fn project(panel_xml: &Path, options: &Options, name: &str) -> Result<Vec<(String, String)>> {
+    let options = Options {
+        project: true,
+        ..*options
+    };
+    let built = build(panel_xml, &options)?;
+    report(&built);
+    let straps = options.bed.id_straps(&built.lands, options.interposer_id)?;
+    let input = panel_xml
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_default();
+    Ok(zen::project(&zen::Source {
+        name,
+        input: &input,
+        panel: &built.panel,
+        lands: &built.lands,
+        bed: options.bed,
+        plan: built.plan.as_ref(),
+        straps: &straps,
+        layers: options.layers,
+    }))
+}
+
+/// Where an interposer's parts may go on its top face, in the board's
+/// frame: the board itself, and the DUT's sheet over it, which is as
+/// near as the pogos' working height.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Regions {
+    pub board: [f64; 4],
+    pub dut: [f64; 4],
+}
+
+/// The regions of the interposer for a panel file ([`place`]).
+pub fn regions(panel_xml: &Path, options: &Options) -> Result<Regions> {
+    let built = build(panel_xml, options)?;
+    let panel = &built.panel;
+    let board = panel
+        .envelope
+        .unwrap_or([0.0, 0.0, panel.width, panel.height]);
+    let dut = match (&built.lay, &built.placement) {
+        (Some(lay), _) => lay.rect(),
+        (None, Some(_)) => built.boards[0],
+        (None, None) => [0.0, 0.0, panel.width, panel.height],
+    };
+    Ok(Regions { board, dut })
+}
+
+/// What the build found that whoever runs it should know.
+fn report(built: &Built) {
     let Built {
         panel,
-        lands,
         plan,
         placement,
+        lay,
         fixture,
         ..
-    } = build(panel_xml, mode, footprints, bed, layers, cell_use)?;
-    if let Some(fixture) = &fixture {
+    } = built;
+    if let Some(fixture) = fixture {
         for issue in &fixture.issues {
             eprintln!("\x1b[1;31mWARNING:\x1b[0m {issue}");
         }
@@ -105,8 +200,18 @@ pub fn generate(
             panel.envelope.map_or(panel.width, |e| e[2]),
         );
     }
-    let straps = bed.id_straps(&lands, interposer_id)?;
-    if let Some(plan) = &plan
+    if let (Some(lay), Some([x0, y0, x1, y1])) = (lay, panel.envelope) {
+        eprintln!(
+            "note: panel laid over the bed's zone turned {}° at ({:.1}, {:.1}); the interposer \
+             is {:.1} × {:.1} mm, and what overhangs the bed needs a support of its own",
+            u32::from(lay.quarter_turns) * 90,
+            lay.offset[0],
+            lay.offset[1],
+            x1 - x0,
+            y1 - y0,
+        );
+    }
+    if let Some(plan) = plan
         && let Some(own) = plan.cells.first()
         && own.len() > 1
     {
@@ -117,7 +222,29 @@ pub fn generate(
             plan.boards_total
         );
     }
-    if let Some(plan) = &plan
+    if let Some(mux) = plan.as_ref().and_then(|plan| plan.mux.as_ref()) {
+        let boards = mux.buses.iter().map(|bus| bus.boards.len()).sum::<usize>();
+        if mux.buses.iter().any(|bus| bus.cell.is_none()) {
+            eprintln!(
+                "note: {boards} boards on {} probe buses, a reset line each, fed from {} cells; \
+                 each bus's probe nets reach no land and want a connector: {}",
+                mux.buses.len(),
+                mux.supplies.len(),
+                mux.buses
+                    .iter()
+                    .flat_map(|bus| bus.probed.iter().map(String::as_str))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        } else {
+            eprintln!(
+                "note: {boards} boards share {} cells as buses, picked by {} reset lines",
+                mux.buses.len(),
+                mux.resets.len()
+            );
+        }
+    }
+    if let Some(plan) = plan
         && !plan.dropped.is_empty()
     {
         let names: Vec<String> = plan
@@ -134,30 +261,18 @@ pub fn generate(
             names.join(", ")
         );
     }
-    Ok((
-        emit::board(&panel, &lands, bed, plan.as_ref(), &straps, layers),
-        emit::project(bed, plan.as_ref(), layers),
-        emit::rules(bed, layers),
-    ))
 }
 
 /// Compute the fixture map for a panel file: which boards one insertion
 /// tests and which mate land carries which contact, as JSON.
-pub fn fixture_map(
-    panel_xml: &Path,
-    mode: Mode,
-    footprints: Footprints,
-    layers: Layers,
-    bed: Bed,
-    cell_use: CellUse,
-) -> Result<String> {
+pub fn fixture_map(panel_xml: &Path, options: &Options) -> Result<String> {
     let Built {
         panel,
         lands,
         plan,
         placement,
         ..
-    } = build(panel_xml, mode, footprints, bed, layers, cell_use)?;
+    } = build(panel_xml, options)?;
     let plan = plan.context("panel has no ICT contacts to plan")?;
     Ok(plan::to_json(&plan, &panel, &lands, placement.as_ref()))
 }
@@ -175,24 +290,22 @@ pub struct FixtureFiles {
 
 /// Generate the bench fixture's upper shroud, lower-shroud relief map and
 /// BOM for a panel file.
-pub fn fixture(
-    panel_xml: &Path,
-    mode: Mode,
-    footprints: Footprints,
-    layers: Layers,
-    bed: Bed,
-    cell_use: CellUse,
-) -> Result<FixtureFiles> {
+pub fn fixture(panel_xml: &Path, options: &Options) -> Result<FixtureFiles> {
     let Built {
         panel,
         plan,
         boards,
         fixture,
         ..
-    } = build(panel_xml, mode, footprints, bed, layers, cell_use)?;
+    } = build(panel_xml, options)?;
     let plan = plan.context("panel has no ICT contacts to plan")?;
-    let fixture =
-        fixture.with_context(|| format!("the {bed:?} bed has no stack dowels for a shroud"))?;
+    let bed = options.bed;
+    let fixture = fixture.with_context(|| {
+        format!(
+            "no fixture parts: the {bed:?} bed has no stack dowels, or the panel is not its zone's \
+             sheet"
+        )
+    })?;
     let shroud = shroud::scad(&shroud::Shroud {
         panel: &panel,
         bed,
@@ -239,6 +352,8 @@ struct Built {
     /// Board bounding boxes in the sheet frame.
     boards: Vec<[f64; 4]>,
     placement: Option<single::Placement>,
+    /// How a panel that is not the bed's zone lies over it.
+    lay: Option<sheet::Lay>,
     fixture: Option<Fixture>,
 }
 
@@ -260,40 +375,83 @@ fn dut_thickness(ipc: &ipc2581::Ipc2581) -> f64 {
         .unwrap_or(1.6)
 }
 
-fn build(
-    panel_xml: &Path,
-    mode: Mode,
-    footprints: Footprints,
-    bed: Bed,
-    layers: Layers,
-    cell_use: CellUse,
-) -> Result<Built> {
+fn build(panel_xml: &Path, options: &Options) -> Result<Built> {
+    let Options {
+        mode,
+        footprints,
+        layers,
+        bed,
+        cell_use,
+        front_strip,
+        share,
+        supply_from_logic,
+        ..
+    } = *options;
     let content = std::fs::read_to_string(panel_xml)
         .with_context(|| format!("read panel {}", panel_xml.display()))?;
     let ipc = ipc2581::Ipc2581::parse(&content).context("parse IPC-2581 panel")?;
     let design = import_design(&ipc, Resolution::default()).context("import IPC-2581 panel")?;
-    let (mut panel, contacts, boards, placement, tooling, parts) = match mode {
+    let (mut panel, contacts, boards, placement, lay, tooling, parts) = match mode {
         Mode::Panel => {
             let raw = panel::extract(&design)?;
-            let tooling = raw.holes.clone();
-            let panel = bed.fit(raw);
-            let contacts = contacts::extract_contacts(&ipc, &design, panel.height, footprints)?;
-            let boards = contacts::board_outlines(&ipc, &design, panel.height)?;
-            let (step, transforms) = contacts::board_instances(&ipc, &design)?;
-            let height = panel.height;
-            let mut parts = Vec::new();
-            for (board, transform) in transforms.into_iter().enumerate() {
-                let place = move |p: [f64; 2]| contacts::to_sheet(&transform, height, p);
-                parts.extend(parts::probed_parts(
-                    &design,
-                    ipc.resolve(step.name),
-                    ipc2581::types::Side::Bottom,
-                    &[(board as u32, &place)],
-                )?);
+            let height = raw.height;
+            let mut contacts = contacts::extract_contacts(&ipc, &design, height, footprints)?;
+            let mut boards = contacts::board_outlines(&ipc, &design, height)?;
+            if sheet::needed(&raw, bed) {
+                // Another sheet than the bed's zone: laid over it.
+                let lay = sheet::lay(&raw, &contacts, bed)?;
+                for contact in &mut contacts {
+                    contact.xy = lay.apply(contact.xy);
+                }
+                for board in &mut boards {
+                    *board = lay.apply_box(*board);
+                }
+                let tooling: Vec<([f64; 2], f64)> = raw
+                    .holes
+                    .iter()
+                    .map(|&(at, dia)| (lay.apply(at), dia))
+                    .collect();
+                let (step, transforms) = contacts::board_instances(&ipc, &design)?;
+                let mut parts = Vec::new();
+                for (board, transform) in transforms.into_iter().enumerate() {
+                    let place =
+                        move |p: [f64; 2]| lay.apply(contacts::to_sheet(&transform, height, p));
+                    parts.extend(parts::probed_parts(
+                        &design,
+                        ipc.resolve(step.name),
+                        ipc2581::types::Side::Bottom,
+                        &[(board as u32, &place)],
+                    )?);
+                }
+                let panel = sheet::fit(raw, &lay, bed, front_strip);
+                (panel, contacts, boards, None, Some(lay), tooling, parts)
+            } else {
+                if front_strip > 0.0 {
+                    bail!(
+                        "a front strip is for a panel laid over the bed's zone; this panel is \
+                         the zone's own sheet"
+                    );
+                }
+                let tooling = raw.holes.clone();
+                let panel = bed.fit(raw);
+                let (step, transforms) = contacts::board_instances(&ipc, &design)?;
+                let mut parts = Vec::new();
+                for (board, transform) in transforms.into_iter().enumerate() {
+                    let place = move |p: [f64; 2]| contacts::to_sheet(&transform, height, p);
+                    parts.extend(parts::probed_parts(
+                        &design,
+                        ipc.resolve(step.name),
+                        ipc2581::types::Side::Bottom,
+                        &[(board as u32, &place)],
+                    )?);
+                }
+                (panel, contacts, boards, None, None, tooling, parts)
             }
-            (panel, contacts, boards, None, tooling, parts)
         }
         Mode::SingleBoard => {
+            if front_strip > 0.0 {
+                bail!("a front strip is for a panel laid over the bed's zone, not a single board");
+            }
             let placed = single::place(&ipc, &design, bed, footprints)?;
             let placement = placed.placement;
             let place = move |p: [f64; 2]| placement.apply(p);
@@ -309,13 +467,22 @@ fn build(
                 placed.contacts,
                 vec![placed.board],
                 Some(placed.placement),
+                None,
                 Vec::new(),
                 parts,
             )
         }
     };
+    let mut contacts = contacts;
+    if supply_from_logic {
+        for contact in &mut contacts {
+            if contact.role == pattern::Role::Vtarget {
+                contact.role = pattern::Role::Vusb;
+            }
+        }
+    }
     let lands = bed.lands(panel.width, panel.height)?;
-    let plan = if contacts.is_empty() {
+    let mut plan = if contacts.is_empty() {
         None
     } else {
         Some(plan::plan(
@@ -325,8 +492,12 @@ fn build(
             panel.envelope,
             bed,
             cell_use,
+            share,
         )?)
     };
+    if let (true, Some(plan)) = (options.project, &mut plan) {
+        zen::rename(plan);
+    }
     let fixture = match (&plan, bed.alignment().is_empty()) {
         (Some(plan), false) => {
             let dut = dut_thickness(&ipc);
@@ -381,6 +552,7 @@ fn build(
         plan,
         boards,
         placement,
+        lay,
         fixture,
     })
 }

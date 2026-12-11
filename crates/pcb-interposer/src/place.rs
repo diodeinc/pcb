@@ -1,0 +1,392 @@
+//! Places for parts added to an interposer's Zener project by hand.
+//!
+//! A layout sync puts a part that is new to the source beside the board,
+//! not on it. [`place`] moves every such part onto the top face: to the
+//! free spot nearest the pads it connects to, turned whichever quarter
+//! turn leaves it the least to route. It works through the parts largest
+//! first, so a connector takes its place before the resistors that hang
+//! off it, and each part placed is something the next can sit beside.
+//!
+//! A part keeps clear of every footprint and track already there, of the
+//! board's edge, and, when it has through holes, of the bottom face's
+//! lands too. Under the DUT there is only the spring pins' working height,
+//! so only small surface-mount parts go there; anything over
+//! [`UNDER_DUT_MM`] in either direction, or with a through hole, stays
+//! outside the DUT's shadow, and fails with advice when the board has no
+//! room there. On a board with a strip beside the DUT every part goes to
+//! the strip: the face under the DUT then stays flat for the fixture's
+//! upper shroud.
+//!
+//! This is a first guess. Parts other than the spring pins are somebody's
+//! own, and so is where they go: a part with any pad on the board is one
+//! somebody placed, and stays, a connector hung over the edge included.
+//! Routing moves no footprint either; [`poses`] and [`moved`] hold it to
+//! that.
+//!
+//! [`unroute`] takes the routing off a board that is to be routed again:
+//! every track and via that is not locked, which leaves the generator's
+//! own straps and loops.
+
+use std::path::Path;
+
+use anyhow::{Context, Result};
+
+use crate::Regions;
+
+/// The largest footprint, along either axis, that may sit under the DUT:
+/// about a 1210 chip, well under 2 mm tall.
+pub const UNDER_DUT_MM: f64 = 4.0;
+
+/// What a placed part keeps to its neighbours and to the board's edge.
+const GAP_MM: f64 = 0.5;
+const EDGE_MM: f64 = 1.0;
+
+const PLACE_SCRIPT: &str = r#"
+import sys
+
+import pcbnew
+
+board_path, report_path = sys.argv[1:3]
+BX0, BY0, BX1, BY1, DX0, DY0, DX1, DY1, UNDER, GAP, EDGE = [float(v) for v in sys.argv[3:14]]
+STEP = 0.5
+board = pcbnew.LoadBoard(board_path)
+mm = pcbnew.ToMM
+
+
+def rect_of(fp):
+    """The footprint's pads and courtyards, as (x0, y0, x1, y1) in mm."""
+    boxes = [pad.GetBoundingBox() for pad in fp.Pads()]
+    boxes += [
+        item.GetBoundingBox()
+        for item in fp.GraphicalItems()
+        if item.GetLayer() in (pcbnew.F_CrtYd, pcbnew.B_CrtYd)
+    ]
+    if not boxes:
+        boxes = [fp.GetBoundingBox()]
+    return (
+        mm(min(b.GetLeft() for b in boxes)),
+        mm(min(b.GetTop() for b in boxes)),
+        mm(max(b.GetRight() for b in boxes)),
+        mm(max(b.GetBottom() for b in boxes)),
+    )
+
+
+def through(fp):
+    return any(pad.HasHole() for pad in fp.Pads())
+
+
+def overlaps(a, b, gap):
+    return a[0] < b[2] + gap and b[0] < a[2] + gap and a[1] < b[3] + gap and b[1] < a[3] + gap
+
+
+def inside(fp):
+    """Whether any of the part is on the board: one somebody placed. A
+    connector may hang over the edge, its own origin past it."""
+    points = [pad.GetPosition() for pad in fp.Pads()] or [fp.GetPosition()]
+    return any(BX0 <= mm(p.x) <= BX1 and BY0 <= mm(p.y) <= BY1 for p in points)
+
+
+def generated(fp):
+    """A spring pin, hole or fiducial of the generator's own."""
+    path = fp.GetFieldText("Path") if fp.HasField("Path") else ""
+    return path.endswith((".J", ".H", ".FID", ".TP")) and "." not in path[: path.rindex(".")]
+
+
+placed = [fp for fp in board.GetFootprints() if inside(fp)]
+loose = [fp for fp in board.GetFootprints() if not inside(fp)]
+
+# What a part must keep off, by the face it is on: (rect, on top, on bottom).
+obstacles = []
+for fp in placed:
+    both = through(fp)
+    top = fp.GetLayer() == pcbnew.F_Cu
+    obstacles.append((rect_of(fp), top or both, (not top) or both))
+for track in board.GetTracks():
+    b = track.GetBoundingBox()
+    rect = (mm(b.GetLeft()), mm(b.GetTop()), mm(b.GetRight()), mm(b.GetBottom()))
+    via = track.GetClass() == "PCB_VIA"
+    obstacles.append((rect, via or track.GetLayer() == pcbnew.F_Cu, via or track.GetLayer() == pcbnew.B_Cu))
+
+# Where each net already has pads.
+anchors = {}
+for fp in placed:
+    for pad in fp.Pads():
+        net = pad.GetNetname()
+        if net and net != "GND":
+            at = pad.GetPosition()
+            anchors.setdefault(net, []).append((mm(at.x), mm(at.y)))
+
+
+def pads_of(fp):
+    out = []
+    for pad in fp.Pads():
+        net = pad.GetNetname()
+        if net and net != "GND":
+            at = pad.GetPosition()
+            out.append((net, mm(at.x), mm(at.y)))
+    return out
+
+
+def airwire(fp):
+    """How far each of the part's pads is from the nearest pad of its net."""
+    total = 0.0
+    for net, x, y in pads_of(fp):
+        near = [((x - ax) ** 2 + (y - ay) ** 2) ** 0.5 for ax, ay in anchors.get(net, [])]
+        total += min(near) if near else 0.0
+    return total
+
+
+def area(fp):
+    r = rect_of(fp)
+    return (r[2] - r[0]) * (r[3] - r[1])
+
+
+lines = []
+failed = []
+for fp in sorted(loose, key=lambda fp: (-area(fp), fp.GetReference())):
+    if fp.GetLayer() != pcbnew.F_Cu:
+        fp.Flip(fp.GetPosition(), pcbnew.FLIP_DIRECTION_LEFT_RIGHT)
+    both = through(fp)
+    # Its target: the middle of the pads it connects to, or the middle of
+    # the board's front edge.
+    near = [p for net, _, _ in pads_of(fp) for p in anchors.get(net, [])]
+    if near:
+        target = (sum(p[0] for p in near) / len(near), sum(p[1] for p in near) / len(near))
+    else:
+        target = ((BX0 + BX1) / 2, BY0)
+    best = None
+    for turn in range(4):
+        fp.SetOrientationDegrees(90.0 * turn)
+        r = rect_of(fp)
+        at = fp.GetPosition()
+        # The rect, about the footprint's own position.
+        rel = (r[0] - mm(at.x), r[1] - mm(at.y), r[2] - mm(at.x), r[3] - mm(at.y))
+        big = both or max(r[2] - r[0], r[3] - r[1]) > UNDER
+        spot = None
+        nx = int((BX1 - BX0) / STEP)
+        ny = int((BY1 - BY0) / STEP)
+        for i in range(nx + 1):
+            x = BX0 + i * STEP
+            for j in range(ny + 1):
+                y = BY0 + j * STEP
+                d = (x - target[0]) ** 2 + (y - target[1]) ** 2
+                if spot is not None and d >= spot[0]:
+                    continue
+                cand = (x + rel[0], y + rel[1], x + rel[2], y + rel[3])
+                if cand[0] < BX0 + EDGE or cand[1] < BY0 + EDGE or cand[2] > BX1 - EDGE or cand[3] > BY1 - EDGE:
+                    continue
+                if big and overlaps(cand, (DX0, DY0, DX1, DY1), 0.0):
+                    continue
+                if any(overlaps(cand, rect, GAP) for rect, top, bottom in obstacles if top or (both and bottom)):
+                    continue
+                spot = (d, x, y)
+        if spot is None:
+            continue
+        fp.SetPosition(pcbnew.VECTOR2I(pcbnew.FromMM(spot[1]), pcbnew.FromMM(spot[2])))
+        cost = (round(airwire(fp), 3), turn)
+        if best is None or cost < best[0]:
+            best = (cost, turn, spot[1], spot[2])
+    if best is None:
+        failed.append(fp.GetReference())
+        continue
+    _, turn, x, y = best
+    fp.SetOrientationDegrees(90.0 * turn)
+    fp.SetPosition(pcbnew.VECTOR2I(pcbnew.FromMM(x), pcbnew.FromMM(y)))
+    obstacles.append((rect_of(fp), True, both))
+    for net, px, py in pads_of(fp):
+        anchors.setdefault(net, []).append((px, py))
+    lines.append("%s at (%.1f, %.1f), turned %d°" % (fp.GetReference(), x, y, 90 * turn))
+
+# With board beside the DUT, a part on the top face under the DUT is
+# under the fixture's upper shroud, which has holes for spring pins only.
+under = []
+if UNDER == 0:
+    for fp in board.GetFootprints():
+        if fp.GetLayer() == pcbnew.F_Cu and not generated(fp) and overlaps(rect_of(fp), (DX0, DY0, DX1, DY1), 0.0):
+            under.append(fp.GetReference())
+
+if lines:
+    pcbnew.SaveBoard(board_path, board)
+with open(report_path, "w") as report:
+    report.write(
+        "\n".join(
+            ["placed " + line for line in lines]
+            + ["failed " + ref for ref in failed]
+            + ["under " + ref for ref in sorted(under)]
+        )
+    )
+"#;
+
+const UNROUTE_SCRIPT: &str = r#"
+import sys
+
+import pcbnew
+
+board_path, report_path = sys.argv[1:3]
+board = pcbnew.LoadBoard(board_path)
+loose = [track for track in board.GetTracks() if not track.IsLocked()]
+for track in loose:
+    board.Remove(track)
+if loose:
+    pcbnew.SaveBoard(board_path, board)
+with open(report_path, "w") as report:
+    report.write(str(len(loose)))
+"#;
+
+/// What [`place`] did and found.
+#[derive(Debug, Default)]
+pub struct Placed {
+    /// The parts it moved onto the board, one line each.
+    pub placed: Vec<String>,
+    /// Parts on the top face under the DUT of a board with a strip beside
+    /// it, where the fixture's upper shroud lies: somebody's to move.
+    pub under: Vec<String>,
+}
+
+/// Move the parts that sit wholly off the board at `board_path` onto it,
+/// as a first guess; a part with a pad on the board is one somebody
+/// placed, and stays. With `check`, look for parts under the DUT even
+/// when there is nothing to place.
+pub fn place(board_path: &Path, regions: Regions, check: bool) -> Result<Placed> {
+    let text = std::fs::read_to_string(board_path)
+        .with_context(|| format!("read {}", board_path.display()))?;
+    if !check && !any_off_board(&text, regions.board) {
+        return Ok(Placed::default());
+    }
+    let report = tempfile::NamedTempFile::new().context("create placement report file")?;
+    // With board beside the DUT, nothing goes under it.
+    let under = if regions.board == regions.dut {
+        UNDER_DUT_MM
+    } else {
+        0.0
+    };
+    let numbers = regions
+        .board
+        .into_iter()
+        .chain(regions.dut)
+        .chain([under, GAP_MM, EDGE_MM]);
+    pcb_kicad::PythonScriptBuilder::new(PLACE_SCRIPT)
+        .arg(board_path.to_string_lossy())
+        .arg(report.path().to_string_lossy())
+        .args(numbers.map(|v| v.to_string()))
+        .run()
+        .context("place new parts")?;
+    let report = std::fs::read_to_string(report.path()).context("read placement report")?;
+    let failed: Vec<&str> = report
+        .lines()
+        .filter_map(|line| line.strip_prefix("failed "))
+        .collect();
+    if !failed.is_empty() {
+        anyhow::bail!(
+            "no room on the interposer for {}: a part over {under} mm or with through holes has \
+             to sit outside the DUT's shadow; place it by hand, or on a panel larger than the \
+             bed's zone make room with a wider --front-strip",
+            failed.join(", ")
+        );
+    }
+    let lines = |prefix: &str| -> Vec<String> {
+        report
+            .lines()
+            .filter_map(|line| line.strip_prefix(prefix))
+            .map(str::to_string)
+            .collect()
+    };
+    Ok(Placed {
+        placed: lines("placed "),
+        under: lines("under "),
+    })
+}
+
+/// Where every footprint of the board `text` is: its `(at …)`, by its
+/// path in the project, or its uuid without one. Routing must leave
+/// these as they were ([`moved`]).
+pub fn poses(text: &str) -> std::collections::BTreeMap<String, String> {
+    text.split("\n\t(footprint ")
+        .skip(1)
+        .filter_map(|footprint| {
+            let field = |open: &str| {
+                let (_, rest) = footprint.split_once(open)?;
+                Some(rest[..rest.find(['"', ')'])?].to_string())
+            };
+            let layer = field("\n\t\t(layer \"")?;
+            let at = field("\n\t\t(at ")?;
+            let name = field("(property \"Path\" \"")
+                .filter(|path| !path.is_empty())
+                .or_else(|| field("\n\t\t(uuid \""))?;
+            Some((name, format!("{at} on {layer}")))
+        })
+        .collect()
+}
+
+/// The footprints that are not where `before` has them, or are gone.
+pub fn moved(before: &std::collections::BTreeMap<String, String>, text: &str) -> Vec<String> {
+    let after = poses(text);
+    before
+        .iter()
+        .filter(|(name, pose)| after.get(*name) != Some(pose))
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+/// Whether a footprint of the board `text` sits outside `board`: the
+/// only case that needs KiCad to place it.
+fn any_off_board(text: &str, [x0, y0, x1, y1]: [f64; 4]) -> bool {
+    text.split("\n\t(footprint ").skip(1).any(|footprint| {
+        let at = footprint
+            .split_once("\n\t\t(at ")
+            .and_then(|(_, rest)| rest.split_once(')'))
+            .map(|(at, _)| at.split(' ').filter_map(|v| v.parse::<f64>().ok()));
+        let Some(mut at) = at else {
+            return false;
+        };
+        match (at.next(), at.next()) {
+            (Some(x), Some(y)) => !(x0..=x1).contains(&x) || !(y0..=y1).contains(&y),
+            _ => false,
+        }
+    })
+}
+
+/// Remove every track and via of the board at `board_path` that is not
+/// locked. Returns how many went.
+pub fn unroute(board_path: &Path) -> Result<usize> {
+    let report = tempfile::NamedTempFile::new().context("create unroute report file")?;
+    pcb_kicad::PythonScriptBuilder::new(UNROUTE_SCRIPT)
+        .arg(board_path.to_string_lossy())
+        .arg(report.path().to_string_lossy())
+        .run()
+        .context("remove the board's routing")?;
+    let count = std::fs::read_to_string(report.path()).context("read unroute report")?;
+    count.trim().parse().context("parse unroute report")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_a_footprint_beside_the_board() {
+        let board = |x: f64| {
+            format!(
+                "(kicad_pcb\n\t(footprint \"a:b\"\n\t\t(layer \"F.Cu\")\n\t\t(uuid \"u\")\n\t\t(at {x} 3 90)\n\t)\n)"
+            )
+        };
+        let rect = [-5.0, 0.0, 105.0, 74.0];
+        assert!(!any_off_board(&board(-4.5), rect));
+        assert!(any_off_board(&board(120.0), rect));
+    }
+
+    #[test]
+    fn a_moved_footprint_is_found() {
+        let board = |x: f64, layer: &str| {
+            format!(
+                "(kicad_pcb\n\t(footprint \"a:b\"\n\t\t(layer \"{layer}\")\n\t\t(uuid \"u\")\n\t\t(at {x} 3 90)\n\t\t(property \"Path\" \"J1.J\"\n\t\t\t(at 0 0 0)\n\t\t)\n\t)\n)"
+            )
+        };
+        let before = poses(&board(4.0, "F.Cu"));
+        assert_eq!(before["J1.J"], "4 3 90 on F.Cu");
+        assert!(moved(&before, &board(4.0, "F.Cu")).is_empty());
+        assert_eq!(moved(&before, &board(4.5, "F.Cu")), ["J1.J"]);
+        assert_eq!(moved(&before, &board(4.0, "B.Cu")), ["J1.J"]);
+        assert_eq!(moved(&before, "(kicad_pcb)"), ["J1.J"]);
+    }
+}

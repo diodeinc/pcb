@@ -47,6 +47,9 @@ pub struct Panel {
     /// pogo must sit and the DUT plate covers, when the bed constrains it
     /// ([`crate::bed::Bed::fit`]).
     pub envelope: Option<[f64; 4]>,
+    /// The part of the envelope the DUT plate covers, when a strip of it
+    /// is left open for parts ([`crate::sheet::fit`]).
+    pub shrouded: Option<[f64; 4]>,
 }
 
 /// One outline primitive. Arcs carry a KiCad-style mid point.
@@ -229,5 +232,6 @@ pub fn extract(design: &Design) -> Result<Panel> {
         fids_bottom,
         mouse_bites,
         envelope: None,
+        shrouded: None,
     })
 }

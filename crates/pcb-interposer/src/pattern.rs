@@ -67,8 +67,8 @@ impl Role {
         }
     }
 
-    #[cfg(test)]
-    fn is_power(self) -> bool {
+    /// Whether a land or test point of this role is a supply.
+    pub(crate) fn is_power(self) -> bool {
         matches!(self, Role::Vusb | Role::Vtarget)
     }
 }
