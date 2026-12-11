@@ -8,6 +8,8 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+## [0.4.112] - 2026-12-11
+
 ### Added
 
 - `pcb ipc2581 odb` exports the vias filled, plugged or capped, with their IPC-4761 type, backdrills, vias in pads, and the impedance targets of controlled-impedance traces.
@@ -2784,7 +2786,8 @@ Tvs(package="DO-214AA", direction="Unidirectional", reverse_standoff_voltage="24
 - Error on invalid type passed to `io()`
 - Format the auto-generated component .zen files
 
-[Unreleased]: https://github.com/diodeinc/pcb/compare/v0.4.111...HEAD
+[Unreleased]: https://github.com/diodeinc/pcb/compare/v0.4.112...HEAD
+[0.4.112]: https://github.com/diodeinc/pcb/compare/v0.4.111...v0.4.112
 [0.4.111]: https://github.com/diodeinc/pcb/compare/v0.4.110...v0.4.111
 [0.4.110]: https://github.com/diodeinc/pcb/compare/v0.4.109...v0.4.110
 [0.4.109]: https://github.com/diodeinc/pcb/compare/v0.4.108...v0.4.109
