@@ -48,6 +48,8 @@ import pcbnew
 
 board_path, report_path = sys.argv[1:3]
 BX0, BY0, BX1, BY1, DX0, DY0, DX1, DY1, UNDER, GAP, EDGE = [float(v) for v in sys.argv[3:14]]
+# The generator's own footprints, by name.
+OWN = ("806-22-001-30-0xx191", "Alignment_", "ToolingHole_", "Mate_Pad_", "Fiducial_")
 STEP = 0.5
 board = pcbnew.LoadBoard(board_path)
 mm = pcbnew.ToMM
@@ -87,9 +89,16 @@ def inside(fp):
 
 
 def generated(fp):
-    """A spring pin, hole or fiducial of the generator's own."""
+    """A spring pin, hole, land or fiducial of the generator's own: its
+    path and its footprint both. A connector somebody added as `J1.J` is
+    not one."""
     path = fp.GetFieldText("Path") if fp.HasField("Path") else ""
-    return path.endswith((".J", ".H", ".FID", ".TP")) and "." not in path[: path.rindex(".")]
+    name = str(fp.GetFPID().GetLibItemName())
+    return (
+        path.endswith((".J", ".H", ".FID", ".TP"))
+        and "." not in path[: path.rindex(".")]
+        and name.startswith(OWN)
+    )
 
 
 placed = [fp for fp in board.GetFootprints() if inside(fp)]
