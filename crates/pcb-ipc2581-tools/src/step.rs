@@ -216,16 +216,25 @@ fn layers(
     });
     let foil = [0, 1].map(|i| copper[i].map_or(0.0, |_| foil[i]));
     // The core is the dielectrics and inner copper between the outer foils,
-    // as pcb-step builds a KiCad board's, else the stated thickness less the
-    // foils, whatever it was measured over.
+    // as pcb-step builds a KiCad board's, when the stackup gives each layer
+    // its thickness and puts a dielectric between every two foils; else the
+    // stated thickness less the foils, whatever it was measured over.
     let conductor = |layer: &StackupLayerInfo| layer.layer_type == StackupLayerType::Conductor;
-    let first = stackup.layers.iter().position(conductor);
-    let last = stackup.layers.iter().rposition(conductor);
-    let inner = match (first, last) {
-        (Some(first), Some(last)) if first < last => (stackup.layers[first + 1..last].iter())
-            .map(|layer| layer.thickness_mm)
-            .sum::<Option<f64>>()
-            .filter(|core| *core > 0.0),
+    let inner = match (
+        stackup.layers.iter().position(conductor),
+        stackup.layers.iter().rposition(conductor),
+    ) {
+        (Some(first), Some(last)) if first < last => {
+            let between = &stackup.layers[first + 1..last];
+            let separated = between.split(conductor).all(|gap| {
+                gap.iter().any(|layer| {
+                    layer.layer_type.is_dielectric() && layer.thickness_mm.is_some_and(|t| t > 0.0)
+                })
+            });
+            (between.iter().map(|layer| layer.thickness_mm))
+                .sum::<Option<f64>>()
+                .filter(|_| separated)
+        }
         _ => None,
     };
     let core = match inner {
@@ -591,42 +600,37 @@ mod tests {
                 r#"<StackupLayer layerOrGroupRef="{name}" thickness="{thickness}" sequence="{sequence}"/>"#
             )
         };
-        let stackup = [
-            ("MASK", 0.02),
-            ("TOP", 0.035),
-            ("D1", 0.5),
-            ("IN1", 0.02),
-            ("D2", 0.5),
-            ("BOTTOM", 0.035),
-        ]
-        .iter()
-        .enumerate()
-        .map(|(i, (name, thickness))| layer(name, *thickness, i as u32))
-        .collect::<String>();
-        let xml = file()
-            .0
-            .replace(
-                r#"<Stackup name="s" overallThickness="1.2" whereMeasured="MASK"/>"#,
-                &format!(
-                    r#"<Stackup name="s" overallThickness="1.2" whereMeasured="MASK"><StackupGroup name="g" thickness="1.2">{stackup}</StackupGroup></Stackup>"#
-                ),
-            )
-            .replace(
-                r#"<Layer name="IN1""#,
-                r#"<Layer name="D1" layerFunction="DIELCORE" side="INTERNAL" polarity="POSITIVE"/>
+        let core = |rows: &[(&str, f64)]| {
+            let stackup = (rows.iter().enumerate())
+                .map(|(i, (name, thickness))| layer(name, *thickness, i as u32))
+                .collect::<String>();
+            let xml = file()
+                .0
+                .replace(
+                    r#"<Stackup name="s" overallThickness="1.2" whereMeasured="MASK"/>"#,
+                    &format!(
+                        r#"<Stackup name="s" overallThickness="1.2" whereMeasured="MASK"><StackupGroup name="g" thickness="1.2">{stackup}</StackupGroup></Stackup>"#
+                    ),
+                )
+                .replace(
+                    r#"<Layer name="IN1""#,
+                    r#"<Layer name="D1" layerFunction="DIELCORE" side="INTERNAL" polarity="POSITIVE"/>
       <Layer name="D2" layerFunction="DIELCORE" side="INTERNAL" polarity="POSITIVE"/>
       <Layer name="IN1""#,
-            );
-        let IpcScene { scene, .. } = built(&xml);
-        let [body] = solids(&scene, LayerKind::Body)[..] else {
-            panic!("one body solid");
+                );
+            let IpcScene { scene, .. } = built(&xml);
+            let [body] = solids(&scene, LayerKind::Body)[..] else {
+                panic!("one body solid");
+            };
+            ((body.z1 - body.z0) * 1e6).round() / 1e6
         };
+        let (top, bottom, inner) = (("TOP", 0.035), ("BOTTOM", 0.035), ("IN1", 0.02));
         // Not the 1.2 mm over the mask less the foils, 1.13 mm.
-        assert!(
-            (body.z1 - body.z0 - 1.02).abs() < 1e-9,
-            "{}",
-            body.z1 - body.z0
-        );
+        let full = [("MASK", 0.02), top, ("D1", 0.5), inner, ("D2", 0.5), bottom];
+        assert_eq!(core(&full), 1.02);
+        // A stackup with no dielectric between two foils says too little:
+        // the stated thickness is the better guess.
+        assert_eq!(core(&[top, ("D1", 0.5), inner, bottom]), 1.13);
     }
 
     #[test]
