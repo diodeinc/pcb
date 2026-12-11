@@ -223,6 +223,13 @@ fn lower_ipc_doc_to_artwork(
     retain_gerber_features(doc, spec.role);
     pcb_ir::dialects::ipc::process::normalize_for_positive_artwork(doc, resolution)
         .with_context(|| format!("failed to normalize IPC-2581 layer '{layer_name}'"))?;
+    // Normalization keeps the cutouts of a layer that holds nothing else as
+    // its image; on copper they remove material and never add any.
+    if spec.role == GerberLayerRole::Copper {
+        pcb_ir::dialects::ipc::process::retain_features(doc, |feature| {
+            feature.bucket != FeatureBucket::Cutout
+        });
+    }
     if let Err(error) = pcb_ir::dialects::ipc::validate_artwork_ready(doc) {
         bail!("IPC-2581 layer '{layer_name}' is not artwork-ready: {error}");
     }

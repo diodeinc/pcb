@@ -26,7 +26,7 @@ use pcb_ir::dialects::ipc::{
     layer_role, side_for_layer as ir_side,
 };
 use pcb_ir::dialects::nc;
-use pcb_ir::geom::path::PathOp;
+use pcb_ir::geom::path::{ContourBuf, PathCmd, PathOp};
 use pcb_ir::geom::region::PreparedRegion;
 use pcb_ir::geom::{BBox, ContourSet, Point, Polarity, Resolution};
 
@@ -66,16 +66,25 @@ pub(super) fn step_connectivity(
     let mut pads = Vec::<PadEntry>::new();
     let mut pad_index = PointIndex::<()>::default();
     let mut trace_anchors = PointIndex::<()>::default();
+    // Clear features per copper layer, in paint order: each erases the pads
+    // painted before it.
+    let mut clears = vec![Vec::<(usize, BBox, FeatureOccurrence)>::new(); copper.len()];
     for (copper_idx, &sym) in copper.iter().enumerate() {
         let Some(layer_id) = layer_id_of(imported, sym) else {
             continue;
         };
         let row = copper_rows.get(&copper_idx).copied();
-        for occ in imported.step_feature_occurrences(step_id, layer_id)? {
+        for (order, occ) in imported
+            .step_feature_occurrences(step_id, layer_id)?
+            .into_iter()
+            .enumerate()
+        {
             let Some(feature) = imported.feature_definition(occ.id.feature) else {
                 continue;
             };
             if feature.polarity != Polarity::Dark {
+                let bbox = feature.bbox.transformed(occ.root_from_local);
+                clears[copper_idx].push((order, bbox, occ));
                 continue;
             }
             let net = feature.net.map(|s| imported.resolve(s).to_string());
@@ -95,6 +104,7 @@ pub(super) fn step_connectivity(
                 pads.push(PadEntry {
                     net,
                     occ,
+                    order,
                     at,
                     bbox,
                     reach,
@@ -125,21 +135,26 @@ pub(super) fn step_connectivity(
     let mut via_holes = PointIndex::<(i64, i64)>::default();
     let mut plated_hole_bboxes = Vec::<(Option<String>, (usize, usize), Point)>::new();
     let mut npth_drills = PointIndex::<f64>::default();
-    let mut npth_holes = HashMap::<usize, Vec<(Point, f64)>>::new();
+    // Non-plated drills and slots per copper row, as swept segments.
+    let mut npth_holes = HashMap::<usize, Vec<(Point, Point, f64)>>::new();
 
     for (object, specs) in nc_objects {
         if object.plating != nc::Plating::Plated {
-            if let nc::Geometry::Drill { at, diameter } = object.geometry {
-                let (from, to) =
-                    xnc_span_key(copper, &object.span).layer_numbers(copper.len().max(1));
-                for copper_idx in from.saturating_sub(1)..to.min(copper.len()) {
-                    if let Some(&row) = copper_rows.get(&copper_idx) {
-                        npth_drills.insert(None, row, at, diameter / 2.0);
-                        npth_holes
-                            .entry(row)
-                            .or_default()
-                            .push((at, diameter / 2.0));
+            let (start, end) = match object.geometry {
+                nc::Geometry::Drill { at, .. } => (at, at),
+                nc::Geometry::Slot { start, end, .. } => (start, end),
+            };
+            let radius = object.geometry.diameter() / 2.0;
+            let (from, to) = xnc_span_key(copper, &object.span).layer_numbers(copper.len().max(1));
+            for copper_idx in from.saturating_sub(1)..to.min(copper.len()) {
+                if let Some(&row) = copper_rows.get(&copper_idx) {
+                    if start == end {
+                        npth_drills.insert(None, row, start, radius);
                     }
+                    npth_holes
+                        .entry(row)
+                        .or_default()
+                        .push((start, end, radius));
                 }
             }
             continue;
@@ -257,16 +272,31 @@ pub(super) fn step_connectivity(
         let Some(&side) = copper_sides.get(pad.copper_idx) else {
             continue;
         };
-        let holes = row
-            .and_then(|r| npth_holes.get(&r))
-            .map_or(&[][..], Vec::as_slice);
-        let copper = imported.feature_region(pad.occ, resolution)?;
+        // Probe the copper left after later clears and non-plated holes.
+        let mut copper = imported.feature_region(pad.occ, resolution)?;
+        for &(_, _, occ) in clears[pad.copper_idx]
+            .iter()
+            .filter(|(order, bbox, _)| *order > pad.order && bbox.intersects(pad.bbox))
+        {
+            copper = copper.difference(&imported.feature_region(occ, resolution)?)?;
+        }
+        let holes: Vec<_> = (row.and_then(|r| npth_holes.get(&r)).into_iter().flatten())
+            .filter(|(a, e, r)| {
+                let swept = BBox::new(*a, *a).union(BBox::new(*e, *e)).expand(*r);
+                swept.intersects(pad.bbox)
+            })
+            .map(|&(a, e, r)| capsule(a, e, r))
+            .collect();
+        if !holes.is_empty() {
+            copper = copper.difference(&ContourSet::from_filled_contours(&holes, resolution)?)?;
+        }
         if copper.is_empty() {
             continue;
         }
-        let at = probe_point(&copper, pad.at, holes, |p| {
-            exposure(p, side) != Exposure::Covered
-        });
+        let Some(at) = probe_point(&copper, pad.at, |p| exposure(p, side) != Exposure::Covered)
+        else {
+            continue;
+        };
         raw_points.push((
             pad.net.clone(),
             NetPoint {
@@ -297,6 +327,8 @@ pub(super) fn step_connectivity(
 struct PadEntry {
     net: Option<String>,
     occ: FeatureOccurrence,
+    /// Paint order on its layer.
+    order: usize,
     at: Point,
     bbox: BBox,
     /// Distance from `at` to the pad's farthest copper.
@@ -727,30 +759,49 @@ fn bbox_contains(b: BBox, p: Point) -> bool {
         && p.y <= b.max.y + 1e-4
 }
 
-/// A test point on a pad's copper, clear of its edges and of non-plated
-/// holes: the anchor when it is clear and exposed, else the best of a few
-/// candidates, preferring exposed copper, then clearance, then the center.
-/// A custom pad's anchor can sit on its edge or in a recess.
+/// The region a round tool sweeps from `a` to `b`.
+fn capsule(a: Point, b: Point, r: f64) -> ContourBuf {
+    let d = b - a;
+    let len = d.length();
+    let (dx, dy) = if len > 0.0 {
+        (d.x / len, d.y / len)
+    } else {
+        (1.0, 0.0)
+    };
+    let n = Point::new(-dy * r, dx * r);
+    let f = Point::new(dx * r, dy * r);
+    ContourBuf::new(vec![
+        PathCmd::move_to(a - n),
+        PathCmd::line_to(b - n),
+        PathCmd::arc_to(b + f, b, false),
+        PathCmd::arc_to(b + n, b, false),
+        PathCmd::line_to(a + n),
+        PathCmd::arc_to(a - f, a, false),
+        PathCmd::arc_to(a - n, a, false),
+        PathCmd::close(),
+    ])
+}
+
+/// A test point on a pad's remaining copper, clear of its edges: the anchor
+/// when it is clear and exposed, else the best of a few candidates,
+/// preferring exposed copper, then clearance, then the center. A custom
+/// pad's anchor can sit on its edge or in a recess. `None` when no candidate
+/// is clear.
 fn probe_point(
     copper: &ContourSet,
     anchor: Point,
-    holes: &[(Point, f64)],
     exposed: impl Fn(Point) -> bool,
-) -> Point {
+) -> Option<Point> {
     let b = copper.bbox();
-    let holes: Vec<_> = (holes.iter())
-        .filter(|(c, r)| b.expand(*r).contains_point(*c))
-        .collect();
     let clearance = |p: Point| {
         if !copper.contains_point(p) {
             return 0.0;
         }
         let edge = copper.edges().map(|(a, e)| segment_distance(p, a, e));
-        let hole = holes.iter().map(|(c, r)| (p - *c).length() - r);
-        edge.chain(hole).fold(f64::INFINITY, f64::min).max(0.0)
+        edge.fold(f64::INFINITY, f64::min)
     };
     if clearance(anchor) > MATCH_TOL_MM && exposed(anchor) {
-        return anchor;
+        return Some(anchor);
     }
     let center = b.center();
     let lines = (1..8).flat_map(|k| {
@@ -775,7 +826,7 @@ fn probe_point(
         .map(|p| (key(p), p))
         .max_by(|(a, _), (b, _)| a.partial_cmp(b).unwrap())
         .filter(|((usable, ..), _)| *usable)
-        .map_or(anchor, |(_, p)| p)
+        .map(|(_, p)| p)
 }
 
 pub(super) fn segment_distance(p: Point, a: Point, b: Point) -> f64 {

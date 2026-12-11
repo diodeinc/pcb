@@ -1167,7 +1167,14 @@ pub(super) fn step_profiles(
                 profile_from_contours(&outers, &cutouts, false, resolution)
                     .with_context(|| format!("step `{}`", step.name))?
             } else if !step.repeats.is_empty() {
-                fallback_bbox_profile(imported, step, &bboxes)?
+                // A root panel without `<Profile>` still loses its routed material.
+                let stock =
+                    ContourSet::rectangle(fallback_bbox(imported, step, &bboxes)?, resolution);
+                let removal = fab_profile
+                    .filter(|_| idx == root_index)
+                    .map_or(&[][..], |fab| &fab.material_removal[..]);
+                profile_from_contours(&[stock.to_contours()], removal, true, resolution)
+                    .with_context(|| format!("step `{}`", step.name))?
             } else {
                 bail!("the board has no profile to bound its ODB++ step");
             }
@@ -1249,13 +1256,13 @@ fn clean_polygon(ring: Vec<[f64; 2]>) -> Polygon {
     poly
 }
 
-/// Synthesize a bounding-box profile for a panel step that declares no
-/// `<Profile>`, enclosing its placed child steps and its own layers.
-fn fallback_bbox_profile(
+/// The bounding box of a panel step that declares no `<Profile>`, enclosing
+/// its placed child steps and its own layers.
+fn fallback_bbox(
     imported: &Design,
     step: &PlannedStep<'_>,
     child_bboxes: &HashMap<Symbol, BBox>,
-) -> Result<Vec<(Polygon, bool)>> {
+) -> Result<BBox> {
     let mut bbox = imported.geometry.layout.steps[step.id as usize].bbox;
     for sl in imported.step_layers.iter().filter(|sl| sl.step == step.id) {
         bbox = bbox.union(imported.geometry.layers[sl.document_layer as usize].bbox);
@@ -1307,19 +1314,8 @@ fn fallback_bbox_profile(
     } else {
         0.0
     };
-    let (x0, y0, x1, y1) = (
-        bbox.min.x - pad,
-        bbox.min.y - pad,
-        bbox.max.x + pad,
-        bbox.max.y + pad,
-    );
-    Ok(vec![(
-        vec![
-            Point::new(x0, y0),
-            Point::new(x1, y0),
-            Point::new(x1, y1),
-            Point::new(x0, y1),
-        ],
-        false,
-    )])
+    Ok(BBox::new(
+        Point::new(bbox.min.x - pad, bbox.min.y - pad),
+        Point::new(bbox.max.x + pad, bbox.max.y + pad),
+    ))
 }
