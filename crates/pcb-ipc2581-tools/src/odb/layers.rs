@@ -1150,7 +1150,8 @@ pub(super) fn step_profiles(
             && let Some(fab) = fab_profile
             && !fab.array_outlines.is_empty()
         {
-            profile_from_contours(&fab.array_outlines, &fab.material_removal, true, resolution)?
+            profile_from_contours(&fab.array_outlines, &fab.material_removal, true, resolution)
+                .with_context(|| format!("step `{}`", step.name))?
         } else {
             let layout_step = &doc.layout.steps[step.id as usize];
             let mut outers = Vec::new();
@@ -1163,7 +1164,8 @@ pub(super) fn step_profiles(
                 }
             }
             if !outers.is_empty() {
-                profile_from_contours(&outers, &cutouts, false, resolution)?
+                profile_from_contours(&outers, &cutouts, false, resolution)
+                    .with_context(|| format!("step `{}`", step.name))?
             } else if !step.repeats.is_empty() {
                 fallback_bbox_profile(imported, step, &bboxes)?
             } else {
