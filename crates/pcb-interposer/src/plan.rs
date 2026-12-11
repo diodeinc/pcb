@@ -1154,6 +1154,10 @@ pub fn to_json(
         .collect();
     let doc = serde_json::json!({
         "panel": { "width": panel.width, "height": panel.height },
+        // The face of the boards the pogos touch. A panel probed on top
+        // lies face down, and every position here is as the bed sees it:
+        // the panel's own x, from its top, is `panel.width - x`.
+        "probed_face": if panel.face_down { "top" } else { "bottom" },
         "boards_total": plan.boards_total,
         "boards_tested": plan.tested,
         "cells": plan.cells,

@@ -50,6 +50,45 @@ pub struct Panel {
     /// The part of the envelope the DUT plate covers, when a strip of it
     /// is left open for parts ([`crate::sheet::fit`]).
     pub shrouded: Option<[f64; 4]>,
+    /// The panel lies face down: its top face is the probed one, and
+    /// everything here is as the bed sees it, turned over left to right.
+    pub face_down: bool,
+}
+
+impl Panel {
+    /// The panel turned face down, left to right: what a bed sees of a
+    /// panel probed on its top face.
+    pub fn mirrored(mut self) -> Self {
+        let width = self.width;
+        let flip = |[x, y]: [f64; 2]| [width - x, y];
+        for outline in &mut self.outline {
+            *outline = match *outline {
+                Outline::Line { start, end } => Outline::Line {
+                    start: flip(start),
+                    end: flip(end),
+                },
+                Outline::Arc { start, mid, end } => Outline::Arc {
+                    start: flip(start),
+                    mid: flip(mid),
+                    end: flip(end),
+                },
+            };
+        }
+        for (at, _) in &mut self.holes {
+            *at = flip(*at);
+        }
+        for at in self
+            .fids_top
+            .iter_mut()
+            .chain(&mut self.fids_bottom)
+            .chain(&mut self.mouse_bites)
+        {
+            *at = flip(*at);
+        }
+        std::mem::swap(&mut self.fids_top, &mut self.fids_bottom);
+        self.face_down = !self.face_down;
+        self
+    }
 }
 
 /// One outline primitive. Arcs carry a KiCad-style mid point.
@@ -233,5 +272,6 @@ pub fn extract(design: &Design) -> Result<Panel> {
         mouse_bites,
         envelope: None,
         shrouded: None,
+        face_down: false,
     })
 }
