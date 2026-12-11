@@ -272,6 +272,9 @@ pub struct Footprint {
     pub uuid: String,
     pub at: At,
     pub properties: Vec<Property>,
+    /// The schematic path of the symbol the footprint stands for
+    /// (`/sheet-uuid/symbol-uuid`), when it has one.
+    pub sheet_path: Option<String>,
     pub attrs: FootprintAttrs,
     pub pads: Vec<Pad>,
 }
