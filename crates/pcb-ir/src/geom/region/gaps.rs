@@ -10,7 +10,7 @@ use crate::geom::accuracy::numerical_error;
 use crate::geom::dist;
 use crate::geom::path::{ContourBuf, PathCmd};
 use crate::geom::store::PathArena;
-use crate::geom::{AccuracyError, BBox, FillRule, Paint, Point, tol};
+use crate::geom::{AccuracyError, BBox, FillRule, Paint, Point, Resolution, tol};
 use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 use std::borrow::Cow;
@@ -70,9 +70,10 @@ impl ContourSet {
         other: &Self,
         bounds: BBox,
     ) -> Result<Self, GapRegularizationError> {
-        let window = Self::rectangle(bounds, self.resolution);
+        let resolution = self.resolution.meet(other.resolution);
+        let window = Self::rectangle(bounds, resolution);
         if self.is_empty() || window.is_empty() {
-            return Ok(Self::empty(self.resolution));
+            return Ok(Self::empty(resolution));
         }
         if other.is_empty() {
             return Ok(window);
@@ -81,7 +82,8 @@ impl ContourSet {
         // Outside the union only exposed edges can win. Resolve crossings before
         // building the diagram, keeping the source vertices along straight runs.
         let walls = voronoi_walls(
-            self,
+            resolution.strict(),
+            self.uncertainty_mm.max(other.uncertainty_mm),
             self.rings()
                 .chain(other.rings())
                 .map(|r| r.to_vec())
@@ -99,16 +101,27 @@ impl ContourSet {
         // A frame farther away than any real site closes the exterior cells
         // without taking any of the requested window.
         let span = extent.width().hypot(extent.height());
-        let frame = Self::rectangle(extent.expand(2.0 * span), self.resolution);
-        // The overlay split every crossing, so one midpoint identifies the
-        // owner of the entire exposed segment. The frame owns no output.
+        let frame = Self::rectangle(extent.expand(2.0 * span), resolution.strict());
+        // An exterior vertex cell can only come from an original convex
+        // corner. Test it before snapping: a shared corner owns no area,
+        // even when both incident edges are ours.
+        let scale = VORONOI_COORDINATES_PER_MM;
+        // Match integer_shapes_on_grid's half-up rounding before shifting origin.
+        let snap = |v| super::grid_coordinate(v, 1.0 / scale) as f64 / scale;
+        let mut corners = FxHashSet::default();
+        for (p, _) in self.edges() {
+            if rival.signed_distance(p).unwrap().mm > tol::EPSILON_MM {
+                let vertex = quantize_voronoi_point(Point::new(snap(p.x), snap(p.y)), origin)?;
+                corners.insert((vertex.x, vertex.y));
+            }
+        }
+        // A snapped midpoint can be inside the exposed wall and on a hidden
+        // one. Signed distances still give the outer solid precedence.
         let ours: Vec<_> = walls
             .edges()
             .map(|(a, b)| {
                 let mid = (a + b) * 0.5;
-                let distance =
-                    |region: &PreparedRegion| region.signed_distance(mid).unwrap().mm.abs();
-                distance(&own) < distance(&rival)
+                own.signed_distance(mid).unwrap().mm < rival.signed_distance(mid).unwrap().mm
             })
             .collect();
         let mut segments = Vec::new();
@@ -122,16 +135,18 @@ impl ContourSet {
             .with_segments(segments.iter())
             .and_then(VoronoiBuilder::build)
             .map_err(gap_regularization_error)?;
-        let scale = VORONOI_COORDINATES_PER_MM;
-        let prior =
-            self.uncertainty_mm.max(other.uncertainty_mm) + std::f64::consts::SQRT_2 / scale;
-        let error = self.budget().min(other.budget()).allowance(prior)?;
+        let prior = walls.uncertainty_mm + std::f64::consts::SQRT_2 / scale;
+        let error = resolution.accuracy.allowance(prior)?;
         let mut rings = Vec::new();
-        for cell in diagram
-            .cells()
-            .iter()
-            .filter(|c| ours.get(c.source_index().usize()) == Some(&true))
-        {
+        for cell in diagram.cells() {
+            if cell.contains_point() {
+                let vertex = voronoi_cell_point(&diagram, cell.id(), &segments)?;
+                if !corners.contains(&(vertex.x, vertex.y)) {
+                    continue;
+                }
+            } else if ours.get(cell.source_index().usize()) != Some(&true) {
+                continue;
+            }
             let mut ring = Vec::new();
             for edge in diagram.cell_edge_iterator(cell.id()) {
                 let mut samples =
@@ -147,13 +162,11 @@ impl ContourSet {
                 rings.push(ring);
             }
         }
-        let mut cells = Self::from_rings(rings, FillRule::NonZero, self.resolution)?;
+        let mut cells = Self::from_rings(rings, FillRule::NonZero, resolution.strict())?;
         cells.uncertainty_mm += prior + error;
         // Inside the union, distance to a boundary is not distance to the solid.
-        Ok(cells
-            .union(self)?
-            .difference(other)?
-            .intersection(&window)?)
+        // The left operand sets significance. Apply it only to the clipped result.
+        Ok(window.intersection(&cells.union(self)?.difference(other)?)?)
     }
 
     /// The component of each ring, by ring index, and the ring bounding each
@@ -1206,7 +1219,11 @@ fn narrow_void_keep_out(
     Ok(ContourSet::union_all(source.resolution, keep_out)?)
 }
 
-fn voronoi_walls(source: &ContourSet, rings: Vec<super::Ring>) -> ContourSet {
+fn voronoi_walls(
+    resolution: Resolution,
+    uncertainty_mm: f64,
+    rings: Vec<super::Ring>,
+) -> ContourSet {
     // The diagram takes integer segments that meet only at their ends.
     // Rounding each vertex on its own can swap walls a few nanometres
     // apart, so the boundaries are resolved on the diagram's
@@ -1227,8 +1244,8 @@ fn voronoi_walls(source: &ContourSet, rings: Vec<super::Ring>) -> ContourSet {
                 .collect()
         })
         .collect(),
-        source.resolution,
-        source.uncertainty_mm,
+        resolution,
+        uncertainty_mm,
     )
 }
 
@@ -1242,7 +1259,8 @@ fn narrow_void_medial_axis_keep_out(
     }
     let accuracy = source.budget();
     let walls = voronoi_walls(
-        source,
+        source.resolution,
+        source.uncertainty_mm,
         source
             .reaching(narrow_voids.bbox.expand(radius))
             .into_rings(),

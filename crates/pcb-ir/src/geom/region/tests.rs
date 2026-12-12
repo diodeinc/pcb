@@ -6,6 +6,41 @@ pub(super) fn res(tolerance_mm: f64) -> Resolution {
 }
 
 #[test]
+fn closer_region_excludes_the_exterior_cell_of_a_shared_corner() {
+    let square = ContourSet::rectangle(rect(0.0, 0.0, 2.0, 2.0), res(0.0));
+    let triangle = ContourSet::from_rings(
+        vec![vec![[0.0, 0.0], [1.0, 0.5], [0.5, 1.0]]],
+        FillRule::NonZero,
+        res(0.0),
+    )
+    .unwrap();
+    let share = square
+        .closer_region(&triangle, rect(-2.0, -2.0, 3.0, 3.0))
+        .unwrap();
+    assert!(!share.contains_point(Point::new(-1.0, -1.0)));
+    assert!(share.contains_point(Point::new(-1.0, 0.5)));
+    assert!(share.contains_point(Point::new(0.5, -1.0)));
+}
+
+#[test]
+fn closer_region_preserves_ownership_when_nested_walls_snap_together() {
+    let bounds = rect(0.0, 0.0, 1.0, 1.0);
+    let inner = ContourSet::rectangle(bounds, res(0.0));
+    let outer = ContourSet::rectangle(bounds.expand(0.000004), res(0.0));
+    let window = rect(-2.0, -2.0, -1.0, 2.0);
+    assert!(inner.closer_region(&outer, window).unwrap().is_empty());
+    assert_eq!(outer.closer_region(&inner, window).unwrap().area(), 4.0);
+}
+
+#[test]
+fn closer_region_keeps_competitors_below_the_output_significance() {
+    let large = ContourSet::rectangle(rect(0.0, 0.0, 1.0, 1.0), res(0.2));
+    let small = ContourSet::rectangle(rect(2.0, 0.0, 2.1, 0.1), res(0.0));
+    let window = rect(2.2, 0.0, 3.0, 1.0);
+    assert!(large.closer_region(&small, window).unwrap().is_empty());
+}
+
+#[test]
 fn closer_region_tracks_the_hyperbola_between_unequal_disks() {
     // Two 0.61 mm apertures at 0.8 mm pitch, with the second enlarged
     // by the required separation. Their disks overlap at the centreline.
