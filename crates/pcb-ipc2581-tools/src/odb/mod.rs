@@ -87,30 +87,24 @@ pub fn build_odb_model(
     options: &OdbExportOptions,
     resolution: Resolution,
 ) -> Result<Model> {
-    let (planned_steps, single_board) = collect_steps(imported, options.scope)?;
-    let scope = if single_board {
-        ArtworkScope::Board
-    } else {
-        ArtworkScope::ArrayFlattened
+    let scope = match options.scope {
+        ArtworkScope::Board => ArtworkScope::Board,
+        ArtworkScope::ArrayFlattened | ArtworkScope::ArrayLocal | ArtworkScope::ArraySupport => {
+            ArtworkScope::ArrayFlattened
+        }
     };
-    let build = board_build(imported, scope);
+    let plan = pcb_ir::dialects::ipc::FabricationPlan::new(imported, scope, resolution, false)?;
+    let planned_steps = collect_steps(imported, plan.scope())?;
+    let build = board_build(imported, plan.scope());
     let copper = imported.copper_stack();
-    let fab_profile = if single_board {
-        None
-    } else {
-        Some(imported.array_fabrication_profile(resolution)?)
-    };
 
-    let profiles =
-        layers::step_profiles(imported, &planned_steps, fab_profile.as_ref(), resolution)?;
+    let profiles = layers::step_profiles(imported, &planned_steps, plan.panel(), resolution)?;
     let constraints = layers::impedance_constraints(imported, &copper);
     let (layers, step_rows, step_ncs, drills) = layers::lower_layers(
-        imported,
+        &plan,
         &build,
         &copper,
         &planned_steps,
-        fab_profile.as_ref(),
-        scope,
         options.include_auxiliary_layers,
         &constraints,
         resolution,
@@ -177,26 +171,18 @@ pub fn build_odb_model(
 }
 
 /// Steps to include in topological order (children before parents, root last),
-/// paired with whether this export is the single-board case.
-fn collect_steps(imported: &Design, scope: ArtworkScope) -> Result<(Vec<PlannedStep<'_>>, bool)> {
-    let single_board = scope == ArtworkScope::Board
-        || (imported.geometry.layout.repeats.is_empty()
-            && pcb_ir::dialects::ipc::root_step(&imported.geometry)
-                .is_some_and(|(_, step)| step.kind == LayoutStepKind::Board));
-    if single_board {
-        let def = step_graph::root_step(imported, scope == ArtworkScope::Board)?;
+fn collect_steps(imported: &Design, scope: ArtworkScope) -> Result<Vec<PlannedStep<'_>>> {
+    if scope == ArtworkScope::Board {
+        let def = step_graph::root_step(imported, true)?;
         let id = step_id(imported, def)?;
-        return Ok((
-            vec![PlannedStep {
-                def,
-                id,
-                name: "pcb".to_string(),
-                datum: Point::ZERO,
-                repeats: Vec::new(),
-                is_board: true,
-            }],
-            true,
-        ));
+        return Ok(vec![PlannedStep {
+            def,
+            id,
+            name: "pcb".to_string(),
+            datum: Point::ZERO,
+            repeats: Vec::new(),
+            is_board: true,
+        }]);
     }
 
     let root = step_graph::root_step(imported, false)?;
@@ -240,7 +226,7 @@ fn collect_steps(imported: &Design, scope: ArtworkScope) -> Result<(Vec<PlannedS
             }
         })
         .collect();
-    Ok((steps, false))
+    Ok(steps)
 }
 
 fn step_id(imported: &Design, step: &StepDefinition) -> Result<u32> {

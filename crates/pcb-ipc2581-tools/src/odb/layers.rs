@@ -10,8 +10,8 @@ use ipc2581::types::{LayerFunction, MountType, PackagePinMountType, Side as IpcS
 use odbpp::from_artwork::{Lowered, Tag, lower_artwork_layer};
 use odbpp::write::{Attr, Drill, DrillType2, Features, Layer, LayerType, Polygon, um};
 use pcb_ir::dialects::ipc::{
-    ArtworkScope, BoardArrayFabricationProfile, Design, FeatureKind, FeatureRole, LayerId,
-    LayoutPurpose, LayoutStepKind, PlatingKind, SpecRef,
+    ArtworkScope, BoardArrayFabricationProfile, Design, FabricationPlan, FeatureKind, FeatureRole,
+    LayerId, LayoutPurpose, LayoutStepKind, PlatingKind, SpecRef,
 };
 use pcb_ir::dialects::nc;
 use pcb_ir::geom::dfm::BBoxIndex;
@@ -78,19 +78,17 @@ type ProtectionLayer = (
 );
 
 /// Plan every matrix row once for the model and lower each step onto it.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn lower_layers(
-    imported: &Design,
+    fabrication: &FabricationPlan<'_>,
     build: &BoardBuild,
     copper: &[Symbol],
     steps: &[PlannedStep<'_>],
-    fab_profile: Option<&BoardArrayFabricationProfile>,
-    scope: ArtworkScope,
     include_auxiliary_layers: bool,
     impedances: &[(Symbol, Symbol)],
     resolution: Resolution,
 ) -> Result<(Vec<Layer>, StepRows, StepNc, DrillSummary)> {
-    let part = gerber_part_for_ipc_view(imported, scope)?;
+    let imported = fabrication.design();
+    let part = gerber_part_for_ipc_view(imported, fabrication.scope())?;
     let primitives = standard_primitives(imported);
     let plans = export_layer_plans(
         imported,
@@ -213,13 +211,13 @@ pub(super) fn lower_layers(
     // documents of the vias filled, capped or plugged, as KiCad orders them.
     let protection = hole_protection(imported, copper, steps)?;
     let (drills, step_ncs, summary) =
-        drill_rows_across_steps(imported, copper, steps, scope, protection)?;
+        drill_rows_across_steps(fabrication, copper, steps, protection)?;
     for (idx, (layer, per_step)) in drills.into_iter().enumerate() {
         planned.push(((3, idx), layer, per_step));
     }
 
     // 4. Fabrication panel assembly-panel outline drawing.
-    if let Some(fab) = fab_profile
+    if let Some(fab) = fabrication.panel()
         && let Some((layer, per_step)) =
             assembly_panel_outline_row(imported, steps, fab, resolution)?
     {
@@ -546,73 +544,15 @@ impl Backdrill {
     }
 }
 
-/// Every NC hole/slot of one step's drill and rout layers, with what the
-/// `SpecRef`s of its layer, set and feature say of how it is drilled.
-fn nc_with_specs_for_step(
-    imported: &Design,
-    copper: &[Symbol],
-    step_id: u32,
-) -> Result<Vec<(nc::Object, HoleSpecs)>> {
-    let mut out = Vec::new();
-    for (layer_index, layer) in imported.layer_definitions.iter().enumerate() {
-        if !matches!(
-            layer.layer_function,
-            LayerFunction::Drill | LayerFunction::Rout
-        ) {
-            continue;
-        }
-        let layer_name = imported.resolve(layer.name);
-        let doc = imported
-            .materialize_step_layer(step_id, LayerId(layer_index as u32))
-            .with_context(|| {
-                format!("failed to extract IPC-2581 drill/rout layer '{layer_name}'")
-            })?;
-        let mut nc = nc::Document::new();
-        pcb_ir::dialects::ipc::lower_to_nc(&doc, &mut nc).map_err(anyhow::Error::msg)?;
-        let layer_refs = doc
-            .layers
-            .first()
-            .map_or(&[][..], |l| l.spec_refs.slice(&doc.spec_refs));
-        let mut feature_specs = doc
-            .layers
-            .iter()
-            .flat_map(|l| l.features.slice(&doc.features))
-            .filter(|f| matches!(f.kind, FeatureKind::Hole | FeatureKind::Slot))
-            .map(|f| {
-                let set_refs = f.set.map_or(&[][..], |idx| {
-                    doc.feature_sets[idx as usize]
-                        .spec_refs
-                        .slice(&doc.spec_refs)
-                });
-                let refs = layer_refs
-                    .iter()
-                    .chain(set_refs)
-                    .chain(f.spec_refs.slice(&doc.spec_refs));
-                HoleSpecs {
-                    capped: f.intent.plating == PlatingKind::ViaCapped,
-                    tolerance: f.tolerance.map(f64::from).into(),
-                    ..HoleSpecs::of(imported, copper, refs)
-                }
-            });
-        for object in nc.objects {
-            let specs = feature_specs
-                .next()
-                .unwrap_or_else(|| HoleSpecs::of(imported, copper, layer_refs.iter()));
-            out.push((object, specs));
-        }
-    }
-    Ok(out)
-}
-
 /// One drill layer per `(plating, span)` found in any step, populated per step.
 fn drill_rows_across_steps(
-    imported: &Design,
+    plan: &FabricationPlan<'_>,
     copper: &[Symbol],
     steps: &[PlannedStep<'_>],
-    scope: ArtworkScope,
     protection: Vec<ProtectionLayer>,
 ) -> Result<(Vec<PlannedRow>, StepNc, DrillSummary)> {
-    let edges = EdgeHoles::of(imported, scope)?;
+    let imported = plan.design();
+    let edges = EdgeHoles::of(imported, plan.scope())?;
     let mut summary = DrillSummary {
         step_has_pressfit: vec![false; steps.len()],
         step_plugs_vias: vec![false; steps.len()],
@@ -629,8 +569,23 @@ fn drill_rows_across_steps(
         .collect();
     let mut step_ncs = Vec::with_capacity(steps.len());
 
+    let mut programs = plan.nc()?.into_steps();
     for (step_idx, step) in steps.iter().enumerate() {
-        let nc_objects = nc_with_specs_for_step(imported, copper, step.id)?;
+        let nc_objects = programs
+            .remove(&step.id)
+            .context("step outside fabrication plan")?
+            .into_iter()
+            .map(|hit| {
+                (
+                    hit.object,
+                    HoleSpecs {
+                        capped: hit.capped,
+                        tolerance: hit.tolerance,
+                        ..HoleSpecs::of(imported, copper, hit.specs.iter())
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
         let in_pads = vias_in_pads(imported, copper, step.id, &nc_objects)?;
         let pressfit = PressFitPins::for_step(imported, step.id);
 

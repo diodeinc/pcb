@@ -1,43 +1,14 @@
-use anyhow::{Context, Result};
-use ipc2581::types::LayerFunction;
+use anyhow::Result;
+#[cfg(test)]
 use pcb_ir::dialects::ipc::ArtworkScope;
-use pcb_ir::dialects::ipc::{Design, LayerId};
+use pcb_ir::dialects::ipc::{Design, FabricationPlan};
 use pcb_ir::dialects::nc;
+#[cfg(test)]
+use pcb_ir::geom::Resolution;
 
 use crate::accessors::castellations::EdgeHoles;
 use crate::manufacturing::ManufacturingFile;
 use crate::xnc::{XncAttribute, XncBuilder, write_xnc};
-
-pub(crate) fn build_xnc_drill_files_from_design(
-    imported: &Design,
-    view: ArtworkScope,
-) -> Result<Vec<ManufacturingFile>> {
-    let nc = nc_from_design(imported, view)?;
-    let edges = crate::accessors::castellations::EdgeHoles::of(imported, view)?;
-    xnc_files_from_nc(imported, &nc, &imported.copper_stack(), &edges)
-}
-
-/// Every hole and slot of the design's drill and rout layers.
-pub(crate) fn nc_from_design(imported: &Design, view: ArtworkScope) -> Result<nc::Document> {
-    let mut nc = nc::Document::new();
-
-    for (layer_index, layer) in imported.layer_definitions.iter().enumerate() {
-        if !matches!(
-            layer.layer_function,
-            LayerFunction::Drill | LayerFunction::Rout
-        ) {
-            continue;
-        }
-        let layer_name = imported.resolve(layer.name);
-        let doc = imported
-            .materialize_layer(LayerId(layer_index as u32), view)
-            .with_context(|| {
-                format!("failed to extract IPC-2581 drill/rout layer '{layer_name}'")
-            })?;
-        pcb_ir::dialects::ipc::lower_to_nc(&doc, &mut nc).map_err(anyhow::Error::msg)?;
-    }
-    Ok(nc)
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct XncGroupKey {
@@ -51,14 +22,12 @@ pub(crate) enum XncSpanKey {
     FromTo { from: usize, to: usize },
 }
 
-fn xnc_files_from_nc(
-    imported: &Design,
-    nc: &nc::Document,
-    copper_layers: &[ipc2581::Symbol],
-    edges: &EdgeHoles,
-) -> Result<Vec<ManufacturingFile>> {
+pub(super) fn build_xnc_drill_files(plan: &FabricationPlan<'_>) -> Result<Vec<ManufacturingFile>> {
+    let imported = plan.design();
+    let copper_layers = &imported.copper_stack();
+    let edges = EdgeHoles::of(imported, plan.scope())?;
     let mut groups = std::collections::BTreeMap::<XncGroupKey, XncBuilder>::new();
-    for object in &nc.objects {
+    for ref object in plan.nc()?.placed_drills() {
         let key = XncGroupKey {
             plating: object.plating,
             span: xnc_span_key(copper_layers, &object.span),
@@ -280,7 +249,11 @@ mod tests {
             .unwrap();
             let imported =
                 pcb_ir::import::ipc2581::import_design(&ipc, Default::default()).unwrap();
-            let files = build_xnc_drill_files_from_design(&imported, ArtworkScope::Board).unwrap();
+            let files = build_xnc_drill_files(
+                &FabricationPlan::new(&imported, ArtworkScope::Board, Resolution::default(), false)
+                    .unwrap(),
+            )
+            .unwrap();
             assert_eq!(files.len(), 1);
             assert_eq!(files[0].filename, filename);
             let contents = &files[0].contents;
@@ -318,7 +291,11 @@ mod tests {
         )
         .unwrap();
         let imported = pcb_ir::import::ipc2581::import_design(&ipc, Default::default()).unwrap();
-        let files = build_xnc_drill_files_from_design(&imported, ArtworkScope::Board).unwrap();
+        let files = build_xnc_drill_files(
+            &FabricationPlan::new(&imported, ArtworkScope::Board, Resolution::default(), false)
+                .unwrap(),
+        )
+        .unwrap();
         let contents = &files[0].contents;
         // The holes each tool drills, by the function its header gives it.
         let holes = |function: &str| {

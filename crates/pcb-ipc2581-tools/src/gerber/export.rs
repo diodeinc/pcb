@@ -4,7 +4,9 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 #[cfg(feature = "cli")]
 use std::fs;
-use std::path::{Path, PathBuf};
+#[cfg(feature = "cli")]
+use std::path::Path;
+use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 #[cfg(feature = "cli")]
@@ -25,7 +27,7 @@ use pcb_ir::dialects::ipc::{
     FeatureRole, FiducialKind, LayoutPurpose, PlatingKind, PrimitiveRef, ProfileSet,
     lower_layer_to_artwork_objects_with, lower_layer_to_artwork_with, profile_occurrences_for,
 };
-use pcb_ir::dialects::ipc::{Design, Document, LayerId};
+use pcb_ir::dialects::ipc::{Design, Document, FabricationPlan, LayerId};
 use pcb_ir::dialects::{LayerRole, Side as IrSide};
 use pcb_ir::geom::path::ContourBuf;
 use pcb_ir::geom::{BBox, Paint, Polarity, Span, StrokeStyle};
@@ -72,18 +74,22 @@ pub fn build_gerber_x2_files(
     options: &GerberExportOptions,
     resolution: Resolution,
 ) -> Result<Vec<GerberX2File>> {
-    // With no repeated instances, a board-array request denotes this board
-    // itself. Use the board path so its Step/Profile remains authoritative
-    // even when the source has no BOARD_OUTLINE layer artwork.
-    let view = if view == ArtworkScope::ArrayFlattened
-        && imported.geometry.layout.repeats.is_empty()
-        && pcb_ir::dialects::ipc::root_step(&imported.geometry)
-            .is_some_and(|(_, step)| step.kind == pcb_ir::dialects::ipc::LayoutStepKind::Board)
-    {
-        ArtworkScope::Board
-    } else {
-        view
-    };
+    let plan = FabricationPlan::new(
+        imported,
+        view,
+        resolution,
+        options.relief_debug_dir.is_some(),
+    )?;
+    gerbers_from_plan(plan, options, resolution)
+}
+
+pub(crate) fn gerbers_from_plan(
+    fabrication: FabricationPlan<'_>,
+    options: &GerberExportOptions,
+    resolution: Resolution,
+) -> Result<Vec<GerberX2File>> {
+    let imported = fabrication.design();
+    let view = fabrication.scope();
     let plans = export_layer_plans(
         imported,
         &imported.layer_definitions,
@@ -126,12 +132,17 @@ pub fn build_gerber_x2_files(
         .into_iter()
         .flatten()
         .collect::<Vec<_>>();
-    if view == ArtworkScope::ArrayFlattened {
-        files.extend(board_array_profile_gerber_files(
-            imported,
-            options.relief_debug_dir.as_deref(),
-            resolution,
-        )?);
+    if let Some((profile, debug)) = fabrication.into_panel() {
+        if let Some(dir) = &options.relief_debug_dir {
+            #[cfg(feature = "cli")]
+            write_vscore_relief_debug(dir, &debug)?;
+            #[cfg(not(feature = "cli"))]
+            {
+                let _ = (dir, debug);
+                bail!("filesystem debug output requires the cli feature");
+            }
+        }
+        files.extend(board_array_profile_gerber_files(profile, resolution)?);
     } else if !has_profile_plan
         && let Some(file) = synthetic_profile_gerber_file(imported, view, resolution.accuracy)?
     {
@@ -701,30 +712,9 @@ fn synthetic_profile_gerber_file(
 }
 
 fn board_array_profile_gerber_files(
-    imported: &Design,
-    relief_debug_dir: Option<&Path>,
+    profile: pcb_ir::dialects::ipc::BoardArrayFabricationProfile,
     resolution: Resolution,
 ) -> Result<Vec<GerberX2File>> {
-    #[cfg(not(feature = "cli"))]
-    if relief_debug_dir.is_some() {
-        bail!("filesystem debug output requires the cli feature");
-    }
-    #[cfg(feature = "cli")]
-    let profile = if let Some(debug_dir) = relief_debug_dir {
-        let (profile, relief_debug) =
-            pcb_ir::dialects::ipc::board_array_fabrication_profile_with_debug(
-                imported,
-                &imported.geometry,
-                &pcb_ir::dialects::ipc::board_array_vscore_lines(imported)?,
-                resolution,
-            )?;
-        write_vscore_relief_debug(debug_dir, &relief_debug)?;
-        profile
-    } else {
-        imported.array_fabrication_profile(resolution)?
-    };
-    #[cfg(not(feature = "cli"))]
-    let profile = imported.array_fabrication_profile(resolution)?;
     if profile.purpose == LayoutPurpose::Product {
         let mut contour_groups = profile.array_outlines;
         contour_groups.push(profile.material_removal);

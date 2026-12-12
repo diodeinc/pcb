@@ -1,11 +1,12 @@
-//! A design's board-array fabrication profile: its V-score lines, and the
-//! holes and pads on them that relief routing must expose.
+//! Shared fabrication frame, routed stock, score relief and NC programs.
 
 use anyhow::{Context, Result, bail};
 use ipc2581::Symbol;
 use ipc2581::types::LayerFunction;
+use std::collections::BTreeMap;
 
-use crate::dialects::ipc::lower::layout_fabrication_profile;
+use super::{LayoutStepKind, SpecRef, design::StepOccurrence};
+use crate::dialects::ipc::lower::{layout_fabrication_profile, visit_nc};
 use crate::dialects::ipc::relief::{
     DEFAULT_RELIEF_TOLERANCE_MM, DEFAULT_SCORE_ALIGNMENT_TOLERANCE_MM, VScoreLine,
     VScoreReliefDebug, vscore_lines_for,
@@ -14,8 +15,151 @@ use crate::dialects::ipc::{
     ArtworkScope, BoardArrayFabricationProfile, Design, Document, Feature, FeatureBucket,
     FeatureDomain, FeatureKind, LayerId, PlatingKind, is_copper,
 };
+use crate::dialects::nc;
 use crate::geom::dfm::BBoxIndex;
 use crate::geom::{BBox, ContourBuf, ContourSet, Point, Polarity, Resolution};
+
+/// A drill or slot and its fabrication intent, bound at the source feature.
+pub struct FabricationDrill {
+    pub object: nc::Object,
+    pub specs: Vec<SpecRef>,
+    pub capped: bool,
+    pub tolerance: (f64, f64),
+}
+
+/// Resolve the export frame, routed stock and NC program together. Repeated
+/// placements reference one local program; only flat output expands hits.
+pub struct FabricationPlan<'a> {
+    design: &'a Design,
+    scope: ArtworkScope,
+    placements: Vec<StepOccurrence>,
+    panel: Option<(BoardArrayFabricationProfile, VScoreReliefDebug)>,
+}
+
+pub struct FabricationNc<'a> {
+    placements: &'a [StepOccurrence],
+    drills: BTreeMap<u32, Vec<FabricationDrill>>,
+}
+
+impl<'a> FabricationPlan<'a> {
+    pub fn new(
+        design: &'a Design,
+        scope: ArtworkScope,
+        resolution: Resolution,
+        debug: bool,
+    ) -> Result<Self> {
+        let scope = match scope {
+            ArtworkScope::ArrayFlattened
+                if design.geometry.layout.repeats.is_empty()
+                    && super::root_step(&design.geometry)
+                        .is_some_and(|(_, s)| s.kind == LayoutStepKind::Board) =>
+            {
+                ArtworkScope::Board
+            }
+            ArtworkScope::Board
+            | ArtworkScope::ArrayLocal
+            | ArtworkScope::ArraySupport
+            | ArtworkScope::ArrayFlattened => scope,
+        };
+        let placements = design.step_occurrences(scope)?;
+        let panel = if scope == ArtworkScope::ArrayFlattened {
+            Some(fabrication_profile(
+                design,
+                &design.geometry,
+                &board_array_vscore_lines(design)?,
+                resolution,
+                debug,
+            )?)
+        } else {
+            None
+        };
+        Ok(Self {
+            design,
+            scope,
+            placements,
+            panel,
+        })
+    }
+
+    /// Artwork alone does not require slots to be representable as NC hits.
+    pub fn nc(&self) -> Result<FabricationNc<'_>> {
+        let design = self.design;
+        let mut drills = BTreeMap::<u32, Vec<FabricationDrill>>::new();
+        for placement in &self.placements {
+            drills.entry(placement.step).or_default();
+        }
+        for (index, source) in design.layer_definitions.iter().enumerate() {
+            if !matches!(
+                source.layer_function,
+                LayerFunction::Drill | LayerFunction::Rout
+            ) {
+                continue;
+            }
+            for (&step, hits) in &mut drills {
+                let doc = design.materialize_step_layer(step, LayerId(index as u32))?;
+                visit_nc(&doc, |layer, f, object| {
+                    let set = f.set.map_or(&[][..], |i| {
+                        doc.feature_sets[i as usize].spec_refs.slice(&doc.spec_refs)
+                    });
+                    hits.push(FabricationDrill {
+                        object,
+                        specs: layer
+                            .spec_refs
+                            .slice(&doc.spec_refs)
+                            .iter()
+                            .chain(set)
+                            .chain(f.spec_refs.slice(&doc.spec_refs))
+                            .cloned()
+                            .collect(),
+                        capped: f.intent.plating == PlatingKind::ViaCapped,
+                        tolerance: f.tolerance.map(f64::from).into(),
+                    });
+                })
+                .map_err(anyhow::Error::msg)?;
+            }
+        }
+        Ok(FabricationNc {
+            placements: &self.placements,
+            drills,
+        })
+    }
+
+    pub fn design(&self) -> &'a Design {
+        self.design
+    }
+    pub fn scope(&self) -> ArtworkScope {
+        self.scope
+    }
+    pub fn panel(&self) -> Option<&BoardArrayFabricationProfile> {
+        self.panel.as_ref().map(|(p, _)| p)
+    }
+    pub fn into_panel(self) -> Option<(BoardArrayFabricationProfile, VScoreReliefDebug)> {
+        self.panel
+    }
+}
+
+impl FabricationNc<'_> {
+    pub fn into_steps(self) -> BTreeMap<u32, Vec<FabricationDrill>> {
+        self.drills
+    }
+
+    pub fn placed_drills(&self) -> impl Iterator<Item = nc::Object> + '_ {
+        self.placements.iter().flat_map(|p| {
+            self.drills[&p.step].iter().map(move |hit| {
+                let mut object = hit.object.clone();
+                let place = |at: &mut Point| *at = p.root_from_step.transform_point(*at);
+                match &mut object.geometry {
+                    nc::Geometry::Drill { at, .. } => place(at),
+                    nc::Geometry::Slot { start, end, .. } => {
+                        place(start);
+                        place(end);
+                    }
+                }
+                object
+            })
+        })
+    }
+}
 
 /// V-score centerlines per scoring layer (`VCut` and `Score` functions) for
 /// the given artwork scope.
