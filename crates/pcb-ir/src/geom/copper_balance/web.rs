@@ -1575,31 +1575,46 @@ fn rim_spans_chord(
     if distance <= reach + half_chord(rim_radius, half) {
         return true; // Even a single round cap spans the chord.
     }
-    if distance > reach + rim_radius {
-        return false; // Even an infinite straight rim falls short.
+    if distance >= radius + rim_radius {
+        return false;
     }
 
-    // A short flat can end before the chord does. Follow only the connected
-    // overlap around the cap: each tip can lie under a different segment.
-    let normal = (nearest - center) / distance;
-    let mid = center + normal * reach;
-    let offset = Point::new(-normal.y, normal.x) * half;
-    let tips = [mid - offset, mid + offset];
+    // Follow the rim only while it overlaps the cap. A separate contact
+    // farther around the ring must not supply the other tip of the chord.
     let n = ring.len() - 1;
-    let mut covered = [false; 2];
-    for (mut i, step) in [(start, 1), (start + 1, n - 1)] {
-        for _ in 0..n {
-            let j = (i + step) % n;
-            for (hit, p) in covered.iter_mut().zip(tips) {
-                *hit |= point_segment_distance(p, ring[i], ring[j]) <= rim_radius;
+    let covered = |p: Point| {
+        for (mut i, step) in [(start, 1), (start + 1, n - 1)] {
+            for _ in 0..n {
+                let j = (i + step) % n;
+                if point_segment_distance(p, ring[i], ring[j]) <= rim_radius {
+                    return true;
+                }
+                if ring[j].distance_to(center) >= radius + rim_radius {
+                    break;
+                }
+                i = j;
             }
-            if covered == [true; 2] {
-                return true;
-            }
-            if ring[j].distance_to(center) >= radius + rim_radius {
-                break;
-            }
-            i = j;
+        }
+        false
+    };
+
+    // The covered arc contains the nearest direction, but need not be
+    // centred on it. Bisect towards the covered tip until both tips fit
+    // or both miss, keeping the nearest direction between them.
+    let normal = (nearest - center) / distance;
+    let tangent = Point::new(-normal.y, normal.x);
+    let mut hi = half.atan2(reach);
+    let mut lo = -hi;
+    while hi - lo > crate::geom::tol::EPSILON_MM {
+        let angle = (lo + hi) * 0.5;
+        let (sin, cos) = angle.sin_cos();
+        let mid = center + (normal * cos + tangent * sin) * reach;
+        let offset = (tangent * cos - normal * sin) * half;
+        match (covered(mid - offset), covered(mid + offset)) {
+            (true, true) => return true,
+            (false, false) => return false,
+            (true, false) => hi = angle,
+            (false, true) => lo = angle,
         }
     }
     false
@@ -2240,24 +2255,29 @@ mod tests {
 
         // An 11 µm overlap would give a 0.209 mm neck against a straight
         // rim. A short flat between two bends rolls off before that width.
-        let flat = |half: f64, outer: f64| {
+        let flat = |x: f64, bottom: f64, top: f64, outer: f64| {
             let mut edges = vec![wall(Point::new(-0.8, 0.), Point::ZERO)];
             let rim = [
-                (0.711, -half),
-                (0.711, half),
+                (x, bottom),
+                (x, top),
                 (outer, 0.15),
                 (2., 1.),
                 (2., -1.),
                 (outer, -0.15),
-                (0.711, -half),
+                (x, bottom),
             ];
             let rim = rim.map(|(x, y)| Point::new(x, y)).to_vec();
             drop_pinching_walls(&mut edges, &[rim], 0.44, V1.min_copper_web_mm, |_| false);
             edges.len()
         };
-        assert_eq!(flat(0.02, 1.), 0);
-        assert_eq!(flat(0.12, 1.), 1);
-        assert_eq!(flat(0.02, 0.711), 1); // Subdividing the flat changes nothing.
+        assert_eq!(flat(0.711, -0.02, 0.02, 1.), 0);
+        assert_eq!(flat(0.711, -0.12, 0.12, 1.), 1);
+        assert_eq!(flat(0.711, -0.02, 0.02, 0.711), 1); // Subdivided straight rim.
+
+        // Only one side rolls off. The widest chord is off centre.
+        assert_eq!(flat(0.700, -0.02, 0.16, 1.), 1); // 0.242 mm
+        assert_eq!(flat(0.707, -0.16, 0.02, 1.), 1); // 0.203 mm
+        assert_eq!(flat(0.708, -0.16, 0.02, 1.), 0); // 0.196 mm
 
         // One rim ring touching both sides of a wall: a sound 0.35 mm joint
         // below must not hide a 0.06 mm graze above.
