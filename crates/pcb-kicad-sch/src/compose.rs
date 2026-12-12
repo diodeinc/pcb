@@ -22,7 +22,7 @@ use crate::{
         ConnectivityRepairIntent, NetDriverKind, item_matches, plan_connectivity_repair_core,
         point_on_segment, remove_items,
     },
-    root_interface, root_page_id, symbol,
+    root_interface, root_page_id, shared, symbol,
 };
 
 const LABEL_SHAPE_LENGTH_MM: f64 = 2.54;
@@ -38,6 +38,82 @@ const CONTEXT_LABEL_GAP_CELLS: i32 = 1;
 const CAPACITOR_BANK_BUS_OFFSET_CELLS: f64 = 2.0;
 
 pub(crate) fn reconcile_document(
+    existing: Option<&SchDocument>,
+    netlist: &Schematic,
+    root_file_name: Option<&str>,
+    issue_selection: Option<&BTreeSet<SchematicIssueKey>>,
+    placement_page_id: Option<&str>,
+    inspection_before: Option<&ConnectivityInspection>,
+) -> Result<(SchDocument, ConnectivityInspection)> {
+    let expanded = match existing {
+        Some(existing) if !issue_selection.is_some_and(BTreeSet::is_empty) => {
+            shared::expand(existing)?
+        }
+        _ => None,
+    };
+    let Some((expanded, expansion)) = expanded else {
+        return reconcile_flat(
+            existing,
+            netlist,
+            root_file_name,
+            issue_selection,
+            placement_page_id,
+            inspection_before,
+        );
+    };
+    // Reconcile one page per module instance, then share equal instances
+    // again. Issue keys and the placement page translate between the two.
+    let inspection_expanded = match inspection_before {
+        Some(_) => Some(crate::analysis::inspect_schematic(&expanded, netlist)?),
+        None => None,
+    };
+    let selection = issue_selection
+        .map(|selected| {
+            let inspection = inspection_expanded
+                .as_ref()
+                .context("repairing selected issues requires a valid inspection")?;
+            Ok::<_, anyhow::Error>(
+                inspection
+                    .issues
+                    .iter()
+                    .filter(|issue| selected.contains(&expansion.real_issue_key(&issue.key)))
+                    .map(|issue| issue.key.clone())
+                    .collect::<BTreeSet<_>>(),
+            )
+        })
+        .transpose()?;
+    // New symbols on a shared page belong to the instance of their module.
+    let placed_paths = issue_selection
+        .into_iter()
+        .flatten()
+        .filter_map(|key| match key {
+            SchematicIssueKey::MissingSymbol(slot) => Some(slot.component_path()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let placement_page_id = placement_page_id
+        .map(|page_id| expansion.placement_page(page_id, &placed_paths))
+        .transpose()?;
+    let (composed, _) = reconcile_flat(
+        Some(&expanded),
+        netlist,
+        root_file_name,
+        selection.as_ref(),
+        placement_page_id.as_deref(),
+        inspection_expanded.as_ref(),
+    )?;
+    let document = shared::fold(&expansion, &expanded, &composed)?;
+    let inspection = crate::analysis::inspect_schematic(&document, netlist)?;
+    if issue_selection.is_none() && !inspection.analysis.is_equivalent() {
+        bail!(
+            "folded schematic is not netlist-equivalent: {}",
+            issue_summaries(inspection.analysis.issues().iter())
+        );
+    }
+    Ok((document, inspection))
+}
+
+fn reconcile_flat(
     existing: Option<&SchDocument>,
     netlist: &Schematic,
     root_file_name: Option<&str>,
