@@ -1584,6 +1584,17 @@ mod tests {
             r#"<Layer name="Mask" layerFunction="SOLDERMASK" side="ALL" polarity="POSITIVE"/><Layer name="F.Cu""#,
             1,
         );
+        // Same-size holes share a tool, with the tightest tolerance per side.
+        let mixed = xml.replace(
+            r#"x="4.0" y="3.0"/>"#,
+            r#"x="4.0" y="3.0"/><Hole name="h2" diameter="1.0" platingStatus="PLATED" plusTol="0.1" minusTol="0.02" x="10.0" y="3.0"/>"#,
+        );
+        let tools = export(&mixed, "steps/unit_board/layers/drill_pth/tools");
+        assert_eq!(tools.matches("FINISH_SIZE=1000\n").count(), 1, "{tools}");
+        assert!(
+            tools.contains("MIN_TOL=20\nMAX_TOL=50\nBIT=\nFINISH_SIZE=1000\n"),
+            "{tools}"
+        );
         let meta = export(&all_mask, "misc/metadata.xml");
         assert!(
             meta.contains(r#"name="soldermask_sides" display="Soldermask Sides" value="Both""#),

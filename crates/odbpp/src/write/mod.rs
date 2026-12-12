@@ -451,8 +451,8 @@ fn tools_text(tools: &[features::Tool]) -> String {
             out,
             "TOOLS {{\nNUM={}\nTYPE={kind}\nTYPE2={kind2}\nMIN_TOL={}\nMAX_TOL={}\nBIT=\nFINISH_SIZE={}\n}}\n",
             num + 1,
-            tool.min_tol,
-            tool.max_tol,
+            um(tool.tolerance.0),
+            um(tool.tolerance.1),
             tool.size,
         );
     }
