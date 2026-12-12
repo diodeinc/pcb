@@ -832,46 +832,37 @@ fn asymmetric_flip_is_an_error() {
     );
 }
 
+fn surface_codes(rings: &str) -> Vec<(Severity, &'static str)> {
+    codes(&[(
+        "steps/pcb/layers/bottom/features",
+        Some(("UNITS=MM\n", &format!("UNITS=MM\nS P 0\n{rings}SE\n"))),
+    )])
+}
+
 #[test]
 fn island_contacts_between_arc_samples() {
     let circles = |x| {
-        codes(&[(
-            "steps/pcb/layers/bottom/features",
-            Some((
-                "UNITS=MM\n",
-                &format!(
-                    "UNITS=MM\nS P 0\nOB 0 1 I\nOC 0 1 0 0 Y\nOE\nOB {x} 1 I\nOC {x} 1 {x} 0 Y\nOE\nSE\n"
-                ),
-            )),
-        )])
+        surface_codes(&format!(
+            "OB 0 1 I\nOC 0 1 0 0 Y\nOE\nOB {x} 1 I\nOC {x} 1 {x} 0 Y\nOE\n"
+        ))
     };
     assert!(circles("2.0001").is_empty());
     assert_eq!(circles("2"), [(Severity::Error, "surface-overlap")]);
     let semicircle = |x| {
-        codes(&[(
-            "steps/pcb/layers/bottom/features",
-            Some((
-                "UNITS=MM\n",
-                &format!(
-                    "UNITS=MM\nS P 0\nOB 0 1 I\nOC 0 -1 0 0 Y\nOS 0 1\nOE\nOB {x} -1 I\nOS {x} 1\nOS 2 1\nOS 2 -1\nOS {x} -1\nOE\nSE\n"
-                ),
-            )),
-        )])
+        surface_codes(&format!(
+            "OB 0 1 I\nOC 0 -1 0 0 Y\nOS 0 1\nOE\n\
+         OB {x} -1 I\nOS {x} 1\nOS 2 1\nOS 2 -1\nOS {x} -1\nOE\n"
+        ))
     };
     assert!(semicircle("1.0001").is_empty());
     assert_eq!(semicircle("1"), [(Severity::Error, "surface-overlap")]);
 
     // The recorded endpoint extends 0.5 µm beyond the start-radius circle.
     let rounded = |y| {
-        codes(&[(
-            "steps/pcb/layers/bottom/features",
-            Some((
-                "UNITS=MM\n",
-                &format!(
-                    "UNITS=MM\nS P 0\nOB 0 1 I\nOC 0 -1.0005 0 0 Y\nOS 0 1\nOE\nOB 0.0001 -1.1 I\nOS 0.0001 {y}\nOS 0.1 {y}\nOS 0.1 -1.1\nOS 0.0001 -1.1\nOE\nSE\n"
-                ),
-            )),
-        )])
+        surface_codes(&format!(
+            "OB 0 1 I\nOC 0 -1.0005 0 0 Y\nOS 0 1\nOE\n\
+         OB 0.0001 -1.1 I\nOS 0.0001 {y}\nOS 0.1 {y}\nOS 0.1 -1.1\nOS 0.0001 -1.1\nOE\n"
+        ))
     };
     assert!(rounded("-1.0006").is_empty());
     assert_eq!(rounded("-1.0001"), [(Severity::Error, "surface-overlap")]);
@@ -897,15 +888,7 @@ fn surface_boundaries_and_containment_alternate() {
     let outer = "OB 0 0 I\nOS 0 6\nOS 6 6\nOS 6 0\nOS 0 0\nOE\n";
     let hole = "OB 1 1 H\nOS 5 1\nOS 5 5\nOS 1 5\nOS 1 1\nOE\n";
     let inner = "OB 2 2 I\nOS 2 4\nOS 4 4\nOS 4 2\nOS 2 2\nOE\n";
-    let surface = |rings: &str| {
-        codes(&[(
-            "steps/pcb/layers/bottom/features",
-            Some((
-                "UNITS=MM\n",
-                &format!("UNITS=MM\nS P 0\n{outer}{rings}SE\n"),
-            )),
-        )])
-    };
+    let surface = |rings: &str| surface_codes(&format!("{outer}{rings}"));
     assert!(surface(&format!("{hole}{inner}")).is_empty());
     assert_eq!(
         surface(&format!("{inner}{hole}")),
