@@ -82,6 +82,7 @@ fn create_board_array_xml(xml: &str, options: &BoardArrayCreateOptions) -> Resul
         options,
         false,
         Separation::VScore,
+        BoardSerial::Area,
         Resolution::default(),
     )?
     .xml)
@@ -93,6 +94,7 @@ fn create_auto_board_array_xml(xml: &str, sheet: Option<AutoSheetSize>) -> Resul
         sheet,
         false,
         Separation::VScore,
+        BoardSerial::Area,
         None,
         Resolution::default(),
     )?
@@ -110,6 +112,7 @@ fn manual_spec(
         options,
         BoardArrayPanelizationMetadata::MANUAL,
         separation,
+        BoardSerial::Area,
         Resolution::default(),
     )
     .unwrap()
@@ -337,6 +340,7 @@ fn board_array_creation_reports_and_emits_the_balance() {
         Some(AutoSheetSize::A7),
         true,
         Separation::VScore,
+        BoardSerial::Area,
         None,
         resolution,
     )
@@ -347,6 +351,7 @@ fn board_array_creation_reports_and_emits_the_balance() {
         Some(AutoSheetSize::A7),
         true,
         Separation::VScore,
+        BoardSerial::Area,
         None,
         resolution.with_accuracy(pcb_ir::geom::GeometryAccuracy::micrometres(30)),
     )
@@ -395,6 +400,7 @@ fn board_array_creation_accepts_no_source_copper_layers() {
         &options(2, 2, board_margin(10.0, 10.0), BoardMarginMm::all(20.0)),
         true,
         Separation::VScore,
+        BoardSerial::Area,
         resolution,
     )
     .unwrap();
@@ -424,7 +430,8 @@ fn automatic_balancing_regions_scope_panel_fiducials_to_both_surface_copper_laye
         input.support_features.area()
     };
 
-    let top = support_area("TOP");
+    // The one board's serial area is declared on the top alone.
+    let top = support_area("TOP") - 5.0 * 5.0;
     let bottom = support_area("BOTTOM");
     assert!(top > 0.0);
     assert!(
@@ -487,6 +494,7 @@ fn board_arrays_carry_the_recorded_provenance() {
             &options(2, 2, BoardMarginMm::all(5.0), BoardMarginMm::all(20.0)),
             false,
             separation,
+            BoardSerial::Area,
             Resolution::default(),
         )
         .unwrap()
@@ -594,6 +602,7 @@ fn auto_orientation_preserves_packing_and_all_layer_geometry() {
                 ),
                 balanced,
                 separation,
+                BoardSerial::Area,
                 Resolution::default(),
             )
             .unwrap();
@@ -602,6 +611,7 @@ fn auto_orientation_preserves_packing_and_all_layer_geometry() {
                 Some(sheet),
                 balanced,
                 separation,
+                BoardSerial::Area,
                 None,
                 Resolution::default(),
             )
@@ -1586,6 +1596,7 @@ fn board_cell_repeat_places_the_board_by_its_datum() {
             &options(2, 2, BoardMarginMm::all(5.0), BoardMarginMm::all(20.0)),
             false,
             Separation::MouseBite,
+            BoardSerial::Area,
             Resolution::default(),
         )
         .unwrap()
@@ -2072,6 +2083,7 @@ fn mouse_bite_array_routes_slots_bridged_by_perforated_tabs() {
         &options(2, 2, BoardMarginMm::all(5.0), BoardMarginMm::all(20.0)),
         false,
         Separation::MouseBite,
+        BoardSerial::Area,
         resolution,
     )
     .unwrap();
@@ -2148,6 +2160,7 @@ fn a_board_its_tabs_cannot_hold_is_still_panelized_with_a_warning() {
         &options(2, 1, BoardMarginMm::all(5.0), BoardMarginMm::all(20.0)),
         false,
         Separation::MouseBite,
+        BoardSerial::Area,
         Resolution::default(),
     )
     .unwrap();
@@ -2165,6 +2178,7 @@ fn a_board_its_tabs_cannot_hold_is_still_panelized_with_a_warning() {
         &options(2, 1, BoardMarginMm::all(5.0), BoardMarginMm::all(20.0)),
         false,
         Separation::MouseBite,
+        BoardSerial::Area,
         Resolution::default(),
     )
     .unwrap();
@@ -2178,6 +2192,7 @@ fn a_board_with_no_tab_site_cannot_be_panelized() {
         &options(2, 2, BoardMarginMm::all(5.0), BoardMarginMm::all(20.0)),
         false,
         Separation::MouseBite,
+        BoardSerial::Area,
         Resolution::default(),
     )
     .unwrap_err()
@@ -2222,6 +2237,7 @@ fn a_module_castellated_up_to_its_corners_is_held_at_the_corners() {
         &options(2, 2, BoardMarginMm::all(5.0), BoardMarginMm::all(20.0)),
         false,
         Separation::MouseBite,
+        BoardSerial::Area,
         Resolution::default(),
     )
     .unwrap();
@@ -2268,6 +2284,7 @@ fn mouse_bite_margins_must_hold_the_routed_slot_and_tab_landing() {
             },
             false,
             Separation::MouseBite,
+            BoardSerial::Area,
             Resolution::default(),
         )
     };
@@ -2421,6 +2438,7 @@ fn castellated_edges_are_never_scored_and_keep_tabs_a_millimetre_away() {
             &options(2, 2, BoardMarginMm::all(5.0), BoardMarginMm::all(20.0)),
             false,
             separation,
+            BoardSerial::Area,
             Resolution::default(),
         )
         .unwrap_err()
@@ -2447,6 +2465,7 @@ fn corners_hold_a_board_its_straight_sites_cannot() {
         &options(2, 2, BoardMarginMm::all(5.0), BoardMarginMm::all(20.0)),
         false,
         Separation::MouseBite,
+        BoardSerial::Area,
         Resolution::default(),
     )
     .unwrap();
@@ -2489,6 +2508,7 @@ fn rail_art_spec(xml: &str, sheet: AutoSheetSize, labels: &ArrayLabels) -> (Boar
         &options,
         panelization,
         Separation::MouseBite,
+        BoardSerial::Area,
         resolution,
     )
     .unwrap();
@@ -2713,6 +2733,7 @@ fn auto_mouse_bite_arrays_carry_rail_art_when_asked() {
             Some(AutoSheetSize::A7),
             balance,
             separation,
+            BoardSerial::Area,
             labels,
             resolution,
         )
@@ -2767,7 +2788,7 @@ fn auto_mouse_bite_arrays_carry_rail_art_when_asked() {
             .and_then(|attribute| attribute.value)
             .map(|value| ipc.resolve(value).to_string())
     };
-    let (mut blanks, mut texts) = (Vec::new(), Vec::new());
+    let (mut blanks, mut texts, mut boards) = (Vec::new(), Vec::new(), Vec::new());
     for layer_feature in ipc
         .ecad()
         .unwrap()
@@ -2791,6 +2812,10 @@ fn auto_mouse_bite_arrays_carry_rail_art_when_asked() {
                     );
                     assert!((long - 11.4).abs() < 1e-3 && short > 1.5, "{bounds:?}");
                     texts.push(layer);
+                    continue;
+                }
+                Some("board_serial_qr") => {
+                    boards.push(layer);
                     continue;
                 }
                 _ => continue,
@@ -2822,6 +2847,11 @@ fn auto_mouse_bite_arrays_carry_rail_art_when_asked() {
             ["Board_Array_Marking_Bottom", "Board_Array_Marking_Top"]
         );
     }
+    // The boards' own serial area shares the top's layer with the array's.
+    assert_eq!(boards, ["Board_Array_Marking_Top"]);
+    let layers = &ipc.ecad().unwrap().cad_data.layers;
+    let marking = |layer: &&ipc2581::types::Layer| ipc.resolve(layer.name).contains("Marking");
+    assert_eq!(layers.iter().filter(marking).count(), 2);
 
     let error = create(&input, false, Separation::VScore, Some(&labels)).unwrap_err();
     assert!(error.to_string().contains("mouse-bite"), "{error}");
@@ -2920,5 +2950,244 @@ fn rail_art_layer_ladder_follows_the_stackup() {
             (step.x.hypot(step.y) - 1.7).abs() < 0.05 && step.x * first.x + step.y * first.y > 0.0,
             "{centers:?}"
         );
+    }
+}
+
+/// A 30 x 12 mm board from (-2, -3) with copper, mask, legend and courtyard
+/// layers on both sides, a drill layer, and `features`.
+fn serial_board_fixture(features: &str) -> String {
+    let layers = format!(
+        r#"{SURFACE_LAYERS}
+{LEGEND_LAYERS}
+  <Layer name="F.Courtyard" layerFunction="COURTYARD" side="TOP" polarity="POSITIVE"/>
+  <Layer name="B.Courtyard" layerFunction="COURTYARD" side="BOTTOM" polarity="POSITIVE"/>
+  <Layer name="Mask" layerFunction="SOLDERMASK" side="ALL" polarity="POSITIVE"/>
+  <Layer name="Courtyard" layerFunction="COURTYARD" polarity="POSITIVE"/>
+  <Layer name="Drill" layerFunction="DRILL" side="ALL" polarity="POSITIVE"/>"#
+    );
+    board_fixture(&layers, "", &rectangle(-2.0, -3.0, 28.0, 9.0), features)
+}
+
+/// A filled rectangle on `layer`.
+fn rectangle_feature(layer: &str, x0: f64, y0: f64, x1: f64, y1: f64) -> String {
+    format!(
+        r#"<LayerFeature layerRef="{layer}"><Set polarity="POSITIVE"><Features><Polygon>{}</Polygon></Features></Set></LayerFeature>"#,
+        rectangle(x0, y0, x1, y1)
+    )
+}
+
+/// The area an array of `xml` declares for each board's serial: the layer it
+/// is on, its bounds in the board's frame and the module it is sized for.
+fn board_serial_area(xml: &str) -> Option<(String, BBox, String)> {
+    let array = create_board_array_xml(
+        xml,
+        &options(3, 6, BoardMarginMm::all(5.0), BoardMarginMm::all(5.0)),
+    )
+    .unwrap();
+    let ipc = Ipc2581::parse(&array).unwrap();
+    let cell = board_cell_step(&ipc);
+    let mut areas = Vec::new();
+    for step in &ipc.ecad().unwrap().cad_data.steps {
+        for layer_feature in &step.layer_features {
+            for set in &layer_feature.sets {
+                let attribute = |name: &str| {
+                    set.nonstandard_attributes
+                        .slice(&layer_feature.nonstandard_attributes)
+                        .iter()
+                        .find(|attribute| ipc.resolve(attribute.name) == name)
+                        .and_then(|attribute| attribute.value)
+                        .map(|value| ipc.resolve(value).to_string())
+                };
+                if attribute("diode.marking_area").as_deref() != Some("board_serial_qr") {
+                    continue;
+                }
+                // Declared on the cell, once for every board, in the cell's
+                // frame: the board Step is the designer's.
+                assert_eq!(step.name, cell.name);
+                assert_eq!(
+                    attribute("diode.marking_area_symbol").as_deref(),
+                    Some("qr_21x21")
+                );
+                let [blank] = set.features.slice(&layer_feature.features) else {
+                    panic!("a board serial set holds one feature");
+                };
+                let [board] = cell.step_repeats.as_slice() else {
+                    panic!("a cell places one board");
+                };
+                let bounds = drawn_bounds(blank).unwrap();
+                let to_board = Point::new(board.x, board.y);
+                areas.push((
+                    ipc.resolve(layer_feature.layer_ref).to_string(),
+                    BBox::new(bounds.min - to_board, bounds.max - to_board),
+                    attribute("diode.marking_area_module_mm").unwrap(),
+                ));
+            }
+        }
+    }
+    assert!(areas.len() <= 1, "{areas:?}");
+    areas.pop()
+}
+
+fn assert_bounds_close(actual: BBox, expected: (f64, f64, f64, f64)) {
+    let (x0, y0, x1, y1) = expected;
+    assert_point_close(actual.min, Point::new(x0, y0));
+    assert_point_close(actual.max, Point::new(x1, y1));
+}
+
+/// Each board gets a 5 mm square for its own serial where its side is free
+/// for the symbol and the quiet zone of four modules around it: in the middle
+/// of a bare top, beside whatever is in the way, on the bottom when the top
+/// has no room, and nowhere when neither has or when the array is asked to
+/// leave its boards unmarked.
+#[test]
+fn boards_get_a_serial_area_on_the_clearest_free_square_of_a_side() {
+    let (top, bottom) = ("Board_Array_Marking_Top", "Board_Array_Marking_Bottom");
+    let (layer, bounds, module) = board_serial_area(&serial_board_fixture("")).unwrap();
+    // The symbol fills the square: 21 modules in 5 mm.
+    assert_eq!((layer.as_str(), module.as_str()), (top, "0.238"));
+    assert_bounds_close(bounds, (10.5, 0.5, 15.5, 5.5));
+
+    // Each of these covers the top from x = 6 to 22: only the 8 mm on the
+    // left has room for the square, 1 mm inside the edge and its quiet zone,
+    // four modules of 5 / 21 mm, clear.
+    let quiet = 4.0 * 5.0 / 21.0;
+    let hole = r#"<LayerFeature layerRef="Drill"><Set><Hole name="h" diameter="16" platingStatus="NONPLATED" plusTol="0" minusTol="0" x="14" y="3"/></Set></LayerFeature>"#;
+    let in_the_way = [
+        rectangle_feature("F.Courtyard", 6.0, -3.0, 22.0, 9.0),
+        rectangle_feature("F.Silk", 6.0, -3.0, 22.0, 9.0),
+        rectangle_feature("F.Mask", 6.0, -3.0, 22.0, 9.0),
+        // A layer that names neither face is on both.
+        rectangle_feature("Mask", 6.0, -3.0, 22.0, 9.0),
+        rectangle_feature("Courtyard", 6.0, -3.0, 22.0, 9.0),
+        hole.to_string(),
+    ];
+    for feature in &in_the_way {
+        let (layer, bounds, _) = board_serial_area(&serial_board_fixture(feature)).unwrap();
+        assert_eq!(layer, top, "{feature}");
+        assert!(
+            close(bounds.width(), 5.0) && close(bounds.height(), 5.0),
+            "{bounds:?}"
+        );
+        assert!(
+            bounds.min.x >= -1.0 && bounds.min.y >= -2.0 && bounds.max.y <= 8.0,
+            "{bounds:?} for {feature}"
+        );
+        if feature == hole {
+            // Clear of the hole's edge, 8 mm from its centre.
+            let nearest = Point::new(
+                14.0_f64.clamp(bounds.min.x, bounds.max.x),
+                3.0_f64.clamp(bounds.min.y, bounds.max.y),
+            );
+            assert!(
+                (nearest.x - 14.0).hypot(nearest.y - 3.0) >= 8.0 + quiet,
+                "{bounds:?}"
+            );
+        } else {
+            assert!(bounds.max.x <= 6.0 - quiet, "{bounds:?} for {feature}");
+        }
+    }
+
+    // What is on one side is not in the other's way.
+    let covered_top = rectangle_feature("F.Courtyard", -2.0, -3.0, 28.0, 9.0);
+    let (layer, bounds, _) = board_serial_area(&serial_board_fixture(&format!(
+        "{covered_top}{}",
+        rectangle_feature("B.Courtyard", 6.0, -3.0, 22.0, 9.0)
+    )))
+    .unwrap();
+    assert_eq!(layer, bottom);
+    assert!(
+        bounds.min.x >= -1.0 && bounds.max.x <= 6.0 - quiet,
+        "{bounds:?}"
+    );
+
+    // A gap wide enough for the square alone, 1 mm inside the edge, is too
+    // narrow for its quiet zone.
+    let narrow = rectangle_feature("F.Silk", 4.5, -3.0, 28.0, 9.0);
+    let (layer, _, _) = board_serial_area(&serial_board_fixture(&narrow)).unwrap();
+    assert_eq!(layer, bottom);
+
+    let covered = format!(
+        "{covered_top}{}",
+        rectangle_feature("B.Silk", -2.0, -3.0, 28.0, 9.0)
+    );
+    assert!(board_serial_area(&serial_board_fixture(&covered)).is_none());
+    let covered = rectangle_feature("Mask", -2.0, -3.0, 28.0, 9.0);
+    assert!(board_serial_area(&serial_board_fixture(&covered)).is_none());
+
+    // A courtyard the source left incomplete says nothing of where its part
+    // ends, though the piece of it that was read is out of the way.
+    let incomplete = format!(
+        r#"<LayerFeature layerRef="F.Courtyard"><Set polarity="POSITIVE"><Features><Polygon>{}</Polygon></Features><Features><Location x="14" y="3"/><UserPrimitiveRef id="missing"/></Features></Set></LayerFeature>"#,
+        rectangle(-1.0, -2.0, 0.0, -1.0)
+    );
+    assert!(board_serial_area(&serial_board_fixture(&incomplete)).is_none());
+
+    // Asked to leave the boards unmarked, an array declares no area on a
+    // board with room for one, and makes no layer for it.
+    let unmarked = create_board_array(
+        &serial_board_fixture(""),
+        &options(3, 6, BoardMarginMm::all(5.0), BoardMarginMm::all(5.0)),
+        false,
+        Separation::VScore,
+        BoardSerial::Skip,
+        Resolution::default(),
+    )
+    .unwrap()
+    .xml;
+    assert!(!unmarked.contains("diode.marking_area") && !unmarked.contains("Board_Array_Marking"));
+}
+
+/// A design's QR part is where the serial goes when it leaves the board
+/// bare for the mark and its quiet zone, whatever else is free; one with
+/// legend ink in either, with its quiet zone past the board's edge, or
+/// turned too far to hold the symbol, is not.
+#[test]
+fn a_qr_part_left_bare_is_the_board_serial_area() {
+    let part_at = |x: f64, package: &str, rotation: f64, legend: &str| {
+        serial_board_fixture(&format!(
+            r#"<Package name="{package}" type="OTHER" pinOne="UNKNOWN" pinOneOrientation="OTHER">
+      <Outline><Polygon>{}</Polygon><LineDesc lineWidth="0.05" lineEnd="ROUND"/></Outline>
+    </Package>
+    <Component refDes="QR1" packageRef="{package}" part="QR" layerRef="BOTTOM" mountType="SMT">
+      <Xform rotation="{rotation}" mirror="true"/><Location x="{x}" y="3"/>
+    </Component>
+    {legend}"#,
+            rectangle(-2.75, -2.75, 2.75, 2.75)
+        ))
+    };
+    let part =
+        |package: &str, rotation: f64, legend: &str| part_at(20.0, package, rotation, legend);
+    let (top, bottom) = ("Board_Array_Marking_Top", "Board_Array_Marking_Bottom");
+    let middle_of_the_top = (10.5, 0.5, 15.5, 5.5);
+
+    let (layer, bounds, module) = board_serial_area(&part("QR_5mm_3", 90.0, "")).unwrap();
+    assert_eq!((layer.as_str(), module.as_str()), (bottom, "0.238"));
+    assert_bounds_close(bounds, (17.5, 0.5, 22.5, 5.5));
+
+    // Legend ink past the quiet zone, 0.95 mm around the square, is not in
+    // the way, and ink on the other side is not either.
+    let beside = |x: f64, layer: &str| line_feature(layer, (x, 0.5), (x, 5.5), 0.12);
+    for clear in [beside(16.4, "B.Silk"), beside(20.0, "F.Silk")] {
+        let (layer, bounds, _) = board_serial_area(&part("QR_5mm_3", 90.0, &clear)).unwrap();
+        assert_eq!(layer, bottom, "{clear}");
+        assert_bounds_close(bounds, (17.5, 0.5, 22.5, 5.5));
+    }
+
+    // A larger part takes larger modules.
+    let (layer, bounds, module) = board_serial_area(&part("QR_8mm", 0.0, "")).unwrap();
+    assert_eq!((layer.as_str(), module.as_str()), (bottom, "0.38"));
+    assert_bounds_close(bounds, (16.0, -1.0, 24.0, 7.0));
+
+    let filled = rectangle_feature("B.Silk", 17.5, 0.5, 22.5, 5.5);
+    for unusable in [
+        part("QR_5mm_3", 90.0, &filled),
+        part("QR_5mm_3", 90.0, &beside(16.7, "B.Silk")),
+        part("QR_5mm_3", 45.0, ""),
+        // On the board to x = 27.5, but its quiet zone passes the edge at 28.
+        part_at(25.0, "QR_5mm_3", 90.0, ""),
+    ] {
+        let (layer, bounds, _) = board_serial_area(&unusable).unwrap();
+        assert_eq!(layer, top);
+        assert_bounds_close(bounds, middle_of_the_top);
     }
 }

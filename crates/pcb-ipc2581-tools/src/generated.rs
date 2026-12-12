@@ -12,8 +12,9 @@ use ipc2581::write;
 use pcb_ir::dialects::ipc::{
     ARRAY_SEPARATION_ATTRIBUTE_NAME, ARRAY_SEPARATION_MOUSE_BITE_VALUE,
     COPPER_BALANCE_ATTRIBUTE_NAME, CopperBalanceKind, MARKING_AREA_ATTRIBUTE_NAME,
-    MARKING_AREA_MODULE_ATTRIBUTE_NAME, MARKING_AREA_SERIAL_DATA_MATRIX_VALUE,
-    MARKING_AREA_SERIAL_TEXT_VALUE, MARKING_AREA_SYMBOL_ATTRIBUTE_NAME,
+    MARKING_AREA_BOARD_SERIAL_QR_VALUE, MARKING_AREA_MODULE_ATTRIBUTE_NAME,
+    MARKING_AREA_SERIAL_DATA_MATRIX_VALUE, MARKING_AREA_SERIAL_TEXT_VALUE,
+    MARKING_AREA_SYMBOL_ATTRIBUTE_NAME,
 };
 
 /// Only board-array tooling generates named holes today; the prefix stays
@@ -30,7 +31,7 @@ pub(crate) struct GeneratedLayerFeature {
     pub copper_balance: Option<CopperBalanceKind>,
     /// Declares the set's holes mouse bites, which perforate breakaway tabs.
     pub mouse_bites: bool,
-    /// Declares the set's copper kept blank for a serial number marked on
+    /// Declares the set an area kept blank for a serial number marked on
     /// each panel later.
     pub serial_marking: Option<SerialMarking>,
     pub spec_refs: Vec<String>,
@@ -48,6 +49,12 @@ pub(crate) enum SerialMarking {
     },
     /// The serial number as human-readable text, sized by the area.
     Text,
+    /// A QR code of this size, of the serial of the board the area is on.
+    BoardQr {
+        /// As `qr_21x21`: modules a side, without the quiet zone.
+        symbol: &'static str,
+        module_mm: f64,
+    },
 }
 
 /// Sequential names for generated holes, unique within one Step.
@@ -95,14 +102,20 @@ pub(crate) fn write_generated_layer_feature(
             ARRAY_SEPARATION_MOUSE_BITE_VALUE,
         );
     }
-    match layer_feature.serial_marking {
-        Some(SerialMarking::DataMatrix { symbol, module_mm }) => {
-            write_nonstandard_attribute(
-                writer,
-                MARKING_AREA_ATTRIBUTE_NAME,
-                "STRING",
+    if let Some(marking) = layer_feature.serial_marking {
+        let (area, symbol) = match marking {
+            SerialMarking::DataMatrix { symbol, module_mm } => (
                 MARKING_AREA_SERIAL_DATA_MATRIX_VALUE,
-            );
+                Some((symbol, module_mm)),
+            ),
+            SerialMarking::Text => (MARKING_AREA_SERIAL_TEXT_VALUE, None),
+            SerialMarking::BoardQr { symbol, module_mm } => (
+                MARKING_AREA_BOARD_SERIAL_QR_VALUE,
+                Some((symbol, module_mm)),
+            ),
+        };
+        write_nonstandard_attribute(writer, MARKING_AREA_ATTRIBUTE_NAME, "STRING", area);
+        if let Some((symbol, module_mm)) = symbol {
             write_nonstandard_attribute(
                 writer,
                 MARKING_AREA_SYMBOL_ATTRIBUTE_NAME,
@@ -111,13 +124,6 @@ pub(crate) fn write_generated_layer_feature(
             );
             write_double_attribute(writer, MARKING_AREA_MODULE_ATTRIBUTE_NAME, module_mm);
         }
-        Some(SerialMarking::Text) => write_nonstandard_attribute(
-            writer,
-            MARKING_AREA_ATTRIBUTE_NAME,
-            "STRING",
-            MARKING_AREA_SERIAL_TEXT_VALUE,
-        ),
-        None => {}
     }
     for spec_ref in &layer_feature.spec_refs {
         write::spec_ref(writer, spec_ref);
