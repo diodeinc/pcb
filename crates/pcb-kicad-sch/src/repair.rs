@@ -1181,19 +1181,21 @@ fn relocation_candidates(
         | SchematicIssue::UnexpectedConnection { islands, .. } => islands,
         _ => return BTreeSet::new(),
     };
+    // The document was already reduced, so its hierarchy resolves.
+    let managed = crate::connectivity::managed_symbol_slots(document).unwrap_or_default();
     for island in issue_islands
         .iter()
         .filter_map(|island| islands.get(island))
     {
         for terminal in &island.terminals {
-            collect_terminal_symbols(document, terminal, &mut candidates);
+            collect_terminal_symbols(&managed, terminal, &mut candidates);
         }
     }
     candidates
 }
 
 fn collect_terminal_symbols(
-    document: &SchDocument,
+    managed: &[crate::connectivity::ManagedSymbolSlot],
     terminal: &Terminal,
     candidates: &mut BTreeSet<SymbolLocation>,
 ) {
@@ -1205,17 +1207,9 @@ fn collect_terminal_symbols(
             candidates.insert(location.clone());
         }
         ComponentIdentity::ManagedPath(path) => {
-            for page in &document.pages {
-                for symbol in page.items.iter().filter_map(|item| match item {
-                    SchItem::Symbol(symbol) => Some(symbol),
-                    _ => None,
-                }) {
-                    if symbol.field_value("Path") == Some(path) {
-                        candidates.insert(SymbolLocation {
-                            page_id: page.id.clone(),
-                            symbol_id: symbol.id.clone(),
-                        });
-                    }
+            for managed in managed {
+                if managed.slot.component_path() == path {
+                    candidates.insert(managed.location.clone());
                 }
             }
         }
@@ -2068,6 +2062,7 @@ mod tests {
             size: Some(Point::new(20.0, 20.0)),
             name: None,
             file: SymbolField::new("Sheetfile", "child.kicad_sch", Point::default()),
+            path: None,
             pins: vec![SheetPin {
                 effects: Default::default(),
                 id: "pin".to_string(),

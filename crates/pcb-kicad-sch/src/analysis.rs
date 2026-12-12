@@ -459,7 +459,7 @@ fn inspect_no_connects_with_precomputed(
     document: &SchDocument,
     netlist: &Schematic,
     hidden: &PhysicalConnectivity,
-    pins: &BTreeMap<PhysicalPinRef, Terminal>,
+    pins: &[(PhysicalPinRef, Terminal)],
 ) -> (Vec<NoConnectTarget>, Vec<SchematicIssue>) {
     let expected_not_connected = not_connected_terminals(netlist);
     let expected_connected = connected_component_terminals(netlist);
@@ -469,12 +469,15 @@ fn inspect_no_connects_with_precomputed(
         for (id, terminal) in terminals.iter().enumerate() {
             index.insert(terminal, id);
         }
+        let mut seen = BTreeSet::new();
         pins.iter()
             .filter(|(_, pin_terminal)| {
                 index
                     .matching(pin_terminal)
                     .any(|id| matches_physical_terminal(pin_terminal, terminals[id]))
             })
+            // Each instance of a shared page reports the same physical pin.
+            .filter(|(pin, _)| seen.insert(pin))
             .map(|(pin, _)| pin.no_connect_target())
             .collect::<Vec<_>>()
     };
@@ -882,7 +885,11 @@ fn managed_terminals_by_visibility(
 ) -> anyhow::Result<(Vec<Terminal>, Vec<Terminal>)> {
     use rayon::prelude::*;
 
+    let module_paths = crate::connectivity::kicad::module_paths_by_page(document)?;
+    let root_module = BTreeSet::from([String::new()]);
     let page_work = |page: &crate::SchPage| -> anyhow::Result<(Vec<Terminal>, Vec<Terminal>)> {
+        // A page no root reaches keeps its paths as written.
+        let modules = module_paths.get(page.id.as_str()).unwrap_or(&root_module);
         let mut visible = Vec::new();
         let mut hidden = Vec::new();
         let mut definitions = BTreeMap::new();
@@ -910,16 +917,21 @@ fn managed_terminals_by_visibility(
                     entry.insert(symbol::ParsedSymbolDefinition::parse(definition)?)
                 }
             };
-            for pin in parsed.placed_pins(placed)? {
-                let terminal = Terminal::ComponentPin {
-                    component: ComponentIdentity::ManagedPath(component_path.to_string()),
-                    pin_name: pin.name,
-                    pin_numbers: pin.numbers,
-                };
-                if pin.hidden {
-                    hidden.push(terminal);
-                } else {
-                    visible.push(terminal);
+            let pins = parsed.placed_pins(placed)?;
+            for module in modules {
+                let component_path =
+                    crate::connectivity::kicad::join_module_path(module, component_path);
+                for pin in &pins {
+                    let terminal = Terminal::ComponentPin {
+                        component: ComponentIdentity::ManagedPath(component_path.clone()),
+                        pin_name: pin.name.clone(),
+                        pin_numbers: pin.numbers.clone(),
+                    };
+                    if pin.hidden {
+                        hidden.push(terminal);
+                    } else {
+                        visible.push(terminal);
+                    }
                 }
             }
         }
@@ -1131,13 +1143,32 @@ fn collect_component_issues(
         }
     }
 
+    // A symbol's UUID follows the slot written on it, which is relative to
+    // its sheet instance's module on shared sheets.
+    let expected_symbol_ids = observed
+        .components
+        .iter()
+        .filter_map(|component| {
+            let ComponentOrigin::KiCad(location) = &component.origin else {
+                return None;
+            };
+            let relative = component.relative_slot.as_ref()?;
+            Some((
+                (component.managed_slot.as_ref()?, location),
+                relative.symbol_id(),
+            ))
+        })
+        .collect::<BTreeMap<_, _>>();
     for (slot, locations) in observed_locations {
         if !expected_slots.contains(&slot) {
             issues.push(SchematicIssue::UnexpectedSymbol { slot, locations });
             continue;
         }
-        let expected_symbol_id = slot.symbol_id();
         for location in locations {
+            let expected_symbol_id = expected_symbol_ids
+                .get(&(&slot, &location))
+                .cloned()
+                .unwrap_or_else(|| slot.symbol_id());
             if location.symbol_id != expected_symbol_id {
                 issues.push(SchematicIssue::MismatchedSymbolId {
                     slot: slot.clone(),

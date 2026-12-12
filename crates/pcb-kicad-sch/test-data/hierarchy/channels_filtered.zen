@@ -1,0 +1,13 @@
+"""The channels of channels.zen, with a filter capacitor added to every channel."""
+
+Project(name="Channels", path="kicad", layout=False)
+
+Channel = Module("channel.zen")
+
+SOURCE = Net("SOURCE")
+SINK = Net("SINK")
+
+Channel(name="CH_A", filtered=True, INPUT=SOURCE, OUTPUT=SINK)
+Channel(name="CH_B", filtered=True, INPUT=SOURCE, OUTPUT=SINK)
+Channel(name="CH_C", filtered=True, INPUT=SOURCE, OUTPUT=SINK)
+Channel(name="CH_D", filtered=True, INPUT=SOURCE, OUTPUT=SINK)

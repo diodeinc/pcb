@@ -11,7 +11,8 @@ mod zener;
 
 pub(crate) use bus_name::bus_member_names;
 pub use kicad::{
-    ConnectivityItemRef, PhysicalConnectivity, PhysicalIsland, PinVisibility, points_connect,
+    ConnectivityItemRef, ManagedSymbolSlot, PhysicalConnectivity, PhysicalIsland, PinVisibility,
+    managed_symbol_slots, points_connect,
 };
 pub(crate) use kicad::{
     CutGraph, CutNode, PhysicalPinRef, bus_aliases, cut_graph, reduce_with_provenance,

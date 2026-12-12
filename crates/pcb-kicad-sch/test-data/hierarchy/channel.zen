@@ -1,0 +1,18 @@
+"""Linked child schematic placed once per channel."""
+
+Project(name="Channel", path="kicad", layout=False)
+
+Resistor = Module("@stdlib/generics/Resistor.zen")
+Capacitor = Module("@stdlib/generics/Capacitor.zen")
+
+resistance = config("resistance", str, default="1kohms")
+filtered = config("filtered", bool, default=False)
+INPUT = io("INPUT", Net, direction="input")
+OUTPUT = io("OUTPUT", Net, direction="output")
+MID = Net("MID")
+
+Resistor(name="R1", value=resistance, package="0402", P1=INPUT, P2=MID)
+Resistor(name="R2", value="10kohms", package="0402", P1=MID, P2=OUTPUT)
+
+if filtered:
+    Capacitor(name="C1", value="100nF", package="0402", P1=MID, P2=OUTPUT)

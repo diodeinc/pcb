@@ -8,6 +8,10 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+### Added
+
+- KiCad schematics can place one sheet file for several module instances, such as repeated channels. Give each sheet a hidden `Path` field naming its module and write the shared page's symbol `Path`s and local labels relative to that module. Analysis, `pcb build` and `pcb apply schematic` check every instance; apply keeps equal instances on the shared page, moves an instance whose parts or drawing diverge to its own page, and moves it back when it matches again.
+
 ### Fixed
 
 - `pcb ipc2581 odb` writes islands that share an edge as separate surfaces, preserving their geometry and net.

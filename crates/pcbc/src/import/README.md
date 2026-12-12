@@ -216,8 +216,10 @@ its own reference designators, and a nested dict per nested sheet; matching name
 omitted. An instance whose parts, flags, or connectivity differ from the first gets its
 own module with a warning.
 
-The persistent schematic, like `pcb apply schematic` for repeated modules, keeps one page
-per instance. Binding therefore gives every further instance a copy of the sheet file,
+The imported schematic keeps one page per instance, as `pcb apply schematic` generates for
+repeated modules. (Apply also accepts one page shared by several instances through sheet
+`Path` fields; import does not produce that yet.) Binding therefore gives every further
+instance a copy of the sheet file,
 `<stem>_2.kicad_sch` and so on, with a new page UUID; each file keeps only its own
 instance's annotations. The source archive keeps the original single file. Reimporting
 from the generated project sees separate files and generates separate modules.

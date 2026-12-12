@@ -13,6 +13,11 @@ pub struct ConnectivityGraph {
 pub struct ComponentNode {
     /// Managed component identity supplied by the source, when available.
     pub managed_slot: Option<SymbolSlotKey>,
+    /// The slot as written on a KiCad symbol whose sheet instance places a
+    /// module, relative to that module. It derives the symbol's UUID, which
+    /// all instances of a shared sheet share. `None` when it equals
+    /// `managed_slot`.
+    pub relative_slot: Option<SymbolSlotKey>,
     pub origin: ComponentOrigin,
 }
 
