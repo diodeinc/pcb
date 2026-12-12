@@ -1556,6 +1556,55 @@ fn grid_cells(a: Point, b: Point, pad: f64) -> impl Iterator<Item = (i32, i32)> 
     span(a.x, b.x).flat_map(move |gx| span(a.y, b.y).map(move |gy| (gx, gy)))
 }
 
+/// Half the chord at `offset` from a circle's centre, or equivalently
+/// the distance to a chord of width `2 * offset`.
+fn half_chord(radius: f64, offset: f64) -> f64 {
+    (radius * radius - offset * offset).max(0.).sqrt()
+}
+
+/// Does the rim cover the full minimum neck on this wall's round end?
+fn rim_spans_chord(
+    ring: &[Point],
+    start: usize,
+    (center, radius): (Point, f64),
+    (nearest, rim_radius): (Point, f64),
+    half: f64,
+) -> bool {
+    let distance = center.distance_to(nearest);
+    let reach = half_chord(radius, half);
+    if distance <= reach + half_chord(rim_radius, half) {
+        return true; // Even a single round cap spans the chord.
+    }
+    if distance > reach + rim_radius {
+        return false; // Even an infinite straight rim falls short.
+    }
+
+    // A short flat can end before the chord does. Follow only the connected
+    // overlap around the cap: each tip can lie under a different segment.
+    let normal = (nearest - center) / distance;
+    let mid = center + normal * reach;
+    let offset = Point::new(-normal.y, normal.x) * half;
+    let tips = [mid - offset, mid + offset];
+    let n = ring.len() - 1;
+    let mut covered = [false; 2];
+    for (mut i, step) in [(start, 1), (start + 1, n - 1)] {
+        for _ in 0..n {
+            let j = (i + step) % n;
+            for (hit, p) in covered.iter_mut().zip(tips) {
+                *hit |= point_segment_distance(p, ring[i], ring[j]) <= rim_radius;
+            }
+            if covered == [true; 2] {
+                return true;
+            }
+            if ring[j].distance_to(center) >= radius + rim_radius {
+                break;
+            }
+            i = j;
+        }
+    }
+    false
+}
+
 /// Drop walls whose capsule comes within `STROKE_ACCURACY` of a non-adjacent
 /// wall or rim ring without overlapping in a neck >= `min_copper` wide, unless
 /// a third stroke buries the contact. Repeats until stable (dropping a wall can
@@ -1568,6 +1617,7 @@ fn drop_pinching_walls(
     deep: impl Fn(Point) -> bool,
 ) {
     let min_gap = STROKE_ACCURACY.max_error_mm();
+    let half = 0.5 * min_copper;
     while !edges.is_empty() {
         let walls = edges.len();
         // Owner: wall index for walls, `walls + ring` for each rim ring.
@@ -1597,13 +1647,15 @@ fn drop_pinching_walls(
                 .filter(|&&k| k != ka && k != kb)
                 .any(|&k| {
                     let (a, b, r, _) = strokes[k];
-                    point_segment_distance(p, a, b) <= r - 0.5 * min_copper
+                    point_segment_distance(p, a, b) <= r - half
                 })
         };
         let mut drop = vec![false; walls];
         // Two strokes can meet in several grid cells. Keep the first visit
         // so equal-gap contacts are still resolved in grid order.
         let mut visited = vec![usize::MAX; strokes.len()];
+        // Closest approach per joint and wall part (cap or side).
+        let mut closest = FxHashMap::default();
         for i in 0..walls {
             let (a0, a1, ra, _) = strokes[i];
             if deep(a0) && deep(a1) {
@@ -1611,8 +1663,6 @@ fn drop_pinching_walls(
             }
             let ends = [vertex_key(a0), vertex_key(a1)];
             let reach = BBox::spanning(a0, a1).expand(ra + min_gap);
-            // Closest approach per joint and wall part (cap or side).
-            let mut closest = FxHashMap::default();
             for &k in grid_cells(a0, a1, ra + min_gap)
                 .filter_map(|key| grid.get(&key))
                 .flatten()
@@ -1629,24 +1679,48 @@ fn drop_pinching_walls(
                     continue;
                 }
                 let (pa, pb, ta, tb) = segment_contact(a0, a1, b0, b1);
-                let gap = pa.distance_to(pb) - ra - rb;
+                let distance = pa.distance_to(pb);
+                let gap = distance - ra - rb;
                 if gap >= min_gap {
                     continue;
                 }
-                // A round bend grazing the wall's side can split off a thin
-                // neck when flattened. Check it separately, even if the
-                // preceding rim segment makes a strong joint.
                 let side = 0.0 < ta && ta < 1.0;
-                let graze = side && (-min_gap..0.).contains(&gap);
+                let cap = tb == 0.0 || tb == 1.0;
+                let rim_segment = owner
+                    .checked_sub(walls)
+                    .map(|r| (&rim[r], k - ring_starts[r]));
+                let graze = side && cap && (-min_gap..0.).contains(&gap);
                 let mut joint = k;
-                if owner >= walls && !graze {
-                    let first = ring_starts[owner - walls];
-                    let last = first + rim[owner - walls].len() - 2;
-                    while point_segment_distance(strokes[joint].0, a0, a1) < ra + rb + min_gap {
-                        joint = if joint == first { last } else { joint - 1 };
-                        if joint == k {
-                            joint = first;
-                            break;
+                if let Some((ring, start)) = rim_segment {
+                    let n = ring.len() - 1;
+                    if graze {
+                        // A grazing bend can separate from a strong joint when
+                        // flattened. Ignore it only if the entire overlap is
+                        // past both end diameters, inside the continuing leg.
+                        let (from, to) = if tb == 0. {
+                            (b1, ring[(start + n - 1) % n])
+                        } else {
+                            (b0, ring[(start + 2) % n])
+                        };
+                        let radial = (pa - pb) * (rb / distance);
+                        let span = half_chord(rb, distance - ra);
+                        let ahead = |v: Point| dot(v, radial) > span * v.length();
+                        if ahead(pb - from) && ahead(to - pb) {
+                            continue;
+                        }
+                    } else {
+                        // A joint starts where the rim first reaches the wall.
+                        let first = k - start;
+                        while point_segment_distance(strokes[joint].0, a0, a1) < ra + rb + min_gap {
+                            joint = if joint == first {
+                                first + n - 1
+                            } else {
+                                joint - 1
+                            };
+                            if joint == k {
+                                joint = first;
+                                break;
+                            }
                         }
                     }
                 }
@@ -1654,17 +1728,23 @@ fn drop_pinching_walls(
                 let key = (joint, ta == 0.0, ta == 1.0, left, graze);
                 if closest.get(&key).is_none_or(|&(g, _, _, _)| gap < g) {
                     let contact = pa + (pb - pa) * (ra / (ra + rb));
-                    let cb = (tb == 0.0 || tb == 1.0).then_some(rb);
-                    closest.insert(key, (gap, contact, cb, k));
+                    let sound = if let Some((ring, start)) = rim_segment
+                        && !side
+                    {
+                        rim_spans_chord(ring, start, (pa, ra), (pb, rb), half)
+                    } else {
+                        let a = if side { ra } else { half_chord(ra, half) };
+                        let b = if cap { half_chord(rb, half) } else { rb };
+                        distance <= a + b
+                    };
+                    closest.insert(key, (gap, contact, sound, k));
                 }
             }
-            for ((_, s, e, ..), (gap, contact, cb, k)) in closest {
-                let owner = strokes[k].3;
-                if (gap < 0.0 && neck_width((s || e).then_some(ra), cb, -gap) >= min_copper)
-                    || buried(contact, i, k)
-                {
+            for (_, (_, contact, sound, k)) in closest.drain() {
+                if sound || buried(contact, i, k) {
                     continue;
                 }
+                let owner = strokes[k].3;
                 // Drop the wall clipped nearest the contact, else the shorter.
                 let score = |k: usize| {
                     let e = edges[k];
@@ -1855,25 +1935,6 @@ fn ring_bbox(ring: &[[f64; 2]]) -> BBox {
         bbox.include_point(Point::new(x, y));
     }
     bbox
-}
-
-/// Width of the copper neck where two strokes overlap by `overlap` (`Some(r)`
-/// at a round cap, `None` along a straight side), or infinite when no waist
-/// forms (parallel sides, or chord past a centre).
-fn neck_width(ra: Option<f64>, rb: Option<f64>, overlap: f64) -> f64 {
-    let (r, x) = match (ra, rb) {
-        (Some(ra), Some(rb)) => {
-            let d = ra + rb - overlap;
-            let x = (d * d + ra * ra - rb * rb) / (2.0 * d);
-            if !(d > 0.0 && (0.0..d).contains(&x)) {
-                return f64::INFINITY;
-            }
-            (ra, x)
-        }
-        (Some(r), None) | (None, Some(r)) if overlap < r => (r, r - overlap),
-        _ => return f64::INFINITY,
-    };
-    2.0 * (r * r - x * x).max(0.0).sqrt()
 }
 
 /// Closest points of two segments and their parameters in `0..=1` (0 or 1 at
@@ -2177,6 +2238,27 @@ mod tests {
         assert_eq!(kept(0.06), 2); // 35 µm gap
         assert_eq!(kept(-0.3), 2); // 0.52 mm neck
 
+        // An 11 µm overlap would give a 0.209 mm neck against a straight
+        // rim. A short flat between two bends rolls off before that width.
+        let flat = |half: f64, outer: f64| {
+            let mut edges = vec![wall(Point::new(-0.8, 0.), Point::ZERO)];
+            let rim = [
+                (0.711, -half),
+                (0.711, half),
+                (outer, 0.15),
+                (2., 1.),
+                (2., -1.),
+                (outer, -0.15),
+                (0.711, -half),
+            ];
+            let rim = rim.map(|(x, y)| Point::new(x, y)).to_vec();
+            drop_pinching_walls(&mut edges, &[rim], 0.44, V1.min_copper_web_mm, |_| false);
+            edges.len()
+        };
+        assert_eq!(flat(0.02, 1.), 0);
+        assert_eq!(flat(0.12, 1.), 1);
+        assert_eq!(flat(0.02, 0.711), 1); // Subdividing the flat changes nothing.
+
         // One rim ring touching both sides of a wall: a sound 0.35 mm joint
         // below must not hide a 0.06 mm graze above.
         let ring = |top: f64, between: f64, other_top: f64| {
@@ -2219,6 +2301,18 @@ mod tests {
         // separate from the stronger contact when the round join flattens.
         assert_eq!(kept(ring(0.65, 0.598, 0.5)), 0);
         assert_eq!(kept(ring(0.65, 0.55, 0.5)), 1);
+
+        // A steeper taper covers the same 2 µm overlap. Put the bend at
+        // the ring seam and approach it from both directions.
+        let mut taper = ring(0.9, 0.598, 0.5);
+        taper.pop();
+        taper.rotate_left(7);
+        taper.push(taper[0]);
+        assert_eq!(kept(taper.clone()), 1);
+        taper.reverse();
+        assert_eq!(kept(taper), 1);
+        // The continuing stroke still needs a sound joint of its own.
+        assert_eq!(kept(ring(0.9, 0.5999, 0.582)), 0);
 
         // A narrow wall crossing the rim next to a bend: the crossing segment
         // covers the bend's 1 µm cap overlap, so the wall stays.
