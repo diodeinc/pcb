@@ -6,6 +6,66 @@ pub(super) fn res(tolerance_mm: f64) -> Resolution {
 }
 
 #[test]
+fn closer_region_tracks_the_hyperbola_between_unequal_disks() {
+    // Two 0.61 mm apertures at 0.8 mm pitch, with the second enlarged
+    // by the required separation. Their disks overlap at the centreline.
+    let resolution = Resolution::new(0.0, GeometryAccuracy::micrometres(1));
+    let disk = ContourSet::from_contours(
+        &[shapes::circle(0.61).unwrap()],
+        FillRule::NonZero,
+        resolution,
+    )
+    .unwrap();
+    let other = disk
+        .translated(Point::new(0.8, 0.0))
+        .unwrap()
+        .disk_dilate(0.243)
+        .unwrap();
+    let share = disk
+        .closer_region(&other, rect(-1.2, -1.2, 1.2, 1.2))
+        .unwrap();
+    let boundary = share.prepare_query();
+    for i in 2..=10 {
+        let y = i as f64 / 10.0;
+        let a = 0.243 / 2.0;
+        let x = 0.4 - a * (1.0 + y * y / (0.4 * 0.4 - a * a)).sqrt();
+        let error = boundary.signed_distance(Point::new(x, y)).unwrap().mm;
+        assert!(error.abs() < 0.001, "at {y}: {error}");
+    }
+}
+
+#[test]
+fn closer_region_follows_the_exposed_bisectors_even_when_sites_overlap() {
+    let bounds = rect(-2.0, -2.0, 2.0, 2.0);
+    let resolution = Resolution::new(0.0, GeometryAccuracy::micrometres(1));
+    let rectangle = |x0, y0, x1, y1| ContourSet::rectangle(rect(x0, y0, x1, y1), resolution);
+    let own = rectangle(-1.0, -0.5, 0.0, 0.5);
+    let slot = rectangle(-0.2, -0.1, 0.6, 0.1).disk_dilate(0.2).unwrap();
+    let other = slot.union(&rectangle(-1.5, 1.0, 1.5, 1.2)).unwrap();
+    let share = own.closer_region(&other, bounds).unwrap();
+    let a = own.prepare_query();
+    let b = other.prepare_query();
+    let result = share.prepare_query();
+    for i in -49..50 {
+        for j in -49..50 {
+            let p = Point::new(i as f64 * 0.04, j as f64 * 0.04);
+            let da = a.signed_distance(p).unwrap().mm.max(0.0);
+            let db = b.signed_distance(p).unwrap().mm;
+            if (da - db).abs() > 0.001 {
+                assert_eq!(result.contains_regular_point(p), da < db, "{p:?}");
+            }
+        }
+    }
+    assert!(own.closer_region(&own, bounds).unwrap().is_empty());
+    assert_eq!(
+        own.closer_region(&ContourSet::empty(res(0.0)), bounds)
+            .unwrap()
+            .area(),
+        16.0
+    );
+}
+
+#[test]
 fn indexed_union_keeps_holes_separated_islands_contacts_and_budgets() {
     let resolution = res(0.0);
     let rectangle = |x0, y0, x1, y1| ContourSet::rectangle(rect(x0, y0, x1, y1), resolution);

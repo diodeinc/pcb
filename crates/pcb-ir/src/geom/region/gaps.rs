@@ -44,7 +44,7 @@ pub(crate) struct TwoSidedResidualComponent {
     pub axis: Vec<WidthAxis>,
 }
 
-/// Failure to construct a narrow void's medial axis for gap regularization.
+/// Failure to construct a boundary Voronoi diagram or regularize a gap.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GapRegularizationError(String);
 
@@ -62,6 +62,100 @@ impl From<AccuracyError> for GapRegularizationError {
 }
 
 impl ContourSet {
+    /// The part of `bounds` closer to this filled region than to `other`.
+    /// Overlap belongs to `other`. Distances are to the supplied polygons;
+    /// the accuracy budget covers snapping and flattening the bisector.
+    pub fn closer_region(
+        &self,
+        other: &Self,
+        bounds: BBox,
+    ) -> Result<Self, GapRegularizationError> {
+        let window = Self::rectangle(bounds, self.resolution);
+        if self.is_empty() || window.is_empty() {
+            return Ok(Self::empty(self.resolution));
+        }
+        if other.is_empty() {
+            return Ok(window);
+        }
+
+        // Outside the union only exposed edges can win. Resolve crossings before
+        // building the diagram, keeping the source vertices along straight runs.
+        let walls = voronoi_walls(
+            self,
+            self.rings()
+                .chain(other.rings())
+                .map(|r| r.to_vec())
+                .collect(),
+        );
+        if walls.is_empty() {
+            return Err(GapRegularizationError(
+                "sites collapsed on the Voronoi grid".into(),
+            ));
+        }
+        let own = self.prepare_query();
+        let rival = other.prepare_query();
+        let extent = walls.bbox.union(bounds);
+        let origin = walls.bbox.min;
+        // A frame farther away than any real site closes the exterior cells
+        // without taking any of the requested window.
+        let span = extent.width().hypot(extent.height());
+        let frame = Self::rectangle(extent.expand(2.0 * span), self.resolution);
+        // The overlay split every crossing, so one midpoint identifies the
+        // owner of the entire exposed segment. The frame owns no output.
+        let ours: Vec<_> = walls
+            .edges()
+            .map(|(a, b)| {
+                let mid = (a + b) * 0.5;
+                let distance =
+                    |region: &PreparedRegion| region.signed_distance(mid).unwrap().mm.abs();
+                distance(&own) < distance(&rival)
+            })
+            .collect();
+        let mut segments = Vec::new();
+        for (a, b) in walls.edges().chain(frame.edges()) {
+            segments.push(VoronoiLine::new(
+                quantize_voronoi_point(a, origin)?,
+                quantize_voronoi_point(b, origin)?,
+            ));
+        }
+        let diagram = VoronoiBuilder::<i32>::default()
+            .with_segments(segments.iter())
+            .and_then(VoronoiBuilder::build)
+            .map_err(gap_regularization_error)?;
+        let scale = VORONOI_COORDINATES_PER_MM;
+        let prior =
+            self.uncertainty_mm.max(other.uncertainty_mm) + std::f64::consts::SQRT_2 / scale;
+        let error = self.budget().min(other.budget()).allowance(prior)?;
+        let mut rings = Vec::new();
+        for cell in diagram
+            .cells()
+            .iter()
+            .filter(|c| ours.get(c.source_index().usize()) == Some(&true))
+        {
+            let mut ring = Vec::new();
+            for edge in diagram.cell_edge_iterator(cell.id()) {
+                let mut samples =
+                    voronoi_edge_samples(&diagram, edge, &segments, &window, span, scale, error)?;
+                samples.pop(); // The next edge starts at this vertex.
+                ring.extend(
+                    samples
+                        .into_iter()
+                        .map(|[x, y]| [origin.x + x / scale, origin.y + y / scale]),
+                );
+            }
+            if ring.len() >= 3 {
+                rings.push(ring);
+            }
+        }
+        let mut cells = Self::from_rings(rings, FillRule::NonZero, self.resolution)?;
+        cells.uncertainty_mm += prior + error;
+        // Inside the union, distance to a boundary is not distance to the solid.
+        Ok(cells
+            .union(self)?
+            .difference(other)?
+            .intersection(&window)?)
+    }
+
     /// The component of each ring, by ring index, and the ring bounding each
     /// component. Regularized rings nest without crossing and holes are
     /// wound opposite their outer ring, so a hole belongs to the smallest
@@ -1112,24 +1206,14 @@ fn narrow_void_keep_out(
     Ok(ContourSet::union_all(source.resolution, keep_out)?)
 }
 
-fn narrow_void_medial_axis_keep_out(
-    source: &ContourSet,
-    narrow_voids: &ContourSet,
-    radius: f64,
-) -> Result<ContourSet, GapRegularizationError> {
-    if narrow_voids.is_empty() {
-        return Ok(ContourSet::empty(source.resolution));
-    }
-    let accuracy = source.budget();
+fn voronoi_walls(source: &ContourSet, rings: Vec<super::Ring>) -> ContourSet {
     // The diagram takes integer segments that meet only at their ends.
     // Rounding each vertex on its own can swap walls a few nanometres
-    // apart, so the material near the voids is resolved on the diagram's
+    // apart, so the boundaries are resolved on the diagram's
     // grid instead, which keeps a vertex at every contact it creates.
-    let walls = ContourSet::from_regularized(
+    ContourSet::from_regularized(
         integer_shapes_on_grid(
-            source
-                .reaching(narrow_voids.bbox.expand(radius))
-                .into_rings(),
+            rings,
             FillRule::NonZero,
             1.0 / VORONOI_COORDINATES_PER_MM,
             IntOverlayOptions::keep_output_points(),
@@ -1145,6 +1229,23 @@ fn narrow_void_medial_axis_keep_out(
         .collect(),
         source.resolution,
         source.uncertainty_mm,
+    )
+}
+
+fn narrow_void_medial_axis_keep_out(
+    source: &ContourSet,
+    narrow_voids: &ContourSet,
+    radius: f64,
+) -> Result<ContourSet, GapRegularizationError> {
+    if narrow_voids.is_empty() {
+        return Ok(ContourSet::empty(source.resolution));
+    }
+    let accuracy = source.budget();
+    let walls = voronoi_walls(
+        source,
+        source
+            .reaching(narrow_voids.bbox.expand(radius))
+            .into_rings(),
     );
     // Walls are numbered as every other judgement of incidence numbers
     // them, so two that meet across a sub-tolerance edge stay adjacent.
