@@ -6,6 +6,7 @@ use ipc2581::types::LayerFunction;
 use std::collections::BTreeMap;
 
 use super::{LayoutStepKind, SpecRef, design::StepOccurrence};
+use crate::dialects::assembly::LayoutOccurrenceId;
 use crate::dialects::ipc::lower::{layout_fabrication_profile, visit_nc};
 use crate::dialects::ipc::relief::{
     DEFAULT_RELIEF_TOLERANCE_MM, DEFAULT_SCORE_ALIGNMENT_TOLERANCE_MM, VScoreLine,
@@ -17,7 +18,7 @@ use crate::dialects::ipc::{
 };
 use crate::dialects::nc;
 use crate::geom::dfm::BBoxIndex;
-use crate::geom::{BBox, ContourBuf, ContourSet, Point, Polarity, Resolution};
+use crate::geom::{Affine2, BBox, ContourBuf, ContourSet, Point, Polarity, Resolution};
 
 /// A drill or slot and its fabrication intent, bound at the source feature.
 pub struct FabricationDrill {
@@ -130,6 +131,15 @@ impl<'a> FabricationPlan<'a> {
     pub fn scope(&self) -> ArtworkScope {
         self.scope
     }
+
+    /// Occurrence identity, step definition and transform to the export frame.
+    /// A nested repeat gets its own identity even when its parent repeats too.
+    pub fn placements(&self) -> impl Iterator<Item = (LayoutOccurrenceId, u32, Affine2)> + '_ {
+        self.placements
+            .iter()
+            .map(|p| (p.layout, p.step, p.root_from_step))
+    }
+
     pub fn panel(&self) -> Option<&BoardArrayFabricationProfile> {
         self.panel.as_ref().map(|(p, _)| p)
     }

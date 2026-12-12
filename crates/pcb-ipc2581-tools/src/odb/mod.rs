@@ -1362,6 +1362,21 @@ mod tests {
   </Ecad>
 </IPC-2581>"#;
 
+        // Move two copies of the rotated VCC land into contact inside the
+        // sub-array. Their common step and net name do not authorize a short.
+        let shorted = xml.replace("dx=\"22.0\"", "dx=\"0.3\"");
+        let resolution = Resolution::default();
+        let design =
+            import_design_for_odb(Ipc2581::parse(&shorted).unwrap(), false, resolution).unwrap();
+        let error = build_odb_model(&design, "shorted", &OdbExportOptions::default(), resolution)
+            .expect_err("contact across repeats")
+            .to_string();
+        assert!(
+            error.contains("cross-instance copper contact on F.Cu"),
+            "{error}"
+        );
+        assert_eq!(error.matches("net VCC").count(), 2, "{error}");
+
         let model = parse_and_build(xml, "panel_test", &OdbExportOptions::default());
         let dir = tempfile::tempdir().unwrap();
         let report = model.write(dir.path()).unwrap();

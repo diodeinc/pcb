@@ -13,7 +13,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
+use gerberx2::from_artwork::ArtworkDocument;
 use ipc2581::Symbol;
 use ipc2581::types::{LayerFunction, Side as IpcSide};
 use odbpp::from_artwork::Lowered;
@@ -25,15 +26,127 @@ use pcb_ir::dialects::ipc::{
     Design, FeatureKind as IrFeatureKind, FeatureOccurrence, FeatureRole, LayerId, PlatingKind,
     layer_role, side_for_layer as ir_side,
 };
-use pcb_ir::dialects::nc;
+use pcb_ir::dialects::{artwork, nc};
+use pcb_ir::geom::attachment::transform_region;
+use pcb_ir::geom::dfm::{BBoxIndex, region_clearance_within};
 use pcb_ir::geom::path::{ContourBuf, PathCmd, PathOp};
 use pcb_ir::geom::region::PreparedRegion;
-use pcb_ir::geom::{BBox, ContourSet, Point, Polarity, Resolution};
+use pcb_ir::geom::{Affine2, BBox, ContourSet, Point, Polarity, Resolution};
 
 use crate::manufacturing::drill::{XncSpanKey, xnc_span_key};
 
 /// Center match tolerance for joining copper pads to holes/vias and trace ends.
 const MATCH_TOL_MM: f64 = 0.01;
+
+struct StepCopper {
+    owners: artwork::OwnerImages<Option<String>>,
+    index: BBoxIndex,
+    boundaries: Vec<std::cell::OnceCell<PreparedRegion>>,
+}
+
+impl StepCopper {
+    fn compose(doc: &ArtworkDocument, resolution: Resolution) -> Result<Self> {
+        let (mut layers, _) =
+            artwork::compose_owner_regions(doc, |m| Some(m.net.clone()), resolution)?;
+        let owners = layers.remove(0);
+        Ok(Self {
+            index: BBoxIndex::new(owners.iter().map(|(_, r)| r.bbox).collect()),
+            boundaries: (0..owners.len()).map(|_| Default::default()).collect(),
+            owners,
+        })
+    }
+
+    fn contact<'a>(
+        &'a self,
+        other: &'a Self,
+        other_from_self: Affine2,
+    ) -> Result<Option<(&'a str, &'a str, Point)>> {
+        for (net, region) in &self.owners {
+            let candidates = other.index.query(region.bbox.transformed(other_from_self));
+            if candidates.is_empty() {
+                continue;
+            }
+            let image = transform_region(region, other_from_self)?;
+            let boundary = image.prepare_query();
+            for k in candidates {
+                let (name, target) = &other.owners[k];
+                let prepared = other.boundaries[k].get_or_init(|| target.prepare_query());
+                if let Some(hit) = region_clearance_within(&image, &boundary, target, prepared, 0.0)
+                {
+                    return Ok(Some((
+                        net.as_deref().unwrap_or("<unnamed>"),
+                        name.as_deref().unwrap_or("<unnamed>"),
+                        hit.first,
+                    )));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// CADNET is local to a step. Each placement is a separate electrical
+/// namespace, even for two copies of GND. Include unattributed rail copper:
+/// it can bridge boards without ever appearing in a CADNET file.
+pub(super) fn check_isolation(
+    plan: &pcb_ir::dialects::ipc::FabricationPlan<'_>,
+    steps: &[super::PlannedStep<'_>],
+    art: &[ArtworkDocument],
+    resolution: Resolution,
+) -> Result<()> {
+    let mut placed = Vec::new();
+    let mut bounds = Vec::new();
+    for (id, step, transform) in plan.placements() {
+        let row = steps
+            .iter()
+            .position(|s| s.id == step)
+            .context("missing ODB++ step")?;
+        let bbox = art[row].layers[0].bbox;
+        if !bbox.is_empty() {
+            placed.push((id, row, transform));
+            bounds.push(bbox.transformed(transform));
+        }
+    }
+    let near = BBoxIndex::new(bounds.clone());
+    let mut cache = HashMap::new();
+    for (i, &bbox) in bounds.iter().enumerate() {
+        for j in near.query(bbox).into_iter().filter(|&j| j < i) {
+            // Query the smaller step against the larger in local coordinates.
+            // Widely spaced rail marks often surround a whole array.
+            let (mut a, mut b) = (placed[i], placed[j]);
+            if art[a.1].objects.len() > art[b.1].objects.len() {
+                std::mem::swap(&mut a, &mut b);
+            }
+            let (aid, ar, at) = a;
+            let (bid, br, bt) = b;
+            let relative = bt.inverse().context("singular step placement")?.concat(at);
+            if !art[ar].objects.iter().any(|o| {
+                o.bbox
+                    .transformed(relative)
+                    .intersects(art[br].layers[0].bbox)
+            }) {
+                continue;
+            }
+            for row in [ar, br] {
+                if let std::collections::hash_map::Entry::Vacant(entry) = cache.entry(row) {
+                    entry.insert(StepCopper::compose(&art[row], resolution)?);
+                }
+            }
+            if let Some((net, other, point)) = cache[&ar].contact(&cache[&br], relative)? {
+                let p = bt.transform_point(point);
+                bail!(
+                    "cross-instance copper contact on {} at ({:.6}, {:.6}) mm: {} {aid:?} net {net} and {} {bid:?} net {other}",
+                    art[ar].layers[0].name,
+                    p.x,
+                    p.y,
+                    steps[ar].name,
+                    steps[br].name,
+                );
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Build `eda/data` and `netlists/cadnet/netlist` for one board step from its
 /// own lowered rows and NC holes.
