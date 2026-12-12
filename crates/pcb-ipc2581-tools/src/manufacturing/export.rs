@@ -56,9 +56,16 @@ pub fn build_manufacturing_package(
     options: &ManufacturingExportOptions,
     resolution: Resolution,
 ) -> Result<ManufacturingPackage> {
-    let gerbers = gerber::build_gerber_x2_files(
+    let plan = pcb_ir::dialects::ipc::FabricationPlan::new(
         imported,
         options.view,
+        resolution,
+        options.relief_debug_dir.is_some(),
+    )?;
+    let view = plan.scope();
+    let drills = super::drill::build_xnc_drill_files(&plan)?;
+    let gerbers = gerber::gerbers_from_plan(
+        plan,
         &gerber::GerberExportOptions {
             relief_debug_dir: options.relief_debug_dir.clone(),
             include_auxiliary_layers: options.include_auxiliary_layers,
@@ -87,11 +94,8 @@ pub fn build_manufacturing_package(
             contents: file.contents,
         })
         .collect::<Vec<_>>();
-    files.extend(super::drill::build_xnc_drill_files_from_design(
-        imported,
-        options.view,
-    )?);
-    files.push(build_gerber_job(imported, options.view, &files)?);
+    files.extend(drills);
+    files.push(build_gerber_job(imported, view, &files)?);
 
     Ok(ManufacturingPackage { files, warnings })
 }

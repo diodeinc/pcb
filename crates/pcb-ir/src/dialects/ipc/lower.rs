@@ -423,6 +423,13 @@ pub fn paint_order(feature: &Feature) -> artwork::PaintOrder {
 /// an explicit error: callers must never mistake silently omitted material
 /// removal for a complete manufacturing program.
 pub fn lower_to_nc(doc: &Document, nc: &mut nc::Document) -> Result<(), String> {
+    visit_nc(doc, |_, _, object| nc.objects.push(object))
+}
+
+pub(super) fn visit_nc(
+    doc: &Document,
+    mut emit: impl FnMut(&super::Layer, &Feature, nc::Object),
+) -> Result<(), String> {
     for layer in &doc.layers {
         for feature in layer.features.slice(&doc.features) {
             let geometry = match feature.kind {
@@ -458,8 +465,11 @@ pub fn lower_to_nc(doc: &Document, nc: &mut nc::Document) -> Result<(), String> 
                     feature.kind, layer.name
                 )
             })?;
-            nc.objects
-                .push(nc_object_from_feature(doc, feature, geometry)?);
+            emit(
+                layer,
+                feature,
+                nc_object_from_feature(doc, feature, geometry)?,
+            );
         }
     }
     Ok(())

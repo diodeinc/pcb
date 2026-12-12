@@ -61,8 +61,8 @@ pub use design::{
 };
 pub use document::{Document, Layer};
 pub use fabrication::{
-    board_array_fabrication_profile, board_array_fabrication_profile_with_debug,
-    board_array_vscore_lines, vscore_lines,
+    FabricationDrill, FabricationNc, FabricationPlan, board_array_fabrication_profile,
+    board_array_fabrication_profile_with_debug, board_array_vscore_lines, vscore_lines,
 };
 pub use feature::{
     CopperBalanceVoid, Feature, FeatureBucket, FeatureDomain, FeatureIntent, FeatureKind,
