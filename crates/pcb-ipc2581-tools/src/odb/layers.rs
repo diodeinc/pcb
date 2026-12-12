@@ -154,7 +154,7 @@ pub(super) fn lower_layers(
                     let is_vcut =
                         matches!(plan.role, GerberLayerRole::Vcut | GerberLayerRole::Score);
                     let per_step = lower_planned_layer_across_steps(
-                        imported,
+                        fabrication,
                         &primitives,
                         plan,
                         steps,
@@ -248,7 +248,7 @@ pub(super) fn lower_layers(
 /// on the root step.
 #[allow(clippy::too_many_arguments)]
 fn lower_planned_layer_across_steps(
-    imported: &Design,
+    fabrication: &FabricationPlan<'_>,
     primitives: &StandardPrimitives<'_>,
     plan: &ExportLayerPlan<'_>,
     steps: &[PlannedStep<'_>],
@@ -257,6 +257,7 @@ fn lower_planned_layer_across_steps(
     force_vcut: bool,
     impedances: &[(Symbol, Symbol)],
 ) -> Result<Vec<Lowered<String>>> {
+    let imported = fabrication.design();
     let tag_fn = |meta: &ObjectAttributes| {
         let mut t = tag(meta);
         if force_vcut && !t.attrs.contains(&Attr::set(".vcut")) {
@@ -278,6 +279,10 @@ fn lower_planned_layer_across_steps(
         .iter()
         .map(|step| step_plan_artwork(imported, primitives, plan, step.id, part, resolution))
         .collect::<Result<Vec<_>>>()?;
+
+    if plan.role == GerberLayerRole::Copper && steps.len() > 1 {
+        super::nets::check_isolation(fabrication, steps, &artworks, resolution)?;
+    }
 
     if needs_layer_flattening(&artworks, steps) {
         let flat = plan_artwork(
