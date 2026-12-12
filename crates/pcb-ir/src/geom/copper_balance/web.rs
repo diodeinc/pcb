@@ -10,13 +10,17 @@
 use std::collections::BTreeMap;
 use std::collections::hash_map::Entry;
 
+use i_overlay::core::{fill_rule::FillRule as Winding, overlay_rule::OverlayRule};
+use i_overlay::float::single::SingleFloatOverlay;
+use i_overlay::i_float::adapter::FloatPointAdapter;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
 use super::lattice::SiteTable;
 use super::{DenseCopperBalanceProfile, DenseCopperLattice, DenseCopperLatticeSite, SQRT_3};
+use crate::geom::dfm::BBoxIndex;
 use crate::geom::path::{ContourBuf, PathCmd, stroke_to_fill};
-use crate::geom::region::PreparedRegion;
+use crate::geom::region::{PreparedRegion, Ring, flatten_within, simplify_rings};
 use crate::geom::{
     AccuracyError, BBox, ContourSet, FillRule, GeometryAccuracy, Point, StrokeStyle,
 };
@@ -102,10 +106,12 @@ impl ClippedEdge {
     }
 }
 
-/// Unite the perimeter band and round wall strokes so each closed void is
-/// a single hole, however far it runs along the perimeter.
-fn rim_union(
-    boundary: &[ContourBuf],
+/// Subtract the overlapping strokes in one overlay. Nonzero winding unites
+/// them while finding the closed pockets and the channels crossing a seam.
+fn rim_voids(
+    window: BBox,
+    boundary: &[Ring],
+    mut uncertainty: f64,
     edges: &[ClippedEdge],
     resolution: crate::geom::Resolution,
 ) -> Result<ContourSet, AccuracyError> {
@@ -116,25 +122,40 @@ fn rim_union(
             .or_default()
             .push((edge.start, edge.end));
     }
-    let mut outlines = boundary.to_vec();
+    let resolution = rim_resolution(resolution).strict();
+    let mut rings = boundary.to_vec();
     for (width_um, segments) in by_width {
-        let contours = chain_segments(&segments)
-            .iter()
-            .filter_map(|chain| polyline_contour(chain))
-            .collect::<Vec<_>>();
-        outlines.extend(stroke_outlines(&contours, width_um as f64 / 1000.)?);
+        for chain in chain_segments(&segments) {
+            let (pieces, error) =
+                stroke_rings(&chain, width_um as f64 / 1000., resolution.accuracy)?;
+            rings.extend(pieces);
+            uncertainty = uncertainty.max(error);
+        }
     }
-    ContourSet::from_contours(
-        &outlines,
-        FillRule::NonZero,
-        rim_resolution(resolution).strict(),
-    )
+    // The overlay uses a local i32 grid. Charge its rounding before using
+    // the result to classify pockets, including when a window has grown.
+    let frame = ContourSet::rectangle(window, resolution).into_rings();
+    let grid =
+        FloatPointAdapter::<_, i32>::with_iter_conservative(frame.iter().chain(&rings).flatten());
+    uncertainty += 2. * grid.inv_scale();
+    uncertainty += crate::geom::accuracy::numerical_error(
+        window.union(crate::geom::region::rings_bbox(&rings)),
+    );
+    resolution.accuracy.check(uncertainty)?;
+    let open = frame.overlay(&rings, OverlayRule::Difference, Winding::NonZero);
+    Ok(ContourSet::from_regularized(
+        open.into_iter().flatten().collect(),
+        resolution,
+        uncertainty,
+    ))
 }
 
 struct Judge<'a> {
     usable: &'a ContourSet,
     rim: &'a RimLine,
     rim_edges: &'a [ClippedEdge],
+    wall_index: BBoxIndex,
+    band_error: f64,
     pitch: f64,
     min_void_inradius: f64,
 }
@@ -144,15 +165,15 @@ struct Judge<'a> {
 struct RimWindow {
     core: BBox,
     window: BBox,
-    boundary: Option<Vec<ContourBuf>>,
+    boundary: Option<Vec<Ring>>,
     walls: Vec<ClippedEdge>,
-    copper: ContourSet,
+    open: ContourSet,
     slivers: Vec<Vec<[f64; 2]>>,
 }
 
 impl RimWindow {
     fn cover(bounds: BBox, resolution: crate::geom::Resolution) -> Vec<Self> {
-        const SIDE: f64 = 12.;
+        const SIDE: f64 = 8.;
         let mut tiles = Vec::new();
         for row in 0..(bounds.height() / SIDE).ceil() as usize {
             for col in 0..(bounds.width() / SIDE).ceil() as usize {
@@ -171,10 +192,10 @@ impl RimWindow {
     fn new(core: BBox, resolution: crate::geom::Resolution) -> Self {
         Self {
             core,
-            window: core.expand(2.),
+            window: core.expand(0.9),
             boundary: None,
             walls: Vec::new(),
-            copper: ContourSet::empty(resolution),
+            open: ContourSet::empty(resolution),
             slivers: Vec::new(),
         }
     }
@@ -184,10 +205,10 @@ impl RimWindow {
         'grow: loop {
             let window = self.window;
             let walls: Vec<_> = judge
-                .rim_edges
-                .iter()
-                .copied()
-                .filter(|e| e.bbox(0.5 * e.width_mm()).intersects(window))
+                .wall_index
+                .query(window)
+                .into_iter()
+                .map(|idx| judge.rim_edges[idx])
                 .collect();
             if self.boundary.is_some() && self.walls == walls {
                 return Ok(());
@@ -198,49 +219,41 @@ impl RimWindow {
                     .flat_map(ContourSet::bounded_rings)
                     .filter(|(_, bounds)| bounds.intersects(window))
                     .filter_map(|(r, _)| clip_ring(r, window))
-                    .map(|r| ring_contour(&r))
                     .collect()
             });
-            let copper = rim_union(boundary, &walls, resolution)?;
+            let open = rim_voids(window, boundary, judge.band_error, &walls, resolution)?;
             let inner = window.expand(-1e-6);
             let inside = |b: BBox| inner.contains_point(b.min) && inner.contains_point(b.max);
-            if !copper.is_empty() && !inside(judge.usable.bbox) {
-                let open = ContourSet::rectangle(window, resolution).difference(&copper)?;
-                // A partial void which already fits the minimum disk cannot be
-                // an undersized pocket. Otherwise don't guess across the seam.
-                for piece in open.rings() {
-                    let area = ring_signed_area(piece);
-                    if area <= 0. {
-                        continue;
-                    }
-                    let b = ring_bbox(piece);
-                    if !inside(b)
-                        && b.intersects(self.core)
-                        && !judge.large(area, b)
-                        && centroid_clearance(piece)
-                            < judge.min_void_inradius + SLIVER_PROOF_MARGIN_MM
-                    {
-                        let part = ContourSet::from_rings(
-                            vec![piece.to_vec()],
-                            FillRule::NonZero,
-                            resolution.strict(),
-                        )?;
-                        if !fits_disk(
-                            &part,
-                            judge.min_void_inradius + STROKE_ACCURACY.max_error_mm(),
-                        )? {
-                            self.window = window.expand(0.5 * window.width().max(window.height()));
-                            self.boundary = None;
-                            continue 'grow;
-                        }
-                    }
-                }
-            }
             self.slivers.clear();
-            for (ring, bounds) in copper.bounded_rings() {
-                if !bounds.intersects(self.core) || !inside(bounds) || ring_signed_area(ring) >= 0.
+            for (ring, bounds) in open.bounded_rings() {
+                if !bounds.intersects(self.core) {
+                    continue;
+                }
+                let area = ring_signed_area(ring);
+                if area <= 0.
+                    || judge.large(area, bounds)
+                    || centroid_clearance(ring, area)
+                        >= judge.min_void_inradius + SLIVER_PROOF_MARGIN_MM
                 {
                     continue;
+                }
+                // A partial void that already fits the minimum disk cannot be
+                // an undersized pocket. Otherwise look across the seam.
+                if !inside(bounds) {
+                    if inside(judge.usable.bbox) {
+                        continue;
+                    }
+                    let part =
+                        ContourSet::from_regularized(vec![ring.to_vec()], resolution.strict(), 0.);
+                    if fits_disk(
+                        &part,
+                        judge.min_void_inradius + STROKE_ACCURACY.max_error_mm(),
+                    )? {
+                        continue;
+                    }
+                    self.window = window.expand(0.5 * window.width().max(window.height()));
+                    self.boundary = None;
+                    continue 'grow;
                 }
                 // Use an actual vertex: a bent pocket's box center can be
                 // in a core the pocket never enters.
@@ -248,12 +261,12 @@ impl RimWindow {
                     .iter()
                     .min_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])))
                     .unwrap();
-                if self.core.contains_point(Point::new(x, y)) && judge.is_sliver(ring)? {
+                if self.core.contains_point(Point::new(x, y)) && judge.is_sliver(ring, bounds)? {
                     self.slivers.push(ring.to_vec());
                 }
             }
             self.walls = walls;
-            self.copper = copper;
+            self.open = open;
             return Ok(());
         }
     }
@@ -264,37 +277,16 @@ impl Judge<'_> {
         area > 2.5 * self.pitch * self.pitch && bbox.width().min(bbox.height()) > 1.5 * self.pitch
     }
 
-    fn is_sliver(&self, ring: &[[f64; 2]]) -> Result<bool, AccuracyError> {
-        let area = ring_signed_area(ring);
-        if area >= 0. {
-            return Ok(false); // Only holes wind clockwise.
-        }
-        let hole_bbox = ring_bbox(ring);
-        if self.large(-area, hole_bbox) {
+    fn is_sliver(&self, ring: &[[f64; 2]], bounds: BBox) -> Result<bool, AccuracyError> {
+        if self.stroke_disk_fits(ring, bounds) {
             return Ok(false);
         }
-        // A void holding a disc well past the sliver inradius around its
-        // centroid is no sliver, which saves eroding it.
-        if centroid_clearance(ring) >= self.min_void_inradius + SLIVER_PROOF_MARGIN_MM {
-            return Ok(false);
-        }
-        let mut ccw = ring.to_vec();
-        ccw.reverse();
         // Significance filtering is for output features. Here even a pocket
         // smaller than the area tolerance needs a wall removed to open it.
         let resolution = self.usable.resolution.strict();
-        let void_poly = ContourSet::from_rings(vec![ccw], FillRule::NonZero, resolution)?;
-        if void_poly.is_empty()
-            || fits_disk(
-                &void_poly,
-                self.min_void_inradius + STROKE_ACCURACY.max_error_mm(),
-            )?
-            || self.stroke_disk_fits(ring, hole_bbox)
-        {
-            return Ok(false);
-        }
+        let void_poly = ContourSet::from_regularized(vec![ring.to_vec()], resolution, 0.);
         // Skip clearance cutouts that lie outside `usable`.
-        let window = hole_bbox.expand(0.01);
+        let window = bounds.expand(0.01);
         let nearby = self
             .usable
             .reaching(window)
@@ -327,10 +319,11 @@ impl Judge<'_> {
                 strokes.push((a, b, reach));
             }
         };
-        for edge in self.rim_edges {
+        let search = centers.expand(radius);
+        for idx in self.wall_index.query(search) {
+            let edge = self.rim_edges[idx];
             add(edge.start, edge.end, 0.5 * edge.width_mm());
         }
-        let search = centers.expand(radius);
         for cell in grid_cells(search.min, search.max, 0.) {
             if let Some(segments) = self.rim.grid.get(&cell) {
                 for &(a, b) in segments {
@@ -409,6 +402,10 @@ impl Judge<'_> {
 /// Offsetting a collapsed pocket can leave a numerical remnant. Accept a
 /// surviving disk centre only if it has the clearance in the original pocket.
 fn fits_disk(pocket: &ContourSet, radius: f64) -> Result<bool, AccuracyError> {
+    if pocket.bbox.width().min(pocket.bbox.height()) < 2. * (radius - crate::geom::tol::EPSILON_MM)
+    {
+        return Ok(false);
+    }
     let centers = pocket.disk_erode(radius)?;
     if centers.is_empty() {
         return Ok(false);
@@ -717,7 +714,10 @@ impl<'a> WebBuilder<'a> {
             last_um = Some(w_um);
             // The inset and the pinch test erode independently: run them
             // side by side when neither is cached.
-            if !self.rim_cache.contains_key(&w_um) && !self.pinch_cache.contains_key(&w.to_bits()) {
+            if w > floor_w
+                && !self.rim_cache.contains_key(&w_um)
+                && !self.pinch_cache.contains_key(&w.to_bits())
+            {
                 let usable = self.usable;
                 let (rings, pinches) = rayon::join(
                     || inset_rings(usable, w_um),
@@ -795,6 +795,11 @@ impl<'a> WebBuilder<'a> {
             },
         };
         let windows = &mut perimeter.windows;
+        let band_error = perimeter
+            .band
+            .iter()
+            .map(|part| part.uncertainty_mm)
+            .fold(0., f64::max);
 
         let cell_radius = self.lattice.pitch_mm / SQRT_3;
         let min_copper = self.profile.min_copper_web_mm;
@@ -851,6 +856,13 @@ impl<'a> WebBuilder<'a> {
                 usable: self.usable,
                 rim: &rim_line,
                 rim_edges: &rim_edges,
+                wall_index: BBoxIndex::new(
+                    rim_edges
+                        .iter()
+                        .map(|e| e.bbox(0.5 * e.width_mm()))
+                        .collect(),
+                ),
+                band_error,
                 pitch: self.lattice.pitch_mm,
                 min_void_inradius: self.profile.minimum_partial_void_inradius_mm(),
             };
@@ -870,21 +882,18 @@ impl<'a> WebBuilder<'a> {
                         .flat_map(|w| &w.slivers)
                         .chain(&wedges)
                         .map(Vec::as_slice),
+                    &judge.wall_index,
                     &rim_indices,
                     edges,
                 )
             {
-                let mut idx = 0usize;
-                edges.retain(|_| {
-                    let keep = !drop_flags[idx];
-                    idx += 1;
-                    keep
-                });
+                let mut drop = drop_flags.into_iter();
+                edges.retain(|_| !drop.next().unwrap());
                 prune_dangling_stubs(edges);
                 continue;
             }
 
-            let rim_area_mm2 = self.measure_rim_area(windows, &deep_cells, &cap_mask)?;
+            let rim_area_mm2 = self.measure_rim_area(windows, &deep_cells, &cap_mask);
             self.last_perimeter = Some(perimeter);
             return Ok(deep_area_mm2 + rim_area_mm2);
         }
@@ -900,18 +909,18 @@ impl<'a> WebBuilder<'a> {
         boundary_rings: &[Vec<Point>],
         rim_w: f64,
     ) -> Result<Vec<ContourSet>, AccuracyError> {
-        let resolution = rim_resolution(self.usable.resolution);
+        let resolution = rim_resolution(self.usable.resolution).strict();
         let mut band = Vec::new();
-        for contour in boundary_rings
-            .iter()
-            .filter_map(|ring| polyline_contour(ring))
-        {
-            for batch in stroke_outlines(&[contour], rim_w)?.chunks(RIM_BATCH_SEGMENTS) {
-                band.push(ContourSet::from_contours(
-                    batch,
-                    FillRule::NonZero,
+        for line in boundary_rings {
+            let (pieces, error) = stroke_rings(line, rim_w, resolution.accuracy)?;
+            let mut pieces = pieces.into_iter();
+            while pieces.len() > 0 {
+                let batch = pieces.by_ref().take(RIM_BATCH_SEGMENTS).collect();
+                band.push(ContourSet::from_regularized(
+                    simplify_rings(batch, FillRule::NonZero),
                     resolution,
-                )?);
+                    error,
+                ));
             }
         }
         Ok(band)
@@ -962,65 +971,38 @@ impl<'a> WebBuilder<'a> {
     fn find_sliver_edges_to_drop<'s>(
         &mut self,
         slivers: impl Iterator<Item = &'s [[f64; 2]]>,
+        wall_index: &BBoxIndex,
         rim_indices: &[usize],
         edges: &[ClippedEdge],
     ) -> Option<Vec<bool>> {
-        let cell_sz = self.lattice.pitch_mm.max(0.5);
-        let cell = |v: f64| (v / cell_sz).floor() as i32;
-        let mut rim_grid: FxHashMap<(i32, i32), Vec<usize>> = FxHashMap::default();
-        for &idx in rim_indices {
-            let eb = edges[idx].bbox(0.5 * edges[idx].width_mm() + 0.04);
-            for gx in cell(eb.min.x)..=cell(eb.max.x) {
-                for gy in cell(eb.min.y)..=cell(eb.max.y) {
-                    rim_grid.entry((gx, gy)).or_default().push(idx);
-                }
-            }
-        }
-
         let mut drop_flags = vec![false; edges.len()];
-        let mut dropped_any = false;
         for ring in slivers {
-            let hole_bbox = ring_bbox(ring);
-            let mut best: Option<(usize, (u8, i64, i64, i64))> = None;
-            for gx in cell(hole_bbox.min.x)..=cell(hole_bbox.max.x) {
-                for gy in cell(hole_bbox.min.y)..=cell(hole_bbox.max.y) {
-                    let Some(bucket) = rim_grid.get(&(gx, gy)) else {
-                        continue;
-                    };
-                    for &idx in bucket {
-                        let edge = edges[idx];
-                        let pad = 0.5 * edge.width_mm() + 0.04;
-                        if !edge.bbox(pad).intersects(hole_bbox)
-                            || !ring.iter().any(|&[x, y]| {
-                                point_segment_distance(Point::new(x, y), edge.start, edge.end)
-                                    <= pad
-                            })
-                        {
-                            continue;
-                        }
-                        let tier = match (edge.start_on_boundary, edge.end_on_boundary) {
-                            (true, true) => 0,
-                            (true, false) | (false, true) => 1,
-                            (false, false) => 2,
-                        };
-                        let score = (
-                            tier,
-                            (self.depths.depth(edge.midpoint()) * 1000.0).round() as i64,
-                            (edge.start.distance_to(edge.end) * 1000.0).round() as i64,
-                            edge.width_um,
-                        );
-                        if best.is_none_or(|(_, s)| score < s) {
-                            best = Some((idx, score));
-                        }
-                    }
-                }
-            }
-            if let Some((idx, _)) = best {
+            let best = wall_index
+                .query(ring_bbox(ring).expand(0.04))
+                .into_iter()
+                // The index also holds projecting deep caps, never drop candidates.
+                .filter_map(|i| rim_indices.get(i).copied())
+                .filter(|&idx| {
+                    let edge = edges[idx];
+                    let pad = 0.5 * edge.width_mm() + 0.04;
+                    ring.iter().any(|&[x, y]| {
+                        point_segment_distance(Point::new(x, y), edge.start, edge.end) <= pad
+                    })
+                })
+                .min_by_key(|&idx| {
+                    let edge = edges[idx];
+                    (
+                        u8::from(!edge.start_on_boundary) + u8::from(!edge.end_on_boundary),
+                        (self.depths.depth(edge.midpoint()) * 1000.0).round() as i64,
+                        (edge.start.distance_to(edge.end) * 1000.0).round() as i64,
+                        edge.width_um,
+                    )
+                });
+            if let Some(idx) = best {
                 drop_flags[idx] = true;
-                dropped_any = true;
             }
         }
-        dropped_any.then_some(drop_flags)
+        drop_flags.contains(&true).then_some(drop_flags)
     }
 
     /// Voids next to the rim too thin for the united rim to resolve: wedges two
@@ -1108,7 +1090,7 @@ impl<'a> WebBuilder<'a> {
         windows: &[RimWindow],
         deep_cells: &FxHashMap<DenseCopperLatticeSite, f64>,
         cap_mask: &rustc_hash::FxHashSet<DenseCopperLatticeSite>,
-    ) -> Result<f64, AccuracyError> {
+    ) -> f64 {
         let hex = hex_offsets(self.lattice.pitch_mm / SQRT_3);
         let mut border = deep_cells
             .keys()
@@ -1128,22 +1110,29 @@ impl<'a> WebBuilder<'a> {
                 hex.iter().map(|&o| [c.x + o.x, c.y + o.y]).collect()
             })
             .collect();
+        let border_index =
+            BBoxIndex::new(border_polys.iter().map(|poly| ring_bbox(poly)).collect());
         let resolution = self.usable.resolution;
         windows
             .par_iter()
             .map(|w| {
-                if w.copper.is_empty() {
-                    return Ok(0.);
+                if w.walls.is_empty() && w.boundary.as_ref().is_none_or(Vec::is_empty) {
+                    return 0.;
                 }
-                let mask = border_polys
+                let mut mask = w.open.to_rings();
+                mask.extend(
+                    border_index
+                        .query(w.core)
+                        .into_iter()
+                        .map(|idx| border_polys[idx].clone()),
+                );
+                ContourSet::rectangle(w.core, resolution)
+                    .into_rings()
+                    .overlay(&mask, OverlayRule::Difference, Winding::NonZero)
                     .iter()
-                    .filter(|poly| ring_bbox(poly).intersects(w.core))
-                    .cloned()
-                    .collect();
-                let core = ContourSet::rectangle(w.core, resolution).difference(
-                    &ContourSet::from_rings(mask, FillRule::NonZero, resolution)?,
-                )?;
-                Ok(w.copper.intersection(&core)?.area())
+                    .flatten()
+                    .map(|r| ring_signed_area(r))
+                    .sum::<f64>()
             })
             .collect::<Vec<_>>()
             .into_iter()
@@ -1690,12 +1679,16 @@ fn drop_pinching_walls(
                 })
         };
         let mut drop = vec![false; walls];
+        // Two strokes can meet in several grid cells. Keep the first visit
+        // so equal-gap contacts are still resolved in grid order.
+        let mut visited = vec![usize::MAX; strokes.len()];
         for i in 0..walls {
             let (a0, a1, ra, _) = strokes[i];
             if deep(a0) && deep(a1) {
                 continue;
             }
             let ends = [vertex_key(a0), vertex_key(a1)];
+            let reach = BBox::spanning(a0, a1).expand(ra + min_gap);
             // Closest approach per joint and wall part (cap or side).
             let mut closest = FxHashMap::default();
             for &k in grid_cells(a0, a1, ra + min_gap)
@@ -1703,9 +1696,14 @@ fn drop_pinching_walls(
                 .flatten()
             {
                 let (b0, b1, rb, owner) = strokes[k];
-                if owner <= i
-                    || (owner < walls && [b0, b1].iter().any(|&p| ends.contains(&vertex_key(p))))
-                {
+                if owner <= i || visited[k] == i {
+                    continue;
+                }
+                visited[k] = i;
+                if !reach.intersects(BBox::spanning(b0, b1).expand(rb)) {
+                    continue;
+                }
+                if owner < walls && [b0, b1].iter().any(|&p| ends.contains(&vertex_key(p))) {
                     continue;
                 }
                 let (pa, pb, ta, tb) = segment_contact(a0, a1, b0, b1);
@@ -1770,20 +1768,18 @@ fn drop_pinching_walls(
 }
 
 fn prune_dangling_stubs(edges: &mut Vec<ClippedEdge>) {
+    let mut degree: FxHashMap<VertexKey, usize> = FxHashMap::default();
     loop {
-        let mut degree: FxHashMap<VertexKey, usize> = FxHashMap::default();
-        let mut on_boundary: FxHashMap<VertexKey, bool> = FxHashMap::default();
+        degree.clear();
+        // The perimeter supplies the second connection at a clipped end.
         for edge in edges.iter() {
             let (k0, k1) = (vertex_key(edge.start), vertex_key(edge.end));
-            *degree.entry(k0).or_insert(0) += 1;
-            *degree.entry(k1).or_insert(0) += 1;
-            *on_boundary.entry(k0).or_insert(false) |= edge.start_on_boundary;
-            *on_boundary.entry(k1).or_insert(false) |= edge.end_on_boundary;
+            *degree.entry(k0).or_default() += 1 + usize::from(edge.start_on_boundary);
+            *degree.entry(k1).or_default() += 1 + usize::from(edge.end_on_boundary);
         }
         let before = edges.len();
         edges.retain(|edge| {
-            let (k0, k1) = (vertex_key(edge.start), vertex_key(edge.end));
-            (on_boundary[&k0] || degree[&k0] >= 2) && (on_boundary[&k1] || degree[&k1] >= 2)
+            degree[&vertex_key(edge.start)] >= 2 && degree[&vertex_key(edge.end)] >= 2
         });
         if edges.len() == before {
             break;
@@ -1863,11 +1859,7 @@ fn ring_signed_area(ring: &[[f64; 2]]) -> f64 {
 
 /// How far the centroid of `ring` lies inside it: its distance to the
 /// nearest edge, or zero when it is outside.
-fn centroid_clearance(ring: &[[f64; 2]]) -> f64 {
-    let area = ring_signed_area(ring);
-    if area == 0.0 {
-        return 0.0;
-    }
+fn centroid_clearance(ring: &[[f64; 2]], area: f64) -> f64 {
     let (mut cx, mut cy) = (0.0, 0.0);
     for (i, &[x0, y0]) in ring.iter().enumerate() {
         let [x1, y1] = ring[(i + 1) % ring.len()];
@@ -1896,11 +1888,8 @@ fn centroid_clearance(ring: &[[f64; 2]]) -> f64 {
 /// of it is left. Where a concave ring leaves and re-enters the window the
 /// pieces stay joined along the window's edge, by bridges of no area.
 fn clip_ring(ring: &[[f64; 2]], window: BBox) -> Option<Vec<[f64; 2]>> {
-    if ring_bbox(ring).min.x >= window.min.x
-        && ring_bbox(ring).min.y >= window.min.y
-        && ring_bbox(ring).max.x <= window.max.x
-        && ring_bbox(ring).max.y <= window.max.y
-    {
+    let bounds = ring_bbox(ring);
+    if window.contains_point(bounds.min) && window.contains_point(bounds.max) {
         return Some(ring.to_vec());
     }
     let mut points = ring.to_vec();
@@ -2010,29 +1999,40 @@ fn point_segment_distance(p: Point, a: Point, b: Point) -> f64 {
     p.distance_to(Point::new(a.x + t * ab.x, a.y + t * ab.y))
 }
 
-/// The outlines of `contours` stroked round at `width_mm`.
-fn stroke_outlines(
-    contours: &[ContourBuf],
+/// The following stroke covers most of the round cap at a shallow turn.
+/// Skip chords buried in that stroke before building the intersection graph.
+fn stroke_rings(
+    points: &[Point],
     width_mm: f64,
-) -> Result<Vec<ContourBuf>, AccuracyError> {
-    if contours.is_empty() {
-        return Ok(Vec::new());
+    accuracy: GeometryAccuracy,
+) -> Result<(Vec<Ring>, f64), AccuracyError> {
+    let Some(contour) = polyline_contour(points) else {
+        return Ok((Vec::new(), 0.));
+    };
+    let outlines = stroke_to_fill(&[contour], StrokeStyle::round(width_mm), STROKE_ACCURACY)?
+        .unwrap_or_default();
+    let (mut rings, error) = flatten_within(&outlines, accuracy)?;
+    // One convex outline per segment, except on a degenerate path. A joint
+    // starts flat, so only the forward half of the next capsule is available.
+    if rings.len() + 1 == points.len() {
+        let radius = width_mm * 0.5 - error;
+        for (ring, pair) in rings.iter_mut().zip(points[1..].windows(2)) {
+            let (a, b) = (pair[0], pair[1]);
+            let covered = |&[x, y]: &[f64; 2]| {
+                let p = Point::new(x, y);
+                dot(p - a, b - a) > 0. && point_segment_distance(p, a, b) < radius
+            };
+            // Both endpoints of the replacement chord and the removed arc
+            // must lie in the same convex stroke. Keep the exposed chords intact.
+            if let Some(first) = ring.iter().position(covered) {
+                let count = ring[first..].iter().take_while(|p| covered(p)).count();
+                if count > 2 {
+                    ring.drain(first + 1..first + count - 1);
+                }
+            }
+        }
     }
-    Ok(
-        stroke_to_fill(contours, StrokeStyle::round(width_mm), STROKE_ACCURACY)?
-            .unwrap_or_default(),
-    )
-}
-
-/// A closed ring as a contour.
-fn ring_contour(ring: &[[f64; 2]]) -> ContourBuf {
-    let mut cmds = Vec::with_capacity(ring.len() + 1);
-    cmds.push(PathCmd::move_to(Point::new(ring[0][0], ring[0][1])));
-    for &[x, y] in &ring[1..] {
-        cmds.push(PathCmd::line_to(Point::new(x, y)));
-    }
-    cmds.push(PathCmd::close());
-    ContourBuf::new(cmds)
+    Ok((rings, error))
 }
 
 fn polyline_contour(points: &[Point]) -> Option<ContourBuf> {
@@ -2123,6 +2123,34 @@ mod tests {
         ContourSet::union_all(res, fills).unwrap()
     }
 
+    #[test]
+    fn buried_chords_preserve_the_round_stroke_union() {
+        let res = rim_resolution(Resolution::default()).strict();
+        for (dx, dy) in [(1., 0.), (0.7, 0.1), (0.02, -0.03), (-0.5, 0.2), (0., 0.)] {
+            // A short next segment can end inside the cap. Its infinite
+            // strip would hide chords that its actual outline leaves exposed.
+            let points = [
+                Point::ZERO,
+                Point::new(1., 0.),
+                Point::new(1. + dx, dy),
+                Point::new(2., 1.),
+            ];
+            let outlines = stroke_to_fill(
+                &[polyline_contour(&points).unwrap()],
+                StrokeStyle::round(0.6),
+                STROKE_ACCURACY,
+            )
+            .unwrap()
+            .unwrap();
+            let reference = ContourSet::from_contours(&outlines, FillRule::NonZero, res).unwrap();
+            let (rings, _) = stroke_rings(&points, 0.6, res.accuracy).unwrap();
+            let actual = ContourSet::from_rings(rings, FillRule::NonZero, res).unwrap();
+            let mismatch = reference.difference(&actual).unwrap().area()
+                + actual.difference(&reference).unwrap().area();
+            assert!(mismatch < 1e-9, "turn ({dx}, {dy}): {mismatch} mm²");
+        }
+    }
+
     /// The bent channel encloses no disk; opening the far end removes the hole.
     #[test]
     fn long_bent_sliver_is_found_only_when_closed() {
@@ -2156,6 +2184,10 @@ mod tests {
                 usable: &usable,
                 rim: &rim,
                 rim_edges: walls,
+                wall_index: BBoxIndex::new(
+                    walls.iter().map(|e| e.bbox(0.5 * e.width_mm())).collect(),
+                ),
+                band_error: 0.,
                 pitch: V1.pitch_mm,
                 min_void_inradius: V1.minimum_partial_void_inradius_mm(),
             };

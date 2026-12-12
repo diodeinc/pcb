@@ -215,35 +215,36 @@ pub fn eligible_outline(
             }
             station += length;
         }
+        // Sweep in perimeter order. Each span enters and leaves once, even
+        // on a long edge with many separate obstacles.
+        spans.sort_unstable_by(|a, b| a.lo.total_cmp(&b.lo));
+        let mut pending = spans.into_iter().peekable();
+        let mut active = Vec::new();
         station = 0.0;
         for (edge, &(start, end)) in edges.iter().enumerate() {
             let length = start.distance_to(end);
-            let mut cuts = vec![station, station + length];
-            for span in &spans {
-                cuts.extend(
-                    [span.lo, span.hi]
-                        .into_iter()
-                        .filter(|s| *s > station && *s < station + length),
-                );
-            }
-            cuts.sort_by(f64::total_cmp);
-            cuts.dedup();
-            for pair in cuts.windows(2) {
+            let mut lo = station;
+            while lo < station + length {
+                while let Some(span) = pending.next_if(|span| span.lo <= lo) {
+                    active.push(span);
+                }
+                active.retain(|span| span.hi > lo);
+                let mut hi = station + length;
+                if let Some(next) = pending.peek() {
+                    hi = hi.min(next.lo);
+                }
                 let mut sources = missing.clone();
                 let mut landing = OutlineState::Eligible;
                 let mut blocked = false;
-                for span in &spans {
-                    // All span endpoints are partition cuts: overlap means
-                    // coverage of this open interval, without a sample point.
-                    if span.lo < pair[1] && span.hi > pair[0] {
-                        blocked |= span.certain;
-                        if let Some(i) = span.obstacle {
-                            sources.push(i);
-                        } else if span.certain {
-                            landing = OutlineState::Blocked;
-                        } else if landing == OutlineState::Eligible {
-                            landing = OutlineState::Unknown;
-                        }
+                for span in &active {
+                    hi = hi.min(span.hi);
+                    blocked |= span.certain;
+                    if let Some(i) = span.obstacle {
+                        sources.push(i);
+                    } else if span.certain {
+                        landing = OutlineState::Blocked;
+                    } else if landing == OutlineState::Eligible {
+                        landing = OutlineState::Unknown;
                     }
                 }
                 sources.sort_unstable();
@@ -251,10 +252,10 @@ pub fn eligible_outline(
                 let interval = OutlineInterval {
                     boundary: id,
                     edge,
-                    start_mm: pair[0],
-                    end_mm: pair[1],
-                    start: start + (end - start) * ((pair[0] - station) / length),
-                    end: start + (end - start) * ((pair[1] - station) / length),
+                    start_mm: lo,
+                    end_mm: hi,
+                    start: start + (end - start) * ((lo - station) / length),
+                    end: start + (end - start) * ((hi - station) / length),
                     state: if blocked {
                         OutlineState::Blocked
                     } else if sources.is_empty() && landing == OutlineState::Eligible {
@@ -280,6 +281,7 @@ pub fn eligible_outline(
                 } else {
                     result.push(interval);
                 }
+                lo = hi;
             }
             station += length;
         }

@@ -443,7 +443,13 @@ pub fn board_array_balancing_region(
     let construction_clearance_mm = options.clearance_mm + numerical_guard_mm;
     let (panel_keep_in, obstacle_keep_out) = rayon::join(
         || input.panel_outer.disk_erode(construction_clearance_mm),
-        || raw_obstacles.disk_dilate(construction_clearance_mm),
+        // Collapse short slot chords before the next offsets multiply them.
+        // Spend only part of the guard; certify against raw obstacles below.
+        || {
+            raw_obstacles
+                .disk_dilate(construction_clearance_mm)?
+                .decimate_inward_within(numerical_guard_mm / 4.)
+        },
     );
     let (panel_keep_in, obstacle_keep_out) = (panel_keep_in?, obstacle_keep_out?);
     let clearance_safe_region = panel_keep_in.difference(&obstacle_keep_out)?;
