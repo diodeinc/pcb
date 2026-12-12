@@ -10,7 +10,7 @@ use pcb_ir::{
         layout_steps_by_kind, profile_occurrences_for, root_step,
     },
     geom::{
-        BBox, ContourBuf, ContourSet, FillRule, PathCmd, PathOp, Resolution, Segment,
+        BBox, ContourBuf, ContourSet, FillRule, PathCmd, PathOp, Point, Resolution, Segment,
         attachment::{
             QueryTolerance,
             outline::{OutlineFootprint, OutlineObstacle, eligible_outline},
@@ -522,6 +522,8 @@ fn courtyard_region(contours: &[ContourBuf], resolution: Resolution) -> Result<O
         });
         if closed {
             loops.push(closed_component(component, uncertainty)?);
+        } else if let Some(envelope) = rectangular_enclosure(&component) {
+            loops.push(envelope.with_uncertainty(uncertainty));
         } else {
             open_components.push(component);
         }
@@ -556,6 +558,43 @@ fn courtyard_region(contours: &[ContourBuf], resolution: Resolution) -> Result<O
     Ok(Some(region))
 }
 
+// Overlapping courtyards can share corners and duplicate edges. The bounds
+// are an enclosure only if all four complete sides were actually drawn.
+fn rectangular_enclosure(segments: &[Segment]) -> Option<ContourBuf> {
+    let bounds = segments
+        .iter()
+        .fold(BBox::empty(), |b, s| b.union(s.bbox()));
+    let BBox { min, max } = bounds;
+    if bounds.width() <= 0.0 || bounds.height() <= 0.0 {
+        return None;
+    }
+    let corners = [
+        min,
+        Point::new(max.x, min.y),
+        max,
+        Point::new(min.x, max.y),
+        min,
+    ];
+    // A quarter turn can move a corner by a few ulps. Locate its source
+    // vertex, then require exact endpoint matches, never bridging gaps.
+    let mut vertices = corners;
+    for vertex in &mut vertices {
+        *vertex = segments
+            .iter()
+            .flat_map(|s| [s.start(), s.end()])
+            .find(|p| p.distance_to(*vertex) <= pcb_ir::geom::tol::EPSILON_MM)?;
+    }
+    for edge in vertices.windows(2) {
+        if !segments.iter().any(|s| {
+            matches!(s, Segment::Line { start, end }
+            if [*start, *end] == edge || [*end, *start] == edge)
+        }) {
+            return None;
+        }
+    }
+    pcb_ir::geom::shapes::closed_polygon(corners[..4].to_vec())
+}
+
 fn closed_component(mut segments: Vec<Segment>, uncertainty: f64) -> Result<ContourBuf> {
     let first = segments.pop().context("empty closed courtyard component")?;
     let start = first.start();
@@ -582,7 +621,6 @@ fn closed_component(mut segments: Vec<Segment>, uncertainty: f64) -> Result<Cont
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pcb_ir::geom::Point;
 
     // Asymmetric local outline, translated/rotated top occurrence, and a
     // separately placed bottom occurrence. Component placement must not be
@@ -743,6 +781,26 @@ mod tests {
 
     fn open_line(start: Point, end: Point) -> ContourBuf {
         ContourBuf::new(vec![PathCmd::move_to(start), PathCmd::line_to(end)])
+    }
+
+    #[test]
+    fn shared_courtyard_edges_still_require_a_complete_enclosure() {
+        let mut contours = fragmented_rectangle_with(vec![
+            open_line(Point::new(0.0, 6.0), Point::new(10.0, 6.0)),
+            open_line(Point::new(0.0, 6.0), Point::new(0.0, 2.0)),
+            open_line(Point::new(0.0, 2.0), Point::new(10.0, 2.0)),
+            open_line(Point::new(10.0, 2.0), Point::new(10.0, 6.0)),
+        ]);
+        let region = courtyard_region(&contours, Resolution::default())
+            .unwrap()
+            .unwrap();
+        assert!((region.area() - 60.0).abs() < 1e-9);
+        contours.remove(0);
+        assert!(
+            courtyard_region(&contours, Resolution::default())
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
