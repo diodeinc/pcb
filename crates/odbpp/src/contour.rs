@@ -135,6 +135,7 @@ pub(crate) fn check(polygon: &Polygon, mm: f64) -> Vec<Problem> {
 /// tests only the edges at its height.
 struct Ring {
     edges: Vec<(P, P)>,
+    curved: bool,
     min: P,
     max: P,
     band: f64,
@@ -145,27 +146,21 @@ fn ring(island: &Polygon, mm: f64) -> Ring {
     let points = flatten(island, 0.001 / mm);
     let n = points.len();
     let edges: Vec<(P, P)> = (0..n).map(|i| (points[i], points[(i + 1) % n])).collect();
-    let (mut min_x, mut min_y) = (f64::INFINITY, f64::INFINITY);
-    let (mut max_x, mut max_y) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
-    for &p in &points {
-        min_x = min_x.min(p.x);
-        min_y = min_y.min(p.y);
-        max_x = max_x.max(p.x);
-        max_y = max_y.max(p.y);
-    }
+    let (min, max) = bounds(island);
     let count = (n / 4).clamp(1, 2048);
-    let band = ((max_y - min_y) / count as f64).max(1e-12);
+    let band = ((max.y - min.y) / count as f64).max(1e-12);
     let mut bands = vec![Vec::new(); count];
     for (i, (a, b)) in edges.iter().enumerate() {
-        let index = |y: f64| (((y - min_y) / band) as usize).min(count - 1);
+        let index = |y: f64| (((y - min.y) / band) as usize).min(count - 1);
         for list in &mut bands[index(a.y.min(b.y))..=index(a.y.max(b.y))] {
             list.push(i);
         }
     }
     Ring {
         edges,
-        min: P { x: min_x, y: min_y },
-        max: P { x: max_x, y: max_y },
+        curved: island.edges.iter().any(|e| matches!(e, Edge::Arc { .. })),
+        min,
+        max,
         band,
         bands,
     }
@@ -198,7 +193,12 @@ pub(crate) fn check_nesting(polygons: &[Polygon], mm: f64) -> Result<(), (usize,
             }
             let (outer, inner) = if areas[i] >= areas[j] { (i, j) } else { (j, i) };
             let same_kind = polygons[i].hole == polygons[j].hole;
-            if boundaries_conflict(a, b, same_kind, mm) {
+            let conflict = if same_kind && (a.curved || b.curved) {
+                curved_contact(&polygons[i], &polygons[j])
+            } else {
+                boundaries_conflict(&rings[outer], &rings[inner], same_kind, mm)
+            };
+            if conflict {
                 return if same_kind {
                     Err((i.max(j), Some(i.min(j))))
                 } else {
@@ -222,6 +222,85 @@ pub(crate) fn check_nesting(polygons: &[Polygon], mm: f64) -> Result<(), (usize,
     Ok(())
 }
 
+// Chords can miss a tangent or invent a crossing. For curved siblings test
+// the original arcs, restricting circle intersections to their swept angles.
+fn curved_contact(a: &Polygon, b: &Polygon) -> bool {
+    fn edges(p: &Polygon) -> impl Iterator<Item = (P, Edge)> + '_ {
+        std::iter::once(p.start)
+            .chain(p.edges.iter().map(|e| e.to()))
+            .zip(p.edges.iter().copied())
+    }
+    edges(a).any(|(p, e)| {
+        edges(b).any(|(q, f)| match (e, f) {
+            (Edge::Arc { to, center, cw }, _) => arc_contact(p, to, center, cw, q, f),
+            (_, Edge::Arc { to, center, cw }) => arc_contact(q, to, center, cw, p, e),
+            (Edge::Line { to: s }, Edge::Line { to: t }) => {
+                p.x.min(s.x) <= q.x.max(t.x)
+                    && q.x.min(t.x) <= p.x.max(s.x)
+                    && p.y.min(s.y) <= q.y.max(t.y)
+                    && q.y.min(t.y) <= p.y.max(s.y)
+                    && intersection(p, s, q, t, 1e-10, true).is_some()
+            }
+        })
+    })
+}
+
+fn arc_contact(start: P, end: P, c: P, cw: bool, p: P, edge: Edge) -> bool {
+    const EPS: f64 = 1e-10;
+    let on_arc = |a: P, b: P, center: P, clockwise, point: P| {
+        point.sub(a).len() <= EPS
+            || sweep(a, point, center, clockwise).abs()
+                <= sweep(a, b, center, clockwise).abs() + EPS
+    };
+    let contains = |point| on_arc(start, end, c, cw, point);
+    let r = start.sub(c).len();
+    match edge {
+        Edge::Line { to } => {
+            let d = to.sub(p);
+            let len = d.len();
+            if len == 0.0 {
+                return false;
+            }
+            let v = c.sub(p);
+            let distance = d.cross(v).abs() / len;
+            if distance > r + EPS {
+                return false;
+            }
+            let mid = (v.x * d.x + v.y * d.y) / len;
+            let half = (r * r - distance * distance).max(0.).sqrt();
+            [mid - half, mid + half].into_iter().any(|t| {
+                t >= -EPS
+                    && t <= len + EPS
+                    && contains(P {
+                        x: p.x + d.x * t / len,
+                        y: p.y + d.y * t / len,
+                    })
+            })
+        }
+        Edge::Arc { to, center, cw } => {
+            let d = center.sub(c);
+            let len = d.len();
+            let s = p.sub(center).len();
+            if len > r + s + EPS || len < (r - s).abs() - EPS {
+                return false;
+            }
+            let other = |point| on_arc(p, to, center, cw, point);
+            if len <= EPS {
+                return contains(p) || other(start);
+            }
+            let mid = (len * len + (r - s) * (r + s)) / (2. * len);
+            let half = (r * r - mid * mid).max(0.).sqrt();
+            [-half, half].into_iter().any(|h| {
+                let point = P {
+                    x: c.x + (mid * d.x - h * d.y) / len,
+                    y: c.y + (mid * d.y + h * d.x) / len,
+                };
+                contains(point) && other(point)
+            })
+        }
+    }
+}
+
 // Even with all vertices inside, an edge can cross a concave outline.
 fn boundaries_conflict(a: &Ring, b: &Ring, same_kind: bool, mm: f64) -> bool {
     let tolerance = if same_kind { 1e-10 } else { 0.002 / mm };
@@ -232,9 +311,26 @@ fn boundaries_conflict(a: &Ring, b: &Ring, same_kind: bool, mm: f64) -> bool {
             .flatten()
             .any(|&i| {
                 let (s, t) = a.edges[i];
-                p.x.min(q.x) <= s.x.max(t.x)
-                    && s.x.min(t.x) <= p.x.max(q.x)
-                    && intersection(p, q, s, t, tolerance, same_kind).is_some()
+                if p.x.min(q.x) > s.x.max(t.x) || s.x.min(t.x) > p.x.max(q.x) {
+                    return false;
+                }
+                if intersection(p, q, s, t, tolerance, same_kind).is_some() {
+                    return true;
+                }
+                // At a vertex on the interior of pq, opposite sides mean a
+                // crossing; a tangent returns to the same side.
+                let d = q.sub(p);
+                let v = s.sub(p);
+                let eps = tolerance * d.len();
+                if same_kind
+                    || d.cross(v).abs() > 1e-10 * d.len()
+                    || v.x * (s.x - q.x) + v.y * (s.y - q.y) >= 0.0
+                {
+                    return false;
+                }
+                let prev = a.edges[(i + a.edges.len() - 1) % a.edges.len()].0;
+                let (before, after) = (d.cross(prev.sub(p)), d.cross(t.sub(p)));
+                (before > eps && after < -eps) || (before < -eps && after > eps)
             })
     })
 }
@@ -319,6 +415,11 @@ fn signed_area(polygon: &Polygon) -> f64 {
 }
 
 fn bbox_size(polygon: &Polygon) -> f64 {
+    let (min, max) = bounds(polygon);
+    (max.x - min.x).max(max.y - min.y).max(1e-12)
+}
+
+fn bounds(polygon: &Polygon) -> (P, P) {
     let (mut min, mut max) = (polygon.start, polygon.start);
     let mut include = |p: P| {
         min.x = min.x.min(p.x);
@@ -377,7 +478,7 @@ fn bbox_size(polygon: &Polygon) -> f64 {
         }
         from = to;
     }
-    (max.x - min.x).max(max.y - min.y).max(1e-12)
+    (min, max)
 }
 
 /// Vertices of the polygon with arcs replaced by chords, without repeated

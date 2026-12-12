@@ -387,7 +387,7 @@ impl<'a> LayerReader<'a> {
         if !layer.negative {
             return Ok(step_objects);
         }
-        let profile = match self.layer_profile(&step, &layer.name)? {
+        let profile = match self.layer_profile(&step, &layer.name, true)? {
             Some(region) => region.to_contours(),
             None => step_profile(self.job, &step)?,
         };
@@ -406,7 +406,7 @@ impl<'a> LayerReader<'a> {
     }
 
     /// Explicit rigid-flex limits also inherit cutouts from the step (8.1, p.182).
-    fn layer_profile(&self, step: &str, layer: &str) -> Result<Option<ContourSet>> {
+    fn layer_profile(&self, step: &str, layer: &str, negative: bool) -> Result<Option<ContourSet>> {
         let path = format!("steps/{step}/layers/{layer}/profile");
         let Some(file) = self.job.file(&path) else {
             return Ok(None);
@@ -416,8 +416,12 @@ impl<'a> LayerReader<'a> {
         };
         let outline = profile_contours(&String::from_utf8_lossy(&file.data), self.default_scale)
             .context(path)?;
+        let outline = region(&outline)?;
+        if !negative && self.job.file(&format!("steps/{step}/profile")).is_none() {
+            return Ok(Some(outline));
+        }
         Ok(Some(
-            region(&step_profile(self.job, step)?)?.intersection(&region(&outline)?)?,
+            region(&step_profile(self.job, step)?)?.intersection(&outline)?,
         ))
     }
 
@@ -483,7 +487,7 @@ impl<'a> LayerReader<'a> {
             }
             // Clip in local coordinates once, before caching and repeating the block.
             if !layer.negative
-                && let Some(profile) = self.layer_profile(step, own)?
+                && let Some(profile) = self.layer_profile(step, own, false)?
             {
                 let clipped = compose_objects(doc, objects)?.intersection(&profile)?;
                 objects = region_object(doc, &clipped, Polarity::Dark)
@@ -1582,6 +1586,23 @@ P 20 0 1 N 0 0\n";
                 .to_string()
                 .contains("steps/pcb/layers/top/features.Z")
         );
+    }
+
+    #[test]
+    fn positive_layer_can_supply_its_own_outline() {
+        let model = job(&[
+            (
+                "steps/pcb/layers/top/profile",
+                "S P 0\nOB 0 0 I\nOS 0 2\nOS 3 2\nOS 3 0\nOS 0 0\nOE\nSE\n",
+            ),
+            (
+                "steps/pcb/layers/top/features",
+                "UNITS=MM\n$0 r10000\nP 0 0 0 P 0 0\n",
+            ),
+        ]);
+        let doc = layer_artwork(&model, "pcb", "top").unwrap();
+        let image = compose_layer_image(&doc, Resolution::default()).unwrap();
+        assert!((image.area() - 6.).abs() < 1e-6);
     }
 
     #[test]

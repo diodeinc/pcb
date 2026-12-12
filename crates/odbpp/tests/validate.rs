@@ -833,6 +833,51 @@ fn asymmetric_flip_is_an_error() {
 }
 
 #[test]
+fn island_contacts_between_arc_samples() {
+    let circles = |x| {
+        codes(&[(
+            "steps/pcb/layers/bottom/features",
+            Some((
+                "UNITS=MM\n",
+                &format!(
+                    "UNITS=MM\nS P 0\nOB 0 1 I\nOC 0 1 0 0 Y\nOE\nOB {x} 1 I\nOC {x} 1 {x} 0 Y\nOE\nSE\n"
+                ),
+            )),
+        )])
+    };
+    assert!(circles("2.0001").is_empty());
+    assert_eq!(circles("2"), [(Severity::Error, "surface-overlap")]);
+    let semicircle = |x| {
+        codes(&[(
+            "steps/pcb/layers/bottom/features",
+            Some((
+                "UNITS=MM\n",
+                &format!(
+                    "UNITS=MM\nS P 0\nOB 0 1 I\nOC 0 -1 0 0 Y\nOS 0 1\nOE\nOB {x} -1 I\nOS {x} 1\nOS 2 1\nOS 2 -1\nOS {x} -1\nOE\nSE\n"
+                ),
+            )),
+        )])
+    };
+    assert!(semicircle("1.0001").is_empty());
+    assert_eq!(semicircle("1"), [(Severity::Error, "surface-overlap")]);
+}
+
+#[test]
+fn hole_crosses_at_notch_vertices() {
+    let notch = |depth| {
+        codes(&[(
+            "steps/pcb/layers/top/features",
+            Some((
+                "OS 1 9\nOS 4 9",
+                &format!("OS 1 9\nOS 2.2 8\nOS 2.2 {depth}\nOS 2.4 {depth}\nOS 2.4 8\nOS 4 9"),
+            )),
+        )])
+    };
+    assert!(notch("8.2").is_empty());
+    assert_eq!(notch("7.5"), [(Severity::Error, "surface-hole-outside")]);
+}
+
+#[test]
 fn surface_boundaries_and_containment_alternate() {
     let outer = "OB 0 0 I\nOS 0 6\nOS 6 6\nOS 6 0\nOS 0 0\nOE\n";
     let hole = "OB 1 1 H\nOS 5 1\nOS 5 5\nOS 1 5\nOS 1 1\nOE\n";
