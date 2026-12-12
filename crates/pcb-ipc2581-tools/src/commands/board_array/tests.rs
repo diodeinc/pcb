@@ -116,7 +116,12 @@ fn manual_spec(
 }
 
 fn write_board_array_xml(xml: &str, spec: &BoardArraySpec) -> Result<String> {
-    finished_board_array_xml(&ipc2581::edit::Doc::parse(xml)?, spec)
+    finished_board_array_xml(
+        &ipc2581::edit::Doc::parse(xml)?,
+        spec,
+        Resolution::default(),
+        false,
+    )
 }
 
 /// What balancing collects from an unbalanced array, and its copper layers.
@@ -833,6 +838,18 @@ fn created_board_array_vcuts_flow_to_svg_and_gerber() {
 
     let board_package = manufacturing_package(&ipc, ArtworkScope::Board).unwrap();
     assert!(gerber(&board_package, "V_Cut.gbr").is_none());
+}
+
+#[test]
+fn vscore_rejects_reliefs_that_release_the_board() {
+    let diamond = r#"<PolyBegin x="5" y="0"/>
+        <PolyStepSegment x="10" y="5"/>
+        <PolyStepSegment x="5" y="10"/>
+        <PolyStepSegment x="0" y="5"/>
+        <PolyStepSegment x="5" y="0"/>"#;
+    let xml = board_fixture(TOP_LAYER, "", diamond, "");
+    let err = create_board_array_xml(&xml, &six_by_six()).unwrap_err();
+    assert!(format!("{err:#}").contains("--mouse-bite"), "{err:#}");
 }
 
 #[test]

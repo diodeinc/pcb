@@ -472,11 +472,26 @@ fn board_array_edited_xml(
     Ok(doc.apply(edits)?)
 }
 
-fn finished_board_array_xml(doc: &ipc2581::edit::Doc<'_>, spec: &BoardArraySpec) -> Result<String> {
+fn finished_board_array_xml(
+    doc: &ipc2581::edit::Doc<'_>,
+    spec: &BoardArraySpec,
+    resolution: Resolution,
+    balanced: bool,
+) -> Result<String> {
     let xml = board_array_edited_xml(doc, spec, true)?;
     let xml = crate::utils::format::reformat_xml(&xml)?;
 
-    Ipc2581::parse(&xml).context("Generated IPC-2581 board array XML did not parse")?;
+    let ipc = Ipc2581::parse(&xml).context("Generated IPC-2581 board array XML did not parse")?;
+    // Balancing already derives and checks the routed profile.
+    if !balanced && spec.separation == Separation::VScore {
+        let design = import_design(&ipc, resolution)?;
+        pcb_ir::dialects::ipc::board_array_fabrication_profile(
+            &design,
+            &design.geometry,
+            &pcb_ir::dialects::ipc::board_array_vscore_lines(&design)?,
+            resolution,
+        )?;
+    }
     Ok(xml)
 }
 
@@ -514,7 +529,7 @@ fn write_board_array_creation(
             .add_layer_feature(GeneratedFeatureScope::Array, &layer, features);
     }
     Ok(PanelCreation {
-        xml: finished_board_array_xml(&doc, &spec)?,
+        xml: finished_board_array_xml(&doc, &spec, resolution, balance_copper)?,
         copper_balance,
         warnings: spec.warnings,
     })

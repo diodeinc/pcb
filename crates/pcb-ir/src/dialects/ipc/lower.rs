@@ -682,6 +682,17 @@ fn compose_board_array_fabrication_profile(
             FillRule::NonZero,
             resolution,
         )?)?;
+        // Individually legal cutter sweeps can meet around a whole board.
+        // Check the remaining stock, including source cutouts, before scoring.
+        if let [outline] = input.array_outlines.as_slice() {
+            let stock = ContourSet::from_filled_contours(outline, resolution)?
+                .difference(&material_removal)?;
+            if stock.connected_components().len() != 1 {
+                return Err(relief::VScoreReliefError::InvalidBoundary(
+                    "routing disconnects the array before scoring; try mouse-bite separation (--mouse-bite)",
+                ));
+            }
+        }
     }
 
     Ok((
