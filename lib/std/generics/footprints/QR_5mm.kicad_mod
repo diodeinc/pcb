@@ -3,7 +3,7 @@
 	(generator "pcbnew")
 	(generator_version "10.0")
 	(layer "F.Cu")
-	(descr "5x5mm solid silkscreen square")
+	(descr "5x5mm of bare board for a QR code printed after fabrication; keep the solder mask around it bare for its quiet zone")
 	(tags "QR barcode serial JLCPCB")
 	(property "Reference" "REF**"
 		(at 0 -3.5 0)
@@ -33,17 +33,6 @@
 	)
 	(attr smd exclude_from_pos_files exclude_from_bom)
 	(duplicate_pad_numbers_are_jumpers no)
-	(fp_rect
-		(start -2.5 -2.5)
-		(end 2.5 2.5)
-		(stroke
-			(width 0)
-			(type solid)
-		)
-		(fill yes)
-		(layer "F.SilkS")
-		(uuid "fe225bde-7209-42ff-97c6-6e8db1f8081e")
-	)
 	(fp_rect
 		(start -2.5 -2.5)
 		(end 2.5 2.5)
