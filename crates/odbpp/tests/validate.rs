@@ -860,6 +860,21 @@ fn island_contacts_between_arc_samples() {
     };
     assert!(semicircle("1.0001").is_empty());
     assert_eq!(semicircle("1"), [(Severity::Error, "surface-overlap")]);
+
+    // The recorded endpoint extends 0.5 µm beyond the start-radius circle.
+    let rounded = |y| {
+        codes(&[(
+            "steps/pcb/layers/bottom/features",
+            Some((
+                "UNITS=MM\n",
+                &format!(
+                    "UNITS=MM\nS P 0\nOB 0 1 I\nOC 0 -1.0005 0 0 Y\nOS 0 1\nOE\nOB 0.0001 -1.1 I\nOS 0.0001 {y}\nOS 0.1 {y}\nOS 0.1 -1.1\nOS 0.0001 -1.1\nOE\nSE\n"
+                ),
+            )),
+        )])
+    };
+    assert!(rounded("-1.0006").is_empty());
+    assert_eq!(rounded("-1.0001"), [(Severity::Error, "surface-overlap")]);
 }
 
 #[test]

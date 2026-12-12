@@ -1,6 +1,7 @@
 //! Polygon legality for surfaces, profiles and package outlines
 //! (ODB++Design 8.1, "Surfaces" and "Self-Intersecting Polygons").
 
+use std::borrow::Cow;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -114,7 +115,11 @@ pub(crate) fn check(polygon: &Polygon, mm: f64) -> Vec<Problem> {
     }
     let scale = bbox_size(polygon);
     // A self-intersecting polygon has no meaningful orientation.
-    if let Some(at) = self_intersection(&flatten(polygon, 0.001 / mm), scale, closed) {
+    if let Some(at) = self_intersection(
+        &flatten(polygon.start, &polygon.edges, 0.001 / mm),
+        scale,
+        closed,
+    ) {
         problems.push(Problem::SelfIntersection(at));
         return problems;
     }
@@ -142,8 +147,33 @@ struct Ring {
     bands: Vec<Vec<usize>>,
 }
 
+fn normalize_arcs(island: &Polygon, mm: f64) -> Cow<'_, Polygon> {
+    // A rounded endpoint can lie off the start-radius circle. Use the same
+    // endpoint-preserving chords for that edge in containment and contact
+    // tests, retaining exact tangencies on every other arc.
+    let mut corrected = None;
+    let mut from = island.start;
+    for (i, &edge) in island.edges.iter().enumerate() {
+        if let Edge::Arc { center, to, .. } = edge
+            && (from.sub(center).len() - to.sub(center).len()).abs() > 1e-10
+        {
+            let poly = corrected.get_or_insert_with(|| Polygon {
+                edges: island.edges[..i].to_vec(),
+                ..*island
+            });
+            let points = flatten(from, &[edge], 0.001 / mm);
+            poly.edges
+                .extend(points.into_iter().skip(1).map(|to| Edge::Line { to }));
+        } else if let Some(poly) = &mut corrected {
+            poly.edges.push(edge);
+        }
+        from = edge.to();
+    }
+    corrected.map_or(Cow::Borrowed(island), Cow::Owned)
+}
+
 fn ring(island: &Polygon, mm: f64) -> Ring {
-    let points = flatten(island, 0.001 / mm);
+    let points = flatten(island.start, &island.edges, 0.001 / mm);
     let n = points.len();
     let edges: Vec<(P, P)> = (0..n).map(|i| (points[i], points[(i + 1) % n])).collect();
     let (min, max) = bounds(island);
@@ -172,6 +202,7 @@ pub(crate) fn check_nesting(polygons: &[Polygon], mm: f64) -> Result<(), (usize,
     if polygons.len() < 2 {
         return Ok(());
     }
+    let polygons: Vec<_> = polygons.iter().map(|p| normalize_arcs(p, mm)).collect();
     let areas: Vec<_> = polygons.iter().map(|p| signed_area(p).abs()).collect();
     // A zero-area polygon already failed its own check and has no defined interior.
     if areas.contains(&0.0) {
@@ -483,11 +514,11 @@ fn bounds(polygon: &Polygon) -> (P, P) {
 
 /// Vertices of the polygon with arcs replaced by chords, without repeated
 /// consecutive points, and without the closing point.
-fn flatten(polygon: &Polygon, tolerance: f64) -> Vec<P> {
-    let mut points = Vec::with_capacity(polygon.edges.len() + 1);
-    points.push(polygon.start);
-    let mut from = polygon.start;
-    for edge in &polygon.edges {
+fn flatten(start: P, edges: &[Edge], tolerance: f64) -> Vec<P> {
+    let mut points = Vec::with_capacity(edges.len() + 1);
+    points.push(start);
+    let mut from = start;
+    for edge in edges {
         match *edge {
             Edge::Line { to } => points.push(to),
             Edge::Arc { to, center, cw } => {
