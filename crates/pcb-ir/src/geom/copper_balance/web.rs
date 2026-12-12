@@ -98,11 +98,7 @@ impl ClippedEdge {
     }
 
     fn bbox(self, pad: f64) -> BBox {
-        BBox::new(
-            Point::new(self.start.x.min(self.end.x), self.start.y.min(self.end.y)),
-            Point::new(self.start.x.max(self.end.x), self.start.y.max(self.end.y)),
-        )
-        .expand(pad)
+        BBox::spanning(self.start, self.end).expand(pad)
     }
 }
 
@@ -234,6 +230,7 @@ impl RimWindow {
                     || judge.large(area, bounds)
                     || centroid_clearance(ring, area)
                         >= judge.min_void_inradius + SLIVER_PROOF_MARGIN_MM
+                    || judge.stroke_disk_fits(ring, bounds)
                 {
                     continue;
                 }
@@ -241,14 +238,6 @@ impl RimWindow {
                 // an undersized pocket. Otherwise look across the seam.
                 if !inside(bounds) {
                     if inside(judge.usable.bbox) {
-                        continue;
-                    }
-                    let part =
-                        ContourSet::from_regularized(vec![ring.to_vec()], resolution.strict(), 0.);
-                    if fits_disk(
-                        &part,
-                        judge.min_void_inradius + STROKE_ACCURACY.max_error_mm(),
-                    )? {
                         continue;
                     }
                     self.window = window.expand(0.5 * window.width().max(window.height()));
@@ -261,7 +250,14 @@ impl RimWindow {
                     .iter()
                     .min_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])))
                     .unwrap();
-                if self.core.contains_point(Point::new(x, y)) && judge.is_sliver(ring, bounds)? {
+                // Adjacent grids can round a seam vertex away from both
+                // cores. Allow both to flag it: wall drops are idempotent.
+                if self
+                    .core
+                    .expand(open.uncertainty_mm)
+                    .contains_point(Point::new(x, y))
+                    && judge.in_usable_region(ring, bounds)?
+                {
                     self.slivers.push(ring.to_vec());
                 }
             }
@@ -277,10 +273,7 @@ impl Judge<'_> {
         area > 2.5 * self.pitch * self.pitch && bbox.width().min(bbox.height()) > 1.5 * self.pitch
     }
 
-    fn is_sliver(&self, ring: &[[f64; 2]], bounds: BBox) -> Result<bool, AccuracyError> {
-        if self.stroke_disk_fits(ring, bounds) {
-            return Ok(false);
-        }
+    fn in_usable_region(&self, ring: &[[f64; 2]], bounds: BBox) -> Result<bool, AccuracyError> {
         // Significance filtering is for output features. Here even a pocket
         // smaller than the area tolerance needs a wall removed to open it.
         let resolution = self.usable.resolution.strict();
@@ -312,33 +305,14 @@ impl Judge<'_> {
         if centers.min.x > centers.max.x || centers.min.y > centers.max.y {
             return false;
         }
-        let mut strokes = Vec::new();
-        let mut add = |a: Point, b: Point, half_w: f64| {
-            let reach = radius + half_w;
-            if BBox::spanning(a, b).expand(reach).intersects(centers) {
-                strokes.push((a, b, reach));
-            }
-        };
         let search = centers.expand(radius);
+        let mut strokes = Vec::new();
         for idx in self.wall_index.query(search) {
             let edge = self.rim_edges[idx];
-            add(edge.start, edge.end, 0.5 * edge.width_mm());
+            strokes.push((edge.start, edge.end, radius + 0.5 * edge.width_mm()));
         }
-        for cell in grid_cells(search.min, search.max, 0.) {
-            if let Some(segments) = self.rim.grid.get(&cell) {
-                for &(a, b) in segments {
-                    // Visit a rim segment once, in its first shared grid cell.
-                    let first = BBox::spanning(a, b).expand(self.rim.half_w).min;
-                    if cell
-                        == (
-                            first.x.max(search.min.x).floor() as i32,
-                            first.y.max(search.min.y).floor() as i32,
-                        )
-                    {
-                        add(a, b, self.rim.half_w);
-                    }
-                }
-            }
+        for (a, b) in self.rim.near(search) {
+            strokes.push((a, b, radius + self.rim.half_w));
         }
         let fits = |p| {
             centers.contains_point(p)
@@ -397,25 +371,6 @@ impl Judge<'_> {
         }
         false
     }
-}
-
-/// Offsetting a collapsed pocket can leave a numerical remnant. Accept a
-/// surviving disk centre only if it has the clearance in the original pocket.
-fn fits_disk(pocket: &ContourSet, radius: f64) -> Result<bool, AccuracyError> {
-    if pocket.bbox.width().min(pocket.bbox.height()) < 2. * (radius - crate::geom::tol::EPSILON_MM)
-    {
-        return Ok(false);
-    }
-    let centers = pocket.disk_erode(radius)?;
-    if centers.is_empty() {
-        return Ok(false);
-    }
-    let query = pocket.prepare_query();
-    Ok(centers.rings().flatten().any(|&[x, y]| {
-        query
-            .signed_distance(Point::new(x, y))
-            .is_some_and(|d| -d.mm >= radius - crate::geom::tol::EPSILON_MM)
-    }))
 }
 
 /// Even-odd point-in-ring test.
@@ -493,10 +448,9 @@ impl<'a> DepthField<'a> {
 struct WebBuilder<'a> {
     usable: &'a ContourSet,
     depths: DepthField<'a>,
-    rim_cache: FxHashMap<i64, Option<Vec<Vec<Point>>>>,
+    /// Rejected widths cache `None`, so later calibration passes skip them.
+    rim_cache: FxHashMap<u64, Option<Vec<Vec<Point>>>>,
     last_perimeter: Option<Perimeter>,
-    /// Per rim width: whether it pinches a channel.
-    pinch_cache: FxHashMap<u64, bool>,
     lattice: DenseCopperLattice,
     site_table: SiteTable,
     site_radii: Vec<f64>,
@@ -554,7 +508,6 @@ pub(super) fn build_honeycomb_web(
         depths: DepthField::new(&prepared_usable),
         rim_cache: FxHashMap::default(),
         last_perimeter: None,
-        pinch_cache: FxHashMap::default(),
         lattice,
         site_table,
         site_radii,
@@ -703,58 +656,30 @@ impl<'a> WebBuilder<'a> {
         // Try `desired_w`, then `safe_rail_w` (if narrower), then `floor_w`,
         // skipping widths that collapse `usable` or pinch an interior channel
         // narrower than `2 * min_void`.
-        let mut candidates = [desired_w, safe_rail_w.min(desired_w), floor_w];
-        candidates.sort_by(|a, b| b.total_cmp(a));
-        let mut last_um = None;
-        for w in candidates {
-            let w_um = (w * 1000.0).round() as i64;
-            if last_um == Some(w_um) {
-                continue;
-            }
-            last_um = Some(w_um);
-            // The inset and the pinch test erode independently: run them
-            // side by side when neither is cached.
-            if w > floor_w
-                && !self.rim_cache.contains_key(&w_um)
-                && !self.pinch_cache.contains_key(&w.to_bits())
-            {
-                let usable = self.usable;
-                let (rings, pinches) = rayon::join(
-                    || inset_rings(usable, w_um),
-                    || pinches_narrow_channel(usable, w, min_void),
-                );
-                self.rim_cache.insert(w_um, rings?);
-                self.pinch_cache.insert(w.to_bits(), pinches?);
-            }
-            let Some(rings) = self.rim_rings(w_um)? else {
-                continue;
+        let usable = self.usable;
+        for w in [desired_w, safe_rail_w.min(desired_w), floor_w] {
+            let rings = match self.rim_cache.entry(w.to_bits()) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let (rings, pinches) = rayon::join(
+                        || inset_rings(usable, (w * 1000.0).round() as i64),
+                        || {
+                            if w > floor_w {
+                                pinches_narrow_channel(usable, w, min_void)
+                            } else {
+                                Ok(false)
+                            }
+                        },
+                    );
+                    let pinches = pinches?;
+                    entry.insert(rings?.filter(|_| !pinches))
+                }
             };
-            if w > floor_w && self.rim_pinches_narrow_channel(w, min_void)? {
-                continue;
+            if let Some(rings) = rings {
+                return Ok((w, rings.clone()));
             }
-            return Ok((w, rings));
         }
         Ok((floor_w, Vec::new()))
-    }
-
-    fn rim_pinches_narrow_channel(
-        &mut self,
-        rim_w: f64,
-        min_void_inradius: f64,
-    ) -> Result<bool, AccuracyError> {
-        if let Some(&pinches) = self.pinch_cache.get(&rim_w.to_bits()) {
-            return Ok(pinches);
-        }
-        let pinches = pinches_narrow_channel(self.usable, rim_w, min_void_inradius)?;
-        self.pinch_cache.insert(rim_w.to_bits(), pinches);
-        Ok(pinches)
-    }
-
-    fn rim_rings(&mut self, width_um: i64) -> Result<Option<Vec<Vec<Point>>>, AccuracyError> {
-        if let Entry::Vacant(slot) = self.rim_cache.entry(width_um) {
-            slot.insert(inset_rings(self.usable, width_um)?);
-        }
-        Ok(self.rim_cache[&width_um].clone())
     }
 
     fn site_radius(&self, site: DenseCopperLatticeSite) -> Option<f64> {
@@ -1329,37 +1254,45 @@ fn disk_triangle_area(a: Point, b: Point, radius: f64) -> f64 {
     area
 }
 
-/// The boundary rings a perimeter rim of `width_um` is traced along: `usable`
-/// inset by half the rim and the guard. `None` when nothing is left.
-/// The perimeter rim's centreline, bucketed so points under it are found
-/// without a scan.
+/// Index the perimeter centreline by the extent of each round stroke.
 struct RimLine {
     half_w: f64,
-    grid: FxHashMap<(i32, i32), Vec<(Point, Point)>>,
+    segments: Vec<(Point, Point)>,
+    index: BBoxIndex,
 }
 
 impl RimLine {
-    /// Each segment is filed under every 1 mm cell its stroke reaches.
     fn new(boundary_rings: &[Vec<Point>], rim_w: f64) -> Self {
         let half_w = 0.5 * rim_w;
-        let mut grid: FxHashMap<(i32, i32), Vec<(Point, Point)>> = FxHashMap::default();
-        for pair in boundary_rings.iter().flat_map(|r| r.windows(2)) {
-            for key in grid_cells(pair[0], pair[1], half_w) {
-                grid.entry(key).or_default().push((pair[0], pair[1]));
-            }
+        let segments: Vec<_> = boundary_rings
+            .iter()
+            .flat_map(|r| r.windows(2))
+            .map(|p| (p[0], p[1]))
+            .collect();
+        let index = BBoxIndex::new(
+            segments
+                .iter()
+                .map(|&(a, b)| BBox::spanning(a, b).expand(half_w))
+                .collect(),
+        );
+        Self {
+            half_w,
+            segments,
+            index,
         }
-        Self { half_w, grid }
+    }
+
+    fn near(&self, bounds: BBox) -> impl Iterator<Item = (Point, Point)> + '_ {
+        self.index
+            .query(bounds)
+            .into_iter()
+            .map(|i| self.segments[i])
     }
 
     /// Whether `p` lies under the rim's stroke.
     fn covers(&self, p: Point) -> bool {
-        self.grid
-            .get(&(p.x.floor() as i32, p.y.floor() as i32))
-            .is_some_and(|segments| {
-                segments
-                    .iter()
-                    .any(|&(a, b)| point_segment_distance(p, a, b) <= self.half_w)
-            })
+        self.near(BBox::from_point(p))
+            .any(|(a, b)| point_segment_distance(p, a, b) <= self.half_w)
     }
 }
 
@@ -1369,10 +1302,16 @@ fn inset_rings(
 ) -> Result<Option<Vec<Vec<Point>>>, AccuracyError> {
     let inset = usable.disk_erode(0.5 * (width_um as f64 / 1000.0) + CONTAINMENT_GUARD_MM)?;
     if inset.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(extract_boundary_rings(&inset)?))
+        return Ok(None);
     }
+    let inset = inset.decimate_inward_within(0.010)?;
+    let mut rings = Vec::with_capacity(inset.ring_count());
+    for ring in inset.rings() {
+        let mut pts: Vec<_> = ring.iter().map(|&[x, y]| Point::new(x, y)).collect();
+        pts.push(pts[0]);
+        rings.push(pts);
+    }
+    Ok(Some(rings))
 }
 
 /// Whether a rim of `rim_w` leaves a channel of `usable` narrower than the
@@ -1501,23 +1440,6 @@ fn outgoing_hex_neighbors(
             0,
         ),
     ]
-}
-
-fn extract_boundary_rings(web_inset: &ContourSet) -> Result<Vec<Vec<Point>>, AccuracyError> {
-    if web_inset.is_empty() {
-        return Ok(Vec::new());
-    }
-    let decimated = web_inset.decimate_inward_within(0.010)?;
-    let mut rings = Vec::with_capacity(decimated.ring_count());
-    for ring in decimated.rings() {
-        if ring.len() < 3 {
-            continue;
-        }
-        let mut pts: Vec<Point> = ring.iter().map(|&[x, y]| Point::new(x, y)).collect();
-        pts.push(pts[0]);
-        rings.push(pts);
-    }
-    Ok(rings)
 }
 
 fn build_width_ladder(anchor_w: f64, w_min: f64, w_max: f64, boundary_web_mm: f64) -> Vec<i64> {
@@ -1711,11 +1633,13 @@ fn drop_pinching_walls(
                 if gap >= min_gap {
                     continue;
                 }
-                // Consecutive rim segments form one joint only if their
-                // shared vertex also reaches the wall. Separate approaches
-                // by the same ring must each meet the neck requirement.
+                // A round bend grazing the wall's side can split off a thin
+                // neck when flattened. Check it separately, even if the
+                // preceding rim segment makes a strong joint.
+                let side = 0.0 < ta && ta < 1.0;
+                let graze = side && (-min_gap..0.).contains(&gap);
                 let mut joint = k;
-                if owner >= walls {
+                if owner >= walls && !graze {
                     let first = ring_starts[owner - walls];
                     let last = first + rim[owner - walls].len() - 2;
                     while point_segment_distance(strokes[joint].0, a0, a1) < ra + rb + min_gap {
@@ -1726,15 +1650,15 @@ fn drop_pinching_walls(
                         }
                     }
                 }
-                let left = 0.0 < ta && ta < 1.0 && cross(a1 - a0, pb - pa) > 0.0;
-                let key = (joint, ta == 0.0, ta == 1.0, left);
+                let left = side && cross(a1 - a0, pb - pa) > 0.0;
+                let key = (joint, ta == 0.0, ta == 1.0, left, graze);
                 if closest.get(&key).is_none_or(|&(g, _, _, _)| gap < g) {
                     let contact = pa + (pb - pa) * (ra / (ra + rb));
                     let cb = (tb == 0.0 || tb == 1.0).then_some(rb);
                     closest.insert(key, (gap, contact, cb, k));
                 }
             }
-            for ((_, s, e, _), (gap, contact, cb, k)) in closest {
+            for ((_, s, e, ..), (gap, contact, cb, k)) in closest {
                 let owner = strokes[k].3;
                 if (gap < 0.0 && neck_width((s || e).then_some(ra), cb, -gap) >= min_copper)
                     || buried(contact, i, k)
@@ -2151,9 +2075,9 @@ mod tests {
         }
     }
 
-    /// The bent channel encloses no disk; opening the far end removes the hole.
+    /// Check closed pockets and an open channel across tile boundaries.
     #[test]
-    fn long_bent_sliver_is_found_only_when_closed() {
+    fn slivers_across_tile_seams_are_found_only_when_closed() {
         let usable = rect(0.0, 0.0, 24.0, 24.0);
         let site = DenseCopperLatticeSite { column: 0, row: 0 };
         // Walls 0.2 mm wide around a 0.1 mm channel.
@@ -2199,6 +2123,14 @@ mod tests {
                 .flat_map(|w| w.slivers.iter().cloned())
                 .collect::<Vec<_>>()
         };
+        // The tip of a triangular pocket falls on the shared tile edge.
+        // The two local grids can round it to opposite sides of that edge.
+        let tip = Point::new(4., 8.);
+        let upper = Point::new(4.4, 8.7);
+        let lower = Point::new(4.4, 7.3);
+        let back = wall(Point::new(4.4, 9.1), Point::new(4.4, 6.9));
+        assert!(!slivers(&[wall(tip, upper), back, wall(lower, tip)]).is_empty());
+
         let closed = slivers(&walls);
         assert_eq!(closed.len(), 1);
         let bbox = ring_bbox(&closed[0]);
@@ -2247,7 +2179,7 @@ mod tests {
 
         // One rim ring touching both sides of a wall: a sound 0.35 mm joint
         // below must not hide a 0.06 mm graze above.
-        let ring = |top: f64, other_top: f64| {
+        let ring = |top: f64, between: f64, other_top: f64| {
             let pts = [
                 (-1.0, -1.5),
                 (0.5, -1.5),
@@ -2258,7 +2190,7 @@ mod tests {
             let top = [
                 (3.0, 1.6),
                 (1.8, other_top),
-                (1.5, 1.6),
+                (1.5, between),
                 (1.0, top),
                 (0.5, 1.6),
                 (-1.0, 1.6),
@@ -2269,25 +2201,24 @@ mod tests {
                 .map(|(x, y)| Point::new(x, y))
                 .collect()
         };
-        let kept = |top: f64, other_top: f64| {
+        let kept = |rim| {
             let mut edges = vec![ClippedEdge {
                 width_um: 800,
                 ..wall(Point::new(0.0, 0.0), Point::new(2.0, 0.0))
             }];
-            drop_pinching_walls(
-                &mut edges,
-                &[ring(top, other_top)],
-                0.4,
-                V1.min_copper_web_mm,
-                |_| false,
-            );
+            drop_pinching_walls(&mut edges, &[rim], 0.4, V1.min_copper_web_mm, |_| false);
             edges.len()
         };
-        assert_eq!(kept(0.598, 1.6), 0);
-        assert_eq!(kept(0.7, 1.6), 1);
+        assert_eq!(kept(ring(0.598, 1.6, 1.6)), 0);
+        assert_eq!(kept(ring(0.7, 1.6, 1.6)), 1);
         // Two notches on the same side: only the second pinches.
-        assert_eq!(kept(0.5, 0.598), 0);
-        assert_eq!(kept(0.5, 0.7), 1);
+        assert_eq!(kept(ring(0.5, 1.6, 0.598)), 0);
+        assert_eq!(kept(ring(0.5, 1.6, 0.7)), 1);
+
+        // One shallow bend: a 2 µm overlap at the shared vertex can
+        // separate from the stronger contact when the round join flattens.
+        assert_eq!(kept(ring(0.65, 0.598, 0.5)), 0);
+        assert_eq!(kept(ring(0.65, 0.55, 0.5)), 1);
 
         // A narrow wall crossing the rim next to a bend: the crossing segment
         // covers the bend's 1 µm cap overlap, so the wall stays.
@@ -2322,7 +2253,6 @@ mod tests {
             profile: V1,
             rim_cache: Default::default(),
             last_perimeter: None,
-            pinch_cache: Default::default(),
             site_table: SiteTable::spanning(std::iter::empty()),
             site_radii: vec![],
             fallback_radius_mm: 0.5,
