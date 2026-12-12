@@ -82,6 +82,7 @@ fn create_board_array_xml(xml: &str, options: &BoardArrayCreateOptions) -> Resul
         options,
         false,
         Separation::VScore,
+        BoardSerial::Area,
         Resolution::default(),
     )?
     .xml)
@@ -93,6 +94,7 @@ fn create_auto_board_array_xml(xml: &str, sheet: Option<AutoSheetSize>) -> Resul
         sheet,
         false,
         Separation::VScore,
+        BoardSerial::Area,
         None,
         Resolution::default(),
     )?
@@ -110,6 +112,7 @@ fn manual_spec(
         options,
         BoardArrayPanelizationMetadata::MANUAL,
         separation,
+        BoardSerial::Area,
         Resolution::default(),
     )
     .unwrap()
@@ -337,6 +340,7 @@ fn board_array_creation_reports_and_emits_the_balance() {
         Some(AutoSheetSize::A7),
         true,
         Separation::VScore,
+        BoardSerial::Area,
         None,
         resolution,
     )
@@ -347,6 +351,7 @@ fn board_array_creation_reports_and_emits_the_balance() {
         Some(AutoSheetSize::A7),
         true,
         Separation::VScore,
+        BoardSerial::Area,
         None,
         resolution.with_accuracy(pcb_ir::geom::GeometryAccuracy::micrometres(30)),
     )
@@ -395,6 +400,7 @@ fn board_array_creation_accepts_no_source_copper_layers() {
         &options(2, 2, board_margin(10.0, 10.0), BoardMarginMm::all(20.0)),
         true,
         Separation::VScore,
+        BoardSerial::Area,
         resolution,
     )
     .unwrap();
@@ -488,6 +494,7 @@ fn board_arrays_carry_the_recorded_provenance() {
             &options(2, 2, BoardMarginMm::all(5.0), BoardMarginMm::all(20.0)),
             false,
             separation,
+            BoardSerial::Area,
             Resolution::default(),
         )
         .unwrap()
@@ -595,6 +602,7 @@ fn auto_orientation_preserves_packing_and_all_layer_geometry() {
                 ),
                 balanced,
                 separation,
+                BoardSerial::Area,
                 Resolution::default(),
             )
             .unwrap();
@@ -603,6 +611,7 @@ fn auto_orientation_preserves_packing_and_all_layer_geometry() {
                 Some(sheet),
                 balanced,
                 separation,
+                BoardSerial::Area,
                 None,
                 Resolution::default(),
             )
@@ -1587,6 +1596,7 @@ fn board_cell_repeat_places_the_board_by_its_datum() {
             &options(2, 2, BoardMarginMm::all(5.0), BoardMarginMm::all(20.0)),
             false,
             Separation::MouseBite,
+            BoardSerial::Area,
             Resolution::default(),
         )
         .unwrap()
@@ -2073,6 +2083,7 @@ fn mouse_bite_array_routes_slots_bridged_by_perforated_tabs() {
         &options(2, 2, BoardMarginMm::all(5.0), BoardMarginMm::all(20.0)),
         false,
         Separation::MouseBite,
+        BoardSerial::Area,
         resolution,
     )
     .unwrap();
@@ -2149,6 +2160,7 @@ fn a_board_its_tabs_cannot_hold_is_still_panelized_with_a_warning() {
         &options(2, 1, BoardMarginMm::all(5.0), BoardMarginMm::all(20.0)),
         false,
         Separation::MouseBite,
+        BoardSerial::Area,
         Resolution::default(),
     )
     .unwrap();
@@ -2166,6 +2178,7 @@ fn a_board_its_tabs_cannot_hold_is_still_panelized_with_a_warning() {
         &options(2, 1, BoardMarginMm::all(5.0), BoardMarginMm::all(20.0)),
         false,
         Separation::MouseBite,
+        BoardSerial::Area,
         Resolution::default(),
     )
     .unwrap();
@@ -2179,6 +2192,7 @@ fn a_board_with_no_tab_site_cannot_be_panelized() {
         &options(2, 2, BoardMarginMm::all(5.0), BoardMarginMm::all(20.0)),
         false,
         Separation::MouseBite,
+        BoardSerial::Area,
         Resolution::default(),
     )
     .unwrap_err()
@@ -2223,6 +2237,7 @@ fn a_module_castellated_up_to_its_corners_is_held_at_the_corners() {
         &options(2, 2, BoardMarginMm::all(5.0), BoardMarginMm::all(20.0)),
         false,
         Separation::MouseBite,
+        BoardSerial::Area,
         Resolution::default(),
     )
     .unwrap();
@@ -2269,6 +2284,7 @@ fn mouse_bite_margins_must_hold_the_routed_slot_and_tab_landing() {
             },
             false,
             Separation::MouseBite,
+            BoardSerial::Area,
             Resolution::default(),
         )
     };
@@ -2422,6 +2438,7 @@ fn castellated_edges_are_never_scored_and_keep_tabs_a_millimetre_away() {
             &options(2, 2, BoardMarginMm::all(5.0), BoardMarginMm::all(20.0)),
             false,
             separation,
+            BoardSerial::Area,
             Resolution::default(),
         )
         .unwrap_err()
@@ -2448,6 +2465,7 @@ fn corners_hold_a_board_its_straight_sites_cannot() {
         &options(2, 2, BoardMarginMm::all(5.0), BoardMarginMm::all(20.0)),
         false,
         Separation::MouseBite,
+        BoardSerial::Area,
         Resolution::default(),
     )
     .unwrap();
@@ -2490,6 +2508,7 @@ fn rail_art_spec(xml: &str, sheet: AutoSheetSize, labels: &ArrayLabels) -> (Boar
         &options,
         panelization,
         Separation::MouseBite,
+        BoardSerial::Area,
         resolution,
     )
     .unwrap();
@@ -2714,6 +2733,7 @@ fn auto_mouse_bite_arrays_carry_rail_art_when_asked() {
             Some(AutoSheetSize::A7),
             balance,
             separation,
+            BoardSerial::Area,
             labels,
             resolution,
         )
@@ -3017,7 +3037,8 @@ fn assert_bounds_close(actual: BBox, expected: (f64, f64, f64, f64)) {
 /// Each board gets a 5 mm square for its own serial where its side is free
 /// for the symbol and the quiet zone of four modules around it: in the middle
 /// of a bare top, beside whatever is in the way, on the bottom when the top
-/// has no room, and nowhere when neither has.
+/// has no room, and nowhere when neither has or when the array is asked to
+/// leave its boards unmarked.
 #[test]
 fn boards_get_a_serial_area_on_the_clearest_free_square_of_a_side() {
     let (top, bottom) = ("Board_Array_Marking_Top", "Board_Array_Marking_Bottom");
@@ -3100,6 +3121,20 @@ fn boards_get_a_serial_area_on_the_clearest_free_square_of_a_side() {
         rectangle(-1.0, -2.0, 0.0, -1.0)
     );
     assert!(board_serial_area(&serial_board_fixture(&incomplete)).is_none());
+
+    // Asked to leave the boards unmarked, an array declares no area on a
+    // board with room for one, and makes no layer for it.
+    let unmarked = create_board_array(
+        &serial_board_fixture(""),
+        &options(3, 6, BoardMarginMm::all(5.0), BoardMarginMm::all(5.0)),
+        false,
+        Separation::VScore,
+        BoardSerial::Skip,
+        Resolution::default(),
+    )
+    .unwrap()
+    .xml;
+    assert!(!unmarked.contains("diode.marking_area") && !unmarked.contains("Board_Array_Marking"));
 }
 
 /// A design's QR part is where the serial goes when it leaves the board

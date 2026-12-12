@@ -765,6 +765,7 @@ fn ipc_dfm_geometry_distinguishes_canonical_board_arrays_and_mixed_fab_scope() {
         &array_options,
         false,
         pcb_ipc2581_tools::commands::board_array::Separation::VScore,
+        pcb_ipc2581_tools::commands::board_array::BoardSerial::Area,
         pcb_ir::geom::Resolution::default(),
     )
     .unwrap();
@@ -773,6 +774,7 @@ fn ipc_dfm_geometry_distinguishes_canonical_board_arrays_and_mixed_fab_scope() {
         &array_options,
         false,
         pcb_ipc2581_tools::commands::board_array::Separation::VScore,
+        pcb_ipc2581_tools::commands::board_array::BoardSerial::Area,
         pcb_ir::geom::Resolution::default(),
     )
     .unwrap();

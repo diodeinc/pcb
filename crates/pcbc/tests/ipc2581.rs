@@ -213,6 +213,7 @@ fn accuracy_reaches_ipc_manufacturing_geometry() {
         },
         false,
         pcb_ipc2581_tools::commands::board_array::Separation::VScore,
+        pcb_ipc2581_tools::commands::board_array::BoardSerial::Area,
         Resolution::default(),
     )
     .unwrap();

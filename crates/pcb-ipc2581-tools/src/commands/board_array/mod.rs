@@ -111,6 +111,17 @@ pub enum Separation {
     MouseBite,
 }
 
+/// Whether each board gets an area for its own serial, marked after
+/// fabrication. The array's serial identifies its boards by their place in
+/// it, so production needs none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BoardSerial {
+    /// Declare one where the board has room.
+    Area,
+    /// Leave the boards as their designer released them.
+    Skip,
+}
+
 impl Separation {
     fn as_str(self) -> &'static str {
         match self {
@@ -284,20 +295,30 @@ pub fn execute(
     options: &BoardArrayCreateOptions,
     balance_copper: bool,
     separation: Separation,
+    board_serial: BoardSerial,
     resolution: Resolution,
 ) -> Result<()> {
     let content = file_utils::load_ipc_file(input)?;
-    create_board_array(&content, options, balance_copper, separation, resolution)?
-        .write(output, "board array")
+    create_board_array(
+        &content,
+        options,
+        balance_copper,
+        separation,
+        board_serial,
+        resolution,
+    )?
+    .write(output, "board array")
 }
 
 #[cfg(feature = "cli")]
+#[allow(clippy::too_many_arguments)]
 pub fn execute_auto(
     input: &Path,
     output: &Path,
     sheet: Option<AutoSheetSize>,
     balance_copper: bool,
     separation: Separation,
+    board_serial: BoardSerial,
     rail_art: Option<&ArrayLabels>,
     resolution: Resolution,
 ) -> Result<()> {
@@ -307,6 +328,7 @@ pub fn execute_auto(
         sheet,
         balance_copper,
         separation,
+        board_serial,
         rail_art,
         resolution,
     )?
@@ -319,6 +341,7 @@ pub fn create_board_array(
     options: &BoardArrayCreateOptions,
     balance_copper: bool,
     separation: Separation,
+    board_serial: BoardSerial,
     resolution: Resolution,
 ) -> Result<PanelCreation> {
     let ipc = Ipc2581::parse(xml).context("Failed to parse IPC-2581 input")?;
@@ -328,6 +351,7 @@ pub fn create_board_array(
         options,
         BoardArrayPanelizationMetadata::MANUAL,
         separation,
+        board_serial,
         resolution,
     )?;
     write_board_array_creation(xml, spec, balance_copper, resolution)
@@ -342,14 +366,22 @@ pub fn create_auto_board_array(
     sheet: Option<AutoSheetSize>,
     balance_copper: bool,
     separation: Separation,
+    board_serial: BoardSerial,
     rail_art: Option<&ArrayLabels>,
     resolution: Resolution,
 ) -> Result<PanelCreation> {
     let ipc = Ipc2581::parse(xml).context("Failed to parse IPC-2581 input")?;
     let board = primary_board_layout(&ipc)?;
     let (options, panelization) = auto_board_array_options(&ipc, board, sheet, resolution)?;
-    let mut spec =
-        build_board_array_spec(&ipc, board, &options, panelization, separation, resolution)?;
+    let mut spec = build_board_array_spec(
+        &ipc,
+        board,
+        &options,
+        panelization,
+        separation,
+        board_serial,
+        resolution,
+    )?;
     if let Some(labels) = rail_art {
         ensure!(
             separation == Separation::MouseBite,
@@ -593,6 +625,7 @@ fn build_board_array_spec(
     options: &BoardArrayCreateOptions,
     panelization: BoardArrayPanelizationMetadata,
     separation: Separation,
+    board_serial: BoardSerial,
     resolution: Resolution,
 ) -> Result<BoardArraySpec> {
     let mode = panelization.mode;
@@ -750,14 +783,16 @@ fn build_board_array_spec(
         &grid,
     )?;
     add_board_cell_fiducials(&mut generated_geometry, ipc, ecad, &grid, board_margin)?;
-    board_serial::add_board_serial_area(
-        &mut generated_geometry,
-        &mut used_layer_names,
-        ipc,
-        Point::new(board_offset_x, board_offset_y),
-        resolution,
-    )
-    .context("cannot place the board serial area")?;
+    if board_serial == BoardSerial::Area {
+        board_serial::add_board_serial_area(
+            &mut generated_geometry,
+            &mut used_layer_names,
+            ipc,
+            Point::new(board_offset_x, board_offset_y),
+            resolution,
+        )
+        .context("cannot place the board serial area")?;
+    }
     let board_outline_layer_names = board_outline_layer_names(ipc, ecad);
     let content_step_refs = content_step_refs(ipc, &array_name, &board_cell_name, &board_name);
     let content_layer_refs =

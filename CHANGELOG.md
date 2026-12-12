@@ -10,7 +10,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ### Added
 
-- `pcb ipc board-array create` declares an area on each board for the board's own serial: a square for an inverse QR code, printed light on the bare solder mask, as a `diode.marking_area` of `board_serial_qr` on the board cell. The square is the symbol alone; the mask around it is its quiet zone. It is the design's `QR` part when the board is bare of legend ink there and for the quiet zone around it, otherwise the clearest free 5 mm square on the top, or on the bottom when the top has none. A board with no room for one gets none.
+- `pcb ipc board-array create` declares an area on each board for the board's own serial: a square for an inverse QR code, printed light on the bare solder mask, as a `diode.marking_area` of `board_serial_qr` on the board cell. The square is the symbol alone; the mask around it is its quiet zone. It is the design's `QR` part when the board is bare of legend ink there and for the quiet zone around it, otherwise the clearest free 5 mm square on the top, or on the bottom when the top has none. A board with no room for one gets none. Pass `--no-board-serial` to leave the boards unmarked.
 
 ### Changed
 
