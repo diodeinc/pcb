@@ -10,7 +10,8 @@
 //! the clearest free square on the top, else on the bottom, else nowhere.
 
 use pcb_ir::dialects::Side as Face;
-use pcb_ir::dialects::ipc::{ArtworkScope, LayerId, side_for_layer};
+use pcb_ir::dialects::ipc::{ArtworkScope, ComponentDefinition, LayerId, side_for_layer};
+use pcb_ir::import::ipc2581::polygon_contour;
 
 use super::*;
 use crate::generated::SerialMarking;
@@ -26,14 +27,15 @@ const QUIET_MODULES: f64 = 4.0;
 const MIN_MODULE_MM: f64 = 0.2;
 /// The side of an area placed here; a design's QR part may be larger.
 const DEFAULT_SIDE_MM: f64 = 5.0;
-/// Room between the area and the board's edge, where tabs break off.
-const EDGE_CLEARANCE_MM: f64 = 1.0;
-// Past the board's edge is no bare mask: the quiet zone stays on the board.
-const _: () = assert!(EDGE_CLEARANCE_MM >= quiet_mm(DEFAULT_SIDE_MM));
 /// Room past which a place is no better for having more.
 const AMPLE_ROOM_MM: f64 = 1.0;
 /// How far apart the places tried are.
 const LATTICE_MM: f64 = 0.25;
+/// The bare board kept around an area placed here, in steps of the lattice:
+/// 1 mm on every side, square at its corners as a quiet zone is, which also
+/// keeps the area off the board's edge, where tabs break off.
+const MARGIN_STEPS: usize = 4;
+const _: () = assert!(MARGIN_STEPS as f64 * LATTICE_MM >= quiet_mm(DEFAULT_SIDE_MM));
 
 /// A square on one side, in the board's frame.
 struct Area {
@@ -106,8 +108,10 @@ fn find(ipc: &Ipc2581, design: &Design, resolution: Resolution) -> Result<Option
                     | LayerFunction::Legend
                     | LayerFunction::Soldermask
                     | LayerFunction::Drill
+                    | LayerFunction::Rout
             )
         })?;
+        taken.union_assign(&part_outlines(design, face, resolution)?)?;
         for courtyard in (courtyards.iter()).filter(|courtyard| on_face(courtyard.side, face)) {
             taken.union_assign(&courtyard.region)?;
         }
@@ -134,7 +138,10 @@ fn side_image(
 ) -> Result<ContourSet> {
     let mut image = ContourSet::empty(resolution);
     for (index, layer) in design.layer_definitions.iter().enumerate() {
-        let through = layer.layer_function == LayerFunction::Drill;
+        let through = matches!(
+            layer.layer_function,
+            LayerFunction::Drill | LayerFunction::Rout
+        );
         if functions(layer.layer_function) && (through || on_face(side_for_layer(layer.side), face))
         {
             image.union_assign(&design.composed_layer_image(
@@ -145,6 +152,39 @@ fn side_image(
         }
     }
     Ok(image)
+}
+
+/// The side a part is mounted on.
+fn part_face(design: &Design, component: &ComponentDefinition) -> Option<Face> {
+    (design.layer_definitions.iter())
+        .find(|layer| layer.name == component.source.layer_ref)
+        .map(|layer| side_for_layer(layer.side))
+        .filter(|face| matches!(face, Face::Top | Face::Bottom))
+}
+
+/// Where one side's parts sit by their packages' outlines, which is all that
+/// says so of a part with no courtyard. An outline placed by a transform of
+/// its own is not read.
+fn part_outlines(design: &Design, face: Face, resolution: Resolution) -> Result<ContourSet> {
+    let mut outlines = Vec::new();
+    for occurrence in design.component_occurrences(ArtworkScope::Board)? {
+        let Some(component) = design.component_definition(occurrence.id.component) else {
+            continue;
+        };
+        let outline = (component.package)
+            .and_then(|package| design.package_definition(package))
+            .and_then(|package| package.source.outline.as_ref())
+            .filter(|outline| outline.polygon_xform.is_none());
+        if let (Some(outline), Some(to_board), Some(on)) = (
+            outline,
+            occurrence.board_from_component,
+            part_face(design, component),
+        ) && on == face
+        {
+            outlines.push(polygon_contour(&outline.polygon).transformed(to_board));
+        }
+    }
+    Ok(ContourSet::from_filled_contours(&outlines, resolution)?)
 }
 
 /// The first QR part of the design that leaves the board bare for a mark,
@@ -165,11 +205,7 @@ fn part_area(
         else {
             continue;
         };
-        let Some(face) = (design.layer_definitions.iter())
-            .find(|layer| layer.name == component.source.layer_ref)
-            .map(|layer| side_for_layer(layer.side))
-            .filter(|face| matches!(face, Face::Top | Face::Bottom))
-        else {
+        let Some(face) = part_face(design, component) else {
             continue;
         };
         let Some(to_board) = occurrence.board_from_component else {
@@ -207,16 +243,16 @@ fn qr_part_side_mm(package: &str) -> Option<f64> {
         .filter(|side: &f64| side.is_finite() && *side > 0.0)
 }
 
-/// The square of the default side inside `substrate` with the most room
-/// around its quiet zone clear of `taken`, and around it clear of the board's
-/// edge, up to ample room; among equals, the one nearest the board's middle.
+/// The square of the default side whose margin is inside `substrate` and
+/// clear of `taken` with the most room to spare, up to ample room; among
+/// equals, the one nearest the board's middle.
 ///
-/// Squares are tried on a lattice. Every point of a square is within half a
-/// lattice diagonal of a lattice point in it, so a square whose lattice
-/// points all have that much room to spare is clear throughout.
+/// Squares are tried on a lattice, each with its margin. Every point of one
+/// is within half a lattice diagonal of a lattice point in it, so one whose
+/// lattice points all have that much room to spare is clear throughout.
 fn clearest_square(substrate: &ContourSet, taken: &ContourSet) -> Option<BBox> {
     let bounds = substrate.bbox();
-    let span = (DEFAULT_SIDE_MM / LATTICE_MM).round() as usize;
+    let span = (DEFAULT_SIDE_MM / LATTICE_MM).round() as usize + 2 * MARGIN_STEPS;
     let count = |length_mm: f64| ((length_mm + EPSILON) / LATTICE_MM).floor() as usize + 1;
     if substrate.is_empty() {
         return None;
@@ -235,24 +271,18 @@ fn clearest_square(substrate: &ContourSet, taken: &ContourSet) -> Option<BBox> {
         )
     };
 
-    // The room each lattice point has beyond what a square through it needs.
+    // The room each lattice point has beyond what a square over it needs.
     let mut room = vec![f64::NEG_INFINITY; columns * rows];
     for row in 0..rows {
         for column in 0..columns {
             let point = at(column, row);
-            let Some(depth) = board.signed_distance(point).map(|edge| -edge.mm) else {
+            let Some(inside) = board.signed_distance(point).map(|edge| -edge.mm) else {
                 continue;
             };
-            let inside = depth - EDGE_CLEARANCE_MM - reach;
-            if inside < 0.0 {
-                continue;
-            }
             let clear = (taken.as_ref())
                 .and_then(|taken| taken.signed_distance(point))
-                .map_or(f64::INFINITY, |taken| {
-                    taken.mm - quiet_mm(DEFAULT_SIDE_MM) - reach
-                });
-            room[row * columns + column] = inside.min(clear);
+                .map_or(f64::INFINITY, |taken| taken.mm);
+            room[row * columns + column] = inside.min(clear) - reach;
         }
     }
     // The least room over each square's lattice points: along its rows,
@@ -277,7 +307,7 @@ fn clearest_square(substrate: &ContourSet, taken: &ContourSet) -> Option<BBox> {
                 continue;
             }
             let room = room.min(AMPLE_ROOM_MM);
-            let corner = at(column, row);
+            let corner = at(column + MARGIN_STEPS, row + MARGIN_STEPS);
             let off = (corner.x + DEFAULT_SIDE_MM / 2.0 - middle.x)
                 .hypot(corner.y + DEFAULT_SIDE_MM / 2.0 - middle.y);
             if best.is_none_or(|(most, nearest, _)| {

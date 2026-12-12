@@ -2995,7 +2995,7 @@ fn rail_art_layer_ladder_follows_the_stackup() {
 }
 
 /// A 30 x 12 mm board from (-2, -3) with copper, mask, legend and courtyard
-/// layers on both sides, a drill layer, and `features`.
+/// layers on both sides, drill and rout layers, and `features`.
 fn serial_board_fixture(features: &str) -> String {
     let layers = format!(
         r#"{SURFACE_LAYERS}
@@ -3004,7 +3004,8 @@ fn serial_board_fixture(features: &str) -> String {
   <Layer name="B.Courtyard" layerFunction="COURTYARD" side="BOTTOM" polarity="POSITIVE"/>
   <Layer name="Mask" layerFunction="SOLDERMASK" side="ALL" polarity="POSITIVE"/>
   <Layer name="Courtyard" layerFunction="COURTYARD" polarity="POSITIVE"/>
-  <Layer name="Drill" layerFunction="DRILL" side="ALL" polarity="POSITIVE"/>"#
+  <Layer name="Drill" layerFunction="DRILL" side="ALL" polarity="POSITIVE"/>
+  <Layer name="Rout" layerFunction="ROUT" side="ALL" polarity="POSITIVE"/>"#
     );
     board_fixture(&layers, "", &rectangle(-2.0, -3.0, 28.0, 9.0), features)
 }
@@ -3076,10 +3077,10 @@ fn assert_bounds_close(actual: BBox, expected: (f64, f64, f64, f64)) {
 }
 
 /// Each board gets a 5 mm square for its own serial where its side is free
-/// for the symbol and the quiet zone of four modules around it: in the middle
-/// of a bare top, beside whatever is in the way, on the bottom when the top
-/// has no room, and nowhere when neither has or when the array is asked to
-/// leave its boards unmarked.
+/// for the symbol and a margin of 1 mm around it, which holds its quiet zone
+/// of four modules: in the middle of a bare top, beside whatever is in the
+/// way, on the bottom when the top has no room, and nowhere when neither has
+/// or when the array is asked to leave its boards unmarked.
 #[test]
 fn boards_get_a_serial_area_on_the_clearest_free_square_of_a_side() {
     let (top, bottom) = ("Board_Array_Marking_Top", "Board_Array_Marking_Bottom");
@@ -3092,6 +3093,17 @@ fn boards_get_a_serial_area_on_the_clearest_free_square_of_a_side() {
     // left has room for the square, 1 mm inside the edge and its quiet zone,
     // four modules of 5 / 21 mm, clear.
     let quiet = 4.0 * 5.0 / 21.0;
+    let slot = r#"<LayerFeature layerRef="Rout"><Set><SlotCavity name="s" platingStatus="NONPLATED" plusTol="0" minusTol="0"><Location x="14" y="3"/><RectCenter width="16" height="12"/></SlotCavity></Set></LayerFeature>"#;
+    // A part with no courtyard is where its package's outline says.
+    let part = format!(
+        r#"<Package name="P" type="OTHER" pinOne="UNKNOWN" pinOneOrientation="OTHER">
+      <Outline><Polygon>{}</Polygon><LineDesc lineWidth="0.05" lineEnd="ROUND"/></Outline>
+    </Package>
+    <Component refDes="U1" packageRef="P" part="P" layerRef="TOP" mountType="SMT">
+      <Xform rotation="90"/><Location x="14" y="3"/>
+    </Component>"#,
+        rectangle(-6.0, -8.0, 6.0, 8.0)
+    );
     let hole = r#"<LayerFeature layerRef="Drill"><Set><Hole name="h" diameter="16" platingStatus="NONPLATED" plusTol="0" minusTol="0" x="14" y="3"/></Set></LayerFeature>"#;
     let in_the_way = [
         rectangle_feature("F.Courtyard", 6.0, -3.0, 22.0, 9.0),
@@ -3101,6 +3113,8 @@ fn boards_get_a_serial_area_on_the_clearest_free_square_of_a_side() {
         rectangle_feature("Mask", 6.0, -3.0, 22.0, 9.0),
         rectangle_feature("Courtyard", 6.0, -3.0, 22.0, 9.0),
         hole.to_string(),
+        slot.to_string(),
+        part,
     ];
     for feature in &in_the_way {
         let (layer, bounds, _) = board_serial_area(&serial_board_fixture(feature)).unwrap();
@@ -3145,6 +3159,26 @@ fn boards_get_a_serial_area_on_the_clearest_free_square_of_a_side() {
     // narrow for its quiet zone.
     let narrow = rectangle_feature("F.Silk", 4.5, -3.0, 28.0, 9.0);
     let (layer, _, _) = board_serial_area(&serial_board_fixture(&narrow)).unwrap();
+    assert_eq!(layer, bottom);
+
+    // The quiet zone is square: a pocket of the top with room for one place
+    // holds it, and does not with a mask opening in the corner of its quiet
+    // zone, farther from the square than the zone is wide.
+    let pocket: String = [
+        (-2.0, -3.0, 9.3, 9.0),
+        (16.7, -3.0, 28.0, 9.0),
+        (9.3, -3.0, 16.7, -0.7),
+        (9.3, 6.7, 16.7, 9.0),
+    ]
+    .iter()
+    .map(|&(x0, y0, x1, y1)| rectangle_feature("F.Silk", x0, y0, x1, y1))
+    .collect();
+    let (layer, bounds, _) = board_serial_area(&serial_board_fixture(&pocket)).unwrap();
+    assert_eq!(layer, top);
+    assert_bounds_close(bounds, (10.5, 0.5, 15.5, 5.5));
+    let opening = rectangle_feature("F.Mask", 9.55, -0.45, 9.65, -0.35);
+    let (layer, _, _) =
+        board_serial_area(&serial_board_fixture(&format!("{pocket}{opening}"))).unwrap();
     assert_eq!(layer, bottom);
 
     let covered = format!(
