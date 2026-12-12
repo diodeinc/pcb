@@ -51,7 +51,7 @@ pub(super) fn add_board_serial_area(
     resolution: Resolution,
 ) -> Result<()> {
     let design = import_design(ipc, resolution)?;
-    let Some(area) = find(&design, resolution)? else {
+    let Some(area) = find(ipc, &design, resolution)? else {
         return Ok(());
     };
     let side = if area.face == Face::Bottom {
@@ -86,14 +86,16 @@ const fn quiet_mm(side_mm: f64) -> f64 {
     QUIET_MODULES * side_mm / SYMBOL_MODULES
 }
 
-fn find(design: &Design, resolution: Resolution) -> Result<Option<Area>> {
-    if let Some(area) = part_area(design, resolution)? {
+fn find(ipc: &Ipc2581, design: &Design, resolution: Resolution) -> Result<Option<Area>> {
+    let substrate = eligibility::board_substrate(design, resolution)?;
+    if let Some(area) = part_area(design, &substrate, resolution)? {
         return Ok(Some(area));
     }
-    let substrate = eligibility::board_substrate(design, resolution)?;
-    // Courtyards say where the parts sit; without usable ones no square is
-    // known to be free.
-    let Ok((courtyards, _)) = eligibility::courtyard_evidence(design, resolution) else {
+    // Courtyards say where the parts sit; without usable ones, or with one
+    // the source left incomplete, no square is known to be free.
+    let Ok((courtyards, _)) = eligibility::validate_courtyard_references(ipc)
+        .and_then(|()| eligibility::courtyard_evidence(design, resolution))
+    else {
         return Ok(None);
     };
     for face in [Face::Top, Face::Bottom] {
@@ -106,7 +108,7 @@ fn find(design: &Design, resolution: Resolution) -> Result<Option<Area>> {
                     | LayerFunction::Drill
             )
         })?;
-        for courtyard in courtyards.iter().filter(|courtyard| courtyard.side == face) {
+        for courtyard in (courtyards.iter()).filter(|courtyard| on_face(courtyard.side, face)) {
             taken.union_assign(&courtyard.region)?;
         }
         if let Some(bounds) = clearest_square(&substrate, &taken) {
@@ -114,6 +116,12 @@ fn find(design: &Design, resolution: Resolution) -> Result<Option<Area>> {
         }
     }
     Ok(None)
+}
+
+/// Whether what is on `side` is on `face`: a layer that names neither face,
+/// as a mask on side ALL, is on both.
+fn on_face(side: Face, face: Face) -> bool {
+    side == face || side == Face::None
 }
 
 /// What the board's layers of these functions draw on one side, with what
@@ -126,9 +134,9 @@ fn side_image(
 ) -> Result<ContourSet> {
     let mut image = ContourSet::empty(resolution);
     for (index, layer) in design.layer_definitions.iter().enumerate() {
-        let side = side_for_layer(layer.side);
         let through = layer.layer_function == LayerFunction::Drill;
-        if functions(layer.layer_function) && (through || side == face) {
+        if functions(layer.layer_function) && (through || on_face(side_for_layer(layer.side), face))
+        {
             image.union_assign(&design.composed_layer_image(
                 LayerId(index as u32),
                 ArtworkScope::Board,
@@ -140,11 +148,14 @@ fn side_image(
 }
 
 /// The first QR part of the design that leaves the board bare for a mark,
-/// with no legend ink in it or in the quiet zone around it: the square of its
-/// size, or the largest upright one inside it when the part is turned.
-fn part_area(design: &Design, resolution: Resolution) -> Result<Option<Area>> {
-    // Each side's legend ink, drawn when a part first asks.
-    let mut legends: [Option<ContourSet>; 2] = [None, None];
+/// with it and the quiet zone around it on the board and free of legend ink:
+/// the square of its size, or the largest upright one inside it when the part
+/// is turned.
+fn part_area(
+    design: &Design,
+    substrate: &ContourSet,
+    resolution: Resolution,
+) -> Result<Option<Area>> {
     for occurrence in design.component_occurrences(ArtworkScope::Board)? {
         let Some(component) = design.component_definition(occurrence.id.component) else {
             continue;
@@ -174,16 +185,11 @@ fn part_area(design: &Design, resolution: Resolution) -> Result<Option<Area>> {
             let half = Point::new(half, half);
             ContourSet::rectangle(BBox::new(center - half, center + half), resolution)
         };
-        let legend = match &mut legends[usize::from(face == Face::Bottom)] {
-            Some(legend) => legend,
-            legend => legend.insert(side_image(design, face, resolution, |function| {
-                matches!(function, LayerFunction::Silkscreen | LayerFunction::Legend)
-            })?),
-        };
-        if legend
-            .intersection(&square(half + quiet_mm(2.0 * half)))?
-            .is_empty()
-        {
+        let legend = side_image(design, face, resolution, |function| {
+            matches!(function, LayerFunction::Silkscreen | LayerFunction::Legend)
+        })?;
+        let bare = square(half + quiet_mm(2.0 * half));
+        if bare.difference(substrate)?.is_empty() && legend.intersection(&bare)?.is_empty() {
             return Ok(Some(Area {
                 face,
                 bounds: square(half).bbox(),
