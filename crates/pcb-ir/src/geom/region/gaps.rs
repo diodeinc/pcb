@@ -10,7 +10,7 @@ use crate::geom::accuracy::numerical_error;
 use crate::geom::dist;
 use crate::geom::path::{ContourBuf, PathCmd};
 use crate::geom::store::PathArena;
-use crate::geom::{AccuracyError, BBox, FillRule, Paint, Point, tol};
+use crate::geom::{AccuracyError, BBox, FillRule, Paint, Point, Resolution, tol};
 use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 use std::borrow::Cow;
@@ -44,7 +44,7 @@ pub(crate) struct TwoSidedResidualComponent {
     pub axis: Vec<WidthAxis>,
 }
 
-/// Failure to construct a narrow void's medial axis for gap regularization.
+/// Failure to construct a boundary Voronoi diagram or regularize a gap.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GapRegularizationError(String);
 
@@ -61,7 +61,106 @@ impl From<AccuracyError> for GapRegularizationError {
     }
 }
 
+impl From<boostvoronoi::BvError> for GapRegularizationError {
+    fn from(error: boostvoronoi::BvError) -> Self {
+        Self(format!("invalid boundary Voronoi diagram: {error}"))
+    }
+}
+
 impl ContourSet {
+    /// The part of `bounds` closer to this filled region than to `other`.
+    /// Overlap belongs to `other`. Distances are to the supplied polygons;
+    /// the accuracy budget covers snapping and flattening the bisector.
+    pub fn closer_region(
+        &self,
+        other: &Self,
+        bounds: BBox,
+    ) -> Result<Self, GapRegularizationError> {
+        let resolution = self.resolution.meet(other.resolution);
+        let window = Self::rectangle(bounds, resolution);
+        if self.is_empty() || window.is_empty() {
+            return Ok(Self::empty(resolution));
+        }
+        if other.is_empty() {
+            return Ok(window);
+        }
+
+        // Outside the union only exposed edges can win. Resolve crossings before
+        // building the diagram, keeping the source vertices along straight runs.
+        let walls = voronoi_walls(
+            resolution.strict(),
+            self.uncertainty_mm.max(other.uncertainty_mm),
+            self.rings()
+                .chain(other.rings())
+                .map(|r| r.to_vec())
+                .collect(),
+        );
+        if walls.is_empty() {
+            return Err(GapRegularizationError(
+                "sites collapsed on the Voronoi grid".into(),
+            ));
+        }
+        let own = self.prepare_query();
+        let rival = other.prepare_query();
+        let extent = walls.bbox.union(bounds);
+        let origin = walls.bbox.min;
+        // A frame farther away than any real site closes the exterior cells
+        // without taking any of the requested window.
+        let span = extent.width().hypot(extent.height());
+        let frame = Self::rectangle(extent.expand(2.0 * span), resolution.strict());
+        // An exterior vertex cell can only come from an original convex
+        // corner. Test it before snapping: a shared corner owns no area,
+        // even when both incident edges are ours.
+        let scale = VORONOI_COORDINATES_PER_MM;
+        // Match integer_shapes_on_grid's half-up rounding before shifting origin.
+        let snap = |v| super::grid_coordinate(v, 1.0 / scale) as f64 / scale;
+        let mut corners = FxHashSet::default();
+        for (p, _) in self.edges() {
+            if rival.signed_distance(p).unwrap().mm > tol::EPSILON_MM {
+                let vertex = quantize_voronoi_point(Point::new(snap(p.x), snap(p.y)), origin)?;
+                corners.insert((vertex.x, vertex.y));
+            }
+        }
+        // A snapped midpoint can be inside the exposed wall and on a hidden
+        // one. Signed distances still give the outer solid precedence.
+        let ours: Vec<_> = walls
+            .edges()
+            .map(|(a, b)| {
+                let mid = (a + b) * 0.5;
+                own.signed_distance(mid).unwrap().mm < rival.signed_distance(mid).unwrap().mm
+            })
+            .collect();
+        let (diagram, segments) = boundary_voronoi(origin, walls.edges().chain(frame.edges()))?;
+        let prior = walls.uncertainty_mm + std::f64::consts::SQRT_2 / scale;
+        let error = resolution.accuracy.allowance(prior)?;
+        let mut rings = Vec::new();
+        for cell in diagram.cells() {
+            if cell.contains_point() {
+                let vertex = voronoi_cell_point(&diagram, cell.id(), &segments)?;
+                if !corners.contains(&(vertex.x, vertex.y)) {
+                    continue;
+                }
+            } else if ours.get(cell.source_index().usize()) != Some(&true) {
+                continue;
+            }
+            let mut ring = Vec::new();
+            for edge in diagram.cell_edge_iterator(cell.id()) {
+                let mut samples =
+                    voronoi_edge_samples(&diagram, edge, &segments, origin, span, error)?;
+                samples.pop(); // The next edge starts at this vertex.
+                ring.extend(samples);
+            }
+            if ring.len() >= 3 {
+                rings.push(ring);
+            }
+        }
+        let mut cells = Self::from_rings(rings, FillRule::NonZero, resolution.strict())?;
+        cells.uncertainty_mm += prior + error;
+        // Inside the union, distance to a boundary is not distance to the solid.
+        // The left operand sets significance. Apply it only to the clipped result.
+        Ok(window.intersection(&cells.union(self)?.difference(other)?)?)
+    }
+
     /// The component of each ring, by ring index, and the ring bounding each
     /// component. Regularized rings nest without crossing and holes are
     /// wound opposite their outer ring, so a hole belongs to the smallest
@@ -1112,24 +1211,18 @@ fn narrow_void_keep_out(
     Ok(ContourSet::union_all(source.resolution, keep_out)?)
 }
 
-fn narrow_void_medial_axis_keep_out(
-    source: &ContourSet,
-    narrow_voids: &ContourSet,
-    radius: f64,
-) -> Result<ContourSet, GapRegularizationError> {
-    if narrow_voids.is_empty() {
-        return Ok(ContourSet::empty(source.resolution));
-    }
-    let accuracy = source.budget();
+fn voronoi_walls(
+    resolution: Resolution,
+    uncertainty_mm: f64,
+    rings: Vec<super::Ring>,
+) -> ContourSet {
     // The diagram takes integer segments that meet only at their ends.
     // Rounding each vertex on its own can swap walls a few nanometres
-    // apart, so the material near the voids is resolved on the diagram's
+    // apart, so the boundaries are resolved on the diagram's
     // grid instead, which keeps a vertex at every contact it creates.
-    let walls = ContourSet::from_regularized(
+    ContourSet::from_regularized(
         integer_shapes_on_grid(
-            source
-                .reaching(narrow_voids.bbox.expand(radius))
-                .into_rings(),
+            rings,
             FillRule::NonZero,
             1.0 / VORONOI_COORDINATES_PER_MM,
             IntOverlayOptions::keep_output_points(),
@@ -1143,8 +1236,26 @@ fn narrow_void_medial_axis_keep_out(
                 .collect()
         })
         .collect(),
+        resolution,
+        uncertainty_mm,
+    )
+}
+
+fn narrow_void_medial_axis_keep_out(
+    source: &ContourSet,
+    narrow_voids: &ContourSet,
+    radius: f64,
+) -> Result<ContourSet, GapRegularizationError> {
+    if narrow_voids.is_empty() {
+        return Ok(ContourSet::empty(source.resolution));
+    }
+    let accuracy = source.budget();
+    let walls = voronoi_walls(
         source.resolution,
         source.uncertainty_mm,
+        source
+            .reaching(narrow_voids.bbox.expand(radius))
+            .into_rings(),
     );
     // Walls are numbered as every other judgement of incidence numbers
     // them, so two that meet across a sub-tolerance edge stay adjacent.
@@ -1165,71 +1276,39 @@ fn narrow_void_medial_axis_keep_out(
     relevant.sort_unstable();
     relevant.dedup();
     let origin = walls.bbox.min;
-    let (segments, boundary_segments): (Vec<_>, Vec<_>) = relevant
-        .into_iter()
-        .map(|id| &walls_segments[id])
-        .map(|wall| {
-            let start = quantize_voronoi_point(wall.start, origin)?;
-            let end = quantize_voronoi_point(wall.end, origin)?;
-            Ok((VoronoiLine::new(start, end), wall.topology))
-        })
-        .collect::<Result<Vec<_>, GapRegularizationError>>()?
-        .into_iter()
-        .unzip();
-
-    let diagram = VoronoiBuilder::<i32>::default()
-        .with_segments(segments.iter())
-        .and_then(VoronoiBuilder::build)
-        .map_err(|error| {
-            GapRegularizationError(format!(
-                "could not construct boundary Voronoi diagram: {error}"
-            ))
-        })?;
+    let edges = relevant.iter().map(|&id| {
+        let wall = &walls_segments[id];
+        (wall.start, wall.end)
+    });
+    let (diagram, segments) = boundary_voronoi(origin, edges)?;
+    let wall = |source: usize| {
+        relevant
+            .get(source)
+            .map(|&id| walls_segments[id].topology)
+            .ok_or_else(|| {
+                GapRegularizationError("Voronoi cell references an unknown boundary segment".into())
+            })
+    };
+    let reach = source.bbox.width().max(source.bbox.height()) + 4.0 * radius;
+    let error = accuracy.allowance(source.uncertainty_mm)?;
     let mut contours = Vec::new();
     for edge in diagram.edges() {
-        let twin = edge.twin().map_err(gap_regularization_error)?;
+        let twin = edge.twin()?;
         if edge.id() > twin || !edge.is_primary() {
             continue;
         }
-        let left = diagram
-            .cell(edge.cell().map_err(gap_regularization_error)?)
-            .map_err(gap_regularization_error)?;
-        let right = diagram
-            .cell(
-                diagram
-                    .edge(twin)
-                    .and_then(|edge| edge.cell())
-                    .map_err(gap_regularization_error)?,
-            )
-            .map_err(gap_regularization_error)?;
-        let wall = |source: usize| {
-            boundary_segments.get(source).copied().ok_or_else(|| {
-                GapRegularizationError(
-                    "Voronoi cell references an unknown boundary segment".to_string(),
-                )
-            })
-        };
+        let left = diagram.cell(edge.cell()?)?;
+        let right = diagram.cell(diagram.edge(twin)?.cell()?)?;
         if boundary_segments_are_incident(
             wall(left.source_index().usize())?,
             wall(right.source_index().usize())?,
         ) {
             continue;
         }
-        let samples = voronoi_edge_samples(
-            &diagram,
-            edge.id(),
-            &segments,
-            source,
-            radius,
-            VORONOI_COORDINATES_PER_MM,
-            accuracy.allowance(source.uncertainty_mm)?,
-        )?;
+        let samples = voronoi_edge_samples(&diagram, edge.id(), &segments, origin, reach, error)?;
         let mut commands = Vec::with_capacity(samples.len());
-        for sample in samples {
-            let point = Point::new(
-                sample[0] / VORONOI_COORDINATES_PER_MM + origin.x,
-                sample[1] / VORONOI_COORDINATES_PER_MM + origin.y,
-            );
+        for [x, y] in samples {
+            let point = Point::new(x, y);
             if commands
                 .last()
                 .and_then(|command: &PathCmd| command.end_point())
@@ -1246,7 +1325,7 @@ fn narrow_void_medial_axis_keep_out(
         if commands.len() >= 2 {
             contours.push(ContourBuf::new(commands).with_uncertainty(
                 source.uncertainty_mm
-                    + accuracy.allowance(source.uncertainty_mm)?
+                    + error
                     + std::f64::consts::SQRT_2 / VORONOI_COORDINATES_PER_MM,
             ));
         }
@@ -1303,48 +1382,50 @@ fn quantize_voronoi_point(
     ))
 }
 
-fn gap_regularization_error(error: boostvoronoi::BvError) -> GapRegularizationError {
-    GapRegularizationError(format!("invalid boundary Voronoi diagram: {error}"))
+fn boundary_voronoi(
+    origin: Point,
+    edges: impl Iterator<Item = (Point, Point)>,
+) -> Result<(VoronoiDiagram, Vec<VoronoiLine<i32>>), GapRegularizationError> {
+    let mut segments = Vec::with_capacity(edges.size_hint().0);
+    for (a, b) in edges {
+        segments.push(VoronoiLine::new(
+            quantize_voronoi_point(a, origin)?,
+            quantize_voronoi_point(b, origin)?,
+        ));
+    }
+    let diagram = VoronoiBuilder::<i32>::default()
+        .with_segments(segments.iter())?
+        .build()?;
+    Ok((diagram, segments))
 }
 
 fn voronoi_edge_samples(
     diagram: &VoronoiDiagram,
     edge_id: VoronoiEdgeIndex,
     segments: &[VoronoiLine<i32>],
-    region: &ContourSet,
-    radius: f64,
-    units_per_mm: f64,
+    origin: Point,
+    reach_mm: f64,
     approximation_mm: f64,
 ) -> Result<Vec<[f64; 2]>, GapRegularizationError> {
-    let edge = diagram.edge(edge_id).map_err(gap_regularization_error)?;
+    let scale = VORONOI_COORDINATES_PER_MM;
+    let edge = diagram.edge(edge_id)?;
     let affine = SimpleAffine::default();
-    let mut samples = if let (Some(start), Some(end)) = (
-        edge.vertex0(),
-        diagram
-            .edge_get_vertex1(edge_id)
-            .map_err(gap_regularization_error)?,
-    ) {
-        let start = diagram.vertex(start).map_err(gap_regularization_error)?;
-        let end = diagram.vertex(end).map_err(gap_regularization_error)?;
-        vec![
-            affine.transform(start.x(), start.y()),
-            affine.transform(end.x(), end.y()),
-        ]
-    } else {
-        clip_infinite_voronoi_edge(diagram, edge_id, segments, region, radius, units_per_mm)?
-    };
+    let mut samples =
+        if let (Some(start), Some(end)) = (edge.vertex0(), diagram.edge_get_vertex1(edge_id)?) {
+            let start = diagram.vertex(start)?;
+            let end = diagram.vertex(end)?;
+            vec![
+                affine.transform(start.x(), start.y()),
+                affine.transform(end.x(), end.y()),
+            ]
+        } else {
+            clip_infinite_voronoi_edge(diagram, edge_id, segments, reach_mm * scale)?
+        };
 
     if edge.is_curved() {
-        let cell = edge.cell().map_err(gap_regularization_error)?;
-        let twin_cell = diagram
-            .edge(edge.twin().map_err(gap_regularization_error)?)
-            .and_then(|edge| edge.cell())
-            .map_err(gap_regularization_error)?;
-        let (point_cell, segment_cell) = if diagram
-            .cell(cell)
-            .map_err(gap_regularization_error)?
-            .contains_point()
-        {
+        let cell = edge.cell()?;
+        let twin_cell = diagram.edge(edge.twin()?)?.cell()?;
+        let (point_cell, segment_cell) = if diagram.cell(cell)?.contains_point() {
             (cell, twin_cell)
         } else {
             (twin_cell, cell)
@@ -1354,10 +1435,14 @@ fn voronoi_edge_samples(
         VoronoiVisualUtils::discretize(
             &point,
             segment,
-            approximation_mm * units_per_mm,
+            approximation_mm * scale,
             &affine,
             &mut samples,
         );
+    }
+    for [x, y] in &mut samples {
+        *x = origin.x + *x / scale;
+        *y = origin.y + *y / scale;
     }
     Ok(samples)
 }
@@ -1366,18 +1451,13 @@ fn clip_infinite_voronoi_edge(
     diagram: &VoronoiDiagram,
     edge_id: VoronoiEdgeIndex,
     segments: &[VoronoiLine<i32>],
-    region: &ContourSet,
-    radius: f64,
-    units_per_mm: f64,
+    reach: f64,
 ) -> Result<Vec<[f64; 2]>, GapRegularizationError> {
-    let edge = diagram.edge(edge_id).map_err(gap_regularization_error)?;
-    let cell = edge.cell().map_err(gap_regularization_error)?;
-    let twin_cell = diagram
-        .edge(edge.twin().map_err(gap_regularization_error)?)
-        .and_then(|edge| edge.cell())
-        .map_err(gap_regularization_error)?;
-    let left = diagram.cell(cell).map_err(gap_regularization_error)?;
-    let right = diagram.cell(twin_cell).map_err(gap_regularization_error)?;
+    let edge = diagram.edge(edge_id)?;
+    let cell = edge.cell()?;
+    let twin_cell = diagram.edge(edge.twin()?)?.cell()?;
+    let left = diagram.cell(cell)?;
+    let right = diagram.cell(twin_cell)?;
     let (origin, direction) = if left.contains_point() && right.contains_point() {
         let left = voronoi_cell_point(diagram, cell, segments)?;
         let right = voronoi_cell_point(diagram, twin_cell, segments)?;
@@ -1411,7 +1491,6 @@ fn clip_infinite_voronoi_edge(
         };
         (origin, direction)
     };
-    let reach = (region.bbox.width().max(region.bbox.height()) + 4.0 * radius) * units_per_mm;
     let direction_scale = direction[0].abs().max(direction[1].abs());
     if direction_scale == 0.0 {
         return Err(GapRegularizationError(
@@ -1422,10 +1501,7 @@ fn clip_infinite_voronoi_edge(
     let affine = SimpleAffine::default();
     // The edge's own vertex where it has one, else the point `reach` along it.
     let end = |vertex: Option<_>, toward: f64| -> Result<_, GapRegularizationError> {
-        let vertex = vertex
-            .map(|vertex| diagram.vertex(vertex))
-            .transpose()
-            .map_err(gap_regularization_error)?;
+        let vertex = vertex.map(|vertex| diagram.vertex(vertex)).transpose()?;
         Ok(vertex.map_or(
             [
                 origin[0] + toward * direction[0] * coefficient,
@@ -1435,9 +1511,7 @@ fn clip_infinite_voronoi_edge(
         ))
     };
     let start = end(edge.vertex0(), -1.0)?;
-    let vertex1 = diagram
-        .edge_get_vertex1(edge_id)
-        .map_err(gap_regularization_error)?;
+    let vertex1 = diagram.edge_get_vertex1(edge_id)?;
     Ok(vec![start, end(vertex1, 1.0)?])
 }
 
@@ -1446,11 +1520,8 @@ fn voronoi_cell_point(
     cell: VoronoiCellIndex,
     segments: &[VoronoiLine<i32>],
 ) -> Result<VoronoiPoint<i32>, GapRegularizationError> {
-    let cell = diagram.cell(cell).map_err(gap_regularization_error)?;
-    let segment = segments.get(cell.source_index().usize()).ok_or_else(|| {
-        GapRegularizationError("Voronoi point references an unknown segment".to_string())
-    })?;
-    Ok(match cell.source_category() {
+    let segment = voronoi_cell_segment(diagram, cell, segments)?;
+    Ok(match diagram.cell(cell)?.source_category() {
         SourceCategory::SegmentStart => segment.start,
         SourceCategory::Segment | SourceCategory::SegmentEnd => segment.end,
         SourceCategory::SinglePoint => {
@@ -1466,11 +1537,7 @@ fn voronoi_cell_segment<'a>(
     cell: VoronoiCellIndex,
     segments: &'a [VoronoiLine<i32>],
 ) -> Result<&'a VoronoiLine<i32>, GapRegularizationError> {
-    let index = diagram
-        .cell(cell)
-        .map_err(gap_regularization_error)?
-        .source_index()
-        .usize();
+    let index = diagram.cell(cell)?.source_index().usize();
     segments.get(index).ok_or_else(|| {
         GapRegularizationError("Voronoi cell references an unknown segment".to_string())
     })
