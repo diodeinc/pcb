@@ -9,11 +9,15 @@ pub const ARRAY_SEPARATION_MOUSE_BITE_VALUE: &str = "mouse_bite";
 
 /// Declares a Set an area kept blank for a mark made on each panel after
 /// fabrication, such as a serial number. IPC-2581 has no element for one. The
-/// symbol and module attributes say what a Data Matrix area is sized for.
+/// symbol and module attributes say what the area of a Data Matrix or a QR
+/// code is sized for.
 pub const MARKING_AREA_ATTRIBUTE_NAME: &str = "diode.marking_area";
 pub const MARKING_AREA_SERIAL_DATA_MATRIX_VALUE: &str = "serial_data_matrix";
 /// The serial number again, as human-readable text.
 pub const MARKING_AREA_SERIAL_TEXT_VALUE: &str = "serial_text";
+/// A QR code of the serial of the one board the area is on, where the others
+/// are the panel's.
+pub const MARKING_AREA_BOARD_SERIAL_QR_VALUE: &str = "board_serial_qr";
 pub const MARKING_AREA_SYMBOL_ATTRIBUTE_NAME: &str = "diode.marking_area_symbol";
 pub const MARKING_AREA_MODULE_ATTRIBUTE_NAME: &str = "diode.marking_area_module_mm";
 
