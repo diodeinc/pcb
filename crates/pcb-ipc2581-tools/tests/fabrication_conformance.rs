@@ -63,8 +63,8 @@ fn assert_image(label: &str, actual: &ContourSet, expected: &ContourSet) {
 #[test]
 fn panel_copper_must_clear_the_painted_board_not_just_its_bounds() {
     let resolution = Resolution::default();
-    let build = |y: f64| {
-        let xml = IPC.replace("</DictionaryStandard>", r#"<EntryStandard id="mark"><RectCenter width="0.2" height="0.2"/></EntryStandard></DictionaryStandard>"#)
+    let build = |source: &str, y: f64| {
+        let xml = source.replace("</DictionaryStandard>", r#"<EntryStandard id="mark"><RectCenter width="0.2" height="0.2"/></EntryStandard></DictionaryStandard>"#)
             .replace("<StepRepeat", &format!(r#"<LayerFeature layerRef="F.Cu"><Set><Pad><Location x="38" y="{y}"/><StandardPrimitiveRef id="mark"/></Pad></Set></LayerFeature><StepRepeat"#));
         let ipc = ipc2581::Ipc2581::parse(&xml).unwrap();
         let design = import_design(&ipc, resolution).unwrap();
@@ -72,12 +72,29 @@ fn panel_copper_must_clear_the_painted_board_not_just_its_bounds() {
     };
     // The second rotated clearance spans y=12.25..12.75. Moving the
     // unnamed mark down 0.2 mm puts its lower edge on PWR copper.
-    build(12.5).unwrap();
-    let error = build(12.3).expect_err("panel mark on copper").to_string();
+    build(IPC, 12.5).unwrap();
+    let error = build(IPC, 12.3)
+        .expect_err("panel mark on copper")
+        .to_string();
     assert!(
         error.contains("net PWR") && error.contains("net <unnamed>"),
         "{error}"
     );
+    // Route away just the overlapping strip, then move the mark so part of
+    // the contact survives below the opening.
+    let routed = IPC.replace(
+        "</Polygon></Profile>\n      <StepRepeat",
+        r#"</Polygon>
+      <Cutout><PolyBegin x="37.8" y="12.15"/><PolyStepSegment x="38.2" y="12.15"/>
+        <PolyStepSegment x="38.2" y="12.35"/><PolyStepSegment x="37.8" y="12.35"/>
+        <PolyStepSegment x="37.8" y="12.15"/></Cutout></Profile>
+      <StepRepeat"#,
+    );
+    build(&routed, 12.3).unwrap();
+    let error = build(&routed, 12.2)
+        .expect_err("partial routing")
+        .to_string();
+    assert!(error.contains("cross-instance copper contact"), "{error}");
 }
 
 #[test]

@@ -107,7 +107,7 @@ pub fn build_odb_model(
         &planned_steps,
         options.include_auxiliary_layers,
         &constraints,
-        resolution,
+        profiles.last().context("missing root step profile")?,
     )?;
     let impedances: Vec<_> = constraints
         .iter()
@@ -136,6 +136,8 @@ pub fn build_odb_model(
         .zip(step_ncs)
         .zip(profiles)
         .map(|(((step, rows), ncs), profile)| {
+            let profile = layers::profile_polygons(profile)
+                .with_context(|| format!("step `{}`", step.name))?;
             let (eda, netlist) = if step.is_board {
                 let (e, n) = nets::step_connectivity(
                     imported, &step, &copper, &layers, &rows, &ncs, resolution,

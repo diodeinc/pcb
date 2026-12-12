@@ -85,8 +85,9 @@ pub(super) fn lower_layers(
     steps: &[PlannedStep<'_>],
     include_auxiliary_layers: bool,
     impedances: &[(Symbol, Symbol)],
-    resolution: Resolution,
+    stock: &ContourSet,
 ) -> Result<(Vec<Layer>, StepRows, StepNc, DrillSummary)> {
+    let resolution = stock.resolution;
     let imported = fabrication.design();
     let part = gerber_part_for_ipc_view(imported, fabrication.scope())?;
     let primitives = standard_primitives(imported);
@@ -159,7 +160,7 @@ pub(super) fn lower_layers(
                         plan,
                         steps,
                         part,
-                        resolution,
+                        stock,
                         is_vcut,
                         impedances,
                     )?;
@@ -253,11 +254,12 @@ fn lower_planned_layer_across_steps(
     plan: &ExportLayerPlan<'_>,
     steps: &[PlannedStep<'_>],
     part: GerberPart,
-    resolution: Resolution,
+    stock: &ContourSet,
     force_vcut: bool,
     impedances: &[(Symbol, Symbol)],
 ) -> Result<Vec<Lowered<String>>> {
     let imported = fabrication.design();
+    let resolution = stock.resolution;
     let tag_fn = |meta: &ObjectAttributes| {
         let mut t = tag(meta);
         if force_vcut && !t.attrs.contains(&Attr::set(".vcut")) {
@@ -281,7 +283,7 @@ fn lower_planned_layer_across_steps(
         .collect::<Result<Vec<_>>>()?;
 
     if plan.role == GerberLayerRole::Copper && steps.len() > 1 {
-        super::nets::check_isolation(fabrication, steps, &artworks, resolution)?;
+        super::nets::check_isolation(fabrication, steps, &artworks, stock)?;
     }
 
     if needs_layer_flattening(&artworks, steps) {
@@ -1096,15 +1098,14 @@ fn stroke_contours(
     Ok(features)
 }
 
-/// Build one valid ODB++ step profile (one island, any strictly-interior holes)
-/// per step. The root panel step uses the fabrication profile (stock outline
+/// Build the stock for each step. The root panel uses the fabrication profile (stock outline
 /// minus cutouts and V-score reliefs); every other step uses its own `<Profile>`.
 pub(super) fn step_profiles(
     imported: &Design,
     steps: &[PlannedStep<'_>],
     fab_profile: Option<&BoardArrayFabricationProfile>,
     resolution: Resolution,
-) -> Result<Vec<Vec<(Polygon, bool)>>> {
+) -> Result<Vec<ContourSet>> {
     let doc = &imported.geometry;
     let root_index = steps.len() - 1;
     let mut profiles = Vec::with_capacity(steps.len());
@@ -1145,43 +1146,38 @@ pub(super) fn step_profiles(
             }
         };
 
-        let mut bbox = BBox::empty();
-        for (poly, _) in &profile {
-            for &p in poly {
-                bbox.include_point(p);
-            }
-        }
-        bboxes.insert(step.def.name, bbox);
+        bboxes.insert(step.def.name, profile.bbox);
         profiles.push(profile);
     }
 
     Ok(profiles)
 }
 
-/// Regularize outer outline contours minus removal contours into a single ODB++
-/// step profile surface (one island followed by strictly-interior holes).
+/// Stock after routing, before separating any V-scores.
 fn profile_from_contours(
     outers: &[Vec<ContourBuf>],
     removals: &[ContourBuf],
     removals_are_regularized: bool,
     resolution: Resolution,
-) -> Result<Vec<(Polygon, bool)>> {
+) -> Result<ContourSet> {
     let stock_regions = outers
         .iter()
         .filter(|c| !c.is_empty())
         .map(|c| ContourSet::from_filled_contours(c, resolution))
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let stock = ContourSet::union_all(resolution, stock_regions)?;
-    let region = if removals.is_empty() {
-        stock
+    if removals.is_empty() {
+        return Ok(stock);
+    }
+    let removal = if removals_are_regularized {
+        ContourSet::from_contours(removals, FillRule::NonZero, resolution)?
     } else {
-        let removal = if removals_are_regularized {
-            ContourSet::from_contours(removals, FillRule::NonZero, resolution)?
-        } else {
-            ContourSet::from_filled_contours(removals, resolution)?
-        };
-        stock.difference(&removal)?
+        ContourSet::from_filled_contours(removals, resolution)?
     };
+    Ok(stock.difference(&removal)?)
+}
+
+pub(super) fn profile_polygons(region: ContourSet) -> Result<Vec<(Polygon, bool)>> {
     let mut shapes = simplify_shapes(region.into_rings(), FillRule::NonZero);
     shapes.retain(|shape| !shape.is_empty());
     let best = match <[_; 1]>::try_from(shapes) {

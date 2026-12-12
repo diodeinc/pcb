@@ -60,6 +60,8 @@ impl StepCopper {
         &'a self,
         other: &'a Self,
         other_from_self: Affine2,
+        root_from_other: Affine2,
+        stock: &ContourSet,
     ) -> Result<Option<(&'a str, &'a str, Point)>> {
         for (net, region) in &self.owners {
             let candidates = other.index.query(region.bbox.transformed(other_from_self));
@@ -71,7 +73,15 @@ impl StepCopper {
             for k in candidates {
                 let (name, target) = &other.owners[k];
                 let prepared = other.boundaries[k].get_or_init(|| target.prepare_query());
-                if let Some(hit) = region_clearance_within(&image, &boundary, target, prepared, 0.0)
+                if region_clearance_within(&image, &boundary, target, prepared, 0.0).is_none() {
+                    continue;
+                }
+                // A routed opening can remove some or all contacts. Recheck
+                // both images, not just the first witness, on the output stock.
+                let a = transform_region(&image, root_from_other)?.intersection(stock)?;
+                let b = transform_region(target, root_from_other)?.intersection(stock)?;
+                if let Some(hit) =
+                    region_clearance_within(&a, &a.prepare_query(), &b, &b.prepare_query(), 0.0)
                 {
                     return Ok(Some((
                         net.as_deref().unwrap_or("<unnamed>"),
@@ -92,7 +102,7 @@ pub(super) fn check_isolation(
     plan: &pcb_ir::dialects::ipc::FabricationPlan<'_>,
     steps: &[super::PlannedStep<'_>],
     art: &[ArtworkDocument],
-    resolution: Resolution,
+    stock: &ContourSet,
 ) -> Result<()> {
     let mut placed = Vec::new();
     let mut bounds = Vec::new();
@@ -129,11 +139,10 @@ pub(super) fn check_isolation(
             }
             for row in [ar, br] {
                 if let std::collections::hash_map::Entry::Vacant(entry) = cache.entry(row) {
-                    entry.insert(StepCopper::compose(&art[row], resolution)?);
+                    entry.insert(StepCopper::compose(&art[row], stock.resolution)?);
                 }
             }
-            if let Some((net, other, point)) = cache[&ar].contact(&cache[&br], relative)? {
-                let p = bt.transform_point(point);
+            if let Some((net, other, p)) = cache[&ar].contact(&cache[&br], relative, bt, stock)? {
                 bail!(
                     "cross-instance copper contact on {} at ({:.6}, {:.6}) mm: {} {aid:?} net {net} and {} {bid:?} net {other}",
                     art[ar].layers[0].name,
