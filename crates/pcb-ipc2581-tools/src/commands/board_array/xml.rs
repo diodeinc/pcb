@@ -108,8 +108,8 @@ fn write_content_refs_xml(spec: &BoardArraySpec, packed_name: Option<&str>) -> S
 
 fn write_generated_specs_xml(spec: &BoardArraySpec) -> String {
     let mut writer = XmlWriter::new();
-    if let Some(vcut_spec_name) = &spec.vcut_spec_name {
-        writer.start_element("Spec", &[("name", vcut_spec_name.as_str())]);
+    if let SeparationPlan::VScore { spec_name } = &spec.separation {
+        writer.start_element("Spec", &[("name", spec_name.as_str())]);
         writer.start_element("V_Cut", &[("type", "OFFSET")]);
         writer.empty_element("Property", &[("value", "0"), ("unit", "MM")]);
         writer.end_element("V_Cut");
@@ -186,7 +186,7 @@ fn write_generated_steps_xml(spec: &BoardArraySpec, packed_name: Option<&str>) -
             grid.array_height_mm,
             ARRAY_CORNER_RADIUS_MM,
         ),
-        &spec.profile_cutouts,
+        spec.separation.cutouts(),
     );
     write_step_repeat(
         &mut writer,
@@ -210,7 +210,8 @@ fn write_generated_steps_xml(spec: &BoardArraySpec, packed_name: Option<&str>) -
         write_panelization_metadata(&mut writer, spec, true);
         write::location(&mut writer, "Datum", 0.0, 0.0, units);
         let cutouts = spec
-            .profile_cutouts
+            .separation
+            .cutouts()
             .iter()
             .map(|polygon| rotated_polygon(polygon, grid.array_height_mm))
             .collect::<Vec<_>>();
@@ -268,12 +269,8 @@ fn write_panelization_metadata(writer: &mut XmlWriter, spec: &BoardArraySpec, ro
     };
 
     integer(writer, "diode.panelize.schema_version", 1);
-    string(
-        writer,
-        "diode.panelize.mode",
-        spec.panelization.mode.as_str(),
-    );
-    if let Some((sheet, target)) = spec.panelization.sheet {
+    string(writer, "diode.panelize.mode", spec.panelization.as_str());
+    if let Some((sheet, target)) = spec.panelization.sheet() {
         let target = if rotated {
             target.output_orientation()
         } else {
@@ -283,14 +280,16 @@ fn write_panelization_metadata(writer: &mut XmlWriter, spec: &BoardArraySpec, ro
         write_double_attribute(writer, "diode.panelize.sheet_width_mm", target.width);
         write_double_attribute(writer, "diode.panelize.sheet_height_mm", target.height);
     }
-    string(
-        writer,
-        "diode.panelize.separation",
-        spec.separation.as_str(),
-    );
-    if spec.separation == Separation::MouseBite {
-        let tabs = spec.tabs_per_board as u32;
-        integer(writer, "diode.panelize.tabs_per_board", tabs);
+    match &spec.separation {
+        SeparationPlan::VScore { .. } => string(writer, "diode.panelize.separation", "v-score"),
+        SeparationPlan::MouseBite { tabs_per_board, .. } => {
+            string(writer, "diode.panelize.separation", "mouse-bite");
+            integer(
+                writer,
+                "diode.panelize.tabs_per_board",
+                *tabs_per_board as u32,
+            );
+        }
     }
     integer(
         writer,

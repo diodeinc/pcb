@@ -76,6 +76,7 @@ fn components_keep_nested_holes_islands_and_point_contacts() {
     let region = ContourSet::from_rings(rings, FillRule::NonZero, res(0.0)).unwrap();
     let components = region.connected_components();
     assert_eq!(components.len(), 15);
+    assert_eq!(region.component_count(), 15);
     let surrounding = components.iter().find(|c| c.area() > 4.0).unwrap();
     assert!((surrounding.area() - 1192.0).abs() < 1e-8);
     assert!((components.iter().map(ContourSet::area).sum::<f64>() - 1199.0).abs() < 1e-8);

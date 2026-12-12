@@ -705,8 +705,6 @@ fn board_array_profile_gerber_files(
     relief_debug_dir: Option<&Path>,
     resolution: Resolution,
 ) -> Result<Vec<GerberX2File>> {
-    let doc = &imported.geometry;
-    let score_lines = pcb_ir::dialects::ipc::board_array_vscore_lines(imported)?;
     #[cfg(not(feature = "cli"))]
     if relief_debug_dir.is_some() {
         bail!("filesystem debug output requires the cli feature");
@@ -716,27 +714,17 @@ fn board_array_profile_gerber_files(
         let (profile, relief_debug) =
             pcb_ir::dialects::ipc::board_array_fabrication_profile_with_debug(
                 imported,
-                doc,
-                &score_lines,
+                &imported.geometry,
+                &pcb_ir::dialects::ipc::board_array_vscore_lines(imported)?,
                 resolution,
             )?;
         write_vscore_relief_debug(debug_dir, &relief_debug)?;
         profile
     } else {
-        pcb_ir::dialects::ipc::board_array_fabrication_profile(
-            imported,
-            doc,
-            &score_lines,
-            resolution,
-        )?
+        imported.array_fabrication_profile(resolution)?
     };
     #[cfg(not(feature = "cli"))]
-    let profile = pcb_ir::dialects::ipc::board_array_fabrication_profile(
-        imported,
-        doc,
-        &score_lines,
-        resolution,
-    )?;
+    let profile = imported.array_fabrication_profile(resolution)?;
     if profile.purpose == LayoutPurpose::Product {
         let mut contour_groups = profile.array_outlines;
         contour_groups.push(profile.material_removal);

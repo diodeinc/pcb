@@ -98,13 +98,7 @@ pub fn build_odb_model(
     let fab_profile = if single_board {
         None
     } else {
-        let score_lines = pcb_ir::dialects::ipc::board_array_vscore_lines(imported)?;
-        Some(pcb_ir::dialects::ipc::board_array_fabrication_profile(
-            imported,
-            &imported.geometry,
-            &score_lines,
-            resolution,
-        )?)
+        Some(imported.array_fabrication_profile(resolution)?)
     };
 
     let profiles =

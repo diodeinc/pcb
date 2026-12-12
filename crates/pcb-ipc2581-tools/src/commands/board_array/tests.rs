@@ -108,7 +108,7 @@ fn manual_spec(
         ipc,
         primary_board_layout(ipc).unwrap(),
         options,
-        BoardArrayPanelizationMetadata::MANUAL,
+        Panelization::Manual,
         separation,
         Resolution::default(),
     )
@@ -120,7 +120,6 @@ fn write_board_array_xml(xml: &str, spec: &BoardArraySpec) -> Result<String> {
         &ipc2581::edit::Doc::parse(xml)?,
         spec,
         Resolution::default(),
-        false,
     )
 }
 
@@ -848,8 +847,24 @@ fn vscore_rejects_reliefs_that_release_the_board() {
         <PolyStepSegment x="0" y="5"/>
         <PolyStepSegment x="5" y="0"/>"#;
     let xml = board_fixture(TOP_LAYER, "", diamond, "");
-    let err = create_board_array_xml(&xml, &six_by_six()).unwrap_err();
-    assert!(format!("{err:#}").contains("--mouse-bite"), "{err:#}");
+    for balance in [false, true] {
+        let err = create_board_array(
+            &xml,
+            &six_by_six(),
+            balance,
+            Separation::VScore,
+            Resolution::default(),
+        )
+        .unwrap_err();
+        use pcb_ir::dialects::ipc::relief::VScoreReliefError;
+        assert!(
+            matches!(
+                err.downcast_ref::<VScoreReliefError>(),
+                Some(VScoreReliefError::DisconnectedStock { pieces: 37 })
+            ),
+            "{err:#}"
+        );
+    }
 }
 
 #[test]
@@ -2379,16 +2394,23 @@ fn every_board_of_a_mouse_bite_array_gets_the_same_tabs_and_voids() {
     };
     // One void per tab per board, board by board along each row: every
     // board's are the first board's moved by whole pitches.
-    let per_board = spec.tabs_per_board;
+    let SeparationPlan::MouseBite {
+        tabs_per_board: per_board,
+        ref cutouts,
+        ..
+    } = spec.separation
+    else {
+        panic!("expected mouse bites")
+    };
     assert!(per_board >= 2, "{per_board}");
-    assert_eq!(spec.profile_cutouts.len(), 6 * per_board);
-    for (index, cutout) in spec.profile_cutouts.iter().enumerate() {
+    assert_eq!(cutouts.len(), 6 * per_board);
+    for (index, cutout) in cutouts.iter().enumerate() {
         let (board, void) = (index / per_board, index % per_board);
         let shift = (
             (board % 3) as f64 * spec.grid.pitch_x_mm,
             (board / 3) as f64 * spec.grid.pitch_y_mm,
         );
-        let expected = points(&spec.profile_cutouts[void])
+        let expected = points(&cutouts[void])
             .into_iter()
             .map(|(x, y)| (x + shift.0, y + shift.1))
             .collect::<Vec<_>>();
@@ -2613,7 +2635,8 @@ fn rail_art_keeps_to_the_frame_and_clear_of_tooling() {
         }
         assert!(!holes.is_empty() && openings.len() >= 8, "{case}");
         let slots = spec
-            .profile_cutouts
+            .separation
+            .cutouts()
             .iter()
             .map(polygon_bounds)
             .collect::<Vec<_>>();

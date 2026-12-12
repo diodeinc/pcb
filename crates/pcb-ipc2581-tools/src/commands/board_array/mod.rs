@@ -108,11 +108,24 @@ pub enum Separation {
     MouseBite,
 }
 
-impl Separation {
-    fn as_str(self) -> &'static str {
+/// The separation geometry and metadata that must be emitted together.
+#[derive(Debug, Clone)]
+enum SeparationPlan {
+    VScore {
+        spec_name: String,
+    },
+    MouseBite {
+        cutouts: Vec<Polygon>,
+        tabs_per_board: usize,
+        warning: Option<String>,
+    },
+}
+
+impl SeparationPlan {
+    fn cutouts(&self) -> &[Polygon] {
         match self {
-            Self::VScore => "v-score",
-            Self::MouseBite => "mouse-bite",
+            Self::VScore { .. } => &[],
+            Self::MouseBite { cutouts, .. } => cutouts,
         }
     }
 }
@@ -126,13 +139,7 @@ struct BoardArraySpec {
     packed_array_name: Option<String>,
     board_cell_name: String,
     board_name: String,
-    vcut_spec_name: Option<String>,
-    /// Routed material in the array profile; empty for scored arrays.
-    profile_cutouts: Vec<Polygon>,
-    separation: Separation,
-    tabs_per_board: usize,
-    /// What the panel falls short of, reported beside it.
-    warnings: Vec<String>,
+    separation: SeparationPlan,
     board_outline_layer_names: Vec<String>,
     content_step_refs: Vec<String>,
     content_layer_refs: Vec<String>,
@@ -141,7 +148,7 @@ struct BoardArraySpec {
     board_repeat_y_mm: f64,
     board_margin_mm: BoardMarginMm,
     edge_rail_mm: BoardMarginMm,
-    panelization: BoardArrayPanelizationMetadata,
+    panelization: Panelization,
     generated_geometry: BoardArrayGeneratedGeometry,
     units: Units,
 }
@@ -163,33 +170,26 @@ struct ArrayGrid {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct BoardArrayPanelizationMetadata {
-    mode: BoardArrayPanelizationMode,
-    /// The sheet an automatic array fills, with its orientation.
-    sheet: Option<(AutoSheetSize, TargetSizeMm)>,
-}
-
-impl BoardArrayPanelizationMetadata {
-    const MANUAL: Self = Self {
-        mode: BoardArrayPanelizationMode::Manual,
-        sheet: None,
-    };
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BoardArrayPanelizationMode {
+enum Panelization {
     Manual,
-    Auto,
-    AutoSheet,
+    Auto(AutoSheetSize, TargetSizeMm),
+    AutoSheet(AutoSheetSize, TargetSizeMm),
     AutoMinimumPanel,
 }
 
-impl BoardArrayPanelizationMode {
+impl Panelization {
+    fn sheet(self) -> Option<(AutoSheetSize, TargetSizeMm)> {
+        match self {
+            Self::Manual | Self::AutoMinimumPanel => None,
+            Self::Auto(sheet, target) | Self::AutoSheet(sheet, target) => Some((sheet, target)),
+        }
+    }
+
     fn as_str(self) -> &'static str {
         match self {
             Self::Manual => "manual",
-            Self::Auto => "auto",
-            Self::AutoSheet => "auto_sheet",
+            Self::Auto(..) => "auto",
+            Self::AutoSheet(..) => "auto_sheet",
             Self::AutoMinimumPanel => "auto_minimum_panel",
         }
     }
@@ -296,7 +296,7 @@ pub fn create_board_array(
         &ipc,
         primary_board_layout(&ipc)?,
         options,
-        BoardArrayPanelizationMetadata::MANUAL,
+        Panelization::Manual,
         separation,
         resolution,
     )?;
@@ -336,42 +336,39 @@ fn auto_board_array_options(
     board: PrimaryBoardLayout,
     sheet: Option<AutoSheetSize>,
     resolution: Resolution,
-) -> Result<(BoardArrayCreateOptions, BoardArrayPanelizationMetadata)> {
+) -> Result<(BoardArrayCreateOptions, Panelization)> {
     let imported = import_design(ipc, resolution)?;
     let board_margin = auto_board_margin(ipc, &imported, board.bbox)?;
     let board_width = board.bbox.width();
     let board_height = board.bbox.height();
 
     let plan = match sheet {
-        Some(sheet) => Some((
-            auto_board_array_plan_for_sheet(board_width, board_height, board_margin, sheet)?,
-            BoardArrayPanelizationMode::AutoSheet,
-        )),
-        None => auto_board_array_plan(board_width, board_height, board_margin)
-            .ok()
-            .map(|plan| (plan, BoardArrayPanelizationMode::Auto)),
+        Some(sheet) => Some(auto_board_array_plan_for_sheet(
+            board_width,
+            board_height,
+            board_margin,
+            sheet,
+        )?),
+        None => auto_board_array_plan(board_width, board_height, board_margin).ok(),
     };
 
     // A board too large for any sheet still gets a minimum single-board panel.
     Ok(match plan {
-        Some((plan, mode)) => (
+        Some(plan) => (
             BoardArrayCreateOptions {
                 columns: plan.columns,
                 rows: plan.rows,
                 board_margin_mm: plan.board_margin_mm,
                 edge_rail_mm: plan.edge_rail_mm,
             },
-            BoardArrayPanelizationMetadata {
-                mode,
-                sheet: Some((plan.sheet, plan.target)),
+            match sheet {
+                Some(_) => Panelization::AutoSheet(plan.sheet, plan.target),
+                None => Panelization::Auto(plan.sheet, plan.target),
             },
         ),
         None => (
             minimum_auto_options(1, 1, board_margin),
-            BoardArrayPanelizationMetadata {
-                mode: BoardArrayPanelizationMode::AutoMinimumPanel,
-                sheet: None,
-            },
+            Panelization::AutoMinimumPanel,
         ),
     })
 }
@@ -476,21 +473,17 @@ fn finished_board_array_xml(
     doc: &ipc2581::edit::Doc<'_>,
     spec: &BoardArraySpec,
     resolution: Resolution,
-    balanced: bool,
 ) -> Result<String> {
     let xml = board_array_edited_xml(doc, spec, true)?;
     let xml = crate::utils::format::reformat_xml(&xml)?;
 
     let ipc = Ipc2581::parse(&xml).context("Generated IPC-2581 board array XML did not parse")?;
-    // Balancing already derives and checks the routed profile.
-    if !balanced && spec.separation == Separation::VScore {
-        let design = import_design(&ipc, resolution)?;
-        pcb_ir::dialects::ipc::board_array_fabrication_profile(
-            &design,
-            &design.geometry,
-            &pcb_ir::dialects::ipc::board_array_vscore_lines(&design)?,
-            resolution,
-        )?;
+    // Balancing uses a provisional, unrotated step. Check the emitted step.
+    match &spec.separation {
+        SeparationPlan::MouseBite { .. } => (), // generate() checks held and released stock.
+        SeparationPlan::VScore { .. } => {
+            import_design(&ipc, resolution)?.array_fabrication_profile(resolution)?;
+        }
     }
     Ok(xml)
 }
@@ -528,10 +521,15 @@ fn write_board_array_creation(
         spec.generated_geometry
             .add_layer_feature(GeneratedFeatureScope::Array, &layer, features);
     }
+    let xml = finished_board_array_xml(&doc, &spec, resolution)?;
+    let warnings = match spec.separation {
+        SeparationPlan::VScore { .. } => Vec::new(),
+        SeparationPlan::MouseBite { warning, .. } => warning.into_iter().collect(),
+    };
     Ok(PanelCreation {
-        xml: finished_board_array_xml(&doc, &spec, resolution, balance_copper)?,
+        xml,
         copper_balance,
-        warnings: spec.warnings,
+        warnings,
     })
 }
 
@@ -576,20 +574,11 @@ fn build_board_array_spec(
     ipc: &Ipc2581,
     root: PrimaryBoardLayout,
     options: &BoardArrayCreateOptions,
-    panelization: BoardArrayPanelizationMetadata,
+    panelization: Panelization,
     separation: Separation,
     resolution: Resolution,
 ) -> Result<BoardArraySpec> {
-    let mode = panelization.mode;
-    validate_options(options, mode, separation)?;
-    if separation == Separation::VScore {
-        let edges = crate::accessors::castellations(&import_design(ipc, resolution)?)?;
-        ensure!(
-            !edges.castellated,
-            "the board has castellated edges, which V-scoring would cut through; use mouse-bite \
-             separation (--mouse-bite)"
-        );
-    }
+    validate_options(options, panelization, separation)?;
 
     let ecad = ipc.ecad().context("IPC-2581 file has no ECAD section")?;
     let board_width = root.bbox.width();
@@ -609,7 +598,7 @@ fn build_board_array_spec(
         + rows as f64 * board_margin.vertical_sum()
         + edge_rail.bottom
         + edge_rail.top;
-    validate_array_dimensions(array_width, array_height, mode)?;
+    validate_array_dimensions(array_width, array_height, panelization)?;
     let grid = ArrayGrid {
         columns,
         rows,
@@ -647,12 +636,6 @@ fn build_board_array_spec(
     let mut used_step_names = existing_step_names;
     used_step_names.insert(array_name.clone());
     let board_cell_name = unique_name(&used_step_names, "board_cell");
-    let existing_spec_names = ecad
-        .cad_header
-        .specs
-        .keys()
-        .map(|name| ipc.resolve(*name).to_string())
-        .collect::<HashSet<_>>();
     let mut used_layer_names = ecad
         .cad_data
         .layers
@@ -660,20 +643,30 @@ fn build_board_array_spec(
         .map(|layer| ipc.resolve(layer.name).to_string())
         .collect::<HashSet<_>>();
     let mut generated_geometry = BoardArrayGeneratedGeometry::default();
-    let vcut_spec_name = (separation == Separation::VScore)
-        .then(|| unique_name(&existing_spec_names, VCUT_SPEC_BASE_NAME));
-    if let Some(vcut_spec_name) = &vcut_spec_name {
-        add_vcut_lines(
-            &mut generated_geometry,
-            &mut used_layer_names,
-            vcut_spec_name,
-            &grid,
-        );
-    }
     let tooling_hole_layer =
-        add_tooling_hole_layer(&mut generated_geometry, &mut used_layer_names, ipc, ecad);
-    let (profile_cutouts, tabs_per_board, warnings) = match separation {
-        Separation::VScore => (Vec::new(), 0, Vec::new()),
+        reserve_unique_name(&mut used_layer_names, TOOLING_HOLE_LAYER_BASE_NAME);
+    let separation = match separation {
+        Separation::VScore => {
+            let edges = crate::accessors::castellations(&import_design(ipc, resolution)?)?;
+            ensure!(
+                !edges.castellated,
+                "the board has castellated edges, which V-scoring would cut through; use mouse-bite separation (--mouse-bite)"
+            );
+            let names = ecad
+                .cad_header
+                .specs
+                .keys()
+                .map(|name| ipc.resolve(*name).to_string())
+                .collect();
+            let spec_name = unique_name(&names, VCUT_SPEC_BASE_NAME);
+            add_vcut_lines(
+                &mut generated_geometry,
+                &mut used_layer_names,
+                &spec_name,
+                &grid,
+            );
+            SeparationPlan::VScore { spec_name }
+        }
         Separation::MouseBite => {
             let preset = &placement::PRESET;
             let placement = placement::place(
@@ -710,18 +703,22 @@ fn build_board_array_spec(
                     ),
                 )
                 .mouse_bites = true;
-            (
-                tabs.cutouts
+            SeparationPlan::MouseBite {
+                cutouts: tabs
+                    .cutouts
                     .iter()
                     .map(mouse_bite::cutout_polygon)
                     .collect::<Result<Vec<_>>>()?,
-                tabs.per_board,
-                tabs.warning.into_iter().collect(),
-            )
+                tabs_per_board: tabs.per_board,
+                warning: tabs.warning,
+            }
         }
     };
+    generated_geometry
+        .layers
+        .push(tooling_layer(&tooling_hole_layer, ipc, ecad));
     add_board_array_corner_tooling(&mut generated_geometry, &tooling_hole_layer, &grid);
-    if mode != BoardArrayPanelizationMode::Manual && board_array_tooling_rails(&grid).is_none() {
+    if !matches!(panelization, Panelization::Manual) && board_array_tooling_rails(&grid).is_none() {
         bail!(
             "auto board array cannot fit rail fiducials and tooling holes on either rail pair; \
              panelize manually to skip rail tooling"
@@ -740,13 +737,13 @@ fn build_board_array_spec(
     let content_layer_refs =
         content_layer_refs(ipc, &generated_geometry, &board_outline_layer_names);
     let target = panelization
-        .sheet
+        .sheet()
         .map(|(_, target)| target)
         .unwrap_or(TargetSizeMm {
             width: array_width,
             height: array_height,
         });
-    let packed_array_name = (mode != BoardArrayPanelizationMode::Manual
+    let packed_array_name = (!matches!(panelization, Panelization::Manual)
         && target != target.output_orientation())
     .then(|| reserve_unique_name(&mut used_step_names, "array_packing"));
 
@@ -755,11 +752,7 @@ fn build_board_array_spec(
         packed_array_name,
         board_cell_name,
         board_name,
-        vcut_spec_name,
-        profile_cutouts,
         separation,
-        tabs_per_board,
-        warnings,
         board_outline_layer_names,
         content_step_refs,
         content_layer_refs,
@@ -795,7 +788,7 @@ fn array_stock(width_mm: f64, height_mm: f64, resolution: Resolution) -> Result<
 
 fn validate_options(
     options: &BoardArrayCreateOptions,
-    mode: BoardArrayPanelizationMode,
+    mode: Panelization,
     separation: Separation,
 ) -> Result<()> {
     validate_u32_range("columns", options.columns, 1, 10)?;
@@ -806,7 +799,7 @@ fn validate_options(
     for (side, value) in options.edge_rail_mm.sides() {
         let field = format!("edge rail {side}");
         match mode {
-            BoardArrayPanelizationMode::Manual => ensure!(
+            Panelization::Manual => ensure!(
                 (MIN_EDGE_RAIL_WIDTH_MM..=MAX_MANUAL_EDGE_RAIL_WIDTH_MM).contains(&value),
                 "{field} must be between {} and {} mm; got {} mm",
                 fmt_num(MIN_EDGE_RAIL_WIDTH_MM),
@@ -814,7 +807,11 @@ fn validate_options(
                 fmt_num(value)
             ),
             // Automatic rails take up whatever the sheet leaves over.
-            _ => validate_mm_min(&field, value, MIN_EDGE_RAIL_WIDTH_MM)?,
+            Panelization::Auto(..)
+            | Panelization::AutoSheet(..)
+            | Panelization::AutoMinimumPanel => {
+                validate_mm_min(&field, value, MIN_EDGE_RAIL_WIDTH_MM)?
+            }
         }
     }
     match separation {
@@ -881,13 +878,9 @@ fn validate_mm_min(field: &str, value: f64, min: f64) -> Result<()> {
     Ok(())
 }
 
-fn validate_array_dimensions(
-    width_mm: f64,
-    height_mm: f64,
-    mode: BoardArrayPanelizationMode,
-) -> Result<()> {
+fn validate_array_dimensions(width_mm: f64, height_mm: f64, mode: Panelization) -> Result<()> {
     for (field, value) in [("array width", width_mm), ("array height", height_mm)] {
-        if mode == BoardArrayPanelizationMode::AutoMinimumPanel {
+        if matches!(mode, Panelization::AutoMinimumPanel) {
             ensure!(
                 value.is_finite() && value > EPSILON,
                 "{field} must be at least 0 mm; got {} mm",
@@ -982,12 +975,7 @@ fn board_outline_layer_names(ipc: &Ipc2581, ecad: &ipc2581::types::Ecad) -> Vec<
 /// The drill layer every generated hole goes on. Its holes run through the
 /// whole board, declared the way the source's own drill layers declare it:
 /// as a span between the outer copper layers.
-fn add_tooling_hole_layer(
-    generated_geometry: &mut BoardArrayGeneratedGeometry,
-    used_layer_names: &mut HashSet<String>,
-    ipc: &Ipc2581,
-    ecad: &ipc2581::types::Ecad,
-) -> String {
+fn tooling_layer(name: &str, ipc: &Ipc2581, ecad: &ipc2581::types::Ecad) -> GeneratedLayer {
     let copper = crate::layers::copper_layers(ecad);
     let outer = |side| {
         copper
@@ -995,14 +983,12 @@ fn add_tooling_hole_layer(
             .find(|layer| layer.side == side)
             .map(|layer| ipc.resolve(layer.name).to_string())
     };
-    let name = reserve_unique_name(used_layer_names, TOOLING_HOLE_LAYER_BASE_NAME);
-    generated_geometry.layers.push(GeneratedLayer {
-        name: name.clone(),
+    GeneratedLayer {
+        name: name.to_owned(),
         layer_function: LayerFunction::Drill,
         side: Side::All,
         span: outer(pcb_ir::dialects::Side::Top).zip(outer(pcb_ir::dialects::Side::Bottom)),
-    });
-    name
+    }
 }
 
 fn reserve_unique_name(used_names: &mut HashSet<String>, base: &str) -> String {
