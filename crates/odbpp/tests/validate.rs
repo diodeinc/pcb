@@ -780,6 +780,102 @@ fn each_violation_reports_its_rule() {
 }
 
 #[test]
+fn sized_smd_points_are_not_drills() {
+    let point = |radius| {
+        codes(&[(
+            "steps/pcb/netlists/cadnet/netlist",
+            Some(("0 0.002 2 2 T e e", &format!("0 {radius} 2 2 T 1 2 e e"))),
+        )])
+    };
+    assert!(point("0").is_empty());
+    assert!(point("0.002").is_empty());
+    assert_eq!(point("0.5"), [(Severity::Error, "netlist-point")]);
+}
+
+#[test]
+fn hexagon_corners_fit_the_cut_axis() {
+    let symbol = |name| {
+        codes(&[(
+            "steps/pcb/layers/top/features",
+            Some(("rect1000x600", name)),
+        )])
+    };
+    for (ok, bad) in [
+        ("hex_l1000x500x500", "hex_l1000x500x750"),
+        ("hex_s500x1000x500", "hex_s500x1000x501"),
+    ] {
+        assert!(symbol(ok).is_empty());
+        assert_eq!(symbol(bad), [(Severity::Error, "symbol-malformed")]);
+    }
+}
+
+#[test]
+fn asymmetric_flip_is_an_error() {
+    let repeat = "STEP-REPEAT {\nNAME=PCB\nX=0\nY=0\nDX=0\nDY=0\nNX=1\nNY=1\nANGLE=0\nFLIP=YES\nMIRROR=NO\n}\n";
+    let files = BASE
+        .iter()
+        .map(|&(path, text)| {
+            let data = if path == "matrix/matrix" {
+                format!("{text}STEP {{\nCOL=2\nNAME=PANEL\n}}\n")
+            } else {
+                text.to_owned()
+            };
+            (path.to_string(), data.into_bytes())
+        })
+        .chain([("steps/panel/stephdr".into(), repeat.as_bytes().to_vec())]);
+    let report = validate(&Job::from_files("fixture", files)[0]);
+    assert!(
+        report
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "step-repeat-flip" && d.severity == Severity::Error)
+    );
+}
+
+#[test]
+fn surface_boundaries_and_containment_alternate() {
+    let outer = "OB 0 0 I\nOS 0 6\nOS 6 6\nOS 6 0\nOS 0 0\nOE\n";
+    let hole = "OB 1 1 H\nOS 5 1\nOS 5 5\nOS 1 5\nOS 1 1\nOE\n";
+    let inner = "OB 2 2 I\nOS 2 4\nOS 4 4\nOS 4 2\nOS 2 2\nOE\n";
+    let surface = |rings: &str| {
+        codes(&[(
+            "steps/pcb/layers/bottom/features",
+            Some((
+                "UNITS=MM\n",
+                &format!("UNITS=MM\nS P 0\n{outer}{rings}SE\n"),
+            )),
+        )])
+    };
+    assert!(surface(&format!("{hole}{inner}")).is_empty());
+    assert_eq!(
+        surface(&format!("{inner}{hole}")),
+        [(Severity::Error, "surface-order")]
+    );
+    // The notch crosses two edges of the hole without containing a vertex.
+    assert_eq!(
+        codes(&[(
+            "steps/pcb/layers/top/features",
+            Some((
+                "OS 1 9\nOS 4 9",
+                "OS 1 9\nOS 2.4 9\nOS 2.4 6.5\nOS 2.6 6.5\nOS 2.6 9\nOS 4 9"
+            )),
+        )]),
+        [(Severity::Error, "surface-hole-outside")]
+    );
+    for rings in [
+        inner,
+        "OB 5 2 I\nOS 5 4\nOS 8 4\nOS 8 2\nOS 5 2\nOE\n",
+        "OB 6 6 I\nOS 6 8\nOS 8 8\nOS 8 6\nOS 6 6\nOE\n",
+    ] {
+        assert_eq!(surface(rings), [(Severity::Error, "surface-overlap")]);
+    }
+    assert_eq!(
+        surface(&format!("{hole}{hole}")),
+        [(Severity::Error, "surface-overlap")]
+    );
+}
+
+#[test]
 fn features_and_symbols_edge_cases() {
     use Severity::Error;
     let run = |extra: &[(&str, &str)]| {

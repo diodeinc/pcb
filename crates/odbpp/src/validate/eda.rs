@@ -910,6 +910,11 @@ fn netlist_point(
     }
     // Width and height follow only when both are numbers.
     let at = if let Some(w) = text::number(f[5]) {
+        // Update 4 p.134 specifies zero for sized pads. KiCad also writes
+        // dimensions with the unit-independent cadnet SMD marker (p.133).
+        if radius != 0.0 && radius != 0.002 {
+            return Some("drilled points cannot have pad width and height".into());
+        }
         let Some(h) = text::number(f[6]) else {
             return Some("height must follow width as a number".into());
         };

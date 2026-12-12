@@ -133,7 +133,7 @@ pub(crate) fn check(polygon: &Polygon, mm: f64) -> Vec<Problem> {
 
 /// An island's outline as edges, bucketed into horizontal bands so a point
 /// tests only the edges at its height.
-pub(crate) struct Ring {
+struct Ring {
     edges: Vec<(P, P)>,
     min: P,
     max: P,
@@ -141,7 +141,7 @@ pub(crate) struct Ring {
     bands: Vec<Vec<usize>>,
 }
 
-pub(crate) fn ring(island: &Polygon, mm: f64) -> Ring {
+fn ring(island: &Polygon, mm: f64) -> Ring {
     let points = flatten(island, 0.001 / mm);
     let n = points.len();
     let edges: Vec<(P, P)> = (0..n).map(|i| (points[i], points[(i + 1) % n])).collect();
@@ -171,10 +171,78 @@ pub(crate) fn ring(island: &Polygon, mm: f64) -> Ring {
     }
 }
 
-/// Whether `hole` lies inside the island `ring`: every point of the hole is
+/// Direct containers alternate island/hole in file order. In particular, a
+/// second island inside the first is legal only inside an intervening hole.
+pub(crate) fn check_nesting(polygons: &[Polygon], mm: f64) -> Result<(), (usize, Option<usize>)> {
+    if polygons.len() < 2 {
+        return Ok(());
+    }
+    let areas: Vec<_> = polygons.iter().map(|p| signed_area(p).abs()).collect();
+    // A zero-area polygon already failed its own check and has no defined interior.
+    if areas.contains(&0.0) {
+        return Ok(());
+    }
+    let rings: Vec<_> = polygons.iter().map(|p| ring(p, mm)).collect();
+    let mut parents = vec![None::<usize>; rings.len()];
+    let mut order: Vec<_> = (0..rings.len()).collect();
+    order.sort_unstable_by(|&i, &j| rings[i].min.x.total_cmp(&rings[j].min.x));
+    for (pos, &i) in order.iter().enumerate() {
+        let a = &rings[i];
+        for &j in &order[pos + 1..] {
+            let b = &rings[j];
+            if b.min.x > a.max.x {
+                break;
+            }
+            if b.min.y > a.max.y || a.min.y > b.max.y {
+                continue;
+            }
+            let (outer, inner) = if areas[i] >= areas[j] { (i, j) } else { (j, i) };
+            let same_kind = polygons[i].hole == polygons[j].hole;
+            if boundaries_conflict(a, b, same_kind, mm) {
+                return if same_kind {
+                    Err((i.max(j), Some(i.min(j))))
+                } else {
+                    Err((if polygons[i].hole { i } else { j }, None))
+                };
+            }
+            if parents[inner].is_none_or(|p| areas[outer] < areas[p])
+                && inside(&rings[outer], &rings[inner], mm)
+            {
+                parents[inner] = Some(outer);
+            }
+        }
+    }
+    for (i, parent) in parents.into_iter().enumerate() {
+        match parent {
+            Some(p) if p >= i || polygons[p].hole == polygons[i].hole => return Err((i, Some(p))),
+            None if polygons[i].hole => return Err((i, None)),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+// Even with all vertices inside, an edge can cross a concave outline.
+fn boundaries_conflict(a: &Ring, b: &Ring, same_kind: bool, mm: f64) -> bool {
+    let tolerance = if same_kind { 1e-10 } else { 0.002 / mm };
+    let band = |y: f64| (((y - a.min.y) / a.band) as usize).min(a.bands.len() - 1);
+    b.edges.iter().any(|&(p, q)| {
+        a.bands[band(p.y.min(q.y))..=band(p.y.max(q.y))]
+            .iter()
+            .flatten()
+            .any(|&i| {
+                let (s, t) = a.edges[i];
+                p.x.min(q.x) <= s.x.max(t.x)
+                    && s.x.min(t.x) <= p.x.max(q.x)
+                    && intersection(p, q, s, t, tolerance, same_kind).is_some()
+            })
+    })
+}
+
+/// Whether `inner` lies inside `ring`: every vertex of the inner ring is
 /// inside or within 2 µm of the outline, which absorbs the chords' 1 µm
 /// error on either side and lets holes touch the island.
-pub(crate) fn hole_inside(ring: &Ring, hole: &Polygon, mm: f64) -> bool {
+fn inside(ring: &Ring, inner: &Ring, mm: f64) -> bool {
     let tol = 0.002 / mm;
     let tol2 = tol * tol;
     let last = ring.bands.len() - 1;
@@ -213,13 +281,7 @@ pub(crate) fn hole_inside(ring: &Ring, hole: &Polygon, mm: f64) -> bool {
             })
         })
     };
-    if hole.edges.iter().all(|e| matches!(e, Edge::Line { .. })) {
-        std::iter::once(hole.start)
-            .chain(hole.edges.iter().map(|e| e.to()))
-            .all(check)
-    } else {
-        flatten(hole, 0.05 / mm).into_iter().all(check)
-    }
+    inner.edges.iter().all(|&(p, _)| check(p))
 }
 
 fn is_arc_problem(problem: &Problem) -> bool {
@@ -418,7 +480,7 @@ fn self_intersection(points: &[P], scale: f64, closed: bool) -> Option<P> {
             }
             let (a, b) = edge(i);
             let (c, d) = edge(j);
-            if let Some(at) = touch(a, b, c, d, tolerance) {
+            if let Some(at) = intersection(a, b, c, d, tolerance, true) {
                 best = Some((i, j, at));
             }
         }
@@ -426,8 +488,7 @@ fn self_intersection(points: &[P], scale: f64, closed: bool) -> Option<P> {
     best.map(|(_, _, at)| at)
 }
 
-/// Where segments `ab` and `cd` meet, touching included.
-fn touch(a: P, b: P, c: P, d: P, tolerance: f64) -> Option<P> {
+fn intersection(a: P, b: P, c: P, d: P, tolerance: f64, include_touch: bool) -> Option<P> {
     let side = |p: P, q: P, r: P| {
         let length = q.sub(p).len().max(1e-300);
         q.sub(p).cross(r.sub(p)) / length
@@ -450,6 +511,9 @@ fn touch(a: P, b: P, c: P, d: P, tolerance: f64) -> Option<P> {
             x: a.x + (b.x - a.x) * t,
             y: a.y + (b.y - a.y) * t,
         });
+    }
+    if !include_touch {
+        return None;
     }
     let within = |p: P, q: P, r: P| {
         r.x >= p.x.min(q.x) - tolerance

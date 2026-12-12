@@ -843,7 +843,7 @@ fn check_stephdr(cx: &mut Cx, base: &str, step: &str, steps: &[String], layers: 
                     let message = format!("{key} must be YES or NO, not `{}`", f.value);
                     cx.error("step-repeat", path, Some(f.line), message);
                 } else if key == "FLIP" && f.value == "YES" && !buildup_is_symmetrical(layers) {
-                    cx.warn(
+                    cx.error(
                         "step-repeat-flip",
                         path,
                         Some(f.line),

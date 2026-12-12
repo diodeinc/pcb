@@ -3,8 +3,7 @@
 //!
 //! Standard apertures flash as standard symbols, round strokes draw as lines
 //! and arcs, and everything else becomes surfaces regularized on a 1 µm grid:
-//! one surface per connected region, with its holes, or as simple islands
-//! where its outlines touch.
+//! one surface per island, with its holes.
 
 use anyhow::{Result, anyhow};
 use pcb_ir::dialects::artwork::legalize::bake_aperture_basis;
@@ -206,8 +205,7 @@ fn stroke_features(
     Ok(())
 }
 
-/// A filled set as surfaces, one per connected region, so copper that
-/// touches stays one feature. ODB++ carries holes natively with no vertex cap.
+/// ODB++ carries holes natively with no vertex cap.
 fn surfaces(
     features: &mut Features,
     contours: &[ContourBuf],
@@ -235,7 +233,11 @@ fn surfaces(
                 )
             })
             .collect();
-        features.surface(&polygons, polarity, attrs);
+        // A pinched shape decomposes into islands sharing edges. They can
+        // touch across features, but not within a single ODB++ surface.
+        for island in polygons.chunk_by(|_, (_, hole)| *hole) {
+            features.surface(island, polarity, attrs);
+        }
     }
     Ok(())
 }

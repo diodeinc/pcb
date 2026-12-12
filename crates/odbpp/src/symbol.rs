@@ -13,6 +13,8 @@ enum Check {
     LineWidth5,
     /// `2 * p[2] <= min(p[0], p[1])` (octagon corner size).
     OctCorner,
+    /// Index of the dimension shortened by the two hexagon corners.
+    HexCorner(usize),
 }
 
 /// Standard symbol prefixes with minimum parameter count, per-slot format
@@ -43,8 +45,8 @@ const STANDARD: &[(&str, usize, &str, Check)] = &[
     ("s_tho", 5, "pnaIn", Check::InnerLtOuter),
     ("s_thr", 5, "pnaIn", Check::InnerLtOuter),
     ("o_ths", 6, "ppaInp", Check::LineWidth5),
-    ("hex_l", 3, "ppn", Check::None),
-    ("hex_s", 3, "ppn", Check::None),
+    ("hex_l", 3, "ppn", Check::HexCorner(0)),
+    ("hex_s", 3, "ppn", Check::HexCorner(1)),
     ("moire", 6, "pnInna", Check::None),
     ("cross", 7, "ppppnnSA", Check::None),
     ("dpack", 6, "ppnnIIA", Check::None),
@@ -197,6 +199,9 @@ fn validate(params: &str, min: usize, slots: &[u8], check: Check) -> Result<(), 
                 "line width ({}) must be less than half of width ({}) and height ({})",
                 nums[5], nums[0], nums[1]
             ));
+        }
+        Check::HexCorner(axis) if 2.0 * nums[2] > nums[axis] => {
+            return Err(format!("corner size {} exceeds half the hexagon", nums[2]));
         }
         Check::OctCorner if 2.0 * nums[2] > nums[0].min(nums[1]) + eps(nums[0].max(nums[1])) => {
             return Err(format!(
