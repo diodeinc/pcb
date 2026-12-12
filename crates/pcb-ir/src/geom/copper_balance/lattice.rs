@@ -2,7 +2,6 @@
 //! classification, per-site activation radii, and the rounded-hex template.
 
 use crate::geom::{AccuracyError, Resolution};
-use rayon::prelude::*;
 use std::f64::consts::PI;
 
 use super::{
@@ -33,11 +32,6 @@ pub(super) struct LatticeCandidates {
     /// Where the center of a minimum partial-void disk may sit: the voidable
     /// region eroded by that disk.
     pub(super) disk_center_region: ContourSet,
-    /// Total clipped edge-void area at each void-area level. Every edge void
-    /// sits on a level — the nominal radius or its own activation radius,
-    /// rounded up — so the total depends on the nominal radius only through
-    /// the level it rounds up to.
-    pub(super) edge_area_by_level_mm2: Vec<f64>,
 }
 
 impl LatticeCandidates {
@@ -57,7 +51,6 @@ impl LatticeCandidates {
                 edge_candidates: Vec::new(),
                 edge_center_depths_mm: Vec::new(),
                 disk_center_region: ContourSet::empty(voidable.resolution),
-                edge_area_by_level_mm2: vec![0.0; profile.void_area_levels],
             });
         }
 
@@ -117,50 +110,17 @@ impl LatticeCandidates {
             .zip(edge_depths_mm)
             .filter_map(|((site, radius), depth_mm)| Some(((site, radius?), depth_mm)))
             .unzip();
-        let mut candidates = Self {
+        Ok(Self {
             lattice,
             full_sites,
             edge_candidates,
             edge_center_depths_mm,
             disk_center_region,
-            edge_area_by_level_mm2: Vec::new(),
-        };
-        // A void grows with its level about its own center, so every level's
-        // edge voids lie inside the top level's. Clipping the region to those
-        // once leaves each level only that band along the boundary to clip.
-        let top = profile.void_area_level(profile.void_area_levels - 1).sqrt();
-        let reach = candidates.void_candidates(top, profile);
-        let band = hexagon_set_with_radii(&reach, voidable.resolution)?.intersection(voidable)?;
-        let center_band = placed_templates(&reach, voidable.resolution, |radius| {
-            minimum_disk_centers(radius, profile)
-        })?
-        .intersection(&candidates.disk_center_region)?;
-        // Levels clip independently, so they clip side by side.
-        candidates.edge_area_by_level_mm2 = (0..profile.void_area_levels)
-            .into_par_iter()
-            .map(|level| {
-                let radius = profile.void_area_level(level).sqrt();
-                Ok(clipped_partial_voids(
-                    &band,
-                    &center_band,
-                    &candidates.void_candidates(radius, profile),
-                    &candidates.edge_center_depths_mm,
-                    profile,
-                )?
-                .area())
-            })
-            .collect::<Vec<Result<_, AccuracyError>>>()
-            .into_iter()
-            .collect::<Result<_, _>>()?;
-        Ok(candidates)
+        })
     }
 
     pub(super) fn is_empty(&self) -> bool {
         self.full_sites.is_empty() && self.edge_candidates.is_empty()
-    }
-
-    fn full_void_area(&self, radius: f64) -> f64 {
-        self.full_sites.len() as f64 * ROUNDED_HEXAGON_AREA_FACTOR * radius.powi(2)
     }
 
     pub(super) fn edge_voids(
@@ -177,20 +137,23 @@ impl LatticeCandidates {
             .collect()
     }
 
-    fn void_candidates(
+    /// Clip only the levels visited by the area search.
+    pub(super) fn edge_area(
         &self,
-        radius: f64,
+        voidable: &ContourSet,
+        level: usize,
         profile: DenseCopperBalanceProfile,
-    ) -> Vec<(Point, f64)> {
-        self.lattice
-            .void_candidates(&self.edge_voids(radius, profile))
-    }
-
-    /// Total void area at one nominal radius: analytic interior hexagons plus
-    /// the clipped edge voids of the level that radius rounds up to.
-    pub(super) fn void_area(&self, radius: f64, profile: DenseCopperBalanceProfile) -> f64 {
-        self.full_void_area(radius)
-            + self.edge_area_by_level_mm2[profile.void_area_level_up(radius)]
+    ) -> Result<f64, AccuracyError> {
+        let radius = profile.void_area_level(level).sqrt();
+        let edges = self.edge_voids(radius, profile);
+        Ok(clipped_partial_voids(
+            voidable,
+            &self.disk_center_region,
+            &self.lattice.void_candidates(&edges),
+            &self.edge_center_depths_mm,
+            profile,
+        )?
+        .area())
     }
 }
 
