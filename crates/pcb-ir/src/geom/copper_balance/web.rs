@@ -39,6 +39,9 @@ const VERTEX_KEY_MM: f64 = 0.001;
 /// Maximum rim void-sliver pruning iterations per calibration pass.
 const MAX_SLIVER_PASSES: usize = 6;
 
+/// Limit the intersection graph even for a single long perimeter.
+const RIM_BATCH_SEGMENTS: usize = 256;
+
 /// Clearance guard for grazing stroke contacts.
 const STROKE_ACCURACY: GeometryAccuracy = GeometryAccuracy::micrometres(15);
 
@@ -176,7 +179,7 @@ impl RimWindow {
         }
     }
 
-    fn refresh(&mut self, band: &ContourSet, judge: &Judge<'_>) -> Result<(), AccuracyError> {
+    fn refresh(&mut self, band: &[ContourSet], judge: &Judge<'_>) -> Result<(), AccuracyError> {
         let resolution = judge.usable.resolution;
         'grow: loop {
             let window = self.window;
@@ -190,7 +193,9 @@ impl RimWindow {
                 return Ok(());
             }
             let boundary = self.boundary.get_or_insert_with(|| {
-                band.bounded_rings()
+                band.iter()
+                    .filter(|part| part.bbox.intersects(window))
+                    .flat_map(ContourSet::bounded_rings)
                     .filter(|(_, bounds)| bounds.intersects(window))
                     .filter_map(|(r, _)| clip_ring(r, window))
                     .map(|r| ring_contour(&r))
@@ -507,7 +512,7 @@ struct WebBuilder<'a> {
 struct Perimeter {
     width: f64,
     rings: Vec<Vec<Point>>,
-    band: ContourSet,
+    band: Vec<ContourSet>,
     windows: Vec<RimWindow>,
 }
 
@@ -887,19 +892,29 @@ impl<'a> WebBuilder<'a> {
         unreachable!("loop returns on final pass")
     }
 
-    /// The perimeter rim stroked at `rim_w` along `boundary_rings`, exactly
-    /// as the web emits it.
+    /// Union consecutive strokes in bounded batches. Each batch winds once
+    /// inside its copper, so the window's nonzero fill unites overlaps across
+    /// batches without building a panel-sized intersection graph.
     fn rim_band(
         &self,
         boundary_rings: &[Vec<Point>],
         rim_w: f64,
-    ) -> Result<ContourSet, AccuracyError> {
-        let contours = boundary_rings
+    ) -> Result<Vec<ContourSet>, AccuracyError> {
+        let resolution = rim_resolution(self.usable.resolution);
+        let mut band = Vec::new();
+        for contour in boundary_rings
             .iter()
             .filter_map(|ring| polyline_contour(ring))
-            .collect::<Vec<_>>();
-        let outlines = stroke_outlines(&contours, rim_w)?;
-        ContourSet::from_filled_contours(&outlines, rim_resolution(self.usable.resolution))
+        {
+            for batch in stroke_outlines(&[contour], rim_w)?.chunks(RIM_BATCH_SEGMENTS) {
+                band.push(ContourSet::from_contours(
+                    batch,
+                    FillRule::NonZero,
+                    resolution,
+                )?);
+            }
+        }
+        Ok(band)
     }
 
     fn classify_deep_cells(
@@ -2145,8 +2160,7 @@ mod tests {
                 min_void_inradius: V1.minimum_partial_void_inradius_mm(),
             };
             for w in &mut windows {
-                w.refresh(&ContourSet::empty(usable.resolution), &judge)
-                    .unwrap();
+                w.refresh(&[], &judge).unwrap();
             }
             windows
                 .iter()
@@ -2304,7 +2318,7 @@ mod tests {
                 (0., 1.),
             ]
             .map(|(x, y)| Point::new(x, y));
-            let mut edges = vec![ClippedEdge {
+            let wall = ClippedEdge {
                 start: Point::new(0.5, 1.2),
                 end: Point::new(3.5, 1.2),
                 width_um: 400,
@@ -2312,11 +2326,20 @@ mod tests {
                 end_on_boundary: true,
                 interior_cell_edge: false,
                 sites: (site, site),
-            }];
-            test_builder(&usable, &query, Point::ZERO)
-                .prune_and_measure_area(&[rim.to_vec()], 0.2, &mut edges)
-                .unwrap();
-            assert_eq!(edges.len(), kept, "notch bottom {bottom}");
+            };
+            // Subdivide the first straight so the two sides of the notch
+            // meet at a batch boundary. The joint must still close the pocket.
+            let split = (0..RIM_BATCH_SEGMENTS - 1)
+                .map(|i| Point::new(i as f64 / (RIM_BATCH_SEGMENTS - 1) as f64, 1.))
+                .chain(rim[1..].iter().copied())
+                .collect();
+            for boundary in [rim.to_vec(), split] {
+                let mut edges = vec![wall];
+                test_builder(&usable, &query, Point::ZERO)
+                    .prune_and_measure_area(&[boundary], 0.2, &mut edges)
+                    .unwrap();
+                assert_eq!(edges.len(), kept, "notch bottom {bottom}");
+            }
         }
     }
 
