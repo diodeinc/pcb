@@ -503,19 +503,11 @@ fn courtyard_region(contours: &[ContourBuf], resolution: Resolution) -> Result<C
             regions.push(filled);
         } else {
             for segment in contour.segments() {
-                // A retraced spur must not count as a two-edge loop.
-                if segments.iter().any(|s| {
-                    *s == segment
-                        || (s.start() == segment.end()
-                            && s.to_path_cmd(false) == segment.to_path_cmd(true))
-                }) {
-                    conservative = true;
-                } else {
-                    segments.push(segment);
-                }
+                conservative |= !insert_edge(&mut segments, segment);
             }
         }
     }
+    conservative |= split_shared_sides(&mut segments);
     let mut covered = vec![false; segments.len()];
     for cycle in courtyard_cycles(&segments) {
         let mut cmds = vec![PathCmd::move_to(cycle[0].0)];
@@ -562,6 +554,54 @@ fn courtyard_region(contours: &[ContourBuf], resolution: Resolution) -> Result<C
     } else {
         Courtyard::Closed(region)
     })
+}
+
+// A retraced spur must not count as a two-edge loop.
+fn insert_edge(segments: &mut Vec<Segment>, edge: Segment) -> bool {
+    if segments.iter().any(|s| {
+        *s == edge || (s.start() == edge.end() && s.to_path_cmd(false) == edge.to_path_cmd(true))
+    }) {
+        return false;
+    }
+    segments.push(edge);
+    true
+}
+
+// A full side and its subdivisions otherwise form a zero-area DFS cycle.
+// Split only at exact joins: an isolated mark on a boundary is still open.
+fn split_shared_sides(segments: &mut Vec<Segment>) -> bool {
+    let mut joins = Vec::new();
+    for (i, edge) in segments.iter().enumerate() {
+        for p in [edge.start(), edge.end()] {
+            if segments[..i].iter().any(|s| s.start() == p || s.end() == p) {
+                joins.push(p);
+            }
+        }
+    }
+    let mut split = false;
+    let mut i = 0;
+    while i < segments.len() {
+        let Segment::Line { start, end } = segments[i] else {
+            i += 1;
+            continue;
+        };
+        let delta = end - start;
+        let Some(&mid) = joins.iter().find(|&&p| {
+            let offset = p - start;
+            p != start
+                && p != end
+                && segments[i].bbox().contains_point(p)
+                && delta.x * offset.y == delta.y * offset.x
+        }) else {
+            i += 1;
+            continue;
+        };
+        split = true;
+        segments.swap_remove(i);
+        insert_edge(segments, Segment::Line { start, end: mid });
+        insert_edge(segments, Segment::Line { start: mid, end });
+    }
+    split
 }
 
 // Each DFS back edge closes a fundamental cycle along the active path. Every
@@ -797,6 +837,38 @@ mod tests {
         }
         lines[4] = open_line(c, Point::new(d.x.next_up(), d.y));
         assert!(matches!(classify(&lines), Courtyard::Malformed));
+    }
+
+    #[test]
+    fn full_and_subdivided_sides_enclose_the_same_area_in_any_order() {
+        let [a, b, c, d, e, f] = [
+            (0., 0.),
+            (10., 0.),
+            (10., 6.),
+            (0., 6.),
+            (0., 2.),
+            (10., 2.),
+        ]
+        .map(|(x, y)| Point::new(x, y));
+        let mut lines = [
+            (b, c),
+            (c, d),
+            (d, a),
+            (a, b),
+            (d, e),
+            (f, c),
+            (a, e),
+            (b, f),
+            (e, f),
+        ]
+        .map(|(p, q)| open_line(p, q));
+        for _ in 0..lines.len() {
+            let Courtyard::ConservativelyEnclosed(region) = classify(&lines) else {
+                panic!("expected shared sides")
+            };
+            assert!((region.area() - 60.).abs() < 1e-9);
+            lines.rotate_left(1);
+        }
     }
 
     #[test]
