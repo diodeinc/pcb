@@ -2995,7 +2995,8 @@ fn rail_art_layer_ladder_follows_the_stackup() {
 }
 
 /// A 30 x 12 mm board from (-2, -3) with copper, mask, legend and courtyard
-/// layers on both sides, drill and rout layers, and `features`.
+/// layers on both sides, drill and rout layers, a layer of cavities cut into
+/// the top, and `features`.
 fn serial_board_fixture(features: &str) -> String {
     let layers = format!(
         r#"{SURFACE_LAYERS}
@@ -3005,7 +3006,8 @@ fn serial_board_fixture(features: &str) -> String {
   <Layer name="Mask" layerFunction="SOLDERMASK" side="ALL" polarity="POSITIVE"/>
   <Layer name="Courtyard" layerFunction="COURTYARD" polarity="POSITIVE"/>
   <Layer name="Drill" layerFunction="DRILL" side="ALL" polarity="POSITIVE"/>
-  <Layer name="Rout" layerFunction="ROUT" side="ALL" polarity="POSITIVE"/>"#
+  <Layer name="Rout" layerFunction="ROUT" side="ALL" polarity="POSITIVE"/>
+  <Layer name="Cavity" layerFunction="ROUT" side="ALL" polarity="POSITIVE"><Span fromLayer="TOP" toLayer="TOP"/></Layer>"#
     );
     board_fixture(&layers, "", &rectangle(-2.0, -3.0, 28.0, 9.0), features)
 }
@@ -3094,15 +3096,16 @@ fn boards_get_a_serial_area_on_the_clearest_free_square_of_a_side() {
     // four modules of 5 / 21 mm, clear.
     let quiet = 4.0 * 5.0 / 21.0;
     let slot = r#"<LayerFeature layerRef="Rout"><Set><SlotCavity name="s" platingStatus="NONPLATED" plusTol="0" minusTol="0"><Location x="14" y="3"/><RectCenter width="16" height="12"/></SlotCavity></Set></LayerFeature>"#;
-    // A part with no courtyard is where its package's outline says.
+    // A part with no courtyard is where its package's outline says, moved
+    // as the outline's own transform says.
     let part = format!(
         r#"<Package name="P" type="OTHER" pinOne="UNKNOWN" pinOneOrientation="OTHER">
-      <Outline><Polygon>{}</Polygon><LineDesc lineWidth="0.05" lineEnd="ROUND"/></Outline>
+      <Outline><Polygon><Xform xOffset="20"/>{}</Polygon><LineDesc lineWidth="0.05" lineEnd="ROUND"/></Outline>
     </Package>
     <Component refDes="U1" packageRef="P" part="P" layerRef="TOP" mountType="SMT">
       <Xform rotation="90"/><Location x="14" y="3"/>
     </Component>"#,
-        rectangle(-6.0, -8.0, 6.0, 8.0)
+        rectangle(-26.0, -8.0, -14.0, 8.0)
     );
     let hole = r#"<LayerFeature layerRef="Drill"><Set><Hole name="h" diameter="16" platingStatus="NONPLATED" plusTol="0" minusTol="0" x="14" y="3"/></Set></LayerFeature>"#;
     let in_the_way = [
@@ -3154,6 +3157,13 @@ fn boards_get_a_serial_area_on_the_clearest_free_square_of_a_side() {
         bounds.min.x >= -1.0 && bounds.max.x <= 6.0 - quiet,
         "{bounds:?}"
     );
+
+    // A cavity cut into the top leaves the bottom under it whole.
+    let cavity = slot.replace(r#"layerRef="Rout""#, r#"layerRef="Cavity""#);
+    let (layer, bounds, _) =
+        board_serial_area(&serial_board_fixture(&format!("{covered_top}{cavity}"))).unwrap();
+    assert_eq!(layer, bottom);
+    assert_bounds_close(bounds, (10.5, 0.5, 15.5, 5.5));
 
     // A gap wide enough for the square alone, 1 mm inside the edge, is too
     // narrow for its quiet zone.

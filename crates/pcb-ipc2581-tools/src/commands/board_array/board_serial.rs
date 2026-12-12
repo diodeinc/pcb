@@ -11,10 +11,11 @@
 
 use pcb_ir::dialects::Side as Face;
 use pcb_ir::dialects::ipc::{ArtworkScope, ComponentDefinition, LayerId, side_for_layer};
-use pcb_ir::import::ipc2581::polygon_contour;
+use pcb_ir::import::ipc2581::package_outline_contour;
 
 use super::*;
 use crate::generated::SerialMarking;
+use crate::geometry::composite::outer_copper;
 
 /// A version 1 QR code, which holds a serial's link.
 const SYMBOL: &str = "qr_21x21";
@@ -100,17 +101,20 @@ fn find(ipc: &Ipc2581, design: &Design, resolution: Resolution) -> Result<Option
     else {
         return Ok(None);
     };
-    for face in [Face::Top, Face::Bottom] {
+    // The holes and slots that open onto each side: a cavity cut into one
+    // leaves the other whole. Outer copper is what their depths are told by.
+    let Ok(copper) = outer_copper(design) else {
+        return Ok(None);
+    };
+    let drilled = design.surface_drills(ArtworkScope::Board, copper, resolution)?;
+    for (face, drilled) in [Face::Top, Face::Bottom].into_iter().zip(&drilled) {
         let mut taken = side_image(design, face, resolution, |function| {
             matches!(
                 function,
-                LayerFunction::Silkscreen
-                    | LayerFunction::Legend
-                    | LayerFunction::Soldermask
-                    | LayerFunction::Drill
-                    | LayerFunction::Rout
+                LayerFunction::Silkscreen | LayerFunction::Legend | LayerFunction::Soldermask
             )
         })?;
+        taken.union_assign(drilled)?;
         taken.union_assign(&part_outlines(design, face, resolution)?)?;
         for courtyard in (courtyards.iter()).filter(|courtyard| on_face(courtyard.side, face)) {
             taken.union_assign(&courtyard.region)?;
@@ -128,8 +132,7 @@ fn on_face(side: Face, face: Face) -> bool {
     side == face || side == Face::None
 }
 
-/// What the board's layers of these functions draw on one side, with what
-/// those through the board draw on both.
+/// What the board's layers of these functions draw on one side.
 fn side_image(
     design: &Design,
     face: Face,
@@ -138,12 +141,7 @@ fn side_image(
 ) -> Result<ContourSet> {
     let mut image = ContourSet::empty(resolution);
     for (index, layer) in design.layer_definitions.iter().enumerate() {
-        let through = matches!(
-            layer.layer_function,
-            LayerFunction::Drill | LayerFunction::Rout
-        );
-        if functions(layer.layer_function) && (through || on_face(side_for_layer(layer.side), face))
-        {
+        if functions(layer.layer_function) && on_face(side_for_layer(layer.side), face) {
             image.union_assign(&design.composed_layer_image(
                 LayerId(index as u32),
                 ArtworkScope::Board,
@@ -163,8 +161,7 @@ fn part_face(design: &Design, component: &ComponentDefinition) -> Option<Face> {
 }
 
 /// Where one side's parts sit by their packages' outlines, which is all that
-/// says so of a part with no courtyard. An outline placed by a transform of
-/// its own is not read.
+/// says so of a part with no courtyard.
 fn part_outlines(design: &Design, face: Face, resolution: Resolution) -> Result<ContourSet> {
     let mut outlines = Vec::new();
     for occurrence in design.component_occurrences(ArtworkScope::Board)? {
@@ -173,15 +170,14 @@ fn part_outlines(design: &Design, face: Face, resolution: Resolution) -> Result<
         };
         let outline = (component.package)
             .and_then(|package| design.package_definition(package))
-            .and_then(|package| package.source.outline.as_ref())
-            .filter(|outline| outline.polygon_xform.is_none());
+            .and_then(|package| package.source.outline.as_ref());
         if let (Some(outline), Some(to_board), Some(on)) = (
             outline,
             occurrence.board_from_component,
             part_face(design, component),
         ) && on == face
         {
-            outlines.push(polygon_contour(&outline.polygon).transformed(to_board));
+            outlines.push(package_outline_contour(outline).transformed(to_board));
         }
     }
     Ok(ContourSet::from_filled_contours(&outlines, resolution)?)
