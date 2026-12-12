@@ -118,7 +118,7 @@ pub(super) fn add_rail_art(
             .into_iter()
             .flatten()
             .collect(),
-        sheet: spec.panelization.sheet.map(|(sheet, _)| sheet.name()),
+        sheet: spec.panelization.sheet().map(|(sheet, _)| sheet.name()),
         outline: format!("{}×{}", tenth(width), tenth(height)),
         boards: spec.grid.columns * spec.grid.rows,
         top: true,
@@ -429,7 +429,7 @@ impl Panel {
         global_fiducials.sort_by(|a, b| b.y.total_cmp(&a.y).then(a.x.total_cmp(&b.x)));
 
         let mut slots = BBox::empty();
-        for cutout in &spec.profile_cutouts {
+        for cutout in spec.separation.cutouts() {
             let bbox = pcb_ir::import::ipc2581::polygon_contour(cutout).bbox;
             slots = slots.union(bbox);
             keepouts.push(view_box(bbox, 0.5));

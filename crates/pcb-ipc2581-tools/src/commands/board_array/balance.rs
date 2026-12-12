@@ -46,15 +46,9 @@ pub fn generate_automatic_board_array_copper_balance(
     let resolution = Resolution::new(tolerance_mm, DenseCopperBalanceProfile::V1.accuracy);
     let imported = import_design(ipc, resolution)?;
     let layout = &imported.geometry;
-    let score_lines = pcb_ir::dialects::ipc::board_array_vscore_lines(&imported)
-        .context("failed to extract board-array V-scores for copper balancing")?;
-    let fabrication_profile = pcb_ir::dialects::ipc::board_array_fabrication_profile(
-        &imported,
-        layout,
-        &score_lines,
-        resolution,
-    )
-    .context("failed to derive board-array fabrication profile for copper balancing")?;
+    let fabrication_profile = imported
+        .array_fabrication_profile(resolution)
+        .context("failed to derive board-array fabrication profile for copper balancing")?;
     let ecad = ipc.ecad().context("IPC-2581 file has no ECAD section")?;
     let copper_layers = crate::layers::copper_layers(ecad);
     // Every layer's array-support view copies the whole layout, so the views

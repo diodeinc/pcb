@@ -107,6 +107,7 @@ pub enum VScoreReliefError {
     InvalidTolerance(f64),
     EmptyBoundary,
     InvalidBoundary(&'static str),
+    DisconnectedStock { pieces: usize },
 }
 
 impl fmt::Display for VScoreReliefError {
@@ -127,6 +128,10 @@ impl fmt::Display for VScoreReliefError {
             Self::InvalidBoundary(message) => {
                 write!(f, "V-score relief boundary is invalid: {message}")
             }
+            Self::DisconnectedStock { pieces } => write!(
+                f,
+                "V-score routing leaves {pieces} pieces of stock before scoring; try mouse-bite separation (--mouse-bite)"
+            ),
         }
     }
 }

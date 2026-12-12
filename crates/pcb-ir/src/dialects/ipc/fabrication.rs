@@ -57,6 +57,21 @@ pub fn board_array_vscore_lines(imported: &Design) -> Result<Vec<VScoreLine>> {
         .collect())
 }
 
+impl Design {
+    /// Compose the root stock with this design's own score lines and cutouts.
+    pub fn array_fabrication_profile(
+        &self,
+        resolution: Resolution,
+    ) -> Result<BoardArrayFabricationProfile> {
+        board_array_fabrication_profile(
+            self,
+            &self.geometry,
+            &board_array_vscore_lines(self)?,
+            resolution,
+        )
+    }
+}
+
 /// The outline and material removal of `layout`'s board array, relieved
 /// where `score_lines` cross the design's holes and slots.
 pub fn board_array_fabrication_profile(

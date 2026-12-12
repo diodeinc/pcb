@@ -655,14 +655,16 @@ fn compose_board_array_fabrication_profile(
     // Store M as a `ContourSet` until the end so every contribution is merged
     // with the same regularized Boolean union.
     let resolution = resolution.with_tolerance(relief::DEFAULT_RELIEF_TOLERANCE_MM);
-    let mut material_removal = ContourSet::union_all(
-        resolution,
-        input
-            .source_material_removal
-            .iter()
-            .map(|contours| ContourSet::from_filled_contours(contours, resolution))
-            .collect::<Result<Vec<_>, _>>()?,
-    )?;
+    let filled = |groups: &[Vec<ContourBuf>]| {
+        ContourSet::union_all(
+            resolution,
+            groups
+                .iter()
+                .map(|contours| ContourSet::from_filled_contours(contours, resolution))
+                .collect::<Result<Vec<_>, _>>()?,
+        )
+    };
+    let mut material_removal = filled(&input.source_material_removal)?;
 
     let mut relief_debug = relief::VScoreReliefDebug::default();
     if !score_lines.is_empty() && !input.board_boundaries.is_empty() {
@@ -684,13 +686,11 @@ fn compose_board_array_fabrication_profile(
         )?)?;
         // Individually legal cutter sweeps can meet around a whole board.
         // Check the remaining stock, including source cutouts, before scoring.
-        if let [outline] = input.array_outlines.as_slice() {
-            let stock = ContourSet::from_filled_contours(outline, resolution)?
-                .difference(&material_removal)?;
-            if stock.connected_components().len() != 1 {
-                return Err(relief::VScoreReliefError::InvalidBoundary(
-                    "routing disconnects the array before scoring; try mouse-bite separation (--mouse-bite)",
-                ));
+        if !input.array_outlines.is_empty() {
+            let stock = filled(&input.array_outlines)?;
+            let pieces = stock.difference(&material_removal)?.component_count();
+            if pieces != 1 {
+                return Err(relief::VScoreReliefError::DisconnectedStock { pieces });
             }
         }
     }

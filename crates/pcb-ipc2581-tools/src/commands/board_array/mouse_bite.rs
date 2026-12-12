@@ -14,6 +14,8 @@
 //! before the break rows are cut, and every board is free of the frame and of
 //! each other after.
 
+use std::cell::OnceCell;
+
 use anyhow::{Context, Result, bail, ensure};
 use ipc2581::types::Polygon;
 use pcb_ir::geom::{
@@ -58,37 +60,42 @@ pub(super) fn generate(
     let mut corners = Some(&placement.sites.corners).filter(|c| !c.is_empty());
     // Every site is built at most once, however often the placement is
     // re-solved around the ones that fail.
-    let mut tabs: Vec<Option<Result<TabGeometry>>> = candidates.iter().map(|_| None).collect();
+    let mut cache: Vec<_> = candidates.iter().map(|_| OnceCell::new()).collect();
     let mut kept: Vec<usize> = (0..candidates.len()).collect();
     let mut dropped = Vec::new();
     let mut selection = placement.selection.clone();
-    let chosen = loop {
-        let chosen: Vec<usize> = selection.chosen.iter().map(|&k| kept[k]).collect();
+    let (tabs, inside) = loop {
         // No straight-edge tab could be built: hold the board at its corners.
-        if chosen.is_empty()
+        if selection.chosen.is_empty()
             && let Some(corners) = corners.take()
         {
             candidates = corners;
-            tabs = candidates.iter().map(|_| None).collect();
+            cache = candidates.iter().map(|_| OnceCell::new()).collect();
             kept = (0..candidates.len()).collect();
             let sites: Vec<_> = candidates.iter().map(|c| c.site).collect();
             selection = select::select(&sites, &placement.loads, &placement.model);
             continue;
         }
         ensure!(
-            !chosen.is_empty(),
+            !selection.chosen.is_empty(),
             "no tab site on the board outline: {}{}",
             why_no_site(placement, preset),
             dropped_note(&dropped)
         );
-        for &c in &chosen {
-            tabs[c].get_or_insert_with(|| cell.tab(candidates[c].site, preset, resolution));
-        }
-        let rejected = chosen
+        let built = selection
+            .chosen
             .iter()
-            .find_map(|&c| tabs[c].as_ref()?.as_ref().err().map(|error| (c, error)));
-        let Some((c, error)) = rejected else {
-            break chosen;
+            .map(|&k| {
+                let c = kept[k];
+                cache[c]
+                    .get_or_init(|| cell.tab(candidates[c].site, preset, resolution))
+                    .as_ref()
+                    .map_err(|error| (c, error))
+            })
+            .collect::<Result<Vec<_>, _>>();
+        let (c, error) = match built {
+            Ok(tabs) => break (tabs, candidates[kept[selection.chosen[0]]].site),
+            Err(rejected) => rejected,
         };
         let site = candidates[c].site;
         dropped.push(format!(
@@ -111,11 +118,6 @@ pub(super) fn generate(
             dropped_note(&dropped)
         )
     });
-    let tabs: Vec<&TabGeometry> = chosen
-        .iter()
-        .filter_map(|&c| tabs[c].as_ref()?.as_ref().ok())
-        .collect();
-
     // The router clears the slot except where necks bridge it.
     let strict = resolution.strict();
     let necks = ContourSet::union_all(strict, tabs.iter().map(|tab| tab.neck.clone()))?;
@@ -147,7 +149,6 @@ pub(super) fn generate(
             })
         })
         .collect::<Vec<_>>();
-    let inside = candidates[chosen[0]].site;
     let witnesses = std::iter::once(rail_witness(stock)?)
         .chain(
             offsets
@@ -167,7 +168,7 @@ pub(super) fn generate(
                 })
             })
             .collect(),
-        per_board: chosen.len(),
+        per_board: tabs.len(),
         warning,
     })
 }

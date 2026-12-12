@@ -231,6 +231,13 @@ impl ContourSet {
         self.rings.len()
     }
 
+    /// Each outer ring of a regularized region starts one material component.
+    pub fn component_count(&self) -> usize {
+        self.rings()
+            .filter(|ring| signed_area_of(ring) > 0.0)
+            .count()
+    }
+
     pub fn ring(&self, index: usize) -> &[[f64; 2]] {
         &self.rings[index]
     }
