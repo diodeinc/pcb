@@ -1,27 +1,12 @@
 //! Polygon legality for surfaces, profiles and package outlines
 //! (ODB++Design 8.1, "Surfaces" and "Self-Intersecting Polygons").
 
-use std::f64::consts::{FRAC_PI_2, PI, TAU};
+pub(crate) use pcb_ir::geom::Point as P;
+use pcb_ir::geom::{Arc, BBox};
+use std::borrow::Cow;
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct P {
-    pub x: f64,
-    pub y: f64,
-}
-
-impl P {
-    fn sub(self, o: P) -> P {
-        P {
-            x: self.x - o.x,
-            y: self.y - o.y,
-        }
-    }
-    fn cross(self, o: P) -> f64 {
-        self.x * o.y - self.y * o.x
-    }
-    fn len(self) -> f64 {
-        self.x.hypot(self.y)
-    }
+fn cross(a: P, b: P) -> f64 {
+    a.x * b.y - a.y * b.x
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -47,6 +32,14 @@ pub(crate) struct Polygon {
     pub edges: Vec<Edge>,
 }
 
+impl Polygon {
+    fn segments(&self) -> impl Iterator<Item = (P, Edge)> + '_ {
+        std::iter::once(self.start)
+            .chain(self.edges.iter().map(|e| e.to()))
+            .zip(self.edges.iter().copied())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Problem {
     NotClosed,
@@ -67,26 +60,25 @@ pub(crate) fn check(polygon: &Polygon, mm: f64) -> Vec<Problem> {
     let mut problems = Vec::new();
 
     let end = polygon.edges.last().map_or(polygon.start, |e| e.to());
-    let closed = end.sub(polygon.start).len() <= same;
+    let closed = end.distance_to(polygon.start) <= same;
     if !closed {
         problems.push(Problem::NotClosed);
     }
 
-    let mut from = polygon.start;
     let mut zero = 0;
     let mut real_edges = 0;
     let mut has_arc = false;
-    for edge in &polygon.edges {
-        match *edge {
+    for (from, edge) in polygon.segments() {
+        match edge {
             Edge::Line { to } => {
-                if to.sub(from).len() <= same {
+                if to.distance_to(from) <= same {
                     zero += 1;
                 } else {
                     real_edges += 1;
                 }
             }
             Edge::Arc { to, center, .. } => {
-                let (r0, r1) = (from.sub(center).len(), to.sub(center).len());
+                let (r0, r1) = (from.distance_to(center), to.distance_to(center));
                 if r0 <= same && r1 <= same {
                     zero += 1;
                 } else {
@@ -103,7 +95,6 @@ pub(crate) fn check(polygon: &Polygon, mm: f64) -> Vec<Problem> {
                 }
             }
         }
-        from = edge.to();
     }
     if zero > 0 {
         problems.push(Problem::ZeroLengthEdges(zero));
@@ -133,48 +124,221 @@ pub(crate) fn check(polygon: &Polygon, mm: f64) -> Vec<Problem> {
 
 /// An island's outline as edges, bucketed into horizontal bands so a point
 /// tests only the edges at its height.
-pub(crate) struct Ring {
+struct Ring {
     edges: Vec<(P, P)>,
+    curved: bool,
     min: P,
     max: P,
     band: f64,
     bands: Vec<Vec<usize>>,
 }
 
-pub(crate) fn ring(island: &Polygon, mm: f64) -> Ring {
+fn normalize_arcs(island: &Polygon, mm: f64) -> Cow<'_, Polygon> {
+    // A rounded endpoint can lie off the start-radius circle. Use the same
+    // endpoint-preserving chords for that edge in containment and contact
+    // tests, retaining exact tangencies on every other arc.
+    let mut corrected = None;
+    for (i, (from, edge)) in island.segments().enumerate() {
+        if let Edge::Arc { center, to, cw } = edge
+            && (from.distance_to(center) - to.distance_to(center)).abs() > 1e-10
+        {
+            let poly = corrected.get_or_insert_with(|| Polygon {
+                edges: island.edges[..i].to_vec(),
+                ..*island
+            });
+            let arc = Arc::new(from, to, center, cw);
+            poly.edges
+                .extend(chords(arc, 0.001 / mm).map(|to| Edge::Line { to }));
+        } else if let Some(poly) = &mut corrected {
+            poly.edges.push(edge);
+        }
+    }
+    corrected.map_or(Cow::Borrowed(island), Cow::Owned)
+}
+
+fn ring(island: &Polygon, mm: f64) -> Ring {
     let points = flatten(island, 0.001 / mm);
     let n = points.len();
     let edges: Vec<(P, P)> = (0..n).map(|i| (points[i], points[(i + 1) % n])).collect();
-    let (mut min_x, mut min_y) = (f64::INFINITY, f64::INFINITY);
-    let (mut max_x, mut max_y) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
-    for &p in &points {
-        min_x = min_x.min(p.x);
-        min_y = min_y.min(p.y);
-        max_x = max_x.max(p.x);
-        max_y = max_y.max(p.y);
-    }
+    let BBox { min, max } = bounds(island);
     let count = (n / 4).clamp(1, 2048);
-    let band = ((max_y - min_y) / count as f64).max(1e-12);
+    let band = ((max.y - min.y) / count as f64).max(1e-12);
     let mut bands = vec![Vec::new(); count];
     for (i, (a, b)) in edges.iter().enumerate() {
-        let index = |y: f64| (((y - min_y) / band) as usize).min(count - 1);
+        let index = |y: f64| (((y - min.y) / band) as usize).min(count - 1);
         for list in &mut bands[index(a.y.min(b.y))..=index(a.y.max(b.y))] {
             list.push(i);
         }
     }
     Ring {
         edges,
-        min: P { x: min_x, y: min_y },
-        max: P { x: max_x, y: max_y },
+        curved: island.edges.iter().any(|e| matches!(e, Edge::Arc { .. })),
+        min,
+        max,
         band,
         bands,
     }
 }
 
-/// Whether `hole` lies inside the island `ring`: every point of the hole is
+// A rounded arc radius can shrink its bounds. Keep the sweep at least as
+// permissive as the contact test that decides whether the polygons meet.
+const EPS: f64 = 1e-10;
+
+/// Direct containers alternate island/hole in file order. In particular, a
+/// second island inside the first is legal only inside an intervening hole.
+pub(crate) fn check_nesting(polygons: &[Polygon], mm: f64) -> Result<(), (usize, Option<usize>)> {
+    if polygons.len() < 2 {
+        return Ok(());
+    }
+    let polygons: Vec<_> = polygons.iter().map(|p| normalize_arcs(p, mm)).collect();
+    let areas: Vec<_> = polygons.iter().map(|p| signed_area(p).abs()).collect();
+    // A zero-area polygon already failed its own check and has no defined interior.
+    if areas.contains(&0.0) {
+        return Ok(());
+    }
+    let rings: Vec<_> = polygons.iter().map(|p| ring(p, mm)).collect();
+    let mut parents = vec![None::<usize>; rings.len()];
+    let mut order: Vec<_> = (0..rings.len()).collect();
+    order.sort_unstable_by(|&i, &j| rings[i].min.x.total_cmp(&rings[j].min.x));
+    for (pos, &i) in order.iter().enumerate() {
+        let a = &rings[i];
+        for &j in &order[pos + 1..] {
+            let b = &rings[j];
+            if b.min.x > a.max.x + EPS {
+                break;
+            }
+            if b.min.y > a.max.y + EPS || a.min.y > b.max.y + EPS {
+                continue;
+            }
+            let (outer, inner) = if areas[i] >= areas[j] { (i, j) } else { (j, i) };
+            let same_kind = polygons[i].hole == polygons[j].hole;
+            let conflict = if same_kind && (a.curved || b.curved) {
+                curved_contact(&polygons[i], &polygons[j])
+            } else {
+                boundaries_conflict(&rings[outer], &rings[inner], same_kind, mm)
+            };
+            if conflict {
+                return if same_kind {
+                    Err((i.max(j), Some(i.min(j))))
+                } else {
+                    Err((if polygons[i].hole { i } else { j }, None))
+                };
+            }
+            if parents[inner].is_none_or(|p| areas[outer] < areas[p])
+                && inside(&rings[outer], &rings[inner], mm)
+            {
+                parents[inner] = Some(outer);
+            }
+        }
+    }
+    for (i, parent) in parents.into_iter().enumerate() {
+        match parent {
+            Some(p) if p >= i || polygons[p].hole == polygons[i].hole => return Err((i, Some(p))),
+            None if polygons[i].hole => return Err((i, None)),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+// Chords can miss a tangent or invent a crossing. For curved siblings test
+// the original arcs, restricting circle intersections to their swept angles.
+fn curved_contact(a: &Polygon, b: &Polygon) -> bool {
+    a.segments().any(|(p, e)| {
+        b.segments().any(|(q, f)| match (e, f) {
+            (Edge::Arc { to, center, cw }, _) => arc_contact(Arc::new(p, to, center, cw), q, f),
+            (_, Edge::Arc { to, center, cw }) => arc_contact(Arc::new(q, to, center, cw), p, e),
+            (Edge::Line { to: s }, Edge::Line { to: t }) => {
+                BBox::spanning(p, s).intersects(BBox::spanning(q, t))
+                    && intersection(p, s, q, t, EPS, true).is_some()
+            }
+        })
+    })
+}
+
+fn arc_contact(arc: Arc, p: P, edge: Edge) -> bool {
+    let on_arc = |a: Arc, end: P| {
+        end.distance_to(a.start) <= EPS
+            || Arc { end, ..a }.sweep_radians() <= a.sweep_radians() + EPS
+    };
+    let r = arc.radius();
+    match edge {
+        Edge::Line { to } => {
+            let d = to - p;
+            let len = d.length();
+            if len == 0.0 {
+                return false;
+            }
+            let v = arc.center - p;
+            let distance = cross(d, v).abs() / len;
+            if distance > r + EPS {
+                return false;
+            }
+            let mid = (v.x * d.x + v.y * d.y) / len;
+            let half = (r * r - distance * distance).max(0.).sqrt();
+            [mid - half, mid + half]
+                .into_iter()
+                .any(|t| t >= -EPS && t <= len + EPS && on_arc(arc, p + d * (t / len)))
+        }
+        Edge::Arc { to, center, cw } => {
+            let other = Arc::new(p, to, center, cw);
+            let d = center - arc.center;
+            let len = d.length();
+            let s = other.radius();
+            if len > r + s + EPS || len < (r - s).abs() - EPS {
+                return false;
+            }
+            if len <= EPS {
+                return on_arc(arc, p) || on_arc(other, arc.start);
+            }
+            let mid = (len * len + (r - s) * (r + s)) / (2. * len);
+            let half = (r * r - mid * mid).max(0.).sqrt();
+            [-half, half].into_iter().any(|h| {
+                let point = arc.center + (d * mid + P::new(-d.y, d.x) * h) / len;
+                on_arc(arc, point) && on_arc(other, point)
+            })
+        }
+    }
+}
+
+// Even with all vertices inside, an edge can cross a concave outline.
+fn boundaries_conflict(a: &Ring, b: &Ring, same_kind: bool, mm: f64) -> bool {
+    let tolerance = if same_kind { EPS } else { 0.002 / mm };
+    let band = |y: f64| (((y - a.min.y) / a.band) as usize).min(a.bands.len() - 1);
+    b.edges.iter().any(|&(p, q)| {
+        a.bands[band(p.y.min(q.y))..=band(p.y.max(q.y))]
+            .iter()
+            .flatten()
+            .any(|&i| {
+                let (s, t) = a.edges[i];
+                if p.x.min(q.x) > s.x.max(t.x) || s.x.min(t.x) > p.x.max(q.x) {
+                    return false;
+                }
+                if intersection(p, q, s, t, tolerance, same_kind).is_some() {
+                    return true;
+                }
+                // At a vertex on the interior of pq, opposite sides mean a
+                // crossing; a tangent returns to the same side.
+                let d = q - p;
+                let v = s - p;
+                let eps = tolerance * d.length();
+                if same_kind
+                    || cross(d, v).abs() > 1e-10 * d.length()
+                    || v.x * (s.x - q.x) + v.y * (s.y - q.y) >= 0.0
+                {
+                    return false;
+                }
+                let prev = a.edges[(i + a.edges.len() - 1) % a.edges.len()].0;
+                let (before, after) = (cross(d, prev - p), cross(d, t - p));
+                (before > eps && after < -eps) || (before < -eps && after > eps)
+            })
+    })
+}
+
+/// Whether `inner` lies inside `ring`: every vertex of the inner ring is
 /// inside or within 2 µm of the outline, which absorbs the chords' 1 µm
 /// error on either side and lets holes touch the island.
-pub(crate) fn hole_inside(ring: &Ring, hole: &Polygon, mm: f64) -> bool {
+fn inside(ring: &Ring, inner: &Ring, mm: f64) -> bool {
     let tol = 0.002 / mm;
     let tol2 = tol * tol;
     let last = ring.bands.len() - 1;
@@ -205,7 +369,7 @@ pub(crate) fn hole_inside(ring: &Ring, hole: &Polygon, mm: f64) -> bool {
         (lo..=hi).any(|band| {
             ring.bands[band].iter().any(|&i| {
                 let (a, b) = ring.edges[i];
-                let (ab, ap) = (b.sub(a), p.sub(a));
+                let (ab, ap) = (b - a, p - a);
                 let t = ((ap.x * ab.x + ap.y * ab.y) / (ab.x * ab.x + ab.y * ab.y).max(1e-300))
                     .clamp(0.0, 1.0);
                 let (dx, dy) = (p.x - (a.x + ab.x * t), p.y - (a.y + ab.y * t));
@@ -213,109 +377,64 @@ pub(crate) fn hole_inside(ring: &Ring, hole: &Polygon, mm: f64) -> bool {
             })
         })
     };
-    if hole.edges.iter().all(|e| matches!(e, Edge::Line { .. })) {
-        std::iter::once(hole.start)
-            .chain(hole.edges.iter().map(|e| e.to()))
-            .all(check)
-    } else {
-        flatten(hole, 0.05 / mm).into_iter().all(check)
-    }
+    inner.edges.iter().all(|&(p, _)| check(p))
 }
 
 fn is_arc_problem(problem: &Problem) -> bool {
     matches!(problem, Problem::InconsistentArc { .. })
 }
 
-/// Signed sweep from `from` to `to` around `center`; a coincident start and
-/// end is a full circle.
-fn sweep(from: P, to: P, center: P, cw: bool) -> f64 {
-    if to.sub(from).len() <= 1e-9 {
-        return if cw { -TAU } else { TAU };
-    }
-    let a0 = (from.y - center.y).atan2(from.x - center.x);
-    let a1 = (to.y - center.y).atan2(to.x - center.x);
-    let ccw = (a1 - a0).rem_euclid(TAU);
-    if cw { ccw - TAU } else { ccw }
+fn signed_sweep(arc: Arc) -> f64 {
+    let sweep = arc.sweep_radians();
+    if arc.clockwise { -sweep } else { sweep }
 }
 
 /// Positive for counterclockwise. Arcs add their circular segment to the
 /// chord's shoelace term.
 fn signed_area(polygon: &Polygon) -> f64 {
     let mut area = 0.0;
-    let mut from = polygon.start;
-    for edge in &polygon.edges {
-        let to = edge.to();
-        area += from.cross(to) / 2.0;
-        if let Edge::Arc { center, cw, .. } = *edge {
-            let theta = sweep(from, to, center, cw);
-            let r = from.sub(center).len();
-            area += r * r / 2.0 * (theta - theta.sin());
+    for (from, edge) in polygon.segments() {
+        area += cross(from, edge.to());
+        if let Edge::Arc { to, center, cw } = edge {
+            let arc = Arc::new(from, to, center, cw);
+            let theta = signed_sweep(arc);
+            area += arc.radius().powi(2) * (theta - theta.sin());
         }
-        from = to;
     }
-    area
+    area / 2.0
 }
 
 fn bbox_size(polygon: &Polygon) -> f64 {
-    let (mut min, mut max) = (polygon.start, polygon.start);
-    let mut include = |p: P| {
-        min.x = min.x.min(p.x);
-        min.y = min.y.min(p.y);
-        max.x = max.x.max(p.x);
-        max.y = max.y.max(p.y);
-    };
-    let mut from = polygon.start;
-    for edge in &polygon.edges {
-        let to = edge.to();
-        include(to);
-        if let Edge::Arc { center, cw, .. } = *edge {
-            let r = from.sub(center).len().max(to.sub(center).len());
-            let theta = sweep(from, to, center, cw);
-            let a0 = (from.y - center.y).atan2(from.x - center.x);
-            let full = theta.abs() >= TAU - 1e-9;
-            for (angle, p) in [
-                (
-                    0.0,
-                    P {
-                        x: center.x + r,
-                        y: center.y,
-                    },
-                ),
-                (
-                    FRAC_PI_2,
-                    P {
-                        x: center.x,
-                        y: center.y + r,
-                    },
-                ),
-                (
-                    PI,
-                    P {
-                        x: center.x - r,
-                        y: center.y,
-                    },
-                ),
-                (
-                    -FRAC_PI_2,
-                    P {
-                        x: center.x,
-                        y: center.y - r,
-                    },
-                ),
-            ] {
-                let d = if cw {
-                    (a0 - angle).rem_euclid(TAU)
-                } else {
-                    (angle - a0).rem_euclid(TAU)
-                };
-                if full || d <= theta.abs() {
-                    include(p);
-                }
+    let bbox = bounds(polygon);
+    bbox.width().max(bbox.height()).max(1e-12)
+}
+
+fn bounds(polygon: &Polygon) -> BBox {
+    let mut bbox = BBox::from_point(polygon.start);
+    for (from, edge) in polygon.segments() {
+        match edge {
+            Edge::Line { to } => bbox.include_point(to),
+            Edge::Arc { to, center, cw } => {
+                bbox = bbox.union(Arc::new(from, to, center, cw).bbox())
             }
         }
-        from = to;
     }
-    (max.x - min.x).max(max.y - min.y).max(1e-12)
+    bbox
+}
+
+// Unlike export, validation bounds the work per arc even for malformed input.
+fn chords(arc: Arc, tolerance: f64) -> impl Iterator<Item = P> {
+    let theta = signed_sweep(arc);
+    let step = 2.0 * (1.0 - (tolerance / arc.radius()).min(1.0)).acos();
+    let steps = ((theta.abs() / step.max(1e-6)).ceil() as usize).clamp(1, 1024);
+    let (s, c) = (theta / steps as f64).sin_cos();
+    let mut v = arc.start - arc.center;
+    (1..steps)
+        .map(move |_| {
+            v = P::new(v.x * c - v.y * s, v.x * s + v.y * c);
+            arc.center + v
+        })
+        .chain([arc.end])
 }
 
 /// Vertices of the polygon with arcs replaced by chords, without repeated
@@ -323,39 +442,16 @@ fn bbox_size(polygon: &Polygon) -> f64 {
 fn flatten(polygon: &Polygon, tolerance: f64) -> Vec<P> {
     let mut points = Vec::with_capacity(polygon.edges.len() + 1);
     points.push(polygon.start);
-    let mut from = polygon.start;
-    for edge in &polygon.edges {
-        match *edge {
+    for (from, edge) in polygon.segments() {
+        match edge {
             Edge::Line { to } => points.push(to),
             Edge::Arc { to, center, cw } => {
-                let r = from.sub(center).len();
-                if r <= 1e-9 {
-                    from = to;
-                    continue;
-                }
-                let theta = sweep(from, to, center, cw);
-                // Chords stay within `tolerance` of the arc, so an edge that
-                // clears the arc by more never crosses its chords.
-                let step = 2.0 * (1.0 - (tolerance / r).min(1.0)).acos();
-                let steps = ((theta.abs() / step.max(1e-6)).ceil() as usize).clamp(1, 1024);
-                if steps > 1 {
-                    let (mut rx, mut ry) = (from.x - center.x, from.y - center.y);
-                    let (s, c) = (theta / steps as f64).sin_cos();
-                    for _ in 1..steps {
-                        (rx, ry) = (rx * c - ry * s, rx * s + ry * c);
-                        points.push(P {
-                            x: center.x + rx,
-                            y: center.y + ry,
-                        });
-                    }
-                }
-                points.push(to);
+                points.extend(chords(Arc::new(from, to, center, cw), tolerance));
             }
         }
-        from = edge.to();
     }
-    points.dedup_by(|a, b| a.sub(*b).len() <= 1e-9);
-    if points.len() > 1 && points[0].sub(*points.last().unwrap()).len() <= 1e-9 {
+    points.dedup_by(|a, b| a.distance_to(*b) <= 1e-9);
+    if points.len() > 1 && points[0].distance_to(*points.last().unwrap()) <= 1e-9 {
         points.pop();
     }
     points
@@ -418,7 +514,7 @@ fn self_intersection(points: &[P], scale: f64, closed: bool) -> Option<P> {
             }
             let (a, b) = edge(i);
             let (c, d) = edge(j);
-            if let Some(at) = touch(a, b, c, d, tolerance) {
+            if let Some(at) = intersection(a, b, c, d, tolerance, true) {
                 best = Some((i, j, at));
             }
         }
@@ -426,12 +522,8 @@ fn self_intersection(points: &[P], scale: f64, closed: bool) -> Option<P> {
     best.map(|(_, _, at)| at)
 }
 
-/// Where segments `ab` and `cd` meet, touching included.
-fn touch(a: P, b: P, c: P, d: P, tolerance: f64) -> Option<P> {
-    let side = |p: P, q: P, r: P| {
-        let length = q.sub(p).len().max(1e-300);
-        q.sub(p).cross(r.sub(p)) / length
-    };
+fn intersection(a: P, b: P, c: P, d: P, tolerance: f64, include_touch: bool) -> Option<P> {
+    let side = |p: P, q: P, r: P| cross(q - p, r - p) / q.distance_to(p).max(1e-300);
     let (d1, d2) = (side(c, d, a), side(c, d, b));
     let (d3, d4) = (side(a, b, c), side(a, b, d));
     let sign = |v: f64| {
@@ -446,10 +538,10 @@ fn touch(a: P, b: P, c: P, d: P, tolerance: f64) -> Option<P> {
     let (s1, s2, s3, s4) = (sign(d1), sign(d2), sign(d3), sign(d4));
     if s1 * s2 < 0 && s3 * s4 < 0 {
         let t = d1 / (d1 - d2);
-        return Some(P {
-            x: a.x + (b.x - a.x) * t,
-            y: a.y + (b.y - a.y) * t,
-        });
+        return Some(a + (b - a) * t);
+    }
+    if !include_touch {
+        return None;
     }
     let within = |p: P, q: P, r: P| {
         r.x >= p.x.min(q.x) - tolerance

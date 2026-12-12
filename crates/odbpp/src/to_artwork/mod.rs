@@ -49,6 +49,10 @@ pub struct Matrix {
 
 impl Matrix {
     pub fn read(job: &Job) -> Result<Self> {
+        // A failed decompression otherwise looks like an optional, empty layer.
+        if let Some(problem) = job.load_problems.iter().find(|p| p.fatal) {
+            bail!("cannot read {}: {}", problem.path, problem.message);
+        }
         let matrix = text::structured(&file_text(job, "matrix/matrix")?);
         let field = |array: &text::Array, key| array.get(key).map(|f| f.value.to_ascii_lowercase());
         let steps = matrix
@@ -377,24 +381,16 @@ impl<'a> LayerReader<'a> {
         }
         self.reading_steps.clear();
         self.reading_steps.push(step.clone());
-        let res = self.step(doc, &step, &layer.name, false);
+        let res = self.step(doc, &step, layer, false);
         self.reading_steps.pop();
         let (step_objects, _, _) = res?;
         if !layer.negative {
             return Ok(step_objects);
         }
-        let mut profile = step_profile(self.job, &step)?;
-        let path = format!("steps/{step}/layers/{}/profile", layer.name);
-        if let Some(file) = self.job.file(&path) {
-            let region = |contours: &[ContourBuf]| {
-                ContourSet::from_contours(contours, FillRule::EvenOdd, composition_resolution())
-            };
-            let outline =
-                profile_contours(&String::from_utf8_lossy(&file.data), self.default_scale)?;
-            profile = region(&profile)?
-                .intersection(&region(&outline)?)?
-                .to_contours();
-        }
+        let profile = match self.layer_profile(&step, &layer.name, true)? {
+            Some(region) => region.to_contours(),
+            None => step_profile(self.job, &step)?,
+        };
         let clearances = positive_objects(doc, step_objects)?;
         let fill = Paint::Fill {
             rule: FillRule::EvenOdd,
@@ -409,6 +405,26 @@ impl<'a> LayerReader<'a> {
         Ok(objects)
     }
 
+    /// Explicit rigid-flex limits also inherit cutouts from the step (8.1, p.182).
+    fn layer_profile(&self, step: &str, layer: &str, negative: bool) -> Result<Option<ContourSet>> {
+        let path = format!("steps/{step}/layers/{layer}/profile");
+        let Some(file) = self.job.file(&path) else {
+            return Ok(None);
+        };
+        let region = |contours: &[ContourBuf]| {
+            ContourSet::from_contours(contours, FillRule::EvenOdd, composition_resolution())
+        };
+        let outline = profile_contours(&String::from_utf8_lossy(&file.data), self.default_scale)
+            .context(path)?;
+        let outline = region(&outline)?;
+        if !negative && self.job.file(&format!("steps/{step}/profile")).is_none() {
+            return Ok(Some(outline));
+        }
+        Ok(Some(
+            region(&step_profile(self.job, step)?)?.intersection(&outline)?,
+        ))
+    }
+
     /// The objects `step` images on `layer` (its nested steps' grids, then its
     /// own features), its datum, and its expanded placement count. `flipped`
     /// is the parity of `FLIP=YES` placements above `step`: a flipped step
@@ -417,7 +433,7 @@ impl<'a> LayerReader<'a> {
         &mut self,
         doc: &mut Document,
         step: &str,
-        layer: &str,
+        layer: &MatrixLayer,
         flipped: bool,
     ) -> Result<(Vec<Object>, Point, u64)> {
         let (datum, repeats) = step_header(self.job, step, self.default_scale);
@@ -459,16 +475,25 @@ impl<'a> LayerReader<'a> {
             ));
         }
         let own = if flipped {
-            self.matrix.mirror_layer(layer)?
+            self.matrix.mirror_layer(&layer.name)?
         } else {
-            Some(layer)
+            Some(layer.name.as_str())
         };
-        let path = own.map(|own| format!("steps/{step}/layers/{own}/features"));
-        if let Some(path) = path
-            && let Some(file) = self.job.file(&path)
-        {
-            let text = String::from_utf8_lossy(&file.data);
-            self.features(doc, &path, &text, &mut objects)?;
+        if let Some(own) = own {
+            let path = format!("steps/{step}/layers/{own}/features");
+            if let Some(file) = self.job.file(&path) {
+                let text = String::from_utf8_lossy(&file.data);
+                self.features(doc, &path, &text, &mut objects)?;
+            }
+            // Clip in local coordinates once, before caching and repeating the block.
+            if !layer.negative
+                && let Some(profile) = self.layer_profile(step, own, false)?
+            {
+                let clipped = compose_objects(doc, objects)?.intersection(&profile)?;
+                objects = region_object(doc, &clipped, Polarity::Dark)
+                    .into_iter()
+                    .collect();
+            }
         }
         Ok((objects, datum, placements))
     }
@@ -477,10 +502,10 @@ impl<'a> LayerReader<'a> {
         &mut self,
         doc: &mut Document,
         step: &str,
-        layer: &str,
+        layer: &MatrixLayer,
         flipped: bool,
     ) -> Result<(u32, Point, u64)> {
-        let key = (step.to_owned(), layer.to_owned(), flipped);
+        let key = (step.to_owned(), layer.name.clone(), flipped);
         if let Some(&entry) = self.steps.get(&key) {
             return Ok(entry);
         }
@@ -1525,6 +1550,88 @@ P 20 0 1 N 0 0\n";
         assert!(img.contains_point(Point::new(20.0, 0.0)));
         assert!(!img.contains_point(Point::new(21.5, 0.0)));
         assert!(img.contains_point(Point::new(22.5, 0.0)));
+    }
+
+    #[test]
+    fn pinched_copper_round_trips_as_separate_surfaces_on_one_net() {
+        use crate::from_artwork::{Tag, lower_artwork_layer};
+
+        let read = |text| {
+            let model = job(&[("steps/pcb/layers/top/features", text)]);
+            layer_artwork(&model, "pcb", "top").unwrap()
+        };
+        let doc = read(
+            "UNITS=MM\nS P 0\nOB 0 0 I\nOS 0 4\nOS 4 4\nOS 4 0\nOS 0 0\nOE\nOB 0 2 H\nOS 2 1\nOS 2 3\nOS 0 2\nOE\nSE\n",
+        );
+        let out = lower_artwork_layer(&doc, Resolution::default().accuracy, |_| Tag {
+            net: Some(7),
+            attrs: vec![],
+        })
+        .unwrap();
+        let count = out.features.len();
+        assert!(count > 1);
+        assert_eq!(out.nets, [(7, 0..count)]);
+        let image =
+            compose_layer_image(&read(&out.features.text()), Resolution::default()).unwrap();
+        assert!((image.area() - 14.).abs() < 1e-6);
+        assert!(!image.contains_point(Point::new(1., 2.)));
+    }
+
+    #[test]
+    fn unreadable_member_cannot_render_as_empty_artwork() {
+        let job = job(&[("steps/pcb/layers/top/features.Z", "broken")]);
+        let error = layer_artwork(&job, "pcb", "top").unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("steps/pcb/layers/top/features.Z")
+        );
+    }
+
+    #[test]
+    fn positive_layer_can_supply_its_own_outline() {
+        let model = job(&[
+            (
+                "steps/pcb/layers/top/profile",
+                "S P 0\nOB 0 0 I\nOS 0 2\nOS 3 2\nOS 3 0\nOS 0 0\nOE\nSE\n",
+            ),
+            (
+                "steps/pcb/layers/top/features",
+                "UNITS=MM\n$0 r10000\nP 0 0 0 P 0 0\n",
+            ),
+        ]);
+        let doc = layer_artwork(&model, "pcb", "top").unwrap();
+        let image = compose_layer_image(&doc, Resolution::default()).unwrap();
+        assert!((image.area() - 6.).abs() < 1e-6);
+    }
+
+    #[test]
+    fn positive_profile_clips_before_repetition_and_keeps_step_holes() {
+        let job = job(&[
+            (
+                "steps/panel/stephdr",
+                "STEP-REPEAT {\nNAME=PCB\nX=10\nNX=2\nNY=1\nDX=12\n}\n",
+            ),
+            (
+                "steps/pcb/profile",
+                "S P 0\nOB 0 0 I\nOS 0 10\nOS 10 10\nOS 10 0\nOS 0 0\nOE\nOB 2 2 H\nOS 3 2\nOS 3 3\nOS 2 3\nOS 2 2\nOE\nSE\n",
+            ),
+            (
+                "steps/pcb/layers/top/profile",
+                "S P 0\nOB 0 0 I\nOS 0 10\nOS 5 10\nOS 5 0\nOS 0 0\nOE\nSE\n",
+            ),
+            (
+                "steps/pcb/layers/top/features",
+                "UNITS=MM\n$0 rect10000x10000\nP 5 5 0 P 0 0\n",
+            ),
+        ]);
+        for (step, x) in [("pcb", 0.), ("panel", 10.), ("panel", 22.)] {
+            let doc = layer_artwork(&job, step, "top").unwrap();
+            let image = compose_layer_image(&doc, Resolution::default()).unwrap();
+            assert!(image.contains_point(Point::new(x + 4.9, 5.)));
+            assert!(!image.contains_point(Point::new(x + 5.1, 5.)));
+            assert!(!image.contains_point(Point::new(x + 2.5, 2.5)));
+        }
     }
 
     #[test]

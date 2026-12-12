@@ -176,9 +176,6 @@ fn image(prefix: &str, p: &Params) -> Result<StandardImage, String> {
         "hex_l" | "hex_s" => {
             let r = m(2);
             let (x, y) = (w / 2.0, h / 2.0);
-            if prefix == "hex_l" && r > x || prefix == "hex_s" && r > y {
-                return Err(format!("corner size {} exceeds half the hexagon", p.num(2)));
-            }
             if prefix == "hex_l" {
                 polygon(&[
                     (x, 0.0),

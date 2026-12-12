@@ -729,22 +729,28 @@ pub(crate) fn polygon_set(
         let message =
             format!("a {kind} must start with an island; holes follow the island that holds them");
         cx.error("surface-order", path, Some(first.line), message);
-    }
-    // Islands precede the holes they contain, though not always directly:
-    // Altium writes every island of a surface before its holes.
-    let mut islands: Vec<(&Polygon, Option<crate::contour::Ring>)> = Vec::new();
-    for polygon in polygons {
-        if !polygon.hole {
-            islands.push((polygon, None));
-        } else if !islands.is_empty()
-            && !islands.iter_mut().rev().any(|(island, ring)| {
-                let ring = ring.get_or_insert_with(|| crate::contour::ring(island, mm));
-                crate::contour::hole_inside(ring, polygon, mm)
-            })
-        {
-            let message = "hole is not inside any island before it".to_string();
-            cx.error("surface-hole-outside", path, Some(polygon.line), message);
-        }
+    } else if let Err((i, other)) = contour::check_nesting(polygons, mm) {
+        let (code, message) = match other {
+            None => (
+                "surface-hole-outside",
+                "hole is not inside an island".into(),
+            ),
+            Some(j) if polygons[i].hole != polygons[j].hole => (
+                "surface-order",
+                format!(
+                    "containing polygon at line {} must come first",
+                    polygons[j].line
+                ),
+            ),
+            Some(j) => (
+                "surface-overlap",
+                format!(
+                    "polygon touches or overlaps polygon at line {}",
+                    polygons[j].line
+                ),
+            ),
+        };
+        cx.error(code, path, Some(polygons[i].line), message);
     }
     true
 }

@@ -10,6 +10,9 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ### Fixed
 
+- `pcb ipc2581 odb` writes islands that share an edge as separate surfaces, preserving their geometry and net.
+- `pcb odb render` clips positive layers to their explicit profiles before repeating them and reports unreadable job files instead of silently omitting artwork.
+- `pcb odb validate` catches overlapping surface polygons, asymmetric flipped stacks, oversized hexagon corners and drilled netlist points with pad dimensions.
 - `pcb ipc2581 odb` writes the plus and minus tolerances of IPC-2581 holes and slots as each drill tool's `MAX_TOL` and `MIN_TOL`, instead of zero.
 - `pcb ipc2581 odb` reports a solder mask or legend layer on side `ALL` as covering both sides in the job metadata.
 - `pcb ipc2581 odb` cuts the routed slots out of a panel whose IPC-2581 file declares no profile for it, as it does for one that declares a profile.
