@@ -262,6 +262,8 @@ mod tests {
             shape: crate::types::HoleShape::Circle,
             diameter: 2.0,
             plating_status: PlatingStatus::NonPlated,
+            plus_tol: 0.0,
+            minus_tol: 0.0,
             xform: None,
             spec_refs: Vec::new(),
             x: 1.5,

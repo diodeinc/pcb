@@ -10,6 +10,8 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ### Fixed
 
+- `pcb ipc2581 odb` writes the plus and minus tolerances of IPC-2581 holes and slots as each drill tool's `MAX_TOL` and `MIN_TOL`, instead of zero.
+- `pcb ipc2581 odb` reports a solder mask or legend layer on side `ALL` as covering both sides in the job metadata.
 - `pcb ipc2581 odb` cuts the routed slots out of a panel whose IPC-2581 file declares no profile for it, as it does for one that declares a profile.
 - `pcb ipc2581 odb` places a pad's netlist test point on the copper that remains after later clear features and non-plated holes and slots, and leaves out a pad with no copper left.
 - `pcb ipc2581 gerber` and `pcb ipc2581 odb` no longer image a non-plated slot as copper on a copper layer that holds nothing else.

@@ -59,6 +59,16 @@ impl Attr {
     }
 }
 
+/// One drill tool of a layer's `tools` file: its size in microns, and its
+/// minus and plus tolerance in mm.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Tool {
+    pub drill: Drill,
+    pub type2: DrillType2,
+    pub size: String,
+    pub tolerance: (f64, f64),
+}
+
 /// What a drilled hole is, as its `.drill` attribute and tool `TYPE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Drill {
@@ -100,7 +110,7 @@ pub struct Features {
     records: String,
     kinds: Vec<FeatureKind>,
     /// The drill tools of the holes written, in first use.
-    pub(super) tools: Vec<(Drill, DrillType2, String)>,
+    pub(super) tools: Vec<Tool>,
 }
 
 /// Names indexed in first use.
@@ -181,21 +191,31 @@ impl Features {
 
     /// A drilled hole of finished diameter `diameter`, or a slot when `end`
     /// differs from `start`, typed with `.drill`, its secondary tool type
-    /// (`TYPE2` and matching `.plated_type`/`.via_type`), and `attrs`.
+    /// (`TYPE2` and matching `.plated_type`/`.via_type`), and `attrs`. The
+    /// tool takes the minus and plus tolerance of the finished size in mm.
+    /// A feature names its tool only by type and size, so holes sharing both
+    /// share one tool, with the tightest tolerance on each side.
     pub fn hole(
         &mut self,
         start: Point,
         end: Point,
         diameter: f64,
-        drill: Drill,
-        type2: DrillType2,
+        (drill, type2, (minus, plus)): (Drill, DrillType2, (f64, f64)),
         attrs: &[Attr],
     ) -> usize {
         let size = um(diameter);
         let symbol = format!("r{size}");
-        let tool = (drill, type2, size);
-        if !self.tools.contains(&tool) {
-            self.tools.push(tool);
+        match (self.tools.iter_mut()).find(|t| (t.drill, t.type2, &t.size) == (drill, type2, &size))
+        {
+            Some(tool) => {
+                tool.tolerance = (tool.tolerance.0.min(minus), tool.tolerance.1.min(plus));
+            }
+            None => self.tools.push(Tool {
+                drill,
+                type2,
+                size,
+                tolerance: (minus, plus),
+            }),
         }
         // `.drill` options: plated, non_plated, via.
         // `.plated_type`: Standard, Press_fit. `.via_type`: Drilled, Laser, Photo.

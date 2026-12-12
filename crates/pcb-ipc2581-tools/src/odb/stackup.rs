@@ -198,10 +198,13 @@ pub(super) fn board_metadata(
     let is_mask: fn(LayerFunction) -> bool = |f| f == LayerFunction::Soldermask;
     let is_legend: fn(LayerFunction) -> bool =
         |f| matches!(f, LayerFunction::Silkscreen | LayerFunction::Legend);
+    // The faces the layer matrix places each layer on.
+    let on = |side: Option<IpcSide>, target: IpcSide| {
+        let (top, bottom) = super::layers::faces(side);
+        if target == IpcSide::Top { top } else { bottom }
+    };
     let has_side = |pred: fn(LayerFunction) -> bool, target: IpcSide| {
-        imported.layer_definitions.iter().any(|l| {
-            pred(l.layer_function) && matches!(l.side, Some(s) if s == target || s == IpcSide::Both)
-        })
+        (imported.layer_definitions.iter()).any(|l| pred(l.layer_function) && on(l.side, target))
     };
     for (name, display, pred, none) in [
         ("soldermask_sides", "Soldermask Sides", is_mask, "None"),
@@ -248,9 +251,7 @@ pub(super) fn board_metadata(
         ] {
             let mut found: BTreeSet<String> = stackup
                 .iter()
-                .filter(|m| {
-                    pred(m.function) && matches!(m.side, Some(s) if s == side || s == IpcSide::Both)
-                })
+                .filter(|m| pred(m.function) && on(m.side, side))
                 .filter_map(|m| m.color.as_deref())
                 .map(odb_color_name)
                 .collect();

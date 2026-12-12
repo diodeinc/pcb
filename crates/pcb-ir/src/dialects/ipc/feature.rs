@@ -52,6 +52,8 @@ pub struct Feature {
     /// An IPC set void: clears the features before it in its set, and no
     /// others. Ordered artwork cannot say that, so normalization resolves it.
     pub clears_previous_in_set: bool,
+    /// The minus and plus tolerance of a hole's or slot's finished size, in mm.
+    pub tolerance: [f32; 2],
 }
 
 /// Shared shape identity: a source dictionary entry or a normalized shape.
@@ -104,6 +106,7 @@ impl Feature {
             primitive_ref: None,
             pin_refs: Span::EMPTY,
             clears_previous_in_set: false,
+            tolerance: [0.0; 2],
         }
     }
 
