@@ -375,7 +375,7 @@ fn edge_plating_evidence(
 // Import is intentionally permissive and may discard unresolved references,
 // including nested shapes without diagnostics. Check source evidence first:
 // a surviving sibling must not make an incomplete courtyard appear complete.
-fn validate_courtyard_references(ipc: &Ipc2581) -> Result<()> {
+pub(super) fn validate_courtyard_references(ipc: &Ipc2581) -> Result<()> {
     let layout = crate::geometry::extract_layout(ipc)?;
     let (_, board) = layout_steps_by_kind(&layout, LayoutStepKind::Board)
         .next()

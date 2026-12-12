@@ -2941,6 +2941,8 @@ fn serial_board_fixture(features: &str) -> String {
 {LEGEND_LAYERS}
   <Layer name="F.Courtyard" layerFunction="COURTYARD" side="TOP" polarity="POSITIVE"/>
   <Layer name="B.Courtyard" layerFunction="COURTYARD" side="BOTTOM" polarity="POSITIVE"/>
+  <Layer name="Mask" layerFunction="SOLDERMASK" side="ALL" polarity="POSITIVE"/>
+  <Layer name="Courtyard" layerFunction="COURTYARD" polarity="POSITIVE"/>
   <Layer name="Drill" layerFunction="DRILL" side="ALL" polarity="POSITIVE"/>"#
     );
     board_fixture(&layers, "", &rectangle(-2.0, -3.0, 28.0, 9.0), features)
@@ -3033,6 +3035,9 @@ fn boards_get_a_serial_area_on_the_clearest_free_square_of_a_side() {
         rectangle_feature("F.Courtyard", 6.0, -3.0, 22.0, 9.0),
         rectangle_feature("F.Silk", 6.0, -3.0, 22.0, 9.0),
         rectangle_feature("F.Mask", 6.0, -3.0, 22.0, 9.0),
+        // A layer that names neither face is on both.
+        rectangle_feature("Mask", 6.0, -3.0, 22.0, 9.0),
+        rectangle_feature("Courtyard", 6.0, -3.0, 22.0, 9.0),
         hole.to_string(),
     ];
     for feature in &in_the_way {
@@ -3085,25 +3090,38 @@ fn boards_get_a_serial_area_on_the_clearest_free_square_of_a_side() {
         rectangle_feature("B.Silk", -2.0, -3.0, 28.0, 9.0)
     );
     assert!(board_serial_area(&serial_board_fixture(&covered)).is_none());
+    let covered = rectangle_feature("Mask", -2.0, -3.0, 28.0, 9.0);
+    assert!(board_serial_area(&serial_board_fixture(&covered)).is_none());
+
+    // A courtyard the source left incomplete says nothing of where its part
+    // ends, though the piece of it that was read is out of the way.
+    let incomplete = format!(
+        r#"<LayerFeature layerRef="F.Courtyard"><Set polarity="POSITIVE"><Features><Polygon>{}</Polygon></Features><Features><Location x="14" y="3"/><UserPrimitiveRef id="missing"/></Features></Set></LayerFeature>"#,
+        rectangle(-1.0, -2.0, 0.0, -1.0)
+    );
+    assert!(board_serial_area(&serial_board_fixture(&incomplete)).is_none());
 }
 
 /// A design's QR part is where the serial goes when it leaves the board
 /// bare for the mark and its quiet zone, whatever else is free; one with
-/// legend ink in either, or turned too far to hold the symbol, is not.
+/// legend ink in either, with its quiet zone past the board's edge, or
+/// turned too far to hold the symbol, is not.
 #[test]
 fn a_qr_part_left_bare_is_the_board_serial_area() {
-    let part = |package: &str, rotation: f64, legend: &str| {
+    let part_at = |x: f64, package: &str, rotation: f64, legend: &str| {
         serial_board_fixture(&format!(
             r#"<Package name="{package}" type="OTHER" pinOne="UNKNOWN" pinOneOrientation="OTHER">
       <Outline><Polygon>{}</Polygon><LineDesc lineWidth="0.05" lineEnd="ROUND"/></Outline>
     </Package>
     <Component refDes="QR1" packageRef="{package}" part="QR" layerRef="BOTTOM" mountType="SMT">
-      <Xform rotation="{rotation}" mirror="true"/><Location x="20" y="3"/>
+      <Xform rotation="{rotation}" mirror="true"/><Location x="{x}" y="3"/>
     </Component>
     {legend}"#,
             rectangle(-2.75, -2.75, 2.75, 2.75)
         ))
     };
+    let part =
+        |package: &str, rotation: f64, legend: &str| part_at(20.0, package, rotation, legend);
     let (top, bottom) = ("Board_Array_Marking_Top", "Board_Array_Marking_Bottom");
     let middle_of_the_top = (10.5, 0.5, 15.5, 5.5);
 
@@ -3130,6 +3148,8 @@ fn a_qr_part_left_bare_is_the_board_serial_area() {
         part("QR_5mm_3", 90.0, &filled),
         part("QR_5mm_3", 90.0, &beside(16.7, "B.Silk")),
         part("QR_5mm_3", 45.0, ""),
+        // On the board to x = 27.5, but its quiet zone passes the edge at 28.
+        part_at(25.0, "QR_5mm_3", 90.0, ""),
     ] {
         let (layer, bounds, _) = board_serial_area(&unusable).unwrap();
         assert_eq!(layer, top);
