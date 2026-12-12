@@ -10,7 +10,7 @@ use pcb_ir::{
         layout_steps_by_kind, profile_occurrences_for, root_step,
     },
     geom::{
-        BBox, ContourBuf, ContourSet, FillRule, PathCmd, PathOp, Point, Resolution, Segment,
+        ContourBuf, ContourSet, FillRule, PathCmd, PathOp, Point, Resolution, Segment,
         attachment::{
             QueryTolerance,
             outline::{OutlineFootprint, OutlineObstacle, eligible_outline},
@@ -71,6 +71,13 @@ struct CourtyardGroup {
     contours: Vec<ContourBuf>,
     sources: Vec<String>,
     positive: bool,
+}
+
+enum Courtyard {
+    Absent,
+    Closed(ContourSet),
+    ConservativelyEnclosed(ContourSet),
+    Malformed,
 }
 
 /// Analyze one canonical board, including profile cutouts. No coverage is
@@ -203,6 +210,17 @@ fn courtyard_evidence(
     resolution: Resolution,
 ) -> Result<(Vec<Evidence>, Vec<String>)> {
     let mut evidence = Vec::new();
+    let mut ignored = Vec::new();
+    let mut record = |id: String, label: String, courtyard: Courtyard| -> Result<()> {
+        match courtyard {
+            Courtyard::Absent => ignored.push(id),
+            Courtyard::Closed(region) | Courtyard::ConservativelyEnclosed(region) => {
+                evidence.push(Evidence { id, label, region });
+            }
+            Courtyard::Malformed => bail!("unusable courtyard: {label} ({id})"),
+        }
+        Ok(())
+    };
     let mut covered = Vec::new();
     for (index, layer) in imported
         .layer_definitions
@@ -252,56 +270,43 @@ fn courtyard_evidence(
             }
         }
         for group in groups {
-            let region = if group.positive {
+            let courtyard = if group.positive {
                 courtyard_region(&group.contours, resolution)?
             } else {
-                None
-            };
-            let Some(region) = region.filter(|r| !r.is_empty()) else {
-                bail!(
-                    "unusable courtyard on {} for {} ({})",
-                    imported.resolve(layer.name),
-                    group
-                        .component
-                        .map(|c| imported.resolve(c))
-                        .unwrap_or("unassociated"),
-                    group.sources.join(",")
-                );
+                Courtyard::Malformed
             };
             covered.push(group.component);
             let layer = imported.resolve(layer.name);
-            evidence.push(Evidence {
-                label: match group.component {
-                    Some(c) => format!("{}'s courtyard on {layer}", imported.resolve(c)),
-                    None => format!("an unassociated courtyard on {layer}"),
-                },
-                id: format!(
+            let name = group.component.map(|c| imported.resolve(c));
+            record(
+                format!(
                     "courtyard:{layer}:{}:{}",
-                    group
-                        .component
-                        .map(|c| imported.resolve(c))
-                        .unwrap_or("unassociated"),
+                    name.unwrap_or("unassociated"),
                     group.sources.join(",")
                 ),
-                region,
-            });
+                match name {
+                    Some(c) => format!("{c}'s courtyard on {layer}"),
+                    None => format!("an unassociated courtyard on {layer}"),
+                },
+                courtyard,
+            )?;
         }
     }
-    let mut ignored = Vec::new();
     for occurrence in imported.component_occurrences(ArtworkScope::Board)? {
         let component = imported
             .component_definition(occurrence.id.component)
             .unwrap();
         if component.source.ref_des.is_none() || !covered.contains(&component.source.ref_des) {
-            ignored.push(format!(
-                "{}:component-{}",
-                component
-                    .source
-                    .ref_des
-                    .map(|r| imported.resolve(r))
-                    .unwrap_or("unnamed"),
-                occurrence.id.component.0
-            ));
+            let name = component
+                .source
+                .ref_des
+                .map(|r| imported.resolve(r))
+                .unwrap_or("unnamed");
+            record(
+                format!("{name}:component-{}", occurrence.id.component.0),
+                name.into(),
+                Courtyard::Absent,
+            )?;
         }
     }
     Ok((evidence, ignored))
@@ -475,76 +480,73 @@ fn validate_user_primitive(
 }
 
 // KiCad can export a single courtyard as separate line/arc features. Join only
-// exact, unambiguous endpoints within one component/layer occurrence. No gap
+// exact endpoints within one component/layer occurrence. No gap
 // snapping, hull, or ink-width envelope substitutes for missing source evidence.
-fn courtyard_region(contours: &[ContourBuf], resolution: Resolution) -> Result<Option<ContourSet>> {
-    let mut loops = Vec::new();
-    let mut segments = Vec::new();
+fn courtyard_region(contours: &[ContourBuf], resolution: Resolution) -> Result<Courtyard> {
+    let mut regions = Vec::new();
+    let mut segments: Vec<Segment> = Vec::new();
+    let mut conservative = false;
     let uncertainty = contours
         .iter()
         .map(|c| c.uncertainty_mm)
         .fold(0.0, f64::max);
     for contour in contours {
         if contour.cmds.last().is_some_and(|c| c.op == PathOp::Close) {
-            loops.push(contour.clone());
+            let filled = ContourSet::from_contours(
+                std::slice::from_ref(contour),
+                FillRule::EvenOdd,
+                resolution.strict(),
+            )?;
+            if filled.is_empty() {
+                return Ok(Courtyard::Malformed);
+            }
+            regions.push(filled);
         } else {
-            segments.extend(contour.segments());
-        }
-    }
-    let mut open_components = Vec::new();
-    while let Some(first) = segments.pop() {
-        let mut component = vec![first];
-        let mut index = 0;
-        while index < component.len() {
-            let endpoints = [component[index].start(), component[index].end()];
-            let mut candidate = 0;
-            while candidate < segments.len() {
-                if endpoints.contains(&segments[candidate].start())
-                    || endpoints.contains(&segments[candidate].end())
-                {
-                    component.push(segments.remove(candidate));
+            for segment in contour.segments() {
+                // A retraced spur must not count as a two-edge loop.
+                if segments.iter().any(|s| {
+                    *s == segment
+                        || (s.start() == segment.end()
+                            && s.to_path_cmd(false) == segment.to_path_cmd(true))
+                }) {
+                    conservative = true;
                 } else {
-                    candidate += 1;
+                    segments.push(segment);
                 }
             }
-            index += 1;
         }
-        let closed = component.iter().all(|segment| {
-            [segment.start(), segment.end()].iter().all(|point| {
-                component
-                    .iter()
-                    .map(|other| {
-                        usize::from(other.start() == *point) + usize::from(other.end() == *point)
-                    })
-                    .sum::<usize>()
-                    == 2
-            })
-        });
+    }
+    let mut covered = vec![false; segments.len()];
+    for cycle in courtyard_cycles(&segments) {
+        let mut cmds = vec![PathCmd::move_to(cycle[0].0)];
+        for &(start, edge) in &cycle {
+            let segment = segments[edge];
+            cmds.push(segment.to_path_cmd(segment.start() != start));
+        }
+        cmds.push(PathCmd::close());
+        let contour = ContourBuf::new(cmds).with_uncertainty(uncertainty);
+        let filled = ContourSet::from_contours(&[contour], FillRule::EvenOdd, resolution.strict())?;
+        if !filled.is_empty() {
+            regions.push(filled);
+            for (_, edge) in cycle {
+                conservative |= covered[edge];
+                covered[edge] = true;
+            }
+        }
+    }
+    let region = ContourSet::union_all(resolution, regions)?;
+    if region.is_empty() {
+        return Ok(Courtyard::Malformed);
+    }
+    // A bridge or degenerate remnant needs independent proof that its entire
+    // extent (including curve extrema and uncertainty) is strictly inside.
+    let guard = uncertainty + region.uncertainty_mm + resolution.accuracy.max_error_mm();
+    for (segment, closed) in segments.iter().zip(covered) {
         if closed {
-            loops.push(closed_component(component, uncertainty)?);
-        } else if let Some(envelope) = rectangular_enclosure(&component) {
-            loops.push(envelope.with_uncertainty(uncertainty));
-        } else {
-            open_components.push(component);
+            continue;
         }
-    }
-    if loops.is_empty() {
-        return Ok(None);
-    }
-    let region = ContourSet::from_filled_contours(&loops, resolution)?;
-    // An open component is harmless only when its entire conservative bounds
-    // fit strictly inside the enclosure. Segment bboxes include curve extrema
-    // (cubic control bounds are conservative); source and prepared-boundary
-    // uncertainty plus the requested preparation error expand the proof
-    // rectangle. This is not gap snapping: expansion can only reject evidence,
-    // makes boundary contact fail, and gives axial lines a nonzero area that
-    // survives the region representation.
-    for component in open_components {
-        let guard = uncertainty + region.uncertainty_mm + resolution.accuracy.max_error_mm();
-        let bbox = component
-            .iter()
-            .fold(BBox::empty(), |bbox, segment| bbox.union(segment.bbox()))
-            .expand(guard);
+        conservative = true;
+        let bbox = segment.bbox().expand(guard);
         if !bbox.is_valid()
             || bbox.width() <= 0.0
             || bbox.height() <= 0.0
@@ -552,70 +554,55 @@ fn courtyard_region(contours: &[ContourBuf], resolution: Resolution) -> Result<O
                 .difference(&region)?
                 .is_empty()
         {
-            return Ok(None);
+            return Ok(Courtyard::Malformed);
         }
     }
-    Ok(Some(region))
+    Ok(if conservative {
+        Courtyard::ConservativelyEnclosed(region)
+    } else {
+        Courtyard::Closed(region)
+    })
 }
 
-// Overlapping courtyards can share corners and duplicate edges. The bounds
-// are an enclosure only if all four complete sides were actually drawn.
-fn rectangular_enclosure(segments: &[Segment]) -> Option<ContourBuf> {
-    let bounds = segments
-        .iter()
-        .fold(BBox::empty(), |b, s| b.union(s.bbox()));
-    let BBox { min, max } = bounds;
-    if bounds.width() <= 0.0 || bounds.height() <= 0.0 {
-        return None;
-    }
-    let corners = [
-        min,
-        Point::new(max.x, min.y),
-        max,
-        Point::new(min.x, max.y),
-        min,
-    ];
-    // A quarter turn can move a corner by a few ulps. Locate its source
-    // vertex, then require exact endpoint matches, never bridging gaps.
-    let mut vertices = corners;
-    for vertex in &mut vertices {
-        *vertex = segments
-            .iter()
-            .flat_map(|s| [s.start(), s.end()])
-            .find(|p| p.distance_to(*vertex) <= pcb_ir::geom::tol::EPSILON_MM)?;
-    }
-    for edge in vertices.windows(2) {
-        if !segments.iter().any(|s| {
-            matches!(s, Segment::Line { start, end }
-            if [*start, *end] == edge || [*end, *start] == edge)
-        }) {
-            return None;
+// Each DFS back edge closes a fundamental cycle along the active path. Every
+// other loop is an XOR of these cycles, so unioning their even-odd fills
+// covers every loop without guessing a pairing at shared vertices.
+fn courtyard_cycles(segments: &[Segment]) -> Vec<Vec<(Point, usize)>> {
+    let mut cycles = Vec::new();
+    let mut used = vec![false; segments.len()];
+    let mut path = Vec::new();
+    for (root, segment) in segments.iter().enumerate() {
+        if used[root] {
+            continue;
+        }
+        let mut point = segment.start();
+        loop {
+            let next = segments
+                .iter()
+                .enumerate()
+                .find(|(i, s)| !used[*i] && (s.start() == point || s.end() == point));
+            if let Some((edge, s)) = next {
+                used[edge] = true;
+                path.push((point, edge));
+                let end = if s.start() == point {
+                    s.end()
+                } else {
+                    s.start()
+                };
+                if let Some(i) = path.iter().position(|&(p, _)| p == end) {
+                    cycles.push(path[i..].to_vec());
+                    path.pop();
+                } else {
+                    point = end;
+                }
+            } else if let Some((parent, _)) = path.pop() {
+                point = parent;
+            } else {
+                break;
+            }
         }
     }
-    pcb_ir::geom::shapes::closed_polygon(corners[..4].to_vec())
-}
-
-fn closed_component(mut segments: Vec<Segment>, uncertainty: f64) -> Result<ContourBuf> {
-    let first = segments.pop().context("empty closed courtyard component")?;
-    let start = first.start();
-    let mut end = first.end();
-    let mut cmds = vec![PathCmd::move_to(start), first.to_path_cmd(false)];
-    while end != start {
-        let index = segments
-            .iter()
-            .position(|segment| segment.start() == end || segment.end() == end)
-            .context("disconnected closed courtyard component")?;
-        let segment = segments.remove(index);
-        let reverse = segment.end() == end;
-        end = if reverse {
-            segment.start()
-        } else {
-            segment.end()
-        };
-        cmds.push(segment.to_path_cmd(reverse));
-    }
-    cmds.push(PathCmd::close());
-    Ok(ContourBuf::new(cmds).with_uncertainty(uncertainty))
+    cycles
 }
 
 #[cfg(test)]
@@ -783,6 +770,43 @@ mod tests {
         ContourBuf::new(vec![PathCmd::move_to(start), PathCmd::line_to(end)])
     }
 
+    fn classify(contours: &[ContourBuf]) -> Courtyard {
+        courtyard_region(contours, Resolution::default()).unwrap()
+    }
+
+    #[test]
+    fn rotated_triangles_share_a_diagonal_without_filling_the_concavity() {
+        let rotate = |x: f64, y: f64| Point::new(x - y, x + y);
+        let a = rotate(0.0, 0.0);
+        let b = rotate(4.0, 0.0);
+        let c = rotate(1.0, 1.0);
+        let d = rotate(0.0, 4.0);
+        let mut lines = vec![
+            open_line(a, c),
+            open_line(b, c),
+            open_line(a, b),
+            open_line(d, a),
+            open_line(c, d),
+        ];
+        for _ in 0..lines.len() {
+            lines.rotate_left(1);
+            let Courtyard::ConservativelyEnclosed(region) = classify(&lines) else {
+                panic!("expected both triangles")
+            };
+            assert!((region.area() - 8.0).abs() < 1e-9);
+        }
+        lines[4] = open_line(c, Point::new(d.x.next_up(), d.y));
+        assert!(matches!(classify(&lines), Courtyard::Malformed));
+    }
+
+    #[test]
+    fn even_a_retraced_exterior_spur_is_not_a_loop() {
+        let a = Point::ZERO;
+        let b = Point::new(-1.0, 0.0);
+        let lines = fragmented_rectangle_with(vec![open_line(a, b), open_line(b, a)]);
+        assert!(matches!(classify(&lines), Courtyard::Malformed));
+    }
+
     #[test]
     fn shared_courtyard_edges_still_require_a_complete_enclosure() {
         let mut contours = fragmented_rectangle_with(vec![
@@ -791,16 +815,12 @@ mod tests {
             open_line(Point::new(0.0, 2.0), Point::new(10.0, 2.0)),
             open_line(Point::new(10.0, 2.0), Point::new(10.0, 6.0)),
         ]);
-        let region = courtyard_region(&contours, Resolution::default())
-            .unwrap()
-            .unwrap();
+        let Courtyard::ConservativelyEnclosed(region) = classify(&contours) else {
+            panic!("expected shared enclosure")
+        };
         assert!((region.area() - 60.0).abs() < 1e-9);
         contours.remove(0);
-        assert!(
-            courtyard_region(&contours, Resolution::default())
-                .unwrap()
-                .is_none()
-        );
+        assert!(matches!(classify(&contours), Courtyard::Malformed));
     }
 
     #[test]
@@ -809,55 +829,42 @@ mod tests {
             open_line(Point::new(4.0, 2.0), Point::new(6.0, 2.0)),
             open_line(Point::new(5.0, 1.0), Point::new(5.0, 3.0)),
         ];
-        let expected = courtyard_region(
-            &fragmented_rectangle_with(Vec::new()),
-            Resolution::default(),
-        )
-        .unwrap()
-        .unwrap();
-        let accepted = courtyard_region(
-            &fragmented_rectangle_with(center_marks),
-            Resolution::default(),
-        )
-        .unwrap()
-        .unwrap();
+        let Courtyard::Closed(expected) = classify(&fragmented_rectangle_with(Vec::new())) else {
+            panic!("expected closed loop")
+        };
+        let Courtyard::ConservativelyEnclosed(accepted) =
+            classify(&fragmented_rectangle_with(center_marks))
+        else {
+            panic!("expected enclosed marks")
+        };
         assert!(accepted.difference(&expected).unwrap().is_empty());
         assert!(expected.difference(&accepted).unwrap().is_empty());
 
         for y in [6.0, 7.0] {
             let outside = open_line(Point::new(4.0, y), Point::new(6.0, y));
-            assert!(
-                courtyard_region(
-                    &fragmented_rectangle_with(vec![outside]),
-                    Resolution::default()
-                )
-                .unwrap()
-                .is_none()
-            );
+            assert!(matches!(
+                classify(&fragmented_rectangle_with(vec![outside])),
+                Courtyard::Malformed
+            ));
         }
     }
 
     #[test]
     fn open_only_and_curves_bulging_outside_are_rejected() {
-        assert!(
-            courtyard_region(
-                &[open_line(Point::new(1.0, 1.0), Point::new(2.0, 1.0))],
-                Resolution::default()
-            )
-            .unwrap()
-            .is_none()
-        );
+        assert!(matches!(
+            classify(&[open_line(Point::new(1.0, 1.0), Point::new(2.0, 1.0))]),
+            Courtyard::Malformed
+        ));
 
         // Both endpoints are inside, but the upper semicircle reaches y=7.
         let arc = ContourBuf::new(vec![
             PathCmd::move_to(Point::new(1.0, 3.0)),
             PathCmd::arc_to(Point::new(9.0, 3.0), Point::new(5.0, 3.0), false),
         ]);
-        assert!(
-            courtyard_region(&fragmented_rectangle_with(vec![arc]), Resolution::default())
-                .unwrap()
-                .is_none()
-        );
+        assert!(matches!(
+            classify(&fragmented_rectangle_with(vec![arc])),
+            Courtyard::Malformed
+        ));
     }
 
     #[test]
@@ -872,9 +879,9 @@ mod tests {
             PathCmd::move_to(Point::new(2.0, 0.0)),
             PathCmd::line_to(Point::new(-2.0, 0.0)),
         ]);
-        let region = courtyard_region(&[arc, line], Resolution::default())
-            .unwrap()
-            .unwrap();
+        let Courtyard::Closed(region) = classify(&[line, arc]) else {
+            panic!("expected closed semicircle")
+        };
         assert!(
             region
                 .prepare_query()
