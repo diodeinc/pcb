@@ -921,6 +921,7 @@ fn materialize_hierarchy(
             size: Some(size),
             name: Some(name_field),
             file: file_field,
+            path: None,
             pins,
             unsupported: generated_sheet_style(),
             instances: Vec::new(),
@@ -4335,6 +4336,7 @@ mod tests {
             size: Some(Point::new(200.0, 180.0)),
             name: None,
             file: SymbolField::new("Sheetfile", "child.kicad_sch", Point::default()),
+            path: None,
             pins: Vec::new(),
             unsupported: Vec::new(),
         })));

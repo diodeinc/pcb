@@ -11,6 +11,7 @@ ConnectivityGraph {
                     unit: 1,
                 },
             ),
+            relative_slot: None,
             origin: KiCad(
                 SymbolLocation {
                     page_id: "67ba23f6-8b58-5596-9d28-7774b90e1e12",
@@ -25,6 +26,7 @@ ConnectivityGraph {
                     unit: 1,
                 },
             ),
+            relative_slot: None,
             origin: KiCad(
                 SymbolLocation {
                     page_id: "67ba23f6-8b58-5596-9d28-7774b90e1e12",

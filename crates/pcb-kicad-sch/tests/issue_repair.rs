@@ -1683,6 +1683,7 @@ fn nets_split_into_a_user_created_subsheet_are_repairable() {
         size: Some(Point::new(25.4, 25.4)),
         name: Some(SymbolField::new("Sheetname", "sub", Point::new(0.0, 0.0))),
         file: SymbolField::new("Sheetfile", "Sub.kicad_sch", Point::new(0.0, 0.0)),
+        path: None,
         pins: ["INPUT", "OUTPUT"]
             .into_iter()
             .map(|name| SheetPin {

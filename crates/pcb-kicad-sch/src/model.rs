@@ -212,6 +212,11 @@ pub struct Sheet {
     pub size: Option<Point>,
     pub name: Option<SymbolField>,
     pub file: SymbolField,
+    /// The Zener module path this sheet instance places, relative to the
+    /// module of the page instance that contains the sheet. Managed paths and
+    /// local net names on the child page are relative to it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<SymbolField>,
     pub pins: Vec<SheetPin>,
     /// Direct child expressions not represented by the semantic fields above.
     pub unsupported: Vec<Sexpr>,
@@ -232,6 +237,14 @@ pub struct SheetInstance {
 impl Sheet {
     pub fn file_name(&self) -> &str {
         &self.file.value
+    }
+
+    /// The non-empty module path this sheet adds to its child's prefix.
+    pub fn module_path(&self) -> Option<&str> {
+        self.path
+            .as_ref()
+            .map(|field| field.value.as_str())
+            .filter(|path| !path.is_empty())
     }
 
     pub fn bounds(&self) -> Option<(Point, Point)> {
