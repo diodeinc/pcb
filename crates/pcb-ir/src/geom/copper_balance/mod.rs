@@ -476,10 +476,11 @@ fn uniform_copper_balance(
     if !lattice.is_empty() {
         best.consider(project_perforated_geometry(
             lattice,
+            voidable,
             profile,
             usable_area_mm2,
             desired_added_area_mm2,
-        ));
+        )?);
     }
 
     let (full_voids, edge_voids) = match best.mode {
@@ -1152,10 +1153,11 @@ impl ProjectedArea {
 
 fn project_perforated_geometry(
     lattice: &LatticeCandidates,
+    voidable: &ContourSet,
     profile: DenseCopperBalanceProfile,
     usable_area_mm2: f64,
     desired_added_area_mm2: f64,
-) -> ProjectedArea {
+) -> Result<ProjectedArea, AccuracyError> {
     // Each edge site has an activation radius aᵢ. At nominal radius r its
     // clipped hex uses max(r, aᵢ) rounded up to a void-area level, so total
     // void area is monotone in r: interior area linear in r², plus an edge
@@ -1164,31 +1166,44 @@ fn project_perforated_geometry(
     let target_void_area_mm2 = usable_area_mm2 - desired_added_area_mm2;
     let full_area_per_radius_squared =
         lattice.full_sites.len() as f64 * ROUNDED_HEXAGON_AREA_FACTOR;
-    let candidate = |radius: f64| {
-        ProjectedArea::new(
-            DenseCopperBalanceMode::Perforated {
-                void_radius_mm: radius,
-            },
-            (usable_area_mm2 - lattice.void_area(radius, profile)).max(0.0),
-            desired_added_area_mm2,
-        )
-    };
-    let mut best = candidate(profile.min_void_radius_mm);
-    for (level, &edge_area_mm2) in lattice.edge_area_by_level_mm2[..profile.void_area_levels]
-        .iter()
-        .enumerate()
-        .skip(1)
-    {
+    let mut best = None;
+    let (mut low, mut high) = (0, profile.void_area_levels);
+    while low < high {
+        // No interior sites means consecutive levels can have identical
+        // area. Visit those in order to keep the first radius on a tie.
+        let level = if lattice.full_sites.is_empty() {
+            low
+        } else {
+            low + (high - low) / 2
+        };
+        let edge_area_mm2 = lattice.edge_area(voidable, level, profile)?;
         // A level starts just past the one below, where rounding up first
         // lands on it. A lattice of edge sites alone leaves the quotient
         // infinite or undefined, which lands on whichever end is nearer.
         let squared_radius = ((target_void_area_mm2 - edge_area_mm2)
             / full_area_per_radius_squared)
-            .max(profile.void_area_level(level - 1) + 2.0 * NUMERIC_EPSILON)
+            .max(profile.void_area_level(level.saturating_sub(1)) + 2.0 * NUMERIC_EPSILON)
             .min(profile.void_area_level(level));
-        best.consider(candidate(squared_radius.sqrt()));
+        let projected = ProjectedArea::new(
+            DenseCopperBalanceMode::Perforated {
+                void_radius_mm: squared_radius.sqrt(),
+            },
+            (usable_area_mm2 - full_area_per_radius_squared * squared_radius - edge_area_mm2)
+                .max(0.),
+            desired_added_area_mm2,
+        );
+        best.get_or_insert(projected).consider(projected);
+        // Higher levels leave less copper. At a step the search visits both
+        // sides of the jump, so `consider` still resolves equal errors.
+        if projected.error_mm2 <= NUMERIC_EPSILON {
+            break;
+        } else if projected.area_mm2 > desired_added_area_mm2 {
+            low = level + 1;
+        } else {
+            high = level;
+        }
     }
-    best
+    Ok(best.expect("validated profile has at least two levels"))
 }
 
 impl From<AccuracyError> for DenseCopperBalanceError {
@@ -1411,8 +1426,11 @@ mod tests {
         let panel = rect(0.0, 0.0, 24.0, 16.0);
         let voidable = panel.disk_erode(V1.boundary_web_mm).unwrap();
         let lattice = LatticeCandidates::build_lattice(&voidable, Point::ZERO, V1).unwrap();
+        let full = lattice.full_sites.len() as f64
+            * ROUNDED_HEXAGON_AREA_FACTOR
+            * V1.min_void_radius_mm.powi(2);
         let minimum_radius_target =
-            (panel.area() - lattice.void_area(V1.min_void_radius_mm, V1)) / panel.area();
+            (panel.area() - full - lattice.edge_area(&voidable, 0, V1).unwrap()) / panel.area();
         for target_density in [minimum_radius_target, 0.5] {
             let result = solve_one(
                 V1,
@@ -1724,19 +1742,32 @@ mod tests {
         let lattice = LatticeCandidates::build_lattice(&voidable, Point::ZERO, V1).unwrap();
         let usable_area_mm2 = safe_region.area();
         // Edge voids dominate a region this small, so the steps are large.
-        let steps = lattice.edge_area_by_level_mm2.windows(2);
+        let areas: Vec<_> = (0..V1.void_area_levels)
+            .map(|level| lattice.edge_area(&voidable, level, V1).unwrap())
+            .collect();
+        let steps = areas.windows(2);
         assert!(steps.clone().all(|pair| pair[1] >= pair[0]));
         assert!(steps.map(|pair| pair[1] - pair[0]).fold(0.0, f64::max) > 0.1);
 
         let (lower, upper) = V1.void_area_bounds();
         for request in 0..=40 {
             let desired_added_area_mm2 = usable_area_mm2 * request as f64 / 40.0;
-            let projected =
-                project_perforated_geometry(&lattice, V1, usable_area_mm2, desired_added_area_mm2);
+            let projected = project_perforated_geometry(
+                &lattice,
+                &voidable,
+                V1,
+                usable_area_mm2,
+                desired_added_area_mm2,
+            )
+            .unwrap();
             let scanned = (0..=20_000)
                 .map(|index| (lower + (upper - lower) * index as f64 / 20_000.0).sqrt())
                 .map(|radius| {
-                    (usable_area_mm2 - lattice.void_area(radius, V1) - desired_added_area_mm2).abs()
+                    let full = lattice.full_sites.len() as f64
+                        * ROUNDED_HEXAGON_AREA_FACTOR
+                        * radius.powi(2);
+                    let edge = areas[V1.void_area_level_up(radius)];
+                    (usable_area_mm2 - full - edge - desired_added_area_mm2).abs()
                 })
                 .fold(f64::MAX, f64::min);
             assert!(
