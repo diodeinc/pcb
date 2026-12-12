@@ -431,15 +431,15 @@ fn attrlist(attrs: &[(String, String)]) -> String {
     out
 }
 
-fn tools_text(tools: &[(Drill, DrillType2, String)]) -> String {
+fn tools_text(tools: &[features::Tool]) -> String {
     let mut out = "UNITS=MM\nTHICKNESS=0\nUSER_PARAMS=\n".to_string();
-    for (num, (drill, type2, size)) in tools.iter().enumerate() {
-        let kind = match drill {
+    for (num, tool) in tools.iter().enumerate() {
+        let kind = match tool.drill {
             Drill::Plated => "PLATED",
             Drill::NonPlated => "NON_PLATED",
             Drill::Via => "VIA",
         };
-        let kind2 = match type2 {
+        let kind2 = match tool.type2 {
             DrillType2::Standard => "STANDARD",
             DrillType2::PressFit => "PRESS_FIT",
             DrillType2::Laser => "LASER",
@@ -449,8 +449,11 @@ fn tools_text(tools: &[(Drill, DrillType2, String)]) -> String {
         // only finished sizes, so the drill bit is left to the fabricator.
         let _ = write!(
             out,
-            "TOOLS {{\nNUM={}\nTYPE={kind}\nTYPE2={kind2}\nMIN_TOL=0\nMAX_TOL=0\nBIT=\nFINISH_SIZE={size}\n}}\n",
-            num + 1
+            "TOOLS {{\nNUM={}\nTYPE={kind}\nTYPE2={kind2}\nMIN_TOL={}\nMAX_TOL={}\nBIT=\nFINISH_SIZE={}\n}}\n",
+            num + 1,
+            tool.min_tol,
+            tool.max_tol,
+            tool.size,
         );
     }
     out

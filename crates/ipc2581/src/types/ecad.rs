@@ -701,6 +701,9 @@ pub struct Hole {
     pub shape: HoleShape,
     pub diameter: f64,
     pub plating_status: PlatingStatus,
+    /// Allowed deviation of the finished size, in mm.
+    pub plus_tol: f64,
+    pub minus_tol: f64,
     pub xform: Option<super::Xform>,
     pub spec_refs: Vec<Symbol>,
     pub x: f64,
@@ -733,6 +736,9 @@ pub struct Slot {
     pub name: Option<Symbol>,
     pub shape: SlotShape,
     pub plating_status: PlatingStatus,
+    /// Allowed deviation of the finished width, in mm.
+    pub plus_tol: f64,
+    pub minus_tol: f64,
     pub z_axis_dim: bool,
     pub xform: Option<super::Xform>,
     pub x: f64,

@@ -1197,6 +1197,7 @@ pub(super) fn extract_hole(
     apply_ipc_placement(&mut feature, placement);
     feature.padstack_ref = padstack_ref;
     feature.intent.plating = plating_kind(hole.plating_status);
+    feature.tolerance = [hole.minus_tol as f32, hole.plus_tol as f32];
     feature
 }
 
@@ -1248,6 +1249,7 @@ pub(super) fn extract_slot(
     }
     feature.padstack_ref = padstack_ref;
     feature.intent.plating = plating_kind(slot.plating_status);
+    feature.tolerance = [slot.minus_tol as f32, slot.plus_tol as f32];
     Ok(feature)
 }
 

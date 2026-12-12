@@ -454,6 +454,8 @@ impl PressFitPins {
 /// What a hole's `SpecRef`s and plating say of how it is drilled.
 #[derive(Debug, Clone, Default)]
 pub(super) struct HoleSpecs {
+    /// Minus and plus tolerance of the finished size, in mm.
+    pub tolerance: (f64, f64),
     pub laser: bool,
     /// Plated `VIA_CAPPED`: capped when also filled.
     pub capped: bool,
@@ -588,6 +590,7 @@ fn nc_with_specs_for_step(
                     .chain(f.spec_refs.slice(&doc.spec_refs));
                 HoleSpecs {
                     capped: f.intent.plating == PlatingKind::ViaCapped,
+                    tolerance: f.tolerance.map(f64::from).into(),
                     ..HoleSpecs::of(imported, copper, refs)
                 }
             });
@@ -714,8 +717,7 @@ fn drill_rows_across_steps(
                                 start,
                                 end,
                                 diameter,
-                                drill,
-                                type2,
+                                (drill, type2, (0.0, 0.0)),
                                 &[],
                             );
                         }
@@ -741,8 +743,7 @@ fn drill_rows_across_steps(
                         start,
                         end,
                         diameter,
-                        Drill::NonPlated,
-                        DrillType2::Standard,
+                        (Drill::NonPlated, DrillType2::Standard, (0.0, 0.0)),
                         &[Attr::number(".backdrill_max_stub_drill", stub)],
                     );
                 }
@@ -774,9 +775,13 @@ fn drill_rows_across_steps(
             });
 
             let lowered = &mut per_step[step_idx];
-            let index = lowered
-                .features
-                .hole(start, end, diameter, drill, type2, &attrs);
+            let index = lowered.features.hole(
+                start,
+                end,
+                diameter,
+                (drill, type2, specs.tolerance),
+                &attrs,
+            );
             if let Some(net) = object.net {
                 lowered
                     .nets

@@ -1397,6 +1397,11 @@ mod tests {
 
         let read = |p: &str| std::fs::read_to_string(dir.path().join(p)).unwrap();
         assert!(read("steps/unit_board/stephdr").contains("X_DATUM=5\nY_DATUM=3\n"));
+        // The slot's ±0.05 mm reaches its tool in microns.
+        assert!(
+            read("steps/unit_board/layers/drill_pth/tools")
+                .contains("MIN_TOL=50\nMAX_TOL=50\nBIT=\nFINISH_SIZE=600\n")
+        );
         let sub_hdr = read("steps/sub_array/stephdr");
         assert!(sub_hdr.contains("X_DATUM=2\nY_DATUM=4\n"));
         assert!(sub_hdr.contains("NX=2\nNY=2\nANGLE=330\nFLIP=NO\nMIRROR=NO\n"));
@@ -1573,5 +1578,16 @@ mod tests {
         );
         let inner = export(&lone, "steps/unit_board/layers/in1.cu/features");
         assert!(!inner.contains("\nS "), "{inner}");
+        // One mask layer on side ALL covers both faces.
+        let all_mask = xml.replacen(
+            r#"<Layer name="F.Cu""#,
+            r#"<Layer name="Mask" layerFunction="SOLDERMASK" side="ALL" polarity="POSITIVE"/><Layer name="F.Cu""#,
+            1,
+        );
+        let meta = export(&all_mask, "misc/metadata.xml");
+        assert!(
+            meta.contains(r#"name="soldermask_sides" display="Soldermask Sides" value="Both""#),
+            "{meta}"
+        );
     }
 }
