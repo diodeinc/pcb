@@ -180,6 +180,10 @@ fn ring(island: &Polygon, mm: f64) -> Ring {
     }
 }
 
+// A rounded arc radius can shrink its bounds. Keep the sweep at least as
+// permissive as the contact test that decides whether the polygons meet.
+const EPS: f64 = 1e-10;
+
 /// Direct containers alternate island/hole in file order. In particular, a
 /// second island inside the first is legal only inside an intervening hole.
 pub(crate) fn check_nesting(polygons: &[Polygon], mm: f64) -> Result<(), (usize, Option<usize>)> {
@@ -200,10 +204,10 @@ pub(crate) fn check_nesting(polygons: &[Polygon], mm: f64) -> Result<(), (usize,
         let a = &rings[i];
         for &j in &order[pos + 1..] {
             let b = &rings[j];
-            if b.min.x > a.max.x {
+            if b.min.x > a.max.x + EPS {
                 break;
             }
-            if b.min.y > a.max.y || a.min.y > b.max.y {
+            if b.min.y > a.max.y + EPS || a.min.y > b.max.y + EPS {
                 continue;
             }
             let (outer, inner) = if areas[i] >= areas[j] { (i, j) } else { (j, i) };
@@ -246,14 +250,13 @@ fn curved_contact(a: &Polygon, b: &Polygon) -> bool {
             (_, Edge::Arc { to, center, cw }) => arc_contact(Arc::new(q, to, center, cw), p, e),
             (Edge::Line { to: s }, Edge::Line { to: t }) => {
                 BBox::spanning(p, s).intersects(BBox::spanning(q, t))
-                    && intersection(p, s, q, t, 1e-10, true).is_some()
+                    && intersection(p, s, q, t, EPS, true).is_some()
             }
         })
     })
 }
 
 fn arc_contact(arc: Arc, p: P, edge: Edge) -> bool {
-    const EPS: f64 = 1e-10;
     let on_arc = |a: Arc, end: P| {
         end.distance_to(a.start) <= EPS
             || Arc { end, ..a }.sweep_radians() <= a.sweep_radians() + EPS
@@ -300,7 +303,7 @@ fn arc_contact(arc: Arc, p: P, edge: Edge) -> bool {
 
 // Even with all vertices inside, an edge can cross a concave outline.
 fn boundaries_conflict(a: &Ring, b: &Ring, same_kind: bool, mm: f64) -> bool {
-    let tolerance = if same_kind { 1e-10 } else { 0.002 / mm };
+    let tolerance = if same_kind { EPS } else { 0.002 / mm };
     let band = |y: f64| (((y - a.min.y) / a.band) as usize).min(a.bands.len() - 1);
     b.edges.iter().any(|&(p, q)| {
         a.bands[band(p.y.min(q.y))..=band(p.y.max(q.y))]

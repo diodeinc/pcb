@@ -848,6 +848,17 @@ fn island_contacts_between_arc_samples() {
     };
     assert!(circles("2.0001").is_empty());
     assert_eq!(circles("2"), [(Severity::Error, "surface-overlap")]);
+    // The radius rounds just below 2.45 in floating point.
+    let circle = "OB 1.47 1.96 I\nOC 1.47 1.96 0 0 Y\nOE\n";
+    for rect in [
+        "OB 2.45 -0.5 I\nOS 2.45 0.5\nOS 3 0.5\nOS 3 -0.5\nOS 2.45 -0.5\nOE\n",
+        "OB -0.5 2.45 I\nOS -0.5 3\nOS 0.5 3\nOS 0.5 2.45\nOS -0.5 2.45\nOE\n",
+    ] {
+        assert_eq!(
+            surface_codes(&format!("{circle}{rect}")),
+            [(Severity::Error, "surface-overlap")]
+        );
+    }
     let semicircle = |x| {
         surface_codes(&format!(
             "OB 0 1 I\nOC 0 -1 0 0 Y\nOS 0 1\nOE\n\
