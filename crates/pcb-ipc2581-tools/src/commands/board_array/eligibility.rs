@@ -50,6 +50,8 @@ pub(super) struct Evidence {
     pub id: String,
     /// What the obstacle is, in words; several pieces of evidence can share it.
     pub label: String,
+    /// The side it is on, or none for what runs through the board.
+    pub side: pcb_ir::dialects::Side,
     pub region: ContourSet,
 }
 
@@ -198,7 +200,7 @@ impl Prepared {
     }
 }
 
-fn courtyard_evidence(
+pub(super) fn courtyard_evidence(
     imported: &Design,
     resolution: Resolution,
 ) -> Result<(Vec<Evidence>, Vec<String>)> {
@@ -269,8 +271,10 @@ fn courtyard_evidence(
                 );
             };
             covered.push(group.component);
+            let side = pcb_ir::dialects::ipc::side_for_layer(layer.side);
             let layer = imported.resolve(layer.name);
             evidence.push(Evidence {
+                side,
                 label: match group.component {
                     Some(c) => format!("{}'s courtyard on {layer}", imported.resolve(c)),
                     None => format!("an unassociated courtyard on {layer}"),
@@ -354,6 +358,7 @@ fn edge_plating_evidence(
             }
             evidence.push(Evidence {
                 label: "edge plating".into(),
+                side: pcb_ir::dialects::Side::None,
                 region: region.disk_dilate(STAMP_HOLE_CLEARANCE_MM)?,
                 id: format!(
                     "plating:{}:feature-{}:placement-{:?}",

@@ -63,6 +63,9 @@ const KICAD_VCUT_LABEL_GLYPHS: [&str; 5] = [
     "JZLFXF RR[RF",
 ];
 const TOOLING_HOLE_LAYER_BASE_NAME: &str = "Board_Array_Drill";
+/// The documentation layers each side's marking areas are declared on.
+const MARKING_LAYER_TOP_BASE_NAME: &str = "Board_Array_Marking_Top";
+const MARKING_LAYER_BOTTOM_BASE_NAME: &str = "Board_Array_Marking_Bottom";
 const FIDUCIAL_COPPER_DIAMETER_MM: f64 = 1.0;
 const FIDUCIAL_MASK_OPENING_DIAMETER_MM: f64 = 2.0;
 const TOOLING_HOLE_DIAMETER_MM: f64 = 2.0;
@@ -228,6 +231,33 @@ impl BoardArrayGeneratedGeometry {
             },
         ));
         &mut self.layer_features.last_mut().expect("just pushed").1
+    }
+
+    /// The documentation layer one side's marking areas are declared on, made
+    /// on first use. Nothing is fabricated from it: it holds only the areas,
+    /// so that tooling that marks serials finds them by attribute.
+    fn marking_layer(&mut self, used_layer_names: &mut HashSet<String>, side: Side) -> String {
+        let marking = |layer: &&GeneratedLayer| {
+            layer.layer_function == LayerFunction::Document && layer.side == side
+        };
+        if let Some(layer) = self.layers.iter().find(marking) {
+            return layer.name.clone();
+        }
+        let name = reserve_unique_name(
+            used_layer_names,
+            if side == Side::Bottom {
+                MARKING_LAYER_BOTTOM_BASE_NAME
+            } else {
+                MARKING_LAYER_TOP_BASE_NAME
+            },
+        );
+        self.layers.push(GeneratedLayer {
+            name: name.clone(),
+            layer_function: LayerFunction::Document,
+            side,
+            span: None,
+        });
+        name
     }
 }
 
@@ -720,6 +750,14 @@ fn build_board_array_spec(
         &grid,
     )?;
     add_board_cell_fiducials(&mut generated_geometry, ipc, ecad, &grid, board_margin)?;
+    board_serial::add_board_serial_area(
+        &mut generated_geometry,
+        &mut used_layer_names,
+        ipc,
+        Point::new(board_offset_x, board_offset_y),
+        resolution,
+    )
+    .context("cannot place the board serial area")?;
     let board_outline_layer_names = board_outline_layer_names(ipc, ecad);
     let content_step_refs = content_step_refs(ipc, &array_name, &board_cell_name, &board_name);
     let content_layer_refs =
@@ -997,6 +1035,7 @@ fn reserve_unique_name(used_names: &mut HashSet<String>, base: &str) -> String {
 }
 
 pub mod balance;
+mod board_serial;
 mod rail_art;
 mod tooling;
 mod vcut;

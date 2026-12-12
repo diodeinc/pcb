@@ -1,0 +1,290 @@
+//! Where each board's own serial is marked after fabrication: one square on
+//! one side, sized for a QR code and declared on the board cell, so the
+//! board Step stays as its designer released it.
+//!
+//! The mark is an inverse QR code: its dark modules are printed light and its
+//! light ones are the bare solder mask. The square is the symbol alone, and
+//! the mask around it is the symbol's quiet zone, so that is kept bare too.
+//! A design's QR part is the place when it leaves the board bare there and
+//! around it, which a part filled with legend ink does not. Otherwise it is
+//! the clearest free square on the top, else on the bottom, else nowhere.
+
+use pcb_ir::dialects::Side as Face;
+use pcb_ir::dialects::ipc::{ArtworkScope, LayerId, side_for_layer};
+
+use super::*;
+use crate::generated::SerialMarking;
+
+/// A version 1 QR code, which holds a serial's link.
+const SYMBOL: &str = "qr_21x21";
+/// The symbol's modules a side.
+const SYMBOL_MODULES: f64 = 21.0;
+/// The modules of quiet zone a QR code keeps around it.
+const QUIET_MODULES: f64 = 4.0;
+/// The smallest module a QR part is used with: a part turned too far holds
+/// a smaller symbol than a free square would.
+const MIN_MODULE_MM: f64 = 0.2;
+/// The side of an area placed here; a design's QR part may be larger.
+const DEFAULT_SIDE_MM: f64 = 5.0;
+/// Room between the area and the board's edge, where tabs break off.
+const EDGE_CLEARANCE_MM: f64 = 1.0;
+// Past the board's edge is no bare mask: the quiet zone stays on the board.
+const _: () = assert!(EDGE_CLEARANCE_MM >= quiet_mm(DEFAULT_SIDE_MM));
+/// Room past which a place is no better for having more.
+const AMPLE_ROOM_MM: f64 = 1.0;
+/// How far apart the places tried are.
+const LATTICE_MM: f64 = 0.25;
+
+/// A square on one side, in the board's frame.
+struct Area {
+    face: Face,
+    bounds: BBox,
+}
+
+/// Declare the area each board's serial is marked in, when the board has
+/// room for one. `board_to_cell` moves the board's frame into its cell's.
+pub(super) fn add_board_serial_area(
+    geometry: &mut BoardArrayGeneratedGeometry,
+    used_layer_names: &mut HashSet<String>,
+    ipc: &Ipc2581,
+    board_to_cell: Point,
+    resolution: Resolution,
+) -> Result<()> {
+    let design = import_design(ipc, resolution)?;
+    let Some(area) = find(&design, resolution)? else {
+        return Ok(());
+    };
+    let side = if area.face == Face::Bottom {
+        Side::Bottom
+    } else {
+        Side::Top
+    };
+    let layer = geometry.marking_layer(used_layer_names, side);
+    let bounds = BBox::new(
+        area.bounds.min + board_to_cell,
+        area.bounds.max + board_to_cell,
+    );
+    let features =
+        crate::copper_balance::ipc_region_features(&ContourSet::rectangle(bounds, resolution))?;
+    geometry
+        .add_layer_feature(GeneratedFeatureScope::BoardCell, &layer, features)
+        .serial_marking = Some(SerialMarking::BoardQr {
+        symbol: SYMBOL,
+        module_mm: module_mm(bounds.width()),
+    });
+    Ok(())
+}
+
+/// The widest module, to a micrometer, the symbol fits a square of this
+/// side with.
+fn module_mm(side_mm: f64) -> f64 {
+    ((side_mm + EPSILON) / SYMBOL_MODULES * 1000.0).floor() / 1000.0
+}
+
+/// The quiet zone around a symbol of this side: bare mask this far out.
+const fn quiet_mm(side_mm: f64) -> f64 {
+    QUIET_MODULES * side_mm / SYMBOL_MODULES
+}
+
+fn find(design: &Design, resolution: Resolution) -> Result<Option<Area>> {
+    if let Some(area) = part_area(design, resolution)? {
+        return Ok(Some(area));
+    }
+    let substrate = eligibility::board_substrate(design, resolution)?;
+    // Courtyards say where the parts sit; without usable ones no square is
+    // known to be free.
+    let Ok((courtyards, _)) = eligibility::courtyard_evidence(design, resolution) else {
+        return Ok(None);
+    };
+    for face in [Face::Top, Face::Bottom] {
+        let mut taken = side_image(design, face, resolution, |function| {
+            matches!(
+                function,
+                LayerFunction::Silkscreen
+                    | LayerFunction::Legend
+                    | LayerFunction::Soldermask
+                    | LayerFunction::Drill
+            )
+        })?;
+        for courtyard in courtyards.iter().filter(|courtyard| courtyard.side == face) {
+            taken.union_assign(&courtyard.region)?;
+        }
+        if let Some(bounds) = clearest_square(&substrate, &taken) {
+            return Ok(Some(Area { face, bounds }));
+        }
+    }
+    Ok(None)
+}
+
+/// What the board's layers of these functions draw on one side, with what
+/// those through the board draw on both.
+fn side_image(
+    design: &Design,
+    face: Face,
+    resolution: Resolution,
+    functions: impl Fn(LayerFunction) -> bool,
+) -> Result<ContourSet> {
+    let mut image = ContourSet::empty(resolution);
+    for (index, layer) in design.layer_definitions.iter().enumerate() {
+        let side = side_for_layer(layer.side);
+        let through = layer.layer_function == LayerFunction::Drill;
+        if functions(layer.layer_function) && (through || side == face) {
+            image.union_assign(&design.composed_layer_image(
+                LayerId(index as u32),
+                ArtworkScope::Board,
+                resolution,
+            )?)?;
+        }
+    }
+    Ok(image)
+}
+
+/// The first QR part of the design that leaves the board bare for a mark,
+/// with no legend ink in it or in the quiet zone around it: the square of its
+/// size, or the largest upright one inside it when the part is turned.
+fn part_area(design: &Design, resolution: Resolution) -> Result<Option<Area>> {
+    // Each side's legend ink, drawn when a part first asks.
+    let mut legends: [Option<ContourSet>; 2] = [None, None];
+    for occurrence in design.component_occurrences(ArtworkScope::Board)? {
+        let Some(component) = design.component_definition(occurrence.id.component) else {
+            continue;
+        };
+        let Some(part_side_mm) = (component.source.package_ref)
+            .and_then(|package| qr_part_side_mm(design.resolve(package)))
+        else {
+            continue;
+        };
+        let Some(face) = (design.layer_definitions.iter())
+            .find(|layer| layer.name == component.source.layer_ref)
+            .map(|layer| side_for_layer(layer.side))
+            .filter(|face| matches!(face, Face::Top | Face::Bottom))
+        else {
+            continue;
+        };
+        let Some(to_board) = occurrence.board_from_component else {
+            continue;
+        };
+        let center = to_board.transform_point(Point::ZERO);
+        let along = to_board.transform_point(Point::new(1.0, 0.0)) - center;
+        let half = part_side_mm / (along.x.abs() + along.y.abs()) / 2.0;
+        if module_mm(2.0 * half) + EPSILON < MIN_MODULE_MM {
+            continue;
+        }
+        let square = |half: f64| {
+            let half = Point::new(half, half);
+            ContourSet::rectangle(BBox::new(center - half, center + half), resolution)
+        };
+        let legend = match &mut legends[usize::from(face == Face::Bottom)] {
+            Some(legend) => legend,
+            legend => legend.insert(side_image(design, face, resolution, |function| {
+                matches!(function, LayerFunction::Silkscreen | LayerFunction::Legend)
+            })?),
+        };
+        if legend
+            .intersection(&square(half + quiet_mm(2.0 * half)))?
+            .is_empty()
+        {
+            return Ok(Some(Area {
+                face,
+                bounds: square(half).bbox(),
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// The side of a stdlib `QR` part, from its footprint's name, as `QR_5mm`.
+fn qr_part_side_mm(package: &str) -> Option<f64> {
+    let (side, _) = package.strip_prefix("QR_")?.split_once("mm")?;
+    side.parse()
+        .ok()
+        .filter(|side: &f64| side.is_finite() && *side > 0.0)
+}
+
+/// The square of the default side inside `substrate` with the most room
+/// around its quiet zone clear of `taken`, and around it clear of the board's
+/// edge, up to ample room; among equals, the one nearest the board's middle.
+///
+/// Squares are tried on a lattice. Every point of a square is within half a
+/// lattice diagonal of a lattice point in it, so a square whose lattice
+/// points all have that much room to spare is clear throughout.
+fn clearest_square(substrate: &ContourSet, taken: &ContourSet) -> Option<BBox> {
+    let bounds = substrate.bbox();
+    let span = (DEFAULT_SIDE_MM / LATTICE_MM).round() as usize;
+    let count = |length_mm: f64| ((length_mm + EPSILON) / LATTICE_MM).floor() as usize + 1;
+    if substrate.is_empty() {
+        return None;
+    }
+    let (columns, rows) = (count(bounds.width()), count(bounds.height()));
+    if columns <= span || rows <= span {
+        return None;
+    }
+    let board = substrate.prepare_query();
+    let taken = (!taken.is_empty()).then(|| taken.prepare_query());
+    let reach = LATTICE_MM * std::f64::consts::FRAC_1_SQRT_2;
+    let at = |column: usize, row: usize| {
+        Point::new(
+            bounds.min.x + column as f64 * LATTICE_MM,
+            bounds.min.y + row as f64 * LATTICE_MM,
+        )
+    };
+
+    // The room each lattice point has beyond what a square through it needs.
+    let mut room = vec![f64::NEG_INFINITY; columns * rows];
+    for row in 0..rows {
+        for column in 0..columns {
+            let point = at(column, row);
+            let Some(depth) = board.signed_distance(point).map(|edge| -edge.mm) else {
+                continue;
+            };
+            let inside = depth - EDGE_CLEARANCE_MM - reach;
+            if inside < 0.0 {
+                continue;
+            }
+            let clear = (taken.as_ref())
+                .and_then(|taken| taken.signed_distance(point))
+                .map_or(f64::INFINITY, |taken| {
+                    taken.mm - quiet_mm(DEFAULT_SIDE_MM) - reach
+                });
+            room[row * columns + column] = inside.min(clear);
+        }
+    }
+    // The least room over each square's lattice points: along its rows,
+    // then across them.
+    let least = |values: &[f64]| values.iter().copied().fold(f64::INFINITY, f64::min);
+    let wide = columns - span;
+    let along: Vec<f64> = (0..rows)
+        .flat_map(|row| {
+            let room = &room[row * columns..(row + 1) * columns];
+            (0..wide).map(move |column| least(&room[column..=column + span]))
+        })
+        .collect();
+
+    let middle = bounds.center();
+    let mut best: Option<(f64, f64, Point)> = None;
+    for row in 0..rows - span {
+        for column in 0..wide {
+            let room = (row..=row + span)
+                .map(|row| along[row * wide + column])
+                .fold(f64::INFINITY, f64::min);
+            if room < 0.0 {
+                continue;
+            }
+            let room = room.min(AMPLE_ROOM_MM);
+            let corner = at(column, row);
+            let off = (corner.x + DEFAULT_SIDE_MM / 2.0 - middle.x)
+                .hypot(corner.y + DEFAULT_SIDE_MM / 2.0 - middle.y);
+            if best.is_none_or(|(most, nearest, _)| {
+                room > most || (room == most && off < nearest - EPSILON)
+            }) {
+                best = Some((room, off, corner));
+            }
+        }
+    }
+    best.map(|(_, _, corner)| {
+        BBox::new(
+            corner,
+            corner + Point::new(DEFAULT_SIDE_MM, DEFAULT_SIDE_MM),
+        )
+    })
+}
