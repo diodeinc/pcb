@@ -3170,6 +3170,20 @@ fn boards_get_a_serial_area_on_the_clearest_free_square_of_a_side() {
     assert_eq!(layer, top);
     assert_bounds_close(bounds, (10.5, 0.5, 15.5, 5.5));
 
+    // A stackup that lists no layers cannot tell what covers the via, so it
+    // is in the way; the array is still made.
+    let unlisted = serial_board_fixture(&via).replace(
+        r#"  <Step name="board""#,
+        r#"<Stackup name="S" overallThickness="1.6"/>
+  <Step name="board""#,
+    );
+    let (layer, bounds, _) = board_serial_area(&unlisted).unwrap();
+    assert_eq!(layer, top);
+    assert!(
+        bounds.max.x <= 11.0 - quiet || bounds.min.x >= 15.0 + quiet,
+        "{bounds:?}"
+    );
+
     // A cavity cut into the top leaves the bottom under it whole.
     let cavity = slot.replace(r#"layerRef="Rout""#, r#"layerRef="Cavity""#);
     let (layer, bounds, _) =

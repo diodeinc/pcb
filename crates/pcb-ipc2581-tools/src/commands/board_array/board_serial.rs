@@ -104,9 +104,14 @@ fn find(ipc: &Ipc2581, design: &Design, resolution: Resolution) -> Result<Option
         return Ok(None);
     };
     // A hole is in the way where it is open: a via under the mask is not.
-    // Outer copper tells how deep a hole goes; without it every hole counts.
+    // A stackup that cannot tell what covers a hole leaves each one in the way
+    // on the sides it reaches. Outer copper tells how deep a hole goes; without
+    // it every hole counts.
     let open = match outer_copper(design) {
-        Ok(copper) => Some(design.surface_openings(ArtworkScope::Board, copper, resolution)?),
+        Ok(copper) => Some(
+            (design.surface_openings(ArtworkScope::Board, copper, resolution))
+                .or_else(|_| design.surface_drills(ArtworkScope::Board, copper, resolution))?,
+        ),
         Err(_) => None,
     };
     for (index, face) in [Face::Top, Face::Bottom].into_iter().enumerate() {
