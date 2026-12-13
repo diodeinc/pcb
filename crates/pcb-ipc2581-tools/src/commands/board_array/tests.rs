@@ -3117,6 +3117,8 @@ fn boards_get_a_serial_area_on_the_clearest_free_square_of_a_side() {
         rectangle_feature("Courtyard", 6.0, -3.0, 22.0, 9.0),
         hole.to_string(),
         slot.to_string(),
+        // What a rout layer draws is cut out as its slots are.
+        rectangle_feature("Rout", 6.0, -3.0, 22.0, 9.0),
         part,
     ];
     for feature in &in_the_way {
@@ -3157,6 +3159,16 @@ fn boards_get_a_serial_area_on_the_clearest_free_square_of_a_side() {
         bounds.min.x >= -1.0 && bounds.max.x <= 6.0 - quiet,
         "{bounds:?}"
     );
+
+    // A via under the mask leaves it whole, on a side whose mask is known
+    // by an opening somewhere.
+    let via = format!(
+        r#"<LayerFeature layerRef="Drill"><Set><Hole name="v" diameter="4" platingStatus="VIA" plusTol="0" minusTol="0" x="13" y="3"/></Set></LayerFeature>{}"#,
+        rectangle_feature("F.Mask", 26.0, 7.0, 27.0, 8.0)
+    );
+    let (layer, bounds, _) = board_serial_area(&serial_board_fixture(&via)).unwrap();
+    assert_eq!(layer, top);
+    assert_bounds_close(bounds, (10.5, 0.5, 15.5, 5.5));
 
     // A cavity cut into the top leaves the bottom under it whole.
     let cavity = slot.replace(r#"layerRef="Rout""#, r#"layerRef="Cavity""#);

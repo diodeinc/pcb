@@ -10,7 +10,9 @@
 //! the clearest free square on the top, else on the bottom, else nowhere.
 
 use pcb_ir::dialects::Side as Face;
-use pcb_ir::dialects::ipc::{ArtworkScope, ComponentDefinition, LayerId, side_for_layer};
+use pcb_ir::dialects::ipc::{
+    ArtworkScope, ComponentDefinition, FeatureSpan, LayerId, side_for_layer,
+};
 use pcb_ir::import::ipc2581::package_outline_contour;
 
 use super::*;
@@ -101,20 +103,25 @@ fn find(ipc: &Ipc2581, design: &Design, resolution: Resolution) -> Result<Option
     else {
         return Ok(None);
     };
-    // The holes and slots that open onto each side: a cavity cut into one
-    // leaves the other whole. Outer copper is what their depths are told by.
-    let Ok(copper) = outer_copper(design) else {
-        return Ok(None);
+    // A hole is in the way where it is open: a via under the mask is not.
+    // Outer copper tells how deep a hole goes; without it every hole counts.
+    let open = match outer_copper(design) {
+        Ok(copper) => Some(design.surface_openings(ArtworkScope::Board, copper, resolution)?),
+        Err(_) => None,
     };
-    let drilled = design.surface_drills(ArtworkScope::Board, copper, resolution)?;
-    for (face, drilled) in [Face::Top, Face::Bottom].into_iter().zip(&drilled) {
+    for (index, face) in [Face::Top, Face::Bottom].into_iter().enumerate() {
         let mut taken = side_image(design, face, resolution, |function| {
             matches!(
                 function,
-                LayerFunction::Silkscreen | LayerFunction::Legend | LayerFunction::Soldermask
-            )
+                LayerFunction::Silkscreen
+                    | LayerFunction::Legend
+                    | LayerFunction::Soldermask
+                    | LayerFunction::Rout
+            ) || function == LayerFunction::Drill && open.is_none()
         })?;
-        taken.union_assign(drilled)?;
+        if let Some(open) = &open {
+            taken.union_assign(&open[index])?;
+        }
         taken.union_assign(&part_outlines(design, face, resolution)?)?;
         for courtyard in (courtyards.iter()).filter(|courtyard| on_face(courtyard.side, face)) {
             taken.union_assign(&courtyard.region)?;
@@ -132,7 +139,23 @@ fn on_face(side: Face, face: Face) -> bool {
     side == face || side == Face::None
 }
 
-/// What the board's layers of these functions draw on one side.
+/// Whether what a drill or rout layer cuts opens onto `face`: all does but
+/// that of a layer whose span is known to stop short of the side's outer
+/// copper, as a cavity cut into the other side.
+fn opens_onto(design: &Design, layer: &ipc2581::types::Layer, face: Face) -> bool {
+    let (Some(span), Ok(copper)) = (layer.span, outer_copper(design)) else {
+        return true;
+    };
+    let span = FeatureSpan::FromTo {
+        from: span.from_layer,
+        to: span.to_layer,
+    };
+    let surface = copper[usize::from(face == Face::Bottom)];
+    (design.span_opens_onto(span, surface, copper)).unwrap_or(true)
+}
+
+/// What the board's layers of these functions draw on one side, with what
+/// those that cut the board open onto it.
 fn side_image(
     design: &Design,
     face: Face,
@@ -141,7 +164,11 @@ fn side_image(
 ) -> Result<ContourSet> {
     let mut image = ContourSet::empty(resolution);
     for (index, layer) in design.layer_definitions.iter().enumerate() {
-        if functions(layer.layer_function) && on_face(side_for_layer(layer.side), face) {
+        let on = match layer.layer_function {
+            LayerFunction::Drill | LayerFunction::Rout => opens_onto(design, layer, face),
+            _ => on_face(side_for_layer(layer.side), face),
+        };
+        if functions(layer.layer_function) && on {
             image.union_assign(&design.composed_layer_image(
                 LayerId(index as u32),
                 ArtworkScope::Board,
