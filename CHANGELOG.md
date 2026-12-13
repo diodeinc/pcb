@@ -8,6 +8,8 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+## [0.4.113] - 2026-12-13
+
 ### Fixed
 
 - `pcb ipc2581 odb` writes islands that share an edge as separate surfaces, preserving their geometry and net.
@@ -2798,7 +2800,8 @@ Tvs(package="DO-214AA", direction="Unidirectional", reverse_standoff_voltage="24
 - Error on invalid type passed to `io()`
 - Format the auto-generated component .zen files
 
-[Unreleased]: https://github.com/diodeinc/pcb/compare/v0.4.112...HEAD
+[Unreleased]: https://github.com/diodeinc/pcb/compare/v0.4.113...HEAD
+[0.4.113]: https://github.com/diodeinc/pcb/compare/v0.4.112...v0.4.113
 [0.4.112]: https://github.com/diodeinc/pcb/compare/v0.4.111...v0.4.112
 [0.4.111]: https://github.com/diodeinc/pcb/compare/v0.4.110...v0.4.111
 [0.4.110]: https://github.com/diodeinc/pcb/compare/v0.4.109...v0.4.110
