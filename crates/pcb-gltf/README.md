@@ -31,7 +31,9 @@ comes from `pcb-step`'s scene, and every STEP model is tessellated with
   0.005 mm, other arcs within 0.01 mm, and curved walls carry the exact normal
   of the arc or cylinder they lie on. Copper is flat, as in KiCad's VRML
   export: its top and bottom faces without walls, less the faces resting on
-  the body (and inner copper unless `--include-inner-copper` is set). Every
+  the body (and inner copper unless `--include-inner-copper` is set). Inner
+  copper is its top face alone, in a double-sided material, which halves its
+  triangles. Every
   layer but the body is flat, so it is written without normals and loaders
   shade it flat. Every copper, pad and via vertex carries a per-vertex
   `_NET_ID` attribute (`SCALAR`, `UNSIGNED_SHORT` up to 65 535 nets or

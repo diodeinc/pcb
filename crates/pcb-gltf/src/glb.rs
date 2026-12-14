@@ -515,7 +515,18 @@ pub(crate) fn write(
             .iter()
             .zip(&board_encoded)
             .map(|((layer, _), encoded)| {
-                let mut primitive = gltf.primitive(encoded, layer_material(layer, copper));
+                // Inner copper is drawn as one sheet, seen from either side.
+                let inner = match layer.kind {
+                    LayerKind::Copper { layer } | LayerKind::Pads { layer: Some(layer) } => {
+                        layer > 0 && layer as usize + 1 < copper_layers.len()
+                    }
+                    _ => false,
+                };
+                let material = Material {
+                    double_sided: inner,
+                    ..layer_material(layer, copper)
+                };
+                let mut primitive = gltf.primitive(encoded, material);
                 primitive["extras"] = layer_extras(layer, copper_layers);
                 primitive
             })

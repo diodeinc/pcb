@@ -6,7 +6,8 @@
 //!
 //! Copper is drawn flat, as KiCad's VRML export draws it: caps without
 //! walls. Caps resting on the board body are left out; copper inside the
-//! body is left out unless inner copper is requested. Each copper, pad and
+//! body is left out unless inner copper is requested, and then drawn as
+//! its top cap alone, double-sided. Each copper, pad and
 //! via vertex carries its net id (`0` = no net).
 
 use std::f64::consts::TAU;
@@ -99,11 +100,16 @@ fn prism(
     let (z0, z1) = (*z0, *z1);
     // Which faces the body hides: when inner copper is not requested, all
     // copper inside the body and any cap on or inside it; when inner copper
-    // is requested, inner copper emits both caps and only caps resting flush
-    // on the body's outer faces are hidden.
+    // is requested, copper inside the body emits its top cap alone and other
+    // copper hides only caps resting flush on the body's outer faces.
     let (top_hidden, bottom_hidden) = match body.filter(|_| copper) {
         Some((b0, b1)) if !include_inner_copper && z0 >= b0 - TOUCHING && z1 <= b1 + TOUCHING => {
             return Primitive::default();
+        }
+        // The bottom cap would repeat the top's triangles one copper
+        // thickness lower; the writer draws the top cap double-sided.
+        Some((b0, b1)) if include_inner_copper && z0 >= b0 - TOUCHING && z1 <= b1 + TOUCHING => {
+            (false, true)
         }
         Some((b0, b1)) if include_inner_copper => {
             ((z1 - b0).abs() <= TOUCHING, (z0 - b1).abs() <= TOUCHING)
