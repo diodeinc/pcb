@@ -38,9 +38,6 @@ const GRID_LABEL_INSET_MM: f64 = 0.9;
 const COLUMN_LETTERS: &[u8] = b"ABCDEFGHJK";
 const _: () = assert!(COLUMN_LETTERS.len() == AUTO_MAX_GRID_COUNT as usize);
 const MAX_LABEL_CHARS: usize = 16;
-/// The documentation layers each side's serial blank is declared on.
-const MARKING_LAYER_TOP_BASE_NAME: &str = "Board_Array_Marking_Top";
-const MARKING_LAYER_BOTTOM_BASE_NAME: &str = "Board_Array_Marking_Bottom";
 
 /// What an order knows about an array that the board file does not. Each is
 /// printed in the title block and encoded in the Data Matrix when given.
@@ -157,14 +154,6 @@ pub(super) fn add_rail_art(
             copper: ipc.resolve(copper),
             mask: ipc.resolve(mask),
             stack: &stack,
-            marking: reserve_unique_name(
-                &mut used_layer_names,
-                if top {
-                    MARKING_LAYER_TOP_BASE_NAME
-                } else {
-                    MARKING_LAYER_BOTTOM_BASE_NAME
-                },
-            ),
             side: if top { Side::Top } else { Side::Bottom },
         };
         let view_to_packing = view_to_packing(&spec.grid, rotated, top);
@@ -181,6 +170,7 @@ pub(super) fn add_rail_art(
         panel.compose(fill, &legend)?;
         emit(
             &mut spec.generated_geometry,
+            &mut used_layer_names,
             &panel.marks,
             &layers,
             view_to_packing,
@@ -236,9 +226,6 @@ struct SideLayers<'a> {
     mask: &'a str,
     /// Every copper layer, from the top.
     stack: &'a [String],
-    /// The documentation layer the serial blank is declared on, made only
-    /// when one is placed.
-    marking: String,
     side: Side,
 }
 
@@ -247,6 +234,7 @@ struct SideLayers<'a> {
 /// it is kept out of without a mark.
 fn emit(
     geometry: &mut BoardArrayGeneratedGeometry,
+    used_layer_names: &mut HashSet<String>,
     marks: &[Mark],
     layers: &SideLayers<'_>,
     view_to_packing: pcb_ir::geom::Affine2,
@@ -297,24 +285,17 @@ fn emit(
     for (layer, set) in features {
         geometry.add_layer_feature(GeneratedFeatureScope::Array, layer, set);
     }
-    // A layer nothing is fabricated from, holding only the areas, declared
-    // so that tooling that marks serials finds them by attribute.
     if !serial_blanks.is_empty() {
-        geometry.layers.push(GeneratedLayer {
-            name: layers.marking.clone(),
-            layer_function: LayerFunction::Document,
-            side: layers.side,
-            span: None,
-        });
-    }
-    for (kind, set) in serial_blanks {
-        geometry
-            .add_layer_feature(GeneratedFeatureScope::Array, &layers.marking, set)
-            .serial_marking = Some(if kind == Layer::SerialText {
-            SerialMarking::Text
-        } else {
-            stamps::SERIAL_MARKING
-        });
+        let marking = geometry.marking_layer(used_layer_names, layers.side);
+        for (kind, set) in serial_blanks {
+            geometry
+                .add_layer_feature(GeneratedFeatureScope::Array, &marking, set)
+                .serial_marking = Some(if kind == Layer::SerialText {
+                SerialMarking::Text
+            } else {
+                stamps::SERIAL_MARKING
+            });
+        }
     }
     geometry.overlays.extend(
         overlays

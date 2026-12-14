@@ -422,7 +422,7 @@ enum BoardArrayCommands {
         #[arg(long, conflicts_with = "mouse_bite_placement")]
         v_score: bool,
         /// Analyze where mouse-bite tabs would go on the board: writes JSON, not a panel.
-        #[arg(long, conflicts_with_all = ["auto", "sheet", "columns", "rows", "board_margin", "edge_rail", "copper_balance", "no_copper_balance", "part", "order", "run", "no_rail_art"])]
+        #[arg(long, conflicts_with_all = ["auto", "sheet", "columns", "rows", "board_margin", "edge_rail", "copper_balance", "no_copper_balance", "part", "order", "run", "no_rail_art", "no_board_serial"])]
         mouse_bite_placement: bool,
         /// Choose the smallest fitting A-series board array automatically.
         #[arg(long)]
@@ -456,6 +456,9 @@ enum BoardArrayCommands {
         /// Leave the frame of an automatic mouse-bite array without artwork.
         #[arg(long)]
         no_rail_art: bool,
+        /// Leave each board without an area for its own serial.
+        #[arg(long)]
+        no_board_serial: bool,
         /// Output IPC-2581 XML (placement JSON with --mouse-bite-placement), or '-' for stdout
         #[arg(short, long, value_hint = clap::ValueHint::AnyPath)]
         output: PathBuf,
@@ -712,6 +715,7 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
                 order,
                 run,
                 no_rail_art,
+                no_board_serial,
                 output,
             } => {
                 if mouse_bite_placement {
@@ -721,6 +725,11 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
                     commands::board_array::Separation::VScore
                 } else {
                     commands::board_array::Separation::MouseBite
+                };
+                let board_serial = if no_board_serial {
+                    commands::board_array::BoardSerial::Skip
+                } else {
+                    commands::board_array::BoardSerial::Area
                 };
                 let copper_balance = copper_balance.resolve(true);
                 let labels = commands::board_array::ArrayLabels { part, order, run };
@@ -748,6 +757,7 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
                         sheet,
                         copper_balance,
                         separation,
+                        board_serial,
                         rail_art,
                         resolution,
                     )
@@ -776,6 +786,7 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
                         },
                         copper_balance,
                         separation,
+                        board_serial,
                         resolution,
                     )
                 }
@@ -1091,6 +1102,8 @@ mod tests {
         for args in [
             vec!["--mouse-bite", "--auto"],
             vec!["--mouse-bite", "--columns", "2"],
+            vec!["--auto", "--no-board-serial"],
+            vec!["--v-score", "--no-board-serial"],
         ] {
             assert!(crate::Cli::try_parse_from(base.into_iter().chain(args)).is_ok());
         }
@@ -1098,6 +1111,7 @@ mod tests {
             vec!["--mouse-bite-placement", "--auto"],
             vec!["--mouse-bite-placement", "--mouse-bite"],
             vec!["--mouse-bite-placement", "--no-copper-balance"],
+            vec!["--mouse-bite-placement", "--no-board-serial"],
         ] {
             assert!(crate::Cli::try_parse_from(base.into_iter().chain(args)).is_err());
         }

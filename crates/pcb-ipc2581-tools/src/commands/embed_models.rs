@@ -762,6 +762,7 @@ mod tests {
             },
             false,
             crate::commands::board_array::Separation::MouseBite,
+            crate::commands::board_array::BoardSerial::Area,
             pcb_ir::geom::Resolution::default(),
         )
         .unwrap();

@@ -145,9 +145,16 @@ fn array_of(board: &str, (columns, rows): (u32, u32), separation: Separation) ->
         board_margin_mm: BoardMarginMm::all(5.0),
         edge_rail_mm: BoardMarginMm::all(5.0),
     };
-    create_board_array(board, &options, false, separation, Resolution::default())
-        .unwrap()
-        .xml
+    create_board_array(
+        board,
+        &options,
+        false,
+        separation,
+        crate::commands::board_array::BoardSerial::Area,
+        Resolution::default(),
+    )
+    .unwrap()
+    .xml
 }
 
 /// The fixture board under another name, a 30 x 20 mm rectangle.

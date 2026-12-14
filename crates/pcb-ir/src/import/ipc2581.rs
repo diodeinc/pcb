@@ -44,5 +44,5 @@ pub use self::design::{import_design, import_design_owned};
 pub(crate) use self::features::extract_step_layer_local;
 pub use self::features::{StepFiducial, extract_step_fiducials};
 pub use self::layout::extract_layout;
-pub use self::primitives::polygon_contour;
+pub use self::primitives::{package_outline_contour, polygon_contour};
 use self::{copper_balance::*, features::*, intent::*, layout::*, primitives::*, specs::*};

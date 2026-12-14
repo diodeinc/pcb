@@ -50,6 +50,8 @@ pub(super) struct Evidence {
     pub id: String,
     /// What the obstacle is, in words; several pieces of evidence can share it.
     pub label: String,
+    /// The side it is on, or none for what runs through the board.
+    pub side: pcb_ir::dialects::Side,
     pub region: ContourSet,
 }
 
@@ -205,17 +207,22 @@ impl Prepared {
     }
 }
 
-fn courtyard_evidence(
+pub(super) fn courtyard_evidence(
     imported: &Design,
     resolution: Resolution,
 ) -> Result<(Vec<Evidence>, Vec<String>)> {
     let mut evidence = Vec::new();
     let mut ignored = Vec::new();
-    let mut record = |id: String, label: String, courtyard: Courtyard| -> Result<()> {
+    let mut record = |id: String, label: String, side, courtyard: Courtyard| -> Result<()> {
         match courtyard {
             Courtyard::Absent => ignored.push(id),
             Courtyard::Closed(region) | Courtyard::ConservativelyEnclosed(region) => {
-                evidence.push(Evidence { id, label, region });
+                evidence.push(Evidence {
+                    id,
+                    label,
+                    side,
+                    region,
+                });
             }
             Courtyard::Malformed => bail!("unusable courtyard: {label} ({id})"),
         }
@@ -276,6 +283,7 @@ fn courtyard_evidence(
                 Courtyard::Malformed
             };
             covered.push(group.component);
+            let side = pcb_ir::dialects::ipc::side_for_layer(layer.side);
             let layer = imported.resolve(layer.name);
             let name = group.component.map(|c| imported.resolve(c));
             record(
@@ -288,6 +296,7 @@ fn courtyard_evidence(
                     Some(c) => format!("{c}'s courtyard on {layer}"),
                     None => format!("an unassociated courtyard on {layer}"),
                 },
+                side,
                 courtyard,
             )?;
         }
@@ -305,6 +314,7 @@ fn courtyard_evidence(
             record(
                 format!("{name}:component-{}", occurrence.id.component.0),
                 name.into(),
+                pcb_ir::dialects::Side::None,
                 Courtyard::Absent,
             )?;
         }
@@ -359,6 +369,7 @@ fn edge_plating_evidence(
             }
             evidence.push(Evidence {
                 label: "edge plating".into(),
+                side: pcb_ir::dialects::Side::None,
                 region: region.disk_dilate(STAMP_HOLE_CLEARANCE_MM)?,
                 id: format!(
                     "plating:{}:feature-{}:placement-{:?}",
@@ -375,7 +386,7 @@ fn edge_plating_evidence(
 // Import is intentionally permissive and may discard unresolved references,
 // including nested shapes without diagnostics. Check source evidence first:
 // a surviving sibling must not make an incomplete courtyard appear complete.
-fn validate_courtyard_references(ipc: &Ipc2581) -> Result<()> {
+pub(super) fn validate_courtyard_references(ipc: &Ipc2581) -> Result<()> {
     let layout = crate::geometry::extract_layout(ipc)?;
     let (_, board) = layout_steps_by_kind(&layout, LayoutStepKind::Board)
         .next()

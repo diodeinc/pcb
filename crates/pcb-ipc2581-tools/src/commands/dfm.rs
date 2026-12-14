@@ -657,6 +657,7 @@ limit = { minimum = "300 mil" }
             },
             false,
             crate::commands::board_array::Separation::VScore,
+            crate::commands::board_array::BoardSerial::Area,
             Resolution::default(),
         )
         .unwrap()
@@ -676,6 +677,7 @@ limit = { minimum = "300 mil" }
             },
             true,
             crate::commands::board_array::Separation::MouseBite,
+            crate::commands::board_array::BoardSerial::Area,
             Resolution::default(),
         )
         .unwrap()

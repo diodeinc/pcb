@@ -589,6 +589,12 @@ pub fn polygon_contour(polygon: &ipc2581::types::Polygon) -> ContourBuf {
     ContourBuf::new(cmds).with_consistent_arcs()
 }
 
+/// A package outline's polygon as a closed contour in its package's frame.
+pub fn package_outline_contour(outline: &ipc2581::types::PackageOutline) -> ContourBuf {
+    polygon_contour(&outline.polygon)
+        .transformed(ipc_placement(Point::default(), outline.polygon_xform).transform)
+}
+
 /// An outline with its cutouts as one even-odd path; returns the path index.
 ///
 /// Even-odd imaging equals outline minus cutouts only while every cutout
