@@ -53,6 +53,12 @@ pub(crate) fn mesh(layers: &[Layer], include_inner_copper: bool) -> Vec<Primitiv
 /// unless `include_inner_copper` is set).
 fn layer(layer: &Layer, body: Option<(f64, f64)>, include_inner_copper: bool) -> Primitive {
     let copper = layer.kind.is_copper();
+    // Inner copper and pad layers, which the writer draws double-sided.
+    let sheet = include_inner_copper
+        && matches!(
+            layer.kind,
+            LayerKind::Copper { .. } | LayerKind::Pads { layer: Some(_) }
+        );
     let parts: Vec<Primitive> = match &layer.shape {
         Shape::Solids(prisms) => {
             // The board body's outline, cutouts and drills at KiCad's VRML
@@ -64,7 +70,7 @@ fn layer(layer: &Layer, body: Option<(f64, f64)>, include_inner_copper: bool) ->
             };
             prisms
                 .par_iter()
-                .map(|p| prism(p, copper, include_inner_copper, body, error))
+                .map(|p| prism(p, copper, include_inner_copper, sheet, body, error))
                 .collect()
         }
         Shape::Faces { z, up, faces } => faces
@@ -88,11 +94,13 @@ fn layer(layer: &Layer, body: Option<(f64, f64)>, include_inner_copper: bool) ->
 }
 
 /// A prism's faces, with curves chorded within `error` millimetres; only
-/// its caps not hidden by the board `body` when it is copper.
+/// its caps not hidden by the board `body` when it is copper. A `sheet`
+/// inside the body is its top cap alone.
 fn prism(
     prism: &Prism,
     copper: bool,
     include_inner_copper: bool,
+    sheet: bool,
     body: Option<(f64, f64)>,
     error: f64,
 ) -> Primitive {
@@ -100,17 +108,16 @@ fn prism(
     let (z0, z1) = (*z0, *z1);
     // Which faces the body hides: when inner copper is not requested, all
     // copper inside the body and any cap on or inside it; when inner copper
-    // is requested, copper inside the body emits its top cap alone and other
-    // copper hides only caps resting flush on the body's outer faces.
+    // is requested, a sheet inside the body emits its top cap alone and
+    // other copper, buried via barrels included, hides only caps resting
+    // flush on the body's outer faces.
     let (top_hidden, bottom_hidden) = match body.filter(|_| copper) {
         Some((b0, b1)) if !include_inner_copper && z0 >= b0 - TOUCHING && z1 <= b1 + TOUCHING => {
             return Primitive::default();
         }
         // The bottom cap would repeat the top's triangles one copper
         // thickness lower; the writer draws the top cap double-sided.
-        Some((b0, b1)) if include_inner_copper && z0 >= b0 - TOUCHING && z1 <= b1 + TOUCHING => {
-            (false, true)
-        }
+        Some((b0, b1)) if sheet && z0 >= b0 - TOUCHING && z1 <= b1 + TOUCHING => (false, true),
         Some((b0, b1)) if include_inner_copper => {
             ((z1 - b0).abs() <= TOUCHING, (z0 - b1).abs() <= TOUCHING)
         }

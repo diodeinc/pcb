@@ -1463,6 +1463,14 @@ fn inner_copper_is_exported_per_layer_when_requested() {
         (p["areaUp"].as_f64().unwrap() + p["areaDown"].as_f64().unwrap()) * 1e6
     };
     assert!(via_area(&with_inner) > via_area(&outer_only) + 0.01);
+    // Via barrels keep both caps: the through, blind and buried vias share
+    // one drill, so their up and down caps cover the same area.
+    let vias = find_prim(&with_inner, |p| p["extras"]["layer"] == "vias").unwrap();
+    let (up, down) = (
+        vias["areaUp"].as_f64().unwrap(),
+        vias["areaDown"].as_f64().unwrap(),
+    );
+    near(up / down, 1.0, 1e-6);
 
     // Output is deterministic across repeated exports with inner copper enabled.
     let board = Board::parse(text.as_bytes()).unwrap();
