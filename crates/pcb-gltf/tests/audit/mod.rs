@@ -209,6 +209,7 @@ fn primitive(
         "min": lo.to_array(),
         "max": hi.to_array(),
         "color": material["pbrMetallicRoughness"]["baseColorFactor"],
+        "doubleSided": material["doubleSided"].as_bool().unwrap_or(false),
         "extras": p["extras"],
     });
     if let Some(accessor) = net_id_accessor {

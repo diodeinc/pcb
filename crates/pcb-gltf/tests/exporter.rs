@@ -1420,16 +1420,16 @@ fn inner_copper_is_exported_per_layer_when_requested() {
                 assert!(prim["areaDown"].as_f64().unwrap() > 0.0);
             }
             _ => {
-                // Inner copper emits both top and bottom caps at its stackup Z heights.
-                near(got_z0, z0, 1e-3);
+                // Inner copper is its top cap alone, seen from both sides.
+                near(got_z0, z1, 1e-3);
                 near(got_z1, z1, 1e-3);
                 let up = prim["areaUp"].as_f64().unwrap() * 1e6;
-                let down = prim["areaDown"].as_f64().unwrap() * 1e6;
                 assert!(
                     up > 5.0,
                     "expected inner copper area on layer {idx}, got {up}"
                 );
-                near(up, down, 0.1);
+                assert_eq!(prim["areaDown"].as_f64().unwrap(), 0.0);
+                assert_eq!(prim["doubleSided"], true);
             }
         }
     }
@@ -1463,6 +1463,14 @@ fn inner_copper_is_exported_per_layer_when_requested() {
         (p["areaUp"].as_f64().unwrap() + p["areaDown"].as_f64().unwrap()) * 1e6
     };
     assert!(via_area(&with_inner) > via_area(&outer_only) + 0.01);
+    // Via barrels keep both caps: the through, blind and buried vias share
+    // one drill, so their up and down caps cover the same area.
+    let vias = find_prim(&with_inner, |p| p["extras"]["layer"] == "vias").unwrap();
+    let (up, down) = (
+        vias["areaUp"].as_f64().unwrap(),
+        vias["areaDown"].as_f64().unwrap(),
+    );
+    near(up / down, 1.0, 1e-6);
 
     // Output is deterministic across repeated exports with inner copper enabled.
     let board = Board::parse(text.as_bytes()).unwrap();
@@ -1570,8 +1578,8 @@ fn net_ids_round_trip_on_copper_pads_and_vias_and_are_omitted_elsewhere() {
         0.1,
     );
 
-    // In1.Cu copper: VCC track (both caps) + VCC through-via annular ring on In1.Cu (both caps)
-    // + GND zone (both caps, 6x6*2 = 72).
+    // In1.Cu copper, one cap each: VCC track + VCC through-via annular ring
+    // on In1.Cu + GND zone (6x6 = 36).
     let in1 = find_prim(&run, |p| {
         p["extras"]["layer"] == "copper" && p["extras"]["copperLayerName"] == "In1.Cu"
     })
@@ -1579,10 +1587,10 @@ fn net_ids_round_trip_on_copper_pads_and_vias_and_are_omitted_elsewhere() {
     let vcc_via_ring = std::f64::consts::PI * (0.25 - 0.0625);
     near(
         net_area_mm2(in1, &vcc),
-        2.0 * (8.0 + std::f64::consts::PI * 0.25 + vcc_via_ring),
-        0.4,
+        8.0 + std::f64::consts::PI * 0.25 + vcc_via_ring,
+        0.2,
     );
-    near(net_area_mm2(in1, &gnd), 72.0, 0.5);
+    near(net_area_mm2(in1, &gnd), 36.0, 0.25);
     assert_eq!(net_area_mm2(in1, &sig), 0.0);
 
     // F.Cu pads: VCC 2x1=2, SIG 3x1=3, GND THT annular ring pi*(1.2^2 - 0.5^2).
