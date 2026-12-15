@@ -146,7 +146,12 @@ pub(crate) fn ports_by_net(
         &mut |io_path, net_name, _value, default_value| {
             // A default symbol represents the endpoint directly, so the
             // external interface port does not need a persisted endpoint.
-            if default_value.and_then(net_symbol_value).is_some() {
+            if default_value.and_then(net_symbol_value).is_some()
+                || netlist
+                    .nets
+                    .get(net_name)
+                    .is_some_and(|net| net.kind == "NotConnected")
+            {
                 return Ok(());
             }
             ports
@@ -263,5 +268,41 @@ mod tests {
             ports["CSI_A_CLK_P"],
             BTreeSet::from(["CSI_A.CLK.P".to_string()])
         );
+    }
+
+    #[test]
+    fn skips_nets_marked_not_connected_in_netlist() {
+        let module = ModuleRef::from_path(Path::new("/tmp/root.zen"), "root");
+        let root_ref = InstanceRef::new(module.clone(), Vec::new());
+        let mut root = Instance::module(module);
+        root.attributes.insert(
+            "__signature".to_string(),
+            AttributeValue::Json(serde_json::json!({
+                "parameters": [{
+                    "name": "NC_PORT",
+                    "is_config": false,
+                    "value": {
+                        "Net": {
+                            "id": 9,
+                            "name": "NC_NET",
+                            "kind": "Net",
+                            "properties": {}
+                        }
+                    }
+                }]
+            })),
+        );
+        let mut netlist = Schematic::new();
+        netlist.root_ref = Some(root_ref.clone());
+        netlist.add_instance(root_ref.clone(), root);
+        netlist.add_net(Net {
+            kind: "NotConnected".to_string(),
+            id: 9,
+            name: "NC_NET".to_string(),
+            ports: Vec::new(),
+            properties: Default::default(),
+        });
+
+        assert!(ports_by_net(&netlist, &root_ref).unwrap().is_empty());
     }
 }
