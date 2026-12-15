@@ -17,6 +17,11 @@
 //! one leg, more often under tight clearances; KiCad's connectivity of the
 //! stitched board is the check, and a fresh attempt usually closes the gap.
 //! The best attempt is kept.
+//!
+//! With a directory to keep them in, each attempt leaves what it worked
+//! from there, as `attempt-N/`: `run-M.dsn`, each DSN as FreeRouting was
+//! handed it; `routed.kicad_pcb`, the board as routing and repair left it,
+//! guards still on; and `stitched.kicad_pcb`, the attempt's result.
 
 use std::path::Path;
 
@@ -51,8 +56,15 @@ pub struct Outcome {
 
 /// Route the interposer board at `board` with `router`, and leave the best
 /// attempt there. Fails, with the board as it was, when routing moved or
-/// dropped a footprint: placement is not routing's to change.
-pub fn route(board: &Path, bed: Bed, layers: Layers, router: &Router) -> Result<Outcome> {
+/// dropped a footprint: placement is not routing's to change. `keep` is a
+/// directory for each attempt's intermediate files.
+pub fn route(
+    board: &Path,
+    bed: Bed,
+    layers: Layers,
+    router: &Router,
+    keep: Option<&Path>,
+) -> Result<Outcome> {
     let rules = Rules::new(bed, layers);
     let read = || std::fs::read(board).with_context(|| format!("read {}", board.display()));
     let write = |contents: &[u8]| {
@@ -75,13 +87,23 @@ pub fn route(board: &Path, bed: Bed, layers: Layers, router: &Router) -> Result<
         }),
         Layers::Two | Layers::FourSignal => (ATTEMPTS, |_| Rings::Pour),
     };
-    let run_router = || {
+    let keep_as = |attempt: usize, name: &str, file: &Path| {
+        let Some(dir) = keep else {
+            return Ok(());
+        };
+        let dir = dir.join(format!("attempt-{attempt}"));
+        std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+        std::fs::copy(file, dir.join(name))
+            .with_context(|| format!("keep {name} in {}", dir.display()))?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let run_router = |attempt: usize, run: usize| {
         router(board, &|dsn_path| {
             // A uniform clearance is the DSN's own already.
-            match (uniform, bed.hv_clearance()) {
-                (None, Some(hv)) => dsn::expose(dsn_path, hv),
-                _ => Ok(()),
+            if let (None, Some(hv)) = (uniform, bed.hv_clearance()) {
+                dsn::expose(dsn_path, hv)?;
             }
+            keep_as(attempt, &format!("run-{run}.dsn"), dsn_path)
         })
     };
     // Best attempt: fewest unconnected plus offending vias.
@@ -89,8 +111,8 @@ pub fn route(board: &Path, bed: Bed, layers: Layers, router: &Router) -> Result<
     for attempt in 1..=attempts {
         write(&generated)?;
         let sites = guard::add(board, rings(attempt), &rules)?;
-        let mut routed = run_router();
-        for _ in 0..REPAIRS {
+        let mut routed = run_router(attempt, 1);
+        for repair in 1..=REPAIRS {
             if routed.is_err() {
                 break;
             }
@@ -102,14 +124,16 @@ pub fn route(board: &Path, bed: Bed, layers: Layers, router: &Router) -> Result<
                 "{ripped} via{} too close to a pad or the edge; ripping up and rerouting",
                 plural(ripped)
             );
-            routed = run_router();
+            routed = run_router(attempt, repair + 1);
         }
+        keep_as(attempt, "routed.kicad_pcb", board)?;
         guard::remove(board, &rules)?;
         // Stitch whatever board state routing left behind — a partial
         // result published before a routing error still gets a coherent
         // GND — then surface the routing error.
         let vias = stitch::stitch(board, &sites, &rules)?;
         anstream::println!("✓ Stitched {vias} GND vias");
+        keep_as(attempt, "stitched.kicad_pcb", board)?;
         routed?;
         let moved = place::moved(&poses, &String::from_utf8_lossy(&read()?));
         if !moved.is_empty() {

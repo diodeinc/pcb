@@ -311,6 +311,10 @@ struct InterposerArgs {
     /// to clear them
     #[arg(long, requires = "project")]
     allow_under_shroud: bool,
+    /// Keep each routing attempt's files in this directory: the DSN as
+    /// FreeRouting was handed it, and the board before and after stitching
+    #[arg(long, requires = "route", value_hint = clap::ValueHint::DirPath)]
+    keep_routing: Option<PathBuf>,
     /// Also export the finished board as manufacturing IPC-2581 XML
     #[arg(long, value_hint = clap::ValueHint::FilePath)]
     ipc: Option<PathBuf>,
@@ -697,6 +701,7 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
             order,
             route,
             allow_under_shroud,
+            keep_routing,
             ipc,
             no_models,
         }) => {
@@ -798,9 +803,15 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
                     .context("output path has no file name")?
                     .to_string_lossy()
                     .to_string();
-                pcb_interposer::route::route(&output, bed, layers, &|board, prepare_dsn| {
-                    crate::freerouting::execute(board, &pro_path, &board_name, 20, prepare_dsn)
-                })?;
+                pcb_interposer::route::route(
+                    &output,
+                    bed,
+                    layers,
+                    &|board, prepare_dsn| {
+                        crate::freerouting::execute(board, &pro_path, &board_name, 20, prepare_dsn)
+                    },
+                    keep_routing.as_deref(),
+                )?;
             }
             if let Some(ipc_path) = ipc {
                 crate::release::export_ipc2581(&output, &ipc_path, !no_models)

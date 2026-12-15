@@ -17,6 +17,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 - `pcb ipc interposer --layers 4-signal` leaves In2 for routing; `--layers 4` holds the Switchyard 60 V clearance on every net.
 - `pcb ipc interposer --probe-non-ict-footprints` probes `ict` test points on other footprints; each is warned about either way.
 - `pcb ipc interposer --ipc` states the Switchyard stack-dowel hole and slot tolerance.
+- `pcb ipc interposer --route --keep-routing <dir>` keeps each routing attempt's files: the DSN as FreeRouting was handed it, and the board before and after stitching.
 - TestPoint `ict="analog"` marks an analog-only contact.
 - `pcb ipc interposer --upper-shroud`, `--lower-relief` and `--fixture-bom` write the Switchyard bench fixture's printed upper shroud, lower-shroud relief map and hardware BOM.
 - `pcb ipc interposer --project <dir>` writes the interposer as a Zener project whose layout is the generated board. Run again after adding parts to its source, it syncs the layout and puts each new part on the board as a first guess; parts placed in KiCad stay where they are, and `--route` routes around them, moving none. New parts keep out from under the fixture's upper shroud; `--allow-under-shroud` routes with a part placed under it by hand, for a shroud cut to clear it.
