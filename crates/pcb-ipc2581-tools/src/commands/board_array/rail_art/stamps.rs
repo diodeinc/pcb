@@ -13,8 +13,8 @@ use super::shape::{Fill, Layer, Stamp, Text, chip, pen, rect_ring, row, silk_tex
 
 /// Nothing sits closer than this to the array edge, or further from it than
 /// the band.
-pub(super) const EDGE_MM: f64 = 0.8;
-pub(super) const BAND_MM: f64 = 5.0;
+pub(super) const EDGE_MM: f64 = 1.5;
+pub(super) const BAND_MM: f64 = 5.7;
 /// The height of a piece that fills the band.
 const FULL_MM: f64 = BAND_MM - EDGE_MM;
 const RULE_MM: f64 = 0.15;

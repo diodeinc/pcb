@@ -15,6 +15,8 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 ### Changed
 
 - `QR` generic has no silkscreen: it reserves bare board for a QR code printed after fabrication, instead of a solid white square.
+- Board-array rail artwork keeps 1.5 mm from the array edge, up from 0.8 mm. Every piece keeps its size; the band it sits in now runs from 1.5 mm to 5.7 mm in from the edge.
+- Automatic board arrays have edge rails of at least 5.7 mm, up from 5 mm, so the deeper artwork band stays clear of each board's fiducials. Some boards fit fewer to a sheet: 40 × 30 mm boards now fit 9 on A5 and 21 on A4, down from 12 and 28.
 
 ## [0.4.113] - 2026-12-13
 

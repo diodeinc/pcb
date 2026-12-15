@@ -10,7 +10,9 @@ pub const AUTO_SHEETS: [AutoSheetSize; 5] = [
     AutoSheetSize::A4,
     AutoSheetSize::A3,
 ];
-const AUTO_MIN_EDGE_RAIL_MM: f64 = 5.0;
+/// Room for the rail artwork's 5.7 mm band clear of the fiducials each
+/// board carries in its margin.
+pub(crate) const AUTO_MIN_EDGE_RAIL_MM: f64 = 5.7;
 pub(crate) const AUTO_MAX_GRID_COUNT: u32 = 10;
 
 #[cfg_attr(feature = "cli", derive(clap::ValueEnum))]
@@ -115,11 +117,12 @@ impl std::fmt::Display for AutoBoardArrayError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "board bbox {} x {} mm cannot fit in {} with board margins {} and 5 mm edge rails",
+            "board bbox {} x {} mm cannot fit in {} with board margins {} and {} mm edge rails",
             fmt_num(self.board_width_mm),
             fmt_num(self.board_height_mm),
             self.sheet.name(),
-            fmt_margin(self.board_margin_mm)
+            fmt_margin(self.board_margin_mm),
+            fmt_num(AUTO_MIN_EDGE_RAIL_MM)
         )
     }
 }
@@ -352,8 +355,8 @@ mod tests {
             // Rotated, one column of three beats one row of two.
             ((40.0, 20.0), A7, (74.0, 105.0), (1, 3)),
             ((70.0, 58.0), A6, (105.0, 148.0), (1, 2)),
-            ((120.0, 90.0), A5, (148.0, 210.0), (1, 2)),
-            ((190.0, 250.0), A4, (210.0, 297.0), (1, 1)),
+            ((120.0, 88.0), A5, (148.0, 210.0), (1, 2)),
+            ((188.0, 250.0), A4, (210.0, 297.0), (1, 1)),
             ((190.0, 330.0), A3, (297.0, 420.0), (1, 1)),
         ] {
             let plan = auto_board_array_plan(board.0, board.1, MARGIN).unwrap();
@@ -368,18 +371,19 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("cannot fit in A3 with board margins 5 top / 5 right / 5 bottom / 5 left and 5 mm edge rails")
+                .contains("cannot fit in A3 with board margins 5 top / 5 right / 5 bottom / 5 left and 5.7 mm edge rails")
         );
     }
 
     #[test]
     fn a_requested_sheet_is_filled_up_to_the_grid_limit() {
-        let plan = auto_board_array_plan_for_sheet(20.0, 10.0, MARGIN, A5).unwrap();
-        assert_eq!((plan.sheet, plan.columns, plan.rows), (A5, 4, 10));
-        // Ten rows fill the sheet exactly: the limit cut nothing.
+        let plan = auto_board_array_plan_for_sheet(30.0, 9.0, MARGIN, A5).unwrap();
+        assert_eq!((plan.sheet, plan.columns, plan.rows), (A5, 3, 10));
+        // Ten 19 mm rows fit within the rails and an eleventh does not: the
+        // limit cut nothing.
         assert!(!plan.grid_limited);
         assert_eq!((plan.target.width, plan.target.height), (148.0, 210.0));
-        assert_fills_target((20.0, 10.0), &plan);
+        assert_fills_target((30.0, 9.0), &plan);
 
         let plan = auto_board_array_plan_for_sheet(1.0, 1.0, MARGIN, A4).unwrap();
         assert_eq!(
@@ -392,12 +396,13 @@ mod tests {
 
     #[test]
     fn recommends_the_sheet_that_orders_the_least_array_area() {
-        // 50 x 40 mm cells: A7 holds 2, A6 4, A5 12, A4 28, A3 56. A7 and A6
-        // pack equally well, so A6 never wins; A3 only ties A4.
+        // 50 x 40 mm cells: A7 holds 2, A6 4, A5 9, A4 21, A3 56. A7 and A6
+        // pack equally well, so A6 never wins; A3 packs best but is left out
+        // while a smaller sheet fits.
         let plans = auto_board_array_plans(40.0, 30.0, MARGIN);
         assert_eq!(
             plans.iter().map(|p| p.boards()).collect::<Vec<_>>(),
-            [2, 4, 12, 28, 56]
+            [2, 4, 9, 21, 56]
         );
 
         let order = |quantity, moq| Order { quantity, moq };
@@ -436,14 +441,14 @@ mod tests {
         let plans = auto_board_array_plans(40.0, 30.0, MARGIN);
 
         let a5 = order(50, 5).on(&plans[2]);
-        assert_eq!((a5.arrays, a5.boards_ordered, a5.surplus), (5, 60, 10));
-        assert_eq!(a5.ordered_area_mm2, 5.0 * 148.0 * 210.0);
+        assert_eq!((a5.arrays, a5.boards_ordered, a5.surplus), (6, 54, 4));
+        assert_eq!(a5.ordered_area_mm2, 6.0 * 148.0 * 210.0);
 
         // Neither the largest quantity nor the largest MOQ overflows.
         let a7 = order(u32::MAX, 1).on(&plans[0]);
         assert_eq!((a7.arrays, a7.surplus), (1 << 31, 1));
         let a4 = order(1, u32::MAX).on(&plans[3]);
-        assert_eq!(a4.boards_ordered, u64::from(u32::MAX) * 28);
+        assert_eq!(a4.boards_ordered, u64::from(u32::MAX) * 21);
     }
 
     #[test]

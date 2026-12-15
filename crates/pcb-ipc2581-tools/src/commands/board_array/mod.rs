@@ -10,7 +10,8 @@ pub mod plan;
 
 use super::PanelCreation;
 use super::board_array_auto::{
-    AutoSheetSize, TargetSizeMm, auto_board_array_plan, auto_board_array_plan_for_sheet,
+    AUTO_MIN_EDGE_RAIL_MM, AutoSheetSize, TargetSizeMm, auto_board_array_plan,
+    auto_board_array_plan_for_sheet,
 };
 use crate::generated::GeneratedLayerFeature;
 use crate::geometry;
@@ -446,7 +447,7 @@ fn minimum_auto_options(
         columns,
         rows,
         board_margin_mm,
-        edge_rail_mm: BoardMarginMm::all(MIN_EDGE_RAIL_WIDTH_MM),
+        edge_rail_mm: BoardMarginMm::all(AUTO_MIN_EDGE_RAIL_MM),
     }
 }
 

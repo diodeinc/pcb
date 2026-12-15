@@ -3,10 +3,11 @@
 //!
 //! The frame between the array edge and the routed slots is free once the
 //! tooling holes and fiducials are placed. Everything here but the row and
-//! column labels stays in its outer 5 mm. The pair of rails without rail
-//! tooling is the canvas: one rail names the maker and the sheet, the other
-//! carries the Data Matrix and the title block. Each side is laid out as it
-//! is read, the bottom mirrored, in the orientation the array is emitted in.
+//! column labels stays in a band from 1.5 mm to 5.7 mm in from the edge. The
+//! pair of rails without rail tooling is the canvas: one rail names the maker
+//! and the sheet, the other carries the Data Matrix and the title block. Each
+//! side is laid out as it is read, the bottom mirrored, in the orientation the
+//! array is emitted in.
 //!
 //! Placement is one rule: pieces are placed in a fixed order, each at its home
 //! on a canvas rail, else at the first spare place with room, else not at all.
@@ -720,10 +721,10 @@ impl Panel {
                     .count()
             };
             let inboard = self.frame[rail as usize] - GRID_LABEL_INSET_MM - across;
-            let depth = if fitting(inboard) >= fitting(1.0) {
+            let depth = if fitting(inboard) >= fitting(EDGE_MM) {
                 inboard
             } else {
-                1.0
+                EDGE_MM
             };
             for (near, label) in &labels {
                 self.put(rail, depth, label, *near, 0.0);
