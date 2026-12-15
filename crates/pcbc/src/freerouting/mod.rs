@@ -181,23 +181,7 @@ pub fn execute(
 /// Import a Specctra SES session file into the board via `pcbnew`, filling
 /// zones and saving the result.
 fn import_ses(board_path: &Path, ses_path: &Path) -> Result<()> {
-    let script = r#"
-import pcbnew
-import sys
-
-brd_filename = sys.argv[1]
-ses_filename = sys.argv[2]
-brd = pcbnew.LoadBoard(brd_filename)
-if not pcbnew.ImportSpecctraSES(brd, ses_filename):
-    sys.exit("Failed to import SES file into board")
-
-filler = pcbnew.ZONE_FILLER(brd)
-if not filler.Fill(brd.Zones()):
-    sys.exit("Failed to fill zones after SES import")
-
-if not pcbnew.SaveBoard(brd_filename, brd):
-    sys.exit("Failed to save board after SES import")
-"#;
+    let script = include_str!("import_ses.py");
 
     PythonScriptBuilder::new(script)
         .arg(board_path.to_string_lossy())
@@ -358,16 +342,7 @@ fn find_or_download_freerouting_jar(expected_hash: &[u8; 32]) -> Result<PathBuf>
 }
 
 fn export_dsn(board_path: &Path, dsn_path: &Path) -> Result<()> {
-    let script = r#"
-import pcbnew
-import sys
-
-brd_filename = sys.argv[1]
-dsn_filename = sys.argv[2]
-brd = pcbnew.LoadBoard(brd_filename)
-if not pcbnew.ExportSpecctraDSN(brd, dsn_filename):
-    sys.exit("Failed to export DSN file from board")
-"#;
+    let script = include_str!("export_dsn.py");
 
     PythonScriptBuilder::new(script)
         .arg(board_path.to_string_lossy())
