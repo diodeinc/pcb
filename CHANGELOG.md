@@ -8,6 +8,8 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+## [0.4.114] - 2026-12-15
+
 ### Added
 
 - `pcb ipc board-array create` declares an area on each board for the board's own serial: a square for an inverse QR code, printed light on the bare solder mask, as a `diode.marking_area` of `board_serial_qr` on the board cell. The square is the symbol alone; the mask around it is its quiet zone. It is the design's `QR` part when the board is bare of legend ink there and for the quiet zone around it, otherwise the clearest free 5 mm square on the top, or on the bottom when the top has none. A board with no room for one gets none. Pass `--no-board-serial` to leave the boards unmarked.
@@ -2808,7 +2810,8 @@ Tvs(package="DO-214AA", direction="Unidirectional", reverse_standoff_voltage="24
 - Error on invalid type passed to `io()`
 - Format the auto-generated component .zen files
 
-[Unreleased]: https://github.com/diodeinc/pcb/compare/v0.4.113...HEAD
+[Unreleased]: https://github.com/diodeinc/pcb/compare/v0.4.114...HEAD
+[0.4.114]: https://github.com/diodeinc/pcb/compare/v0.4.113...v0.4.114
 [0.4.113]: https://github.com/diodeinc/pcb/compare/v0.4.112...v0.4.113
 [0.4.112]: https://github.com/diodeinc/pcb/compare/v0.4.111...v0.4.112
 [0.4.111]: https://github.com/diodeinc/pcb/compare/v0.4.110...v0.4.111
