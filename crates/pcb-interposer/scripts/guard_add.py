@@ -1,68 +1,46 @@
+"""Guard what the router must keep off, before routing.
+
+Request: `board`, `rules`, and `rings`: "rings" to ring every GND pad and
+reserve its escape via, "sites" to reserve only a via site overlapping each
+(inner GND planes), "none" for no GND guard. Reply: `sites`, the escape via
+sites reserved, in mm. See `src/guard.rs` for why each guard is there.
+"""
+
+from __future__ import annotations
+
 import math
-import sys
 
 import pcbnew
+from interposer import Rules, disk, guard, radius_of, reply, request, rim_sites, save
 
-board_path, name, margin, clearance, sites_path, rings = sys.argv[1:7]
-MODE = rings  # "rings" | "sites" | "none"
+req = request()
+rules = Rules(req["rules"])
+board_path, name = req["board"], rules.guard_name
+MODE = req["rings"]
 board = pcbnew.LoadBoard(board_path)
 gnd = board.FindNet("GND").GetNetCode()
 
-MARGIN = pcbnew.FromMM(float(margin))
-CLEARANCE = pcbnew.FromMM(float(clearance))
-VIA_RADIUS = pcbnew.FromMM(0.3)
+CLEARANCE = rules.pour_clearance
+# How far a GND pad's ring reaches past the pad: the thermal gap, a ring
+# of fill above its 0.25 minimum thickness, and the fill's clearance to
+# foreign tracks.
+MARGIN = pcbnew.FromMM(0.3) + pcbnew.FromMM(0.35) + CLEARANCE
+VIA_RADIUS = rules.via_radius
 # The via, the clearance foreign tracks keep, and a ring of fill joining
 # the via to the pour.
 SITE_GUARD = VIA_RADIUS + CLEARANCE + pcbnew.FromMM(0.3)
 # Minimum fill width plus the clearance on both sides, plus a hair.
 CORRIDOR = pcbnew.FromMM(0.25) + 2 * CLEARANCE + pcbnew.FromMM(0.2)
+# What an escape via beside a pad keeps from the pad's edge.
+SITE_GAP = pcbnew.FromMM(0.3)
 SITE_REACH = pcbnew.FromMM(4.0)
 SITE_STEP = pcbnew.FromMM(0.25)
-EDGE_KEEPIN = pcbnew.FromMM(0.75)
+EDGE_KEEPIN = rules.edge_keepin
 # Half the widest track (Power, 0.8 mm) plus a hair: the notch a guard
 # leaves around a foreign pad so any track can still end at its center.
 NOTCH_TRACK = pcbnew.FromMM(0.45)
-SIDES = 24
-
-
-def disk(center, radius):
-    poly = pcbnew.SHAPE_POLY_SET()
-    poly.NewOutline()
-    for k in range(SIDES):
-        angle = 2 * math.pi * k / SIDES
-        poly.Append(
-            center.x + round(radius * math.cos(angle)),
-            center.y + round(radius * math.sin(angle)),
-        )
-    return poly
-
-
-def guard(shape, layer, tracks=True):
-    for i in range(shape.OutlineCount()):
-        zone = pcbnew.ZONE(board)
-        zone.SetIsRuleArea(True)
-        zone.SetZoneName(name)
-        zone.SetLayer(layer)
-        zone.SetDoNotAllowTracks(tracks)
-        zone.SetDoNotAllowVias(True)
-        zone.SetDoNotAllowPads(False)
-        zone.SetDoNotAllowFootprints(False)
-        zone.SetDoNotAllowZoneFills(False)
-        outline = zone.Outline()
-        outline.NewOutline()
-        chain = shape.COutline(i)
-        for k in range(chain.PointCount()):
-            point = chain.CPoint(k)
-            outline.Append(point.x, point.y)
-        board.Add(zone)
-
 
 pads = [pad for footprint in board.GetFootprints() for pad in footprint.Pads()]
-
-
-def radius_of(pad):
-    size = pad.GetSize()
-    return max(size.x, size.y) // 2
 
 
 def notched(shape, layer):
@@ -80,7 +58,9 @@ def notched(shape, layer):
 
 inside = pcbnew.SHAPE_POLY_SET()
 board.GetBoardPolygonOutlines(inside, False)
-inside.Deflate(EDGE_KEEPIN, pcbnew.CORNER_STRATEGY_ROUND_ALL_CORNERS, pcbnew.FromMM(0.01))
+inside.Deflate(
+    EDGE_KEEPIN, pcbnew.CORNER_STRATEGY_ROUND_ALL_CORNERS, pcbnew.FromMM(0.01)
+)
 blockers = [pad for pad in pads if pad.GetNetCode() != gnd]
 
 
@@ -92,29 +72,25 @@ def site_ok(point):
         for layer in (pcbnew.F_Cu, pcbnew.B_Cu):
             if not other.IsOnLayer(layer):
                 continue
-            reach = radius_of(other) + max(other.GetOwnClearance(layer), CLEARANCE) + VIA_RADIUS
+            reach = (
+                radius_of(other)
+                + max(other.GetOwnClearance(layer), CLEARANCE)
+                + VIA_RADIUS
+            )
             if (other.GetPosition() - point).EuclideanNorm() < reach:
                 return False
     return True
 
 
-RIM_LAP = pcbnew.FromMM(0.05)
-RIM_DIRECTIONS = [(0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1), (-1, 0), (1, 0)]
-
-
-def escape_site(pad, gap=pcbnew.FromMM(0.3)):
+def escape_site(pad, gap=SITE_GAP):
     center = pad.GetPosition()
     soldered = pad.IsOnLayer(pcbnew.F_Paste) or pad.IsOnLayer(pcbnew.B_Paste)
     if not soldered:
         # A land: on its rim, the via's copper lapping the land's and its
         # hole under the mask, so the bed's pogo lands on unbroken gold;
         # across the land rows first, where neighboring lands leave room.
-        reach = radius_of(pad) + VIA_RADIUS - RIM_LAP
-        for dx, dy in RIM_DIRECTIONS:
-            norm = math.hypot(dx, dy)
-            point = pcbnew.VECTOR2I(
-                center.x + round(reach * dx / norm), center.y + round(reach * dy / norm)
-            )
+        for x, y in rim_sites(center.x, center.y, radius_of(pad), VIA_RADIUS):
+            point = pcbnew.VECTOR2I(x, y)
             if site_ok(point):
                 return point
         if site_ok(center):
@@ -125,7 +101,8 @@ def escape_site(pad, gap=pcbnew.FromMM(0.3)):
         for k in range(steps):
             angle = 2 * math.pi * k / steps
             point = pcbnew.VECTOR2I(
-                center.x + round(r * math.cos(angle)), center.y + round(r * math.sin(angle))
+                center.x + round(r * math.cos(angle)),
+                center.y + round(r * math.sin(angle)),
             )
             if site_ok(point):
                 return point
@@ -139,7 +116,12 @@ def corridor(a, b, width=CORRIDOR):
     nx, ny = -dy / length * width / 2, dx / length * width / 2
     poly = pcbnew.SHAPE_POLY_SET()
     poly.NewOutline()
-    for x, y in ((a.x + nx, a.y + ny), (b.x + nx, b.y + ny), (b.x - nx, b.y - ny), (a.x - nx, a.y - ny)):
+    for x, y in (
+        (a.x + nx, a.y + ny),
+        (b.x + nx, b.y + ny),
+        (b.x - nx, b.y - ny),
+        (a.x - nx, a.y - ny),
+    ):
         poly.Append(round(x), round(y))
     return poly
 
@@ -157,7 +139,7 @@ for i in range(edges.OutlineCount()):
         a, b = chain.CPoint(k), chain.CPoint((k + 1) % chain.PointCount())
         if a != b:
             for layer in (pcbnew.F_Cu, pcbnew.B_Cu):
-                guard(corridor(a, b, 2 * EDGE_KEEPIN), layer, tracks=False)
+                guard(board, name, corridor(a, b, 2 * EDGE_KEEPIN), layer, tracks=False)
 
 
 for footprint in board.GetFootprints():
@@ -172,13 +154,13 @@ for footprint in board.GetFootprints():
             # drawn from its narrow side.
             radius = max(size.x, size.y) // 2 + pad.GetOwnClearance(pcbnew.F_Cu)
             for layer in (pcbnew.F_Cu, pcbnew.B_Cu):
-                guard(disk(pad.GetPosition(), radius), layer)
+                guard(board, name, disk(pad.GetPosition(), radius), layer)
         elif fiducial:
             # Netless, so the router ignores its clearance.
             for layer in (pcbnew.F_Cu, pcbnew.B_Cu):
                 if pad.IsOnLayer(layer):
                     radius = radius_of(pad) + pad.GetOwnClearance(layer)
-                    guard(disk(pad.GetPosition(), radius), layer)
+                    guard(board, name, disk(pad.GetPosition(), radius), layer)
         elif pad.GetNetCode() == gnd and MODE == "sites":
             # Over GND planes: only a via site overlapping the pad (in it,
             # on a land), kept clear of tracks by the via's own clearance.
@@ -186,7 +168,12 @@ for footprint in board.GetFootprints():
             if site is not None:
                 sites.append(site)
                 for layer in (pcbnew.F_Cu, pcbnew.B_Cu):
-                    guard(notched(disk(site, VIA_RADIUS + CLEARANCE), layer), layer)
+                    guard(
+                        board,
+                        name,
+                        notched(disk(site, VIA_RADIUS + CLEARANCE), layer),
+                        layer,
+                    )
         elif pad.GetNetCode() == gnd and MODE == "rings":
             layer = pcbnew.F_Cu if pad.IsOnLayer(pcbnew.F_Cu) else pcbnew.B_Cu
             other_layer = pcbnew.B_Cu if layer == pcbnew.F_Cu else pcbnew.F_Cu
@@ -198,11 +185,13 @@ for footprint in board.GetFootprints():
                 if site != center:
                     shape.BooleanAdd(corridor(center, site))
                     shape.BooleanAdd(disk(site, SITE_GUARD))
-                guard(notched(disk(site, SITE_GUARD), other_layer), other_layer)
-            guard(notched(shape, layer), layer)
+                guard(
+                    board,
+                    name,
+                    notched(disk(site, SITE_GUARD), other_layer),
+                    other_layer,
+                )
+            guard(board, name, notched(shape, layer), layer)
 
-if not pcbnew.SaveBoard(board_path, board):
-    sys.exit("Failed to save guarded board")
-with open(sites_path, "w") as out:
-    for site in sites:
-        out.write(f"{pcbnew.ToMM(site.x)} {pcbnew.ToMM(site.y)}\n")
+save(board, board_path, "guarded")
+reply(sites=[[pcbnew.ToMM(site.x), pcbnew.ToMM(site.y)] for site in sites])

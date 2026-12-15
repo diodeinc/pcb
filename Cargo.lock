@@ -3671,6 +3671,7 @@ dependencies = [
  "pcb-kicad",
  "pcb-sch",
  "pcb-sexpr",
+ "serde",
  "serde_json",
  "tempfile",
 ]

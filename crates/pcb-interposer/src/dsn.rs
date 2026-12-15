@@ -13,19 +13,18 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use serde_json::json;
 
 use crate::bed::HvClearance;
 use crate::emit::HV_CLASSES;
-
-const SCRIPT: &str = include_str!("../scripts/dsn_expose.py");
+use crate::script;
 
 /// Rewrite the DSN at `dsn_path` in place so FreeRouting keeps `hv`'s
 /// exposed clearance at bare copper and its coated one elsewhere.
 pub fn expose(dsn_path: &Path, hv: HvClearance) -> Result<()> {
-    pcb_kicad::PythonScriptBuilder::new(SCRIPT)
-        .arg(dsn_path.to_string_lossy())
-        .arg(hv.exposed.to_string())
-        .arg(HV_CLASSES.join(","))
-        .run()
-        .context("hold high-voltage clearance at exposed copper in the DSN")
+    script::run(
+        &script::DSN_EXPOSE,
+        &json!({ "dsn": dsn_path, "exposed": hv.exposed, "hot_classes": HV_CLASSES }),
+    )
+    .context("hold high-voltage clearance at exposed copper in the DSN")
 }

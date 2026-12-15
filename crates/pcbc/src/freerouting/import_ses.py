@@ -1,5 +1,8 @@
-import pcbnew
+from __future__ import annotations
+
 import sys
+
+import pcbnew
 
 brd_filename = sys.argv[1]
 ses_filename = sys.argv[2]

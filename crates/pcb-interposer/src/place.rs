@@ -40,8 +40,11 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use serde::Deserialize;
+use serde_json::json;
 
 use crate::Regions;
+use crate::script;
 
 /// The largest footprint, along either axis, that may sit under the DUT:
 /// about a 1210 chip, well under 2 mm tall.
@@ -50,10 +53,6 @@ pub const UNDER_DUT_MM: f64 = 4.0;
 /// What a placed part keeps to its neighbours and to the board's edge.
 const GAP_MM: f64 = 0.5;
 const EDGE_MM: f64 = 1.0;
-
-const PLACE_SCRIPT: &str = include_str!("../scripts/place.py");
-
-const UNROUTE_SCRIPT: &str = include_str!("../scripts/unroute.py");
 
 /// What [`place`] did and found.
 #[derive(Debug, Default)]
@@ -99,27 +98,28 @@ pub fn under(board_path: &Path, regions: Regions) -> Result<Vec<String>> {
 }
 
 fn run(board_path: &Path, regions: Regions, mode: &str) -> Result<Placed> {
-    let report = tempfile::NamedTempFile::new().context("create placement report file")?;
     let under = regions.under_dut;
-    let numbers = regions
-        .board
-        .into_iter()
-        .chain(regions.dut)
-        .chain([under, GAP_MM, EDGE_MM])
-        .chain(regions.shroud.into_iter().flatten());
-    pcb_kicad::PythonScriptBuilder::new(PLACE_SCRIPT)
-        .arg(board_path.to_string_lossy())
-        .arg(report.path().to_string_lossy())
-        .arg(mode)
-        .args(numbers.map(|v| v.to_string()))
-        .run()
-        .context("place new parts")?;
-    let report = std::fs::read_to_string(report.path()).context("read placement report")?;
-    let failed: Vec<&str> = report
-        .lines()
-        .filter_map(|line| line.strip_prefix("failed "))
-        .collect();
-    if let (false, Some([x0, y0, x1, y1])) = (failed.is_empty(), regions.shroud) {
+    #[derive(Deserialize)]
+    struct Reply {
+        placed: Vec<String>,
+        failed: Vec<String>,
+        under: Vec<String>,
+    }
+    let reply: Reply = script::run(
+        &script::PLACE,
+        &json!({
+            "board": board_path,
+            "mode": mode,
+            "board_rect": regions.board,
+            "dut_rect": regions.dut,
+            "under_dut": under,
+            "shroud": regions.shroud,
+            "gap": GAP_MM,
+            "edge": EDGE_MM,
+        }),
+    )
+    .context("place new parts")?;
+    if let (false, Some([x0, y0, x1, y1])) = (reply.failed.is_empty(), regions.shroud) {
         anyhow::bail!(
             "no room on the interposer for {}: the fixture's upper shroud covers x {x0:.1} to \
              {x1:.1}, y {y0:.1} to {y1:.1} mm and has holes for the spring pins only, so a new \
@@ -127,27 +127,20 @@ fn run(board_path: &Path, regions: Regions, mode: &str) -> Result<Placed> {
              such parts, set when its project is first written: write a new project for one. \
              Otherwise place the part by hand, cut the shroud to clear it, and route with \
              --allow-under-shroud",
-            failed.join(", ")
+            reply.failed.join(", ")
         );
     }
-    if !failed.is_empty() {
+    if !reply.failed.is_empty() {
         anyhow::bail!(
             "no room on the interposer for {}: a part over {under} mm or with through holes has \
              to sit outside the DUT's shadow; place it by hand, or on a panel larger than the \
              bed's zone make room with a wider --front-strip",
-            failed.join(", ")
+            reply.failed.join(", ")
         );
     }
-    let lines = |prefix: &str| -> Vec<String> {
-        report
-            .lines()
-            .filter_map(|line| line.strip_prefix(prefix))
-            .map(str::to_string)
-            .collect()
-    };
     Ok(Placed {
-        placed: lines("placed "),
-        under: lines("under "),
+        placed: reply.placed,
+        under: reply.under,
     })
 }
 
@@ -232,14 +225,13 @@ fn any_off_board(text: &str, [x0, y0, x1, y1]: [f64; 4]) -> bool {
 /// Remove every track and via of the board at `board_path` that is not
 /// locked. Returns how many went.
 pub fn unroute(board_path: &Path) -> Result<usize> {
-    let report = tempfile::NamedTempFile::new().context("create unroute report file")?;
-    pcb_kicad::PythonScriptBuilder::new(UNROUTE_SCRIPT)
-        .arg(board_path.to_string_lossy())
-        .arg(report.path().to_string_lossy())
-        .run()
+    #[derive(Deserialize)]
+    struct Reply {
+        removed: usize,
+    }
+    let reply: Reply = script::run(&script::UNROUTE, &script::board(board_path))
         .context("remove the board's routing")?;
-    let count = std::fs::read_to_string(report.path()).context("read unroute report")?;
-    count.trim().parse().context("parse unroute report")
+    Ok(reply.removed)
 }
 
 #[cfg(test)]

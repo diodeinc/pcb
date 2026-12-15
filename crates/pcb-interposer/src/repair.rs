@@ -15,42 +15,31 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use serde::Deserialize;
+use serde_json::json;
 
-use crate::bed::Bed;
-use crate::emit::HV_CLASSES;
-use crate::guard::GUARD_NAME;
-
-const SCRIPT: &str = include_str!("../scripts/repair.py");
+use crate::script::{self, Rules};
 
 /// How many vias of the board break the bed's high-voltage clearance at
 /// a pad or the copper-to-edge clearance.
-pub fn violations(board_path: &Path, bed: Bed) -> Result<usize> {
-    run(board_path, bed, "check").context("check via clearances")
+pub fn violations(board_path: &Path, rules: &Rules) -> Result<usize> {
+    run(board_path, rules, false).context("check via clearances")
 }
 
 /// Rip up the nets of every via [`violations`] counts and guard the pads
 /// they came too close to; returns the count.
-pub fn rip_up(board_path: &Path, bed: Bed) -> Result<usize> {
-    run(board_path, bed, "rip").context("rip up vias breaking clearance")
+pub fn rip_up(board_path: &Path, rules: &Rules) -> Result<usize> {
+    run(board_path, rules, true).context("rip up vias breaking clearance")
 }
 
-fn run(board_path: &Path, bed: Bed, mode: &str) -> Result<usize> {
-    let report = tempfile::NamedTempFile::new().context("create via report file")?;
-    let exposed = bed
-        .hv_clearance()
-        .map(|hv| hv.exposed.to_string())
-        .unwrap_or_default();
-    pcb_kicad::PythonScriptBuilder::new(SCRIPT)
-        .arg(board_path.to_string_lossy())
-        .arg(GUARD_NAME)
-        .arg(mode)
-        .arg(exposed)
-        .arg(HV_CLASSES.join(","))
-        .arg(report.path().to_string_lossy())
-        .run()?;
-    std::fs::read_to_string(report.path())
-        .context("read via report")?
-        .trim()
-        .parse()
-        .context("malformed via report")
+fn run(board_path: &Path, rules: &Rules, rip: bool) -> Result<usize> {
+    #[derive(Deserialize)]
+    struct Reply {
+        violations: usize,
+    }
+    let reply: Reply = script::run(
+        &script::REPAIR,
+        &json!({ "board": board_path, "rules": rules, "rip": rip }),
+    )?;
+    Ok(reply.violations)
 }

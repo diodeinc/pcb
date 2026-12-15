@@ -1,8 +1,13 @@
-import sys
+"""Count the connections the board still lacks, by KiCad's connectivity.
+
+Request: `board`. Reply: `unconnected`.
+"""
+
+from __future__ import annotations
 
 import pcbnew
+from interposer import reply, request
 
-board = pcbnew.LoadBoard(sys.argv[1])
+board = pcbnew.LoadBoard(request()["board"])
 board.BuildConnectivity()
-with open(sys.argv[2], "w") as report:
-    report.write(str(board.GetConnectivity().GetUnconnectedCount(True)))
+reply(unconnected=board.GetConnectivity().GetUnconnectedCount(True))

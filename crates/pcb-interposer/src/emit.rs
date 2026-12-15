@@ -438,7 +438,7 @@ pub fn board(
             priority: None,
             hatch_pitch: 0.5,
             connect_pads: ZoneConnect::Thermal,
-            connect_clearance: 0.25,
+            connect_clearance: POUR_CLEARANCE_MM,
             min_thickness: 0.25,
             fill: ZoneFill {
                 enabled: true,
@@ -809,6 +809,9 @@ pub fn project(bed: Bed, plan: Option<&Plan>, layers: Layers) -> String {
     });
     serde_json::to_string_pretty(&doc).expect("project serializes") + "\n"
 }
+
+/// The GND pours' clearance to foreign copper.
+pub(crate) const POUR_CLEARANCE_MM: f64 = 0.25;
 
 /// Every net class's via.
 pub(crate) const VIA_DIA_MM: f64 = 0.6;

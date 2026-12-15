@@ -1,19 +1,28 @@
+"""Stitch the routed board's GND with vias, and refill its zones.
+
+Request: `board`, `rules`, and `sites`: the escape via sites reserved
+before routing (`guard_add.py`), in mm, which are drilled first. Reply:
+`stitched`, the stitch vias placed, and `orphans`, the GND pads (mm) no via
+could join to the main pour. See `src/stitch.rs` for the placement rule.
+"""
+
+from __future__ import annotations
+
 import math
 import sys
 
 import pcbnew
+from interposer import Rules, reply, request, rim_sites, save
 
-board_path, report_path, sites_arg = sys.argv[1], sys.argv[2], sys.argv[3]
-# Escape sites reserved before routing (`guard`), in mm.
-escape_sites = [
-    (pcbnew.FromMM(float(x)), pcbnew.FromMM(float(y)))
-    for x, y in (site.split(",") for site in sites_arg.split(";") if site)
-]
+req = request()
+rules = Rules(req["rules"])
+board_path = req["board"]
+escape_sites = [(pcbnew.FromMM(x), pcbnew.FromMM(y)) for x, y in req["sites"]]
 
 ERR = pcbnew.FromMM(0.01)
-VIA_WIDTH = pcbnew.FromMM(0.6)
-VIA_DRILL = pcbnew.FromMM(0.3)
-VIA_RADIUS = VIA_WIDTH // 2
+VIA_WIDTH = rules.via_width
+VIA_DRILL = rules.via_drill
+VIA_RADIUS = rules.via_radius
 # The board's min hole-to-copper constraint; NPTH pads carry no netclass
 # clearance, so this is what actually bounds a via near a tooling hole.
 HOLE_CLEARANCE = pcbnew.FromMM(0.25)
@@ -25,8 +34,7 @@ VIA_CLEARANCE = pcbnew.FromMM(0.2)
 ENVELOPE_EXTRA = pcbnew.FromMM(0.02)
 PITCH = pcbnew.FromMM(2.54)
 MIN_SEP = pcbnew.FromMM(1.8)
-# Copper-to-edge clearance + via radius.
-EDGE_KEEPIN = pcbnew.FromMM(0.75)
+EDGE_KEEPIN = rules.edge_keepin
 RING_INSET = pcbnew.FromMM(1.0)
 
 board = pcbnew.LoadBoard(board_path)
@@ -41,7 +49,11 @@ board.GetBoardPolygonOutlines(outline, False)
 inside = pcbnew.SHAPE_POLY_SET(outline)
 inside.Deflate(EDGE_KEEPIN, pcbnew.CORNER_STRATEGY_ROUND_ALL_CORNERS, ERR)
 for item in list(board.GetTracks()):
-    if item.GetClass() == "PCB_VIA" and item.GetNetCode() == gnd and not inside.Collide(item.GetPosition()):
+    if (
+        item.GetClass() == "PCB_VIA"
+        and item.GetNetCode() == gnd
+        and not inside.Collide(item.GetPosition())
+    ):
         board.Remove(item)
 
 obstacles = pcbnew.SHAPE_POLY_SET()
@@ -65,7 +77,10 @@ def add(item, layer, poly, extra=0):
 # pad center clears its own face by construction but must still clear
 # the copper of every other layer it crosses: the opposite face's, and
 # an inner signal layer's tracks.
-layer_obstacles = {pcbnew.F_Cu: pcbnew.SHAPE_POLY_SET(), pcbnew.B_Cu: pcbnew.SHAPE_POLY_SET()}
+layer_obstacles = {
+    pcbnew.F_Cu: pcbnew.SHAPE_POLY_SET(),
+    pcbnew.B_Cu: pcbnew.SHAPE_POLY_SET(),
+}
 
 for track in board.GetTracks():
     layer = pcbnew.F_Cu if track.Type() == pcbnew.PCB_VIA_T else track.GetLayer()
@@ -83,7 +98,9 @@ for footprint in board.GetFootprints():
             add(pad, layer, obstacles)
             add(pad, layer, layer_obstacles[layer])
         elif layer == pcbnew.B_Cu:
-            gnd_land_centers.append((pad.GetPosition().x, pad.GetPosition().y, pad.GetSize().x // 2))
+            gnd_land_centers.append(
+                (pad.GetPosition().x, pad.GetPosition().y, pad.GetSize().x // 2)
+            )
 
 obstacles.Simplify()
 envelope.Simplify()
@@ -147,17 +164,10 @@ def place(x, y):
 # mask, so the bed's pogo tip lands on unbroken gold; across the land
 # rows first, where the neighboring lands leave room. A land with no
 # clear rim site takes the via at its center.
-RIM_LAP = pcbnew.FromMM(0.05)
-RIM_DIRECTIONS = [(0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1), (-1, 0), (1, 0)]
 for x, y in escape_sites:
     place(x, y)
 for x, y, radius in gnd_land_centers:
-    reach = radius + VIA_RADIUS - RIM_LAP
-    rim = (
-        (round(x + reach * dx / math.hypot(dx, dy)), round(y + reach * dy / math.hypot(dx, dy)))
-        for dx, dy in RIM_DIRECTIONS
-    )
-    if not any(place(rx, ry) for rx, ry in rim):
+    if not any(place(rx, ry) for rx, ry in rim_sites(x, y, radius, VIA_RADIUS)):
         place(x, y)
 for chain in chains(envelope):
     for x, y in samples(chain):
@@ -166,15 +176,21 @@ for chain in chains(ring):
     for x, y in samples(chain):
         place(x, y)
 
-for x, y in accepted:
+
+def drill(point):
+    """Set a GND via at `point`."""
     via = pcbnew.PCB_VIA(board)
     via.SetViaType(pcbnew.VIATYPE_THROUGH)
-    via.SetPosition(pcbnew.VECTOR2I(x, y))
+    via.SetPosition(point)
     via.SetWidth(VIA_WIDTH)
     via.SetDrill(VIA_DRILL)
     via.SetLayerPair(pcbnew.F_Cu, pcbnew.B_Cu)
     via.SetNetCode(gnd)
     board.Add(via)
+
+
+for x, y in accepted:
+    drill(pcbnew.VECTOR2I(x, y))
 
 filler = pcbnew.ZONE_FILLER(board)
 if not filler.Fill(board.Zones()):
@@ -205,14 +221,7 @@ orphans = []
 
 def add_via(pt):
     global rescued
-    via = pcbnew.PCB_VIA(board)
-    via.SetViaType(pcbnew.VIATYPE_THROUGH)
-    via.SetPosition(pt)
-    via.SetWidth(VIA_WIDTH)
-    via.SetDrill(VIA_DRILL)
-    via.SetLayerPair(pcbnew.F_Cu, pcbnew.B_Cu)
-    via.SetNetCode(gnd)
-    board.Add(via)
+    drill(pt)
     accepted.append((pt.x, pt.y))
     rescued += 1
 
@@ -226,6 +235,8 @@ for zone in board.Zones():
         for layer in (pcbnew.F_Cu, pcbnew.B_Cu):
             if zone.IsOnLayer(layer):
                 gnd_fills[layer] = zone.GetFilledPolysList(layer)
+
+
 def in_pad_via(x, y, top, radius):
     # A GND via whose copper already laps the pad (the router's, a stitch
     # or an earlier rescue) bridges it.
@@ -234,7 +245,10 @@ def in_pad_via(x, y, top, radius):
         for track in board.GetTracks()
         if track.Type() == pcbnew.PCB_VIA_T and track.GetNetCode() == gnd
     ]
-    if any((ox - x) ** 2 + (oy - y) ** 2 < (radius + VIA_RADIUS) ** 2 for ox, oy in vias + accepted):
+    if any(
+        (ox - x) ** 2 + (oy - y) ** 2 < (radius + VIA_RADIUS) ** 2
+        for ox, oy in vias + accepted
+    ):
         return
     # In-pad candidates: the via clears this face inside its own pad, but
     # each spot must clear the copper of every other layer and keep its
@@ -243,7 +257,10 @@ def in_pad_via(x, y, top, radius):
     crossed = [mask for layer, mask in layer_obstacles.items() if layer != own]
     step = pcbnew.FromMM(0.35)
     spots = [(x, y)] + [
-        (x + round(step * math.cos(k * math.pi / 3)), y + round(step * math.sin(k * math.pi / 3)))
+        (
+            x + round(step * math.cos(k * math.pi / 3)),
+            y + round(step * math.sin(k * math.pi / 3)),
+        )
         for k in range(6)
     ]
     spot = next(
@@ -372,7 +389,9 @@ def gnd_clusters():
     pad_nodes = []
     for x, y, top, radius in gnd_pads:
         layer = pcbnew.F_Cu if top else pcbnew.B_Cu
-        touching = islands_at(pcbnew.VECTOR2I(x, y), layer, radius + pcbnew.FromMM(0.05))
+        touching = islands_at(
+            pcbnew.VECTOR2I(x, y), layer, radius + pcbnew.FromMM(0.05)
+        )
         join(touching)
         pad_nodes.append(((x, y, top, radius), touching))
     via_nodes = []
@@ -479,10 +498,8 @@ if len(roots) > 1:
         if root != main:
             orphans.extend((x, y) for x, y, _, _ in pads_cut)
 
-if not pcbnew.SaveBoard(board_path, board):
-    sys.exit("Failed to save stitched board")
-
-with open(report_path, "w") as report:
-    report.write(f"{len(stitched)}\n")
-    for x, y in orphans:
-        report.write(f"{pcbnew.ToMM(x):.2f} {pcbnew.ToMM(y):.2f}\n")
+save(board, board_path, "stitched")
+reply(
+    stitched=len(stitched),
+    orphans=[[pcbnew.ToMM(x), pcbnew.ToMM(y)] for x, y in orphans],
+)

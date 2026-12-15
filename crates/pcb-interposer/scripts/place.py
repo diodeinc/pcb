@@ -1,14 +1,31 @@
-import sys
+"""Find a place on the board for every part that is not on it yet.
+
+Request: `board`; `mode` (below); `board_rect` and `dut_rect`, the board
+and the DUT's sheet over it, as [x0, y0, x1, y1] in mm; `under_dut`, the
+largest part that may go under the DUT (0 for none); `shroud`, the upper
+shroud's footprint or null, which no part goes under; `gap`, what parts
+keep from each other; `edge`, what they keep from the board's edge. Reply:
+`placed`, a line for each part moved onto the board; `failed`, the parts
+with no room; `under`, the parts found under the shroud, or under the DUT
+where none may be, each with its outline. See `src/place.rs`.
+"""
+
+from __future__ import annotations
 
 import pcbnew
+from interposer import reply, request
 
-# MODE: "place"; "reroute", to place on a board whose unlocked tracks are
-# about to be routed again, so are in nothing's way; or "check", to place
-# nothing and only report what is under the shroud or the DUT.
-board_path, report_path, MODE = sys.argv[1:4]
-BX0, BY0, BX1, BY1, DX0, DY0, DX1, DY1, UNDER, GAP, EDGE = [float(v) for v in sys.argv[4:15]]
+req = request()
+board_path = req["board"]
+# "place"; "reroute", to place on a board whose unlocked tracks are about
+# to be routed again, so are in nothing's way; or "check", to place nothing
+# and only report what is under the shroud or the DUT.
+MODE = req["mode"]
+BX0, BY0, BX1, BY1 = req["board_rect"]
+DX0, DY0, DX1, DY1 = req["dut_rect"]
+UNDER, GAP, EDGE = req["under_dut"], req["gap"], req["edge"]
 # The upper shroud's footprint, on a bed whose fixture has one.
-SHROUD = tuple(float(v) for v in sys.argv[15:19]) or None
+SHROUD = req.get("shroud")
 # The generator's own footprints, by name.
 OWN = ("806-22-001-30-0xx191", "Alignment_", "ToolingHole_", "Mate_Pad_", "Fiducial_")
 STEP = 0.5
@@ -39,7 +56,12 @@ def through(fp):
 
 
 def overlaps(a, b, gap):
-    return a[0] < b[2] + gap and b[0] < a[2] + gap and a[1] < b[3] + gap and b[1] < a[3] + gap
+    return (
+        a[0] < b[2] + gap
+        and b[0] < a[2] + gap
+        and a[1] < b[3] + gap
+        and b[1] < a[3] + gap
+    )
 
 
 def inside(fp):
@@ -63,7 +85,9 @@ def generated(fp):
 
 
 placed = [fp for fp in board.GetFootprints() if inside(fp)]
-loose = [fp for fp in board.GetFootprints() if not inside(fp)] if MODE != "check" else []
+loose = (
+    [fp for fp in board.GetFootprints() if not inside(fp)] if MODE != "check" else []
+)
 
 # What a part must keep off, by the face it is on: (rect, on top, on bottom).
 obstacles = []
@@ -77,7 +101,13 @@ for track in board.GetTracks():
     b = track.GetBoundingBox()
     rect = (mm(b.GetLeft()), mm(b.GetTop()), mm(b.GetRight()), mm(b.GetBottom()))
     via = track.GetClass() == "PCB_VIA"
-    obstacles.append((rect, via or track.GetLayer() == pcbnew.F_Cu, via or track.GetLayer() == pcbnew.B_Cu))
+    obstacles.append(
+        (
+            rect,
+            via or track.GetLayer() == pcbnew.F_Cu,
+            via or track.GetLayer() == pcbnew.B_Cu,
+        )
+    )
 
 # Where each net already has pads.
 anchors = {}
@@ -103,7 +133,9 @@ def airwire(fp):
     """How far each of the part's pads is from the nearest pad of its net."""
     total = 0.0
     for net, x, y in pads_of(fp):
-        near = [((x - ax) ** 2 + (y - ay) ** 2) ** 0.5 for ax, ay in anchors.get(net, [])]
+        near = [
+            ((x - ax) ** 2 + (y - ay) ** 2) ** 0.5 for ax, ay in anchors.get(net, [])
+        ]
         total += min(near) if near else 0.0
     return total
 
@@ -123,7 +155,10 @@ for fp in sorted(loose, key=lambda fp: (-area(fp), fp.GetReference())):
     # the board's front edge.
     near = [p for net, _, _ in pads_of(fp) for p in anchors.get(net, [])]
     if near:
-        target = (sum(p[0] for p in near) / len(near), sum(p[1] for p in near) / len(near))
+        target = (
+            sum(p[0] for p in near) / len(near),
+            sum(p[1] for p in near) / len(near),
+        )
     else:
         target = ((BX0 + BX1) / 2, BY0)
     best = None
@@ -145,13 +180,22 @@ for fp in sorted(loose, key=lambda fp: (-area(fp), fp.GetReference())):
                 if spot is not None and d >= spot[0]:
                     continue
                 cand = (x + rel[0], y + rel[1], x + rel[2], y + rel[3])
-                if cand[0] < BX0 + EDGE or cand[1] < BY0 + EDGE or cand[2] > BX1 - EDGE or cand[3] > BY1 - EDGE:
+                if (
+                    cand[0] < BX0 + EDGE
+                    or cand[1] < BY0 + EDGE
+                    or cand[2] > BX1 - EDGE
+                    or cand[3] > BY1 - EDGE
+                ):
                     continue
                 if big and overlaps(cand, (DX0, DY0, DX1, DY1), 0.0):
                     continue
                 if SHROUD and overlaps(cand, SHROUD, 0.0):
                     continue
-                if any(overlaps(cand, rect, GAP) for rect, top, bottom in obstacles if top or (both and bottom)):
+                if any(
+                    overlaps(cand, rect, GAP)
+                    for rect, top, bottom in obstacles
+                    if top or (both and bottom)
+                ):
                     continue
                 spot = (d, x, y)
         if spot is None:
@@ -169,7 +213,7 @@ for fp in sorted(loose, key=lambda fp: (-area(fp), fp.GetReference())):
     obstacles.append((rect_of(fp), True, both))
     for net, px, py in pads_of(fp):
         anchors.setdefault(net, []).append((px, py))
-    lines.append("%s at (%.1f, %.1f), turned %d°" % (fp.GetReference(), x, y, 90 * turn))
+    lines.append(f"{fp.GetReference()} at ({x:.1f}, {y:.1f}), turned {90 * turn}°")
 
 # A part on the top face under the fixture's upper shroud, which has
 # holes for spring pins only, or, with board beside the DUT, under the DUT.
@@ -180,15 +224,10 @@ for fp in board.GetFootprints():
     r = rect_of(fp)
     on_top = fp.GetLayer() == pcbnew.F_Cu and inside(fp) and not generated(fp)
     if on_top and any(overlaps(r, c, 0.0) for c in covered):
-        under.append("%s (x %.1f to %.1f, y %.1f to %.1f mm)" % (fp.GetReference(), r[0], r[2], r[1], r[3]))
+        under.append(
+            f"{fp.GetReference()} (x {r[0]:.1f} to {r[2]:.1f}, y {r[1]:.1f} to {r[3]:.1f} mm)"
+        )
 
 if lines:
     pcbnew.SaveBoard(board_path, board)
-with open(report_path, "w") as report:
-    report.write(
-        "\n".join(
-            ["placed " + line for line in lines]
-            + ["failed " + ref for ref in failed]
-            + ["under " + ref for ref in sorted(under)]
-        )
-    )
+reply(placed=lines, failed=failed, under=sorted(under))
