@@ -17,6 +17,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 - `pcb ipc interposer --layers 4-signal` leaves In2 for routing; `--layers 4` holds the Switchyard 60 V clearance on every net.
 - `pcb ipc interposer --probe-non-ict-footprints` probes `ict` test points on other footprints; each is warned about either way.
 - `pcb ipc interposer --ipc` states the Switchyard stack-dowel hole and slot tolerance.
+- `pcb ipc interposer --route --keep-routing <dir>` keeps each routing attempt's files: the DSN as FreeRouting was handed it, and the board before and after stitching.
 - TestPoint `ict="analog"` marks an analog-only contact.
 - `pcb ipc interposer --check` builds nothing and lists what a panel's ICT test points get wrong for the bed and fixture the other options ask for: footprint, role, pogo pitch, face, the bed's dowels and screws, the interposer's fiducials, boards left untested, lands, and the fixture's locating pins. Each finding has a stable code; `--check json` writes them for other tools, and the command fails when there are any. A build prints the same findings as its warnings, once each. `--check-warn <CODE>` reports findings of a code as warnings that do not fail the check; it is not to be used, since the fixture still tests less than the panel or cannot be built.
 - `pcb ipc interposer` warns of ICT-footprint test points under the 3.0 mm pogo pitch, on one board or across two neighbours, and of boards one press leaves untested.
