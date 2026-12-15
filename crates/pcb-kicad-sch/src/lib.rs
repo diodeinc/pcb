@@ -23,6 +23,7 @@ mod project;
 pub mod reconcile;
 mod repair;
 mod root_interface;
+mod shared;
 mod sheet_placements;
 mod source;
 mod symbol;

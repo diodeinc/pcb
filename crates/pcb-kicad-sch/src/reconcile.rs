@@ -251,19 +251,49 @@ pub fn sync_netlist_derived_symbol_properties(
     netlist: &Schematic,
 ) -> Result<bool> {
     let instances = component_slots::component_instances(netlist)?;
+    // A symbol on a shared sheet takes properties every instance agrees on;
+    // a disagreement is a divergence only full reconciliation resolves.
+    let mut paths = std::collections::BTreeMap::<_, Vec<String>>::new();
+    for managed in crate::connectivity::managed_symbol_slots(document)? {
+        paths
+            .entry(managed.location)
+            .or_default()
+            .push(managed.slot.component_path().to_string());
+    }
     let mut changed = false;
     for page in &mut document.pages {
         for item in &mut page.items {
             let crate::SchItem::Symbol(symbol) = item else {
                 continue;
             };
-            let Some(path) = symbol.field_value("Path") else {
+            let location = crate::connectivity::SymbolLocation {
+                page_id: page.id.clone(),
+                symbol_id: symbol.id.clone(),
+            };
+            let Some(paths) = paths.get(&location) else {
                 continue;
             };
-            let Some(instance) = instances.get(path) else {
-                continue;
-            };
-            changed |= sync_symbol_netlist_derived_properties(symbol, instance);
+            let mut synced = None::<crate::Symbol>;
+            let mut agreed = true;
+            for path in paths {
+                let Some(instance) = instances.get(path.as_str()) else {
+                    agreed = false;
+                    break;
+                };
+                let mut candidate = symbol.clone();
+                sync_symbol_netlist_derived_properties(&mut candidate, instance);
+                if synced.as_ref().is_some_and(|synced| synced != &candidate) {
+                    agreed = false;
+                    break;
+                }
+                synced = Some(candidate);
+            }
+            if let (true, Some(synced)) = (agreed, synced)
+                && &synced != symbol
+            {
+                *symbol = synced;
+                changed = true;
+            }
         }
     }
     Ok(changed)

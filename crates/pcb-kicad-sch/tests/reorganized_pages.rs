@@ -39,6 +39,7 @@ fn user_reorganized_page_stays_reconcilable() {
             Point::new(200.0, 99.0),
         )),
         file: SymbolField::new("Sheetfile", "user.kicad_sch", Point::new(200.0, 121.0)),
+        path: None,
         pins: Vec::new(),
         unsupported: Vec::new(),
     })));
@@ -118,6 +119,7 @@ fn cross_page_net_with_stale_page_scoped_drivers_repairs_to_global() {
             Point::new(200.0, 99.0),
         )),
         file: SymbolField::new("Sheetfile", "user.kicad_sch", Point::new(200.0, 121.0)),
+        path: None,
         pins: Vec::new(),
         unsupported: Vec::new(),
     })));

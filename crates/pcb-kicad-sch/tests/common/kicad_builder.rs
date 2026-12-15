@@ -103,6 +103,25 @@ impl KicadBuilder {
     }
 
     pub fn sheet(&mut self, file_name: &str, pins: &[(&str, (f64, f64))]) -> &mut Self {
+        self.sheet_with_path(file_name, None, pins)
+    }
+
+    /// A sheet whose instance places the Zener module `module_path`.
+    pub fn module_sheet(
+        &mut self,
+        file_name: &str,
+        module_path: &str,
+        pins: &[(&str, (f64, f64))],
+    ) -> &mut Self {
+        self.sheet_with_path(file_name, Some(module_path), pins)
+    }
+
+    fn sheet_with_path(
+        &mut self,
+        file_name: &str,
+        module_path: Option<&str>,
+        pins: &[(&str, (f64, f64))],
+    ) -> &mut Self {
         let id = self.id("sheet");
         let pins = pins
             .iter()
@@ -124,6 +143,8 @@ impl KicadBuilder {
             size: None,
             name: None,
             file: SymbolField::new("Sheetfile", file_name, Point::default()),
+            path: module_path
+                .map(|path| SymbolField::new("Path", path, Point::default()).with_hidden(true)),
             pins,
             unsupported: Vec::new(),
         })));

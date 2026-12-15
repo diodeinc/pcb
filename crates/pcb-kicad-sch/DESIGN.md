@@ -33,6 +33,37 @@ and sheets containing live content remain authoritative. Orphan power symbols,
 labels, wires, buses and bus entries alone do not retain obsolete pages. Scoped
 issue repairs do not prune pages.
 
+## Shared sheets
+
+One `.kicad_sch` file may place several Zener module instances. A sheet's
+hidden `Path` field names the module its instance places, relative to the
+module of the page that contains the sheet; sheets without one add nothing,
+so the root and every other page keep absolute paths. On a page instance
+under module `P`, a managed symbol's `Path` and a local label's name (or its
+`pcb:net` binding) are relative to `P`, the way KiCad scopes local labels to
+the sheet instance. A managed symbol's UUID derives from its written `Path`
+and unit, so all instances share it, and each instance's reference lives in
+the symbol's `(instances)` entry for that sheet path.
+
+Analysis resolves every page instance through its module. Reconciliation
+expands each page placed under a module into one virtual page per instance
+with absolute paths, reconciles the flat document as usual, and folds the
+result back. Instances whose pages are equal, apart from references,
+instance annotations and the UUIDs of non-symbol items, share one page; the
+largest group keeps the original file, and a tie goes to the group
+reconciliation left untouched there. KiCad shares every field except
+reference and unit, so instances whose values, flags, wiring or drawing
+differ move together to `<stem>_<module>.kicad_sch`, named for their first
+module, whose page UUID records the page they split from. When they match
+the shared page again they move back and the page is removed. Pages the user
+created are never merged. An instance that cannot be written relative to its
+module is written relative to its parent's module on its own page. Scoped
+repairs translate issue keys through the expansion, and new symbols placed
+on a shared page go to the instance of their module.
+
+Layout identity does not depend on any of this: footprints are keyed by the
+UUID of the full Zener path, computed from the netlist.
+
 ## Shared core
 
 `pcb-kicad-sch` owns parsing, serialization, connectivity analysis,

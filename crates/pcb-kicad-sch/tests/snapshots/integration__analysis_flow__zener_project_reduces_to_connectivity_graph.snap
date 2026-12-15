@@ -11,6 +11,7 @@ ConnectivityGraph {
                     unit: 1,
                 },
             ),
+            relative_slot: None,
             origin: Zener,
         },
         ComponentNode {
@@ -20,6 +21,7 @@ ConnectivityGraph {
                     unit: 1,
                 },
             ),
+            relative_slot: None,
             origin: Zener,
         },
     ],

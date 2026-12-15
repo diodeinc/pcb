@@ -67,7 +67,11 @@ fn linked_fixture_project(
 }
 
 fn linked_hierarchy_fixture(path: &std::path::Path) -> pcb_sch::Schematic {
-    let mut netlist = common::compile_fixture("hierarchy", "root.zen");
+    linked_hierarchy_fixture_from(path, "root.zen")
+}
+
+fn linked_hierarchy_fixture_from(path: &std::path::Path, entrypoint: &str) -> pcb_sch::Schematic {
+    let mut netlist = common::compile_fixture("hierarchy", entrypoint);
     let root = netlist.root_ref.clone().unwrap();
     netlist.package_roots.insert(
         "apply-test".to_string(),
@@ -983,6 +987,58 @@ fn initializes_each_linked_module_instance_as_its_own_child_sheet() {
     assert!(!apply_linked_schematic(&netlist).unwrap().unwrap().changed);
     for (path, source) in before {
         assert_eq!(fs::read(path).unwrap(), source);
+    }
+}
+
+#[test]
+fn splits_and_merges_back_a_diverging_instance_of_a_shared_sheet_file() {
+    let workspace = tempfile::tempdir().unwrap();
+    let project_dir = workspace.path().join("hardware");
+    let netlist = linked_hierarchy_fixture_from(&project_dir, "channels.zen");
+    let diverged = linked_hierarchy_fixture_from(&project_dir, "channels_diverged.zen");
+    let created = apply_linked_schematic(&netlist).unwrap().unwrap();
+    let generated = KicadProject::load(&created.project_file).unwrap();
+    let shared = common::share_channels(&generated.document);
+    for page in &shared.pages {
+        fs::write(
+            project_dir.join(page.file_name.as_ref().unwrap()),
+            page.to_kicad_sch(),
+        )
+        .unwrap();
+    }
+    for removed in ["CH_B.kicad_sch", "CH_C.kicad_sch", "CH_D.kicad_sch"] {
+        fs::remove_file(project_dir.join(removed)).unwrap();
+    }
+    let shared_files = ["Channels.kicad_sch", "CH_A.kicad_sch"]
+        .map(|file| (file, fs::read(project_dir.join(file)).unwrap()));
+    let split_file = project_dir.join("CH_A_CH_C.kicad_sch");
+
+    // The first apply only records the edited sheets in the project metadata.
+    apply_linked_schematic(&netlist).unwrap().unwrap();
+    for (file, source) in &shared_files {
+        assert_eq!(&fs::read(project_dir.join(file)).unwrap(), source, "{file}");
+    }
+    assert!(!apply_linked_schematic(&netlist).unwrap().unwrap().changed);
+
+    assert!(apply_linked_schematic(&diverged).unwrap().unwrap().changed);
+    assert!(split_file.exists());
+    let project = KicadProject::load(&created.project_file).unwrap();
+    assert!(
+        inspect_schematic(&project.document, &diverged)
+            .unwrap()
+            .analysis
+            .is_equivalent()
+    );
+    assert!(!apply_linked_schematic(&diverged).unwrap().unwrap().changed);
+
+    assert!(apply_linked_schematic(&netlist).unwrap().unwrap().changed);
+    assert!(!split_file.exists());
+    for (file, source) in shared_files {
+        assert_eq!(
+            String::from_utf8(fs::read(project_dir.join(file)).unwrap()).unwrap(),
+            String::from_utf8(source).unwrap(),
+            "{file}"
+        );
     }
 }
 

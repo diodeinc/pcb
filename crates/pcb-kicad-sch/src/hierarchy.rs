@@ -567,6 +567,7 @@ mod tests {
                         format!("{child}.kicad_sch"),
                         crate::Point::new(0.0, 0.0),
                     ),
+                    path: None,
                     pins: Vec::new(),
                     unsupported: Vec::new(),
                 }))

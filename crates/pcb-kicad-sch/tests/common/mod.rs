@@ -8,7 +8,7 @@ use std::{
 };
 
 use pcb_kicad_sch::{
-    SchDocument, SchItem,
+    LabelKind, SchDocument, SchItem, SymbolField, SymbolInstance, SymbolSlotKey,
     analysis::{ConnectivityAnalysis, analyze_connectivity},
     connectivity::ConnectivityGraph,
     parse_kicad_sch_page,
@@ -334,4 +334,82 @@ fn test_resolution(workspace: &Path) -> ResolutionResult {
         )]),
         HashMap::new(),
     )
+}
+
+/// Turn a project generated for `hierarchy/channels*.zen`, one page per
+/// channel, into one shared page the way a user would in KiCad: every sheet
+/// points at `CH_A.kicad_sch` and names its module in `Path`, and the shared
+/// page keeps each channel's references.
+pub fn share_channels(generated: &SchDocument) -> SchDocument {
+    let mut document = generated.clone();
+    let root_id = document.root_page_ids[0].clone();
+    let mut sheet_paths = Vec::new();
+    for item in &mut document.pages[0].items {
+        if let SchItem::Sheet(sheet) = item {
+            let module = sheet.file_name().trim_end_matches(".kicad_sch").to_string();
+            sheet_paths.push((module.clone(), format!("/{root_id}/{}", sheet.id)));
+            sheet.file.value = "CH_A.kicad_sch".to_string();
+            sheet.path = Some(SymbolField::new("Path", module, sheet.file.at).with_hidden(true));
+        }
+    }
+    let references = sheet_paths
+        .iter()
+        .map(|(module, _)| module.as_str())
+        .flat_map(|module| {
+            let page = generated
+                .pages
+                .iter()
+                .find(|page| page.file_name.as_deref() == Some(&format!("{module}.kicad_sch")))
+                .unwrap();
+            page.items.iter().filter_map(move |item| match item {
+                SchItem::Symbol(symbol) if symbol.field_value("Path").is_some() => {
+                    let path = symbol.field_value("Path").unwrap();
+                    let relative = path.strip_prefix(&format!("{module}.")).unwrap();
+                    Some((
+                        (module.to_string(), relative.to_string()),
+                        symbol.reference().unwrap().to_string(),
+                    ))
+                }
+                _ => None,
+            })
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let shared = document
+        .pages
+        .iter_mut()
+        .find(|page| page.file_name.as_deref() == Some("CH_A.kicad_sch"))
+        .unwrap();
+    for item in &mut shared.items {
+        match item {
+            SchItem::Symbol(symbol) if symbol.field_value("Path").is_some() => {
+                let relative = symbol.field_value("Path").unwrap()["CH_A.".len()..].to_string();
+                symbol.id = SymbolSlotKey::new(relative.clone(), symbol.unit)
+                    .unwrap()
+                    .symbol_id();
+                symbol.fields.get_mut("Path").unwrap().value = relative.clone();
+                symbol.instances = sheet_paths
+                    .iter()
+                    .map(|(module, path)| SymbolInstance {
+                        project: generated.project_name.clone(),
+                        path: path.clone(),
+                        reference: Some(references[&(module.clone(), relative.clone())].clone()),
+                        unit: Some(symbol.unit),
+                        unsupported: Vec::new(),
+                    })
+                    .collect();
+                symbol.instances.sort_by(|a, b| a.path.cmp(&b.path));
+            }
+            SchItem::Label(label) if matches!(label.kind, LabelKind::Local) => {
+                label.text = label.text.strip_prefix("CH_A.").unwrap().to_string();
+            }
+            _ => {}
+        }
+    }
+    document.pages.retain(|page| {
+        page.file_name.as_deref() == Some("CH_A.kicad_sch")
+            || !sheet_paths.iter().any(|(module, _)| {
+                page.file_name.as_deref() == Some(&format!("{module}.kicad_sch"))
+            })
+    });
+    document
 }

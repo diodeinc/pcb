@@ -1,0 +1,13 @@
+"""The channels of channels.zen, with R1 changed in CH_C and CH_D."""
+
+Project(name="Channels", path="kicad", layout=False)
+
+Channel = Module("channel.zen")
+
+SOURCE = Net("SOURCE")
+SINK = Net("SINK")
+
+Channel(name="CH_A", INPUT=SOURCE, OUTPUT=SINK)
+Channel(name="CH_B", INPUT=SOURCE, OUTPUT=SINK)
+Channel(name="CH_C", resistance="2kohms", INPUT=SOURCE, OUTPUT=SINK)
+Channel(name="CH_D", resistance="2kohms", INPUT=SOURCE, OUTPUT=SINK)

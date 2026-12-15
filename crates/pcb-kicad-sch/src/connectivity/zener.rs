@@ -14,6 +14,7 @@ pub(super) fn reduce(netlist: &Schematic) -> Result<ConnectivityGraph> {
         .into_iter()
         .map(|slot| ComponentNode {
             managed_slot: Some(slot),
+            relative_slot: None,
             origin: ComponentOrigin::Zener,
         })
         .collect::<Vec<_>>();

@@ -136,7 +136,7 @@ pub(crate) fn reduce_with_provenance(
 pub(crate) fn reduce_with_provenance_and_pins(
     document: &SchDocument,
     pin_visibility: PinVisibility,
-) -> Result<(PhysicalConnectivity, BTreeMap<PhysicalPinRef, Terminal>)> {
+) -> Result<(PhysicalConnectivity, Vec<(PhysicalPinRef, Terminal)>)> {
     reduce_with_provenance_impl(document, pin_visibility, true)
 }
 
@@ -144,7 +144,7 @@ fn reduce_with_provenance_impl(
     document: &SchDocument,
     pin_visibility: PinVisibility,
     collect_pins: bool,
-) -> Result<(PhysicalConnectivity, BTreeMap<PhysicalPinRef, Terminal>)> {
+) -> Result<(PhysicalConnectivity, Vec<(PhysicalPinRef, Terminal)>)> {
     let page_results = map_page_connectables(
         document,
         pin_visibility,
@@ -167,8 +167,10 @@ fn reduce_with_provenance_impl(
         },
     )?;
 
+    // Instances of a shared page have the same physical pins with different
+    // terminals, so pins are a list, not a map.
     let (mut components, mut groups, mut islands, mut pins) =
-        (Vec::new(), Vec::new(), BTreeMap::new(), BTreeMap::new());
+        (Vec::new(), Vec::new(), BTreeMap::new(), Vec::new());
     for (page_components, mut page_groups, page_pins) in page_results {
         components.extend(page_components);
         for group in &mut page_groups {
@@ -195,6 +197,72 @@ pub(crate) struct PageInstance<'a> {
     pub(crate) page: &'a SchPage,
     pub(crate) id: String,
     pub(crate) child_ids: BTreeMap<String, String>,
+    /// The Zener module path that managed paths and local net names on this
+    /// instance are relative to: the `Path` fields of the sheets leading here.
+    pub(crate) module_path: String,
+}
+
+/// The module paths of every instance of each page reachable from a root.
+pub(crate) fn module_paths_by_page(
+    document: &SchDocument,
+) -> Result<BTreeMap<&str, BTreeSet<String>>> {
+    let mut paths = BTreeMap::<&str, BTreeSet<String>>::new();
+    for instance in page_instances(document)? {
+        paths
+            .entry(instance.page.id.as_str())
+            .or_default()
+            .insert(instance.module_path);
+    }
+    Ok(paths)
+}
+
+/// One sheet instance of a managed symbol.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ManagedSymbolSlot {
+    /// The sheet instance path, `<root page>/<sheet>/...`, as in [`IslandRef::page_id`].
+    pub instance_path: String,
+    pub location: SymbolLocation,
+    /// The full Zener slot this instance of the symbol places.
+    pub slot: SymbolSlotKey,
+}
+
+/// Every managed symbol instance reachable from a root, with its full slot.
+/// A symbol on a sheet placed several times yields one entry per instance.
+pub fn managed_symbol_slots(document: &SchDocument) -> Result<Vec<ManagedSymbolSlot>> {
+    let mut slots = Vec::new();
+    for instance in page_instances(document)? {
+        for symbol in instance.page.items.iter().filter_map(|item| match item {
+            SchItem::Symbol(symbol) => Some(symbol),
+            _ => None,
+        }) {
+            let Some(path) = symbol.field_value("Path").filter(|path| !path.is_empty()) else {
+                continue;
+            };
+            let Some(slot) =
+                SymbolSlotKey::new(join_module_path(&instance.module_path, path), symbol.unit)
+            else {
+                continue;
+            };
+            slots.push(ManagedSymbolSlot {
+                instance_path: instance.id.clone(),
+                location: SymbolLocation {
+                    page_id: instance.page.id.clone(),
+                    symbol_id: symbol.id.clone(),
+                },
+                slot,
+            });
+        }
+    }
+    Ok(slots)
+}
+
+/// Resolve a page-relative Zener path against its page instance's module.
+pub(crate) fn join_module_path(module_path: &str, relative: &str) -> String {
+    if module_path.is_empty() {
+        relative.to_string()
+    } else {
+        format!("{module_path}.{relative}")
+    }
 }
 
 pub(crate) fn page_instances(document: &SchDocument) -> Result<Vec<PageInstance<'_>>> {
@@ -231,6 +299,7 @@ pub(crate) fn page_instances(document: &SchDocument) -> Result<Vec<PageInstance<
         collect_page_instances(
             root,
             root.id.clone(),
+            String::new(),
             &by_file,
             &mut BTreeSet::new(),
             &mut instances,
@@ -242,6 +311,7 @@ pub(crate) fn page_instances(document: &SchDocument) -> Result<Vec<PageInstance<
 fn collect_page_instances<'a>(
     page: &'a SchPage,
     id: String,
+    module_path: String,
     by_file: &BTreeMap<String, &'a SchPage>,
     active_files: &mut BTreeSet<String>,
     instances: &mut Vec<PageInstance<'a>>,
@@ -292,16 +362,28 @@ fn collect_page_instances<'a>(
             {
                 bail!("page {} contains duplicate sheet id {}", page.id, sheet.id);
             }
-            Ok((child_page, child_id))
+            let child_module = match sheet.module_path() {
+                Some(path) => join_module_path(&module_path, path),
+                None => module_path.clone(),
+            };
+            Ok((child_page, child_id, child_module))
         })
         .collect::<Result<Vec<_>>>()?;
     instances.push(PageInstance {
         page,
         id,
         child_ids,
+        module_path,
     });
-    for (child, child_id) in children {
-        collect_page_instances(child, child_id, by_file, active_files, instances)?;
+    for (child, child_id, child_module) in children {
+        collect_page_instances(
+            child,
+            child_id,
+            child_module,
+            by_file,
+            active_files,
+            instances,
+        )?;
     }
     if let Some(file_name) = file_name {
         active_files.remove(&file_name);
@@ -351,18 +433,22 @@ fn map_page_connectables<T: Send>(
 
     let instances = page_instances(document)?;
     let buses = bus::collect(&instances, &document.bus_aliases)?;
-    let mut instance_counts = BTreeMap::new();
+    // Two instances of one page that resolve to the same module would give
+    // its managed symbols one identity twice.
+    let mut first_by_module = BTreeMap::new();
+    let mut same_module = BTreeMap::new();
     for instance in &instances {
-        *instance_counts
-            .entry(instance.page.id.as_str())
-            .or_insert(0usize) += 1;
+        let key = (instance.page.id.as_str(), instance.module_path.as_str());
+        if let Some(first) = first_by_module.insert(key, instance.id.as_str()) {
+            same_module.insert(instance.id.clone(), first.to_string());
+        }
     }
     let pairs: Vec<_> = instances.into_iter().zip(buses).collect();
     let run = |(instance, page_buses): (PageInstance<'_>, bus::PageBuses)| -> Result<T> {
         let mut definitions = BTreeMap::new();
         let (components, connectables) = collect_page_connectables(
             &instance,
-            instance_counts[instance.page.id.as_str()] > 1,
+            same_module.get(&instance.id).map(String::as_str),
             &mut definitions,
             pin_visibility,
             &page_buses,
@@ -379,7 +465,7 @@ fn map_page_connectables<T: Send>(
 /// Every connectable item of one page instance, before any union step.
 fn collect_page_connectables(
     instance: &PageInstance<'_>,
-    repeated_page: bool,
+    same_module_instance: Option<&str>,
     symbol_definitions: &mut BTreeMap<String, symbol::ParsedSymbolDefinition>,
     pin_visibility: PinVisibility,
     buses: &bus::PageBuses,
@@ -401,9 +487,8 @@ fn collect_page_connectables(
                 let definition =
                     cached_symbol_definition(page, &instance.id, placed, symbol_definitions)?;
                 collect_symbol(
-                    page,
-                    &instance.id,
-                    repeated_page,
+                    instance,
+                    same_module_instance,
                     placed,
                     definition,
                     pin_visibility,
@@ -433,7 +518,13 @@ fn collect_page_connectables(
                     && !(matches!(label.kind, LabelKind::Directive { .. })
                         && buses.contains(label.at))
                 {
-                    collect_label(&page.id, label, instance.id == page.id, &mut connectables)?;
+                    collect_label(
+                        &page.id,
+                        &instance.module_path,
+                        label,
+                        instance.id == page.id,
+                        &mut connectables,
+                    )?;
                 }
             }
             SchItem::Junction(junction) if !buses.contains(junction.at) => {
@@ -683,18 +774,18 @@ fn cached_symbol_definition<'a>(
 }
 
 fn collect_symbol(
-    page: &SchPage,
-    page_instance_id: &str,
-    repeated_page: bool,
+    instance: &PageInstance<'_>,
+    same_module_instance: Option<&str>,
     placed: &Symbol,
     definition: &symbol::ParsedSymbolDefinition,
     pin_visibility: PinVisibility,
     output: &mut SymbolConnectivity<'_>,
 ) -> Result<()> {
+    let page = instance.page;
     let pins = definition.placed_pins(placed).with_context(|| {
         format!(
-            "failed to resolve symbol {} on page instance {page_instance_id}",
-            placed.id
+            "failed to resolve symbol {} on page instance {}",
+            placed.id, instance.id
         )
     })?;
     if let Some(power_scope) = definition.power_scope() {
@@ -736,33 +827,46 @@ fn collect_symbol(
     // wiring in KiCad's connection graph, so they remain terminal-less contacts.
     let native = definition.is_native_off_board(placed);
 
-    let component_path = placed.field_value("Path").filter(|path| !path.is_empty());
-    let slot = component_path.and_then(|path| SymbolSlotKey::new(path, placed.unit));
-    if repeated_page && component_path.is_some() {
+    let component_path = placed
+        .field_value("Path")
+        .filter(|path| !path.is_empty())
+        .map(|path| join_module_path(&instance.module_path, path));
+    let slot = component_path
+        .as_ref()
+        .and_then(|path| SymbolSlotKey::new(path.clone(), placed.unit));
+    if let (Some(path), Some(other)) = (&component_path, same_module_instance) {
         bail!(
-            "managed symbol {} on repeated page {} has one Path value for multiple sheet instances",
-            placed.id,
-            page.id
+            "page {} is placed by sheet instances {other} and {} for the same module path '{}', so managed symbol {} would place '{path}' twice; give each sheet a distinct Path field naming its module",
+            page.id,
+            instance.id,
+            instance.module_path,
+            placed.id
         );
     }
     // Locations address the symbol in the file, so they use the page's own id
     // like every other ConnectivityItemRef — never the page-instance id.
-    // (An unmanaged symbol on a repeated page therefore shares one identity
-    // across instances, matching how wires and labels are already keyed.)
+    // A symbol on a repeated page therefore has one location for all its
+    // instances, matching how wires and labels are already keyed; managed
+    // symbols still get one slot per instance.
     let location = SymbolLocation {
         page_id: page.id.clone(),
         symbol_id: placed.id.clone(),
     };
     if !native {
+        let relative_slot = (!instance.module_path.is_empty())
+            .then(|| placed.field_value("Path"))
+            .flatten()
+            .and_then(|path| SymbolSlotKey::new(path, placed.unit));
         output.components.push(ComponentNode {
             managed_slot: slot,
+            relative_slot,
             origin: ComponentOrigin::KiCad(location.clone()),
         });
     }
 
     let component = component_path.map_or_else(
         || ComponentIdentity::KiCadSymbol(location),
-        |path| ComponentIdentity::ManagedPath(path.to_string()),
+        ComponentIdentity::ManagedPath,
     );
     let duplicate_numbers = definition.duplicate_pin_numbers_are_jumpers();
     let jumper_groups = definition.jumper_pin_groups();
@@ -824,6 +928,7 @@ struct SymbolConnectivity<'a> {
 
 fn collect_label(
     page_id: &str,
+    module_path: &str,
     label: &Label,
     expose_hierarchical_terminal: bool,
     connectables: &mut Vec<Connectable>,
@@ -850,6 +955,15 @@ fn collect_label(
     if name.is_empty() {
         return Ok(());
     }
+    let mut net_name = label.fields.get("pcb:net").map(|field| field.value.clone());
+    // KiCad scopes local labels to their sheet instance; Zener names nets
+    // inside a module `<module>.<name>`.
+    if matches!(label.kind, LabelKind::Local) && !module_path.is_empty() {
+        net_name = Some(join_module_path(
+            module_path,
+            net_name.as_deref().unwrap_or(&name),
+        ));
+    }
     let (kind, role, terminal) = match label.kind {
         LabelKind::Local => (DriverKind::Local, DriverNameRole::NetName, None),
         LabelKind::Global { .. } => (DriverKind::Global, DriverNameRole::NetName, None),
@@ -869,7 +983,7 @@ fn collect_label(
         },
         driver: Some(NameDriver {
             name: name.clone(),
-            net_name: label.fields.get("pcb:net").map(|field| field.value.clone()),
+            net_name,
             kind,
             role,
             merge_by_name: true,

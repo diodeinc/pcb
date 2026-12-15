@@ -745,6 +745,7 @@ fn parse_sheet(items: SexprList<'_>) -> Result<Sheet> {
     let mut size = None;
     let mut name = None;
     let mut file = None;
+    let mut path = None;
     let mut pins = Vec::new();
     let mut unsupported = Vec::new();
     let mut instances = Vec::new();
@@ -763,6 +764,9 @@ fn parse_sheet(items: SexprList<'_>) -> Result<Sheet> {
             }
             Some("property") if list.string(1).as_deref() == Some("Sheetfile") => {
                 file = Some(parse_property(list)?);
+            }
+            Some("property") if list.string(1).as_deref() == Some("Path") => {
+                path = Some(parse_property(list)?);
             }
             Some("pin") => {
                 pins.push(parse_sheet_pin(list)?);
@@ -797,6 +801,7 @@ fn parse_sheet(items: SexprList<'_>) -> Result<Sheet> {
         size,
         name,
         file: file.context("sheet missing Sheetfile property")?,
+        path,
         pins,
         unsupported,
         instances,
@@ -1359,7 +1364,7 @@ fn graphic_to_sexpr(graphic: &Graphic) -> Sexpr {
     Sexpr::list(items)
 }
 
-fn item_to_sexpr(item: &SchItem) -> Sexpr {
+pub(crate) fn item_to_sexpr(item: &SchItem) -> Sexpr {
     match item {
         SchItem::Symbol(symbol) => symbol_to_sexpr(symbol),
         SchItem::Wire(wire) => wire_to_sexpr(wire),
@@ -1412,6 +1417,7 @@ pub(crate) fn sheet_to_sexpr(sheet: &Sheet) -> Sexpr {
     ]));
     items.extend(sheet.name.iter().map(field_to_sexpr));
     items.push(field_to_sexpr(&sheet.file));
+    items.extend(sheet.path.iter().map(field_to_sexpr));
     items.extend(sheet.pins.iter().map(sheet_pin_to_sexpr));
     if !sheet.instances.is_empty() {
         items.push(instances_to_sexpr(sheet.instances.iter().map(|instance| {

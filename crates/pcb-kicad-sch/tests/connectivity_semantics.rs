@@ -198,19 +198,91 @@ fn repeated_child_instances_do_not_merge_same_name_sheet_pins() {
 }
 
 #[test]
-fn managed_symbols_on_a_reused_sheet_are_rejected_as_ambiguous() {
+fn reused_sheet_without_distinct_module_paths_is_rejected() {
     let mut builder = KicadBuilder::new();
     builder
         .define_symbol("Test:OnePin", &[TestPin::passive("1", (0.0, 0.0))])
+        .module_sheet("child.kicad_sch", "A", &[])
         .sheet("child.kicad_sch", &[])
-        .sheet("child.kicad_sch", &[])
+        .module_sheet("child.kicad_sch", "A", &[])
         .add_page("child", "child.kicad_sch")
         .component("Test:OnePin", Some("U1"), (0.0, 0.0));
 
     let error = ConnectivityGraph::from_kicad(&builder.build()).unwrap_err();
 
-    assert!(error.to_string().contains("managed symbol"));
-    assert!(error.to_string().contains("repeated page"));
+    assert!(
+        error.to_string().contains("same module path 'A'"),
+        "{error}"
+    );
+    assert!(error.to_string().contains("distinct Path field"), "{error}");
+}
+
+#[test]
+fn reused_sheet_resolves_paths_and_local_names_per_module_instance() {
+    let mut builder = KicadBuilder::new();
+    builder
+        .define_symbol(
+            "Test:TwoPin",
+            &[
+                TestPin::passive("1", (0.0, 0.0)),
+                TestPin::passive("2", (5.0, 0.0)),
+            ],
+        )
+        .wire((20.0, 0.0), (21.0, 0.0))
+        .global_label("VIN", (20.0, 0.0))
+        .module_sheet("child.kicad_sch", "CH.A", &[("IN", (21.0, 0.0))])
+        .wire((30.0, 0.0), (31.0, 0.0))
+        .global_label("VIN", (30.0, 0.0))
+        .module_sheet("child.kicad_sch", "CH.B", &[("IN", (31.0, 0.0))])
+        .add_page("child", "child.kicad_sch")
+        .component("Test:TwoPin", Some("R1"), (0.0, 0.0))
+        .hierarchical_label("IN", (0.0, 0.0))
+        .local_label("MID", (5.0, 0.0));
+
+    let graph = ConnectivityGraph::from_kicad(&builder.build()).unwrap();
+
+    assert_eq!(
+        graph
+            .components
+            .iter()
+            .map(|component| (
+                component.managed_slot.clone().unwrap(),
+                component.relative_slot.clone().unwrap()
+            ))
+            .collect::<Vec<_>>(),
+        ["CH.A.R1", "CH.B.R1"].map(|path| (
+            SymbolSlotKey::new(path, 1).unwrap(),
+            SymbolSlotKey::new("R1", 1).unwrap()
+        ))
+    );
+    let pin = |path: &str, number: &str| Terminal::ComponentPin {
+        component: ComponentIdentity::ManagedPath(path.to_string()),
+        pin_name: number.to_string(),
+        pin_numbers: BTreeSet::from([number.to_string()]),
+    };
+    let group = |name: &str| {
+        graph
+            .groups
+            .iter()
+            .find(|group| group.names.contains(name))
+            .unwrap_or_else(|| panic!("no group named {name}: {:#?}", graph.groups))
+            .terminals
+            .clone()
+    };
+    // Both instances' input pins join the one global net through their own sheet pins.
+    assert_eq!(
+        group("VIN"),
+        BTreeSet::from([pin("CH.A.R1", "1"), pin("CH.B.R1", "1")])
+    );
+    // A local label names one net per instance, under that instance's module.
+    assert_eq!(group("CH.A.MID"), BTreeSet::from([pin("CH.A.R1", "2")]));
+    assert_eq!(group("CH.B.MID"), BTreeSet::from([pin("CH.B.R1", "2")]));
+    assert!(
+        graph
+            .groups
+            .iter()
+            .all(|group| !group.names.contains("MID"))
+    );
 }
 
 #[test]
@@ -250,6 +322,7 @@ fn distinct_managed_symbols_sharing_a_slot_still_report_duplicate() {
     let mut expected = ConnectivityGraph::default();
     expected.components.push(ComponentNode {
         managed_slot: SymbolSlotKey::new("/design/R", 1),
+        relative_slot: None,
         origin: ComponentOrigin::Zener,
     });
 
