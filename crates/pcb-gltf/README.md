@@ -44,10 +44,10 @@ comes from `pcb-step`'s scene, and every STEP model is tessellated with
   `EXT_mesh_gpu_instancing`; the node's `extras.references` lists the
   footprints in instance order. Models are tessellated within 0.01 mm in
   model units, the largest first, in parallel, then simplified within another
-  0.01 mm of the placed model. Faces
-  foxtrot cannot tessellate are left out with a warning; a model none of
-  whose faces can be tessellated fails the export, as an unreadable model
-  fails `pcb step export`. Tessellated STEP primitives are cached by content
+  0.01 mm of the placed model. Foxtrot skips individual invalid faces with
+  a warning. If no face can be tessellated or a face exceeds the refinement
+  budget, the exporter marks that model as failed and keeps the rest of
+  the assembly. Tessellated STEP primitives are cached by content
   hash and simplification tolerance under `<user cache dir>/pcb/gltf-models-v1/`
   (override with `PCB_GLTF_MODEL_CACHE_DIR` or `--model-cache-dir`, disable
   with an empty value or `--no-model-cache`).
@@ -124,10 +124,15 @@ export` cannot place them, nor VRML models, and reports them `unsupported`.
 Warnings and an exit code cannot say which components are missing, so each
 model a footprint names has a status, in `Report::coverage`, `--coverage
 FILE` and the GLB's manifest: `rendered`, `hidden`, `filtered` (by the
-options), `absent`, `unsupported` or `failed`. The last three are missing:
-`--require-complete` fails the command, after writing the file, if any
-model is. `--proxy-missing-models` draws a box over the pads of each
-footprint with a missing model; `--footprint-only` draws one over every
+options), `absent`, `unsupported` or `failed`. The last three count as missing.
+By default, `pcb gltf export` warns about missing models and succeeds if it
+writes the GLB. If it cannot produce a GLB, it still fails. Use
+`--require-complete` to fail after writing the GLB if any model is missing.
+`pcb step export` still fails on unreadable models even without that flag.
+
+`--proxy-missing-models` draws a box over the pads of a footprint with a
+missing model and no rendered model. A proxy does not change the model's
+status or make coverage complete. `--footprint-only` draws a box over every
 footprint and reads no models.
 
 A missing or open `Edge.Cuts` is an error on a board, as manufacturing
