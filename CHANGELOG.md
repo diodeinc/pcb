@@ -8,6 +8,10 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+### Fixed
+
+- `pcb ipc board-array create` keeps the printed Data Matrix and serial blank 2.85 mm from the edge of automatic mouse-bite arrays so clamps can clear them. Both keep their original size without reducing the number of boards per sheet.
+
 ## [0.4.114] - 2026-12-15
 
 ### Added

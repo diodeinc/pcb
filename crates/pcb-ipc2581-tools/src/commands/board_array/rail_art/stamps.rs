@@ -11,8 +11,7 @@ use crate::generated::SerialMarking;
 
 use super::shape::{Fill, Layer, Stamp, Text, chip, pen, rect_ring, row, silk_text, stack};
 
-/// Nothing sits closer than this to the array edge, or further from it than
-/// the band.
+/// Outer and inner edges of the default artwork band.
 pub(super) const EDGE_MM: f64 = 0.8;
 pub(super) const BAND_MM: f64 = 5.0;
 /// The height of a piece that fills the band.

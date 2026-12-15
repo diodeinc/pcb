@@ -2593,7 +2593,7 @@ fn polygon_bounds(polygon: &Polygon) -> BBox {
 /// Rail artwork is drawn on whatever the frame has left: on every sheet, in
 /// both packing orientations, with and without order labels, none of it
 /// reaches the array edge, a routed slot, a hole or a fiducial's mask
-/// opening, and its copper and mask openings stay in the outer 5 mm.
+/// opening. Only the serial blanks need copper beyond the outer 5 mm.
 #[test]
 fn rail_art_keeps_to_the_frame_and_clear_of_tooling() {
     use AutoSheetSize::{A4, A5, A6, A7};
@@ -2602,6 +2602,8 @@ fn rail_art_keeps_to_the_frame_and_clear_of_tooling() {
         ((40.0, 30.0), A6, order_labels()),
         ((40.0, 30.0), A5, ArrayLabels::default()),
         ((40.0, 30.0), A4, order_labels()),
+        // The printed symbol would take the last side-rail spot on one face.
+        ((22.0, 32.0), A7, order_labels()),
         ((13.0, 10.0), A7, order_labels()),
         ((13.0, 10.0), A6, ArrayLabels::default()),
         ((60.0, 18.0), A5, order_labels()),
@@ -2662,6 +2664,12 @@ fn rail_art_keeps_to_the_frame_and_clear_of_tooling() {
             .map(polygon_bounds)
             .collect::<Vec<_>>();
 
+        let serial_areas = art
+            .iter()
+            .filter(|(_, layer)| layer.serial_marking.is_some())
+            .flat_map(|(_, layer)| &layer.features)
+            .filter_map(drawn_bounds)
+            .collect::<Vec<_>>();
         let art = art
             .iter()
             .map(|(_, layer_feature)| (&layer_feature.layer_name, &layer_feature.features))
@@ -2688,10 +2696,9 @@ fn rail_art_keeps_to_the_frame_and_clear_of_tooling() {
         let distance = |bounds: BBox, point: Point| bounds.distance_to(BBox::from_point(point));
         // Each side keeps room for a serial number the size of its Data
         // Matrix: solid copper with no ink and no mask opening on it.
-        for (copper, side) in [("TOP", 'F'), ("BOTTOM", 'B')] {
-            let blank = art
-                .iter()
-                .filter(|(layer, _)| *layer == copper)
+        let matrix = |name: &str| {
+            art.iter()
+                .filter(|(layer, _)| *layer == name)
                 .filter_map(|(_, feature)| drawn_bounds(feature))
                 .find(|bounds| {
                     let (long, short) = (
@@ -2700,7 +2707,23 @@ fn rail_art_keeps_to_the_frame_and_clear_of_tooling() {
                     );
                     (long - 11.4).abs() < 1e-3 && (short - 4.2).abs() < 1e-3
                 })
-                .unwrap_or_else(|| panic!("{case}: no serial blank on {copper}"));
+                .unwrap_or_else(|| panic!("{case}: no Data Matrix on {name}"))
+        };
+        for (copper, silk, side) in [("TOP", "F.Silk", 'F'), ("BOTTOM", "B.Silk", 'B')] {
+            let blank = matrix(copper);
+            for b in [blank, matrix(silk)] {
+                let x = b.min.x.min(width - b.max.x);
+                let y = b.min.y.min(height - b.max.y);
+                let inset = x.min(y);
+                assert!((inset - 2.85).abs() < 1e-6, "{case}: {b:?} inset {inset}");
+                // Even the smaller local keepout leaves 0.95 mm beyond the mask.
+                assert!(
+                    openings
+                        .iter()
+                        .all(|&(_, center)| distance(b, center) >= 1.0 + 0.95 - 1e-6),
+                    "{case}: {b:?} too close to a fiducial"
+                );
+            }
             // On a side rail of the array as emitted, clear of the clamped
             // top and bottom: an array packed turned is emitted a quarter
             // turn round, its packing bottom and top as its sides.
@@ -2710,7 +2733,7 @@ fn rail_art_keeps_to_the_frame_and_clear_of_tooling() {
                 (blank.min.x, blank.max.x, width)
             };
             assert!(
-                high <= 5.0 + 1e-6 || low >= extent - 5.0 - 1e-6,
+                (low.min(extent - high) - 2.85).abs() < 1e-6,
                 "{case}: serial blank on {copper} at {blank:?} is not on a side rail"
             );
             for (layer, feature) in &art {
@@ -2750,7 +2773,7 @@ fn rail_art_keeps_to_the_frame_and_clear_of_tooling() {
                     .all(|&(_, center)| distance(bounds, center) >= 1.0 + 0.15),
                 "{what} is on a fiducial's mask opening"
             );
-            if !layer.ends_with("Silk") {
+            if !layer.ends_with("Silk") && !serial_areas.contains(&bounds) {
                 assert!(
                     !bounds.expand(-1e-6).intersects(inside_band),
                     "{what} leaves the outer 5 mm"
