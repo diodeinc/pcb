@@ -756,6 +756,50 @@ fn internal_only_sheet_pins_get_no_connect_markers_instead_of_dangling_labels() 
             .any(|item| matches!(item, SchItem::Label(label) if label.at == added_at)),
         "newly added internal-only sheet pin must not get a dangling label"
     );
+
+    // 4. Reconnecting a previously internal-only sheet pin clears its no_connect
+    //    and attaches the parent driver instead of leaving no_connect_connected.
+    let reconnected = plan_reconciliation(Some(&fresh), &connected_netlist, "")
+        .unwrap()
+        .apply(Some(&fresh))
+        .unwrap();
+    let reconnected_root = root_page(&reconnected);
+    let reconnected_internal_at = sheets(&reconnected)
+        .find(|sheet| sheet.id == sheet_id)
+        .unwrap()
+        .pins
+        .iter()
+        .find(|pin| pin.name == "INTERNAL")
+        .unwrap()
+        .at;
+    assert!(
+        !reconnected_root
+            .items
+            .iter()
+            .any(|item| matches!(item, SchItem::NoConnect(nc) if nc.at == reconnected_internal_at)),
+        "reconnected sheet pin must drop its stale no_connect marker"
+    );
+    assert!(
+        reconnected_root.items.iter().any(|item| matches!(
+            item,
+            SchItem::Label(label)
+                if label.at == reconnected_internal_at
+                    && label.kind == pcb_kicad_sch::LabelKind::Local
+        )),
+        "reconnected sheet pin should receive a local parent driver label"
+    );
+    assert!(
+        inspect_schematic(&reconnected, &connected_netlist)
+            .unwrap()
+            .analysis
+            .is_equivalent()
+    );
+    assert!(
+        plan_reconciliation(Some(&reconnected), &connected_netlist, "")
+            .unwrap()
+            .is_empty(),
+        "second apply after reconnection must be a no-op"
+    );
 }
 
 #[test]
