@@ -1,11 +1,17 @@
-import sys
+"""Take the routing guards off the board again, after routing.
+
+Request: `board`, `rules`.
+"""
+
+from __future__ import annotations
 
 import pcbnew
+from interposer import Rules, request, save
 
-board_path, name = sys.argv[1], sys.argv[2]
+req = request()
+board_path, name = req["board"], Rules(req["rules"]).guard_name
 board = pcbnew.LoadBoard(board_path)
 for zone in list(board.Zones()):
     if zone.GetIsRuleArea() and zone.GetZoneName() == name:
         board.Remove(zone)
-if not pcbnew.SaveBoard(board_path, board):
-    sys.exit("Failed to save unguarded board")
+save(board, board_path, "unguarded")

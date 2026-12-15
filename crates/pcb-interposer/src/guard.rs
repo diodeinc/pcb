@@ -40,15 +40,10 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use serde::Deserialize;
+use serde_json::json;
 
-pub(crate) const GUARD_NAME: &str = "routing-guard";
-
-/// The GND pour's clearance to foreign copper.
-const ZONE_CLEARANCE_MM: f64 = 0.25;
-
-const ADD_SCRIPT: &str = include_str!("../scripts/guard_add.py");
-
-const REMOVE_SCRIPT: &str = include_str!("../scripts/guard_remove.py");
+use crate::script::{self, Rules};
 
 /// Whether GND pads get guarded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,51 +60,32 @@ pub enum Rings {
 
 /// Guard the alignment keep-outs, fiducials and board edge, and with
 /// [`Rings::Pour`] ring every GND pad of the board with a routing
-/// keep-out reaching past the pad edge by the thermal gap (0.3), a ring
-/// of fill above its 0.25 minimum thickness (0.35), and the fill's
-/// clearance to foreign tracks; reserve each pad's escape via site.
-/// `clearance` is the board's uniform clearance, when it has one; the
-/// pour's own (0.25) otherwise. Returns the sites (mm), for
-/// [`crate::stitch::stitch`].
-pub fn add(board_path: &Path, rings: Rings, clearance: Option<f64>) -> Result<Vec<[f64; 2]>> {
-    let clearance = clearance.unwrap_or(ZONE_CLEARANCE_MM);
-    let margin = 0.3 + 0.35 + clearance;
-    let sites = tempfile::NamedTempFile::new().context("create escape site file")?;
-    run(
-        ADD_SCRIPT,
-        board_path,
-        &[
-            margin.to_string(),
-            clearance.to_string(),
-            sites.path().to_string_lossy().into_owned(),
-            match rings {
-                Rings::Pour => "rings",
-                Rings::Sites => "sites",
-                Rings::None => "none",
-            }
-            .into(),
-        ],
+/// keep-out reaching past the pad edge by the thermal gap, a ring of fill
+/// and the fill's clearance to foreign tracks; reserve each pad's escape
+/// via site. Returns the sites (mm), for [`crate::stitch::stitch`].
+pub fn add(board_path: &Path, rings: Rings, rules: &Rules) -> Result<Vec<[f64; 2]>> {
+    #[derive(Deserialize)]
+    struct Reply {
+        sites: Vec<[f64; 2]>,
+    }
+    let rings = match rings {
+        Rings::Pour => "rings",
+        Rings::Sites => "sites",
+        Rings::None => "none",
+    };
+    let reply: Reply = script::run(
+        &script::GUARD_ADD,
+        &json!({ "board": board_path, "rules": rules, "rings": rings }),
     )
     .context("add GND pad routing guards")?;
-    std::fs::read_to_string(sites.path())
-        .context("read escape sites")?
-        .lines()
-        .map(|line| {
-            let (x, y) = line.split_once(' ').context("malformed escape site")?;
-            Ok([x.parse()?, y.parse()?])
-        })
-        .collect()
+    Ok(reply.sites)
 }
 
-/// Remove the keep-outs [`add`] placed.
-pub fn remove(board_path: &Path) -> Result<()> {
-    run(REMOVE_SCRIPT, board_path, &[]).context("remove GND pad routing guards")
-}
-
-fn run(script: &str, board_path: &Path, args: &[String]) -> Result<()> {
-    pcb_kicad::PythonScriptBuilder::new(script)
-        .arg(board_path.to_string_lossy())
-        .arg(GUARD_NAME)
-        .args(args.iter().cloned())
-        .run()
+/// Remove the keep-outs [`add`] and [`crate::repair::rip_up`] placed.
+pub fn remove(board_path: &Path, rules: &Rules) -> Result<()> {
+    script::run(
+        &script::GUARD_REMOVE,
+        &json!({ "board": board_path, "rules": rules }),
+    )
+    .context("remove GND pad routing guards")
 }

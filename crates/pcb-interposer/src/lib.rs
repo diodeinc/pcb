@@ -22,6 +22,9 @@
 //! panel with more boards than the bed has cells can share them
 //! ([`mux`]). The interposer can also be written as a Zener project
 //! ([`zen`]) whose source takes parts added by hand ([`place`]).
+//!
+//! [`route`] routes the generated board with FreeRouting. The passes
+//! around it that need KiCad are Python in `scripts/` ([`script`]).
 
 // Use pipe-safe replacements for standard printing macros in CLI output paths.
 #[macro_use(eprintln)]
@@ -42,6 +45,8 @@ pub mod place;
 pub mod plan;
 pub mod pogo;
 pub mod repair;
+pub mod route;
+pub mod script;
 pub mod sheet;
 pub mod shroud;
 pub mod single;

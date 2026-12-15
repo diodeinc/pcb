@@ -15,54 +15,43 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use serde::Deserialize;
+use serde_json::json;
 
-const STITCH_SCRIPT: &str = include_str!("../scripts/stitch.py");
+use crate::script::{self, Rules};
 
 /// Stitch the routed board's GND with vias and refill its zones, drilling
 /// the escape `sites` (mm) reserved before routing first. Returns the
 /// number of vias placed; GND pads no via could reach are reported as
 /// warnings.
-pub fn stitch(board_path: &Path, sites: &[[f64; 2]]) -> Result<usize> {
-    let sites = sites
-        .iter()
-        .map(|[x, y]| format!("{x},{y}"))
-        .collect::<Vec<_>>()
-        .join(";");
-    let report = tempfile::NamedTempFile::new().context("create stitch report file")?;
-    pcb_kicad::PythonScriptBuilder::new(STITCH_SCRIPT)
-        .arg(board_path.to_string_lossy())
-        .arg(report.path().to_string_lossy())
-        .arg(sites)
-        .run()
-        .context("stitch GND vias")?;
-    let report = std::fs::read_to_string(report.path()).context("read stitch report")?;
-    let mut lines = report.lines();
-    let count = lines
-        .next()
-        .unwrap_or_default()
-        .parse()
-        .context("parse stitch report")?;
-    for orphan in lines {
-        let (x, y) = orphan.split_once(' ').unwrap_or((orphan, ""));
+pub fn stitch(board_path: &Path, sites: &[[f64; 2]], rules: &Rules) -> Result<usize> {
+    #[derive(Deserialize)]
+    struct Reply {
+        stitched: usize,
+        orphans: Vec<[f64; 2]>,
+    }
+    let reply: Reply = script::run(
+        &script::STITCH,
+        &json!({ "board": board_path, "rules": rules, "sites": sites }),
+    )
+    .context("stitch GND vias")?;
+    for [x, y] in reply.orphans {
         eprintln!(
-            "warning: GND pad at ({x}, {y}) is cut off from the main GND pour: routed traces \
-             surround it and no legal via can bridge it"
+            "warning: GND pad at ({x:.2}, {y:.2}) is cut off from the main GND pour: routed \
+             traces surround it and no legal via can bridge it"
         );
     }
-    Ok(count)
+    Ok(reply.stitched)
 }
-
-const UNCONNECTED_SCRIPT: &str = include_str!("../scripts/unconnected.py");
 
 /// Connections the finished board still lacks, by KiCad's connectivity:
 /// unrouted signal legs and GND copper the stitching could not join.
 pub fn unconnected(board_path: &Path) -> Result<usize> {
-    let report = tempfile::NamedTempFile::new().context("create connectivity report file")?;
-    pcb_kicad::PythonScriptBuilder::new(UNCONNECTED_SCRIPT)
-        .arg(board_path.to_string_lossy())
-        .arg(report.path().to_string_lossy())
-        .run()
+    #[derive(Deserialize)]
+    struct Reply {
+        unconnected: usize,
+    }
+    let reply: Reply = script::run(&script::UNCONNECTED, &script::board(board_path))
         .context("count unconnected items")?;
-    let count = std::fs::read_to_string(report.path()).context("read connectivity report")?;
-    count.trim().parse().context("parse connectivity report")
+    Ok(reply.unconnected)
 }
