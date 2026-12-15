@@ -285,6 +285,85 @@ fn glb_json(bytes: &[u8]) -> Value {
     serde_json::from_slice(&bytes[20..20 + json_len]).unwrap()
 }
 
+fn write_failed_model_board(dir: &Path, pad: &str) -> std::path::PathBuf {
+    let board = dir.join("board.kicad_pcb");
+    std::fs::write(
+        &board,
+        format!(
+            r#"{HEAD}
+(footprint "Lib:A" (layer "F.Cu") (at 5 5) (property "Reference" "U1")
+  {pad}
+  (model "kicad-embed://bad.step"))
+{}{})"#,
+            rect_outline(0.0, 0.0, 10.0, 10.0),
+            embed("bad.step", b"not a valid step file")
+        ),
+    )
+    .unwrap();
+    board
+}
+
+#[test]
+fn failed_embedded_model_is_best_effort_only_for_visual_exports() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = write_failed_model_board(
+        dir.path(),
+        r#"(pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask"))"#,
+    );
+    for proxy in [false, true] {
+        let out = dir.path().join(format!("proxy-{proxy}.glb"));
+        let cov = out.with_extension("json");
+        let mut flags = vec!["--coverage", cov.to_str().unwrap()];
+        if proxy {
+            flags.push("--proxy-missing-models");
+        }
+        let result = gltf_export(&board, &out, &flags, None);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("warning: could not load model") && stderr.contains("bad.step"),
+            "{stderr}"
+        );
+        let coverage: Value = serde_json::from_slice(&std::fs::read(cov).unwrap()).unwrap();
+        assert_eq!(coverage["complete"], false);
+        assert_eq!(coverage["models"][0]["status"], "failed");
+        let doc = glb_json(&std::fs::read(out).unwrap());
+        let pcb = &doc["nodes"][0]["extras"]["pcb"];
+        assert_eq!(pcb["complete"], false);
+        assert_eq!(pcb["footprints"][0]["models"][0]["status"], "failed");
+        assert_eq!(pcb["footprints"][0]["proxy"], proxy);
+        let meshes = doc["meshes"].as_array().unwrap();
+        assert!(!meshes.is_empty());
+        assert_eq!(meshes.iter().any(|m| m["name"] == "proxy"), proxy);
+    }
+
+    let strict = dir.path().join("strict.glb");
+    let result = gltf_export(
+        &board,
+        &strict,
+        &["--require-complete", "--proxy-missing-models"],
+        None,
+    );
+    assert!(!result.status.success());
+    assert!(strict.exists());
+
+    let step = dir.path().join("board.step");
+    assert!(!export(&board, &step, &[]).status.success());
+    assert!(step.exists());
+}
+
+#[test]
+fn gltf_export_fails_when_a_failed_model_leaves_nothing_to_draw() {
+    let dir = tempfile::tempdir().unwrap();
+    let board = write_failed_model_board(dir.path(), "");
+    let out = dir.path().join("empty.glb");
+    let result = gltf_export(&board, &out, &["--no-board-body", "--no-soldermask"], None);
+    assert!(!result.status.success());
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("nothing selected for export"), "{stderr}");
+    assert!(!out.exists());
+}
+
 #[test]
 fn gltf_export_accepts_standalone_kicad_mod_and_legacy_module() {
     let dir = tempfile::tempdir().unwrap();
