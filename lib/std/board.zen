@@ -265,7 +265,7 @@ def default_stackup(layers: int, oz: str = "1oz") -> Stackup | None:
         return None
     mats_spec, layer_specs = STACKUP_SPECS[layers]
     materials = [default_material(m[0], m[1]) for m in mats_spec]
-    outer = 0.07 if (layers == 4 and oz == "2oz") else 0.035
+    outer = 0.07 if oz == "2oz" else 0.035
     n = len(layer_specs)
     layer_list = [
         CopperLayer(thickness=outer if (i == 0 or i == n - 1) else s[0], role=s[1])
@@ -287,9 +287,10 @@ def default_stackup(layers: int, oz: str = "1oz") -> Stackup | None:
 def default_netclasses(layers: int, oz: str = "1oz") -> list[NetClass] | None:
     if layers not in STACKUP_SPECS:
         return None
-    four_layer_two_oz = layers == 4 and oz == "2oz"
-    if layers not in IMPEDANCE_SPECS or four_layer_two_oz:
-        return [default_netclass(four_layer_two_oz)]
+    # Impedance widths are tuned for 1oz outer copper.
+    two_oz = oz == "2oz"
+    if layers not in IMPEDANCE_SPECS or two_oz:
+        return [default_netclass(two_oz)]
     w50, w85, g85, w90, g90, w100, g100 = IMPEDANCE_SPECS[layers]
     return [
         default_netclass(False),
