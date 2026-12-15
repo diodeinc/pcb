@@ -531,9 +531,9 @@ fn auto_create_projects_board_to_the_smallest_or_the_requested_sheet() {
             "auto_sheet",
             "A5",
             (148.0, 210.0),
-            r#"x="5" y="5" nx="6" ny="10""#,
-            ("5", "5"),
-            60,
+            r#"x="13" y="14" nx="8" ny="6""#,
+            ("14", "13"),
+            48,
         ),
     ] {
         let xml = create_auto_board_array_xml(&board_fixture_with_mask_bbox_mm(13.0, 10.0), sheet)
@@ -584,8 +584,8 @@ fn auto_orientation_preserves_packing_and_all_layer_geometry() {
     for (sheet, grid, rails, output, rotated) in [
         (A7, (1, 2), (12.0, 12.5), (74.0, 105.0), false),
         (A6, (2, 2), (24.0, 12.5), (105.0, 148.0), true),
-        (A5, (4, 3), (5.0, 14.0), (148.0, 210.0), true),
-        (A4, (4, 7), (5.0, 8.5), (297.0, 210.0), true),
+        (A5, (3, 3), (30.0, 14.0), (148.0, 210.0), true),
+        (A4, (3, 7), (30.0, 8.5), (297.0, 210.0), true),
         (A3, (8, 7), (10.0, 8.5), (420.0, 297.0), false),
     ] {
         for (separation, balanced) in [
@@ -764,14 +764,14 @@ fn auto_create_falls_back_to_minimum_single_board_panel_when_a3_does_not_fit() {
         create_auto_board_array_xml(&board_fixture_with_mask_bbox_mm(410.0, 10.0), None).unwrap();
 
     for expected in [
-        r#"<StepRepeat stepRef="board_cell" x="5" y="5" nx="1" ny="1" dx="420" dy="20" angle="0.00" mirror="false"/>"#,
+        r#"<StepRepeat stepRef="board_cell" x="5.7" y="5.7" nx="1" ny="1" dx="420" dy="20" angle="0.00" mirror="false"/>"#,
         r#"<StepRepeat stepRef="board" x="5" y="5" nx="1" ny="1" dx="0" dy="0" angle="0.00" mirror="false"/>"#,
         r#"<NonstandardAttribute name="diode.panelize.mode" type="STRING" value="auto_minimum_panel"/>"#,
     ] {
         assert!(xml.contains(expected), "{expected}");
     }
 
-    assert_array(&xml, 430.0, 30.0, 1);
+    assert_array(&xml, 431.4, 31.4, 1);
 }
 
 #[test]
@@ -2605,6 +2605,9 @@ fn rail_art_keeps_to_the_frame_and_clear_of_tooling() {
         ((40.0, 30.0), A4, order_labels()),
         ((13.0, 10.0), A7, order_labels()),
         ((13.0, 10.0), A6, ArrayLabels::default()),
+        // On 5 mm side rails, the boards' fiducials left no room for the
+        // serial number's text cell.
+        ((22.0, 8.0), A7, order_labels()),
         ((60.0, 18.0), A5, order_labels()),
     ] {
         let case = format!("{board:?} on {}", sheet.name());
@@ -2687,6 +2690,19 @@ fn rail_art_keeps_to_the_frame_and_clear_of_tooling() {
             BBox::new(Point::new(1.5, 1.5), Point::new(width - 1.5, height - 1.5)).expand(1e-6);
         let inside_band = BBox::new(Point::new(5.7, 5.7), Point::new(width - 5.7, height - 5.7));
         let distance = |bounds: BBox, point: Point| bounds.distance_to(BBox::from_point(point));
+        // Both sides keep the serial number's text cell beside its symbol.
+        let text_cells = spec
+            .generated_geometry
+            .layer_features
+            .iter()
+            .filter(|(_, layer)| {
+                matches!(
+                    layer.serial_marking,
+                    Some(crate::generated::SerialMarking::Text)
+                )
+            })
+            .count();
+        assert_eq!(text_cells, 2, "{case}");
         // Each side keeps room for a serial number the size of its Data
         // Matrix: solid copper with no ink and no mask opening on it.
         for (copper, side) in [("TOP", 'F'), ("BOTTOM", 'B')] {
