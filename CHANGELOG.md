@@ -15,6 +15,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 ### Changed
 
 - `QR` generic has no silkscreen: it reserves bare board for a QR code printed after fabrication, instead of a solid white square.
+- Board-array rail artwork keeps 1.5 mm from the array edge, up from 0.8 mm. Every piece keeps its size; the band it sits in now runs from 1.5 mm to 5.7 mm in from the edge.
 
 ## [0.4.113] - 2026-12-13
 

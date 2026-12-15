@@ -2593,7 +2593,8 @@ fn polygon_bounds(polygon: &Polygon) -> BBox {
 /// Rail artwork is drawn on whatever the frame has left: on every sheet, in
 /// both packing orientations, with and without order labels, none of it
 /// reaches the array edge, a routed slot, a hole or a fiducial's mask
-/// opening, and its copper and mask openings stay in the outer 5 mm.
+/// opening, and stays 1.5 mm in from the array edge, its copper and mask
+/// openings no deeper than 5.7 mm.
 #[test]
 fn rail_art_keeps_to_the_frame_and_clear_of_tooling() {
     use AutoSheetSize::{A4, A5, A6, A7};
@@ -2683,8 +2684,8 @@ fn rail_art_keeps_to_the_frame_and_clear_of_tooling() {
         }
         let (width, height) = (grid.array_width_mm, grid.array_height_mm);
         let sheet_inside =
-            BBox::new(Point::new(0.8, 0.8), Point::new(width - 0.8, height - 0.8)).expand(1e-6);
-        let inside_band = BBox::new(Point::new(5.0, 5.0), Point::new(width - 5.0, height - 5.0));
+            BBox::new(Point::new(1.5, 1.5), Point::new(width - 1.5, height - 1.5)).expand(1e-6);
+        let inside_band = BBox::new(Point::new(5.7, 5.7), Point::new(width - 5.7, height - 5.7));
         let distance = |bounds: BBox, point: Point| bounds.distance_to(BBox::from_point(point));
         // Each side keeps room for a serial number the size of its Data
         // Matrix: solid copper with no ink and no mask opening on it.
@@ -2710,7 +2711,7 @@ fn rail_art_keeps_to_the_frame_and_clear_of_tooling() {
                 (blank.min.x, blank.max.x, width)
             };
             assert!(
-                high <= 5.0 + 1e-6 || low >= extent - 5.0 - 1e-6,
+                high <= 5.7 + 1e-6 || low >= extent - 5.7 - 1e-6,
                 "{case}: serial blank on {copper} at {blank:?} is not on a side rail"
             );
             for (layer, feature) in &art {
@@ -2753,7 +2754,7 @@ fn rail_art_keeps_to_the_frame_and_clear_of_tooling() {
             if !layer.ends_with("Silk") {
                 assert!(
                     !bounds.expand(-1e-6).intersects(inside_band),
-                    "{what} leaves the outer 5 mm"
+                    "{what} reaches deeper than 5.7 mm"
                 );
             }
         }
