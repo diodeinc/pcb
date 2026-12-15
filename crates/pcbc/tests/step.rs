@@ -59,6 +59,34 @@ fn donor_step(dir: &Path) -> Vec<u8> {
     std::fs::read(&donor).unwrap()
 }
 
+#[test]
+fn rectify_does_not_patch_from_an_incomplete_mesh() {
+    let dir = tempfile::tempdir().unwrap();
+    let step = String::from_utf8(donor_step(dir.path())).unwrap();
+    // Give one face a surface incompatible with its boundary. The remaining
+    // faces still produce a mesh and would otherwise yield a plausible pose.
+    let (before, rest) = step.split_once("PLANE(").unwrap();
+    let (placement, after) = rest.split_once(')').unwrap();
+    let partial = format!("{before}SPHERICAL_SURFACE({placement},2.0){after}");
+    std::fs::write(dir.path().join("partial.step"), partial).unwrap();
+    let path = dir.path().join("part.kicad_mod");
+    let original = r#"(footprint "Test" (layer "F.Cu") (attr smd)
+  (pad "1" smd rect (at -1 0) (size 1 1) (layers "F.Cu" "F.Mask"))
+  (pad "2" smd rect (at 1 0) (size 1 1) (layers "F.Cu" "F.Mask"))
+  (model "partial.step" (offset (xyz 0 0 99)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))
+)"#;
+    std::fs::write(&path, original).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_pcbc"))
+        .args(["rectify", "patch"])
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+    assert!(!result.status.success());
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(stderr.contains("incomplete STEP mesh"), "{stderr}");
+}
+
 /// A board with an outline, silkscreen text, one footprint whose model is
 /// embedded (itself an export of a 2x2 mm board) and one DNP footprint
 /// whose model is not on disk.

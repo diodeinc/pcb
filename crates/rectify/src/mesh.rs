@@ -31,7 +31,7 @@ impl MeshData {
 /// Foxtrot's `tessellate_step_bytes` uses a fixed internal resolution;
 /// there is no caller-tunable tolerance knob at this time.
 pub fn tessellate(step_bytes: &[u8]) -> Result<MeshData> {
-    let mesh = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let (mesh, stats) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         triangulate::colored_mesh::tessellate_step_bytes(step_bytes)
     }))
     .map_err(|p| {
@@ -42,8 +42,16 @@ pub fn tessellate(step_bytes: &[u8]) -> Result<MeshData> {
             .unwrap_or_else(|| "unknown panic".into());
         anyhow!("tessellation panicked: {msg}")
     })?
-    .map_err(|e| anyhow!("tessellation failed: {e}"))?
-    .0;
+    .map_err(|e| anyhow!("tessellation failed: {e}"))?;
+
+    // A missing face may be the contact surface that determines the pose.
+    if let Some(failure) = stats.failures.first() {
+        anyhow::bail!(
+            "incomplete STEP mesh at entity #{}: {}",
+            failure.entity_id,
+            failure.message
+        );
+    }
 
     Ok(to_mesh_data(&mesh))
 }
