@@ -2604,6 +2604,8 @@ fn rail_art_keeps_to_the_frame_and_clear_of_tooling() {
         ((40.0, 30.0), A4, order_labels()),
         // The printed symbol would take the last side-rail spot on one face.
         ((22.0, 32.0), A7, order_labels()),
+        // Seven rows leave less than a symbol between adjacent row labels.
+        ((54.0, 3.5), A7, ArrayLabels::default()),
         ((13.0, 10.0), A7, order_labels()),
         ((13.0, 10.0), A6, ArrayLabels::default()),
         ((60.0, 18.0), A5, order_labels()),
@@ -2711,6 +2713,10 @@ fn rail_art_keeps_to_the_frame_and_clear_of_tooling() {
         };
         for (copper, silk, side) in [("TOP", "F.Silk", 'F'), ("BOTTOM", "B.Silk", 'B')] {
             let blank = matrix(copper);
+            assert!(
+                serial_areas.contains(&blank),
+                "{case}: undeclared blank on {copper}"
+            );
             for b in [blank, matrix(silk)] {
                 let x = b.min.x.min(width - b.max.x);
                 let y = b.min.y.min(height - b.max.y);

@@ -652,7 +652,6 @@ impl Panel {
     fn compose(&mut self, fill: Fill, legend: &Legend) -> Result<()> {
         use Anchor::{End, Middle, Start};
         self.fiducial_rings(fill)?;
-        self.grid_labels(fill)?;
         let [identity, data] = self.canvas;
         self.place(&stamps::brand(fill)?, (identity, Start));
         self.place(&stamps::sheet_station(fill, legend)?, (identity, End));
@@ -674,6 +673,9 @@ impl Panel {
         }
         let matrix = stamps::data_matrix(fill, legend)?;
         self.place_on(&matrix, (data, Start), MATRIX_INSET_MM, |_| true);
+        // Dense rows can leave less than a symbol between labels. Let the
+        // labels choose their depth around the two reserved areas.
+        self.grid_labels(fill)?;
         self.place(&stamps::graduation(fill)?, (identity, Start));
         self.place(&stamps::coupons(fill, legend)?, (data, End));
         self.place(&stamps::morse(fill)?, (identity, Middle));
