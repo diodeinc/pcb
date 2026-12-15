@@ -432,7 +432,7 @@ fn parse_lib_symbols_owned(node: Sexpr) -> Result<SymbolLibrary> {
             }
         };
         let lib_id = lib_id.context("lib_symbols contains a symbol without a library id")?;
-        normalize_internal_metadata_properties(&mut child);
+        normalize_symbol_definition(&mut child);
         let definition = SymbolDefinition {
             lib_id: lib_id.clone(),
             sexpr: Arc::new(child),
@@ -472,7 +472,7 @@ fn symbol_definition_from_symbol_items(
 ) -> Option<SymbolDefinition> {
     let lib_id = items.string(1)?;
     let mut sexpr = root.clone();
-    normalize_internal_metadata_properties(&mut sexpr);
+    normalize_symbol_definition(&mut sexpr);
 
     Some(SymbolDefinition {
         lib_id,
@@ -1750,32 +1750,112 @@ fn library_to_sexpr(library: &SymbolLibrary) -> Sexpr {
     Sexpr::list(items)
 }
 
-fn normalize_internal_metadata_properties(sexpr: &mut Sexpr) {
-    if sexpr.as_list().and_then(list_tag) == Some("property") {
-        // Round-trip through the field model so library properties serialize
-        // the way KiCad 10 writes them.
-        if let Some(field) = SexprList::from_sexpr(sexpr).and_then(|list| parse_property(list).ok())
-        {
-            *sexpr = property_to_sexpr(&field, true);
-        }
-        return;
-    }
+const DEFAULT_PIN_NAMES_OFFSET_IU: i64 = 5080; // 0.508 mm = 20 mil KiCad default
+
+fn mm_to_iu(value: f64) -> i64 {
+    (value * 10_000.0).round() as i64
+}
+
+fn normalize_symbol_definition(sexpr: &mut Sexpr) {
     let SexprKind::List(items) = &mut sexpr.kind else {
         return;
     };
-    for item in items.iter_mut() {
-        normalize_internal_metadata_properties(item);
-    }
     if list_tag(items) == Some("symbol") {
-        canonicalize_symbol_children(items);
+        canonicalize_symbol_children(items, true);
     }
+}
+
+/// Round-trip a library property through the field model so it compares and
+/// serializes the way KiCad 10 writes it.
+///
+/// KiCad stores `ki_keywords`, `ki_fp_filters`, and `ki_locked` as library
+/// symbol metadata rather than positioned `SCH_FIELD`s, omitting empty keyword
+/// and footprint-filter lists and resetting position/style to defaults on save.
+fn normalize_library_property(sexpr: Sexpr) -> Option<Sexpr> {
+    let Some(mut field) = SexprList::from_sexpr(&sexpr).and_then(|list| parse_property(list).ok())
+    else {
+        return Some(sexpr);
+    };
+    match field.name.as_str() {
+        "ki_keywords" => {
+            if field.value.is_empty() {
+                return None;
+            }
+            field = SymbolField::new(field.name, field.value, Point::default()).with_hidden(true);
+        }
+        "ki_fp_filters" => {
+            let value = field
+                .value
+                .split([' ', '\t', '\r', '\n'])
+                .filter(|token| !token.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if value.is_empty() {
+                return None;
+            }
+            field = SymbolField::new(field.name, value, Point::default()).with_hidden(true);
+        }
+        "ki_locked" => {
+            field = SymbolField::new(field.name, "", Point::default());
+        }
+        _ => {}
+    }
+    Some(property_to_sexpr(&field, true))
+}
+
+/// KiCad 10 omits `(pin_names ...)` / `(pin_numbers ...)` when they carry only
+/// defaults (`offset 0.508` mm = 20 mil and `hide no`), and rounds custom
+/// offsets to schematic internal units.
+fn normalize_pin_visibility_attr(sexpr: &Sexpr, tag: &str, allow_offset: bool) -> Option<Sexpr> {
+    let items = sexpr.as_list()?;
+    let mut offset_iu = None;
+    let mut hide = false;
+    let mut extra = Vec::new();
+    for child in &items[1..] {
+        if child.as_atom() == Some("hide") {
+            hide = true;
+            continue;
+        }
+        let Some(list) = child.as_list() else {
+            extra.push(child.clone());
+            continue;
+        };
+        match list_tag(list) {
+            Some("offset") if allow_offset && list.len() == 2 => {
+                if let Some(value) = atom_f64(&list[1]) {
+                    let iu = mm_to_iu(value);
+                    offset_iu = (iu != DEFAULT_PIN_NAMES_OFFSET_IU).then_some(iu);
+                } else {
+                    extra.push(child.clone());
+                }
+            }
+            Some("hide") if list.len() == 2 => match list[1].as_atom() {
+                Some("yes") => hide = true,
+                Some("no") => hide = false,
+                _ => extra.push(child.clone()),
+            },
+            _ => extra.push(child.clone()),
+        }
+    }
+    let mut result = vec![Sexpr::symbol(tag)];
+    if let Some(iu) = offset_iu {
+        result.push(Sexpr::list(vec![
+            Sexpr::symbol("offset"),
+            Sexpr::float(iu as f64 / 10_000.0),
+        ]));
+    }
+    if hide {
+        result.push(bool_property_to_sexpr("hide", true));
+    }
+    result.extend(extra);
+    (result.len() > 1).then(|| Sexpr::list(result))
 }
 
 /// KiCad writes a library symbol as its header attributes, then properties,
 /// then unit sub-symbols, then `embedded_fonts`, and sorts each unit's draw
-/// items. Impose that order so a definition compares and serializes the same
-/// however its source ordered the children.
-fn canonicalize_symbol_children(items: &mut Vec<Sexpr>) {
+/// items. Normalize KiCad 10 defaults and impose that order in one pass so a
+/// definition compares and serializes the same however its source wrote it.
+fn canonicalize_symbol_children(items: &mut Vec<Sexpr>, top_level: bool) {
     if items.len() <= 2 {
         return;
     }
@@ -1784,10 +1864,27 @@ fn canonicalize_symbol_children(items: &mut Vec<Sexpr>) {
     let mut draw_items = Vec::new();
     let mut units = Vec::new();
     let mut embedded_fonts = Vec::new();
-    for child in items.split_off(2) {
-        match child.as_list().and_then(|list| list_tag(list)) {
-            Some("property") => properties.push(child),
-            Some("symbol") => units.push(child),
+    for mut child in items.split_off(2) {
+        match child.as_list().and_then(list_tag) {
+            Some("property") => properties.extend(normalize_library_property(child)),
+            Some("pin_names") if top_level => {
+                leading.extend(normalize_pin_visibility_attr(&child, "pin_names", true));
+            }
+            Some("pin_numbers") if top_level => {
+                leading.extend(normalize_pin_visibility_attr(&child, "pin_numbers", false));
+            }
+            Some("power") if top_level => {
+                if child.as_list().is_some_and(|list| list.len() == 1) {
+                    child = Sexpr::list(vec![Sexpr::symbol("power"), Sexpr::symbol("global")]);
+                }
+                leading.push(child);
+            }
+            Some("symbol") => {
+                if let SexprKind::List(sub_items) = &mut child.kind {
+                    canonicalize_symbol_children(sub_items, false);
+                }
+                units.push(child);
+            }
             Some("embedded_fonts") => embedded_fonts.push(child),
             Some(
                 "arc" | "bezier" | "circle" | "polyline" | "rectangle" | "text" | "text_box"
@@ -1865,15 +1962,17 @@ const FILL_TYPES: [&str; 7] = [
 /// private flag and position, then `EDA_SHAPE::Compare` (start, end, shape,
 /// shape-specific points, vertices, stroke width, line style, fill).
 fn draw_item_sort_key(items: &[Sexpr]) -> Vec<i64> {
-    let iu = |value: f64| (value * 10_000.0).round() as i64;
     let point = |list: &[Sexpr]| -> Option<[i64; 2]> {
-        Some([iu(atom_f64(list.get(1)?)?), -iu(atom_f64(list.get(2)?)?)])
+        Some([
+            mm_to_iu(atom_f64(list.get(1)?)?),
+            -mm_to_iu(atom_f64(list.get(2)?)?),
+        ])
     };
     let named = |tag: &str| find_child(items, tag).and_then(point).unwrap_or_default();
     let scalar = |list: &[Sexpr], tag: &str| {
         find_child(list, tag)
             .and_then(|child| atom_f64(child.get(1)?))
-            .map_or(0, iu)
+            .map_or(0, mm_to_iu)
     };
     let token_index = |list: &[Sexpr], tag: &str, tokens: &[&str]| -> i64 {
         let token = find_child(list, tag).and_then(|child| child.get(1)?.as_atom());
@@ -2944,6 +3043,83 @@ mod tests {
 
         assert!(find_child(keywords, "hide").is_some());
         assert!(find_child(filters, "hide").is_some());
+    }
+
+    #[test]
+    fn normalizes_default_pin_names_and_pin_numbers_like_kicad_10() {
+        let parse = |body: &str| {
+            SymbolDefinition::from_kicad_symbol_sexpr(&format!(r#"(symbol "Device:J" {body})"#))
+                .unwrap()
+        };
+        for (input, expected) in [
+            ("(pin_numbers (hide no)) (pin_names (offset 0.508))", ""),
+            ("(pin_names (offset 0.5080) (hide no))", ""),
+            (
+                "(pin_numbers hide) (pin_names (offset 0.508) (hide yes))",
+                "(pin_numbers (hide yes)) (pin_names (hide yes))",
+            ),
+            (
+                "(pin_names (hide yes) (offset 0.25401))",
+                "(pin_names (offset 0.254) (hide yes))",
+            ),
+            (
+                "(pin_names (offset 0.0) (hide no))",
+                "(pin_names (offset 0))",
+            ),
+            ("(power)", "(power global)"),
+        ] {
+            assert_eq!(parse(input), parse(expected), "{input}");
+        }
+        assert_ne!(parse("(pin_names (offset 0.254))"), parse(""));
+    }
+
+    #[test]
+    fn normalizes_library_metadata_properties_like_kicad_10() {
+        let parse = |props: &str| {
+            SymbolDefinition::from_kicad_symbol_sexpr(&format!(
+                r#"(symbol "Connector:SMA"
+                  (property "Reference" "J" (at 0 2.54 0) (effects (font (size 1.27 1.27))))
+                  {props})"#
+            ))
+            .unwrap()
+        };
+        let displaced = parse(
+            r#"(property "Description" "Coax connector" (at 0 -5.08 0) (hide yes)
+                 (effects (font (size 1.27 1.27))))
+               (property "ki_keywords" "rf sma" (at 0 -19.54 90)
+                 (show_name yes) (do_not_autoplace yes)
+                 (effects (font (size 2.54 2.54) (bold yes)) (justify left)))
+               (property "ki_fp_filters" "  SMA*\t\r\nBNC*\u{00A0}X  " (at 0 -22.08 0)
+                 (effects (font (size 1.27 1.27)) (hide yes)))
+               (property "ki_locked" "1" (at 1 2 90) (hide yes)
+                 (effects (font (size 2.54 2.54))))"#,
+        );
+        let kicad_saved = parse(
+            r#"(property "Description" "Coax connector" (at 0 -5.08 0)
+                 (show_name no) (do_not_autoplace no) (hide yes) (effects (font (size 1.27 1.27))))
+               (property "ki_locked" "" (at 0 0 0)
+                 (show_name no) (do_not_autoplace no) (effects (font (size 1.27 1.27))))
+               (property "ki_keywords" "rf sma" (at 0 0 0)
+                 (show_name no) (do_not_autoplace no) (hide yes) (effects (font (size 1.27 1.27))))
+               (property "ki_fp_filters" "SMA* BNC*\u{00A0}X" (at 0 0 0)
+                 (show_name no) (do_not_autoplace no) (hide yes) (effects (font (size 1.27 1.27))))"#,
+        );
+        assert_eq!(displaced, kicad_saved);
+        assert_eq!(
+            parse(
+                r#"(property "ki_keywords" "" (at 0 -19.54 0) (hide yes) (effects (font (size 1.27 1.27))))
+                   (property "ki_fp_filters" " \t\r\n " (at 0 -22.08 0) (hide yes) (effects (font (size 1.27 1.27))))"#
+            ),
+            parse("")
+        );
+        assert_ne!(
+            parse(
+                r#"(property "ki_keywords" "rf bnc" (at 0 0 0) (hide yes) (effects (font (size 1.27 1.27))))"#
+            ),
+            parse(
+                r#"(property "ki_keywords" "rf sma" (at 0 0 0) (hide yes) (effects (font (size 1.27 1.27))))"#
+            )
+        );
     }
 
     #[test]
