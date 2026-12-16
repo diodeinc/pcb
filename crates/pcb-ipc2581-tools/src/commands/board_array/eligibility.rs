@@ -10,7 +10,7 @@ use pcb_ir::{
         layout_steps_by_kind, profile_occurrences_for, root_step,
     },
     geom::{
-        ContourBuf, ContourSet, FillRule, PathCmd, PathOp, Point, Resolution, Segment,
+        BBox, ContourBuf, ContourSet, FillRule, PathCmd, PathOp, Point, Resolution, Segment,
         attachment::{
             QueryTolerance,
             outline::{OutlineFootprint, OutlineObstacle, eligible_outline},
@@ -79,7 +79,8 @@ enum Courtyard {
     Absent,
     Closed(ContourSet),
     ConservativelyEnclosed(ContourSet),
-    Malformed,
+    /// Present but not closed: bounded by the box around all its strokes.
+    Malformed(ContourSet),
 }
 
 /// Analyze one canonical board, including profile cutouts. No coverage is
@@ -180,6 +181,7 @@ impl Prepared {
             "ignored_footprints": self.ignored_footprints,
             "policy": {
                 "missing_courtyard": "ignore-footprint",
+                "unclosed_courtyard": "bound-strokes",
                 "width_mm": footprint.width_mm, "inward_mm": footprint.inward_mm,
                 "outward_mm": footprint.outward_mm,
                 "accuracy_mm": resolution.accuracy.max_error_mm(),
@@ -189,7 +191,7 @@ impl Prepared {
             "limitations": [
                 "Eligible means clear only of courtyards and of plating the outline cuts through, on the prepared polygon model; interval endpoints carry no guarantee.",
                 "Closed courtyard contours are filled conservatively, regardless of outline ink styling. Both board sides are included without additional mirroring.",
-                "Footprints without courtyard evidence contribute no obstruction and are listed in ignored_footprints. Clearance is conditional on supplied courtyards being complete; ignored physical components may overhang. Present but unusable courtyards are errors.",
+                "Footprints without courtyard evidence contribute no obstruction and are listed in ignored_footprints. Clearance is conditional on supplied courtyards being complete; ignored physical components may overhang. A courtyard that does not close blocks the box around its strokes instead.",
                 "General keep-out export coverage is not established. Copper inside the outline, stackup and 3D collisions are not checked.",
                 "No tabs, perforations, frame connections, router access, mechanics or panel export are generated."
             ],
@@ -213,20 +215,18 @@ pub(super) fn courtyard_evidence(
 ) -> Result<(Vec<Evidence>, Vec<String>)> {
     let mut evidence = Vec::new();
     let mut ignored = Vec::new();
-    let mut record = |id: String, label: String, side, courtyard: Courtyard| -> Result<()> {
-        match courtyard {
-            Courtyard::Absent => ignored.push(id),
-            Courtyard::Closed(region) | Courtyard::ConservativelyEnclosed(region) => {
-                evidence.push(Evidence {
-                    id,
-                    label,
-                    side,
-                    region,
-                });
-            }
-            Courtyard::Malformed => bail!("unusable courtyard: {label} ({id})"),
+    let mut record = |id: String, label: String, side, courtyard: Courtyard| match courtyard {
+        Courtyard::Absent => ignored.push(id),
+        Courtyard::Closed(region)
+        | Courtyard::ConservativelyEnclosed(region)
+        | Courtyard::Malformed(region) => {
+            evidence.push(Evidence {
+                id,
+                label,
+                side,
+                region,
+            });
         }
-        Ok(())
     };
     let mut covered = Vec::new();
     for (index, layer) in imported
@@ -280,7 +280,7 @@ pub(super) fn courtyard_evidence(
             let courtyard = if group.positive {
                 courtyard_region(&group.contours, resolution)?
             } else {
-                Courtyard::Malformed
+                stroke_bound(&group.contours, resolution)
             };
             covered.push(group.component);
             let side = pcb_ir::dialects::ipc::side_for_layer(layer.side);
@@ -298,7 +298,7 @@ pub(super) fn courtyard_evidence(
                 },
                 side,
                 courtyard,
-            )?;
+            );
         }
     }
     for occurrence in imported.component_occurrences(ArtworkScope::Board)? {
@@ -316,7 +316,7 @@ pub(super) fn courtyard_evidence(
                 name.into(),
                 pcb_ir::dialects::Side::None,
                 Courtyard::Absent,
-            )?;
+            );
         }
     }
     Ok((evidence, ignored))
@@ -509,7 +509,7 @@ fn courtyard_region(contours: &[ContourBuf], resolution: Resolution) -> Result<C
                 resolution.strict(),
             )?;
             if filled.is_empty() {
-                return Ok(Courtyard::Malformed);
+                return Ok(stroke_bound(contours, resolution));
             }
             regions.push(filled);
         } else {
@@ -539,7 +539,7 @@ fn courtyard_region(contours: &[ContourBuf], resolution: Resolution) -> Result<C
     }
     let region = ContourSet::union_all(resolution, regions)?;
     if region.is_empty() {
-        return Ok(Courtyard::Malformed);
+        return Ok(stroke_bound(contours, resolution));
     }
     // A bridge or degenerate remnant needs independent proof that its entire
     // extent (including curve extrema and uncertainty) is strictly inside.
@@ -557,7 +557,7 @@ fn courtyard_region(contours: &[ContourBuf], resolution: Resolution) -> Result<C
                 .difference(&region)?
                 .is_empty()
         {
-            return Ok(Courtyard::Malformed);
+            return Ok(stroke_bound(contours, resolution));
         }
     }
     Ok(if conservative {
@@ -565,6 +565,26 @@ fn courtyard_region(contours: &[ContourBuf], resolution: Resolution) -> Result<C
     } else {
         Courtyard::Closed(region)
     })
+}
+
+// Whatever the strokes of a courtyard that does not close would enclose lies
+// inside the box around them, curve extrema included, so that box blocks at
+// least what the closed courtyard would have. It is widened by the geometry
+// error so a lone straight stroke still has area. No strokes, no evidence.
+fn stroke_bound(contours: &[ContourBuf], resolution: Resolution) -> Courtyard {
+    let bbox = contours
+        .iter()
+        .flat_map(ContourBuf::segments)
+        .fold(BBox::empty(), |bbox, segment| bbox.union(segment.bbox()));
+    if bbox.is_empty() {
+        return Courtyard::Absent;
+    }
+    let guard = contours
+        .iter()
+        .map(|c| c.uncertainty_mm)
+        .fold(0.0, f64::max)
+        + resolution.accuracy.max_error_mm();
+    Courtyard::Malformed(ContourSet::rectangle(bbox.expand(guard), resolution))
 }
 
 // A retraced spur must not count as a two-edge loop.
@@ -760,7 +780,7 @@ mod tests {
     }
 
     #[test]
-    fn fragmented_courtyard_joins_by_component_but_gaps_are_errors() {
+    fn fragmented_courtyard_joins_by_component_and_an_open_one_is_bounded() {
         let xml = fixture();
         let start = xml.find("<LayerFeature layerRef=\"F.Courtyard\">").unwrap();
         let end = start + xml[start..].find("</LayerFeature>").unwrap();
@@ -777,28 +797,28 @@ mod tests {
             );
             let imported =
                 import_design(&Ipc2581::parse(&xml).unwrap(), Resolution::default()).unwrap();
-            let result = courtyard_evidence(&imported, Resolution::default());
-            if count == 3 {
-                assert!(
-                    result
-                        .err()
-                        .unwrap()
-                        .to_string()
-                        .contains("unusable courtyard")
-                );
-                continue;
-            }
-            let (evidence, _) = result.unwrap();
+            let (evidence, _) = courtyard_evidence(&imported, Resolution::default()).unwrap();
             let top = &evidence[0];
-            assert!(
-                top.region
-                    .prepare_query()
-                    .signed_distance(Point::new(7.0, 3.0))
+            assert_eq!(top.id.matches("feature-").count(), count);
+            // Without its local x=0 side (board y=1) the courtyard does not
+            // close, so the box around its three sides blocks the whole
+            // rectangle, the open side included.
+            let query = top.region.prepare_query();
+            for (point, inside) in [
+                ((7.0, 3.0), -0.9),
+                ((7.0, 1.05), 0.0),
+                ((7.0, 0.9), f64::NAN),
+            ] {
+                let mm = query
+                    .signed_distance(Point::new(point.0, point.1))
                     .unwrap()
-                    .mm
-                    < -0.9
-            );
-            assert_eq!(top.id.matches("feature-").count(), 4);
+                    .mm;
+                if inside.is_nan() {
+                    assert!(mm > 0.0, "{point:?}: {mm}");
+                } else {
+                    assert!(mm < inside, "{point:?}: {mm}");
+                }
+            }
         }
     }
 
@@ -847,7 +867,7 @@ mod tests {
             assert!((region.area() - 8.0).abs() < 1e-9);
         }
         lines[4] = open_line(c, Point::new(d.x.next_up(), d.y));
-        assert!(matches!(classify(&lines), Courtyard::Malformed));
+        assert!(matches!(classify(&lines), Courtyard::Malformed(_)));
     }
 
     #[test]
@@ -887,7 +907,7 @@ mod tests {
         let a = Point::ZERO;
         let b = Point::new(-1.0, 0.0);
         let lines = fragmented_rectangle_with(vec![open_line(a, b), open_line(b, a)]);
-        assert!(matches!(classify(&lines), Courtyard::Malformed));
+        assert!(matches!(classify(&lines), Courtyard::Malformed(_)));
     }
 
     #[test]
@@ -903,7 +923,7 @@ mod tests {
         };
         assert!((region.area() - 60.0).abs() < 1e-9);
         contours.remove(0);
-        assert!(matches!(classify(&contours), Courtyard::Malformed));
+        assert!(matches!(classify(&contours), Courtyard::Malformed(_)));
     }
 
     #[test]
@@ -927,7 +947,7 @@ mod tests {
             let outside = open_line(Point::new(4.0, y), Point::new(6.0, y));
             assert!(matches!(
                 classify(&fragmented_rectangle_with(vec![outside])),
-                Courtyard::Malformed
+                Courtyard::Malformed(_)
             ));
         }
     }
@@ -936,7 +956,7 @@ mod tests {
     fn open_only_and_curves_bulging_outside_are_rejected() {
         assert!(matches!(
             classify(&[open_line(Point::new(1.0, 1.0), Point::new(2.0, 1.0))]),
-            Courtyard::Malformed
+            Courtyard::Malformed(_)
         ));
 
         // Both endpoints are inside, but the upper semicircle reaches y=7.
@@ -946,7 +966,7 @@ mod tests {
         ]);
         assert!(matches!(
             classify(&fragmented_rectangle_with(vec![arc])),
-            Courtyard::Malformed
+            Courtyard::Malformed(_)
         ));
     }
 
