@@ -66,6 +66,10 @@ const SLIVER_PROOF_MARGIN_MM: f64 = 0.05;
 pub struct HoneycombPolyline {
     pub width_mm: f64,
     pub points: Vec<Point>,
+    /// A closed perimeter rim ring rather than a honeycomb wall. Its copper
+    /// is emitted as a filled region: a closed copper line around a board
+    /// reads to fab tools as the board outline.
+    pub rim: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1357,7 +1361,11 @@ fn assemble_polylines(
     for (w_um, segs) in segs_by_width {
         let width_mm = w_um as f64 / 1000.0;
         for points in chain_segments(&segs) {
-            polylines.push(HoneycombPolyline { width_mm, points });
+            polylines.push(HoneycombPolyline {
+                width_mm,
+                points,
+                rim: false,
+            });
         }
         if w_um == rim_w_um {
             for ring in boundary_rings {
@@ -1365,6 +1373,7 @@ fn assemble_polylines(
                     polylines.push(HoneycombPolyline {
                         width_mm,
                         points: ring.clone(),
+                        rim: true,
                     });
                 }
             }

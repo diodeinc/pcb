@@ -1135,7 +1135,11 @@ fn explicit_copper_balance_region_round_trips_as_panel_geometry() {
     .pop()
     .unwrap();
     let features = balance_features(&balance).unwrap();
-    let polyline_count = features.web.len();
+    let polyline_count = features
+        .web
+        .iter()
+        .filter(|feature| matches!(feature, SetFeature::Stroke(_)))
+        .count();
     let features = features.into_layer_features("TOP");
     spec.generated_geometry.layer_features.extend(
         features
@@ -1177,14 +1181,13 @@ fn explicit_copper_balance_region_round_trips_as_panel_geometry() {
                 && !feature.is_fiducial())
             .all(copper_balance)
     );
-    // All balancing features are positive strokes; paint them into one region.
+    // All balancing features are positive strokes and the filled rim; paint
+    // them into one region.
     let round_trip = top
         .features
         .iter()
         .filter(|feature| {
-            feature.source_step_kind == LayoutStepKind::Panel
-                && feature.kind == FeatureKind::Trace
-                && copper_balance(feature)
+            feature.source_step_kind == LayoutStepKind::Panel && copper_balance(feature)
         })
         .fold(ContourSet::empty(resolution), |image, feature| {
             assert_eq!(feature.polarity, pcb_ir::geom::Polarity::Dark);
@@ -1208,10 +1211,10 @@ fn explicit_copper_balance_region_round_trips_as_panel_geometry() {
 
     let package = manufacturing_package(&parsed, ArtworkScope::ArrayFlattened).unwrap();
     let top_gerber = gerber(&package, "F_Cu.gtl").unwrap();
-    // Perforated balancing emits standard round-aperture D01 draws only: no
-    // G36/G37 regions, no macros, no aperture blocks, and no clear polarity.
-    assert!(!top_gerber.contains("G36*"));
-    assert!(!top_gerber.contains("G37*"));
+    // Perforated balancing emits standard round-aperture D01 draws and a
+    // G36/G37 rim region: no macros, no aperture blocks, no clear polarity.
+    assert!(top_gerber.contains("G36*"));
+    assert!(top_gerber.contains("G37*"));
     assert!(top_gerber.contains("%SRX"));
     assert!(top_gerber.contains("%TA.AperFunction,CopperBalancing*%"));
     assert!(top_gerber.contains("D01*"));
