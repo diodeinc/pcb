@@ -1851,15 +1851,34 @@ fn normalize_pin_visibility_attr(sexpr: &Sexpr, tag: &str, allow_offset: bool) -
     (result.len() > 1).then(|| Sexpr::list(result))
 }
 
+fn bool_attr_value(sexpr: &Sexpr) -> Option<bool> {
+    let list = sexpr.as_list()?;
+    if list.len() != 2 {
+        return None;
+    }
+    match list[1].as_atom() {
+        Some("yes") => Some(true),
+        Some("no") => Some(false),
+        _ => None,
+    }
+}
+
 /// KiCad writes a library symbol as its header attributes, then properties,
 /// then unit sub-symbols, then `embedded_fonts`, and sorts each unit's draw
 /// items. Normalize KiCad 10 defaults and impose that order in one pass so a
 /// definition compares and serializes the same however its source wrote it.
 fn canonicalize_symbol_children(items: &mut Vec<Sexpr>, top_level: bool) {
-    if items.len() <= 2 {
+    if items.len() <= 2 && !top_level {
         return;
     }
-    let mut leading = Vec::new();
+    let mut header_before_flags = Vec::new();
+    let mut header_after_flags = Vec::new();
+    let mut is_derived = false;
+    let mut exclude_from_sim = false;
+    let mut in_bom = true;
+    let mut on_board = true;
+    let mut in_pos_files = true;
+    let mut duplicate_pin_numbers_are_jumpers = false;
     let mut properties = Vec::new();
     let mut draw_items = Vec::new();
     let mut units = Vec::new();
@@ -1867,17 +1886,52 @@ fn canonicalize_symbol_children(items: &mut Vec<Sexpr>, top_level: bool) {
     for mut child in items.split_off(2) {
         match child.as_list().and_then(list_tag) {
             Some("property") => properties.extend(normalize_library_property(child)),
+            Some("extends") if top_level => {
+                is_derived = true;
+                header_before_flags.push(child);
+            }
             Some("pin_names") if top_level => {
-                leading.extend(normalize_pin_visibility_attr(&child, "pin_names", true));
+                header_before_flags.extend(normalize_pin_visibility_attr(
+                    &child,
+                    "pin_names",
+                    true,
+                ));
             }
             Some("pin_numbers") if top_level => {
-                leading.extend(normalize_pin_visibility_attr(&child, "pin_numbers", false));
+                header_before_flags.extend(normalize_pin_visibility_attr(
+                    &child,
+                    "pin_numbers",
+                    false,
+                ));
             }
             Some("power") if top_level => {
                 if child.as_list().is_some_and(|list| list.len() == 1) {
                     child = Sexpr::list(vec![Sexpr::symbol("power"), Sexpr::symbol("global")]);
                 }
-                leading.push(child);
+                header_before_flags.push(child);
+            }
+            Some("body_styles") if top_level => header_before_flags.push(child),
+            Some("exclude_from_sim") if top_level => match bool_attr_value(&child) {
+                Some(value) => exclude_from_sim = value,
+                None => header_after_flags.push(child),
+            },
+            Some("in_bom") if top_level => match bool_attr_value(&child) {
+                Some(value) => in_bom = value,
+                None => header_after_flags.push(child),
+            },
+            Some("on_board") if top_level => match bool_attr_value(&child) {
+                Some(value) => on_board = value,
+                None => header_after_flags.push(child),
+            },
+            Some("in_pos_files") if top_level => match bool_attr_value(&child) {
+                Some(value) => in_pos_files = value,
+                None => header_after_flags.push(child),
+            },
+            Some("duplicate_pin_numbers_are_jumpers") if top_level => {
+                match bool_attr_value(&child) {
+                    Some(value) => duplicate_pin_numbers_are_jumpers = value,
+                    None => header_after_flags.push(child),
+                }
             }
             Some("symbol") => {
                 if let SexprKind::List(sub_items) = &mut child.kind {
@@ -1890,7 +1944,7 @@ fn canonicalize_symbol_children(items: &mut Vec<Sexpr>, top_level: bool) {
                 "arc" | "bezier" | "circle" | "polyline" | "rectangle" | "text" | "text_box"
                 | "pin",
             ) => draw_items.push(child),
-            _ => leading.push(child),
+            _ => header_after_flags.push(child),
         }
     }
     properties.sort_by_cached_key(|property| {
@@ -1917,7 +1971,24 @@ fn canonicalize_symbol_children(items: &mut Vec<Sexpr>, top_level: bool) {
         let body_style = suffix.next().flatten();
         (suffix.next().flatten(), body_style)
     });
-    items.extend(leading);
+    items.extend(header_before_flags);
+    if top_level && !is_derived {
+        // KiCad 10 always emits these five root-symbol flags in this order
+        // (SCH_IO_KICAD_SEXPR_LIB_CACHE::SaveSymbol); normalize omitted KiCad 8/9
+        // defaults so a KiCad save does not create a false library mismatch.
+        items.push(bool_property_to_sexpr("exclude_from_sim", exclude_from_sim));
+        items.push(bool_property_to_sexpr("in_bom", in_bom));
+        items.push(bool_property_to_sexpr("on_board", on_board));
+        items.push(bool_property_to_sexpr("in_pos_files", in_pos_files));
+        items.push(bool_property_to_sexpr(
+            "duplicate_pin_numbers_are_jumpers",
+            duplicate_pin_numbers_are_jumpers,
+        ));
+        if embedded_fonts.is_empty() {
+            embedded_fonts.push(bool_property_to_sexpr("embedded_fonts", false));
+        }
+    }
+    items.extend(header_after_flags);
     items.extend(properties);
     items.extend(draw_items);
     items.extend(units);
@@ -2997,7 +3068,11 @@ mod tests {
             tags,
             [
                 "pin_numbers",
+                "exclude_from_sim",
                 "in_bom",
+                "on_board",
+                "in_pos_files",
+                "duplicate_pin_numbers_are_jumpers",
                 "property",
                 "property",
                 "symbol",
@@ -3067,10 +3142,23 @@ mod tests {
                 "(pin_names (offset 0))",
             ),
             ("(power)", "(power global)"),
+            (
+                "(pin_names (offset 0.508)) (exclude_from_sim no) (in_bom yes) (on_board yes)",
+                "(exclude_from_sim no) (in_bom yes) (on_board yes) (in_pos_files yes) (duplicate_pin_numbers_are_jumpers no) (embedded_fonts no)",
+            ),
+            ("(on_board yes) (in_bom yes) (exclude_from_sim no)", ""),
         ] {
             assert_eq!(parse(input), parse(expected), "{input}");
         }
         assert_ne!(parse("(pin_names (offset 0.254))"), parse(""));
+        assert_ne!(parse("(in_pos_files no)"), parse(""));
+        assert_ne!(parse("(duplicate_pin_numbers_are_jumpers yes)"), parse(""));
+        assert_ne!(parse("(embedded_fonts yes)"), parse(""));
+        // Derived symbols (`extends`) do not get root-symbol default flags injected.
+        let derived = parse(r#"(extends "Base")"#);
+        let derived_items = derived.sexpr.as_list().expect("derived symbol list");
+        assert!(find_child(derived_items, "in_pos_files").is_none());
+        assert!(find_child(derived_items, "embedded_fonts").is_none());
     }
 
     #[test]
