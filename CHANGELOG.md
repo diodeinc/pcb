@@ -8,6 +8,8 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+## [0.4.115] - 2026-12-16
+
 ### Fixed
 
 - `pcb ipc board-array create` keeps the printed Data Matrix and serial blank 2.85 mm from the edge of automatic mouse-bite arrays so clamps can clear them. Both keep their original size without reducing the number of boards per sheet.
@@ -2816,7 +2818,8 @@ Tvs(package="DO-214AA", direction="Unidirectional", reverse_standoff_voltage="24
 - Error on invalid type passed to `io()`
 - Format the auto-generated component .zen files
 
-[Unreleased]: https://github.com/diodeinc/pcb/compare/v0.4.114...HEAD
+[Unreleased]: https://github.com/diodeinc/pcb/compare/v0.4.115...HEAD
+[0.4.115]: https://github.com/diodeinc/pcb/compare/v0.4.114...v0.4.115
 [0.4.114]: https://github.com/diodeinc/pcb/compare/v0.4.113...v0.4.114
 [0.4.113]: https://github.com/diodeinc/pcb/compare/v0.4.112...v0.4.113
 [0.4.112]: https://github.com/diodeinc/pcb/compare/v0.4.111...v0.4.112
