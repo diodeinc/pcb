@@ -1874,11 +1874,11 @@ fn canonicalize_symbol_children(items: &mut Vec<Sexpr>, top_level: bool) {
     let mut header_before_flags = Vec::new();
     let mut header_after_flags = Vec::new();
     let mut is_derived = false;
-    let mut exclude_from_sim = false;
-    let mut in_bom = true;
-    let mut on_board = true;
-    let mut in_pos_files = true;
-    let mut duplicate_pin_numbers_are_jumpers = false;
+    let mut exclude_from_sim: Option<bool> = None;
+    let mut in_bom: Option<bool> = None;
+    let mut on_board: Option<bool> = None;
+    let mut in_pos_files: Option<bool> = None;
+    let mut duplicate_pin_numbers_are_jumpers: Option<bool> = None;
     let mut properties = Vec::new();
     let mut draw_items = Vec::new();
     let mut units = Vec::new();
@@ -1887,7 +1887,13 @@ fn canonicalize_symbol_children(items: &mut Vec<Sexpr>, top_level: bool) {
         match child.as_list().and_then(list_tag) {
             Some("property") => properties.extend(normalize_library_property(child)),
             Some("extends") if top_level => {
-                is_derived = true;
+                if child
+                    .as_list()
+                    .and_then(|list| list.get(1)?.as_atom())
+                    .is_some_and(|parent| !parent.is_empty())
+                {
+                    is_derived = true;
+                }
                 header_before_flags.push(child);
             }
             Some("pin_names") if top_level => {
@@ -1912,24 +1918,24 @@ fn canonicalize_symbol_children(items: &mut Vec<Sexpr>, top_level: bool) {
             }
             Some("body_styles") if top_level => header_before_flags.push(child),
             Some("exclude_from_sim") if top_level => match bool_attr_value(&child) {
-                Some(value) => exclude_from_sim = value,
+                Some(value) => exclude_from_sim = Some(value),
                 None => header_after_flags.push(child),
             },
             Some("in_bom") if top_level => match bool_attr_value(&child) {
-                Some(value) => in_bom = value,
+                Some(value) => in_bom = Some(value),
                 None => header_after_flags.push(child),
             },
             Some("on_board") if top_level => match bool_attr_value(&child) {
-                Some(value) => on_board = value,
+                Some(value) => on_board = Some(value),
                 None => header_after_flags.push(child),
             },
             Some("in_pos_files") if top_level => match bool_attr_value(&child) {
-                Some(value) => in_pos_files = value,
+                Some(value) => in_pos_files = Some(value),
                 None => header_after_flags.push(child),
             },
             Some("duplicate_pin_numbers_are_jumpers") if top_level => {
                 match bool_attr_value(&child) {
-                    Some(value) => duplicate_pin_numbers_are_jumpers = value,
+                    Some(value) => duplicate_pin_numbers_are_jumpers = Some(value),
                     None => header_after_flags.push(child),
                 }
             }
@@ -1972,19 +1978,26 @@ fn canonicalize_symbol_children(items: &mut Vec<Sexpr>, top_level: bool) {
         (suffix.next().flatten(), body_style)
     });
     items.extend(header_before_flags);
-    if top_level && !is_derived {
+    if top_level {
         // KiCad 10 always emits these five root-symbol flags in this order
         // (SCH_IO_KICAD_SEXPR_LIB_CACHE::SaveSymbol); normalize omitted KiCad 8/9
-        // defaults so a KiCad save does not create a false library mismatch.
-        items.push(bool_property_to_sexpr("exclude_from_sim", exclude_from_sim));
-        items.push(bool_property_to_sexpr("in_bom", in_bom));
-        items.push(bool_property_to_sexpr("on_board", on_board));
-        items.push(bool_property_to_sexpr("in_pos_files", in_pos_files));
-        items.push(bool_property_to_sexpr(
-            "duplicate_pin_numbers_are_jumpers",
-            duplicate_pin_numbers_are_jumpers,
-        ));
-        if embedded_fonts.is_empty() {
+        // defaults on root symbols, while preserving explicit flags on derived symbols.
+        for (name, value, default) in [
+            ("exclude_from_sim", exclude_from_sim, false),
+            ("in_bom", in_bom, true),
+            ("on_board", on_board, true),
+            ("in_pos_files", in_pos_files, true),
+            (
+                "duplicate_pin_numbers_are_jumpers",
+                duplicate_pin_numbers_are_jumpers,
+                false,
+            ),
+        ] {
+            if let Some(flag) = value.or_else(|| (!is_derived).then_some(default)) {
+                items.push(bool_property_to_sexpr(name, flag));
+            }
+        }
+        if !is_derived && embedded_fonts.is_empty() {
             embedded_fonts.push(bool_property_to_sexpr("embedded_fonts", false));
         }
     }
@@ -3154,11 +3167,44 @@ mod tests {
         assert_ne!(parse("(in_pos_files no)"), parse(""));
         assert_ne!(parse("(duplicate_pin_numbers_are_jumpers yes)"), parse(""));
         assert_ne!(parse("(embedded_fonts yes)"), parse(""));
-        // Derived symbols (`extends`) do not get root-symbol default flags injected.
+        // Derived symbols (`extends`) do not get root-symbol default flags injected,
+        // but preserve any explicit flags they declare.
         let derived = parse(r#"(extends "Base")"#);
         let derived_items = derived.sexpr.as_list().expect("derived symbol list");
         assert!(find_child(derived_items, "in_pos_files").is_none());
         assert!(find_child(derived_items, "embedded_fonts").is_none());
+
+        let derived_with_flags =
+            parse(r#"(extends "Base") (duplicate_pin_numbers_are_jumpers yes) (in_bom no)"#);
+        assert_ne!(derived_with_flags, derived);
+        let derived_flag_items = derived_with_flags
+            .sexpr
+            .as_list()
+            .expect("derived symbol with flags");
+        assert_eq!(
+            find_child(derived_flag_items, "in_bom").and_then(|list| list.get(1)?.as_atom()),
+            Some("no")
+        );
+        assert_eq!(
+            find_child(derived_flag_items, "duplicate_pin_numbers_are_jumpers")
+                .and_then(|list| list.get(1)?.as_atom()),
+            Some("yes")
+        );
+        assert!(find_child(derived_flag_items, "in_pos_files").is_none());
+
+        // An empty `(extends "")` is ignored by KiCad, so treat it as a root symbol
+        // and preserve explicit flags such as `duplicate_pin_numbers_are_jumpers`.
+        let empty_extends = parse(r#"(extends "") (duplicate_pin_numbers_are_jumpers yes)"#);
+        let empty_extends_items = empty_extends.sexpr.as_list().expect("empty extends list");
+        assert_eq!(
+            find_child(empty_extends_items, "duplicate_pin_numbers_are_jumpers")
+                .and_then(|list| list.get(1)?.as_atom()),
+            Some("yes")
+        );
+        assert_eq!(
+            find_child(empty_extends_items, "in_pos_files").and_then(|list| list.get(1)?.as_atom()),
+            Some("yes")
+        );
     }
 
     #[test]
