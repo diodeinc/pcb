@@ -12,6 +12,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 - `pcb ipc board-array create` keeps the printed Data Matrix and serial blank 2.85 mm from the edge of automatic mouse-bite arrays so clamps can clear them. Both keep their original size without reducing the number of boards per sheet.
 - `pcb ipc board-array create` no longer fails when a footprint's courtyard does not close, such as a side that overshoots its corner or a crosshair with no outline. Tabs keep clear of the box around that courtyard's lines instead.
+- `pcb ipc board-array create --copper-balance` emits the perimeter rim of the balancing web as filled regions (`G36`/`G37` in Gerber) instead of a closed stroked line. CAM tools that took the closed copper line around a 1-up array's board for the PCB outline now read the array frame.
 
 ## [0.4.114] - 2026-12-15
 

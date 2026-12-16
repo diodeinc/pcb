@@ -20,9 +20,9 @@ use pcb_ir::geom::copper_balance::{
     SpatialCopperBalanceLayerRequest, SpatialCopperBalanceRequest, StackMomentField,
     generate_spatial_dense_copper_balance,
 };
-use pcb_ir::geom::path::ContourBuf;
+use pcb_ir::geom::path::{ContourBuf, PathCmd, stroke_to_fill};
 use pcb_ir::geom::region::{rings_to_contours, simplify_shapes};
-use pcb_ir::geom::{ContourSet, FillRule, PathOp, Point};
+use pcb_ir::geom::{ContourSet, FillRule, PathOp, Point, StrokeStyle};
 use serde::Serialize;
 
 use crate::ipc2581::Ipc2581;
@@ -365,16 +365,50 @@ pub fn balance_features(result: &DenseCopperBalanceResult) -> Result<BalanceFeat
             plane: ipc_region_features(&result.usable)?,
             ..BalanceFeatureSets::default()
         }),
-        DenseCopperBalanceMode::Perforated { .. } => Ok(BalanceFeatureSets {
-            web: ipc_web_features(&result.web),
-            ..BalanceFeatureSets::default()
-        }),
+        DenseCopperBalanceMode::Perforated { .. } => {
+            let mut web = ipc_region_features(&rim_region(result)?)?;
+            web.extend(ipc_web_features(&result.web));
+            Ok(BalanceFeatureSets {
+                web,
+                ..BalanceFeatureSets::default()
+            })
+        }
     }
+}
+
+/// The copper of the round-stroked perimeter rim rings, as one filled region.
+fn rim_region(result: &DenseCopperBalanceResult) -> Result<ContourSet> {
+    let resolution = result.usable.resolution;
+    let mut outlines = Vec::new();
+    for rim in result.web.iter().filter(|polyline| polyline.rim) {
+        let Some((&first, rest)) = rim.points.split_first() else {
+            continue;
+        };
+        let ring = ContourBuf::new(
+            std::iter::once(PathCmd::move_to(first))
+                .chain(rest.iter().map(|&point| PathCmd::line_to(point)))
+                .collect(),
+        );
+        outlines.extend(
+            stroke_to_fill(
+                &[ring],
+                StrokeStyle::round(rim.width_mm),
+                resolution.accuracy,
+            )?
+            .unwrap_or_default(),
+        );
+    }
+    Ok(ContourSet::from_contours(
+        &outlines,
+        FillRule::NonZero,
+        resolution,
+    )?)
 }
 
 fn ipc_web_features(polylines: &[HoneycombPolyline]) -> Vec<SetFeature> {
     polylines
         .iter()
+        .filter(|polyline| !polyline.rim)
         .filter_map(|polyline| {
             let (&first, rest) = polyline.points.split_first()?;
             if rest.is_empty() {
@@ -547,11 +581,26 @@ mod tests {
             result.solution
         );
         assert!(!result.web.is_empty());
-        // Perforated balancing lowers to dark-only round-capped stroked
-        // polylines in one positive set — no solid plane, no negative voids.
+        // Perforated balancing lowers to dark-only round-capped stroked walls
+        // and a filled perimeter rim in one positive set — no solid plane,
+        // no negative voids.
         assert!(features.plane.is_empty());
-        assert_eq!(features.web.len(), result.web.len());
-        assert!(features.web.iter().all(|feature| {
+        let (strokes, regions): (Vec<_>, Vec<_>) = features
+            .web
+            .iter()
+            .partition(|feature| matches!(feature, SetFeature::Stroke(_)));
+        assert_eq!(
+            strokes.len(),
+            result.web.iter().filter(|polyline| !polyline.rim).count()
+        );
+        assert!(result.web.iter().any(|polyline| polyline.rim));
+        assert!(!regions.is_empty());
+        assert!(regions.iter().all(|feature| {
+            matches!(feature, SetFeature::UserPrimitive(FeatureUserPrimitive {
+                primitive: UserPrimitive::UserSpecial(special), ..
+            }) if matches!(special.shapes[..], [UserShape { shape: UserShapeType::Contour(_), .. }]))
+        }));
+        assert!(strokes.iter().all(|feature| {
             matches!(
                 feature,
                 SetFeature::Stroke(Stroke {
