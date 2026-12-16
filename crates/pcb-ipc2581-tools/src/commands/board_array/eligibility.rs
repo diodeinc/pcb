@@ -277,35 +277,53 @@ pub(super) fn courtyard_evidence(
             }
         }
         // Unassociated linework has nothing tying one courtyard's sides
-        // together, so lines whose bounds meet are taken as one courtyard: an
-        // open one is then bounded as a whole, not side by side.
-        let bounds = |group: &CourtyardGroup| {
-            group
-                .contours
-                .iter()
-                .fold(BBox::empty(), |bbox, c| bbox.union(c.bbox))
-                .expand(resolution.accuracy.max_error_mm())
+        // together, so features whose own bounds meet, directly or through a
+        // chain of others, are taken as one courtyard: an open one is then
+        // bounded as a whole, not side by side.
+        let bounds = groups
+            .iter()
+            .map(|group| {
+                group
+                    .contours
+                    .iter()
+                    .fold(BBox::empty(), |bbox, c| bbox.union(c.bbox))
+                    .expand(resolution.accuracy.max_error_mm())
+            })
+            .collect::<Vec<_>>();
+        let mut root = (0..groups.len()).collect::<Vec<_>>();
+        let find = |root: &mut Vec<usize>, mut i: usize| {
+            while root[i] != i {
+                root[i] = root[root[i]];
+                i = root[i];
+            }
+            i
         };
-        let mut i = 0;
-        while i < groups.len() {
-            let meets = (i + 1..groups.len()).find(|&j| {
-                groups[i].component.is_none()
+        for i in 0..groups.len() {
+            for j in 0..i {
+                if groups[i].component.is_none()
                     && groups[j].component.is_none()
-                    && bounds(&groups[i]).intersects(bounds(&groups[j]))
-            });
-            if let Some(j) = meets {
-                let other = groups.swap_remove(j);
-                let group = &mut groups[i];
-                group.contours.extend(other.contours);
-                group.sources.extend(other.sources);
-                group.positive &= other.positive;
-                // The larger bounds may now meet a group already passed.
-                i = 0;
-            } else {
-                i += 1;
+                    && bounds[i].intersects(bounds[j])
+                {
+                    let (a, b) = (find(&mut root, i), find(&mut root, j));
+                    root[a.max(b)] = a.min(b);
+                }
             }
         }
-        for group in groups {
+        let mut merged: Vec<CourtyardGroup> = Vec::new();
+        let mut slot = vec![usize::MAX; groups.len()];
+        for (i, group) in groups.into_iter().enumerate() {
+            let r = find(&mut root, i);
+            if slot[r] == usize::MAX {
+                slot[r] = merged.len();
+                merged.push(group);
+            } else {
+                let into = &mut merged[slot[r]];
+                into.contours.extend(group.contours);
+                into.sources.extend(group.sources);
+                into.positive &= group.positive;
+            }
+        }
+        for group in merged {
             let courtyard = if group.positive {
                 courtyard_region(&group.contours, resolution)?
             } else {
