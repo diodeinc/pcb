@@ -253,10 +253,13 @@ fn reconciliation_wires_kicads_rotated_mirrored_physical_pin_anchors() {
         "{:#?}",
         inspection.analysis.issues()
     );
-    let physical = PhysicalConnectivity::from_kicad(&repaired, PinVisibility::VisibleOnly).unwrap();
     // Both nets are internal to child sheet U1 (no root connections), so their
-    // root sheet pins take no_connect markers (KiCad net names `/U1/A`, `/U1/B`)
-    // rather than dangling root local labels `/LEFT`, `/RIGHT`.
+    // root sheet pins take no_connect markers rather than dangling root labels.
+    let child_page = repaired
+        .pages
+        .iter()
+        .find(|page| page.file_name.as_deref() == Some("U1.kicad_sch"))
+        .expect("child sheet U1 exists");
     for (net_name, port_name, expected_numbers) in
         [("LEFT", "A", ["1", "3"]), ("RIGHT", "B", ["2", "4"])]
     {
@@ -264,7 +267,7 @@ fn reconciliation_wires_kicads_rotated_mirrored_physical_pin_anchors() {
         assert_eq!(analysis.connected_islands.len(), 1, "{net_name}");
         let islands: Vec<_> = analysis.connected_islands[0]
             .iter()
-            .map(|island_ref| &physical.islands[island_ref])
+            .map(|island_ref| &inspection.physical.islands[island_ref])
             .collect();
         let actual_numbers = islands
             .iter()
@@ -280,25 +283,27 @@ fn reconciliation_wires_kicads_rotated_mirrored_physical_pin_anchors() {
             BTreeSet::from(expected_numbers),
             "{net_name}"
         );
+        let label_id = child_page
+            .items
+            .iter()
+            .find_map(|item| match item {
+                SchItem::Label(label)
+                    if matches!(label.kind, LabelKind::Hierarchical { .. })
+                        && label.text == port_name =>
+                {
+                    Some(label.id.as_str())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected hierarchical label '{port_name}' for {net_name}"));
+        let label_ref = pcb_kicad_sch::connectivity::ConnectivityItemRef::Label {
+            page_id: child_page.id.clone(),
+            id: label_id.to_string(),
+        };
         assert!(
-            repaired.pages.iter().any(|page| {
-                page.file_name.as_deref() == Some("U1.kicad_sch") && page.items.iter().any(|item| {
-                    matches!(
-                        item,
-                        SchItem::Label(label)
-                            if matches!(label.kind, LabelKind::Hierarchical { .. })
-                                && label.text == port_name
-                                && islands.iter().any(|island| {
-                                    island.items.contains(
-                                        &pcb_kicad_sch::connectivity::ConnectivityItemRef::Label {
-                                            page_id: page.id.clone(),
-                                            id: label.id.clone(),
-                                        },
-                                    )
-                                })
-                    )
-                })
-            }),
+            islands
+                .iter()
+                .any(|island| island.items.contains(&label_ref)),
             "expected hierarchical port '{port_name}' on island for {net_name}"
         );
     }

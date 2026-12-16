@@ -252,7 +252,6 @@ pub(crate) fn reconcile_document(
         &net_symbol_specs,
         &hierarchy,
         added_sheet_pins,
-        complete,
     )?;
 
     // A projected component's expected connectivity is already known from the
@@ -261,15 +260,36 @@ pub(crate) fn reconcile_document(
     let all_nets = named_connected_nets(netlist)
         .map(|net| net.name.clone())
         .collect::<BTreeSet<_>>();
-    let projected_nets = connectivity_targets(netlist, &placed, &all_nets)?
-        .into_iter()
+    let all_targets = connectivity_targets(netlist, &placed, &all_nets)?;
+    let mut projected_nets = all_targets
+        .iter()
         .filter(|(_, targets)| {
             targets
                 .iter()
                 .any(|target| relocatable_slots.contains(&target.slot))
         })
-        .map(|(net_name, _)| net_name)
+        .map(|(net_name, _)| net_name.clone())
         .collect::<BTreeSet<_>>();
+    // If a projected net touches a parent page where an existing sheet pin
+    // still carries a `no_connect` marker, defer it to inspection + repair so
+    // the marker removal is planned explicitly and the pin bridges locally
+    // rather than promoting to global labels.
+    if !projected_nets.is_empty()
+        && document.pages.iter().any(|page| {
+            page.items
+                .iter()
+                .any(|item| matches!(item, SchItem::NoConnect(_)))
+        })
+    {
+        defer_sheet_pin_no_connect_nets(
+            &document,
+            &all_targets,
+            &net_symbol_specs,
+            &mut projected_nets,
+            complete,
+            inspection_before,
+        );
+    }
     if !projected_nets.is_empty() {
         add_connectivity_drivers(
             &mut document,
@@ -278,6 +298,7 @@ pub(crate) fn reconcile_document(
             &net_symbol_specs,
             default_page,
             &projected_nets,
+            &[],
         )?;
     }
 
@@ -344,7 +365,9 @@ pub(crate) fn reconcile_document(
     let page_count_before_cleanup = document.pages.len();
     if complete {
         prune_unused_symbol_definitions(&mut document);
-        hierarchy::prune_obsolete_pages(&mut document, &self::linked_modules(netlist)?)?;
+        let pruned_anchors =
+            hierarchy::prune_obsolete_pages(&mut document, &self::linked_modules(netlist)?)?;
+        remove_dangling_sheet_pin_items(&mut document, &pruned_anchors)?;
     }
     // Only electrical edits or page removal invalidate the inspection.
     let inspection = if repairs_connectivity || document.pages.len() != page_count_before_cleanup {
@@ -945,6 +968,7 @@ pub(crate) struct AddedSheetPin {
     module_path: String,
     net_name: String,
     port_name: String,
+    pin_id: String,
     at: Point,
 }
 
@@ -1035,6 +1059,7 @@ fn sync_generated_sheet_pins(
             .map(|port| pin_id(port))
             .collect::<BTreeSet<_>>();
         let sheet_id = hierarchy::sheet_id(&module.path);
+        let parent_page_id = document.pages[parent_page].id.clone();
         let Some(sheet) =
             document.pages[parent_page]
                 .items
@@ -1063,10 +1088,10 @@ fn sync_generated_sheet_pins(
             .iter()
             .flat_map(|pin| bus_member_names(&pin.name, &aliases).unwrap_or_default())
             .collect::<BTreeSet<_>>();
-        // New pins skip the freed slots, so the labels left there dangle and
-        // are removed below.
+        // New pins skip the freed slots, so the labels or markers left there
+        // dangle and are removed below.
         let freed = removed.iter().map(|pin| pin.at).collect::<Vec<_>>();
-        removed_anchors.extend(freed.iter().map(|at| (parent_page, *at)));
+        removed_anchors.extend(freed.iter().map(|at| (parent_page_id.clone(), *at)));
         let kept_names = sheet
             .pins
             .iter()
@@ -1101,7 +1126,7 @@ fn sync_generated_sheet_pins(
                 })
                 .expect("an unbounded range has a free slot");
             sheet.pins.push(SheetPin {
-                id,
+                id: id.clone(),
                 name: port_name.clone(),
                 at: pin_at,
                 rotation: Rotation::Deg180,
@@ -1115,6 +1140,7 @@ fn sync_generated_sheet_pins(
                 module_path: module.path.clone(),
                 net_name: net_name.clone(),
                 port_name: port_name.clone(),
+                pin_id: id,
                 at: pin_at,
             });
         }
@@ -1139,7 +1165,7 @@ fn sync_generated_sheet_pins(
                     && !kept_names.contains(&label.text))
         });
     }
-    remove_labels_left_dangling(document, &removed_anchors)?;
+    remove_dangling_sheet_pin_items(document, &removed_anchors)?;
     Ok(added)
 }
 
@@ -1200,12 +1226,12 @@ fn subtree_global_names(
         .collect()
 }
 
-/// Remove labels or no-connect markers that sat on a removed sheet pin and now
-/// touch nothing: no wire, sheet pin, symbol pin or other item meets their
-/// connection point.
-fn remove_labels_left_dangling(
+/// Remove a lone label or no-connect marker that sat on a removed sheet pin
+/// and now touches nothing: no wire, sheet pin, symbol pin or other item meets
+/// its connection point.
+fn remove_dangling_sheet_pin_items(
     document: &mut SchDocument,
-    anchors: &[(usize, Point)],
+    anchors: &[(String, Point)],
 ) -> Result<()> {
     if anchors.is_empty() {
         return Ok(());
@@ -1215,8 +1241,10 @@ fn remove_labels_left_dangling(
         return Ok(());
     };
     let mut removals = BTreeSet::new();
-    for (page_index, at) in anchors {
-        let page = &document.pages[*page_index];
+    for (page_id, at) in anchors {
+        let Some(page) = document.pages.iter().find(|page| &page.id == page_id) else {
+            continue;
+        };
         let symbol_pin_here = observed
             .islands
             .values()
@@ -1230,37 +1258,30 @@ fn remove_labels_left_dangling(
             SchItem::Sheet(sheet) => sheet.pins.iter().any(|pin| points_connect(pin.at, *at)),
             _ => false,
         });
-        let labels_here = page
+        if symbol_pin_here || other_geometry_here {
+            continue;
+        }
+        let candidates = page
             .items
             .iter()
             .filter_map(|item| match item {
-                SchItem::Label(label) if points_connect(label.at, *at) => Some(label.id.clone()),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        let no_connects_here = page
-            .items
-            .iter()
-            .filter_map(|item| match item {
+                SchItem::Label(label) if points_connect(label.at, *at) => {
+                    Some(ConnectivityItemRef::Label {
+                        page_id: page.id.clone(),
+                        id: label.id.clone(),
+                    })
+                }
                 SchItem::NoConnect(marker) if points_connect(marker.at, *at) => {
-                    Some(marker.id.clone())
+                    Some(ConnectivityItemRef::NoConnect {
+                        page_id: page.id.clone(),
+                        id: marker.id.clone(),
+                    })
                 }
                 _ => None,
             })
             .collect::<Vec<_>>();
-        if symbol_pin_here || other_geometry_here {
-            continue;
-        }
-        if labels_here.len() == 1 && no_connects_here.is_empty() {
-            removals.insert(ConnectivityItemRef::Label {
-                page_id: page.id.clone(),
-                id: labels_here[0].clone(),
-            });
-        } else if no_connects_here.len() == 1 && labels_here.is_empty() {
-            removals.insert(ConnectivityItemRef::NoConnect {
-                page_id: page.id.clone(),
-                id: no_connects_here[0].clone(),
-            });
+        if let [candidate] = candidates.as_slice() {
+            removals.insert(candidate.clone());
         }
     }
     remove_items(document, &removals)
@@ -2340,6 +2361,7 @@ fn apply_connectivity_repair(
     intent: &ConnectivityRepairIntent,
     reconnect_nets: &BTreeSet<String>,
 ) -> Result<()> {
+    let cleared_no_connects = crate::repair::removed_no_connect_anchors(document, &intent.removals);
     remove_items(document, &intent.removals)?;
     for location in &intent.relocated_symbols {
         relocate_symbol(document, placed, location)?;
@@ -2351,31 +2373,19 @@ fn apply_connectivity_repair(
         net_symbol_specs,
         root_page,
         reconnect_nets,
+        &cleared_no_connects,
     )?;
     for target in &intent.no_connect_additions {
-        if document.pages.iter().any(|page| {
-            page.id == target.page_id
-                && page.items.iter().any(
-                    |item| matches!(item, SchItem::NoConnect(marker) if points_connect(marker.at, target.at)),
-                )
-        }) {
-            continue;
-        }
+        let page_index = document
+            .pages
+            .iter()
+            .position(|page| page.id == target.page_id)
+            .with_context(|| format!("no-connect target page '{}' is absent", target.page_id))?;
         let key = format!(
             "zener:no-connect:{}:{}:{}",
             target.page_id, target.symbol_id, target.pin_number
         );
-        let id = available_deterministic_id(document, &key);
-        let page = document
-            .pages
-            .iter_mut()
-            .find(|page| page.id == target.page_id)
-            .with_context(|| format!("no-connect target page '{}' is absent", target.page_id))?;
-        page.items.push(SchItem::NoConnect(NoConnect {
-            id,
-            at: target.at,
-            unsupported: Vec::new(),
-        }));
+        insert_no_connect(document, page_index, target.at, &key);
     }
     Ok(())
 }
@@ -2390,6 +2400,7 @@ pub(crate) fn plan_net_driver_kinds(
     document: &SchDocument,
     netlist: &Schematic,
     nets: &BTreeSet<String>,
+    cleared_no_connects: &[(String, Point)],
 ) -> Result<BTreeMap<String, BTreeMap<String, NetDriverKind>>> {
     if nets.is_empty() {
         return Ok(BTreeMap::new());
@@ -2422,8 +2433,14 @@ pub(crate) fn plan_net_driver_kinds(
         .map(|(net_name, targets)| (net_name.clone(), targets.clone()))
         .collect::<BTreeMap<_, _>>();
     let mut simulated = document.clone();
-    add_page_scoped_drivers(&mut simulated, &label_targets, &contexts)?;
-    let observed = reduce_with_provenance(&simulated, PinVisibility::VisibleOnly)?;
+    let mut scoped = add_page_scoped_drivers(&mut simulated, &label_targets, &contexts)?;
+    let observed = bridge_cleared_sheet_pins(
+        &mut simulated,
+        &label_targets,
+        &contexts,
+        cleared_no_connects,
+        &mut scoped,
+    )?;
 
     let mut kinds = BTreeMap::new();
     for net_name in nets {
@@ -2577,15 +2594,8 @@ fn add_hierarchy_connectivity(
     net_symbol_specs: &BTreeMap<String, net_symbols::NetSymbolSpec>,
     plan: &hierarchy::HierarchyPlan,
     added_sheet_pins: Vec<AddedSheetPin>,
-    complete: bool,
 ) -> Result<()> {
-    let has_existing_no_connects = complete
-        && document.pages.iter().any(|page| {
-            page.items
-                .iter()
-                .any(|item| matches!(item, SchItem::NoConnect(_)))
-        });
-    if plan.sheets.is_empty() && added_sheet_pins.is_empty() && !has_existing_no_connects {
+    if plan.sheets.is_empty() && added_sheet_pins.is_empty() {
         return Ok(());
     }
     let all_nets = named_connected_nets(netlist)
@@ -2595,75 +2605,49 @@ fn add_hierarchy_connectivity(
     let page_contexts = page_driver_contexts(document, netlist, plan.root_page())?;
     let page_by_file = crate::connectivity::kicad::PagesByFile::new(&document.pages);
     let mut child_subtrees = BTreeMap::<usize, BTreeSet<usize>>::new();
-    let modules = linked_modules(netlist)?;
-    let mut parent_sheet_pin_counts = BTreeMap::<(usize, String), usize>::new();
-    for module in &modules {
-        let sheet_id = hierarchy::sheet_id(&module.path);
-        let Some(parent_page) = document.pages.iter().position(|page| {
-            page.items
-                .iter()
-                .any(|item| matches!(item, SchItem::Sheet(sheet) if sheet.id == sheet_id))
-        }) else {
-            continue;
-        };
-        for (net_name, _) in module_ports(netlist, &module.instance_ref)? {
-            *parent_sheet_pin_counts
-                .entry((parent_page, net_name))
-                .or_default() += 1;
-        }
-    }
+    let observed_for_added = (!added_sheet_pins.is_empty())
+        .then(|| reduce_with_provenance(document, PinVisibility::VisibleOnly).ok())
+        .flatten();
 
     for sheet_plan in &plan.sheets {
         let ports = module_ports(netlist, &sheet_plan.instance_ref)?;
+        let sheet_id = hierarchy::sheet_id(&sheet_plan.module_path);
         let sheet = document.pages[sheet_plan.parent_page]
             .items
             .iter()
             .find_map(|item| match item {
-                SchItem::Sheet(sheet)
-                    if sheet.id == hierarchy::sheet_id(&sheet_plan.module_path) =>
-                {
-                    Some(sheet)
-                }
+                SchItem::Sheet(sheet) if sheet.id == sheet_id => Some(sheet),
                 _ => None,
             })
             .context("materialized hierarchy sheet is absent from its parent page")?;
-        let parent_anchors = sheet.pins.iter().map(|pin| pin.at).collect::<Vec<_>>();
+        let parent_pins = sheet
+            .pins
+            .iter()
+            .map(|pin| (pin.id.clone(), pin.at))
+            .collect::<Vec<_>>();
         let child_subtree = child_subtrees
             .entry(sheet_plan.child_page)
             .or_insert_with(|| subtree_pages(document, &page_by_file, sheet_plan.child_page));
 
-        for ((net_name, port_name), parent_pin) in ports.into_iter().zip(parent_anchors) {
+        for ((net_name, port_name), (pin_id, parent_pin)) in ports.into_iter().zip(parent_pins) {
             let key = format!("{}:{port_name}", sheet_plan.module_path);
-            let needs_driver = sheet_pin_needs_parent_driver(
+            attach_generated_sheet_pin_parent(
+                document,
                 &targets,
                 net_symbol_specs,
                 &page_contexts,
                 child_subtree,
-                sheet_plan.parent_page,
-                &net_name,
-                parent_sheet_pin_counts
-                    .get(&(sheet_plan.parent_page, net_name.clone()))
-                    .copied()
-                    .unwrap_or(1),
-            );
-            if needs_driver {
-                upsert_contextual_driver(
-                    document,
-                    net_symbol_specs,
-                    &page_contexts,
-                    sheet_plan.parent_page,
-                    &net_name,
-                    (parent_pin, LabelSpin::Left),
-                    &format!("zener:module-parent-driver:{key}:{net_name}"),
-                )?;
-            } else {
-                upsert_no_connect(
-                    document,
-                    sheet_plan.parent_page,
-                    parent_pin,
-                    &format!("zener:module-parent-no-connect:{key}:{net_name}"),
-                );
-            }
+                None,
+                &AddedSheetPin {
+                    parent_page: sheet_plan.parent_page,
+                    child_page: sheet_plan.child_page,
+                    module_path: sheet_plan.module_path.clone(),
+                    net_name: net_name.clone(),
+                    port_name: port_name.clone(),
+                    pin_id,
+                    at: parent_pin,
+                },
+            )?;
 
             let child_anchor = canonical_target(&targets, &net_name, sheet_plan.child_page)
                 .map(|target| (target.point, target.spin))
@@ -2687,36 +2671,15 @@ fn add_hierarchy_connectivity(
         let child_subtree = child_subtrees
             .entry(pin.child_page)
             .or_insert_with(|| subtree_pages(document, &page_by_file, pin.child_page));
-        let needs_driver = sheet_pin_needs_parent_driver(
+        attach_generated_sheet_pin_parent(
+            document,
             &targets,
             net_symbol_specs,
             &page_contexts,
             child_subtree,
-            pin.parent_page,
-            &pin.net_name,
-            parent_sheet_pin_counts
-                .get(&(pin.parent_page, pin.net_name.clone()))
-                .copied()
-                .unwrap_or(1),
-        );
-        if needs_driver {
-            upsert_contextual_driver(
-                document,
-                net_symbol_specs,
-                &page_contexts,
-                pin.parent_page,
-                &pin.net_name,
-                (pin.at, LabelSpin::Left),
-                &format!("zener:module-parent-driver:{key}:{}", pin.net_name),
-            )?;
-        } else {
-            upsert_no_connect(
-                document,
-                pin.parent_page,
-                pin.at,
-                &format!("zener:module-parent-no-connect:{key}:{}", pin.net_name),
-            );
-        }
+            observed_for_added.as_ref(),
+            &pin,
+        )?;
         if page_has_hierarchical_label(document, pin.child_page, &pin.port_name) {
             continue;
         }
@@ -2739,7 +2702,10 @@ fn add_hierarchy_connectivity(
             ),
         };
         let mut label = Label::new(
-            deterministic_uuid(format!("zener:module-child-driver:{key}:{}", pin.net_name)),
+            available_deterministic_id(
+                document,
+                &format!("zener:module-child-driver:{key}:{}", pin.net_name),
+            ),
             &pin.port_name,
             at,
         );
@@ -2747,126 +2713,74 @@ fn add_hierarchy_connectivity(
             shape: LabelShape::Bidirectional,
         };
         label.spin = spin;
-        upsert_label(document, pin.child_page, label)?;
-    }
-
-    if has_existing_no_connects {
-        // When a previously internal-only sheet pin (marked with a no_connect)
-        // is later connected on its parent page, clear the stale marker and
-        // attach the parent driver if nothing is already wired to the pin.
-        let mut reconnected = Vec::new();
-        for module in &modules {
-            let sheet_id = hierarchy::sheet_id(&module.path);
-            let Some((parent_page, child_page, sheet_pins)) = document
-                .pages
-                .iter()
-                .enumerate()
-                .find_map(|(page_index, page)| {
-                    let sheet = page.items.iter().find_map(|item| match item {
-                        SchItem::Sheet(sheet) if sheet.id == sheet_id => Some(sheet),
-                        _ => None,
-                    })?;
-                    let child_page = page_by_file.child(page, sheet)?;
-                    Some((
-                        page_index,
-                        child_page,
-                        sheet
-                            .pins
-                            .iter()
-                            .map(|pin| (pin.name.clone(), pin.at, pin.rotation))
-                            .collect::<Vec<_>>(),
-                    ))
-                })
-            else {
-                continue;
-            };
-            let child_subtree = child_subtrees
-                .entry(child_page)
-                .or_insert_with(|| subtree_pages(document, &page_by_file, child_page));
-            for (net_name, port_name) in module_ports(netlist, &module.instance_ref)? {
-                let Some((_, at, rotation)) =
-                    sheet_pins.iter().find(|(name, _, _)| name == &port_name)
-                else {
-                    continue;
-                };
-                let has_no_connect_here = document.pages[parent_page].items.iter().any(|item| {
-                    matches!(item, SchItem::NoConnect(marker) if points_connect(marker.at, *at))
-                });
-                if !has_no_connect_here {
-                    continue;
-                }
-                let needs_driver = sheet_pin_needs_parent_driver(
-                    &targets,
-                    net_symbol_specs,
-                    &page_contexts,
-                    child_subtree,
-                    parent_page,
-                    &net_name,
-                    parent_sheet_pin_counts
-                        .get(&(parent_page, net_name.clone()))
-                        .copied()
-                        .unwrap_or(1),
-                );
-                if needs_driver {
-                    reconnected.push((
-                        module.path.clone(),
-                        port_name,
-                        net_name,
-                        parent_page,
-                        *at,
-                        sheet_pin_label_spin(*rotation),
-                    ));
-                }
-            }
-        }
-        for (module_path, port_name, net_name, parent_page, at, spin) in reconnected {
-            remove_no_connects_at(document, parent_page, at);
-            let has_symbol_pin = targets
-                .values()
-                .flatten()
-                .any(|target| target.page_index == parent_page && points_connect(target.point, at));
-            if !has_symbol_pin && !point_has_parent_connection(&document.pages[parent_page], at) {
-                upsert_contextual_driver(
-                    document,
-                    net_symbol_specs,
-                    &page_contexts,
-                    parent_page,
-                    &net_name,
-                    (at, spin),
-                    &format!("zener:module-parent-driver:{module_path}:{port_name}:{net_name}"),
-                )?;
-            }
-        }
+        document.pages[pin.child_page]
+            .items
+            .push(SchItem::Label(label));
     }
     Ok(())
 }
 
-/// A generated sheet pin needs a parent-side driver only when its net connects
-/// outside the child sheet's subtree, feeds another sheet pin on the parent
-/// page, exposes a parent interface port, or uses a net symbol. Otherwise it
-/// takes a KiCad `no_connect` marker so KiCad ERC does not flag a dangling label.
-fn sheet_pin_needs_parent_driver(
+/// Attach a parent-side driver to a newly materialized or added sheet pin when
+/// its net crosses the child sheet's boundary (targets both inside and outside
+/// the child subtree, a parent interface port, or a net symbol). Otherwise
+/// place a KiCad `no_connect` marker if the pin sits isolated on the parent
+/// page, avoiding a dangling local label in KiCad ERC.
+fn attach_generated_sheet_pin_parent(
+    document: &mut SchDocument,
     targets: &BTreeMap<String, Vec<PinTarget>>,
     net_symbol_specs: &BTreeMap<String, net_symbols::NetSymbolSpec>,
     page_contexts: &PageDriverContexts,
     child_subtree: &BTreeSet<usize>,
-    parent_page: usize,
-    net_name: &str,
-    parent_sheet_pin_count: usize,
-) -> bool {
-    net_symbol_specs.contains_key(net_name)
+    observed: Option<&PhysicalConnectivity>,
+    pin: &AddedSheetPin,
+) -> Result<()> {
+    let key = format!("{}:{}", pin.module_path, pin.port_name);
+    let net_targets = targets.get(&pin.net_name).map(Vec::as_slice).unwrap_or(&[]);
+    let has_child_target = net_targets
+        .iter()
+        .any(|target| child_subtree.contains(&target.page_index));
+    let has_outside_target = net_targets
+        .iter()
+        .any(|target| !child_subtree.contains(&target.page_index));
+    let needs_driver = net_symbol_specs.contains_key(&pin.net_name)
         || page_contexts
-            .get(&parent_page)
-            .is_some_and(|context| context.contains_key(net_name))
-        || parent_sheet_pin_count > 1
-        || targets.get(net_name).is_some_and(|net_targets| {
-            net_targets
-                .iter()
-                .any(|target| !child_subtree.contains(&target.page_index))
+            .get(&pin.parent_page)
+            .is_some_and(|context| context.contains_key(&pin.net_name))
+        || (has_child_target && has_outside_target);
+    if needs_driver {
+        return upsert_contextual_driver(
+            document,
+            net_symbol_specs,
+            page_contexts,
+            pin.parent_page,
+            &pin.net_name,
+            (pin.at, LabelSpin::Left),
+            &format!("zener:module-parent-driver:{key}:{}", pin.net_name),
+        );
+    }
+    let pin_ref = ConnectivityItemRef::SheetPin {
+        page_id: document.pages[pin.parent_page].id.clone(),
+        sheet_id: hierarchy::sheet_id(&pin.module_path),
+        pin_id: pin.pin_id.clone(),
+    };
+    let touches_existing = observed.is_some_and(|observed| {
+        observed.islands.values().any(|island| {
+            island.items.contains(&pin_ref)
+                && (!island.pins.is_empty() || island.items.iter().any(|item| item != &pin_ref))
         })
+    });
+    if !touches_existing {
+        insert_no_connect(
+            document,
+            pin.parent_page,
+            pin.at,
+            &format!("zener:module-parent-no-connect:{key}:{}", pin.net_name),
+        );
+    }
+    Ok(())
 }
 
-fn upsert_no_connect(document: &mut SchDocument, page_index: usize, at: Point, key: &str) {
+fn insert_no_connect(document: &mut SchDocument, page_index: usize, at: Point, key: &str) {
     if document.pages[page_index]
         .items
         .iter()
@@ -2884,18 +2798,132 @@ fn upsert_no_connect(document: &mut SchDocument, page_index: usize, at: Point, k
         }));
 }
 
-fn remove_no_connects_at(document: &mut SchDocument, page_index: usize, at: Point) {
-    document.pages[page_index].items.retain(
-        |item| !matches!(item, SchItem::NoConnect(marker) if points_connect(marker.at, at)),
-    );
+fn defer_sheet_pin_no_connect_nets(
+    document: &SchDocument,
+    targets_by_net: &BTreeMap<String, Vec<PinTarget>>,
+    net_symbol_specs: &BTreeMap<String, net_symbols::NetSymbolSpec>,
+    projected_nets: &mut BTreeSet<String>,
+    complete: bool,
+    inspection_before: Option<&ConnectivityInspection>,
+) {
+    let Ok(observed) = reduce_with_provenance(document, PinVisibility::VisibleOnly) else {
+        return;
+    };
+    let nc_sheet_pin_pages_by_group = observed
+        .graph
+        .groups
+        .iter()
+        .enumerate()
+        .filter_map(|(group_index, group)| {
+            let pages = group
+                .origins
+                .iter()
+                .filter_map(|origin| match origin {
+                    ConnectionOrigin::KiCadIsland(island_ref)
+                        if observed
+                            .islands
+                            .get(island_ref)
+                            .is_some_and(crate::repair::is_sheet_pin_no_connect_island) =>
+                    {
+                        Some(island_ref.page_id.as_str())
+                    }
+                    _ => None,
+                })
+                .collect::<BTreeSet<_>>();
+            (!pages.is_empty()).then_some((group_index, pages))
+        })
+        .collect::<BTreeMap<_, _>>();
+    if nc_sheet_pin_pages_by_group.is_empty() {
+        return;
+    }
+    let before_disconnected = if complete {
+        BTreeSet::new()
+    } else {
+        inspection_before
+            .into_iter()
+            .flat_map(|inspection| &inspection.issues)
+            .filter_map(|context| match &context.issue {
+                SchematicIssue::DisconnectedNet { net_name, .. } => Some(net_name.as_str()),
+                _ => None,
+            })
+            .collect::<BTreeSet<_>>()
+    };
+    projected_nets.retain(|net_name| {
+        if net_symbol_specs.contains_key(net_name)
+            || (!complete && before_disconnected.contains(net_name.as_str()))
+        {
+            return true;
+        }
+        let Some(targets) = targets_by_net.get(net_name) else {
+            return true;
+        };
+        let target_pages = targets
+            .iter()
+            .filter(|target| !target.hidden)
+            .map(|target| document.pages[target.page_index].id.as_str())
+            .collect::<BTreeSet<_>>();
+        let net_pins = targets
+            .iter()
+            .map(|target| target.physical_pin(&document.pages[target.page_index].id))
+            .collect::<BTreeSet<_>>();
+        let should_defer = nc_sheet_pin_pages_by_group
+            .iter()
+            .any(|(&group_index, nc_pages)| {
+                let group = &observed.graph.groups[group_index];
+                let matches_net = group.origins.iter().any(|origin| match origin {
+                    ConnectionOrigin::KiCadIsland(island_ref) => observed
+                        .islands
+                        .get(island_ref)
+                        .is_some_and(|island| !island.pins.is_disjoint(&net_pins)),
+                    ConnectionOrigin::ZenerNet { .. } => false,
+                });
+                matches_net
+                    && nc_pages
+                        .iter()
+                        .any(|page_id| target_pages.contains(page_id))
+            });
+        !should_defer
+    });
 }
 
-fn point_has_parent_connection(page: &SchPage, at: Point) -> bool {
-    page.items.iter().any(|item| match item {
-        SchItem::Label(label) => points_connect(label.at, at),
-        SchItem::Wire(wire) => point_on_segment(at, wire.a, wire.b),
-        SchItem::Symbol(symbol) => points_connect(symbol.at, at),
-        _ => false,
+fn is_bare_sheet_pin_island(island: &PhysicalIsland) -> bool {
+    island.pins.is_empty()
+        && !island.items.is_empty()
+        && island
+            .items
+            .iter()
+            .all(|item| matches!(item, ConnectivityItemRef::SheetPin { .. }))
+}
+
+fn first_sheet_pin_anchor(
+    document: &SchDocument,
+    island: &PhysicalIsland,
+) -> Option<(usize, String, String, Point, LabelSpin)> {
+    island.items.iter().find_map(|item| match item {
+        ConnectivityItemRef::SheetPin {
+            page_id,
+            sheet_id,
+            pin_id,
+        } => {
+            let page_index = document.pages.iter().position(|page| &page.id == page_id)?;
+            let pin = document.pages[page_index]
+                .items
+                .iter()
+                .find_map(|item| match item {
+                    SchItem::Sheet(sheet) if &sheet.id == sheet_id => {
+                        sheet.pins.iter().find(|pin| &pin.id == pin_id)
+                    }
+                    _ => None,
+                })?;
+            Some((
+                page_index,
+                sheet_id.clone(),
+                pin_id.clone(),
+                pin.at,
+                sheet_pin_label_spin(pin.rotation),
+            ))
+        }
+        _ => None,
     })
 }
 
@@ -2915,6 +2943,7 @@ fn add_connectivity_drivers(
     net_symbol_specs: &BTreeMap<String, net_symbols::NetSymbolSpec>,
     root_page: usize,
     target_nets: &BTreeSet<String>,
+    cleared_no_connects: &[(String, Point)],
 ) -> Result<()> {
     let anchors_by_net = connectivity_targets(netlist, placed, target_nets)?;
     let page_contexts = page_driver_contexts(document, netlist, root_page)?;
@@ -2924,6 +2953,7 @@ fn add_connectivity_drivers(
         net_symbol_specs,
         &page_contexts,
         target_nets,
+        cleared_no_connects,
     )?;
     sync_net_drivers(
         document,
@@ -2931,6 +2961,7 @@ fn add_connectivity_drivers(
         placed,
         net_symbol_specs,
         &page_contexts,
+        cleared_no_connects,
     )?;
     ensure_symbol_root_endpoints(
         document,
@@ -2996,6 +3027,7 @@ fn sync_net_drivers(
     placed: &BTreeMap<SymbolSlotKey, PlacedSymbol>,
     net_symbol_specs: &BTreeMap<String, net_symbols::NetSymbolSpec>,
     page_contexts: &PageDriverContexts,
+    cleared_no_connects: &[(String, Point)],
 ) -> Result<()> {
     // Adopt any exact existing contextual driver. For an unnamed island, add
     // a power symbol, current-sheet hierarchical endpoint, or local label in
@@ -3115,12 +3147,18 @@ fn sync_net_drivers(
         .filter(|(net_name, _)| !net_symbol_specs.contains_key(*net_name))
         .map(|(net_name, targets)| (net_name.clone(), targets.clone()))
         .collect::<BTreeMap<_, _>>();
-    let scoped = add_page_scoped_drivers(document, &label_nets, page_contexts)?;
+    let mut scoped = add_page_scoped_drivers(document, &label_nets, page_contexts)?;
 
-    // Only an island the page-scoped labels above leave cut off from its net
-    // needs a global label. Promote the local label just added there rather
-    // than stacking a second name on the island.
-    let observed = reduce_with_provenance(document, PinVisibility::VisibleOnly)?;
+    // Before promoting cut-off islands to global labels, bridge any sheet pins
+    // whose stale `no_connect` markers were just cleared by repair on a parent
+    // page that already hosts another group of the same net.
+    let observed = bridge_cleared_sheet_pins(
+        document,
+        &label_nets,
+        page_contexts,
+        cleared_no_connects,
+        &mut scoped,
+    )?;
     for (net_name, targets) in &label_nets {
         for driver_island in net_driver_islands(document, targets, &observed)? {
             let target = &targets[driver_island.canonical_target];
@@ -3162,6 +3200,109 @@ fn sync_net_drivers(
     }
 
     Ok(())
+}
+
+/// Attach page-scoped drivers to bare sheet pins whose stale `no_connect`
+/// markers were just cleared by repair and whose parent page hosts another
+/// disconnected group of the same net, so hierarchy bridges locally instead of
+/// falling back to global labels.
+fn bridge_cleared_sheet_pins(
+    document: &mut SchDocument,
+    targets_by_net: &BTreeMap<String, Vec<PinTarget>>,
+    page_contexts: &PageDriverContexts,
+    cleared_no_connects: &[(String, Point)],
+    scoped: &mut BTreeSet<(usize, String)>,
+) -> Result<PhysicalConnectivity> {
+    let observed = reduce_with_provenance(document, PinVisibility::VisibleOnly)?;
+    if cleared_no_connects.is_empty() {
+        return Ok(observed);
+    }
+    let mut additions = Vec::new();
+    for (net_name, targets) in targets_by_net {
+        let driver_islands = net_driver_islands(document, targets, &observed)?;
+        if !driver_islands.iter().any(|island| island.needs_global) {
+            continue;
+        }
+        let mut group_indices = BTreeSet::new();
+        for driver_island in &driver_islands {
+            if let Some(index) = observed.graph.groups.iter().position(|group| {
+                group
+                    .origins
+                    .contains(&ConnectionOrigin::KiCadIsland(driver_island.island.clone()))
+            }) {
+                group_indices.insert(index);
+            }
+        }
+        if group_indices.len() < 2 {
+            continue;
+        }
+        let group_pages = group_indices
+            .iter()
+            .map(|&group_index| {
+                let pages = observed.graph.groups[group_index]
+                    .origins
+                    .iter()
+                    .filter_map(|origin| match origin {
+                        ConnectionOrigin::KiCadIsland(island) => Some(island.page_id.as_str()),
+                        ConnectionOrigin::ZenerNet { .. } => None,
+                    })
+                    .collect::<BTreeSet<_>>();
+                (group_index, pages)
+            })
+            .collect::<BTreeMap<_, _>>();
+        for &group_index in &group_indices {
+            for origin in &observed.graph.groups[group_index].origins {
+                let ConnectionOrigin::KiCadIsland(island_ref) = origin else {
+                    continue;
+                };
+                let Some(island) = observed.islands.get(island_ref) else {
+                    continue;
+                };
+                if !is_bare_sheet_pin_island(island) {
+                    continue;
+                }
+                let page_id = island_ref.page_id.as_str();
+                if !group_pages
+                    .iter()
+                    .any(|(&other, pages)| other != group_index && pages.contains(page_id))
+                {
+                    continue;
+                }
+                let Some((page_index, sheet_id, pin_id, at, spin)) =
+                    first_sheet_pin_anchor(document, island)
+                else {
+                    continue;
+                };
+                if !cleared_no_connects
+                    .iter()
+                    .any(|(cleared_page, cleared_at)| {
+                        cleared_page == page_id && points_connect(*cleared_at, at)
+                    })
+                {
+                    continue;
+                }
+                additions.push((page_index, net_name.clone(), sheet_id, pin_id, at, spin));
+            }
+        }
+    }
+    if additions.is_empty() {
+        return Ok(observed);
+    }
+    for (page_index, net_name, sheet_id, pin_id, at, spin) in additions {
+        let page_id = &document.pages[page_index].id;
+        let id = available_deterministic_id(
+            document,
+            &format!("zener:sheet-pin-bridge:{page_id}:{sheet_id}:{pin_id}:{net_name}"),
+        );
+        let interface_names = page_contexts
+            .get(&page_index)
+            .and_then(|context| context.get(&net_name));
+        let mut label = driver_label(&net_name, interface_names, false, id, at);
+        label.spin = spin;
+        scoped.insert((page_index, label.id.clone()));
+        document.pages[page_index].items.push(SchItem::Label(label));
+    }
+    reduce_with_provenance(document, PinVisibility::VisibleOnly)
 }
 
 /// Name each unnamed island of each net with its page-scoped driver: a
@@ -3656,7 +3797,9 @@ fn ensure_context_endpoints(
     net_symbol_specs: &BTreeMap<String, net_symbols::NetSymbolSpec>,
     page_contexts: &PageDriverContexts,
     target_nets: &BTreeSet<String>,
+    cleared_no_connects: &[(String, Point)],
 ) -> Result<()> {
+    let mut observed = None;
     for (&page_index, context) in page_contexts {
         let page_id = document.pages[page_index].id.clone();
         let mut free_labels = Vec::new();
@@ -3664,21 +3807,47 @@ fn ensure_context_endpoints(
             if !target_nets.contains(net_name) || net_symbol_specs.contains_key(net_name) {
                 continue;
             }
-            // Anchor at a pin, else at a sheet pin carrying the interface
-            // (the net reaches this page only through a subsheet). Collect
-            // interface-only endpoints and place them as one regular block.
-            let attached = canonical_target(targets_by_net, net_name, page_index)
+            let missing_names = interface_names
+                .iter()
+                .filter(|interface_name| {
+                    !page_has_hierarchical_label(document, page_index, interface_name)
+                })
+                .collect::<Vec<_>>();
+            if missing_names.is_empty() {
+                continue;
+            }
+            // Anchor at a pin, else at a sheet pin carrying the interface (or a
+            // sheet pin whose stale `no_connect` was just cleared for this net).
+            // Collect interface-only endpoints and place them as one block.
+            let mut attached = canonical_target(targets_by_net, net_name, page_index)
                 .map(|target| (target.point, target.spin))
                 .or_else(|| sheet_pin_anchor(document, page_index, interface_names));
-            for interface_name in interface_names {
-                if page_has_hierarchical_label(document, page_index, interface_name) {
-                    continue;
+            if attached.is_none()
+                && !cleared_no_connects.is_empty()
+                && document.pages[page_index]
+                    .items
+                    .iter()
+                    .any(|item| matches!(item, SchItem::Sheet(_)))
+            {
+                if observed.is_none() {
+                    observed = reduce_with_provenance(document, PinVisibility::VisibleOnly).ok();
                 }
+                if let Some(observed) = observed.as_ref() {
+                    attached = bare_net_sheet_pin_anchor(
+                        document,
+                        observed,
+                        targets_by_net,
+                        page_index,
+                        net_name,
+                        cleared_no_connects,
+                    );
+                }
+            }
+            for interface_name in missing_names {
                 let Some((anchor, spin)) = attached else {
                     free_labels.push((net_name, interface_name));
                     continue;
                 };
-                remove_no_connects_at(document, page_index, anchor);
                 let mut label = Label::new(
                     deterministic_uuid(format!(
                         "zener:context-endpoint:{page_id}:{net_name}:{interface_name}"
@@ -3772,6 +3941,55 @@ fn canonical_target<'a>(
         .min_by_key(|target| (&target.slot, &target.number))
 }
 
+fn bare_net_sheet_pin_anchor(
+    document: &SchDocument,
+    observed: &PhysicalConnectivity,
+    targets_by_net: &BTreeMap<String, Vec<PinTarget>>,
+    page_index: usize,
+    net_name: &str,
+    cleared_no_connects: &[(String, Point)],
+) -> Option<(Point, LabelSpin)> {
+    let page_id = &document.pages[page_index].id;
+    let net_pins = targets_by_net
+        .get(net_name)?
+        .iter()
+        .map(|target| target.physical_pin(&document.pages[target.page_index].id))
+        .collect::<BTreeSet<_>>();
+    observed
+        .graph
+        .groups
+        .iter()
+        .filter(|group| {
+            group.origins.iter().any(|origin| match origin {
+                ConnectionOrigin::KiCadIsland(island_ref) => observed
+                    .islands
+                    .get(island_ref)
+                    .is_some_and(|island| !island.pins.is_disjoint(&net_pins)),
+                ConnectionOrigin::ZenerNet { .. } => false,
+            })
+        })
+        .flat_map(|group| group.origins.iter())
+        .find_map(|origin| {
+            let ConnectionOrigin::KiCadIsland(island_ref) = origin else {
+                return None;
+            };
+            if &island_ref.page_id != page_id {
+                return None;
+            }
+            let island = observed.islands.get(island_ref)?;
+            if !is_bare_sheet_pin_island(island) {
+                return None;
+            }
+            let (_, _, _, at, spin) = first_sheet_pin_anchor(document, island)?;
+            cleared_no_connects
+                .iter()
+                .any(|(cleared_page, cleared_at)| {
+                    cleared_page == page_id && points_connect(*cleared_at, at)
+                })
+                .then_some((at, spin))
+        })
+}
+
 fn upsert_contextual_driver(
     document: &mut SchDocument,
     net_symbol_specs: &BTreeMap<String, net_symbols::NetSymbolSpec>,
@@ -3782,9 +4000,9 @@ fn upsert_contextual_driver(
     key: &str,
 ) -> Result<()> {
     let (at, spin) = anchor;
-    remove_no_connects_at(document, page_index, at);
+    let id = available_deterministic_id(document, key);
     if let Some(spec) = net_symbol_specs.get(net_name) {
-        let symbol = build_net_symbol(spec, net_name, deterministic_uuid(key), at)?;
+        let symbol = build_net_symbol(spec, net_name, id, at)?;
         return insert_net_symbol(document, page_index, symbol, &spec.definition);
     }
     let interface_names = page_contexts
@@ -3792,15 +4010,10 @@ fn upsert_contextual_driver(
         .and_then(|context| context.get(net_name));
     // Hierarchy drivers bridge pages through their sheet pins, so they never
     // need a global label.
-    let mut label = driver_label(
-        net_name,
-        interface_names,
-        false,
-        deterministic_uuid(key),
-        at,
-    );
+    let mut label = driver_label(net_name, interface_names, false, id, at);
     label.spin = spin;
-    upsert_label(document, page_index, label)
+    document.pages[page_index].items.push(SchItem::Label(label));
+    Ok(())
 }
 
 /// The driver label for a net on one page: hierarchical when the page's
@@ -5224,6 +5437,7 @@ mod tests {
             &placed,
             &specs,
             &BTreeMap::new(),
+            &[],
         )
         .unwrap();
 
@@ -5290,6 +5504,7 @@ mod tests {
             &placed,
             &specs,
             &BTreeMap::new(),
+            &[],
         )
         .unwrap();
 
