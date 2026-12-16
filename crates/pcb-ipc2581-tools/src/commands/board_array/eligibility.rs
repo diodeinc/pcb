@@ -276,6 +276,35 @@ pub(super) fn courtyard_evidence(
                 });
             }
         }
+        // Unassociated linework has nothing tying one courtyard's sides
+        // together, so lines whose bounds meet are taken as one courtyard: an
+        // open one is then bounded as a whole, not side by side.
+        let bounds = |group: &CourtyardGroup| {
+            group
+                .contours
+                .iter()
+                .fold(BBox::empty(), |bbox, c| bbox.union(c.bbox))
+                .expand(resolution.accuracy.max_error_mm())
+        };
+        let mut i = 0;
+        while i < groups.len() {
+            let meets = (i + 1..groups.len()).find(|&j| {
+                groups[i].component.is_none()
+                    && groups[j].component.is_none()
+                    && bounds(&groups[i]).intersects(bounds(&groups[j]))
+            });
+            if let Some(j) = meets {
+                let other = groups.swap_remove(j);
+                let group = &mut groups[i];
+                group.contours.extend(other.contours);
+                group.sources.extend(other.sources);
+                group.positive &= other.positive;
+                // The larger bounds may now meet a group already passed.
+                i = 0;
+            } else {
+                i += 1;
+            }
+        }
         for group in groups {
             let courtyard = if group.positive {
                 courtyard_region(&group.contours, resolution)?
@@ -785,14 +814,22 @@ mod tests {
         let start = xml.find("<LayerFeature layerRef=\"F.Courtyard\">").unwrap();
         let end = start + xml[start..].find("</LayerFeature>").unwrap();
         let lines = [(0, 0, 4, 0), (4, 2, 4, 0), (0, 2, 4, 2), (0, 2, 0, 0)];
-        let sets = lines.iter().map(|(x1, y1, x2, y2)| format!(r#"<Set componentRef="U1"><Features><Xform rotation="90"/><Location x="8" y="1"/><Line startX="{x1}" startY="{y1}" endX="{x2}" endY="{y2}"><LineDesc lineWidth="0.05" lineEnd="ROUND"/></Line></Features></Set>"#)).collect::<Vec<_>>();
-        for count in [4, 3] {
+        let sets = |set: &str| {
+            lines.iter().map(|(x1, y1, x2, y2)| format!(r#"<{set}><Features><Xform rotation="90"/><Location x="8" y="1"/><Line startX="{x1}" startY="{y1}" endX="{x2}" endY="{y2}"><LineDesc lineWidth="0.05" lineEnd="ROUND"/></Line></Features></Set>"#)).collect::<Vec<_>>()
+        };
+        // Separate sets with no component reference join where they meet.
+        for (set, count) in [
+            ("Set componentRef=\"U1\"", 4),
+            ("Set componentRef=\"U1\"", 3),
+            ("Set", 4),
+            ("Set", 3),
+        ] {
             let mut xml = xml.clone();
             xml.replace_range(
                 start..end,
                 &format!(
                     "<LayerFeature layerRef=\"F.Courtyard\">{}",
-                    sets[..count].join("")
+                    sets(set)[..count].join("")
                 ),
             );
             let imported =
