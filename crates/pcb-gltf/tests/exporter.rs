@@ -756,9 +756,8 @@ fn area_up(run: &Run, layer: &str, side: Option<&str>) -> f64 {
 
 #[test]
 fn paste_apertures_follow_kicads_margin_rules() {
-    // Areas measured in KiCad 10's VRML export; the DNP footprint keeps its
-    // paste.
-    let pads = r#"(footprint "X:Y" (layer "F.Cu") (at 10 10) (property "Reference" "U1" (at 0 0) (layer "F.SilkS")) (attr smd dnp)
+    // Areas measured in KiCad 10's VRML export.
+    let pads = r#"(footprint "X:Y" (layer "F.Cu") (at 10 10) (property "Reference" "U1" (at 0 0) (layer "F.SilkS")) (attr smd)
   (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu" "F.Mask" "F.Paste"))
   (pad "2" smd rect (at 3 0) (size 1 2) (layers "F.Cu" "F.Mask" "F.Paste") (solder_paste_margin_ratio -0.1))
   (pad "3" smd rect (at -3 0) (size 1 1) (layers "F.Cu" "F.Mask" "F.Paste") (solder_paste_margin 0.1))
@@ -771,6 +770,17 @@ fn paste_apertures_follow_kicads_margin_rules() {
     assert_eq!(area_up(&run, "paste", Some("back")), 0.0);
     let run = export(&board(pads), &copper()).unwrap();
     assert_eq!(area_up(&run, "paste", Some("front")), 0.0);
+}
+
+#[test]
+fn dnp_pads_keep_their_copper_but_not_their_paste() {
+    let pads = r#"(footprint "X:Y" (layer "F.Cu") (at 5 5) (attr smd dnp)
+  (pad "1" smd rect (at 0 0) (size 2 2) (layers "F.Cu" "F.Mask" "F.Paste")))
+(footprint "X:Y" (layer "F.Cu") (at 10 5) (attr smd)
+  (pad "1" smd rect (at 0 0) (size 1 2) (layers "F.Cu" "F.Mask" "F.Paste")))"#;
+    let run = export(&board(pads), &visual()).unwrap();
+    near(area_up(&run, "pads", Some("front")), 6.0, 0.05);
+    near(area_up(&run, "paste", Some("front")), 2.0, 0.05);
 }
 
 fn with(mut options: Options, f: impl FnOnce(&mut Options)) -> Options {

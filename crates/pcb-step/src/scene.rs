@@ -341,7 +341,8 @@ impl Scene {
             );
         }
         if options.visual {
-            for (front, drawn) in faces::paste(board, frame, &fonts, true, &variables, warnings) {
+            // DNP models can be toggled in the viewer, but paste is a fixed board layer.
+            for (front, drawn) in faces::paste(board, frame, &fonts, false, &variables, warnings) {
                 layers.push(Layer {
                     kind: LayerKind::Paste { front },
                     color: PASTE_RGB,
