@@ -342,15 +342,21 @@ fn bom_uses_workspace_inventory_when_signed_in_and_still_works_anonymously() {
             if id == "reserve" && !authenticated {
                 continue;
             }
-            offers.insert(id.to_string(), json!({
-                "id": id,
-                "supplier": supplier,
-                "geography": "US",
-                "sellerName": seller,
-                "mpn": "R-1K",
-                "marketStock": stock,
-                "priceBreaks": [{"quantity": 1, "unitPrice": {"amountMicros": 250_000, "currency": "USD"}}]
-            }));
+            offers.insert(
+                id.to_string(),
+                json!({
+                    "id": id,
+                    "supplier": supplier,
+                    "geography": "US",
+                    "sellerName": seller,
+                    "mpn": "R-1K",
+                    "marketStock": stock,
+                    "priceBreaks": [
+                        {"quantity": 1, "unitPrice": {"amountMicros": 250_000, "currency": "USD"}},
+                        {"quantity": 36, "unitPrice": {"amountMicros": 100_000, "currency": "USD"}}
+                    ]
+                }),
+            );
         }
         offers["market"]["packaging"] = json!("Cut Tape (CT)");
         offers["market"]["componentPackage"] = json!({"mounting": "surface-mount"});
@@ -448,10 +454,13 @@ fn bom_uses_workspace_inventory_when_signed_in_and_still_works_anonymously() {
             assert_eq!(availability["selected_offer_id"], selected_offer);
             assert_eq!(availability["us"]["stock"], stock);
             assert_eq!(availability["us"]["alt_stock"], alt_stock);
-            assert_eq!(availability["us"]["price"], 0.25);
+            // Three placements on 12 boards reach the 36-piece tier.
+            assert_eq!(availability["us"]["price"], 0.10);
             let offers = availability["offers"].as_array().unwrap();
             assert_eq!(offers.len(), if authenticated { 3 } else { 2 });
             for offer in offers {
+                assert_eq!(offer["price"], 0.10);
+                assert!(offer.get("price_breaks").is_none());
                 let expected = match offer["id"].as_str().unwrap() {
                     "reserve" => "Diode (Reserve)",
                     "shared" => "Diode",
@@ -485,6 +494,7 @@ fn bom_uses_workspace_inventory_when_signed_in_and_still_works_anonymously() {
         );
         let table = String::from_utf8(output.stdout).unwrap();
         assert!(table.contains("Selected source"), "{table}");
+        assert!(table.contains("$0.75 ($3.60)"), "{table}");
         assert!(table.contains(source), "{table}");
         assert_eq!(
             table.contains("Diode (Reserve)"),

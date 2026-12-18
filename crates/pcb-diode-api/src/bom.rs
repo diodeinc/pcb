@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, time::Duration};
 
+use pcb_sch::bom::availability::unit_price_from_breaks;
 use pcb_sch::bom::{
     Availability, AvailabilitySummary, BomMatchStatus, Offer, PartCollection, SourcingStockClass,
 };
@@ -95,19 +96,8 @@ impl ComponentOffer {
             .collect()
     }
 
-    /// Calculate unit price at a given quantity using price breaks
-    fn unit_price_at_qty(&self, qty: i32) -> Option<f64> {
-        let breaks = self.usd_price_breaks();
-        // Highest break <= qty, or lowest break if none apply
-        breaks
-            .iter()
-            .filter(|(quantity, _)| *quantity <= qty)
-            .max_by_key(|(quantity, _)| *quantity)
-            .or_else(|| breaks.iter().min_by_key(|(quantity, _)| *quantity))
-            .map(|(_, price)| *price)
-    }
-
     fn to_offer(&self, qty: i32) -> Offer {
+        let price_breaks = self.usd_price_breaks();
         Offer {
             id: Some(self.id.clone()),
             region: self.geography.to_string(),
@@ -117,7 +107,8 @@ impl ComponentOffer {
                 self.seller_name.clone()
             },
             stock: self.market_stock.unwrap_or_default(),
-            price: self.unit_price_at_qty(qty),
+            price: unit_price_from_breaks(&price_breaks, i64::from(qty)),
+            price_breaks,
             part_id: self.seller_sku.clone(),
             mpn: self.mpn.clone(),
             manufacturer: self.manufacturer.clone(),
@@ -192,13 +183,16 @@ impl MatchBomResponse {
                 .flatten()
                 .filter_map(|rank| Some((rank, self.offers.get(&rank.offer_id)?)))
                 .collect::<Vec<_>>();
-            let summary = ranked.first().map(|(rank, best)| AvailabilitySummary {
-                stock_class: rank.stock_class,
-                price: best.unit_price_at_qty(target_qty),
-                stock: best.market_stock.unwrap_or_default(),
-                alt_stock: alt_stock(ranked[1..].iter().map(|(_, offer)| *offer)),
-                price_breaks: Some(best.usd_price_breaks()),
-                lcsc_part_ids: best.lcsc_part_ids(),
+            let summary = ranked.first().map(|(rank, best)| {
+                let breaks = best.usd_price_breaks();
+                AvailabilitySummary {
+                    stock_class: rank.stock_class,
+                    price: unit_price_from_breaks(&breaks, i64::from(target_qty)),
+                    stock: best.market_stock.unwrap_or_default(),
+                    alt_stock: alt_stock(ranked[1..].iter().map(|(_, offer)| *offer)),
+                    price_breaks: Some(breaks),
+                    lcsc_part_ids: best.lcsc_part_ids(),
+                }
             });
             let offers = ranked
                 .into_iter()
@@ -236,7 +230,9 @@ fn alt_stock<'a>(offers: impl Iterator<Item = &'a ComponentOffer>) -> i32 {
             offer.seller_name.as_str(),
             offer.mpn.as_deref().unwrap_or(""),
         );
-        let price = |offer: &ComponentOffer| offer.unit_price_at_qty(1).unwrap_or(f64::MAX);
+        let price = |offer: &ComponentOffer| {
+            unit_price_from_breaks(&offer.usd_price_breaks(), 1).unwrap_or(f64::MAX)
+        };
         if best_by_key
             .get(&key)
             .is_none_or(|existing| price(offer) < price(existing))

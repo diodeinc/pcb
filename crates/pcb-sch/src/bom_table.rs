@@ -4,6 +4,7 @@ use colored::Colorize;
 use comfy_table::{Cell, Color, Table};
 use urlencoding::encode as urlencode;
 
+use crate::bom::availability::unit_price_from_breaks;
 use crate::bom::{AvailabilitySummary, Bom, BomMatchStatus, PartCollection, SourcingStockClass};
 
 const NO_MATCH_LABEL: &str = "No match (unknown part)";
@@ -142,34 +143,6 @@ fn line_sourceability(
         }
         _ => Some(SourcingStockClass::Limited),
     }
-}
-
-/// Calculate unit price at a given quantity using price breaks
-fn unit_price_from_breaks(price_breaks: &[(i32, f64)], qty: i64) -> Option<f64> {
-    if price_breaks.is_empty() {
-        return None;
-    }
-
-    // Find the highest quantity break that's <= our target quantity
-    let mut best_break: Option<&(i32, f64)> = None;
-    for pb in price_breaks {
-        if i64::from(pb.0) <= qty {
-            if let Some(current_best) = best_break {
-                if pb.0 > current_best.0 {
-                    best_break = Some(pb);
-                }
-            } else {
-                best_break = Some(pb);
-            }
-        }
-    }
-
-    // If no break applies, use the lowest quantity break
-    if best_break.is_none() {
-        best_break = price_breaks.iter().min_by_key(|pb| pb.0);
-    }
-
-    best_break.map(|pb| pb.1)
 }
 
 /// Computed display data for a region's availability
@@ -723,7 +696,8 @@ mod tests {
         for availability in [different_class, different_region, different_offers] {
             bom.availability.insert("C2".to_string(), availability);
             assert_eq!(bom.grouped_entries().len(), 3);
-            let json: serde_json::Value = serde_json::from_str(&bom.grouped_json()).unwrap();
+            let json: serde_json::Value =
+                serde_json::from_str(&bom.grouped_json(BOARD_QUANTITY)).unwrap();
             assert_eq!(json.as_array().unwrap().len(), 3);
             let table = render(&bom);
             assert!(!table.contains("C1,C2"), "{table}");

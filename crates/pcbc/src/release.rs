@@ -1335,6 +1335,7 @@ mod tests {
             distributor: "test".to_string(),
             stock: 1,
             price: Some(1.0),
+            price_breaks: Vec::new(),
             part_id: None,
             mpn: None,
             manufacturer: None,

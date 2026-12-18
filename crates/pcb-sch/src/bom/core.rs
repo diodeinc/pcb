@@ -432,8 +432,26 @@ impl Bom {
         groups
     }
 
-    pub fn grouped_json(&self) -> String {
-        serde_json::to_string_pretty(&self.grouped_entries()).unwrap()
+    pub fn grouped_json(&self, board_quantity: i32) -> String {
+        use super::availability::unit_price_from_breaks;
+        let mut groups = self.grouped_entries();
+        for group in &mut groups {
+            let Some(a) = &mut group.availability else {
+                continue;
+            };
+            let qty = group.quantity as i64 * i64::from(board_quantity);
+            for summary in a.us.iter_mut().chain(&mut a.global) {
+                if let Some(breaks) = &summary.price_breaks {
+                    summary.price = unit_price_from_breaks(breaks, qty);
+                }
+            }
+            for offer in &mut a.offers {
+                if !offer.price_breaks.is_empty() {
+                    offer.price = unit_price_from_breaks(&offer.price_breaks, qty);
+                }
+            }
+        }
+        serde_json::to_string_pretty(&groups).unwrap()
     }
 
     /// Keep authored BOM lines (including DNP) and discard prior sourcing results.
@@ -763,7 +781,8 @@ mod tests {
             groups[0].members[1].entry.description.as_deref(),
             Some("1 uF")
         );
-        let json: serde_json::Value = serde_json::from_str(&bom.grouped_json()).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(&bom.grouped_json(crate::bom::BOARD_QUANTITY)).unwrap();
         assert_eq!(json[0]["quantity"], 2);
         assert_eq!(json[0]["designators"], serde_json::json!(["C2", "C10"]));
         assert_eq!(json[0]["members"][1]["path"], "root.C10");
@@ -804,7 +823,10 @@ mod tests {
             .rev()
             .map(|line| (line.path, line.entry))
             .collect();
-        assert_eq!(reordered.grouped_json(), bom.grouped_json());
+        assert_eq!(
+            reordered.grouped_json(crate::bom::BOARD_QUANTITY),
+            bom.grouped_json(crate::bom::BOARD_QUANTITY)
+        );
 
         #[cfg(feature = "table")]
         {
