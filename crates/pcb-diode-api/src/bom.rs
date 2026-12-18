@@ -3,8 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, time::Duration};
 
 use pcb_sch::bom::{
-    Availability, AvailabilitySummary, BOARD_QUANTITY, BomMatchStatus, Offer, PartCollection,
-    SourcingStockClass,
+    Availability, AvailabilitySummary, BomMatchStatus, Offer, PartCollection, SourcingStockClass,
 };
 
 use crate::WorkspaceContext;
@@ -50,6 +49,11 @@ impl std::fmt::Display for Geography {
 }
 
 #[derive(Debug, Deserialize)]
+struct ComponentPackage {
+    mounting: String,
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ComponentOffer {
     id: String,
@@ -59,6 +63,8 @@ struct ComponentOffer {
     seller_sku: Option<String>,
     mpn: Option<String>,
     manufacturer: Option<String>,
+    component_package: Option<ComponentPackage>,
+    packaging: Option<String>,
     #[serde(default)]
     price_breaks: Vec<PriceBreak>,
     market_stock: Option<i32>,
@@ -115,6 +121,13 @@ impl ComponentOffer {
             part_id: self.seller_sku.clone(),
             mpn: self.mpn.clone(),
             manufacturer: self.manufacturer.clone(),
+            mounting: self
+                .component_package
+                .as_ref()
+                .map(|p| &p.mounting)
+                .filter(|m| *m != "unknown")
+                .cloned(),
+            packaging: self.packaging.clone(),
             datasheet_url: self.datasheet_url.clone(),
             part_collections: self.part_collections.clone(),
         }
@@ -243,18 +256,18 @@ fn call_bom_match_api(
     auth_token: Option<&str>,
     workspace: Option<&str>,
     design_bom: &serde_json::Value,
-    timeout_secs: u64,
+    board_quantity: i32,
 ) -> Result<MatchBomResponse> {
     let url = format!(
         "{}/api/boms/match",
         ctx.api_base_url().trim_end_matches('/')
     );
     let client = crate::http_client_builder()
-        .timeout(Duration::from_secs(timeout_secs))
+        .timeout(Duration::from_secs(BOM_MATCH_TIMEOUT_SECS))
         .build()?;
     let mut body = serde_json::json!({
         "designBom": design_bom,
-        "boardQuantity": BOARD_QUANTITY,
+        "boardQuantity": board_quantity,
         "regions": [Geography::Us, Geography::Global],
     });
     // The API offers a workspace's own stock to its signed-in members.
@@ -282,23 +295,18 @@ pub fn match_bom_with_context(
     auth_token: Option<&str>,
     workspace: Option<&str>,
     bom: &mut pcb_sch::bom::Bom,
+    board_quantity: i32,
 ) -> Result<()> {
     if bom.is_empty() {
         return Ok(());
     }
     let design_bom = serde_json::to_value(bom.ungrouped_entries())?;
-    let response = call_bom_match_api(
-        ctx,
-        auth_token,
-        workspace,
-        &design_bom,
-        BOM_MATCH_TIMEOUT_SECS,
-    )?;
-    apply_bom_match(bom, &response);
+    let response = call_bom_match_api(ctx, auth_token, workspace, &design_bom, board_quantity)?;
+    apply_bom_match(bom, &response, board_quantity);
     Ok(())
 }
 
-fn apply_bom_match(bom: &mut pcb_sch::bom::Bom, response: &MatchBomResponse) {
+fn apply_bom_match(bom: &mut pcb_sch::bom::Bom, response: &MatchBomResponse, board_quantity: i32) {
     for line in &response.lines {
         let Some(path) = line.design_entry.path.as_deref() else {
             continue;
@@ -306,7 +314,7 @@ fn apply_bom_match(bom: &mut pcb_sch::bom::Bom, response: &MatchBomResponse) {
         let Some(entry) = bom.entries.get_mut(path) else {
             continue;
         };
-        let availability = response.availability(line, BOARD_QUANTITY);
+        let availability = response.availability(line, board_quantity);
         if let Some((mpn, manufacturer)) = availability.compatible_part() {
             entry.mpn = Some(mpn.to_string());
             entry.manufacturer = Some(manufacturer.to_string());
@@ -320,7 +328,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use httpmock::{Method::POST, MockServer};
-    use pcb_sch::bom::{Bom, BomEntry, GenericComponent, Resistor};
+    use pcb_sch::bom::{BOARD_QUANTITY, Bom, BomEntry, GenericComponent, Resistor};
 
     use super::*;
 
@@ -410,7 +418,7 @@ mod tests {
     #[test]
     fn us_offers_rank_ahead_of_global() {
         let mut bom = test_bom();
-        apply_bom_match(&mut bom, &response(&["us"], &["lcsc"]));
+        apply_bom_match(&mut bom, &response(&["us"], &["lcsc"]), BOARD_QUANTITY);
         let availability = &bom.availability["root.U1"];
         assert_eq!(bom.entries["root.U1"].mpn.as_deref(), Some("us-MPN"));
         assert_eq!(availability.selected_offer_id.as_deref(), Some("us"));
@@ -422,7 +430,7 @@ mod tests {
         assert_eq!(availability.offers.len(), 2);
 
         let mut bom = test_bom();
-        apply_bom_match(&mut bom, &response(&[], &["lcsc"]));
+        apply_bom_match(&mut bom, &response(&[], &["lcsc"]), BOARD_QUANTITY);
         assert_eq!(
             bom.availability["root.U1"].selected_offer_id.as_deref(),
             Some("lcsc")
@@ -432,7 +440,11 @@ mod tests {
     #[test]
     fn best_ranked_offer_supplies_the_part_and_usd_prices() {
         let mut bom = test_bom();
-        apply_bom_match(&mut bom, &response(&["first", "second"], &[]));
+        apply_bom_match(
+            &mut bom,
+            &response(&["first", "second"], &[]),
+            BOARD_QUANTITY,
+        );
 
         assert_eq!(bom.entries["root.U1"].mpn.as_deref(), Some("first-MPN"));
         let availability = &bom.availability["root.U1"];
@@ -462,7 +474,7 @@ mod tests {
         unknown.design_entry.path = Some("root.UNKNOWN".to_string());
         matched.lines.push(unknown);
         let mut bom = test_bom();
-        apply_bom_match(&mut bom, &matched);
+        apply_bom_match(&mut bom, &matched, BOARD_QUANTITY);
 
         assert_eq!(bom.availability.len(), 1);
         assert!(bom.entries["root.U1"].mpn.is_none());
@@ -486,7 +498,7 @@ mod tests {
                 .path("/api/boms/match")
                 .json_body(serde_json::json!({
                     "designBom": design_bom,
-                    "boardQuantity": BOARD_QUANTITY,
+                    "boardQuantity": 10,
                     "regions": ["US", "GLOBAL"],
                 }));
             then.status(200)
@@ -494,13 +506,14 @@ mod tests {
         });
 
         let mut empty = Bom::new(HashMap::new(), HashMap::new());
-        match_bom_with_context(&context, None, None, &mut empty).unwrap();
+        match_bom_with_context(&context, None, None, &mut empty, 10).unwrap();
         mock.assert_calls(0);
 
-        match_bom_with_context(&context, None, None, &mut bom).unwrap();
+        match_bom_with_context(&context, None, None, &mut bom, 10).unwrap();
         mock.assert_calls(1);
         assert_eq!(bom.entries["root.U1"].mpn.as_deref(), Some("us-MPN"));
         let availability = &bom.availability["root.U1"];
         assert!(availability.us.is_some() && availability.global.is_some());
+        assert_eq!(availability.selected_offer().unwrap().price, Some(0.012345));
     }
 }

@@ -29,6 +29,16 @@ pub struct BomArgs {
     #[arg(value_name = "FILE", value_hint = clap::ValueHint::FilePath)]
     pub file: PathBuf,
 
+    /// Number of boards to source and price
+    #[arg(
+        short,
+        long,
+        value_name = "N",
+        default_value_t = pcb_sch::bom::BOARD_QUANTITY,
+        value_parser = clap::value_parser!(i32).range(1..)
+    )]
+    pub quantity: i32,
+
     #[arg(long = "config", value_name = "KEY=VALUE", help = CONFIG_ARG_HELP)]
     pub config: Vec<String>,
 
@@ -84,6 +94,7 @@ pub fn execute(args: BomArgs) -> Result<()> {
             token.as_deref(),
             workspace.as_deref(),
             &mut bom,
+            args.quantity,
         )
         .context(
             "Failed to fetch availability data (use --offline for a BOM without sourcing data)",
@@ -93,7 +104,7 @@ pub fn execute(args: BomArgs) -> Result<()> {
 
     pcb_ui::write_stdout(|writer| match args.format {
         BomFormat::Json => write!(writer, "{}", bom.grouped_json()),
-        BomFormat::Table => bom.write_table(writer),
+        BomFormat::Table => bom.write_table(writer, args.quantity),
     })?;
 
     Ok(())

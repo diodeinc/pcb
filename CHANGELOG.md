@@ -8,6 +8,10 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+### Added
+
+- `pcb bom -q N` checks sourcing for N boards (default 5). JSON offers include supplier packaging and mounting when available.
+
 ## [0.4.117] - 2026-12-18
 
 ## [0.4.116] - 2026-12-17

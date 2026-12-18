@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Board quantity sent to the sourcing planner and used for price presentation.
+/// Default board quantity for sourcing and price presentation.
 pub const BOARD_QUANTITY: i32 = 5;
 
 /// Match result returned by the BOM service, ordered strongest first.
@@ -127,6 +127,10 @@ pub struct Offer {
     pub mpn: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub manufacturer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mounting: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub packaging: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub datasheet_url: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

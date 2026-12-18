@@ -1037,14 +1037,21 @@ fn bom(file: &Path, format: BomFormat, offline: bool) -> anyhow::Result<()> {
         let token = pcb_diode_api::auth::get_api_token_with_context(&ctx)
             .context("Not authenticated. Run `pcb auth login` to authenticate.")?;
         // A BOM without sourcing data must not pass for a successful lookup.
-        pcb_diode_api::match_bom_with_context(&ctx, token.as_deref(), None, &mut bom).context(
+        pcb_diode_api::match_bom_with_context(
+            &ctx,
+            token.as_deref(),
+            None,
+            &mut bom,
+            pcb_sch::bom::BOARD_QUANTITY,
+        )
+        .context(
             "Failed to fetch availability data (use --offline for a BOM without sourcing data)",
         )?;
         spinner.finish();
     }
     pcb_ui::write_stdout(|writer| match format {
         BomFormat::Json => write!(writer, "{}", bom.ungrouped_json()),
-        BomFormat::Text => bom.write_table(writer),
+        BomFormat::Text => bom.write_table(writer, pcb_sch::bom::BOARD_QUANTITY),
         BomFormat::Jlc => unreachable!("JLC output is handled before availability lookup"),
     })?;
     Ok(())

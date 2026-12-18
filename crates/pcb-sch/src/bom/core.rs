@@ -809,7 +809,8 @@ mod tests {
         #[cfg(feature = "table")]
         {
             let mut output = Vec::new();
-            bom.write_table(&mut output).unwrap();
+            bom.write_table(&mut output, crate::bom::BOARD_QUANTITY)
+                .unwrap();
             let table = String::from_utf8(output).unwrap();
             assert!(table.contains("C2,C10"), "{table}");
             println!("{table}");
