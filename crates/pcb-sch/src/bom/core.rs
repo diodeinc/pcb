@@ -323,7 +323,7 @@ impl Bom {
                     manufacturer: instance.manufacturer(),
                     description: trim_description(instance.description()),
                     package: instance.package(),
-                    value: instance.value(),
+                    value: instance.string_attr(&["Value", "value"]),
                     alternatives: instance.alternatives_attr(),
                     generic_data: detect_generic_component(instance),
                     dnp: instance.dnp(),
@@ -641,6 +641,7 @@ mod tests {
     fn dnp_preserves_an_authored_mpn_without_a_manufacturer() {
         let instance = test_instance(HashMap::from([
             ("__bom_mpn".into(), AttributeValue::String("ALT-100".into())),
+            ("Value".into(), AttributeValue::String("Legacy".into())),
             ("dnp".into(), AttributeValue::Boolean(true)),
         ]));
         let mut schematic = Schematic::new();
@@ -652,6 +653,7 @@ mod tests {
         let entry = &bom.entries["U"];
         assert!(entry.dnp);
         assert_eq!(entry.mpn.as_deref(), Some("ALT-100"));
+        assert_eq!(entry.value.as_deref(), Some("Legacy"));
         assert!(entry.manufacturer.is_none());
     }
 

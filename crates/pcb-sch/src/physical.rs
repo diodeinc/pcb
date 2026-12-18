@@ -1084,6 +1084,16 @@ fn parse_physical_value(
         return Err(ParseError::InvalidFormat);
     }
 
+    // The '-' in an explicit +/- tolerance isn't a range separator.
+    let normalized;
+    let s = if s.ends_with('%')
+        && let Some((value, tolerance)) = s.split_once("+/-").or_else(|| s.split_once('±'))
+    {
+        normalized = format!("{value} {tolerance}");
+        normalized.as_str()
+    } else {
+        s
+    };
     // Try range parsing first (handles "11–26V", "11V to 26V", etc.)
     if let Some(result) = parse_range_syntax(s, expected_unit) {
         return result;
@@ -1745,6 +1755,12 @@ mod tests {
         // Super simplified using helper - just check tolerance percentages
         check_tol("100kOhm 5%", 5.0);
         check_tol("10nF 20%", 20.0);
+        for input in ["150uF +/-20%", "150uF±20%", "150uF ± 20%"] {
+            assert_eq!(
+                input.parse::<PhysicalValue>().unwrap(),
+                "150uF 20%".parse().unwrap()
+            );
+        }
         check_tol("3.3V 1%", 1.0);
         check_tol("12V 0.5%", 0.5);
         check_tol("100mA 5%", 5.0);

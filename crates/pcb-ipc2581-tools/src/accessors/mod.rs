@@ -19,7 +19,7 @@ pub use board::{
     BoardArrayBoardMargin, BoardArrayDimensions, BoardArrayGridInfo, BoardArrayInfo,
     BoardArrayMargins, BoardDimensions, StackupInfo,
 };
-pub use bom::{Alternative, AvlLookup, CharacteristicsData};
+pub use bom::{Alternative, AvlLookup, CharacteristicsData, DESIGN_BOM_SOURCE};
 pub use castellations::{Castellations, castellations};
 pub use components::ComponentStats;
 pub use drills::{

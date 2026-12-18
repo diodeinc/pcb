@@ -118,6 +118,7 @@ pub fn extract_bom_lines(accessor: &IpcAccessor) -> Vec<BomLine> {
             let mut avl = accessor.lookup_avl(item.oem_design_number_ref);
             avl.alternatives.append(&mut characteristics.alternatives);
             characteristics.alternatives = avl.alternatives;
+            let mut approved = std::mem::take(&mut characteristics.design_alternatives);
             let description = item
                 .description
                 .map(|symbol| ipc.resolve(symbol).to_string())
@@ -126,6 +127,15 @@ pub fn extract_bom_lines(accessor: &IpcAccessor) -> Vec<BomLine> {
                 let designator = ipc.resolve(ref_des.name);
                 if designator.is_empty() {
                     continue;
+                }
+                let mut characteristics = characteristics.clone();
+                // Approved substitutes never override a selected AVL part.
+                for alt in approved.remove(designator).unwrap_or_default() {
+                    let selected = avl.primary_mpn.as_ref() == Some(&alt.mpn)
+                        && avl.primary_manufacturer.as_ref() == Some(&alt.manufacturer);
+                    if !selected && !characteristics.alternatives.contains(&alt) {
+                        characteristics.alternatives.push(alt);
+                    }
                 }
                 lines.push(BomLine {
                     designator: designator.to_string(),
@@ -137,7 +147,7 @@ pub fn extract_bom_lines(accessor: &IpcAccessor) -> Vec<BomLine> {
                     manufacturer: avl.primary_manufacturer.clone(),
                     description: description.clone(),
                     dnp: ref_des.populate == Some(false),
-                    characteristics: characteristics.clone(),
+                    characteristics,
                 });
             }
         }
@@ -226,6 +236,38 @@ mod tests {
                 "changed {from} to {to}",
             );
         }
+    }
+
+    #[test]
+    fn design_alternatives_stay_on_their_reference_without_changing_jlc() {
+        let source = include_str!("testdata/portable_bom.xml");
+        let before = ipc2581::Ipc2581::parse(source).unwrap();
+        let xml = source.replace("</Characteristics>", r#"
+            <Textual definitionSource="urn:diode:ipc2581:design-bom:v1" textualCharacteristicName="DesignEntry:R2"
+                textualCharacteristicValue='{"alternatives":[
+                    {"mpn":"PRIMARY","manufacturer":"Example Components"},
+                    {"mpn":"ALTERNATIVE","manufacturer":"Example Components"},
+                    {"mpn":"ALT","manufacturer":"A &amp; B"}]}'/>
+            </Characteristics>"#);
+        let after = ipc2581::Ipc2581::parse(&xml).unwrap();
+        let accessor = IpcAccessor::new(&after);
+        let lines = extract_bom_lines(&accessor);
+        assert_eq!(lines[0].characteristics.alternatives.len(), 2);
+        assert_eq!(lines[1].characteristics.alternatives.len(), 3);
+        assert_eq!(
+            lines[1].characteristics.alternatives[2].manufacturer,
+            "A & B"
+        );
+        assert!(
+            !lines[0]
+                .characteristics
+                .properties
+                .contains_key("DesignEntry:R2")
+        );
+        assert_eq!(
+            emit_jlc_bom_csv(&accessor),
+            emit_jlc_bom_csv(&IpcAccessor::new(&before))
+        );
     }
 
     #[test]

@@ -33,7 +33,10 @@ pub(super) fn embed(xml: &str, lines: &[UngroupedBomEntry]) -> Result<String> {
             text.empty_element(
                 "Textual",
                 &[
-                    ("definitionSource", "urn:diode:ipc2581:design-bom:v1"),
+                    (
+                        "definitionSource",
+                        pcb_ipc2581_tools::accessors::DESIGN_BOM_SOURCE,
+                    ),
                     ("textualCharacteristicName", &format!("DesignEntry:{name}")),
                     ("textualCharacteristicValue", &serde_json::to_string(&line)?),
                 ],

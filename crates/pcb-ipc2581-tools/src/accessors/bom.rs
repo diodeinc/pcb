@@ -5,11 +5,19 @@ use serde::{Deserialize, Serialize};
 
 use super::{DIGIKEY_DEFINITION_SOURCE, IpcAccessor};
 
+pub const DESIGN_BOM_SOURCE: &str = "urn:diode:ipc2581:design-bom:v1";
+
 /// A manufacturer-qualified alternative from IPC characteristics or AVL data.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Alternative {
     pub mpn: String,
     pub manufacturer: String,
+}
+
+#[derive(Deserialize)]
+struct DesignEntry {
+    #[serde(default)]
+    alternatives: Vec<Alternative>,
 }
 
 /// Extracted characteristics data from IPC-2581 BOM items
@@ -23,6 +31,8 @@ pub struct CharacteristicsData {
     pub value: Option<String>,
     pub path: Option<String>,
     pub alternatives: Vec<Alternative>,
+    #[serde(skip)]
+    pub(crate) design_alternatives: BTreeMap<String, Vec<Alternative>>,
     pub properties: BTreeMap<String, String>,
     pub component_type: Option<String>,
     pub resistance: Option<String>,
@@ -49,6 +59,19 @@ impl<'a> IpcAccessor<'a> {
         let mut data = CharacteristicsData::default();
 
         for textual in &chars.textuals {
+            // Per-reference sourcing data is not a shared part property.
+            if textual.definition_source.map(|s| self.ipc.resolve(s)) == Some(DESIGN_BOM_SOURCE) {
+                if let Some(name) = textual
+                    .name
+                    .and_then(|s| self.ipc.resolve(s).strip_prefix("DesignEntry:"))
+                    && let Some(value) = textual.value
+                    && let Ok(entry) = serde_json::from_str::<DesignEntry>(self.ipc.resolve(value))
+                {
+                    data.design_alternatives
+                        .insert(name.into(), entry.alternatives);
+                }
+                continue;
+            }
             if let (Some(name), Some(val)) = (textual.name, textual.value) {
                 let name_str = self.ipc.resolve(name).to_string();
                 let name_lower = name_str.to_lowercase();
