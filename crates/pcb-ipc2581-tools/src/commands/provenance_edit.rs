@@ -1,9 +1,9 @@
 //! Record a production run's provenance in the file itself.
-//! Thin wrapper around [`super::hydrate`], plus [`name_board`] for release-time
+//! Thin wrapper around [`super::hydrate`], plus [`board_name_edits`] for release-time
 //! export. Read provenance back with [`crate::accessors::IpcAccessor::provenance`].
 
 use anyhow::{Context as _, Result, ensure};
-use ipc2581::edit::Doc;
+use ipc2581::edit::{Doc, Edit};
 
 use super::hydrate::{HYDRATE_SCHEMA_VERSION, HydrateManifest, hydrate};
 
@@ -21,12 +21,8 @@ pub fn set_provenance(xml: &str, input: &ProvenanceInput) -> Result<String> {
         .unwrap_or_else(|| xml.to_string()))
 }
 
-/// `xml` with its board step named `name`, and `revision` in place of a BOM
-/// revision left as an unexpanded variable. KiCad names the board step after
-/// its file, which `pcb` always calls `layout`, and writes `${PCB_VERSION}`
-/// as it stands.
-pub fn name_board(xml: &str, name: &str, revision: &str) -> Result<String> {
-    let doc = Doc::parse(xml)?;
+/// Replace KiCad's `layout` step name and expand `${PCB_VERSION}` in BOM revisions.
+pub fn board_name_edits(doc: &Doc, name: &str, revision: &str) -> Result<Vec<Edit>> {
     let content = doc
         .child(doc.root()?, "Content")
         .context("IPC-2581 has no Content")?;
@@ -66,9 +62,7 @@ pub fn name_board(xml: &str, name: &str, revision: &str) -> Result<String> {
             ));
         }
     }
-    let xml = doc.apply(edits)?;
-    ipc2581::Ipc2581::parse(&xml).context("IPC-2581 with its board named did not parse")?;
-    Ok(xml)
+    Ok(edits)
 }
 
 #[cfg(feature = "cli")]
@@ -133,11 +127,12 @@ mod tests {
 "#;
 
     #[test]
-    fn names_the_board_and_expands_its_revision() {
+    fn names_the_board_and_expands_its_revision() -> Result<()> {
         let exported = XML.replace(r#"revision="1""#, r#"revision="HW-${PCB_VERSION}-${SITE}""#);
-        let named = name_board(&exported, "Mockingbird Feather", "v0.4.0").unwrap();
-        ipc2581::validate(&named).unwrap();
-        let ipc = ipc2581::Ipc2581::parse(&named).unwrap();
+        let doc = Doc::parse(&exported)?;
+        let named = doc.apply(board_name_edits(&doc, "Mockingbird Feather", "v0.4.0")?)?;
+        ipc2581::validate(&named)?;
+        let ipc = ipc2581::Ipc2581::parse(&named)?;
         let step = IpcAccessor::new(&ipc).board_step().unwrap();
         assert_eq!(ipc.resolve(step.name), "Mockingbird Feather");
         assert_eq!(
@@ -152,7 +147,9 @@ mod tests {
         assert!(named.contains(r#"assembly="board" revision="HW-v0.4.0-${SITE}""#));
 
         // A stated revision is the designer's and stays.
-        let named = name_board(XML, "Porter", "v1.0.5").unwrap();
+        let doc = Doc::parse(XML)?;
+        let named = doc.apply(board_name_edits(&doc, "Porter", "v1.0.5")?)?;
         assert!(named.contains(r#"revision="1""#));
+        Ok(())
     }
 }

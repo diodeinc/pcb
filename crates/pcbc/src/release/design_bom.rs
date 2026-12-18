@@ -1,14 +1,15 @@
 use anyhow::{Context, Result, ensure};
 use pcb_ipc2581_tools::accessors::DESIGN_BOM_SOURCE;
-use pcb_ipc2581_tools::ipc2581::{XmlWriter, edit::Doc};
+use pcb_ipc2581_tools::ipc2581::{
+    XmlWriter,
+    edit::{Doc, Edit},
+};
 use pcb_sch::bom::UngroupedBomEntry;
 use std::collections::{HashMap, HashSet};
 
 /// Attach the same design lines used by `pcb quote`. KiCad's AVL can contain
 /// layout selections even when the design intentionally leaves the MPN open.
-pub(super) fn embed(xml: &str, lines: &[UngroupedBomEntry]) -> Result<String> {
-    let doc = Doc::parse(xml)?;
-    // KiCad may suffix a reference when it collides with the board step name.
+pub(super) fn edits(doc: &Doc, lines: &[UngroupedBomEntry]) -> Result<Vec<Edit>> {
     let mut pending: HashMap<_, _> = lines.iter().map(|l| (l.path.as_str(), l)).collect();
     let mut edits = Vec::new();
     let mut seen = HashSet::new();
@@ -40,6 +41,7 @@ pub(super) fn embed(xml: &str, lines: &[UngroupedBomEntry]) -> Result<String> {
                 ],
             );
             let Some(line) = line else { continue };
+            // KiCad suffixes references that collide with the board step name.
             ensure!(
                 name == line.designator
                     || name.rsplit_once('_').is_some_and(|(base, suffix)| {
@@ -71,33 +73,34 @@ pub(super) fn embed(xml: &str, lines: &[UngroupedBomEntry]) -> Result<String> {
         "IPC missing BOM paths: {:?}",
         pending.keys()
     );
-    Ok(doc.apply(edits)?)
+    Ok(edits)
 }
 
 #[test]
-fn preserves_alternates_and_distinguishes_dnp_from_exclusions() {
-    let line: UngroupedBomEntry = serde_json::from_value(serde_json::json!({
+fn preserves_alternates_and_distinguishes_dnp_from_exclusions() -> Result<()> {
+    let line = serde_json::json!({
         "path":"R", "designator":"R1", "dnp":true,
         "alternatives":[{"mpn":"ALT", "manufacturer":"A & B"}]
-    }))
-    .unwrap();
+    });
     let xml = r#"<IPC-2581><LogisticHeader><Person/></LogisticHeader><Bom>
       <BomItem OEMDesignNumberRef="R_1"><RefDes name="R1_1" populate="false"/>
         <Characteristics><Textual textualCharacteristicName="Path" textualCharacteristicValue="R"/></Characteristics>
       </BomItem><BomItem category="DOCUMENT"><RefDes name="TP1" populate="false"/></BomItem>
       </Bom><Avl><AvlItem OEMDesignNumber="R_1"/></Avl></IPC-2581>"#;
-    let lines = [line];
-    let output = embed(xml, &lines).unwrap();
-    let doc = Doc::parse(&output).unwrap();
-    let fields = doc.find_all("Textual");
-    let data: serde_json::Value =
-        serde_json::from_str(doc.attr(fields[1], "textualCharacteristicValue").unwrap()).unwrap();
-    assert_eq!(data, serde_json::to_value(&lines[0]).unwrap());
-    assert_eq!(
-        doc.attr(fields[2], "textualCharacteristicValue"),
-        Some("null")
-    );
+    let lines = [serde_json::from_value(line.clone())?];
+    let source = Doc::parse(xml)?;
+    let output = source.apply(edits(&source, &lines)?)?;
+    let doc = Doc::parse(&output)?;
+    let entries: Vec<serde_json::Value> = doc
+        .find_all("Textual")
+        .into_iter()
+        .filter(|&node| doc.attr(node, "definitionSource") == Some(DESIGN_BOM_SOURCE))
+        .map(|node| serde_json::from_str(doc.attr(node, "textualCharacteristicValue").unwrap()))
+        .collect::<serde_json::Result<_>>()?;
+    assert_eq!(entries, [line, serde_json::Value::Null]);
     assert!(doc.find_all("AvlMpn").is_empty());
-    assert!(embed(&xml.replace("R1", "R2"), &lines).is_err());
-    assert!(embed(&xml.replace("false", "true"), &lines).is_err());
+    for invalid in [xml.replace("R1", "R2"), xml.replace("false", "true")] {
+        assert!(edits(&Doc::parse(&invalid)?, &lines).is_err());
+    }
+    Ok(())
 }

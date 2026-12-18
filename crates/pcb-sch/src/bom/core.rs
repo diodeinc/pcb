@@ -436,30 +436,13 @@ impl Bom {
         serde_json::to_string_pretty(&self.grouped_entries()).unwrap()
     }
 
-    /// Filter out components that have skip_bom=true
-    /// Returns a new Bom with excluded components removed
-    pub fn filter_excluded(&self) -> Self {
-        let entries: HashMap<_, _> = self
-            .entries
-            .iter()
-            .filter(|(_, entry)| !entry.skip_bom)
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-
-        let designators: HashMap<_, _> = entries
-            .keys()
-            .filter_map(|path| {
-                self.designators
-                    .get(path)
-                    .map(|d| (path.clone(), d.clone()))
-            })
-            .collect();
-
-        Bom {
-            entries,
-            designators,
-            availability: HashMap::new(),
-        }
+    /// Keep authored BOM lines (including DNP) and discard prior sourcing results.
+    pub fn filter_excluded(mut self) -> Self {
+        self.entries.retain(|_, entry| !entry.skip_bom);
+        self.designators
+            .retain(|path, _| self.entries.contains_key(path));
+        self.availability.clear();
+        self
     }
 }
 

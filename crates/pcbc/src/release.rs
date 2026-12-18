@@ -1,6 +1,8 @@
 use anyhow::{Context, Result};
 use clap::ValueEnum;
 use log::{debug, warn};
+use pcb_ipc2581_tools::commands::provenance_edit::board_name_edits;
+use pcb_ipc2581_tools::ipc2581::{Ipc2581, edit::Doc};
 use pcb_kicad::{KiCadCliBuilder, ensure_board_compatible_with_installed_kicad};
 use pcb_layout::utils as layout_utils;
 use pcb_ui::{Colorize, Spinner, Style, StyledText};
@@ -362,7 +364,10 @@ fn run_check_preflight(
     }
 
     if options.check_bom_offers {
-        diagnostics.extend(check_bom_offers(zen_path, &schematic.bom()));
+        diagnostics.extend(check_bom_offers(
+            zen_path,
+            schematic.bom().filter_excluded(),
+        ));
     }
 
     pcb_zen_core::FilterHiddenPass.apply(diagnostics);
@@ -721,13 +726,13 @@ fn run_release_preflight(
             }
         }
     }
-    let bom = schematic.bom();
+    let bom = schematic.bom().filter_excluded();
     if info.layout.is_some() && !options.exclude.contains(&ArtifactType::Ipc2581) {
-        info.design_bom = bom.filter_excluded().ungrouped_entries();
+        info.design_bom = bom.ungrouped_entries();
     }
     if options.check_bom_offers {
         diagnostics.extend(execute_task("Checking BOM offers", start_time, |_| {
-            Ok(check_bom_offers(&info.zen_path, &bom))
+            Ok(check_bom_offers(&info.zen_path, bom))
         })?);
     }
 
@@ -946,7 +951,7 @@ fn bom_offer_diagnostics(board_path: &Path, bom: &pcb_sch::bom::Bom) -> pcb_zen_
 }
 
 /// BOM offer findings are warnings, so every failure to check them is a warning too.
-fn check_bom_offers(zen_path: &Path, bom: &pcb_sch::bom::Bom) -> Diagnostics {
+fn check_bom_offers(zen_path: &Path, bom: pcb_sch::bom::Bom) -> Diagnostics {
     match match_sourcing_bom(zen_path, bom) {
         Ok(None) => Diagnostics::default(),
         Ok(Some(bom)) => bom_offer_diagnostics(zen_path, &bom),
@@ -964,9 +969,8 @@ fn check_bom_offers(zen_path: &Path, bom: &pcb_sch::bom::Bom) -> Diagnostics {
 /// Match the placed BOM parts, or return `None` when there are none to source.
 fn match_sourcing_bom(
     zen_path: &Path,
-    bom: &pcb_sch::bom::Bom,
+    mut bom: pcb_sch::bom::Bom,
 ) -> Result<Option<pcb_sch::bom::Bom>> {
-    let mut bom = bom.filter_excluded();
     bom.entries.retain(|_, entry| !entry.dnp);
     if bom.is_empty() {
         return Ok(None);
@@ -1069,15 +1073,14 @@ fn generate_manufacturing(
         let ipc2581_path = manufacturing_dir.join("ipc2581.xml");
         let warnings =
             export_ipc2581_returning_warnings(&kicad_pcb_path, &ipc2581_path, embed_models)?;
-        // Named for the board and version released, not the layout file.
-        let xml = fs::read_to_string(&ipc2581_path)?;
-        let xml = pcb_ipc2581_tools::commands::provenance_edit::name_board(
-            &xml,
-            &info.board_name,
-            &info.version,
-        )
-        .context("Failed to name the board in the IPC-2581 file")?;
-        let xml = design_bom::embed(&xml, &info.design_bom)?;
+        let xml = {
+            let source = fs::read_to_string(&ipc2581_path)?;
+            let doc = Doc::parse(&source)?;
+            let mut edits = board_name_edits(&doc, &info.board_name, &info.version)?;
+            edits.extend(design_bom::edits(&doc, &info.design_bom)?);
+            doc.apply(edits)?
+        };
+        Ipc2581::parse(&xml).context("Invalid release IPC-2581")?;
         fs::write(&ipc2581_path, xml)?;
         if !warnings.is_empty() {
             spinner.suspend(|| {
