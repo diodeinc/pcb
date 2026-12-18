@@ -6,11 +6,20 @@ use pcb_ipc2581_tools::ipc2581::{
 };
 use pcb_sch::bom::UngroupedBomEntry;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 /// Attach the same design lines used by `pcb quote`. KiCad's AVL can contain
 /// layout selections even when the design intentionally leaves the MPN open.
-pub(super) fn edits(doc: &Doc, lines: &[UngroupedBomEntry]) -> Result<Vec<Edit>> {
-    let mut pending: HashMap<_, _> = lines.iter().map(|l| (l.path.as_str(), l)).collect();
+pub(super) fn edits(
+    doc: &Doc,
+    lines: Option<&[UngroupedBomEntry]>,
+    board: &Path,
+) -> Result<Vec<Edit>> {
+    let mut pending: HashMap<_, _> = lines
+        .unwrap_or_default()
+        .iter()
+        .map(|l| (l.path.as_str(), l))
+        .collect();
     let mut edits = Vec::new();
     let mut seen = HashSet::new();
     for item in doc.find_all("BomItem") {
@@ -23,6 +32,20 @@ pub(super) fn edits(doc: &Doc, lines: &[UngroupedBomEntry]) -> Result<Vec<Edit>>
             doc.attr(field, "textualCharacteristicValue")
         });
         let mut text = XmlWriter::new();
+        let mut field = |key: &str, value: &str| {
+            text.empty_element(
+                "Textual",
+                &[
+                    ("definitionSource", DESIGN_BOM_SOURCE),
+                    ("textualCharacteristicName", key),
+                    ("textualCharacteristicValue", value),
+                ],
+            );
+        };
+        // Native RefDes and Value fields describe placement, not approved sourcing.
+        if lines.is_none() {
+            field("LayoutOnly", "true");
+        }
         for node in doc
             .children(item)
             .into_iter()
@@ -30,15 +53,14 @@ pub(super) fn edits(doc: &Doc, lines: &[UngroupedBomEntry]) -> Result<Vec<Edit>>
         {
             let name = doc.attr(node, "name").context("Missing IPC designator")?;
             ensure!(seen.insert(name), "Duplicate IPC designator {name}");
-            // null explicitly excludes layout-only references, unlike DNP.
+            if lines.is_none() {
+                continue;
+            }
+            // null excludes non-BOM footprints on a schematic-backed board.
             let line = path.and_then(|p| pending.remove(p));
-            text.empty_element(
-                "Textual",
-                &[
-                    ("definitionSource", DESIGN_BOM_SOURCE),
-                    ("textualCharacteristicName", &format!("DesignEntry:{name}")),
-                    ("textualCharacteristicValue", &serde_json::to_string(&line)?),
-                ],
+            field(
+                &format!("DesignEntry:{name}"),
+                &serde_json::to_string(&line)?,
             );
             let Some(line) = line else { continue };
             // KiCad suffixes references that collide with the board step name.
@@ -49,7 +71,10 @@ pub(super) fn edits(doc: &Doc, lines: &[UngroupedBomEntry]) -> Result<Vec<Edit>>
                             && !suffix.is_empty()
                             && suffix.bytes().all(|b| b.is_ascii_digit())
                     }),
-                "IPC designator mismatch for {name}"
+                "Reference mismatch at {}: layout {name}, schematic {}. Run `pcb layout '{}'` and review the changes before releasing.",
+                line.path,
+                line.designator,
+                board.display().to_string().replace('\'', "'\\''")
             );
             let populate = if line.entry.dnp { "false" } else { "true" };
             ensure!(
@@ -89,7 +114,8 @@ fn preserves_alternates_and_distinguishes_dnp_from_exclusions() -> Result<()> {
       </Bom><Avl><AvlItem OEMDesignNumber="R_1"/></Avl></IPC-2581>"#;
     let lines = [serde_json::from_value(line.clone())?];
     let source = Doc::parse(xml)?;
-    let output = source.apply(edits(&source, &lines)?)?;
+    let board = Path::new("Test Board.zen");
+    let output = source.apply(edits(&source, Some(&lines), board)?)?;
     let doc = Doc::parse(&output)?;
     let entries: Vec<serde_json::Value> = doc
         .find_all("Textual")
@@ -99,8 +125,28 @@ fn preserves_alternates_and_distinguishes_dnp_from_exclusions() -> Result<()> {
         .collect::<serde_json::Result<_>>()?;
     assert_eq!(entries, [line, serde_json::Value::Null]);
     assert!(doc.find_all("AvlMpn").is_empty());
-    for invalid in [xml.replace("R1", "R2"), xml.replace("false", "true")] {
-        assert!(edits(&Doc::parse(&invalid)?, &lines).is_err());
-    }
+    let stale = xml.replace("R1", "R2");
+    let error = edits(&Doc::parse(&stale)?, Some(&lines), board)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("at R: layout R2_1, schematic R1"));
+    assert!(error.contains("pcb layout 'Test Board.zen'"));
+    let populated = xml.replace("false", "true");
+    assert!(edits(&Doc::parse(&populated)?, Some(&lines), board).is_err());
+    Ok(())
+}
+
+#[test]
+fn layout_only_is_not_an_explicitly_empty_bom() -> Result<()> {
+    let doc = Doc::parse(
+        r#"<Bom><BomItem category="ELECTRICAL"><RefDes name="R1" populate="true"/></BomItem></Bom>"#,
+    )?;
+    let board = Path::new("board.zen");
+    let layout = doc.apply(edits(&doc, None, board)?)?;
+    assert!(layout.contains("LayoutOnly"));
+    assert!(!layout.contains("DesignEntry"));
+    let excluded = doc.apply(edits(&doc, Some(&[]), board)?)?;
+    assert!(!excluded.contains("LayoutOnly"));
+    assert!(excluded.contains(r#"textualCharacteristicValue="null""#));
     Ok(())
 }
