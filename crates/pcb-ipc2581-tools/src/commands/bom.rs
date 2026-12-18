@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
-use crate::accessors::{CharacteristicsData, IpcAccessor};
-use serde::Serialize;
+use crate::accessors::{Alternative, CharacteristicsData, IpcAccessor};
+use serde::{Deserialize, Serialize};
 
 /// Export the populated IPC BOM using its selected AVL parts and supplier metadata.
 /// Missing selections remain exportable; unrelated items without MPNs stay separate.
@@ -95,6 +95,9 @@ pub struct BomLine {
     pub manufacturer: Option<String>,
     pub description: Option<String>,
     pub dnp: bool,
+    /// Authored constraints are independent of the selected AVL part.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub design_entry: Option<serde_json::Value>,
     /// All extracted characteristics, including the original engineering-unit
     /// strings used by the CLI's typed generic-component adapter.
     pub characteristics: CharacteristicsData,
@@ -118,6 +121,7 @@ pub fn extract_bom_lines(accessor: &IpcAccessor) -> Vec<BomLine> {
             let mut avl = accessor.lookup_avl(item.oem_design_number_ref);
             avl.alternatives.append(&mut characteristics.alternatives);
             characteristics.alternatives = avl.alternatives;
+            let mut designs = std::mem::take(&mut characteristics.design_entries);
             let description = item
                 .description
                 .map(|symbol| ipc.resolve(symbol).to_string())
@@ -126,6 +130,19 @@ pub fn extract_bom_lines(accessor: &IpcAccessor) -> Vec<BomLine> {
                 let designator = ipc.resolve(ref_des.name);
                 if designator.is_empty() {
                     continue;
+                }
+                let mut characteristics = characteristics.clone();
+                let design_entry = designs.remove(designator);
+                let approved = design_entry
+                    .as_ref()
+                    .and_then(|entry| entry.get("alternatives"))
+                    .and_then(|alts| Vec::<Alternative>::deserialize(alts).ok());
+                for alt in approved.unwrap_or_default() {
+                    let selected = avl.primary_mpn.as_ref() == Some(&alt.mpn)
+                        && avl.primary_manufacturer.as_ref() == Some(&alt.manufacturer);
+                    if !selected && !characteristics.alternatives.contains(&alt) {
+                        characteristics.alternatives.push(alt);
+                    }
                 }
                 lines.push(BomLine {
                     designator: designator.to_string(),
@@ -137,7 +154,8 @@ pub fn extract_bom_lines(accessor: &IpcAccessor) -> Vec<BomLine> {
                     manufacturer: avl.primary_manufacturer.clone(),
                     description: description.clone(),
                     dnp: ref_des.populate == Some(false),
-                    characteristics: characteristics.clone(),
+                    design_entry,
+                    characteristics,
                 });
             }
         }
@@ -160,6 +178,7 @@ pub fn extract_bom_lines(accessor: &IpcAccessor) -> Vec<BomLine> {
                 manufacturer: None,
                 description: None,
                 dnp: false,
+                design_entry: None,
                 characteristics: CharacteristicsData {
                     package: component
                         .package_ref
@@ -240,6 +259,17 @@ mod tests {
         assert_eq!(lines[1].path, "ipc::R2");
         assert_eq!(lines[1].mpn.as_deref(), Some("PRIMARY"));
         assert_eq!(lines[1].manufacturer.as_deref(), Some("Example Components"));
+        assert!(lines[0].design_entry.is_none());
+        assert_eq!(lines[0].characteristics.alternatives.len(), 2);
+        assert_eq!(lines[1].characteristics.alternatives.len(), 3);
+        assert_eq!(
+            lines[1].characteristics.alternatives[2].manufacturer,
+            "A & B"
+        );
+        assert_eq!(
+            emit_jlc_bom_csv(&accessor),
+            "Comment,Designator,Footprint,JLCPCB Part #\n1kohm,R2,0402,\n,TP1,TestPoint,\n"
+        );
         assert_eq!(lines[1].characteristics.alternatives[0].mpn, "ALTERNATIVE");
         assert_eq!(lines[1].characteristics.alternatives[1].mpn, "TEXTUAL");
         assert_eq!(lines[1].characteristics.package.as_deref(), Some("0402"));

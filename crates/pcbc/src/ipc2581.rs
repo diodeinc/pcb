@@ -1054,7 +1054,10 @@ fn extract_bom_from_ipc(accessor: &IpcAccessor) -> Bom {
     let mut entries = std::collections::HashMap::new();
     let mut designators = std::collections::HashMap::new();
     for line in extract_bom_lines(accessor) {
-        let generic_data = build_generic_component(&line.characteristics);
+        let generic_data = line
+            .design_entry
+            .and_then(|entry| serde_json::from_value::<GenericComponent>(entry).ok())
+            .or_else(|| build_generic_component(&line.characteristics));
         entries.insert(
             line.path.clone(),
             BomEntry {
@@ -1131,9 +1134,14 @@ mod tests {
             Some("resistor description")
         );
         assert!(matches!(
-            bom.entries["ipc::R2"].generic_data,
+            bom.entries["ipc::R10"].generic_data,
             Some(GenericComponent::Resistor(_))
         ));
+        let lines: serde_json::Value = serde_json::from_str(&bom.ungrouped_json()).unwrap();
+        assert_eq!(lines[0]["mpn"], "PRIMARY");
+        assert_eq!(lines[0]["component_type"], "Inductor");
+        assert_eq!(lines[0]["current"]["nominal"], "2");
+        assert_eq!(lines[1]["component_type"], "Resistor");
     }
 
     #[test]
