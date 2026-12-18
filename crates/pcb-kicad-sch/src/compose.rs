@@ -192,6 +192,13 @@ pub(crate) fn reconcile_document(
         })
         .transpose()?;
     let net_symbol_specs = net_symbols::specs(netlist)?;
+    // Pre-resolve each projected slot's target library definition and record
+    // existing symbols that will vacate their current cached definition so
+    // updating a shared part across multiple instances updates the base entry
+    // in place instead of minting redundant `_1` aliases.
+    let mut planned_projections = Vec::with_capacity(project_slots.len());
+    let mut vacating = BTreeSet::new();
+    let mut parsed_definitions = BTreeMap::new();
     for slot in &project_slots {
         let selected = selected_existing.get(slot);
         let page_index = if let Some(selected) = selected {
@@ -207,7 +214,7 @@ pub(crate) fn reconcile_document(
                 slot.component_path()
             )
         })?;
-        let definition = definitions
+        let authoritative = definitions
             .get(slot)
             .with_context(|| format!("symbol slot '{slot}' is absent from the netlist"))?
             .as_ref()
@@ -217,15 +224,50 @@ pub(crate) fn reconcile_document(
                     slot.component_path()
                 )
             })?;
+        let cached_definition = resolve_projected_definition(
+            &document.pages[page_index],
+            selected,
+            authoritative,
+            &mut parsed_definitions,
+        )?;
+        if let Some(candidates) = existing_slots.get(slot) {
+            for candidate in candidates {
+                let keeps_current = selected.is_some_and(|selected| {
+                    selected.page_index == candidate.page_index
+                        && selected.symbol.id == candidate.symbol.id
+                }) && document.pages[candidate.page_index]
+                    .library
+                    .definitions
+                    .get(candidate.symbol.library_key())
+                    == Some(&cached_definition);
+                if !keeps_current {
+                    vacating.insert((candidate.page_index, candidate.symbol.id.clone()));
+                }
+            }
+        }
+        planned_projections.push(PlannedProjection {
+            slot,
+            page_index,
+            instance,
+            selected,
+            authoritative,
+            cached_definition,
+        });
+    }
+    for projection in &planned_projections {
         project_component_slot(
             &mut document,
             netlist,
-            (instance, definition),
-            slot,
-            selected,
-            page_index,
+            projection,
             &net_symbol_specs,
+            &vacating,
         )?;
+        vacating.remove(&(projection.page_index, projection.slot.symbol_id()));
+        if let Some(candidates) = existing_slots.get(projection.slot) {
+            for candidate in candidates {
+                vacating.remove(&(candidate.page_index, candidate.symbol.id.clone()));
+            }
+        }
     }
     if complete {
         retain_expected_and_native_symbols(
@@ -448,15 +490,67 @@ fn repair_targets(
     })
 }
 
+struct PlannedProjection<'a> {
+    slot: &'a SymbolSlotKey,
+    page_index: usize,
+    instance: &'a Instance,
+    selected: Option<&'a ExistingSymbol>,
+    authoritative: &'a SymbolDefinition,
+    cached_definition: SymbolDefinition,
+}
+
+fn resolve_projected_definition(
+    page: &SchPage,
+    selected: Option<&ExistingSymbol>,
+    authoritative: &SymbolDefinition,
+    parsed_definitions: &mut BTreeMap<usize, symbol::ParsedSymbolDefinition>,
+) -> Result<SymbolDefinition> {
+    // A native save may give an instance its own presentation without changing
+    // the library identity. Keep that presentation unless the symbol is replaced,
+    // its electrical interface needs repair, or the alias merely duplicates an
+    // existing base definition. Missing base entries are normal.
+    if let Some(previous) = selected.map(|selected| &selected.symbol)
+        && previous.lib_name.is_some()
+        && authoritative.lib_id == previous.lib_id
+        && let Some(cached) = page.library.definitions.get(previous.library_key())
+        && !(page.library.definitions.contains_key(&authoritative.lib_id)
+            && cached == &authoritative.renamed(&cached.lib_id)?)
+    {
+        let cached_key = std::sync::Arc::as_ptr(&cached.sexpr) as usize;
+        if let std::collections::btree_map::Entry::Vacant(entry) =
+            parsed_definitions.entry(cached_key)
+        {
+            entry.insert(symbol::ParsedSymbolDefinition::parse(cached)?);
+        }
+        let auth_key = std::sync::Arc::as_ptr(&authoritative.sexpr) as usize;
+        if let std::collections::btree_map::Entry::Vacant(entry) =
+            parsed_definitions.entry(auth_key)
+        {
+            entry.insert(symbol::ParsedSymbolDefinition::parse(authoritative)?);
+        }
+        if parsed_definitions[&cached_key].same_pin_interface(&parsed_definitions[&auth_key]) {
+            return Ok(cached.clone());
+        }
+    }
+    Ok(authoritative.clone())
+}
+
 fn project_component_slot(
     document: &mut SchDocument,
     netlist: &Schematic,
-    (instance, definition): (&Instance, &SymbolDefinition),
-    slot: &SymbolSlotKey,
-    selected: Option<&ExistingSymbol>,
-    page_index: usize,
+    projection: &PlannedProjection<'_>,
     net_symbol_specs: &BTreeMap<String, net_symbols::NetSymbolSpec>,
+    vacating: &BTreeSet<(usize, String)>,
 ) -> Result<()> {
+    let PlannedProjection {
+        slot,
+        page_index,
+        instance,
+        selected,
+        authoritative,
+        cached_definition,
+    } = projection;
+    let page_index = *page_index;
     let symbol_id = slot.symbol_id();
     if document.pages.iter().any(|page| {
         page.items.iter().any(|item| {
@@ -474,32 +568,28 @@ fn project_component_slot(
     let at = previous.map(|symbol| symbol.at).unwrap_or_default();
     let rotation = match previous {
         Some(symbol) => symbol.rotation,
-        None => initial_component_rotation(netlist, slot, definition, net_symbol_specs)?,
+        None => initial_component_rotation(netlist, slot, authoritative, net_symbol_specs)?,
     };
     let mirror = previous.and_then(|symbol| symbol.mirror);
     // Derive fields and library identity from the authoritative definition, never a cache key.
     let mut symbol = build_component_symbol(
-        netlist, instance, slot, definition, at, rotation, mirror, previous,
+        netlist,
+        instance,
+        slot,
+        authoritative,
+        at,
+        rotation,
+        mirror,
+        previous,
     )?;
 
-    // A native save may give an instance its own presentation without changing
-    // the library identity. Keep that presentation unless the symbol is replaced
-    // or its electrical interface needs repair. Missing base entries are normal.
-    let mut definition = definition;
-    if let Some(previous) = previous
-        && previous.lib_name.is_some()
-        && definition.lib_id == previous.lib_id
-        && let Some(cached) = document.pages[page_index]
-            .library
-            .definitions
-            .get(previous.library_key())
-        && symbol::ParsedSymbolDefinition::parse(cached)?
-            .same_pin_interface(&symbol::ParsedSymbolDefinition::parse(definition)?)
-    {
-        definition = cached;
-    }
-    let definition = definition.clone();
-    cache_symbol_definition(&mut document.pages[page_index], &mut symbol, &definition)?;
+    cache_symbol_definition(
+        &mut document.pages[page_index],
+        page_index,
+        &mut symbol,
+        cached_definition,
+        vacating,
+    )?;
     if let Some(selected) = selected {
         let selected_page_id = document.pages[selected.page_index].id.clone();
         let mut replacement = Some(symbol);
@@ -3875,7 +3965,7 @@ fn insert_net_symbol(
         );
     }
     let page = &mut document.pages[page_index];
-    cache_symbol_definition(page, &mut symbol, definition)?;
+    cache_symbol_definition(page, page_index, &mut symbol, definition, &BTreeSet::new())?;
     page.items.push(SchItem::Symbol(symbol));
     Ok(())
 }
@@ -3883,8 +3973,10 @@ fn insert_net_symbol(
 /// Install a definition without changing another instance's cached geometry.
 fn cache_symbol_definition(
     page: &mut SchPage,
+    page_index: usize,
     symbol: &mut Symbol,
     definition: &SymbolDefinition,
+    vacating: &BTreeSet<(usize, String)>,
 ) -> Result<()> {
     let mut cached = definition.clone();
     for suffix in 1.. {
@@ -3893,7 +3985,9 @@ fn cache_symbol_definition(
                 if existing != &cached
                     && page.items.iter().any(|item| {
                         matches!(item, SchItem::Symbol(other)
-                    if other.id != symbol.id && other.library_key() == cached.lib_id)
+                            if other.id != symbol.id
+                                && other.library_key() == cached.lib_id
+                                && !vacating.contains(&(page_index, other.id.clone())))
                     }) =>
             {
                 cached = definition.renamed(&format!("{}_{}", definition.lib_id, suffix))?;
