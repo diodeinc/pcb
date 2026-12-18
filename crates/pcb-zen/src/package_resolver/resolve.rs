@@ -280,7 +280,9 @@ impl<'a> FrozenResolutionBuilder<'a> {
             if let DependencySpec::Detailed(d) = spec
                 && let Some(path) = &d.path
             {
-                resolved.insert(dep_url.clone(), canonicalize(&package_root.join(path)));
+                let root = package_root.join(path);
+                pcb_zen_core::build_inputs::file(&root);
+                resolved.insert(dep_url.clone(), canonicalize(&root));
                 continue;
             }
             if let Some(workspace_root) = self.workspace_dep_root(dep_url) {
@@ -348,6 +350,7 @@ impl<'a> FrozenResolutionBuilder<'a> {
         }
         let vendor_root =
             package_version_root(self.workspace.root.join("vendor"), module_path, version);
+        pcb_zen_core::build_inputs::file(&vendor_root);
         let root = if vendor_root.exists() {
             vendor_root
         } else {

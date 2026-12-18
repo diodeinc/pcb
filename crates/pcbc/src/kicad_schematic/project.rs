@@ -33,6 +33,7 @@ impl KicadProject {
                     .to_path_buf();
                 (directory, requested.to_path_buf())
             } else {
+                pcb_zen_core::build_inputs::directory(requested);
                 let files = pcb_layout::utils::require_kicad_files(requested)?;
                 (requested.to_path_buf(), files.kicad_pro)
             };
@@ -75,6 +76,7 @@ pub(crate) fn declared_root_schematics(project_file: &Path) -> Result<Vec<PathBu
 /// Read a project-relative file, keeping reads inside the project directory.
 pub fn read_project_file(directory: &Path, relative: &str) -> Result<Option<String>> {
     let path = project_schematic_path(directory, relative)?;
+    pcb_zen_core::build_inputs::file(&path);
     match fs::read_to_string(&path) {
         Ok(content) => Ok(Some(content)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),

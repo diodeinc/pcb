@@ -3,6 +3,129 @@
 use pcb_test_utils::assert_snapshot;
 use pcb_test_utils::sandbox::Sandbox;
 
+fn build_inputs(sandbox: &mut Sandbox, success: bool) -> serde_json::Value {
+    let output = sandbox
+        .env("PCB_BUILD_INPUTS", "inputs.json")
+        .run("pcbc", ["build", "--offline", "--netlist", "board.zen"])
+        .stdout_capture()
+        .stderr_capture()
+        .unchecked()
+        .run()
+        .unwrap();
+    assert_eq!(output.status.success(), success, "{output:?}");
+    let bytes = std::fs::read(sandbox.default_cwd().join("inputs.json")).unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[test]
+fn build_inputs_follow_ignored_modules_and_linked_schematics() {
+    let mut sandbox = Sandbox::new().with_workspace();
+    let root = sandbox.default_cwd().canonicalize().unwrap();
+    sandbox
+        .init_git()
+        .write(".gitignore", "ignored/\n")
+        .write(
+            "board.zen",
+            r#"
+Child = Module("ignored/child.zen")
+Child(name = "child")
+builtin.add_property("schematic_path", "sch")
+"#,
+        )
+        .write(
+            "ignored/child.zen",
+            "load(\"helper.zen\", \"data\")\nprint(data)",
+        )
+        .write(
+            "ignored/helper.zen",
+            "data = File(\"../alias/data.custom\")",
+        )
+        .write("assets/data.custom", "input")
+        .write("sch/board.kicad_pro", "{}")
+        .write("unrelated.zen", "")
+        .write("assets/unrelated.custom", "");
+    std::os::unix::fs::symlink("assets", root.join("alias")).unwrap();
+    let report = build_inputs(&mut sandbox, true);
+    let files: Vec<String> = serde_json::from_value(report["files"].clone()).unwrap();
+    assert!(files.windows(2).all(|w| w[0] < w[1]));
+    assert!(files.iter().all(|p| std::path::Path::new(p).is_absolute()));
+    for input in [
+        "pcb.toml",
+        "pcb.lock",
+        "board.zen",
+        "ignored/child.zen",
+        "ignored/helper.zen",
+        "assets/data.custom",
+        "alias/data.custom",
+        "sch/board.kicad_pro",
+        "sch/board.kicad_sch",
+    ] {
+        assert!(
+            files.contains(&root.join(input).display().to_string()),
+            "missing {input}: {report}"
+        );
+    }
+    assert!(!files.iter().any(|p| p.contains("unrelated")));
+    assert_eq!(report["directories"], serde_json::json!([root.join("sch")]));
+}
+
+#[test]
+fn build_inputs_include_package_and_vendored_manifests() {
+    let mut sandbox = Sandbox::new().with_workspace();
+    let root = sandbox.default_cwd().canonicalize().unwrap();
+    sandbox
+        .write("vendor/github.com/example/pkg/1.0.0/pcb.toml", "")
+        .write("vendor/github.com/example/pkg/1.0.0/lib.zen", "data = 42")
+        .write(
+            "board/pcb.toml",
+            "[dependencies]\n\"github.com/example/pkg\" = \"1.0.0\"\n",
+        )
+        .write(
+            "board/board.zen",
+            "load(\"github.com/example/pkg/lib.zen\", \"data\")\nprint(data)",
+        )
+        .cwd(root.join("board"));
+    let report = build_inputs(&mut sandbox, true);
+    for input in [
+        "pcb.toml",
+        "board/pcb.toml",
+        "vendor/github.com/example/pkg/1.0.0/pcb.toml",
+        "vendor/github.com/example/pkg/1.0.0/lib.zen",
+    ] {
+        assert!(
+            report["files"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!(root.join(input))),
+            "missing {input}: {report}"
+        );
+    }
+}
+
+#[test]
+fn build_inputs_keep_missing_files_but_clear_stale_reports_on_resolution_failure() {
+    let mut sandbox = Sandbox::new().with_workspace();
+    sandbox.write("board.zen", "value = File(\"missing.dat\")");
+    let report = build_inputs(&mut sandbox, false);
+    let missing = sandbox
+        .default_cwd()
+        .canonicalize()
+        .unwrap()
+        .join("missing.dat");
+    assert!(
+        report["files"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!(missing)),
+        "{report}"
+    );
+    sandbox.write("pcb.toml", "[");
+    assert_eq!(
+        build_inputs(&mut sandbox, false),
+        serde_json::json!({"files": [], "directories": []})
+    );
+}
+
 const SIMPLE_RESISTOR_ZEN: &str = r#"
 value = config(str, default = "10kOhm")
 

@@ -44,9 +44,12 @@ pub(crate) fn materialize_selected<'a>(
 }
 
 fn package_manifest(root: &Path, module_path: &str, version: &Version) -> PathBuf {
-    root.join(module_path)
+    let manifest = root
+        .join(module_path)
         .join(version.to_string())
-        .join("pcb.toml")
+        .join("pcb.toml");
+    pcb_zen_core::build_inputs::file(&manifest);
+    manifest
 }
 
 pub fn plan_vendor_selected(

@@ -10,6 +10,7 @@ use std::{
 
 use semver::Version;
 
+pub mod build_inputs;
 pub mod config;
 pub mod convert;
 pub mod diagnostics;
@@ -319,6 +320,7 @@ impl std::fmt::Debug for DefaultFileProvider {
 
 impl FileProvider for DefaultFileProvider {
     fn read_file(&self, path: &std::path::Path) -> Result<String, FileProviderError> {
+        build_inputs::file(path);
         std::fs::read_to_string(path).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => FileProviderError::NotFound(path.to_path_buf()),
             std::io::ErrorKind::PermissionDenied => {
@@ -329,14 +331,17 @@ impl FileProvider for DefaultFileProvider {
     }
 
     fn exists(&self, path: &std::path::Path) -> bool {
+        build_inputs::file(path);
         path.exists()
     }
 
     fn is_directory(&self, path: &std::path::Path) -> bool {
+        build_inputs::file(path);
         path.is_dir()
     }
 
     fn is_symlink(&self, path: &std::path::Path) -> bool {
+        build_inputs::file(path);
         path.is_symlink()
     }
 
@@ -344,6 +349,7 @@ impl FileProvider for DefaultFileProvider {
         &self,
         path: &std::path::Path,
     ) -> Result<Vec<std::path::PathBuf>, FileProviderError> {
+        build_inputs::directory(path);
         let entries = std::fs::read_dir(path).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => FileProviderError::NotFound(path.to_path_buf()),
             std::io::ErrorKind::PermissionDenied => {
@@ -404,6 +410,7 @@ impl FileProvider for DefaultFileProvider {
         }
 
         // Cache miss - compute the result
+        build_inputs::file(path);
         let result = path.canonicalize().or_else(|e| match e.kind() {
             std::io::ErrorKind::NotFound => {
                 // Normalize path components (handle . and ..)

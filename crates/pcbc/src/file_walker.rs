@@ -82,6 +82,9 @@ pub fn collect_zen_files(paths: &[impl AsRef<Path>]) -> Result<Vec<PathBuf>> {
     for result in builder.build() {
         let entry = result?;
         let path = entry.path();
+        if entry.file_type().is_some_and(|ty| ty.is_dir()) {
+            pcb_zen_core::build_inputs::directory(path);
+        }
         if path.is_file() && file_extensions::is_starlark_file(path.extension()) {
             zen_files.push(path.to_path_buf());
         }

@@ -4,6 +4,7 @@ use log::debug;
 use pcb_sch::Schematic;
 use pcb_ui::prelude::*;
 use pcb_zen::workspace::WorkspaceInfoExt;
+use pcb_zen_core::build_inputs;
 use pcb_zen_core::config::find_workspace_root;
 use pcb_zen_core::resolution::ResolutionResult;
 use pcb_zen_core::{
@@ -440,6 +441,17 @@ enum TargetOutput {
 }
 
 pub fn execute(args: BuildArgs) -> Result<()> {
+    let report = std::env::var_os("PCB_BUILD_INPUTS")
+        .map(|path| (PathBuf::from(path), build_inputs::start()));
+    if let Some((path, inputs)) = &report {
+        // Clear any previous result before resolution. An empty dependency set
+        // tells the watcher to retry on any change if we never reach evaluation.
+        std::fs::write(path, serde_json::to_vec(inputs)?)
+            .with_context(|| format!("Failed to initialize build inputs at {}", path.display()))?;
+        for target in &args.paths {
+            build_inputs::file(target);
+        }
+    }
     anyhow::ensure!(
         !(args.netlist && args.diagnostics.as_deref() == Some(Path::new("-"))),
         "--diagnostics - cannot be used with --netlist because both write JSON to stdout"
@@ -452,6 +464,10 @@ pub fn execute(args: BuildArgs) -> Result<()> {
     let config_inputs = parse_config_overrides(&args.config)?;
     let resolution = crate::resolve::resolve(build_input.resolve_path(), args.offline)?;
     let workspace_root = resolution.workspace_info.root.clone();
+    if report.is_some() {
+        build_inputs::file(&workspace_root.join("pcb.lock"));
+        build_inputs::file(&workspace_root.join("pcb.sum"));
+    }
     let zen_files = build_input.collect_zen_files(&resolution.workspace_info)?;
     let eval_state = BuildEvalState::new(resolution);
 
@@ -562,6 +578,13 @@ pub fn execute(args: BuildArgs) -> Result<()> {
     }
     if single_file {
         std::mem::forget(eval_state);
+    }
+
+    if let Some((path, inputs)) = &report
+        && !zen_files.is_empty()
+    {
+        std::fs::write(path, serde_json::to_vec(inputs)?)
+            .with_context(|| format!("Failed to write build inputs to {}", path.display()))?;
     }
 
     if let Some(output_path) = &args.diagnostics {

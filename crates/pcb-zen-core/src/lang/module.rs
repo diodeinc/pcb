@@ -1106,6 +1106,7 @@ pub(crate) fn find_moved_span(
     highlight_new_path: bool,
 ) -> Option<ResolvedSpan> {
     static RE: OnceLock<Regex> = OnceLock::new();
+    crate::build_inputs::file(source_path.as_ref());
     let content = fs::read_to_string(source_path).ok()?;
     let re = RE
         .get_or_init(|| Regex::new(r#"(?s)moved\s*\(\s*"([^"]+)"\s*,\s*"([^"]+)"\s*\)"#).unwrap());
