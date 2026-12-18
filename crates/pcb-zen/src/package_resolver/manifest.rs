@@ -39,7 +39,6 @@ impl ManifestLoader {
         }
         let vendor_toml = package_version_root(workspace.root.join("vendor"), module_path, version)
             .join("pcb.toml");
-        pcb_zen_core::build_inputs::file(&vendor_toml);
         let toml_path = if vendor_toml.exists() {
             vendor_toml
         } else if self.offline {
@@ -48,7 +47,6 @@ impl ManifestLoader {
         } else {
             crate::resolve::ensure_package_manifest_in_cache(module_path, version)?
         };
-        pcb_zen_core::build_inputs::file(&toml_path);
         let content = std::fs::read_to_string(&toml_path)
             .with_context(|| format!("Failed to read {}", toml_path.display()))?;
         let mut manifest = pcb_zen_core::config::PcbToml::parse(&content)

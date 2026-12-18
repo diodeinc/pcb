@@ -151,7 +151,6 @@ struct SourceCache {
 impl SourceCache {
     fn get_lines(&mut self, path: &str, line: usize) -> (Option<&str>, Option<&str>) {
         let (content, starts) = self.files.entry(path.to_string()).or_insert_with(|| {
-            crate::build_inputs::file(path.as_ref());
             let content = std::fs::read_to_string(path).unwrap_or_default();
             let mut starts = vec![0];
             for (i, b) in content.bytes().enumerate() {

@@ -196,7 +196,6 @@ impl WorkspaceInfo {
 }
 
 fn find_single_zen_file<F: FileProvider>(file_provider: &F, dir: &Path) -> Option<String> {
-    crate::build_inputs::directory(dir);
     let mut zens = file_provider
         .list_directory_entries(dir)
         .ok()?
@@ -287,14 +286,11 @@ fn discover_package_dirs<F: FileProvider>(
                 && let Ok(rel_path) = dir.strip_prefix(root)
             {
                 result.push((dir.clone(), rel_path.to_path_buf()));
-            } else if depth > 0 {
-                crate::build_inputs::manifest(&dir);
             }
 
             if depth == WORKSPACE_DISCOVERY_MAX_DEPTH {
                 continue;
             }
-            crate::build_inputs::subdirectory_parent(&dir);
             next_level.extend(
                 entries
                     .into_iter()

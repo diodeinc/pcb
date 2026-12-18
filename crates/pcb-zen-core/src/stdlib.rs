@@ -70,9 +70,7 @@ pub mod native {
     pub fn discover_source_from_exe(exe: &Path) -> Result<PathBuf> {
         for ancestor in exe.ancestors().take(MAX_SOURCE_SEARCH_ANCESTORS) {
             let candidate = ancestor.join("lib/std");
-            let manifest = candidate.join("pcb.toml");
-            crate::build_inputs::file(&manifest);
-            if manifest.is_file() {
+            if candidate.join("pcb.toml").is_file() {
                 return Ok(candidate);
             }
         }

@@ -2,15 +2,14 @@
 #[macro_use(eprintln)]
 extern crate anstream;
 
-use std::{collections::HashMap, sync::RwLock};
 use std::{
+    collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex, RwLock},
 };
 
 use semver::Version;
 
-pub mod build_inputs;
 pub mod config;
 pub mod convert;
 pub mod diagnostics;
@@ -289,23 +288,45 @@ pub enum SymbolKind {
     Component,
 }
 
+/// Files probed (including misses) and directories enumerated during evaluation.
+#[derive(Default, serde::Serialize)]
+pub struct EvalInputs {
+    pub files: BTreeSet<PathBuf>,
+    pub directories: BTreeSet<PathBuf>,
+}
+
 /// Default implementation of FileProvider that uses the actual file system with caching
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct DefaultFileProvider {
     canonicalize_cache: Arc<RwLock<HashMap<PathBuf, Result<PathBuf, FileProviderError>>>>,
+    inputs: Option<Arc<Mutex<EvalInputs>>>,
 }
 
 impl DefaultFileProvider {
     pub fn new() -> Self {
-        Self {
-            canonicalize_cache: Arc::new(RwLock::new(HashMap::new())),
+        Self::default()
+    }
+
+    pub fn track_inputs(&mut self) {
+        self.inputs = Some(Arc::default());
+    }
+
+    pub fn take_inputs(&self) -> Option<EvalInputs> {
+        self.inputs
+            .as_ref()
+            .map(|inputs| std::mem::take(&mut *inputs.lock().unwrap()))
+    }
+
+    fn probe(&self, path: &Path) {
+        if let Some(inputs) = &self.inputs {
+            inputs.lock().unwrap().files.insert(path.to_owned());
         }
     }
-}
 
-impl Default for DefaultFileProvider {
-    fn default() -> Self {
-        Self::new()
+    pub fn track_directory(&self, path: &Path) {
+        if let Some(inputs) = &self.inputs {
+            inputs.lock().unwrap().directories.insert(path.to_owned());
+        }
     }
 }
 
@@ -320,7 +341,7 @@ impl std::fmt::Debug for DefaultFileProvider {
 
 impl FileProvider for DefaultFileProvider {
     fn read_file(&self, path: &std::path::Path) -> Result<String, FileProviderError> {
-        build_inputs::file(path);
+        self.probe(path);
         std::fs::read_to_string(path).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => FileProviderError::NotFound(path.to_path_buf()),
             std::io::ErrorKind::PermissionDenied => {
@@ -331,17 +352,17 @@ impl FileProvider for DefaultFileProvider {
     }
 
     fn exists(&self, path: &std::path::Path) -> bool {
-        build_inputs::file(path);
+        self.probe(path);
         path.exists()
     }
 
     fn is_directory(&self, path: &std::path::Path) -> bool {
-        build_inputs::file(path);
+        self.probe(path);
         path.is_dir()
     }
 
     fn is_symlink(&self, path: &std::path::Path) -> bool {
-        build_inputs::file(path);
+        self.probe(path);
         path.is_symlink()
     }
 
@@ -349,7 +370,7 @@ impl FileProvider for DefaultFileProvider {
         &self,
         path: &std::path::Path,
     ) -> Result<Vec<std::path::PathBuf>, FileProviderError> {
-        build_inputs::directory(path);
+        self.track_directory(path);
         let entries = std::fs::read_dir(path).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => FileProviderError::NotFound(path.to_path_buf()),
             std::io::ErrorKind::PermissionDenied => {
@@ -372,6 +393,7 @@ impl FileProvider for DefaultFileProvider {
         &self,
         path: &std::path::Path,
     ) -> Result<Vec<DirEntry>, FileProviderError> {
+        self.track_directory(path);
         let entries = std::fs::read_dir(path).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => FileProviderError::NotFound(path.to_path_buf()),
             std::io::ErrorKind::PermissionDenied => {
@@ -410,7 +432,7 @@ impl FileProvider for DefaultFileProvider {
         }
 
         // Cache miss - compute the result
-        build_inputs::file(path);
+        self.probe(path);
         let result = path.canonicalize().or_else(|e| match e.kind() {
             std::io::ErrorKind::NotFound => {
                 // Normalize path components (handle . and ..)
