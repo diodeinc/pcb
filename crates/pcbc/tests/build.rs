@@ -3,6 +3,83 @@
 use pcb_test_utils::assert_snapshot;
 use pcb_test_utils::sandbox::Sandbox;
 
+#[test]
+fn build_inputs_follow_transitive_reads_and_missing_sheets() {
+    let mut sandbox = Sandbox::new().with_workspace();
+    let root = sandbox.default_cwd().canonicalize().unwrap();
+    std::os::unix::fs::symlink("assets", root.join("alias")).unwrap();
+    sandbox
+        .init_git()
+        .write(".gitignore", "ignored/\n")
+        .write(
+            "board.zen",
+            r#"
+Child = Module("ignored/child.zen")
+Child(name = "child")
+builtin.add_property("schematic_path", "sch")
+"#,
+        )
+        .write(
+            "ignored/child.zen",
+            "load(\"helper.zen\", \"data\")\nprint(data)",
+        )
+        .write("ignored/helper.zen", r#"data = File("../alias/data.log")"#)
+        .write("assets/data.log", "input")
+        .write("sch/board.kicad_pro", "{}")
+        .write("unrelated.zen", "")
+        .run(
+            "pcbc",
+            [
+                "build",
+                "--offline",
+                "--netlist",
+                "--dep-info",
+                "inputs.json",
+                "board.zen",
+            ],
+        )
+        .stdout_capture()
+        .run()
+        .unwrap();
+    let report: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("inputs.json")).unwrap()).unwrap();
+    let files: Vec<std::path::PathBuf> = serde_json::from_value(report["files"].clone()).unwrap();
+    for path in [
+        "board.zen",
+        "ignored/child.zen",
+        "ignored/helper.zen",
+        "assets/data.log",
+        "alias/data.log",
+        "sch/board.kicad_pro",
+        "sch/board.kicad_sch",
+    ] {
+        assert!(files.contains(&root.join(path)), "missing {path}: {report}");
+    }
+    assert!(!files.contains(&root.join("unrelated.zen")));
+    assert_eq!(report["directories"], serde_json::json!([root.join("sch")]));
+}
+
+#[test]
+fn build_inputs_never_overwrite_a_source_file() {
+    let mut sandbox = Sandbox::new().with_workspace();
+    let root = sandbox.default_cwd().to_owned();
+    std::os::unix::fs::symlink("board.zen", root.join("inputs")).unwrap();
+    let output = sandbox
+        .write("board.zen", "value = 1")
+        .run(
+            "pcbc",
+            ["build", "--offline", "--dep-info", "inputs", "board.zen"],
+        )
+        .unchecked()
+        .run()
+        .unwrap();
+    assert!(!output.status.success());
+    assert_eq!(
+        std::fs::read_to_string(root.join("board.zen")).unwrap(),
+        "value = 1"
+    );
+}
+
 const SIMPLE_RESISTOR_ZEN: &str = r#"
 value = config(str, default = "10kOhm")
 
@@ -305,6 +382,21 @@ fn test_warning_and_error_mixed() {
         .write("board.zen", WARNING_AND_ERROR_ZEN)
         .snapshot_run("pcbc", ["build", "board.zen"]);
     assert_snapshot!("warning_and_error_mixed", output);
+
+    // Even a failed evaluation must notice when a vendor copy supersedes the cache.
+    sandbox
+        .run("pcbc", ["build", "--dep-info", "deps.json", "board.zen"])
+        .stderr_capture()
+        .unchecked()
+        .run()
+        .unwrap();
+    let root = sandbox.default_cwd().canonicalize().unwrap();
+    let report: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("deps.json")).unwrap()).unwrap();
+    let files: Vec<std::path::PathBuf> = serde_json::from_value(report["files"].clone()).unwrap();
+    let vendor = root.join("vendor/github.com/mycompany/components/1.0.0");
+    assert!(files.contains(&vendor), "{files:?}");
+    assert!(files.contains(&vendor.join("pcb.toml")));
 }
 
 #[test]

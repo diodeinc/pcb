@@ -8,7 +8,7 @@ use pcb_sch::{AttributeValue, Schematic};
 use serde_json::Value;
 
 use pcb_kicad_sch::{SchDocument, load_project};
-use pcb_zen_core::normalize_path;
+use pcb_zen_core::{DefaultFileProvider, FileProvider, FileProviderError, normalize_path};
 
 /// A KiCad schematic project loaded from one project directory.
 #[derive(Debug, Clone)]
@@ -24,7 +24,10 @@ pub struct KicadProject {
 impl KicadProject {
     /// Load the `.kicad_pro` and the schematic hierarchy reachable from its root.
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
-        let requested = path.as_ref();
+        Self::load_with_provider(path.as_ref(), &DefaultFileProvider::new())
+    }
+
+    pub fn load_with_provider(requested: &Path, provider: &DefaultFileProvider) -> Result<Self> {
         let (directory, project_file) =
             if requested.extension().and_then(|ext| ext.to_str()) == Some("kicad_pro") {
                 let directory = requested
@@ -33,6 +36,7 @@ impl KicadProject {
                     .to_path_buf();
                 (directory, requested.to_path_buf())
             } else {
+                provider.track_directory(requested);
                 let files = pcb_layout::utils::require_kicad_files(requested)?;
                 (requested.to_path_buf(), files.kicad_pro)
             };
@@ -41,7 +45,7 @@ impl KicadProject {
             .and_then(|name| name.to_str())
             .context("KiCad project file name is not UTF-8")?;
         let loaded = load_project(file_name, |relative| {
-            read_project_file(&directory, relative)
+            read_with_provider(provider, &directory, relative)
         })?;
         let absolute = |path: &str| normalize_path(&directory.join(path));
         Ok(Self {
@@ -74,10 +78,18 @@ pub(crate) fn declared_root_schematics(project_file: &Path) -> Result<Vec<PathBu
 
 /// Read a project-relative file, keeping reads inside the project directory.
 pub fn read_project_file(directory: &Path, relative: &str) -> Result<Option<String>> {
+    read_with_provider(&DefaultFileProvider::new(), directory, relative)
+}
+
+fn read_with_provider(
+    provider: &dyn FileProvider,
+    directory: &Path,
+    relative: &str,
+) -> Result<Option<String>> {
     let path = project_schematic_path(directory, relative)?;
-    match fs::read_to_string(&path) {
+    match provider.read_file(&path) {
         Ok(content) => Ok(Some(content)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(FileProviderError::NotFound(_)) => Ok(None),
         Err(error) => Err(error).with_context(|| format!("failed to read {}", path.display())),
     }
 }
