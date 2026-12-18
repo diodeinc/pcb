@@ -154,6 +154,11 @@ pub enum GenericComponent {
     PinHeader(PinHeader),
     Rectifier(Rectifier),
     Resistor(Resistor),
+    Thermistor {
+        resistance: PhysicalValue,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        voltage: Option<PhysicalValue>,
+    },
     Tvs(Tvs),
     Zener(Zener),
 }
@@ -470,6 +475,12 @@ fn positive_integer_attr(instance: &crate::Instance, keys: &[&str]) -> Option<u3
 
 fn detect_generic_component(instance: &crate::Instance) -> Option<GenericComponent> {
     match instance.component_type()?.as_str() {
+        "thermistor" => {
+            return Some(GenericComponent::Thermistor {
+                resistance: instance.physical_attr(&["Resistance", "resistance"])?,
+                voltage: instance.physical_attr(&["Voltage", "voltage"]),
+            });
+        }
         "resistor" => {
             if let Some(resistance) = instance.physical_attr(&["Resistance", "resistance"]) {
                 let voltage = instance.physical_attr(&["Voltage", "voltage"]);
@@ -638,9 +649,12 @@ mod tests {
     }
 
     #[test]
-    fn dnp_preserves_an_authored_mpn_without_a_manufacturer() {
+    fn design_bom_preserves_thermistor_ratings_and_dnp_identity() {
         let instance = test_instance(HashMap::from([
             ("__bom_mpn".into(), AttributeValue::String("ALT-100".into())),
+            ("type".into(), AttributeValue::String("thermistor".into())),
+            ("resistance".into(), AttributeValue::String("10kohm".into())),
+            ("voltage".into(), AttributeValue::String("30V".into())),
             ("Value".into(), AttributeValue::String("Legacy".into())),
             ("dnp".into(), AttributeValue::Boolean(true)),
         ]));
@@ -649,12 +663,14 @@ mod tests {
             crate::InstanceRef::new(instance.type_ref.clone(), vec!["U".into()]),
             instance,
         );
-        let bom = schematic.bom();
-        let entry = &bom.entries["U"];
-        assert!(entry.dnp);
-        assert_eq!(entry.mpn.as_deref(), Some("ALT-100"));
-        assert_eq!(entry.value.as_deref(), Some("Legacy"));
-        assert!(entry.manufacturer.is_none());
+        let line = serde_json::to_value(&schematic.bom().ungrouped_entries()[0]).unwrap();
+        assert_eq!(line["component_type"], "Thermistor");
+        assert_eq!(line["resistance"]["nominal"], "10000");
+        assert_eq!(line["voltage"]["nominal"], "30");
+        assert_eq!(line["dnp"], true);
+        assert_eq!(line["mpn"], "ALT-100");
+        assert_eq!(line["value"], "Legacy");
+        assert!(line.get("manufacturer").is_none());
 
         let instance = schematic.instances.values_mut().next().unwrap();
         instance.add_attribute("value", AttributeValue::String("Canonical".into()));

@@ -248,38 +248,6 @@ mod tests {
     }
 
     #[test]
-    fn design_alternatives_stay_on_their_reference_without_changing_jlc() {
-        let source = include_str!("testdata/portable_bom.xml");
-        let before = ipc2581::Ipc2581::parse(source).unwrap();
-        let xml = source.replace("</Characteristics>", r#"
-            <Textual definitionSource="urn:diode:ipc2581:design-bom:v1" textualCharacteristicName="DesignEntry:R2"
-                textualCharacteristicValue='{"alternatives":[
-                    {"mpn":"PRIMARY","manufacturer":"Example Components"},
-                    {"mpn":"ALTERNATIVE","manufacturer":"Example Components"},
-                    {"mpn":"ALT","manufacturer":"A &amp; B"}]}'/>
-            </Characteristics>"#);
-        let after = ipc2581::Ipc2581::parse(&xml).unwrap();
-        let accessor = IpcAccessor::new(&after);
-        let lines = extract_bom_lines(&accessor);
-        assert_eq!(lines[0].characteristics.alternatives.len(), 2);
-        assert_eq!(lines[1].characteristics.alternatives.len(), 3);
-        assert_eq!(
-            lines[1].characteristics.alternatives[2].manufacturer,
-            "A & B"
-        );
-        assert!(
-            !lines[0]
-                .characteristics
-                .properties
-                .contains_key("DesignEntry:R2")
-        );
-        assert_eq!(
-            emit_jlc_bom_csv(&accessor),
-            emit_jlc_bom_csv(&IpcAccessor::new(&before))
-        );
-    }
-
-    #[test]
     fn portable_bom_resolves_avl_and_keeps_dnp_instances() {
         let ipc = ipc2581::Ipc2581::parse(include_str!("testdata/portable_bom.xml")).unwrap();
         let accessor = IpcAccessor::new(&ipc);
@@ -291,6 +259,17 @@ mod tests {
         assert_eq!(lines[1].path, "ipc::R2");
         assert_eq!(lines[1].mpn.as_deref(), Some("PRIMARY"));
         assert_eq!(lines[1].manufacturer.as_deref(), Some("Example Components"));
+        assert!(lines[0].design_entry.is_none());
+        assert_eq!(lines[0].characteristics.alternatives.len(), 2);
+        assert_eq!(lines[1].characteristics.alternatives.len(), 3);
+        assert_eq!(
+            lines[1].characteristics.alternatives[2].manufacturer,
+            "A & B"
+        );
+        assert_eq!(
+            emit_jlc_bom_csv(&accessor),
+            "Comment,Designator,Footprint,JLCPCB Part #\n1kohm,R2,0402,\n,TP1,TestPoint,\n"
+        );
         assert_eq!(lines[1].characteristics.alternatives[0].mpn, "ALTERNATIVE");
         assert_eq!(lines[1].characteristics.alternatives[1].mpn, "TEXTUAL");
         assert_eq!(lines[1].characteristics.package.as_deref(), Some("0402"));

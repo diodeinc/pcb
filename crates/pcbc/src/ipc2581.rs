@@ -1134,22 +1134,9 @@ mod tests {
             Some("resistor description")
         );
         assert!(matches!(
-            bom.entries["ipc::R2"].generic_data,
+            bom.entries["ipc::R10"].generic_data,
             Some(GenericComponent::Resistor(_))
         ));
-    }
-
-    #[test]
-    fn ipc_json_keeps_design_constraints_separate_from_avl_selection() {
-        let source = include_str!("../../pcb-ipc2581-tools/src/commands/testdata/portable_bom.xml");
-        let xml = source.replace("</Characteristics>", r#"
-            <Textual definitionSource="urn:diode:ipc2581:design-bom:v1" textualCharacteristicName="DesignEntry:R2"
-              textualCharacteristicValue='{"mpn":"DESIGN","component_type":"Inductor",
-                "inductance":{"nominal":"0.00001","min":"0.000009","max":"0.000011","unit":"Henries"},
-                "current":{"nominal":"2","min":"2","max":"2","unit":"Amperes"}}'/>
-            </Characteristics>"#);
-        let ipc = pcb_ipc2581_tools::ipc2581::Ipc2581::parse(&xml).unwrap();
-        let bom = extract_bom_from_ipc(&IpcAccessor::new(&ipc));
         let lines: serde_json::Value = serde_json::from_str(&bom.ungrouped_json()).unwrap();
         assert_eq!(lines[0]["mpn"], "PRIMARY");
         assert_eq!(lines[0]["component_type"], "Inductor");

@@ -671,19 +671,13 @@ fn test_publish_board_full() {
 
     let staging_dir = find_staging_dir(&sb, "TestBoard");
     let manufacturing = sb.default_cwd().join(&staging_dir).join("manufacturing");
-    let xml = std::fs::read_to_string(manufacturing.join("ipc2581.xml")).unwrap();
-    pcb_ipc2581_tools::ipc2581::Ipc2581::parse(&xml).unwrap();
-    let doc = pcb_ipc2581_tools::ipc2581::edit::Doc::parse(&xml).unwrap();
-    let entries = doc
-        .find_all("Textual")
+    use pcb_ipc2581_tools::{
+        accessors::IpcAccessor, commands::bom::extract_bom_lines, ipc2581::Ipc2581,
+    };
+    let ipc = Ipc2581::parse_file(manufacturing.join("ipc2581.xml")).unwrap();
+    let entries = extract_bom_lines(&IpcAccessor::new(&ipc))
         .into_iter()
-        .filter(|&node| {
-            doc.attr(node, "definitionSource") == Some("urn:diode:ipc2581:design-bom:v1")
-        })
-        .map(|node| {
-            serde_json::from_str::<Value>(doc.attr(node, "textualCharacteristicValue").unwrap())
-                .unwrap()
-        })
+        .filter_map(|line| line.design_entry)
         .collect::<Vec<_>>();
     let schematic: pcb_sch::Schematic = serde_json::from_reader(
         File::open(manufacturing.parent().unwrap().join("netlist.json")).unwrap(),

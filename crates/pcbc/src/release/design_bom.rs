@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, ensure};
+use pcb_ipc2581_tools::accessors::DESIGN_BOM_SOURCE;
 use pcb_ipc2581_tools::ipc2581::{XmlWriter, edit::Doc};
 use pcb_sch::bom::UngroupedBomEntry;
 use std::collections::{HashMap, HashSet};
@@ -33,10 +34,7 @@ pub(super) fn embed(xml: &str, lines: &[UngroupedBomEntry]) -> Result<String> {
             text.empty_element(
                 "Textual",
                 &[
-                    (
-                        "definitionSource",
-                        pcb_ipc2581_tools::accessors::DESIGN_BOM_SOURCE,
-                    ),
+                    ("definitionSource", DESIGN_BOM_SOURCE),
                     ("textualCharacteristicName", &format!("DesignEntry:{name}")),
                     ("textualCharacteristicValue", &serde_json::to_string(&line)?),
                 ],
@@ -44,10 +42,11 @@ pub(super) fn embed(xml: &str, lines: &[UngroupedBomEntry]) -> Result<String> {
             let Some(line) = line else { continue };
             ensure!(
                 name == line.designator
-                    || name
-                        .strip_prefix(&line.designator)
-                        .and_then(|s| s.strip_prefix('_'))
-                        .is_some_and(|s| s.parse::<usize>().is_ok()),
+                    || name.rsplit_once('_').is_some_and(|(base, suffix)| {
+                        base == line.designator
+                            && !suffix.is_empty()
+                            && suffix.bytes().all(|b| b.is_ascii_digit())
+                    }),
                 "IPC designator mismatch for {name}"
             );
             let populate = if line.entry.dnp { "false" } else { "true" };

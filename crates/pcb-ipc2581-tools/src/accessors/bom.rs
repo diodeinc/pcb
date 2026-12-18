@@ -53,19 +53,17 @@ impl<'a> IpcAccessor<'a> {
         let mut data = CharacteristicsData::default();
 
         for textual in &chars.textuals {
-            // Per-reference sourcing data is not a shared part property.
-            if textual.definition_source.map(|s| self.ipc.resolve(s)) == Some(DESIGN_BOM_SOURCE) {
-                if let Some(name) = textual
-                    .name
-                    .and_then(|s| self.ipc.resolve(s).strip_prefix("DesignEntry:"))
-                    && let Some(value) = textual.value
-                    && let Ok(Some(entry)) = serde_json::from_str(self.ipc.resolve(value))
-                {
-                    data.design_entries.insert(name.into(), entry);
-                }
-                continue;
-            }
             if let (Some(name), Some(val)) = (textual.name, textual.value) {
+                // Per-reference sourcing data is not a shared part property.
+                if textual.definition_source.map(|s| self.ipc.resolve(s)) == Some(DESIGN_BOM_SOURCE)
+                {
+                    if let Some(reference) = self.ipc.resolve(name).strip_prefix("DesignEntry:")
+                        && let Ok(Some(entry)) = serde_json::from_str(self.ipc.resolve(val))
+                    {
+                        data.design_entries.insert(reference.into(), entry);
+                    }
+                    continue;
+                }
                 let name_str = self.ipc.resolve(name).to_string();
                 let name_lower = name_str.to_lowercase();
                 let val_str = self.ipc.resolve(val).to_string();
