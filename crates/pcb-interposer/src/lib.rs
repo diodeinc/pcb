@@ -406,19 +406,18 @@ fn build(panel_xml: &Path, options: &Options) -> Result<Built> {
     let design = import_design(&ipc, Resolution::default()).context("import IPC-2581 panel")?;
     let (mut panel, contacts, boards, placement, lay, tooling, parts) = match mode {
         Mode::Panel => {
-            let raw = panel::extract(&design)?;
-            let height = raw.height;
-            let mut contacts = contacts::extract_contacts(&ipc, &design, height, footprints)?;
-            let mut boards = contacts::board_outlines(&ipc, &design, height)?;
             // A panel probed on its top face lies face down: everything
             // of it turns over, left to right.
             let face = contacts::probed_face(&ipc, &design, footprints)?;
             let face_down = face == ipc2581::types::Side::Top;
+            let raw = panel::extract_facing(&design, face_down)?;
+            let height = raw.height;
+            let mut contacts = contacts::extract_contacts(&ipc, &design, height, footprints)?;
+            let mut boards = contacts::board_outlines(&ipc, &design, height)?;
             let width = raw.width;
             let over = move |[x, y]: [f64; 2]| {
                 if face_down { [width - x, y] } else { [x, y] }
             };
-            let raw = if face_down { raw.mirrored() } else { raw };
             for contact in &mut contacts {
                 contact.xy = over(contact.xy);
             }
