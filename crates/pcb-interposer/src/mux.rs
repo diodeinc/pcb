@@ -18,10 +18,13 @@
 //! their buses. A panel that is no grid is cut into even runs.
 //!
 //! Each bus takes the cell nearest it. SWCLK and SWDIO land on the cell's
-//! S0 and S1, the supplies on its supply lands, and other digital and
-//! analog lines on the lanes left. A USB pair cannot be shared and is
-//! dropped, as is a line with no lane left. Reset lanes come from cells
-//! with no bus first, then from bus cells' spare lanes.
+//! S0 and S1, the supplies on its supply lands, and other digital lines
+//! on the lanes left. A USB pair cannot be shared and is dropped, as is a
+//! line with no lane left. An analog line is a voltage at its pad whether
+//! or not its board is held in reset, so a bus of two boards or more
+//! drops it too, where sharing would tie the boards' pads together; a bus
+//! of one board keeps it. Reset lanes come from cells with no bus first,
+//! then from bus cells' spare lanes.
 //!
 //! Nets are named `BUS{cell}.{path}` and `RST{group}`.
 //!
@@ -432,6 +435,9 @@ pub(crate) fn by_bus(contacts: &[PanelContact], lands: &[Land], valid: &[u32]) -
                 (_, "swclk") => nearest(&|l| l.label == "S0"),
                 (_, "swdio") => nearest(&|l| l.label == "S1"),
                 (Role::UsbDp | Role::UsbDm, _) => None,
+                // Reset disconnects nothing analog: shared, the boards'
+                // pads would be one node.
+                (Role::Analog, _) if bus.len() > 1 => None,
                 // S0 and S1 stay the SWD pair's.
                 (Role::Ls, _) => {
                     nearest(&|l| l.role == Role::Ls && !matches!(l.label, "S0" | "S1"))
@@ -655,6 +661,53 @@ mod tests {
         assert_eq!(bindings.len(), 6 * 4);
         let distinct: std::collections::BTreeSet<&Vec<u32>> = cells.iter().collect();
         assert_eq!(distinct.len(), 6);
+    }
+
+    #[test]
+    fn a_shared_bus_drops_an_analog_line() {
+        let with_analog = |boards: u32| {
+            let mut contacts = row(boards, 0, true);
+            contacts.extend((0..boards).map(|board| PanelContact {
+                board,
+                refdes: "TP7".into(),
+                path: String::new(),
+                role: Role::Analog,
+                ict: "analog".into(),
+                xy: [10.0 + 12.0 * f64::from(board), 36.0],
+            }));
+            contacts
+        };
+        let analog = |contacts: &[PanelContact], c: usize| contacts[c].role == Role::Analog;
+
+        // Six boards are six buses of one: each keeps its analog line,
+        // on a land of its own.
+        let contacts = with_analog(6);
+        let (_, _, bindings, dropped, _) = plan(&contacts).unwrap();
+        assert!(dropped.is_empty());
+        let lands: std::collections::BTreeSet<usize> = bindings
+            .iter()
+            .filter(|b| analog(&contacts, b.contact))
+            .map(|b| b.land.unwrap())
+            .collect();
+        assert_eq!(lands.len(), 6);
+
+        // Twelve boards share buses, and a shared bus drops the line
+        // rather than tie its boards' pads together.
+        let contacts = with_analog(12);
+        let (_, _, bindings, dropped, mux) = plan(&contacts).unwrap();
+        assert!(mux.buses.iter().any(|bus| bus.boards.len() > 1));
+        for bus in &mux.buses {
+            for &board in &bus.boards {
+                let c = (0..contacts.len())
+                    .find(|&c| contacts[c].board == board && analog(&contacts, c))
+                    .unwrap();
+                assert_eq!(dropped.contains(&c), bus.boards.len() > 1, "board {board}");
+            }
+        }
+        let mut nets = std::collections::BTreeSet::new();
+        for binding in bindings.iter().filter(|b| analog(&contacts, b.contact)) {
+            assert!(nets.insert(&binding.net), "{} is shared", binding.net);
+        }
     }
 
     #[test]
