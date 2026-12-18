@@ -584,9 +584,14 @@ fn top(source: &Source, names: &Names) -> String {
         "\nThe layout in `layout/` places every part here. To add parts, write them below\n\
          the marked line and run the generator again with the same arguments: it\n\
          syncs the layout and puts each new part on the board as a first guess. Move\n\
-         them in KiCad to where they belong, outside the upper shroud's area drawn on\n\
-         Dwgs.User, then run it again with --route. A part on the board stays where it\n\
-         is put, and routing replaces every track that is not locked.\n\"\"\"\n"
+         them in KiCad to where they belong, then run it again with --route. A part on\n\
+         the board stays where it is put, and routing replaces every track that is not\n\
+         locked.\n\n\
+         A fixture's upper shroud lies on the top face and has holes for the spring\n\
+         pins only. Where a front strip leaves board beside it, its area is drawn on\n\
+         Dwgs.User and new parts go outside that; otherwise it covers the whole board.\n\
+         A part that must sit under it is placed by hand, the shroud is cut to clear\n\
+         it, and routing then takes --allow-under-shroud.\n\"\"\"\n"
     );
 
     let _ = writeln!(

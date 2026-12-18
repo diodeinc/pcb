@@ -14,8 +14,13 @@
 //! [`UNDER_DUT_MM`] in either direction, or with a through hole, stays
 //! outside the DUT's shadow, and fails with advice when the board has no
 //! room there. On a board with a strip beside the DUT every part goes to
-//! the strip: the face under the DUT then stays flat for the fixture's
-//! upper shroud.
+//! the strip.
+//!
+//! A fixture's upper shroud lies on the top face and is solid but for the
+//! spring pins' holes, so no part goes under its footprint either. Where
+//! that covers the whole interposer (a panel that fits the bed's zone, a
+//! single board) there is no place to find: the part is somebody's to
+//! place, and the shroud theirs to cut to clear it.
 //!
 //! This is a first guess. Parts other than the spring pins are somebody's
 //! own, and so is where they go: a part with any pad on the board is one
@@ -48,6 +53,8 @@ import pcbnew
 
 board_path, report_path = sys.argv[1:3]
 BX0, BY0, BX1, BY1, DX0, DY0, DX1, DY1, UNDER, GAP, EDGE = [float(v) for v in sys.argv[3:14]]
+# The upper shroud's footprint, on a bed whose fixture has one.
+SHROUD = tuple(float(v) for v in sys.argv[14:18]) or None
 # The generator's own footprints, by name.
 OWN = ("806-22-001-30-0xx191", "Alignment_", "ToolingHole_", "Mate_Pad_", "Fiducial_")
 STEP = 0.5
@@ -186,6 +193,8 @@ for fp in sorted(loose, key=lambda fp: (-area(fp), fp.GetReference())):
                     continue
                 if big and overlaps(cand, (DX0, DY0, DX1, DY1), 0.0):
                     continue
+                if SHROUD and overlaps(cand, SHROUD, 0.0):
+                    continue
                 if any(overlaps(cand, rect, GAP) for rect, top, bottom in obstacles if top or (both and bottom)):
                     continue
                 spot = (d, x, y)
@@ -206,13 +215,14 @@ for fp in sorted(loose, key=lambda fp: (-area(fp), fp.GetReference())):
         anchors.setdefault(net, []).append((px, py))
     lines.append("%s at (%.1f, %.1f), turned %d°" % (fp.GetReference(), x, y, 90 * turn))
 
-# With board beside the DUT, a part on the top face under the DUT is
-# under the fixture's upper shroud, which has holes for spring pins only.
+# A part on the top face under the fixture's upper shroud, which has
+# holes for spring pins only, or, with board beside the DUT, under the DUT.
+covered = ([SHROUD] if SHROUD else []) + ([(DX0, DY0, DX1, DY1)] if UNDER == 0 else [])
 under = []
-if UNDER == 0:
-    for fp in board.GetFootprints():
-        if fp.GetLayer() == pcbnew.F_Cu and not generated(fp) and overlaps(rect_of(fp), (DX0, DY0, DX1, DY1), 0.0):
-            under.append(fp.GetReference())
+for fp in board.GetFootprints():
+    r = rect_of(fp)
+    if fp.GetLayer() == pcbnew.F_Cu and not generated(fp) and any(overlaps(r, c, 0.0) for c in covered):
+        under.append("%s (x %.1f to %.1f, y %.1f to %.1f mm)" % (fp.GetReference(), r[0], r[2], r[1], r[3]))
 
 if lines:
     pcbnew.SaveBoard(board_path, board)
@@ -247,15 +257,16 @@ with open(report_path, "w") as report:
 pub struct Placed {
     /// The parts it moved onto the board, one line each.
     pub placed: Vec<String>,
-    /// Parts on the top face under the DUT of a board with a strip beside
-    /// it, where the fixture's upper shroud lies: somebody's to move.
+    /// Parts on the top face under the fixture's upper shroud, or under
+    /// the DUT of a board with a strip beside it, each with its outline in
+    /// the board's frame: somebody's to move, or to cut the shroud for.
     pub under: Vec<String>,
 }
 
 /// Move the parts that sit wholly off the board at `board_path` onto it,
 /// as a first guess; a part with a pad on the board is one somebody
-/// placed, and stays. With `check`, look for parts under the DUT even
-/// when there is nothing to place.
+/// placed, and stays. With `check`, look for parts under the shroud or
+/// the DUT even when there is nothing to place.
 pub fn place(board_path: &Path, regions: Regions, check: bool) -> Result<Placed> {
     let text = std::fs::read_to_string(board_path)
         .with_context(|| format!("read {}", board_path.display()))?;
@@ -273,7 +284,8 @@ pub fn place(board_path: &Path, regions: Regions, check: bool) -> Result<Placed>
         .board
         .into_iter()
         .chain(regions.dut)
-        .chain([under, GAP_MM, EDGE_MM]);
+        .chain([under, GAP_MM, EDGE_MM])
+        .chain(regions.shroud.into_iter().flatten());
     pcb_kicad::PythonScriptBuilder::new(PLACE_SCRIPT)
         .arg(board_path.to_string_lossy())
         .arg(report.path().to_string_lossy())
@@ -285,6 +297,16 @@ pub fn place(board_path: &Path, regions: Regions, check: bool) -> Result<Placed>
         .lines()
         .filter_map(|line| line.strip_prefix("failed "))
         .collect();
+    if let (false, Some([x0, y0, x1, y1])) = (failed.is_empty(), regions.shroud) {
+        anyhow::bail!(
+            "no room on the interposer for {}: the fixture's upper shroud covers x {x0:.1} to \
+             {x1:.1}, y {y0:.1} to {y1:.1} mm and has holes for the spring pins only, so a new \
+             part goes outside it. On a panel larger than the bed's zone, make room with a wider \
+             --front-strip. Otherwise place the part by hand, cut the shroud to clear it, and \
+             route with --allow-under-shroud",
+            failed.join(", ")
+        );
+    }
     if !failed.is_empty() {
         anyhow::bail!(
             "no room on the interposer for {}: a part over {under} mm or with through holes has \
