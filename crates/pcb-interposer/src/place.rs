@@ -28,6 +28,11 @@
 //! Routing moves no footprint either; [`poses`] and [`moved`] hold it to
 //! that.
 //!
+//! A project keeps the outline its board was written with, or one somebody
+//! has drawn since. [`outline`] reads it, so that a run whose arguments
+//! describe another board (a wider front strip) places nothing where that
+//! board would be.
+//!
 //! [`unroute`] takes the routing off a board that is to be routed again:
 //! every track and via that is not locked, which leaves the generator's
 //! own straps and loops.
@@ -51,10 +56,13 @@ import sys
 
 import pcbnew
 
-board_path, report_path = sys.argv[1:3]
-BX0, BY0, BX1, BY1, DX0, DY0, DX1, DY1, UNDER, GAP, EDGE = [float(v) for v in sys.argv[3:14]]
+# MODE: "place"; "reroute", to place on a board whose unlocked tracks are
+# about to be routed again, so are in nothing's way; or "check", to place
+# nothing and only report what is under the shroud or the DUT.
+board_path, report_path, MODE = sys.argv[1:4]
+BX0, BY0, BX1, BY1, DX0, DY0, DX1, DY1, UNDER, GAP, EDGE = [float(v) for v in sys.argv[4:15]]
 # The upper shroud's footprint, on a bed whose fixture has one.
-SHROUD = tuple(float(v) for v in sys.argv[14:18]) or None
+SHROUD = tuple(float(v) for v in sys.argv[15:19]) or None
 # The generator's own footprints, by name.
 OWN = ("806-22-001-30-0xx191", "Alignment_", "ToolingHole_", "Mate_Pad_", "Fiducial_")
 STEP = 0.5
@@ -109,7 +117,7 @@ def generated(fp):
 
 
 placed = [fp for fp in board.GetFootprints() if inside(fp)]
-loose = [fp for fp in board.GetFootprints() if not inside(fp)]
+loose = [fp for fp in board.GetFootprints() if not inside(fp)] if MODE != "check" else []
 
 # What a part must keep off, by the face it is on: (rect, on top, on bottom).
 obstacles = []
@@ -118,6 +126,8 @@ for fp in placed:
     top = fp.GetLayer() == pcbnew.F_Cu
     obstacles.append((rect_of(fp), top or both, (not top) or both))
 for track in board.GetTracks():
+    if MODE == "reroute" and not track.IsLocked():
+        continue
     b = track.GetBoundingBox()
     rect = (mm(b.GetLeft()), mm(b.GetTop()), mm(b.GetRight()), mm(b.GetBottom()))
     via = track.GetClass() == "PCB_VIA"
@@ -263,16 +273,39 @@ pub struct Placed {
     pub under: Vec<String>,
 }
 
+/// What the tracks on the board are to a part looking for a place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tracks {
+    /// In its way, every one.
+    Kept,
+    /// About to be routed again ([`unroute`]): only the locked ones are.
+    Rerouted,
+}
+
 /// Move the parts that sit wholly off the board at `board_path` onto it,
 /// as a first guess; a part with a pad on the board is one somebody
-/// placed, and stays. With `check`, look for parts under the shroud or
-/// the DUT even when there is nothing to place.
-pub fn place(board_path: &Path, regions: Regions, check: bool) -> Result<Placed> {
+/// placed, and stays.
+pub fn place(board_path: &Path, regions: Regions, tracks: Tracks) -> Result<Placed> {
     let text = std::fs::read_to_string(board_path)
         .with_context(|| format!("read {}", board_path.display()))?;
-    if !check && !any_off_board(&text, regions.board) {
+    if !any_off_board(&text, regions.board) {
         return Ok(Placed::default());
     }
+    let mode = match tracks {
+        Tracks::Kept => "place",
+        Tracks::Rerouted => "reroute",
+    };
+    run(board_path, regions, mode)
+}
+
+/// The parts on the top face under the shroud or the DUT of the board at
+/// `board_path` ([`Placed::under`]). Places nothing and leaves the board
+/// as it is: what to look at before taking its routing off.
+pub fn under(board_path: &Path, regions: Regions) -> Result<Vec<String>> {
+    Ok(run(board_path, regions, "check")?.under)
+}
+
+fn run(board_path: &Path, regions: Regions, mode: &str) -> Result<Placed> {
     let report = tempfile::NamedTempFile::new().context("create placement report file")?;
     // With board beside the DUT, nothing goes under it.
     let under = if regions.board == regions.dut {
@@ -289,6 +322,7 @@ pub fn place(board_path: &Path, regions: Regions, check: bool) -> Result<Placed>
     pcb_kicad::PythonScriptBuilder::new(PLACE_SCRIPT)
         .arg(board_path.to_string_lossy())
         .arg(report.path().to_string_lossy())
+        .arg(mode)
         .args(numbers.map(|v| v.to_string()))
         .run()
         .context("place new parts")?;
@@ -301,9 +335,10 @@ pub fn place(board_path: &Path, regions: Regions, check: bool) -> Result<Placed>
         anyhow::bail!(
             "no room on the interposer for {}: the fixture's upper shroud covers x {x0:.1} to \
              {x1:.1}, y {y0:.1} to {y1:.1} mm and has holes for the spring pins only, so a new \
-             part goes outside it. On a panel larger than the bed's zone, make room with a wider \
-             --front-strip. Otherwise place the part by hand, cut the shroud to clear it, and \
-             route with --allow-under-shroud",
+             part goes outside it. A panel larger than the bed's zone takes a --front-strip for \
+             such parts, set when its project is first written: write a new project for one. \
+             Otherwise place the part by hand, cut the shroud to clear it, and route with \
+             --allow-under-shroud",
             failed.join(", ")
         );
     }
@@ -326,6 +361,35 @@ pub fn place(board_path: &Path, regions: Regions, check: bool) -> Result<Placed>
         placed: lines("placed "),
         under: lines("under "),
     })
+}
+
+/// The bounds `[x0, y0, x1, y1]` of what is drawn on the board `text`'s
+/// Edge.Cuts: where the board is, whatever outline this run's arguments
+/// would give it.
+pub fn outline(text: &str) -> Option<[f64; 4]> {
+    let mut bounds: Option<[f64; 4]> = None;
+    for graphic in text.split("\n\t(gr_").skip(1) {
+        let graphic = graphic.split("\n\t)").next().unwrap_or(graphic);
+        if !graphic.contains("(layer \"Edge.Cuts\")") {
+            continue;
+        }
+        for open in ["(start ", "(mid ", "(end ", "(xy "] {
+            for point in graphic.split(open).skip(1) {
+                let mut xy = point
+                    .split(')')
+                    .next()
+                    .unwrap_or_default()
+                    .split(' ')
+                    .filter_map(|v| v.parse::<f64>().ok());
+                let (Some(x), Some(y)) = (xy.next(), xy.next()) else {
+                    continue;
+                };
+                let [x0, y0, x1, y1] = bounds.unwrap_or([x, y, x, y]);
+                bounds = Some([x0.min(x), y0.min(y), x1.max(x), y1.max(y)]);
+            }
+        }
+    }
+    bounds
 }
 
 /// Where every footprint of the board `text` is: its `(at …)`, by its
@@ -404,6 +468,24 @@ mod tests {
         let rect = [-5.0, 0.0, 105.0, 74.0];
         assert!(!any_off_board(&board(-4.5), rect));
         assert!(any_off_board(&board(120.0), rect));
+    }
+
+    #[test]
+    fn reads_the_outline_the_board_has() {
+        let line = |layer: &str, start: &str, end: &str| {
+            format!(
+                "\n\t(gr_line\n\t\t(start {start})\n\t\t(end {end})\n\t\t(stroke\n\t\t\t(width 0.1)\n\t\t)\n\t\t(layer \"{layer}\")\n\t)"
+            )
+        };
+        let board = format!(
+            "(kicad_pcb{}{}{}\n\t(gr_arc\n\t\t(start 140 74)\n\t\t(mid 141.4 73.4)\n\t\t(end 142 72)\n\t\t(layer \"Edge.Cuts\")\n\t)\n)",
+            line("Edge.Cuts", "-68 -91.5", "142 -91.5"),
+            // The shroud's area, drawn for whoever places parts: not the board's edge.
+            line("Dwgs.User", "-200 -300", "500 600"),
+            line("Edge.Cuts", "-68 -91.5", "-68 74"),
+        );
+        assert_eq!(outline(&board), Some([-68.0, -91.5, 142.0, 74.0]));
+        assert_eq!(outline("(kicad_pcb)"), None);
     }
 
     #[test]

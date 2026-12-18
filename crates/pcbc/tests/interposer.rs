@@ -130,7 +130,9 @@ fn interposer_drops_stale_design_rules() {
 /// shroud, which is solid but for the spring pins' holes: it goes on a
 /// front strip, or nowhere when the shroud covers the whole board, and
 /// one somebody put under the shroud stops routing until they say the
-/// shroud is cut to clear it.
+/// shroud is cut to clear it. A project's board is the one its layout
+/// has: a strip asked for later is not on it, and a run that stops leaves
+/// the routing it found.
 #[test]
 fn interposer_keeps_added_parts_from_under_the_shroud() {
     const PART: &str = "\nResistor = Module(\"@stdlib/generics/Resistor.zen\")\n\
@@ -168,15 +170,36 @@ fn interposer_keeps_added_parts_from_under_the_shroud() {
     // place to find.
     let (ok, text) = run("covered", &[]);
     assert!(ok, "{text}");
+    assert!(!text.contains("keeps the outline"), "{text}");
     add_part("covered");
     let (ok, text) = run("covered", &[]);
     assert!(!ok, "{text}");
     assert!(text.contains("no room on the interposer for R1"), "{text}");
     assert!(text.contains("upper shroud covers"), "{text}");
 
-    // Somebody places it under the shroud all the same: routing stops.
+    // A strip asked for now is not on the board the project has: still
+    // no room, and no part put where the strip would be.
+    let strip = ["--front-strip", "12"];
+    let (ok, text) = run("covered", &strip);
+    assert!(!ok, "{text}");
+    assert!(
+        text.contains("keeps the outline it was written with"),
+        "{text}"
+    );
+    assert!(text.contains("no room on the interposer for R1"), "{text}");
+
+    // Somebody places it under the shroud all the same, and draws a
+    // track: routing stops, and the track is still there.
+    const TRACK: &str = "00000000-0000-4000-8000-00000000beef";
     let board_path = root.join("covered/layout/covered.kicad_pcb");
     let board = std::fs::read_to_string(&board_path).unwrap();
+    let last = board.trim_end().rfind("\n)").unwrap();
+    let board = format!(
+        "{}\n\t(segment\n\t\t(start -32 -60)\n\t\t(end -30 -60)\n\t\t(width 0.25)\n\t\t\
+         (layer \"F.Cu\")\n\t\t(net \"BUS6_TP4\")\n\t\t(uuid \"{TRACK}\")\n\t){}",
+        &board[..last],
+        &board[last..]
+    );
     let start = board.find("(property \"Reference\" \"R1\"").unwrap();
     let footprint = board[..start].rfind("\n\t(footprint ").unwrap();
     let at = footprint + board[footprint..].find("\n\t\t(at ").unwrap();
@@ -190,10 +213,15 @@ fn interposer_keeps_added_parts_from_under_the_shroud() {
         "{text}"
     );
     assert!(text.contains("--allow-under-shroud"), "{text}");
+    assert!(
+        std::fs::read_to_string(&board_path)
+            .unwrap()
+            .contains(TRACK),
+        "{text}"
+    );
 
     // A strip in front of the panel is clear of the shroud: the part goes
     // there. The sheet's front edge is at y = -79.5.
-    let strip = ["--front-strip", "12"];
     let (ok, text) = run("strip", &strip);
     assert!(ok, "{text}");
     add_part("strip");
