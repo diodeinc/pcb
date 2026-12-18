@@ -387,15 +387,15 @@ fn registration(fill: Fill) -> Result<Stamp> {
 /// Five lines at each width, spaced by their width. The global PDK's
 /// 2 oz outer copper limits exceed the standard PDK's 5 mil minimum.
 fn line_space(fill: Fill, legend: &Legend) -> Result<Stamp> {
-    let widths: &[f64] = match legend.copper_oz {
-        Some(2.0) if legend.copper_layers == 2 => &[0.25, 0.20, 0.16],
-        Some(2.0) => &[0.25, 0.20, 0.15],
-        _ => &[0.25, 0.20, 0.15, 0.13],
+    let fine: &[f64] = match (legend.copper_oz, legend.copper_layers) {
+        (Some(2.0), 2) => &[0.16],
+        (Some(2.0), _) => &[0.15],
+        _ => &[0.15, 0.13],
     };
     let h = COUPON_MM;
     let mut rings = Vec::new();
     let mut u = 0.5;
-    for &width in widths {
+    for &width in [0.25, 0.20].iter().chain(fine) {
         for line in 0..5 {
             let u = u + line as f64 * 2.0 * width;
             rings.push(rect_ring((u, 0.35, u + width, h - 0.35)));
