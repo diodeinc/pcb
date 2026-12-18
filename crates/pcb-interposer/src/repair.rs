@@ -11,6 +11,10 @@
 //! via alone: stitching replaces it) and rings each pad it came too close
 //! to with a no-via guard, so the next routing pass has to route around
 //! it; [`crate::guard::remove`] takes those guards out with the rest.
+//!
+//! What is locked is not the router's: a locked track of a ripped-up net
+//! stays, for the next pass to route to, and a locked via that breaks a
+//! clearance is counted but left where somebody put it.
 
 use std::path::Path;
 
@@ -94,7 +98,9 @@ for via in vias:
     if bad:
         bad_vias.append(via)
 
-if mode == "rip" and bad_vias:
+# A locked via is somebody's own: counted, never ripped up.
+ripped = [via for via in bad_vias if not via.IsLocked()]
+if mode == "rip" and ripped:
     for x, y, pad_radius in bad_pads:
         center, radius = pcbnew.VECTOR2I(x, y), pad_radius + EXPOSED + via_radius + MARGIN
         for layer in (pcbnew.F_Cu, pcbnew.B_Cu):
@@ -114,15 +120,22 @@ if mode == "rip" and bad_vias:
                 outline.Append(center.x + round(radius * math.cos(angle)), center.y + round(radius * math.sin(angle)))
             board.Add(zone)
     # Removal last: pcbnew's wrappers go stale once items leave the board.
-    nets = {via.GetNetCode() for via in bad_vias if via.GetNetCode() != gnd}
-    doomed = [item for item in board.GetTracks() if item.GetNetCode() in nets or item in bad_vias]
+    # A locked track of such a net stays: the next pass routes to it.
+    nets = {via.GetNetCode() for via in ripped if via.GetNetCode() != gnd}
+    doomed = [
+        item
+        for item in board.GetTracks()
+        if not item.IsLocked() and (item.GetNetCode() in nets or item in ripped)
+    ]
     for item in doomed:
         board.Remove(item)
     if not pcbnew.SaveBoard(board_path, board):
         sys.exit("Failed to save ripped-up board")
 
+# What a rip-up reports is what it took up, so that the caller stops
+# asking once only locked vias are left.
 with open(report_path, "w") as out:
-    out.write(f"{len(bad_vias)}\n")
+    out.write(f"{len(ripped if mode == 'rip' else bad_vias)}\n")
 "#;
 
 /// How many vias of the board break the bed's high-voltage clearance at
@@ -131,8 +144,9 @@ pub fn violations(board_path: &Path, bed: Bed) -> Result<usize> {
     run(board_path, bed, "check").context("check via clearances")
 }
 
-/// Rip up the nets of every via [`violations`] counts and guard the pads
-/// they came too close to; returns the count.
+/// Rip up the nets of every via [`violations`] counts that is not locked,
+/// but for their locked tracks, and guard the pads the vias came too
+/// close to; returns how many vias it took up.
 pub fn rip_up(board_path: &Path, bed: Bed) -> Result<usize> {
     run(board_path, bed, "rip").context("rip up vias breaking clearance")
 }
