@@ -24,6 +24,8 @@ use zip::{ZipWriter, write::FileOptions};
 
 use pcb_zen::git;
 
+mod design_bom;
+
 #[derive(ValueEnum, Debug, Clone, PartialEq)]
 #[value(rename_all = "lowercase")]
 pub enum ArtifactType {
@@ -51,6 +53,7 @@ struct ReleaseInfo {
     git_hash: String,
     staging_dir: PathBuf,
     layout: Option<ReleaseLayout>,
+    design_bom: design_bom::DesignBom,
     output_dir: PathBuf,
     output_name: String,
     suppress: Vec<String>,
@@ -412,6 +415,7 @@ fn preflight_board_release(
             git_hash,
             staging_dir,
             layout: None,
+            design_bom: Default::default(),
             output_dir,
             output_name,
             suppress: options.suppress.clone(),
@@ -715,6 +719,9 @@ fn run_release_preflight(
             if release_blocked(diagnostics) {
                 return Ok(());
             }
+        }
+        if !options.exclude.contains(&ArtifactType::Ipc2581) {
+            info.design_bom = design_bom::from_schematic(&schematic)?;
         }
     }
     if options.check_bom_offers {
@@ -1070,6 +1077,7 @@ fn generate_manufacturing(
             &info.version,
         )
         .context("Failed to name the board in the IPC-2581 file")?;
+        let xml = design_bom::embed(&xml, &info.design_bom)?;
         fs::write(&ipc2581_path, xml)?;
         if !warnings.is_empty() {
             spinner.suspend(|| {

@@ -671,7 +671,22 @@ fn test_publish_board_full() {
 
     let staging_dir = find_staging_dir(&sb, "TestBoard");
     let manufacturing = sb.default_cwd().join(&staging_dir).join("manufacturing");
-    pcb_ipc2581_tools::ipc2581::Ipc2581::parse_file(manufacturing.join("ipc2581.xml")).unwrap();
+    let xml = std::fs::read_to_string(manufacturing.join("ipc2581.xml")).unwrap();
+    pcb_ipc2581_tools::ipc2581::Ipc2581::parse(&xml).unwrap();
+    let doc = pcb_ipc2581_tools::ipc2581::edit::Doc::parse(&xml).unwrap();
+    let entries = doc
+        .find_all("Textual")
+        .into_iter()
+        .filter(|&node| {
+            doc.attr(node, "definitionSource") == Some("urn:diode:ipc2581:design-bom:v1")
+        })
+        .map(|node| {
+            serde_json::from_str::<Value>(doc.attr(node, "textualCharacteristicValue").unwrap())
+                .unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(entries.len(), 5);
+    assert!(entries.iter().all(|entry| entry["fields"].is_object()));
     assert_snapshot!("publish_full", sb.snapshot_dir(&staging_dir));
 
     let archive = zip::ZipArchive::new(
