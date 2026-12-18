@@ -52,6 +52,7 @@ fn sample() -> Document {
                 uuid: uuids.next_uuid(),
             },
         ],
+        sheet_path: None,
         attrs: FootprintAttrs {
             mount: Some(Mount::Smd),
             exclude_from_pos_files: true,
@@ -78,6 +79,7 @@ fn sample() -> Document {
         uuid: uuids.next_uuid(),
         at: At::xy(3.0, 3.0),
         properties: Vec::new(),
+        sheet_path: None,
         attrs: FootprintAttrs {
             mount: None,
             exclude_from_pos_files: true,
@@ -105,6 +107,7 @@ fn sample() -> Document {
         layer: "F.Cu".into(),
         net: sig,
         uuid: uuids.next_uuid(),
+        locked: false,
     });
     doc.vias.push(Via {
         at: Point::new(14.25, 24.75),
@@ -220,9 +223,11 @@ fn number_formatting_matches_kicad() {
             layer: "F.Cu".into(),
             net: 0,
             uuid: uuids.next_uuid(),
+            locked: width == 1.0,
         });
     }
     let text = kicad::write(&doc);
+    assert_eq!(text.matches("(locked yes)").count(), 1);
     assert!(text.contains("(width 0.123457)"));
     assert!(text.contains("(width 1)"));
     assert!(text.contains("(width 0.25)"));

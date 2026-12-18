@@ -1,0 +1,254 @@
+#![cfg(not(target_os = "windows"))]
+
+use pcb_test_utils::sandbox::Sandbox;
+
+const PANEL: &str = include_str!("../../pcb-interposer/tests/assets/module-panel.xml");
+
+const ARGS: [&str; 12] = [
+    "ipc2581",
+    "interposer",
+    "panel.xml",
+    "--project",
+    "fixture",
+    "--bed",
+    "switchyard-rev1",
+    "--interposer-id",
+    "433",
+    "--mux-swd",
+    "--layers",
+    "4-signal",
+];
+
+/// A generated project is an ordinary Zener board: it builds, its layout
+/// is the generated board with the library's footprints where the
+/// generator put its own, and running the generator again changes nothing.
+#[test]
+fn interposer_project_builds_and_stays_in_sync() {
+    let mut sandbox = Sandbox::new();
+    sandbox.write("panel.xml", PANEL);
+    let root = sandbox.default_cwd().to_path_buf();
+    let read = |path: &str| std::fs::read_to_string(root.join(path)).unwrap();
+
+    let output = sandbox
+        .run("pcbc", ARGS)
+        .stderr_to_stdout()
+        .stdout_capture()
+        .unchecked()
+        .run()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("21 boards share 7 cells"), "{text}");
+
+    // The sync took every generated footprint for its component and put
+    // the library's in its place: none added beside the board.
+    let log = read("fixture/layout/layout.log");
+    let count = |op: &str| log.lines().filter(|line| line.starts_with(op)).count();
+    assert_eq!(count("FP_REPLACE"), 21 * 6 + 128 + 9 + 3, "{log}");
+    assert_eq!(count("FP_ADD"), 0, "{log}");
+    assert_eq!(count("FP_REMOVE"), 0, "{log}");
+    let board = read("fixture/layout/fixture.kicad_pcb");
+    assert_eq!(
+        board.matches("\n\t(footprint ").count(),
+        21 * 6 + 128 + 9 + 3
+    );
+    assert!(!board.contains("(footprint \"Interposer:"));
+
+    let build = sandbox
+        .run("pcbc", ["build", "fixture/fixture.zen"])
+        .stderr_to_stdout()
+        .stdout_capture()
+        .unchecked()
+        .run()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stdout)
+    );
+
+    // Again: the source is kept, and the layout already matches it.
+    let source = read("fixture/fixture.zen");
+    let output = sandbox
+        .run("pcbc", ARGS)
+        .stderr_to_stdout()
+        .stdout_capture()
+        .unchecked()
+        .run()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("Keeping"), "{text}");
+    assert_eq!(read("fixture/fixture.zen"), source);
+    assert_eq!(read("fixture/layout/fixture.kicad_pcb"), board);
+}
+
+/// Design rules an earlier run wrote do not outlive a run that needs
+/// none: KiCad would hold the new board to them.
+#[test]
+fn interposer_drops_stale_design_rules() {
+    let mut sandbox = Sandbox::new();
+    sandbox.write("panel.xml", PANEL);
+    let root = sandbox.default_cwd().to_path_buf();
+    let mut run = |layers: &str| {
+        let output = sandbox
+            .run(
+                "pcbc",
+                [
+                    "ipc2581",
+                    "interposer",
+                    "panel.xml",
+                    "-o",
+                    "out.kicad_pcb",
+                    "--bed",
+                    "switchyard-rev1",
+                    "--interposer-id",
+                    "433",
+                    "--mux-swd",
+                    "--layers",
+                    layers,
+                ],
+            )
+            .stderr_to_stdout()
+            .stdout_capture()
+            .unchecked()
+            .run()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    };
+    run("4-signal");
+    assert!(root.join("out.kicad_dru").exists());
+    run("4");
+    assert!(!root.join("out.kicad_dru").exists());
+}
+
+/// A part added to the project keeps out from under the fixture's upper
+/// shroud, which is solid but for the spring pins' holes: it goes on a
+/// front strip, or nowhere when the shroud covers the whole board, and
+/// one somebody put under the shroud stops routing until they say the
+/// shroud is cut to clear it. A project's board is the one its layout
+/// has: a strip asked for later is not on it, and a run that stops leaves
+/// the routing it found.
+#[test]
+fn interposer_keeps_added_parts_from_under_the_shroud() {
+    const PART: &str = "\nResistor = Module(\"@stdlib/generics/Resistor.zen\")\n\
+        Resistor(name=\"R1\", value=\"0ohm\", package=\"0402\", P1=BUS6_TP4, P2=BUS6_TP5)\n";
+    const MARKER: &str = "# Parts added by hand go below this line.\n";
+
+    let mut sandbox = Sandbox::new();
+    sandbox.write("panel.xml", PANEL);
+    let root = sandbox.default_cwd().to_path_buf();
+    let mut run = |project: &str, extra: &[&str]| {
+        let args = ARGS
+            .iter()
+            .map(|arg| if *arg == "fixture" { project } else { arg })
+            .chain(extra.iter().copied());
+        let output = sandbox
+            .run("pcbc", args)
+            .stderr_to_stdout()
+            .stdout_capture()
+            .unchecked()
+            .run()
+            .unwrap();
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).to_string(),
+        )
+    };
+    let add_part = |project: &str| {
+        let path = root.join(project).join(format!("{project}.zen"));
+        let source = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(source.matches(MARKER).count(), 1);
+        std::fs::write(&path, source.replace(MARKER, &format!("{MARKER}{PART}"))).unwrap();
+    };
+
+    // No strip: the shroud covers the whole interposer, so there is no
+    // place to find.
+    let (ok, text) = run("covered", &[]);
+    assert!(ok, "{text}");
+    assert!(!text.contains("keeps the outline"), "{text}");
+    add_part("covered");
+    let (ok, text) = run("covered", &[]);
+    assert!(!ok, "{text}");
+    assert!(text.contains("no room on the interposer for R1"), "{text}");
+    assert!(text.contains("upper shroud covers"), "{text}");
+
+    // A strip asked for now is not on the board the project has: still
+    // no room, and no part put where the strip would be.
+    let strip = ["--front-strip", "12"];
+    let (ok, text) = run("covered", &strip);
+    assert!(!ok, "{text}");
+    assert!(
+        text.contains("keeps the outline it was written with"),
+        "{text}"
+    );
+    assert!(text.contains("no room on the interposer for R1"), "{text}");
+
+    let board_path = root.join("covered/layout/covered.kicad_pcb");
+    let move_part = |at: &str| {
+        let board = std::fs::read_to_string(&board_path).unwrap();
+        let start = board.find("(property \"Reference\" \"R1\"").unwrap();
+        let footprint = board[..start].rfind("\n\t(footprint ").unwrap();
+        let from = footprint + board[footprint..].find("\n\t\t(at ").unwrap();
+        let to = from + board[from..].find(')').unwrap();
+        let moved = format!("{}\n\t\t(at {at}{}", &board[..from], &board[to..]);
+        std::fs::write(&board_path, moved).unwrap();
+    };
+
+    // Still beside the board, where the shroud overhangs its edge, the
+    // part is under nothing: routing fails for want of room, as before.
+    move_part("0 74.9");
+    let (ok, text) = run("covered", &["--route"]);
+    assert!(!ok, "{text}");
+    assert!(text.contains("no room on the interposer for R1"), "{text}");
+    assert!(!text.contains("on the top face under"), "{text}");
+
+    // Somebody places it under the shroud all the same, and draws a
+    // track: routing stops, and the track is still there.
+    const TRACK: &str = "00000000-0000-4000-8000-00000000beef";
+    move_part("-32 -70");
+    let board = std::fs::read_to_string(&board_path).unwrap();
+    let last = board.trim_end().rfind("\n)").unwrap();
+    let board = format!(
+        "{}\n\t(segment\n\t\t(start -32 -60)\n\t\t(end -30 -60)\n\t\t(width 0.25)\n\t\t\
+         (layer \"F.Cu\")\n\t\t(net \"BUS6_TP4\")\n\t\t(uuid \"{TRACK}\")\n\t){}",
+        &board[..last],
+        &board[last..]
+    );
+    std::fs::write(&board_path, board).unwrap();
+    let (ok, text) = run("covered", &["--route"]);
+    assert!(!ok, "{text}");
+    assert!(
+        text.contains("R1 (x -33.0 to -31.0, y -70.5 to -69.5 mm)"),
+        "{text}"
+    );
+    assert!(text.contains("--allow-under-shroud"), "{text}");
+    assert!(
+        std::fs::read_to_string(&board_path)
+            .unwrap()
+            .contains(TRACK),
+        "{text}"
+    );
+
+    // A strip in front of the panel is clear of the shroud: the part goes
+    // there. The sheet's front edge is at y = -79.5.
+    let (ok, text) = run("strip", &strip);
+    assert!(ok, "{text}");
+    add_part("strip");
+    let (ok, text) = run("strip", &strip);
+    assert!(ok, "{text}");
+    let placed = text
+        .lines()
+        .find_map(|line| line.strip_prefix("✓ Placed R1 at ("))
+        .unwrap_or_else(|| panic!("{text}"));
+    let y: f64 = placed
+        .split([',', ')'])
+        .nth(1)
+        .and_then(|y| y.trim().parse().ok())
+        .unwrap_or_else(|| panic!("{placed}"));
+    assert!((-91.5..-79.5).contains(&y), "{placed}");
+}

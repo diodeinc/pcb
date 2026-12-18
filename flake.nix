@@ -67,6 +67,7 @@
               ./crates/pcbc/src/templates
               ./crates/pcb-component-gen/templates
               ./crates/ipc2581/IPC-2581C.xsd
+              ./crates/pcb-interposer/beds
               ./crates/pcb-interposer/footprints
               ./crates/odbpp/src/to_artwork/standard_font
               ./crates/pcb-ipc2581-tools/fonts

@@ -8,6 +8,33 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+### Added
+
+- `pcb ipc2581 fab-drawing` notes hole and slot sizes the design holds to a tolerance of their own.
+- `pcb ipc interposer --bed switchyard-rev1` targets the Switchyard rev-1 bench: cells sized to each board's contacts, 60 V clearances, stack-dowel and clamp-screw keep-outs, and the bench interposer zone.
+- `pcb ipc interposer --interposer-id` (or `--order`) straps the Switchyard interposer ID; `--primary-cell` keeps a board's supplies and SWD on one cell.
+- `pcb ipc interposer --single-board` builds the interposer for one singulated board, laid face down when its test points are on top.
+- `pcb ipc interposer --layers 4-signal` leaves In2 for routing; `--layers 4` holds the Switchyard 60 V clearance on every net.
+- `pcb ipc interposer --probe-non-ict-footprints` probes `ict` test points on other footprints; each is warned about either way.
+- `pcb ipc interposer --ipc` states the Switchyard stack-dowel hole and slot tolerance.
+- TestPoint `ict="analog"` marks an analog-only contact.
+- `pcb ipc interposer --upper-shroud`, `--lower-relief` and `--fixture-bom` write the Switchyard bench fixture's printed upper shroud, lower-shroud relief map and hardware BOM.
+- `pcb ipc interposer --project <dir>` writes the interposer as a Zener project whose layout is the generated board. Run again after adding parts to its source, it syncs the layout and puts each new part on the board as a first guess; parts placed in KiCad stay where they are, and `--route` routes around them, moving none. New parts keep out from under the fixture's upper shroud; `--allow-under-shroud` routes with a part placed under it by hand, for a shroud cut to clear it.
+- `pcb ipc interposer --mux-swd` tests every board of a panel with more boards than Switchyard has cells: boards share a cell as a bus, and shared reset lines pick one board of each bus.
+- `pcb ipc interposer --probe-swd` tests every board of such a panel with probes plugged into the interposer: SWCLK and SWDIO run as a few long buses to nets for a connector added to the project, each board has a reset line of its own, and each bus's other lines one land. `--supply-from-vlogic` feeds `vtarget` test points from the bed's logic supply.
+- `pcb ipc interposer --bed switchyard-rev1` takes panels larger than the bench's A7 zone, laid over it clear of the dowels and screws; `--front-strip` adds board in front, clear of the upper shroud, for hand-added parts. The fixture map gives how the sheet lies over the bed as `lay`.
+- `pcb ipc interposer` takes a panel whose ICT test points are on its top face: the panel goes on the fixture face down, turned over left to right, and the pogos, locating pins and part pockets follow. The fixture map names the `probed_face`.
+
+### Changed
+
+- `pcb ipc interposer` names an ENIG finish on two-layer boards too and gives each pogo its exact part number.
+- `pcb ipc interposer` fails when a panel has ICT test points on both faces.
+
+### Fixed
+
+- `pcb ipc interposer` puts USB pairs in the USB net class.
+- `pcb ipc interposer --route` keeps traces off GND pad escapes, fiducials, alignment keep-outs and the board edge, sets GND vias on the land rim, and repairs GND islands, retrying up to 3 times.
+
 ## [0.4.117] - 2026-12-18
 
 ## [0.4.116] - 2026-12-17
