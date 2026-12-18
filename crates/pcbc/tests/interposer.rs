@@ -125,3 +125,88 @@ fn interposer_drops_stale_design_rules() {
     run("4");
     assert!(!root.join("out.kicad_dru").exists());
 }
+
+/// A part added to the project keeps out from under the fixture's upper
+/// shroud, which is solid but for the spring pins' holes: it goes on a
+/// front strip, or nowhere when the shroud covers the whole board, and
+/// one somebody put under the shroud stops routing until they say the
+/// shroud is cut to clear it.
+#[test]
+fn interposer_keeps_added_parts_from_under_the_shroud() {
+    const PART: &str = "\nResistor = Module(\"@stdlib/generics/Resistor.zen\")\n\
+        Resistor(name=\"R1\", value=\"0ohm\", package=\"0402\", P1=BUS6_TP4, P2=BUS6_TP5)\n";
+    const MARKER: &str = "# Parts added by hand go below this line.\n";
+
+    let mut sandbox = Sandbox::new();
+    sandbox.write("panel.xml", PANEL);
+    let root = sandbox.default_cwd().to_path_buf();
+    let mut run = |project: &str, extra: &[&str]| {
+        let args = ARGS
+            .iter()
+            .map(|arg| if *arg == "fixture" { project } else { arg })
+            .chain(extra.iter().copied());
+        let output = sandbox
+            .run("pcbc", args)
+            .stderr_to_stdout()
+            .stdout_capture()
+            .unchecked()
+            .run()
+            .unwrap();
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).to_string(),
+        )
+    };
+    let add_part = |project: &str| {
+        let path = root.join(project).join(format!("{project}.zen"));
+        let source = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(source.matches(MARKER).count(), 1);
+        std::fs::write(&path, source.replace(MARKER, &format!("{MARKER}{PART}"))).unwrap();
+    };
+
+    // No strip: the shroud covers the whole interposer, so there is no
+    // place to find.
+    let (ok, text) = run("covered", &[]);
+    assert!(ok, "{text}");
+    add_part("covered");
+    let (ok, text) = run("covered", &[]);
+    assert!(!ok, "{text}");
+    assert!(text.contains("no room on the interposer for R1"), "{text}");
+    assert!(text.contains("upper shroud covers"), "{text}");
+
+    // Somebody places it under the shroud all the same: routing stops.
+    let board_path = root.join("covered/layout/covered.kicad_pcb");
+    let board = std::fs::read_to_string(&board_path).unwrap();
+    let start = board.find("(property \"Reference\" \"R1\"").unwrap();
+    let footprint = board[..start].rfind("\n\t(footprint ").unwrap();
+    let at = footprint + board[footprint..].find("\n\t\t(at ").unwrap();
+    let end = at + board[at..].find(')').unwrap();
+    let moved = format!("{}\n\t\t(at -32 -70{}", &board[..at], &board[end..]);
+    std::fs::write(&board_path, moved).unwrap();
+    let (ok, text) = run("covered", &["--route"]);
+    assert!(!ok, "{text}");
+    assert!(
+        text.contains("R1 (x -33.0 to -31.0, y -70.5 to -69.5 mm)"),
+        "{text}"
+    );
+    assert!(text.contains("--allow-under-shroud"), "{text}");
+
+    // A strip in front of the panel is clear of the shroud: the part goes
+    // there. The sheet's front edge is at y = -79.5.
+    let strip = ["--front-strip", "12"];
+    let (ok, text) = run("strip", &strip);
+    assert!(ok, "{text}");
+    add_part("strip");
+    let (ok, text) = run("strip", &strip);
+    assert!(ok, "{text}");
+    let placed = text
+        .lines()
+        .find_map(|line| line.strip_prefix("✓ Placed R1 at ("))
+        .unwrap_or_else(|| panic!("{text}"));
+    let y: f64 = placed
+        .split([',', ')'])
+        .nth(1)
+        .and_then(|y| y.trim().parse().ok())
+        .unwrap_or_else(|| panic!("{placed}"));
+    assert!((-91.5..-79.5).contains(&y), "{placed}");
+}

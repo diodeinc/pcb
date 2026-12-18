@@ -306,6 +306,11 @@ struct InterposerArgs {
     /// Auto-route the interposer with FreeRouting (requires Java 25+)
     #[arg(long)]
     route: bool,
+    /// Route a project even with parts placed by hand under the fixture's
+    /// upper shroud, and list them instead: the shroud is then yours to cut
+    /// to clear them
+    #[arg(long, requires = "project")]
+    allow_under_shroud: bool,
     /// Also export the finished board as manufacturing IPC-2581 XML
     #[arg(long, value_hint = clap::ValueHint::FilePath)]
     ipc: Option<PathBuf>,
@@ -691,6 +696,7 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
             interposer_id,
             order,
             route,
+            allow_under_shroud,
             ipc,
             no_models,
         }) => {
@@ -738,7 +744,7 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
                 project: project.is_some(),
             };
             let output = match (&project, output) {
-                (Some(dir), _) => interposer_project(&input, &options, dir, route)?,
+                (Some(dir), _) => interposer_project(&input, &options, dir, route, allow_under_shroud)?,
                 (None, Some(output)) => {
                     let (pcb, pro, rules) = pcb_interposer::generate(&input, &options)?;
                     std::fs::write(&output, pcb)
@@ -1377,6 +1383,7 @@ fn interposer_project(
     options: &pcb_interposer::Options,
     dir: &Path,
     route: bool,
+    allow_under_shroud: bool,
 ) -> anyhow::Result<PathBuf> {
     let name = dir
         .file_name()
@@ -1429,15 +1436,20 @@ fn interposer_project(
     }
     if !found.under.is_empty() {
         let message = format!(
-            "{} on the top face under the DUT, where the fixture's upper shroud lies (drawn on \
-             Dwgs.User); move {} to the strip in front",
+            "{} on the top face under the DUT or the fixture's upper shroud, which has holes for \
+             the spring pins only",
             found.under.join(", "),
-            if found.under.len() == 1 { "it" } else { "them" }
         );
-        if route {
-            anyhow::bail!("{message}");
+        if route && !allow_under_shroud {
+            anyhow::bail!(
+                "{message}; move {} clear (a --front-strip leaves room on a panel larger than \
+                 the bed's zone), or cut the shroud to clear {0} and pass --allow-under-shroud",
+                if found.under.len() == 1 { "it" } else { "them" }
+            );
         }
-        eprintln!("warning: {message}");
+        eprintln!(
+            "warning: {message}; the shroud needs cutting to clear each before it is printed"
+        );
     }
     Ok(board)
 }

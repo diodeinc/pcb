@@ -148,11 +148,15 @@ pub fn project(panel_xml: &Path, options: &Options, name: &str) -> Result<Vec<(S
 
 /// Where an interposer's parts may go on its top face, in the board's
 /// frame: the board itself, and the DUT's sheet over it, which is as
-/// near as the pogos' working height.
+/// near as the pogos' working height. On a bed whose fixture has an upper
+/// shroud, `shroud` is that print's footprint: solid but for the spring
+/// pins' holes and the pockets over the DUT's own parts, so a part added
+/// to the interposer cannot sit under it unless somebody cuts it to suit.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Regions {
     pub board: [f64; 4],
     pub dut: [f64; 4],
+    pub shroud: Option<[f64; 4]>,
 }
 
 /// The regions of the interposer for a panel file ([`place`]).
@@ -167,7 +171,13 @@ pub fn regions(panel_xml: &Path, options: &Options) -> Result<Regions> {
         (None, Some(_)) => built.boards[0],
         (None, None) => [0.0, 0.0, panel.width, panel.height],
     };
-    Ok(Regions { board, dut })
+    let shroud = built.fixture.as_ref().map(|fixture| {
+        let nest = (fixture.locating == shroud::Locating::Nest)
+            .then(|| built.boards.first().copied())
+            .flatten();
+        shroud::footprint(panel, options.bed, nest)
+    });
+    Ok(Regions { board, dut, shroud })
 }
 
 /// What the build found that whoever runs it should know.
