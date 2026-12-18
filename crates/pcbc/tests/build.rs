@@ -382,6 +382,21 @@ fn test_warning_and_error_mixed() {
         .write("board.zen", WARNING_AND_ERROR_ZEN)
         .snapshot_run("pcbc", ["build", "board.zen"]);
     assert_snapshot!("warning_and_error_mixed", output);
+
+    // Even a failed evaluation must notice when a vendor copy supersedes the cache.
+    sandbox
+        .run("pcbc", ["build", "--dep-info", "deps.json", "board.zen"])
+        .stderr_capture()
+        .unchecked()
+        .run()
+        .unwrap();
+    let root = sandbox.default_cwd().canonicalize().unwrap();
+    let report: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.join("deps.json")).unwrap()).unwrap();
+    let files: Vec<std::path::PathBuf> = serde_json::from_value(report["files"].clone()).unwrap();
+    let vendor = root.join("vendor/github.com/mycompany/components/1.0.0");
+    assert!(files.contains(&vendor), "{files:?}");
+    assert!(files.contains(&vendor.join("pcb.toml")));
 }
 
 #[test]

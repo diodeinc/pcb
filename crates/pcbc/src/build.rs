@@ -607,13 +607,16 @@ pub fn execute(args: BuildArgs) -> Result<()> {
             .take_inputs()
             .expect("tracking enabled for --dep-info");
         inputs.files.extend(args.paths);
-        inputs.files.extend(
-            eval_state
-                .resolution
-                .package_roots()
-                .values()
-                .map(|root| root.join("pcb.toml")),
-        );
+        let cache = eval_state.resolution.workspace_info.workspace_cache_dir();
+        for root in eval_state.resolution.package_roots().values() {
+            inputs.files.insert(root.join("pcb.toml"));
+            // Resolution prefers a vendor copy even if it appears after this build.
+            if let Ok(package) = root.strip_prefix(&cache) {
+                let vendor = workspace_root.join("vendor").join(package);
+                inputs.files.insert(vendor.join("pcb.toml"));
+                inputs.files.insert(vendor);
+            }
+        }
         inputs
             .files
             .extend(["pcb.toml", "pcb.lock", "pcb.sum"].map(|name| workspace_root.join(name)));
