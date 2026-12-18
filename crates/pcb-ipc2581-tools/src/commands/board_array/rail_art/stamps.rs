@@ -58,6 +58,7 @@ pub(super) struct Legend {
     pub boards: u32,
     pub top: bool,
     pub copper_layers: usize,
+    pub copper_oz: Option<f64>,
 }
 
 /// The maker's tablet: the mark as mask left standing on a small square of
@@ -306,7 +307,10 @@ pub(super) const SERIAL_MARKING: SerialMarking = SerialMarking::DataMatrix {
 
 /// The fabrication coupons in one strip, each behind its caption.
 pub(super) fn coupons(fill: Fill, legend: &Legend) -> Result<Stamp> {
-    let mut coupons = vec![("REG", registration(fill)?), ("L/S", line_space(fill)?)];
+    let mut coupons = vec![
+        ("REG", registration(fill)?),
+        ("L/S", line_space(fill, legend)?),
+    ];
     // Read from the top through every layer, so drawn once, on the top side.
     if legend.top {
         coupons.insert(0, ("LYR", layer_ladder(fill, legend.copper_layers)?));
@@ -380,14 +384,18 @@ fn registration(fill: Fill) -> Result<Stamp> {
     Ok(stamp)
 }
 
-/// Line and space comb: five lines at each width, spaced by their width,
-/// from 0.25 mm down to just above the 5 mil the standard PDK allows, so the
-/// array still passes the DFM check it is held to.
-fn line_space(fill: Fill) -> Result<Stamp> {
+/// Five lines at each width, spaced by their width. The global PDK's
+/// 2 oz outer copper limits exceed the standard PDK's 5 mil minimum.
+fn line_space(fill: Fill, legend: &Legend) -> Result<Stamp> {
+    let widths: &[f64] = match legend.copper_oz {
+        Some(2.0) if legend.copper_layers == 2 => &[0.25, 0.20, 0.16],
+        Some(2.0) => &[0.25, 0.20, 0.15],
+        _ => &[0.25, 0.20, 0.15, 0.13],
+    };
     let h = COUPON_MM;
     let mut rings = Vec::new();
     let mut u = 0.5;
-    for width in [0.25, 0.2, 0.15, 0.13] {
+    for &width in widths {
         for line in 0..5 {
             let u = u + line as f64 * 2.0 * width;
             rings.push(rect_ring((u, 0.35, u + width, h - 0.35)));
@@ -463,6 +471,7 @@ mod tests {
             boards: 12,
             top: true,
             copper_layers: 4,
+            copper_oz: Some(1.0),
         };
         let pieces = [
             ("brand", brand(fill).unwrap()),

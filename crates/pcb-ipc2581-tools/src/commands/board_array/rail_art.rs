@@ -18,6 +18,7 @@ mod stamps;
 use sha2::{Digest, Sha256};
 
 use super::*;
+use crate::accessors::{copper_weight_oz, nominal_copper_weight};
 use crate::commands::board_array_auto::AUTO_MAX_GRID_COUNT;
 use crate::generated::SerialMarking;
 use shape::{Fill, Layer, Mark, Shape, Stamp};
@@ -85,7 +86,8 @@ pub(super) fn add_rail_art(
     let ecad = ipc.ecad().context("IPC-2581 file has no ECAD section")?;
     let surface = crate::layers::two_sided_surface_layers(ecad)?;
     // Top to bottom, as the layer ladder numbers them.
-    let stack = import_design(ipc, resolution)?
+    let design = import_design(ipc, resolution)?;
+    let stack = design
         .copper_stack()
         .into_iter()
         .map(|layer| ipc.resolve(layer).to_string())
@@ -122,6 +124,7 @@ pub(super) fn add_rail_art(
         boards: spec.grid.columns * spec.grid.rows,
         top: true,
         copper_layers: stack.len(),
+        copper_oz: None,
     };
     let mut used_layer_names = ecad
         .cad_data
@@ -142,6 +145,8 @@ pub(super) fn add_rail_art(
     ] {
         let top = side == Top;
         legend.top = top;
+        legend.copper_oz =
+            copper_weight_oz(&design, copper).and_then(|oz| nominal_copper_weight(oz, true));
         // A side without legend ink carries no artwork.
         let Some(silk) = ecad.cad_data.layers.iter().find(|layer| {
             matches!(
