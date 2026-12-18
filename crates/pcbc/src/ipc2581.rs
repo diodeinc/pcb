@@ -1421,26 +1421,24 @@ fn interposer_project(
     let mut regions = pcb_interposer::regions(input, options)?;
     // A project keeps the outline its board was written with, or one
     // somebody has drawn since: parts go on that board, not on the one
-    // these arguments describe.
+    // these arguments describe. One that agrees with them changes nothing.
     let layout =
         std::fs::read_to_string(&board).with_context(|| format!("read {}", board.display()))?;
-    if let Some(drawn) = place::outline(&layout) {
-        if drawn
+    if let Some(drawn) = place::outline(&layout)
+        && drawn
             .iter()
             .zip(regions.board)
             .any(|(drawn, asked)| (drawn - asked).abs() > 0.01)
-        {
-            let span = |[x0, y0, x1, y1]: [f64; 4]| {
-                format!("x {x0:.1} to {x1:.1}, y {y0:.1} to {y1:.1} mm")
-            };
-            eprintln!(
-                "warning: the project's board spans {}, not the {} these arguments describe: a \
-                 project keeps the outline it was written with. For another --front-strip, write \
-                 a new project",
-                span(drawn),
-                span(regions.board)
-            );
-        }
+    {
+        let span =
+            |[x0, y0, x1, y1]: [f64; 4]| format!("x {x0:.1} to {x1:.1}, y {y0:.1} to {y1:.1} mm");
+        eprintln!(
+            "warning: the project's board spans {}, not the {} these arguments describe: a \
+             project keeps the outline it was written with. For another --front-strip, write \
+             a new project",
+            span(drawn),
+            span(regions.board)
+        );
         regions.board = drawn;
     }
     let covered = |under: &[String]| {

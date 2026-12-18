@@ -188,10 +188,29 @@ fn interposer_keeps_added_parts_from_under_the_shroud() {
     );
     assert!(text.contains("no room on the interposer for R1"), "{text}");
 
+    let board_path = root.join("covered/layout/covered.kicad_pcb");
+    let move_part = |at: &str| {
+        let board = std::fs::read_to_string(&board_path).unwrap();
+        let start = board.find("(property \"Reference\" \"R1\"").unwrap();
+        let footprint = board[..start].rfind("\n\t(footprint ").unwrap();
+        let from = footprint + board[footprint..].find("\n\t\t(at ").unwrap();
+        let to = from + board[from..].find(')').unwrap();
+        let moved = format!("{}\n\t\t(at {at}{}", &board[..from], &board[to..]);
+        std::fs::write(&board_path, moved).unwrap();
+    };
+
+    // Still beside the board, where the shroud overhangs its edge, the
+    // part is under nothing: routing fails for want of room, as before.
+    move_part("0 74.9");
+    let (ok, text) = run("covered", &["--route"]);
+    assert!(!ok, "{text}");
+    assert!(text.contains("no room on the interposer for R1"), "{text}");
+    assert!(!text.contains("on the top face under"), "{text}");
+
     // Somebody places it under the shroud all the same, and draws a
     // track: routing stops, and the track is still there.
     const TRACK: &str = "00000000-0000-4000-8000-00000000beef";
-    let board_path = root.join("covered/layout/covered.kicad_pcb");
+    move_part("-32 -70");
     let board = std::fs::read_to_string(&board_path).unwrap();
     let last = board.trim_end().rfind("\n)").unwrap();
     let board = format!(
@@ -200,12 +219,7 @@ fn interposer_keeps_added_parts_from_under_the_shroud() {
         &board[..last],
         &board[last..]
     );
-    let start = board.find("(property \"Reference\" \"R1\"").unwrap();
-    let footprint = board[..start].rfind("\n\t(footprint ").unwrap();
-    let at = footprint + board[footprint..].find("\n\t\t(at ").unwrap();
-    let end = at + board[at..].find(')').unwrap();
-    let moved = format!("{}\n\t\t(at -32 -70{}", &board[..at], &board[end..]);
-    std::fs::write(&board_path, moved).unwrap();
+    std::fs::write(&board_path, board).unwrap();
     let (ok, text) = run("covered", &["--route"]);
     assert!(!ok, "{text}");
     assert!(

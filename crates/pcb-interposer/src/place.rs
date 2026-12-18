@@ -227,11 +227,13 @@ for fp in sorted(loose, key=lambda fp: (-area(fp), fp.GetReference())):
 
 # A part on the top face under the fixture's upper shroud, which has
 # holes for spring pins only, or, with board beside the DUT, under the DUT.
+# One still beside the board is under neither, whatever its outline crosses.
 covered = ([SHROUD] if SHROUD else []) + ([(DX0, DY0, DX1, DY1)] if UNDER == 0 else [])
 under = []
 for fp in board.GetFootprints():
     r = rect_of(fp)
-    if fp.GetLayer() == pcbnew.F_Cu and not generated(fp) and any(overlaps(r, c, 0.0) for c in covered):
+    on_top = fp.GetLayer() == pcbnew.F_Cu and inside(fp) and not generated(fp)
+    if on_top and any(overlaps(r, c, 0.0) for c in covered):
         under.append("%s (x %.1f to %.1f, y %.1f to %.1f mm)" % (fp.GetReference(), r[0], r[2], r[1], r[3]))
 
 if lines:
@@ -307,12 +309,7 @@ pub fn under(board_path: &Path, regions: Regions) -> Result<Vec<String>> {
 
 fn run(board_path: &Path, regions: Regions, mode: &str) -> Result<Placed> {
     let report = tempfile::NamedTempFile::new().context("create placement report file")?;
-    // With board beside the DUT, nothing goes under it.
-    let under = if regions.board == regions.dut {
-        UNDER_DUT_MM
-    } else {
-        0.0
-    };
+    let under = regions.under_dut;
     let numbers = regions
         .board
         .into_iter()
