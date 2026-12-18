@@ -20,9 +20,9 @@ use pcb_ir::geom::copper_balance::{
     SpatialCopperBalanceLayerRequest, SpatialCopperBalanceRequest, StackMomentField,
     generate_spatial_dense_copper_balance,
 };
-use pcb_ir::geom::path::{ContourBuf, PathCmd, stroke_to_fill};
+use pcb_ir::geom::path::ContourBuf;
 use pcb_ir::geom::region::{rings_to_contours, simplify_shapes};
-use pcb_ir::geom::{ContourSet, FillRule, PathOp, Point, StrokeStyle};
+use pcb_ir::geom::{ContourSet, FillRule, GeometryAccuracy, PathOp, Point, Resolution};
 use serde::Serialize;
 
 use crate::ipc2581::Ipc2581;
@@ -366,7 +366,8 @@ pub fn balance_features(result: &DenseCopperBalanceResult) -> Result<BalanceFeat
             ..BalanceFeatureSets::default()
         }),
         DenseCopperBalanceMode::Perforated { .. } => {
-            let mut web = ipc_region_features(&rim_region(result)?)?;
+            let rim = rim_region(&result.web, result.usable.resolution)?;
+            let mut web = ipc_region_features(&rim)?;
             web.extend(ipc_web_features(&result.web));
             Ok(BalanceFeatureSets {
                 web,
@@ -376,33 +377,25 @@ pub fn balance_features(result: &DenseCopperBalanceResult) -> Result<BalanceFeat
     }
 }
 
-/// The copper of the round-stroked perimeter rim rings, as one filled region.
-fn rim_region(result: &DenseCopperBalanceResult) -> Result<ContourSet> {
-    let resolution = result.usable.resolution;
-    let mut outlines = Vec::new();
-    for rim in result.web.iter().filter(|polyline| polyline.rim) {
-        let Some((&first, rest)) = rim.points.split_first() else {
-            continue;
-        };
-        let ring = ContourBuf::new(
-            std::iter::once(PathCmd::move_to(first))
-                .chain(rest.iter().map(|&point| PathCmd::line_to(point)))
-                .collect(),
-        );
-        outlines.extend(
-            stroke_to_fill(
-                &[ring],
-                StrokeStyle::round(rim.width_mm),
-                resolution.accuracy,
-            )?
-            .unwrap_or_default(),
-        );
-    }
-    Ok(ContourSet::from_contours(
-        &outlines,
-        FillRule::NonZero,
-        resolution,
-    )?)
+/// The solver's rim rings bound one inset and share one aperture. Offset that
+/// inset on both sides so each round join ends at the next edge's normal.
+/// Flattening independent semicircular caps can leave a radial step there.
+fn rim_region(web: &[HoneycombPolyline], resolution: Resolution) -> Result<ContourSet> {
+    let mut rims = web.iter().filter(|line| line.rim).peekable();
+    let Some(first) = rims.peek() else {
+        return Ok(ContourSet::empty(resolution));
+    };
+    let radius = first.width_mm / 2.0;
+    let rings = rims
+        .map(|rim| rim.points.iter().map(|p| [p.x, p.y]).collect())
+        .collect();
+    // Match the solver's rim contact resolution, inside its containment guard.
+    let resolution =
+        resolution.with_accuracy(resolution.accuracy.min(GeometryAccuracy::micrometres(1)));
+    let inset = ContourSet::from_rings(rings, FillRule::NonZero, resolution)?;
+    Ok(inset
+        .disk_dilate(radius)?
+        .difference(&inset.disk_erode(radius)?)?)
 }
 
 fn ipc_web_features(polylines: &[HoneycombPolyline]) -> Vec<SetFeature> {
@@ -541,7 +534,37 @@ fn ipc_polygon_from_contour(contour: &ContourBuf) -> Result<Polygon> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pcb_ir::geom::{BBox, Resolution};
+    use pcb_ir::geom::BBox;
+
+    #[test]
+    fn shallow_rim_turn_keeps_both_edges_at_half_width() {
+        let resolution =
+            Resolution::default().with_accuracy(DenseCopperBalanceProfile::V1.accuracy);
+        let ring = vec![
+            [0., 0.],
+            [5., 0.],
+            [10., 0.4],
+            [10., 5.],
+            [0., 5.],
+            [0., 0.],
+        ];
+        let rim = HoneycombPolyline {
+            points: ring.iter().map(|&[x, y]| Point::new(x, y)).collect(),
+            width_mm: 0.4,
+            rim: true,
+        };
+        let center = ContourSet::from_rings(vec![ring], FillRule::NonZero, resolution)
+            .unwrap()
+            .prepare_query();
+        let band = rim_region(&[rim], resolution).unwrap();
+        assert_eq!(band.ring_count(), 2);
+        for (a, b) in band.rings.iter().flat_map(pcb_ir::geom::region::ring_edges) {
+            for p in [a, (a + b) * 0.5] {
+                let distance = center.signed_distance(p).unwrap().mm.abs();
+                assert!((distance - 0.2).abs() < 0.001, "{p:?}: {distance}");
+            }
+        }
+    }
 
     #[test]
     fn converts_perforated_region_to_positive_ipc_contours() {
