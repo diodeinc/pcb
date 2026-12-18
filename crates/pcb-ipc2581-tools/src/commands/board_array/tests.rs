@@ -2975,6 +2975,60 @@ fn rail_art_keeps_every_title_field_with_long_labels() {
     }
 }
 
+#[test]
+fn rail_art_comb_follows_each_outer_copper_weight() {
+    for (inner, stack, finest) in [
+        ("", "", 0.16),
+        (
+            r#"
+  <Layer name="GND" layerFunction="SIGNAL" side="INTERNAL" polarity="POSITIVE"/>
+  <Layer name="PWR" layerFunction="SIGNAL" side="INTERNAL" polarity="POSITIVE"/>"#,
+            r#"
+      <StackupLayer layerOrGroupRef="GND" thickness="0.018" sequence="2"/>
+      <StackupLayer layerOrGroupRef="PWR" thickness="0.018" sequence="3"/>"#,
+            0.15,
+        ),
+    ] {
+        let layers = format!(
+            r#"{SURFACE_LAYERS}{inner}
+{LEGEND_LAYERS}
+  <Stackup name="Primary" overallThickness="1.6">
+    <StackupGroup name="Primary_Group">
+      <StackupLayer layerOrGroupRef="TOP" thickness="0.070" sequence="1"/>{stack}
+      <StackupLayer layerOrGroupRef="BOTTOM" thickness="0.035" sequence="4"/>
+    </StackupGroup>
+  </Stackup>"#
+        );
+        let xml = board_fixture(&layers, "", &rectangle(0.0, 0.0, 40.0, 30.0), "");
+        let (spec, tooling) = rail_art_spec(&xml, AutoSheetSize::A5, &order_labels());
+        for (layer, count, minimum) in [("TOP", 15, finest), ("BOTTOM", 20, 0.13)] {
+            // The registration ring is also 1.7 mm across, but square in bounds.
+            let bars: Vec<_> = spec.generated_geometry.layer_features[tooling..]
+                .iter()
+                .filter(|(_, set)| set.layer_name == layer)
+                .flat_map(|(_, set)| &set.features)
+                .filter_map(drawn_bounds)
+                .filter(|b| {
+                    (b.width().max(b.height()) - 1.7).abs() < 1e-6
+                        && b.width().min(b.height()) < 0.3
+                })
+                .collect();
+            assert_eq!(bars.len(), count, "{layer}");
+            let width = bars
+                .iter()
+                .map(|b| b.width().min(b.height()))
+                .fold(f64::INFINITY, f64::min);
+            let gap = bars
+                .iter()
+                .enumerate()
+                .flat_map(|(i, b)| bars[..i].iter().map(move |other| b.distance_to(*other)))
+                .fold(f64::INFINITY, f64::min);
+            assert!((width - minimum).abs() < 1e-6, "{layer}: {width}");
+            assert!((gap - minimum).abs() < 1e-6, "{layer}: {gap}");
+        }
+    }
+}
+
 /// The layer ladder numbers copper as it is stacked, not as it is declared:
 /// with BOTTOM declared second and stacked fourth, the numerals still step
 /// one cell at a time from TOP through GND and PWR to BOTTOM.

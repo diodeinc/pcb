@@ -36,7 +36,7 @@ pub use stackup::{
     ColorInfo, ImpedanceControlInfo, MaterialInfo, StackupDetails, StackupLayerInfo,
     StackupLayerType, SurfaceFinishCategory, SurfaceFinishInfo,
 };
-pub(crate) use stackup::{format_ounces, nominal_copper_weight, stated_copper_oz};
+pub(crate) use stackup::{copper_weight_oz, format_ounces, nominal_copper_weight};
 
 pub(crate) const DIGIKEY_DEFINITION_SOURCE: &str = "urn:diode:ipc2581:digikey:v1";
 
