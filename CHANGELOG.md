@@ -8,6 +8,8 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+## [0.4.117] - 2026-12-18
+
 ## [0.4.116] - 2026-12-17
 
 ## [0.4.115] - 2026-12-16
@@ -2820,7 +2822,8 @@ Tvs(package="DO-214AA", direction="Unidirectional", reverse_standoff_voltage="24
 - Error on invalid type passed to `io()`
 - Format the auto-generated component .zen files
 
-[Unreleased]: https://github.com/diodeinc/pcb/compare/v0.4.116...HEAD
+[Unreleased]: https://github.com/diodeinc/pcb/compare/v0.4.117...HEAD
+[0.4.117]: https://github.com/diodeinc/pcb/compare/v0.4.116...v0.4.117
 [0.4.116]: https://github.com/diodeinc/pcb/compare/v0.4.115...v0.4.116
 [0.4.115]: https://github.com/diodeinc/pcb/compare/v0.4.114...v0.4.115
 [0.4.114]: https://github.com/diodeinc/pcb/compare/v0.4.113...v0.4.114
