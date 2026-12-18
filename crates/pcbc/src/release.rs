@@ -55,7 +55,8 @@ struct ReleaseInfo {
     git_hash: String,
     staging_dir: PathBuf,
     layout: Option<ReleaseLayout>,
-    design_bom: Vec<pcb_sch::bom::UngroupedBomEntry>,
+    // None means the board has no schematic components. Some([]) means all were excluded.
+    design_bom: Option<Vec<pcb_sch::bom::UngroupedBomEntry>>,
     output_dir: PathBuf,
     output_name: String,
     suppress: Vec<String>,
@@ -420,7 +421,7 @@ fn preflight_board_release(
             git_hash,
             staging_dir,
             layout: None,
-            design_bom: Vec::new(),
+            design_bom: None,
             output_dir,
             output_name,
             suppress: options.suppress.clone(),
@@ -726,9 +727,11 @@ fn run_release_preflight(
             }
         }
     }
-    let bom = schematic.bom().filter_excluded();
-    if info.layout.is_some() && !options.exclude.contains(&ArtifactType::Ipc2581) {
-        info.design_bom = bom.ungrouped_entries();
+    let bom = schematic.bom();
+    let layout_only = bom.is_empty();
+    let bom = bom.filter_excluded();
+    if !layout_only && info.layout.is_some() && !options.exclude.contains(&ArtifactType::Ipc2581) {
+        info.design_bom = Some(bom.ungrouped_entries());
     }
     if options.check_bom_offers {
         diagnostics.extend(execute_task("Checking BOM offers", start_time, |_| {
@@ -1077,7 +1080,11 @@ fn generate_manufacturing(
             let source = fs::read_to_string(&ipc2581_path)?;
             let doc = Doc::parse(&source)?;
             let mut edits = board_name_edits(&doc, &info.board_name, &info.version)?;
-            edits.extend(design_bom::edits(&doc, &info.design_bom)?);
+            edits.extend(design_bom::edits(
+                &doc,
+                info.design_bom.as_deref(),
+                &info.zen_path,
+            )?);
             doc.apply(edits)?
         };
         Ipc2581::parse(&xml).context("Invalid release IPC-2581")?;
