@@ -15,7 +15,7 @@ note = "Via drill diameter, via annular ring, NPTH-to-copper and copper-to-edge 
 
 [sources.jlc-baseline]
 title = "JLCPCB baseline"
-url = "https://github.com/diodeinc/pcb/blob/main/crates/pcb-ipc2581-tools/pdks/jlcpcb.toml"
+url = "https://github.com/diodeinc/pcb/blob/main/crates/pcb-ipc2581-tools/pdks/global.toml"
 note = "Tighten weaker Diode limits to the most relaxed JLCPCB 1 oz values; preserve advisory tiers."
 
 [sources.diode-slot-guidance]

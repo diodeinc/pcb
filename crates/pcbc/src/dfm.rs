@@ -7,6 +7,8 @@ use pcb_ir::geom::{GeometryAccuracy, Resolution};
 
 use crate::layout::LayoutArgs;
 
+pub(crate) const DEFAULT_DFM_PDK: &str = "global";
+
 pub(crate) const DFM_RESOLUTION: Resolution = Resolution {
     tolerance_mm: pcb_ir::geom::tol::REGION_MM,
     accuracy: GeometryAccuracy::micrometres(10),
@@ -18,8 +20,8 @@ pub struct DfmArgs {
     /// Path to a .zen, .kicad_pcb, or .kicad_pro file. Checks the saved layout as-is.
     #[arg(value_name = "FILE", value_hint = clap::ValueHint::FilePath)]
     pub file: PathBuf,
-    /// Built-in PDK name or fabrication PDK TOML path
-    #[arg(long, default_value = "standard")]
+    /// Fabrication PDK: standard (US), global (Global), or a TOML path
+    #[arg(long, default_value = DEFAULT_DFM_PDK)]
     pub pdk: PathBuf,
     /// Write the full report, a SQLite database, to this path. A JSON summary
     /// is always printed to stdout.

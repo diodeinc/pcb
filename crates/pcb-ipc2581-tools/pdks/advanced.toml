@@ -25,7 +25,7 @@ note = "PTH-to-PTH drill spacing warns below 0.45 mm and errors below 0.40 mm. T
 
 [sources.jlc-baseline]
 title = "JLCPCB baseline"
-url = "https://github.com/diodeinc/pcb/blob/main/crates/pcb-ipc2581-tools/pdks/jlcpcb.toml"
+url = "https://github.com/diodeinc/pcb/blob/main/crates/pcb-ipc2581-tools/pdks/global.toml"
 note = "The standard kit's value, kept where this process publishes no limit of its own."
 
 [sources.diode-slot-guidance]

@@ -373,8 +373,8 @@ enum DfmCommands {
         /// IPC-2581 XML file to check
         #[arg(value_hint = clap::ValueHint::FilePath)]
         file: PathBuf,
-        /// Built-in PDK name or fabrication PDK TOML path
-        #[arg(long, default_value = "standard")]
+        /// Fabrication PDK: standard (US), global (Global), or a TOML path
+        #[arg(long, default_value = crate::dfm::DEFAULT_DFM_PDK)]
         pdk: PathBuf,
         /// What to check: the canonical board, or the file's root step with every repeat materialized.
         #[arg(long, default_value = "board-array")]

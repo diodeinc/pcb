@@ -837,7 +837,7 @@ limit = { minimum = "0.15 mm", preferred = "0.25 mm" }"#;
 
     #[test]
     fn antenna_requires_explicit_intent_for_both_pdks() {
-        for pdk in ["standard", "jlcpcb-1oz"] {
+        for pdk in ["standard", "global"] {
             let error = antenna_check(ANTENNA, pdk).err().unwrap().to_string();
             for detail in [
                 "F.Cu",
@@ -901,7 +901,7 @@ limit = { minimum = "0.15 mm", preferred = "0.25 mm" }"#;
             <Hole name="V1" diameter="0.30" platingStatus="VIA" plusTol="0.0" minusTol="0.0" x="173.8" y="-100.439392"/>
           </Set></LayerFeature></Step>"#;
         let hole_findings = |xml: &str| {
-            antenna_check(xml, "jlcpcb-1oz")
+            antenna_check(xml, "global")
                 .unwrap()
                 .findings
                 .into_iter()
@@ -937,7 +937,7 @@ limit = { minimum = "0.15 mm", preferred = "0.25 mm" }"#;
             <Set net="UNRELATED"><Pad padstackDefRef="PADSTACK_1"><Location x="173.8" y="-100.439392"/><StandardPrimitiveRef id="RECT_1"/></Pad></Set>
           </LayerFeature>
         </Step>"#);
-        for pdk in ["standard", "jlcpcb-1oz"] {
+        for pdk in ["standard", "global"] {
             let results = antenna_check(&xml, pdk).unwrap();
             assert!(
                 results.findings.iter().any(|finding| finding
@@ -1237,7 +1237,7 @@ limit = { minimum = "0.15 mm" }
             <Hole name="UNRELATED_DRILL" diameter="0.30" platingStatus="PLATED" plusTol="0" minusTol="0" x="173.8" y="-100.439392"/>
           </Set></LayerFeature>
         </Step>"#);
-        for pdk in ["standard", "jlcpcb-1oz"] {
+        for pdk in ["standard", "global"] {
             let report = antenna_check(&xml, pdk).unwrap();
             assert!(
                 report.findings.iter().any(|finding| finding
@@ -1257,7 +1257,8 @@ limit = { minimum = "0.15 mm" }
         }
         // The IPC profile also checks hole-to-copper clearance. Only the added
         // drill, not E1's ground pad, may hit the tie.
-        let report = antenna_check(&xml, "ipc").unwrap();
+        use crate::commands::dfm::fixtures;
+        let report = fixtures::report(&xml, fixtures::IPC, crate::LayoutTarget::Board);
         assert_eq!(
             report
                 .findings
@@ -1273,7 +1274,11 @@ limit = { minimum = "0.15 mm" }
             "{:?}",
             report.findings
         );
-        let clean = antenna_check(&annotated_antenna(), "ipc").unwrap();
+        let clean = fixtures::report(
+            &annotated_antenna(),
+            fixtures::IPC,
+            crate::LayoutTarget::Board,
+        );
         assert!(
             clean
                 .findings
@@ -1370,7 +1375,7 @@ limit = { minimum = "0.15 mm" }
           <LayerFeature layerRef="F.Cu"><Set net="WIFI.RF_ANT">
             <Pad padstackDefRef="PADSTACK_1"><Location x="173.8" y="-100.439392"/><StandardPrimitiveRef id="RECT_1"/></Pad>
           </Set></LayerFeature></Step>"#);
-        for pdk in ["standard", "jlcpcb-1oz"] {
+        for pdk in ["standard", "global"] {
             let report = antenna_check(&xml, pdk).unwrap();
             assert!(
                 report
@@ -1500,7 +1505,7 @@ limit = { minimum = "0.15 mm" }
         ] {
             let xml = annotated_antenna()
                 .replace(TIE, &TIE.replace("168.9", x).replace("-100.439392", y));
-            for pdk in ["standard", "jlcpcb-1oz"] {
+            for pdk in ["standard", "global"] {
                 let result = antenna_check(&xml, pdk);
                 if accepted {
                     let report = result.unwrap();
@@ -1582,7 +1587,7 @@ limit = { minimum = "0.15 mm" }
               <LineDesc lineWidth="0.260" lineEnd="ROUND"/>
             </Arc>
           </UserSpecial></Features></Set></LayerFeature></Step>"#);
-        for pdk in ["standard", "jlcpcb-1oz"] {
+        for pdk in ["standard", "global"] {
             let report = antenna_check(&xml, pdk).unwrap();
             assert!(
                 report

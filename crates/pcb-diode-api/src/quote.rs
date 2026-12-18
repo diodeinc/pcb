@@ -10,7 +10,7 @@ use std::time::Duration;
 use crate::WorkspaceContext;
 use crate::release::{AUTHENTICATION_FAILED_MESSAGE, check_response};
 
-/// The server runs DFM on the IPC-2581 when quoting US bare boards.
+/// The server checks the IPC-2581 against Standard for US fabrication or Global otherwise.
 const QUOTE_TIMEOUT_SECS: u64 = 600;
 
 #[derive(Serialize, Debug)]
