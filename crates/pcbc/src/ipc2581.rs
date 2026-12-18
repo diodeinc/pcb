@@ -374,7 +374,7 @@ enum DfmCommands {
         #[arg(value_hint = clap::ValueHint::FilePath)]
         file: PathBuf,
         /// Fabrication PDK: standard (US), global (Global), or a TOML path
-        #[arg(long, default_value = "standard")]
+        #[arg(long, default_value = crate::dfm::DEFAULT_DFM_PDK)]
         pdk: PathBuf,
         /// What to check: the canonical board, or the file's root step with every repeat materialized.
         #[arg(long, default_value = "board-array")]

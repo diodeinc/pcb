@@ -43,7 +43,7 @@ const FOOTPRINT: &str =
 const SYMBOL: &str = include_str!("../../pcb-layout/tests/resources/simple/eda/BMI270.kicad_sym");
 
 #[test]
-fn dfm_resolves_zen_exports_temporary_ipc_and_checks_standard_pdk() {
+fn dfm_resolves_zen_exports_temporary_ipc_and_checks_global_by_default() {
     let mut sandbox = Sandbox::new();
     sandbox
         .env("SOURCE_DATE_EPOCH", "1787702400")
@@ -66,12 +66,12 @@ fn dfm_resolves_zen_exports_temporary_ipc_and_checks_standard_pdk() {
         assert_eq!(printed[field], report[field], "{field} differs from stdout");
     }
 
-    assert_eq!(report["pdk"]["path"], "builtin:standard");
+    assert_eq!(report["pdk"]["path"], "builtin:global");
     assert_eq!(report["layout_target"], "board");
     assert_eq!(report["layout"]["coordinate_frame"], "selected_board");
-    let standard_pdk = include_str!("../../pcb-ipc2581-tools/pdks/standard.toml");
-    assert_eq!(report["pdk"]["source"], standard_pdk);
-    assert_eq!(report["pdk"]["sha256"], sha256(standard_pdk.as_bytes()));
+    let global_pdk = include_str!("../../pcb-ipc2581-tools/pdks/global.toml");
+    assert_eq!(report["pdk"]["source"], global_pdk);
+    assert_eq!(report["pdk"]["sha256"], sha256(global_pdk.as_bytes()));
     assert!(
         report["input"]["path"]
             .as_str()
@@ -405,6 +405,19 @@ fn summary(output: &Output) -> Value {
 
 fn sha256(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
+}
+
+#[test]
+fn ipc_dfm_defaults_to_global_and_accepts_explicit_standard() {
+    let mut sandbox = Sandbox::new();
+    sandbox.write("board.xml", IPC_BOARD);
+    let default = run_pcbc(&mut sandbox, ["ipc", "dfm", "check", "board.xml"]);
+    assert_eq!(summary(&default)["pdk"]["path"], "builtin:global");
+    let us = run_pcbc(
+        &mut sandbox,
+        ["ipc", "dfm", "check", "board.xml", "--pdk", "standard"],
+    );
+    assert_eq!(summary(&us)["pdk"]["path"], "builtin:standard");
 }
 
 #[test]

@@ -492,9 +492,8 @@ pcb dfm board.zen -o board.dfm
 synchronizing it first, and checks the canonical board. Use `pcb ipc dfm check`
 to inspect existing manufacturing files.
 
-Use `--pdk standard` for US bare board fabrication and `--pdk global` for
-Global fabrication. `pcb dfm` and `pcb ipc dfm check` default to `standard`;
-`pcb quote` and the board editor default to Global fabrication.
+`pcb dfm` and `pcb ipc dfm check` default to `global`, matching `pcb quote`
+and the board editor. Use `--pdk standard` for US bare board fabrication.
 Older selectors still work for existing scripts, including pinned profiles.
 `--pdk` also accepts a TOML path.
 Use `./standard` to select a same-named file. Both sources use the same parser

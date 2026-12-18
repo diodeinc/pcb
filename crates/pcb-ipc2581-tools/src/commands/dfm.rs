@@ -771,19 +771,19 @@ limit = { minimum = "300 mil" }
         let rules = fixtures::rules(builtin_pdks::find("global").unwrap().source);
         let mask = rules
             .iter()
-            .find(|rule| rule.id == "global.soldermask.minimum_web.preferred")
+            .find(|rule| rule.id == "jlc.soldermask.minimum_web.preferred")
             .unwrap();
         assert_eq!(mask.limit.length().millimeters(), 0.10);
         let two_layer = rules
             .iter()
-            .find(|rule| rule.id == "global.copper.minimum_feature_width.2-layer-1oz")
+            .find(|rule| rule.id == "jlc.copper.minimum_feature_width.2-layer-1oz")
             .unwrap();
         assert_eq!(two_layer.limit.length().millimeters(), 0.10);
         assert_eq!(two_layer.conditions.minimum_copper_layers, Some(2));
         assert_eq!(two_layer.conditions.maximum_copper_layers, Some(2));
         let multilayer = rules
             .iter()
-            .find(|rule| rule.id == "global.copper.minimum_feature_width.multilayer-outer-1oz")
+            .find(|rule| rule.id == "jlc.copper.minimum_feature_width.multilayer-outer-1oz")
             .unwrap();
         assert_eq!(multilayer.limit.length().millimeters(), 0.09);
         assert_eq!(multilayer.conditions.minimum_copper_layers, Some(3));
@@ -1468,7 +1468,7 @@ limit = { minimum = "300 mil" }
         ] {
             let checked =
                 check_builtin(&global_drilled_board("PLATED", ring, "0.07"), "global").unwrap();
-            let id = "global.copper.minimum_pth_annular_ring_2oz";
+            let id = "jlc.copper.minimum_pth_annular_ring_2oz";
             assert_eq!(
                 (
                     rule(&checked, id).finding_count,
@@ -1510,10 +1510,7 @@ limit = { minimum = "300 mil" }
                 let xml = global_drilled_board(plating, ring, "0.035")
                     .replace("</Step>", &format!("{copper}</Step>"));
                 let checked = check_builtin(&xml, "global").unwrap();
-                let result = rule(
-                    &checked,
-                    &format!("global.copper.minimum_hole_clearance.{id}"),
-                );
+                let result = rule(&checked, &format!("jlc.copper.minimum_hole_clearance.{id}"));
                 assert_eq!(
                     result.finding_count,
                     usize::from(fails),
@@ -1590,7 +1587,7 @@ limit = { minimum = "300 mil" }
                 .filter(|finding| {
                     finding
                         .rule_id
-                        .starts_with("global.drilling.minimum_hole_clearance.")
+                        .starts_with("jlc.drilling.minimum_hole_clearance.")
                 })
                 .collect::<Vec<_>>();
             assert_eq!(findings.len(), usize::from(severity.is_some()));
@@ -1657,7 +1654,7 @@ limit = { minimum = "300 mil" }
     #[test]
     fn global_checks_a_board_against_the_profile_its_copper_weight_qualifies_for() {
         let width = |report: &DfmReport, case: &str| {
-            let id = format!("global.copper.minimum_feature_width.{case}");
+            let id = format!("jlc.copper.minimum_feature_width.{case}");
             rule(report, &id).status == report::RuleStatus::Pass
         };
 
@@ -1697,7 +1694,7 @@ limit = { minimum = "300 mil" }
         let findings = both
             .findings
             .iter()
-            .filter(|finding| finding.rule_id == "global.copper.minimum_feature_width.2-layer-2oz")
+            .filter(|finding| finding.rule_id == "jlc.copper.minimum_feature_width.2-layer-2oz")
             .collect::<Vec<_>>();
         assert_eq!(findings.len(), 2);
         for (layer, net) in [("TOP", "N1"), ("BOTTOM", "N2")] {
@@ -1731,6 +1728,17 @@ limit = { minimum = "300 mil" }
         assert_eq!(legacy.pdk.path, "builtin:global");
         assert_eq!(legacy.pdk.profile, two_ounce.pdk.profile);
         assert_eq!(legacy.pdk.sha256, two_ounce.pdk.sha256);
+        let width_id = "jlc.copper.minimum_feature_width.2-layer-2oz";
+        let width_finding = |report: &DfmReport| {
+            report
+                .findings
+                .iter()
+                .find(|f| f.rule_id == width_id)
+                .unwrap()
+                .id
+                .clone()
+        };
+        assert_eq!(width_finding(&legacy), width_finding(&two_ounce));
 
         // The legacy 1 oz selector must still reject a 2 oz design.
         let explicit = check_builtin(&weighted_board("0.07"), "jlcpcb-1oz").unwrap();
@@ -2252,7 +2260,7 @@ limit = {{ nominal = ["2.0 mm", "2.5 mm", "3.0 mm"], tolerance = "0.1 mm", toler
             );
             judged(
                 &check_builtin(&xml, "global").unwrap(),
-                "global.stackup.dielectric_gaps",
+                "jlc.stackup.dielectric_gaps",
             )
         };
         let jlc = [
@@ -2378,7 +2386,7 @@ limit = {{ nominal = ["2.0 mm", "2.5 mm", "3.0 mm"], tolerance = "0.1 mm", toler
             let xml = stacked_board("0.035", "0.0152", &gaps, "1.6");
             let report = check_builtin(&xml, "global").unwrap();
             let (parity, message) = judged(&report, "profile.support.even_copper_layers");
-            let (gaps, _) = judged(&report, "global.stackup.dielectric_gaps");
+            let (gaps, _) = judged(&report, "jlc.stackup.dielectric_gaps");
             (parity, message, gaps, report.verdict)
         };
         let (parity, message, gaps, verdict) = judge(5);
@@ -2402,8 +2410,8 @@ limit = {{ nominal = ["2.0 mm", "2.5 mm", "3.0 mm"], tolerance = "0.1 mm", toler
             let xml = stacked_board("0.035", "0.0152", &gaps, thickness);
             let report = check_builtin(&xml, "global").unwrap();
             [
-                "global.stackup.board_thickness.up-to-11-layer",
-                "global.stackup.board_thickness.12-layer-and-up",
+                "jlc.stackup.board_thickness.up-to-11-layer",
+                "jlc.stackup.board_thickness.12-layer-and-up",
             ]
             .map(|id| judged(&report, id).0)
         };

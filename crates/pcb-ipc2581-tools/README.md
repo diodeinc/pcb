@@ -47,8 +47,8 @@ by the retained geometry.
 
 ## DFM process design kits
 
-`dfm check` defaults to the `standard` PDK. Use `--pdk` to select a built-in name
-or a strict, versioned TOML file:
+`dfm check` defaults to `global`. Use `--pdk standard` for US bare board
+fabrication or pass a versioned TOML file for a custom check:
 
 ```bash
 pcb ipc dfm check fabrication-panel.xml --pdk standard --output panel.dfm
