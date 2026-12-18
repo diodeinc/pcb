@@ -1123,6 +1123,8 @@ fn larger_panel_lies_over_the_bed() {
     assert_eq!([x1 - x0, y1 - y0], [210.0, 148.0]);
     assert!((60.0..=74.0).contains(&y1), "{y1}");
     assert_eq!(regions.board, [x0, y0 - 12.0, x1, 74.0]);
+    // The strip takes added parts: none goes under the DUT.
+    assert_eq!(regions.under_dut, 0.0);
     assert!(x0 <= 0.0 && x1 >= 105.0);
 
     // Without sharing, eight cells test eight of the 21 boards, and every

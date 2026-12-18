@@ -157,6 +157,10 @@ pub struct Regions {
     pub board: [f64; 4],
     pub dut: [f64; 4],
     pub shroud: Option<[f64; 4]>,
+    /// The largest part, along either axis, that may sit under the DUT:
+    /// [`place::UNDER_DUT_MM`] where the DUT's sheet covers the whole
+    /// board, nothing where a strip beside it takes the parts.
+    pub under_dut: f64,
 }
 
 /// The regions of the interposer for a panel file ([`place`]).
@@ -177,7 +181,17 @@ pub fn regions(panel_xml: &Path, options: &Options) -> Result<Regions> {
             .flatten();
         shroud::footprint(panel, options.bed, nest)
     });
-    Ok(Regions { board, dut, shroud })
+    let under_dut = if board == dut {
+        place::UNDER_DUT_MM
+    } else {
+        0.0
+    };
+    Ok(Regions {
+        board,
+        dut,
+        shroud,
+        under_dut,
+    })
 }
 
 /// What the build found that whoever runs it should know.
