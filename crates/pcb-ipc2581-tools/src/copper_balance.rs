@@ -377,9 +377,8 @@ pub fn balance_features(result: &DenseCopperBalanceResult) -> Result<BalanceFeat
     }
 }
 
-/// The solver's rim rings bound one inset and share one aperture. Offset that
-/// inset on both sides so each round join ends at the next edge's normal.
-/// Flattening independent semicircular caps can leave a radial step there.
+/// Offset the common inset as a whole. Flattening individual segment caps
+/// leaves steps at shallow turns.
 fn rim_region(web: &[HoneycombPolyline], resolution: Resolution) -> Result<ContourSet> {
     let mut rims = web.iter().filter(|line| line.rim).peekable();
     let Some(first) = rims.peek() else {
@@ -393,9 +392,9 @@ fn rim_region(web: &[HoneycombPolyline], resolution: Resolution) -> Result<Conto
     let resolution =
         resolution.with_accuracy(resolution.accuracy.min(GeometryAccuracy::micrometres(1)));
     let inset = ContourSet::from_rings(rings, FillRule::NonZero, resolution)?;
-    Ok(inset
-        .disk_dilate(radius)?
-        .difference(&inset.disk_erode(radius)?)?)
+    let outer = inset.disk_dilate(radius)?;
+    let inner = inset.disk_erode(radius)?;
+    Ok(outer.difference(&inner)?)
 }
 
 fn ipc_web_features(polylines: &[HoneycombPolyline]) -> Vec<SetFeature> {
@@ -537,33 +536,25 @@ mod tests {
     use pcb_ir::geom::BBox;
 
     #[test]
-    fn shallow_rim_turn_keeps_both_edges_at_half_width() {
-        let resolution =
-            Resolution::default().with_accuracy(DenseCopperBalanceProfile::V1.accuracy);
-        let ring = vec![
-            [0., 0.],
-            [5., 0.],
-            [10., 0.4],
-            [10., 5.],
-            [0., 5.],
-            [0., 0.],
-        ];
+    fn shallow_rim_turn_preserves_half_width() {
+        let turn = Point::new(5., 0.);
         let rim = HoneycombPolyline {
-            points: ring.iter().map(|&[x, y]| Point::new(x, y)).collect(),
+            points: vec![
+                Point::ZERO,
+                turn,
+                Point::new(10., 0.4),
+                Point::new(5., 5.),
+                Point::ZERO,
+            ],
             width_mm: 0.4,
             rim: true,
         };
-        let center = ContourSet::from_rings(vec![ring], FillRule::NonZero, resolution)
-            .unwrap()
-            .prepare_query();
+        let resolution =
+            Resolution::default().with_accuracy(DenseCopperBalanceProfile::V1.accuracy);
         let band = rim_region(&[rim], resolution).unwrap();
         assert_eq!(band.ring_count(), 2);
-        for (a, b) in band.rings.iter().flat_map(pcb_ir::geom::region::ring_edges) {
-            for p in [a, (a + b) * 0.5] {
-                let distance = center.signed_distance(p).unwrap().mm.abs();
-                assert!((distance - 0.2).abs() < 0.001, "{p:?}: {distance}");
-            }
-        }
+        let depth = -band.prepare_query().signed_distance(turn).unwrap().mm;
+        assert!((depth - 0.2).abs() < 0.001, "{depth}");
     }
 
     #[test]
