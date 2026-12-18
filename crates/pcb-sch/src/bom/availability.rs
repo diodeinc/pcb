@@ -2,8 +2,18 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Board quantity sent to the sourcing planner and used for price presentation.
+/// Default board quantity for sourcing and price presentation.
 pub const BOARD_QUANTITY: i32 = 5;
+
+/// Use the highest applicable tier, or the lowest tier below the minimum order.
+pub fn unit_price_from_breaks(breaks: &[(i32, f64)], qty: i64) -> Option<f64> {
+    breaks
+        .iter()
+        .filter(|(quantity, _)| i64::from(*quantity) <= qty)
+        .max_by_key(|(quantity, _)| *quantity)
+        .or_else(|| breaks.iter().min_by_key(|(quantity, _)| *quantity))
+        .map(|(_, price)| *price)
+}
 
 /// Match result returned by the BOM service, ordered strongest first.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -121,12 +131,18 @@ pub struct Offer {
     pub distributor: String,
     pub stock: i32,
     pub price: Option<f64>,
+    #[serde(skip)]
+    pub price_breaks: Vec<(i32, f64)>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub part_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mpn: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub manufacturer: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mounting: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub packaging: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub datasheet_url: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

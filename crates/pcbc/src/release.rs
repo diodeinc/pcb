@@ -980,7 +980,13 @@ fn match_sourcing_bom(
     }
 
     let ctx = pcb_diode_api::WorkspaceContext::from_path(zen_path);
-    pcb_diode_api::match_bom_with_context(&ctx, None, None, &mut bom)?;
+    pcb_diode_api::match_bom_with_context(
+        &ctx,
+        None,
+        None,
+        &mut bom,
+        pcb_sch::bom::BOARD_QUANTITY,
+    )?;
     anyhow::ensure!(
         bom.availability.len() == bom.entries.len(),
         "BOM matching could not complete"
@@ -1329,9 +1335,12 @@ mod tests {
             distributor: "test".to_string(),
             stock: 1,
             price: Some(1.0),
+            price_breaks: Vec::new(),
             part_id: None,
             mpn: None,
             manufacturer: None,
+            mounting: None,
+            packaging: None,
             datasheet_url: None,
             part_collections: Vec::new(),
         };

@@ -4,7 +4,7 @@ use colored::Colorize;
 use comfy_table::{Cell, Color, Table};
 use urlencoding::encode as urlencode;
 
-use crate::bom::availability::BOARD_QUANTITY;
+use crate::bom::availability::unit_price_from_breaks;
 use crate::bom::{AvailabilitySummary, Bom, BomMatchStatus, PartCollection, SourcingStockClass};
 
 const NO_MATCH_LABEL: &str = "No match (unknown part)";
@@ -145,34 +145,6 @@ fn line_sourceability(
     }
 }
 
-/// Calculate unit price at a given quantity using price breaks
-fn unit_price_from_breaks(price_breaks: &[(i32, f64)], qty: i32) -> Option<f64> {
-    if price_breaks.is_empty() {
-        return None;
-    }
-
-    // Find the highest quantity break that's <= our target quantity
-    let mut best_break: Option<&(i32, f64)> = None;
-    for pb in price_breaks {
-        if pb.0 <= qty {
-            if let Some(current_best) = best_break {
-                if pb.0 > current_best.0 {
-                    best_break = Some(pb);
-                }
-            } else {
-                best_break = Some(pb);
-            }
-        }
-    }
-
-    // If no break applies, use the lowest quantity break
-    if best_break.is_none() {
-        best_break = price_breaks.iter().min_by_key(|pb| pb.0);
-    }
-
-    best_break.map(|pb| pb.1)
-}
-
 /// Computed display data for a region's availability
 #[derive(Default)]
 struct RegionDisplayData {
@@ -185,18 +157,23 @@ struct RegionDisplayData {
 }
 
 impl RegionDisplayData {
-    fn from_region_avail(avail: Option<&AvailabilitySummary>, qty: usize) -> Self {
+    fn from_region_avail(
+        avail: Option<&AvailabilitySummary>,
+        qty: usize,
+        board_quantity: i32,
+    ) -> Self {
         let Some(a) = avail else {
             return Self::default();
         };
 
         let (price_single, price_boards) = match &a.price_breaks {
             Some(breaks) => {
-                let unit_single = unit_price_from_breaks(breaks, qty as i32);
-                let unit_boards = unit_price_from_breaks(breaks, (qty as i32) * BOARD_QUANTITY);
+                let total_qty = qty as i64 * i64::from(board_quantity);
+                let unit_single = unit_price_from_breaks(breaks, qty as i64);
+                let unit_boards = unit_price_from_breaks(breaks, total_qty);
                 (
                     unit_single.map(|p| p * qty as f64),
-                    unit_boards.map(|p| p * (qty as i32 * BOARD_QUANTITY) as f64),
+                    unit_boards.map(|p| p * total_qty as f64),
                 )
             }
             None => (None, None),
@@ -252,11 +229,8 @@ fn hyperlink(url: &str, text: &str) -> String {
 }
 
 impl Bom {
-    /// Write BOM as a formatted table to the given writer
-    ///
-    /// # Arguments
-    /// * `writer` - Output destination
-    pub fn write_table<W: Write>(&self, mut writer: W) -> io::Result<()> {
+    /// Show one-board prices alongside prices for the requested build.
+    pub fn write_table<W: Write>(&self, mut writer: W, board_quantity: i32) -> io::Result<()> {
         let has_availability = !self.availability.is_empty();
         // Print legend in a compact table with 2 columns
         writeln!(writer, "Legend:")?;
@@ -374,10 +348,16 @@ impl Bom {
             });
             let collection = avail.and_then(|availability| availability.selected_part_collection());
 
-            let us_data =
-                RegionDisplayData::from_region_avail(avail.and_then(|a| a.us.as_ref()), qty);
-            let global_data =
-                RegionDisplayData::from_region_avail(avail.and_then(|a| a.global.as_ref()), qty);
+            let us_data = RegionDisplayData::from_region_avail(
+                avail.and_then(|a| a.us.as_ref()),
+                qty,
+                board_quantity,
+            );
+            let global_data = RegionDisplayData::from_region_avail(
+                avail.and_then(|a| a.global.as_ref()),
+                qty,
+                board_quantity,
+            );
 
             // Sum the displayed one-board row prices, including their rounding.
             // DNP rows show their offers but are never bought.
@@ -524,8 +504,8 @@ impl Bom {
             headers.push("LCSC");
         }
 
-        let price_us_header = format!("Price US ({}x)", BOARD_QUANTITY);
-        let price_global_header = format!("Price Global ({}x)", BOARD_QUANTITY);
+        let price_us_header = format!("Price US ({board_quantity}x)");
+        let price_global_header = format!("Price Global ({board_quantity}x)");
         if has_availability {
             headers.push(&price_us_header);
             headers.push(&price_global_header);
@@ -541,7 +521,7 @@ impl Bom {
         if has_availability {
             writeln!(
                 writer,
-                "Total: US ${:.2} | Global ${:.2}",
+                "Total (1 board): US ${:.2} | Global ${:.2}",
                 total_us, total_global
             )?;
         }
@@ -639,7 +619,7 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
-    use crate::bom::{Availability, BomEntry};
+    use crate::bom::{Availability, BOARD_QUANTITY, BomEntry};
 
     #[test]
     fn grouped_sourcing_and_totals_follow_displayed_rows() {
@@ -686,14 +666,22 @@ mod tests {
         }
         let render = |bom: &Bom| {
             let mut output = Vec::new();
-            bom.write_table(&mut output).unwrap();
+            bom.write_table(&mut output, BOARD_QUANTITY).unwrap();
             String::from_utf8(output).unwrap()
         };
         let table = render(&bom);
         assert!(table.contains("C1,C2"), "{table}");
         assert!(table.contains("$0.50 ($2.50)"), "{table}");
         assert!(table.contains("$0.20 ($1.00)"), "{table}");
-        assert!(table.contains("Total: US $0.50 | Global $0.20"), "{table}");
+        assert!(
+            table.contains("Total (1 board): US $0.50 | Global $0.20"),
+            "{table}"
+        );
+        let mut batch = Vec::new();
+        bom.write_table(&mut batch, 12).unwrap();
+        let batch = String::from_utf8(batch).unwrap();
+        assert!(batch.contains("Price US (12x)"), "{batch}");
+        assert!(batch.contains("$0.50 ($6.00)"), "{batch}");
         println!("{table}");
 
         let original = bom.availability["C2"].clone();
@@ -708,7 +696,8 @@ mod tests {
         for availability in [different_class, different_region, different_offers] {
             bom.availability.insert("C2".to_string(), availability);
             assert_eq!(bom.grouped_entries().len(), 3);
-            let json: serde_json::Value = serde_json::from_str(&bom.grouped_json()).unwrap();
+            let json: serde_json::Value =
+                serde_json::from_str(&bom.grouped_json(BOARD_QUANTITY)).unwrap();
             assert_eq!(json.as_array().unwrap().len(), 3);
             let table = render(&bom);
             assert!(!table.contains("C1,C2"), "{table}");
@@ -791,7 +780,7 @@ mod tests {
         );
 
         let mut out = Vec::new();
-        bom.write_table(&mut out).unwrap();
+        bom.write_table(&mut out, BOARD_QUANTITY).unwrap();
         let rendered = String::from_utf8(out).unwrap();
 
         assert!(rendered.contains("Legend:"));
