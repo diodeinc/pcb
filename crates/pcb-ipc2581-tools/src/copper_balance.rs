@@ -22,7 +22,7 @@ use pcb_ir::geom::copper_balance::{
 };
 use pcb_ir::geom::path::ContourBuf;
 use pcb_ir::geom::region::{rings_to_contours, simplify_shapes};
-use pcb_ir::geom::{ContourSet, FillRule, GeometryAccuracy, PathOp, Point, Resolution};
+use pcb_ir::geom::{ContourSet, FillRule, PathOp, Point};
 use serde::Serialize;
 
 use crate::ipc2581::Ipc2581;
@@ -366,8 +366,7 @@ pub fn balance_features(result: &DenseCopperBalanceResult) -> Result<BalanceFeat
             ..BalanceFeatureSets::default()
         }),
         DenseCopperBalanceMode::Perforated { .. } => {
-            let rim = rim_region(&result.web, result.usable.resolution)?;
-            let mut web = ipc_region_features(&rim)?;
+            let mut web = ipc_region_features(&result.rim_region()?)?;
             web.extend(ipc_web_features(&result.web));
             Ok(BalanceFeatureSets {
                 web,
@@ -375,26 +374,6 @@ pub fn balance_features(result: &DenseCopperBalanceResult) -> Result<BalanceFeat
             })
         }
     }
-}
-
-/// Offset the common inset as a whole. Flattening individual segment caps
-/// leaves steps at shallow turns.
-fn rim_region(web: &[HoneycombPolyline], resolution: Resolution) -> Result<ContourSet> {
-    let mut rims = web.iter().filter(|line| line.rim).peekable();
-    let Some(first) = rims.peek() else {
-        return Ok(ContourSet::empty(resolution));
-    };
-    let radius = first.width_mm / 2.0;
-    let rings = rims
-        .map(|rim| rim.points.iter().map(|p| [p.x, p.y]).collect())
-        .collect();
-    // Match the solver's rim contact resolution, inside its containment guard.
-    let resolution =
-        resolution.with_accuracy(resolution.accuracy.min(GeometryAccuracy::micrometres(1)));
-    let inset = ContourSet::from_rings(rings, FillRule::NonZero, resolution)?;
-    let outer = inset.disk_dilate(radius)?;
-    let inner = inset.disk_erode(radius)?;
-    Ok(outer.difference(&inner)?)
 }
 
 fn ipc_web_features(polylines: &[HoneycombPolyline]) -> Vec<SetFeature> {
@@ -533,29 +512,7 @@ fn ipc_polygon_from_contour(contour: &ContourBuf) -> Result<Polygon> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pcb_ir::geom::BBox;
-
-    #[test]
-    fn shallow_rim_turn_preserves_half_width() {
-        let turn = Point::new(5., 0.);
-        let rim = HoneycombPolyline {
-            points: vec![
-                Point::ZERO,
-                turn,
-                Point::new(10., 0.4),
-                Point::new(5., 5.),
-                Point::ZERO,
-            ],
-            width_mm: 0.4,
-            rim: true,
-        };
-        let resolution =
-            Resolution::default().with_accuracy(DenseCopperBalanceProfile::V1.accuracy);
-        let band = rim_region(&[rim], resolution).unwrap();
-        assert_eq!(band.ring_count(), 2);
-        let depth = -band.prepare_query().signed_distance(turn).unwrap().mm;
-        assert!((depth - 0.2).abs() < 0.001, "{depth}");
-    }
+    use pcb_ir::geom::{BBox, Resolution};
 
     #[test]
     fn converts_perforated_region_to_positive_ipc_contours() {

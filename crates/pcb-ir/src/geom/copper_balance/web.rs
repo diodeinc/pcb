@@ -20,7 +20,7 @@ use super::lattice::SiteTable;
 use super::{DenseCopperBalanceProfile, DenseCopperLattice, DenseCopperLatticeSite, SQRT_3};
 use crate::geom::dfm::BBoxIndex;
 use crate::geom::path::{ContourBuf, PathCmd, stroke_to_fill};
-use crate::geom::region::{PreparedRegion, Ring, flatten_within, simplify_rings};
+use crate::geom::region::{PreparedRegion, Ring, flatten_within};
 use crate::geom::{
     AccuracyError, BBox, ContourSet, FillRule, GeometryAccuracy, Point, StrokeStyle,
 };
@@ -43,16 +43,47 @@ const VERTEX_KEY_MM: f64 = 0.001;
 /// Maximum rim void-sliver pruning iterations per calibration pass.
 const MAX_SLIVER_PASSES: usize = 6;
 
-/// Limit the intersection graph even for a single long perimeter.
-const RIM_BATCH_SEGMENTS: usize = 256;
-
 /// Clearance guard for grazing stroke contacts.
 const STROKE_ACCURACY: GeometryAccuracy = GeometryAccuracy::micrometres(15);
 
 /// Resolve contacts at the vertex-key scale before classifying a pocket.
 /// The area solver's coarser chords can leave a closed cap-to-rim joint open.
 fn rim_resolution(res: crate::geom::Resolution) -> crate::geom::Resolution {
-    res.with_accuracy(res.accuracy.min(GeometryAccuracy::micrometres(1)))
+    res.strict()
+        .with_accuracy(res.accuracy.min(GeometryAccuracy::micrometres(1)))
+}
+
+/// The rim is the band within half an aperture of the inset boundary.
+/// Offset the closed inset as a whole: flattening caps per segment leaves
+/// radial steps at shallow turns. Use the same band for pruning and export.
+fn rim_band<'a>(
+    rings: impl Iterator<Item = &'a [Point]>,
+    width: f64,
+    resolution: crate::geom::Resolution,
+) -> Result<ContourSet, AccuracyError> {
+    let rings = rings
+        .map(|ring| ring.iter().map(|p| [p.x, p.y]).collect())
+        .collect();
+    let inset = ContourSet::from_rings(rings, FillRule::NonZero, rim_resolution(resolution))?;
+    let outer = inset.disk_dilate(width / 2.)?;
+    let inner = inset.disk_erode(width / 2.)?;
+    outer.difference(&inner)
+}
+
+impl super::DenseCopperBalanceResult {
+    /// Filled perimeter of the solved web. All rim rings share one aperture.
+    pub fn rim_region(&self) -> Result<ContourSet, AccuracyError> {
+        let mut rims = self.web.iter().filter(|line| line.rim).peekable();
+        let Some(first) = rims.peek() else {
+            return Ok(ContourSet::empty(self.usable.resolution));
+        };
+        let width = first.width_mm;
+        rim_band(
+            rims.map(|line| line.points.as_slice()),
+            width,
+            self.usable.resolution,
+        )
+    }
 }
 
 type VertexKey = (i64, i64);
@@ -122,7 +153,7 @@ fn rim_voids(
             .or_default()
             .push((edge.start, edge.end));
     }
-    let resolution = rim_resolution(resolution).strict();
+    let resolution = rim_resolution(resolution);
     let mut rings = boundary.to_vec();
     for (width_um, segments) in by_width {
         for chain in chain_segments(&segments) {
@@ -155,7 +186,6 @@ struct Judge<'a> {
     rim: &'a RimLine,
     rim_edges: &'a [ClippedEdge],
     wall_index: BBoxIndex,
-    band_error: f64,
     pitch: f64,
     min_void_inradius: f64,
 }
@@ -200,7 +230,7 @@ impl RimWindow {
         }
     }
 
-    fn refresh(&mut self, band: &[ContourSet], judge: &Judge<'_>) -> Result<(), AccuracyError> {
+    fn refresh(&mut self, band: &ContourSet, judge: &Judge<'_>) -> Result<(), AccuracyError> {
         let resolution = judge.usable.resolution;
         'grow: loop {
             let window = self.window;
@@ -214,14 +244,12 @@ impl RimWindow {
                 return Ok(());
             }
             let boundary = self.boundary.get_or_insert_with(|| {
-                band.iter()
-                    .filter(|part| part.bbox.intersects(window))
-                    .flat_map(ContourSet::bounded_rings)
+                band.bounded_rings()
                     .filter(|(_, bounds)| bounds.intersects(window))
                     .filter_map(|(r, _)| clip_ring(r, window))
                     .collect()
             });
-            let open = rim_voids(window, boundary, judge.band_error, &walls, resolution)?;
+            let open = rim_voids(window, boundary, band.uncertainty_mm, &walls, resolution)?;
             let inner = window.expand(-1e-6);
             let inside = |b: BBox| inner.contains_point(b.min) && inner.contains_point(b.max);
             self.slivers.clear();
@@ -467,7 +495,7 @@ struct WebBuilder<'a> {
 struct Perimeter {
     width: f64,
     rings: Vec<Vec<Point>>,
-    band: Vec<ContourSet>,
+    band: ContourSet,
     windows: Vec<RimWindow>,
 }
 
@@ -719,16 +747,11 @@ impl<'a> WebBuilder<'a> {
             _ => Perimeter {
                 width: rim_w,
                 rings: boundary_rings.to_vec(),
-                band: self.rim_band(boundary_rings, rim_w)?,
+                band: rim_band(boundary_rings.iter().map(Vec::as_slice), rim_w, resolution)?,
                 windows: RimWindow::cover(self.usable.bbox, resolution),
             },
         };
         let windows = &mut perimeter.windows;
-        let band_error = perimeter
-            .band
-            .iter()
-            .map(|part| part.uncertainty_mm)
-            .fold(0., f64::max);
 
         let cell_radius = self.lattice.pitch_mm / SQRT_3;
         let min_copper = self.profile.min_copper_web_mm;
@@ -791,7 +814,6 @@ impl<'a> WebBuilder<'a> {
                         .map(|e| e.bbox(0.5 * e.width_mm()))
                         .collect(),
                 ),
-                band_error,
                 pitch: self.lattice.pitch_mm,
                 min_void_inradius: self.profile.minimum_partial_void_inradius_mm(),
             };
@@ -828,31 +850,6 @@ impl<'a> WebBuilder<'a> {
         }
 
         unreachable!("loop returns on final pass")
-    }
-
-    /// Union consecutive strokes in bounded batches. Each batch winds once
-    /// inside its copper, so the window's nonzero fill unites overlaps across
-    /// batches without building a panel-sized intersection graph.
-    fn rim_band(
-        &self,
-        boundary_rings: &[Vec<Point>],
-        rim_w: f64,
-    ) -> Result<Vec<ContourSet>, AccuracyError> {
-        let resolution = rim_resolution(self.usable.resolution).strict();
-        let mut band = Vec::new();
-        for line in boundary_rings {
-            let (pieces, error) = stroke_rings(line, rim_w, resolution.accuracy)?;
-            let mut pieces = pieces.into_iter();
-            while pieces.len() > 0 {
-                let batch = pieces.by_ref().take(RIM_BATCH_SEGMENTS).collect();
-                band.push(ContourSet::from_regularized(
-                    simplify_rings(batch, FillRule::NonZero),
-                    resolution,
-                    error,
-                ));
-            }
-        }
-        Ok(band)
     }
 
     fn classify_deep_cells(
@@ -2119,9 +2116,10 @@ mod tests {
             .unwrap()
     }
 
-    fn stroke_web(polylines: &[HoneycombPolyline], res: Resolution) -> ContourSet {
+    fn stroke_walls(polylines: &[HoneycombPolyline], res: Resolution) -> ContourSet {
         let fills: Vec<_> = polylines
             .iter()
+            .filter(|line| !line.rim)
             .filter_map(|poly| {
                 let c = polyline_contour(&poly.points)?;
                 let filled = stroke_to_fill(&[c], StrokeStyle::round(poly.width_mm), res.accuracy)
@@ -2133,8 +2131,25 @@ mod tests {
     }
 
     #[test]
+    fn shallow_rim_turn_preserves_half_width() {
+        let turn = Point::new(5., 0.);
+        let ring = [
+            Point::ZERO,
+            turn,
+            Point::new(10., 0.4),
+            Point::new(5., 5.),
+            Point::ZERO,
+        ];
+        let resolution = Resolution::default().with_accuracy(V1.accuracy);
+        let band = rim_band(std::iter::once(ring.as_slice()), 0.4, resolution).unwrap();
+        assert_eq!(band.ring_count(), 2);
+        let depth = -band.prepare_query().signed_distance(turn).unwrap().mm;
+        assert!((depth - 0.2).abs() < 0.001, "{depth}");
+    }
+
+    #[test]
     fn buried_chords_preserve_the_round_stroke_union() {
-        let res = rim_resolution(Resolution::default()).strict();
+        let res = rim_resolution(Resolution::default());
         for (dx, dy) in [(1., 0.), (0.7, 0.1), (0.02, -0.03), (-0.5, 0.2), (0., 0.)] {
             // A short next segment can end inside the cap. Its infinite
             // strip would hide chords that its actual outline leaves exposed.
@@ -2187,6 +2202,7 @@ mod tests {
             .map(|i| wall(corners[i], corners[(i + 1) % corners.len()]))
             .collect::<Vec<_>>();
         let mut windows = RimWindow::cover(usable.bbox, usable.resolution);
+        let band = ContourSet::empty(usable.resolution);
         let mut slivers = |walls: &[ClippedEdge]| {
             let rim = RimLine::new(&[], 0.);
             let judge = Judge {
@@ -2196,12 +2212,11 @@ mod tests {
                 wall_index: BBoxIndex::new(
                     walls.iter().map(|e| e.bbox(0.5 * e.width_mm())).collect(),
                 ),
-                band_error: 0.,
                 pitch: V1.pitch_mm,
                 min_void_inradius: V1.minimum_partial_void_inradius_mm(),
             };
             for w in &mut windows {
-                w.refresh(&[], &judge).unwrap();
+                w.refresh(&band, &judge).unwrap();
             }
             windows
                 .iter()
@@ -2412,19 +2427,11 @@ mod tests {
                 interior_cell_edge: false,
                 sites: (site, site),
             };
-            // Subdivide the first straight so the two sides of the notch
-            // meet at a batch boundary. The joint must still close the pocket.
-            let split = (0..RIM_BATCH_SEGMENTS - 1)
-                .map(|i| Point::new(i as f64 / (RIM_BATCH_SEGMENTS - 1) as f64, 1.))
-                .chain(rim[1..].iter().copied())
-                .collect();
-            for boundary in [rim.to_vec(), split] {
-                let mut edges = vec![wall];
-                test_builder(&usable, &query, Point::ZERO)
-                    .prune_and_measure_area(&[boundary], 0.2, &mut edges)
-                    .unwrap();
-                assert_eq!(edges.len(), kept, "notch bottom {bottom}");
-            }
+            let mut edges = vec![wall];
+            test_builder(&usable, &query, Point::ZERO)
+                .prune_and_measure_area(&[rim.to_vec()], 0.2, &mut edges)
+                .unwrap();
+            assert_eq!(edges.len(), kept, "notch bottom {bottom}");
         }
     }
 
@@ -2496,7 +2503,7 @@ mod tests {
             .prune_and_measure_area(&[], 0.2, &mut edges)
             .unwrap();
         assert_eq!(edges.len(), 11);
-        let emitted = stroke_web(&assemble_polylines(&edges, 0.2, &[]), res).area();
+        let emitted = stroke_walls(&assemble_polylines(&edges, 0.2, &[]), res).area();
         assert!(
             (reported - emitted).abs() < 0.003,
             "reported {reported}, emitted {emitted}"
@@ -2620,7 +2627,12 @@ mod tests {
 
     fn assert_web_clean(safe: &ContourSet, res: &DenseCopperBalanceResult) -> ContourSet {
         let profile = DenseCopperBalanceProfile::V1;
-        let copper = stroke_web(&res.web, safe.resolution);
+        let rim = res
+            .rim_region()
+            .unwrap()
+            .rebudget(safe.resolution.accuracy)
+            .unwrap();
+        let copper = stroke_walls(&res.web, safe.resolution).union(&rim).unwrap();
         let leakage = copper.difference(safe).unwrap().area();
         assert!(leakage <= 1e-3, "leakage={leakage}");
 
