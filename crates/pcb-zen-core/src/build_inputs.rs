@@ -8,6 +8,9 @@ use std::sync::{Mutex, OnceLock};
 pub struct BuildInputs {
     files: Mutex<BTreeSet<String>>,
     directories: Mutex<BTreeSet<String>>,
+    // Watch only changes to the set of immediate child directories here.
+    // A new subtree may contain a package that overrides a vendored dependency.
+    subdirectory_parents: Mutex<BTreeSet<String>>,
 }
 
 static INPUTS: OnceLock<BuildInputs> = OnceLock::new();
@@ -33,6 +36,18 @@ pub(crate) fn manifest(dir: &Path) {
             .lock()
             .unwrap()
             .insert(dir.join("pcb.toml").to_string_lossy().into_owned());
+    }
+}
+
+pub(crate) fn subdirectory_parent(dir: &Path) {
+    if let Some(inputs) = INPUTS.get()
+        && dir.is_absolute()
+    {
+        inputs
+            .subdirectory_parents
+            .lock()
+            .unwrap()
+            .insert(dir.to_string_lossy().into_owned());
     }
 }
 

@@ -288,13 +288,13 @@ fn discover_package_dirs<F: FileProvider>(
             {
                 result.push((dir.clone(), rel_path.to_path_buf()));
             } else if depth > 0 {
-                // Discovery cares about manifests, not every sibling returned by read_dir.
                 crate::build_inputs::manifest(&dir);
             }
 
             if depth == WORKSPACE_DISCOVERY_MAX_DEPTH {
                 continue;
             }
+            crate::build_inputs::subdirectory_parent(&dir);
             next_level.extend(
                 entries
                     .into_iter()

@@ -3,18 +3,61 @@
 use pcb_test_utils::assert_snapshot;
 use pcb_test_utils::sandbox::Sandbox;
 
-fn build_inputs(sandbox: &mut Sandbox, success: bool) -> serde_json::Value {
+fn build_inputs(sandbox: &mut Sandbox, target: &str, success: bool) -> serde_json::Value {
     let output = sandbox
         .env("PCB_BUILD_INPUTS", "inputs.json")
-        .run("pcbc", ["build", "--offline", "--netlist", "board.zen"])
+        .run("pcbc", ["build", "--offline", "--netlist", target])
         .stdout_capture()
         .stderr_capture()
         .unchecked()
         .run()
         .unwrap();
     assert_eq!(output.status.success(), success, "{output:?}");
-    let bytes = std::fs::read(sandbox.default_cwd().join("inputs.json")).unwrap();
+    let path = sandbox.default_cwd().join("inputs.json");
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
     serde_json::from_slice(&bytes).unwrap()
+}
+
+#[test]
+fn build_inputs_refuse_existing_files_and_symlinks() {
+    let mut sandbox = Sandbox::new().with_workspace();
+    let root = sandbox.default_cwd().to_path_buf();
+    sandbox
+        .write("board.zen", "value = 1")
+        .write("inputs.json", "{}");
+    std::os::unix::fs::symlink("pcb.toml", root.join("alias")).unwrap();
+    std::os::unix::fs::symlink("missing", root.join("dangling")).unwrap();
+    for path in ["pcb.toml", "board.zen", "inputs.json", "alias", "dangling"] {
+        let before = std::fs::read(root.join(path)).ok();
+        let output = sandbox
+            .env("PCB_BUILD_INPUTS", path)
+            .run("pcbc", ["build", "--offline", "board.zen"])
+            .stderr_capture()
+            .unchecked()
+            .run()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("Failed to initialize build inputs")
+        );
+        assert_eq!(std::fs::read(root.join(path)).ok(), before);
+    }
+}
+
+#[test]
+fn directory_builds_leave_empty_inputs_when_parent_ignore_rules_select_targets() {
+    let mut sandbox = Sandbox::new().with_workspace();
+    sandbox
+        .init_git()
+        .write(".gitignore", "board/draft.zen\n")
+        .write("board/pcb.toml", "")
+        .write("board/main.zen", "value = 1")
+        .write("board/draft.zen", "invalid =");
+    let empty = serde_json::json!({"files": [], "directories": [], "subdirectory_parents": []});
+    assert_eq!(build_inputs(&mut sandbox, "board", true), empty);
+    sandbox.write(".gitignore", "");
+    assert_eq!(build_inputs(&mut sandbox, "board", false), empty);
 }
 
 #[test]
@@ -45,7 +88,7 @@ builtin.add_property("schematic_path", "sch")
         .write("unrelated.zen", "")
         .write("assets/unrelated.custom", "");
     std::os::unix::fs::symlink("assets", root.join("alias")).unwrap();
-    let report = build_inputs(&mut sandbox, true);
+    let report = build_inputs(&mut sandbox, "board.zen", true);
     let files: Vec<String> = serde_json::from_value(report["files"].clone()).unwrap();
     assert!(files.windows(2).all(|w| w[0] < w[1]));
     assert!(files.iter().all(|p| std::path::Path::new(p).is_absolute()));
@@ -71,26 +114,38 @@ builtin.add_property("schematic_path", "sch")
 
 #[test]
 fn build_inputs_include_package_and_vendored_manifests() {
-    let mut sandbox = Sandbox::new().with_workspace();
+    let mut sandbox = Sandbox::new();
+    sandbox.cwd("design");
     let root = sandbox.default_cwd().canonicalize().unwrap();
     sandbox
-        .write("vendor/github.com/example/pkg/1.0.0/pcb.toml", "")
-        .write("vendor/github.com/example/pkg/1.0.0/lib.zen", "data = 42")
+        .write(
+            "pcb.toml",
+            "[workspace]\npcb-version = \"0.4\"\nrepository = \"github.com/example/design\"\n",
+        )
+        .write("vendor/github.com/example/design/pkg/1.0.0/pcb.toml", "")
+        .write(
+            "vendor/github.com/example/design/pkg/1.0.0/lib.zen",
+            "data = 42",
+        )
         .write(
             "board/pcb.toml",
-            "[dependencies]\n\"github.com/example/pkg\" = \"1.0.0\"\n",
+            "[dependencies]\n\"github.com/example/design/pkg\" = \"1.0.0\"\n",
         )
         .write(
             "board/board.zen",
-            "load(\"github.com/example/pkg/lib.zen\", \"data\")\nprint(data)",
+            "load(\"github.com/example/design/pkg/lib.zen\", \"data\")\nprint(data)",
         )
         .cwd(root.join("board"));
-    let report = build_inputs(&mut sandbox, true);
+    let report = build_inputs(&mut sandbox, "board.zen", true);
+    assert_eq!(
+        report["subdirectory_parents"],
+        serde_json::json!([root, root.join("board")])
+    );
     for input in [
         "pcb.toml",
         "board/pcb.toml",
-        "vendor/github.com/example/pkg/1.0.0/pcb.toml",
-        "vendor/github.com/example/pkg/1.0.0/lib.zen",
+        "vendor/github.com/example/design/pkg/1.0.0/pcb.toml",
+        "vendor/github.com/example/design/pkg/1.0.0/lib.zen",
     ] {
         assert!(
             report["files"]
@@ -100,13 +155,23 @@ fn build_inputs_include_package_and_vendored_manifests() {
             "missing {input}: {report}"
         );
     }
+    sandbox
+        .write("../pkg/pcb.toml", "")
+        .write("../pkg/lib.zen", "data = 43");
+    let updated = build_inputs(&mut sandbox, "board.zen", true);
+    assert!(
+        updated["files"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!(root.join("pkg/lib.zen")))
+    );
 }
 
 #[test]
-fn build_inputs_keep_missing_files_but_clear_stale_reports_on_resolution_failure() {
+fn build_inputs_keep_missing_files_but_are_empty_on_resolution_failure() {
     let mut sandbox = Sandbox::new().with_workspace();
     sandbox.write("board.zen", "value = File(\"missing.dat\")");
-    let report = build_inputs(&mut sandbox, false);
+    let report = build_inputs(&mut sandbox, "board.zen", false);
     let missing = sandbox
         .default_cwd()
         .canonicalize()
@@ -121,8 +186,8 @@ fn build_inputs_keep_missing_files_but_clear_stale_reports_on_resolution_failure
     );
     sandbox.write("pcb.toml", "[");
     assert_eq!(
-        build_inputs(&mut sandbox, false),
-        serde_json::json!({"files": [], "directories": []})
+        build_inputs(&mut sandbox, "board.zen", false),
+        serde_json::json!({"files": [], "directories": [], "subdirectory_parents": []})
     );
 }
 

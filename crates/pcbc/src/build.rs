@@ -14,6 +14,7 @@ use rayon::prelude::*;
 use serde_json::Value as JsonValue;
 use starlark::collections::SmallMap;
 use std::collections::{BTreeMap, HashSet};
+use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing::{info_span, instrument};
@@ -441,17 +442,25 @@ enum TargetOutput {
 }
 
 pub fn execute(args: BuildArgs) -> Result<()> {
-    let report = std::env::var_os("PCB_BUILD_INPUTS")
-        .map(|path| (PathBuf::from(path), build_inputs::start()));
-    if let Some((path, inputs)) = &report {
-        // Clear any previous result before resolution. An empty dependency set
-        // tells the watcher to retry on any change if we never reach evaluation.
-        std::fs::write(path, serde_json::to_vec(inputs)?)
+    let report = if let Some(path) = std::env::var_os("PCB_BUILD_INPUTS") {
+        let path = PathBuf::from(path);
+        let file = std::fs::File::create_new(&path)
             .with_context(|| format!("Failed to initialize build inputs at {}", path.display()))?;
-        for target in &args.paths {
+        // Retry on any change after early failures or directory discovery, whose
+        // target list depends on ignore rules outside the workspace.
+        serde_json::to_writer(&file, &build_inputs::BuildInputs::default())?;
+        if let [target] = args.paths.as_slice()
+            && target.is_file()
+        {
+            let inputs = build_inputs::start();
             build_inputs::file(target);
+            Some((file, inputs))
+        } else {
+            None
         }
-    }
+    } else {
+        None
+    };
     anyhow::ensure!(
         !(args.netlist && args.diagnostics.as_deref() == Some(Path::new("-"))),
         "--diagnostics - cannot be used with --netlist because both write JSON to stdout"
@@ -580,11 +589,12 @@ pub fn execute(args: BuildArgs) -> Result<()> {
         std::mem::forget(eval_state);
     }
 
-    if let Some((path, inputs)) = &report
+    if let Some((mut file, inputs)) = report
         && !zen_files.is_empty()
     {
-        std::fs::write(path, serde_json::to_vec(inputs)?)
-            .with_context(|| format!("Failed to write build inputs to {}", path.display()))?;
+        file.rewind()?;
+        file.write_all(&serde_json::to_vec(inputs)?)
+            .context("Failed to write build inputs")?;
     }
 
     if let Some(output_path) = &args.diagnostics {
