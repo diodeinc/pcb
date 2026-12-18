@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
-use crate::accessors::{CharacteristicsData, IpcAccessor};
-use serde::Serialize;
+use crate::accessors::{Alternative, CharacteristicsData, IpcAccessor};
+use serde::{Deserialize, Serialize};
 
 /// Export the populated IPC BOM using its selected AVL parts and supplier metadata.
 /// Missing selections remain exportable; unrelated items without MPNs stay separate.
@@ -95,6 +95,9 @@ pub struct BomLine {
     pub manufacturer: Option<String>,
     pub description: Option<String>,
     pub dnp: bool,
+    /// Authored constraints are independent of the selected AVL part.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub design_entry: Option<serde_json::Value>,
     /// All extracted characteristics, including the original engineering-unit
     /// strings used by the CLI's typed generic-component adapter.
     pub characteristics: CharacteristicsData,
@@ -118,7 +121,7 @@ pub fn extract_bom_lines(accessor: &IpcAccessor) -> Vec<BomLine> {
             let mut avl = accessor.lookup_avl(item.oem_design_number_ref);
             avl.alternatives.append(&mut characteristics.alternatives);
             characteristics.alternatives = avl.alternatives;
-            let mut approved = std::mem::take(&mut characteristics.design_alternatives);
+            let mut designs = std::mem::take(&mut characteristics.design_entries);
             let description = item
                 .description
                 .map(|symbol| ipc.resolve(symbol).to_string())
@@ -129,8 +132,12 @@ pub fn extract_bom_lines(accessor: &IpcAccessor) -> Vec<BomLine> {
                     continue;
                 }
                 let mut characteristics = characteristics.clone();
-                // Approved substitutes never override a selected AVL part.
-                for alt in approved.remove(designator).unwrap_or_default() {
+                let design_entry = designs.remove(designator);
+                let approved = design_entry
+                    .as_ref()
+                    .and_then(|entry| entry.get("alternatives"))
+                    .and_then(|alts| Vec::<Alternative>::deserialize(alts).ok());
+                for alt in approved.unwrap_or_default() {
                     let selected = avl.primary_mpn.as_ref() == Some(&alt.mpn)
                         && avl.primary_manufacturer.as_ref() == Some(&alt.manufacturer);
                     if !selected && !characteristics.alternatives.contains(&alt) {
@@ -147,6 +154,7 @@ pub fn extract_bom_lines(accessor: &IpcAccessor) -> Vec<BomLine> {
                     manufacturer: avl.primary_manufacturer.clone(),
                     description: description.clone(),
                     dnp: ref_des.populate == Some(false),
+                    design_entry,
                     characteristics,
                 });
             }
@@ -170,6 +178,7 @@ pub fn extract_bom_lines(accessor: &IpcAccessor) -> Vec<BomLine> {
                 manufacturer: None,
                 description: None,
                 dnp: false,
+                design_entry: None,
                 characteristics: CharacteristicsData {
                     package: component
                         .package_ref

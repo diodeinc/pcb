@@ -323,7 +323,7 @@ impl Bom {
                     manufacturer: instance.manufacturer(),
                     description: trim_description(instance.description()),
                     package: instance.package(),
-                    value: instance.string_attr(&["Value", "value"]),
+                    value: instance.string_attr(&["value", "Value"]),
                     alternatives: instance.alternatives_attr(),
                     generic_data: detect_generic_component(instance),
                     dnp: instance.dnp(),
@@ -655,6 +655,13 @@ mod tests {
         assert_eq!(entry.mpn.as_deref(), Some("ALT-100"));
         assert_eq!(entry.value.as_deref(), Some("Legacy"));
         assert!(entry.manufacturer.is_none());
+
+        let instance = schematic.instances.values_mut().next().unwrap();
+        instance.add_attribute("value", AttributeValue::String("Canonical".into()));
+        assert_eq!(
+            schematic.bom().entries["U"].value.as_deref(),
+            Some("Canonical")
+        );
     }
 
     #[test]

@@ -14,12 +14,6 @@ pub struct Alternative {
     pub manufacturer: String,
 }
 
-#[derive(Deserialize)]
-struct DesignEntry {
-    #[serde(default)]
-    alternatives: Vec<Alternative>,
-}
-
 /// Extracted characteristics data from IPC-2581 BOM items
 ///
 /// This is an intermediate representation that decouples raw IPC-2581
@@ -32,7 +26,7 @@ pub struct CharacteristicsData {
     pub path: Option<String>,
     pub alternatives: Vec<Alternative>,
     #[serde(skip)]
-    pub(crate) design_alternatives: BTreeMap<String, Vec<Alternative>>,
+    pub(crate) design_entries: BTreeMap<String, serde_json::Value>,
     pub properties: BTreeMap<String, String>,
     pub component_type: Option<String>,
     pub resistance: Option<String>,
@@ -65,10 +59,9 @@ impl<'a> IpcAccessor<'a> {
                     .name
                     .and_then(|s| self.ipc.resolve(s).strip_prefix("DesignEntry:"))
                     && let Some(value) = textual.value
-                    && let Ok(entry) = serde_json::from_str::<DesignEntry>(self.ipc.resolve(value))
+                    && let Ok(Some(entry)) = serde_json::from_str(self.ipc.resolve(value))
                 {
-                    data.design_alternatives
-                        .insert(name.into(), entry.alternatives);
+                    data.design_entries.insert(name.into(), entry);
                 }
                 continue;
             }
