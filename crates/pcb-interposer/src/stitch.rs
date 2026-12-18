@@ -82,7 +82,8 @@ def add(item, layer, poly, extra=0):
 
 # Per-layer obstacle masks back the in-pad rescue: a through-via at a
 # pad center clears its own face by construction but must still clear
-# the opposite face's copper.
+# the copper of every other layer it crosses: the opposite face's, and
+# an inner signal layer's tracks.
 layer_obstacles = {pcbnew.F_Cu: pcbnew.SHAPE_POLY_SET(), pcbnew.B_Cu: pcbnew.SHAPE_POLY_SET()}
 
 for track in board.GetTracks():
@@ -90,8 +91,7 @@ for track in board.GetTracks():
     add(track, layer, envelope, ENVELOPE_EXTRA)
     if track.GetNetCode() != gnd:
         add(track, layer, obstacles)
-        if layer in layer_obstacles:
-            add(track, layer, layer_obstacles[layer])
+        add(track, layer, layer_obstacles.setdefault(layer, pcbnew.SHAPE_POLY_SET()))
 
 gnd_land_centers = []
 for footprint in board.GetFootprints():
@@ -256,9 +256,10 @@ def in_pad_via(x, y, top, radius):
     if any((ox - x) ** 2 + (oy - y) ** 2 < (radius + VIA_RADIUS) ** 2 for ox, oy in vias + accepted):
         return
     # In-pad candidates: the via clears this face inside its own pad, but
-    # each spot must clear the opposite face's copper and keep its own
-    # distance from every already-placed via.
-    opposite = layer_obstacles[pcbnew.B_Cu if top else pcbnew.F_Cu]
+    # each spot must clear the copper of every other layer and keep its
+    # own distance from every already-placed via.
+    own = pcbnew.F_Cu if top else pcbnew.B_Cu
+    crossed = [mask for layer, mask in layer_obstacles.items() if layer != own]
     step = pcbnew.FromMM(0.35)
     spots = [(x, y)] + [
         (x + round(step * math.cos(k * math.pi / 3)), y + round(step * math.sin(k * math.pi / 3)))
@@ -268,7 +269,7 @@ def in_pad_via(x, y, top, radius):
         (
             s
             for s in spots
-            if not opposite.Collide(pcbnew.VECTOR2I(*s))
+            if not any(mask.Collide(pcbnew.VECTOR2I(*s)) for mask in crossed)
             and all(
                 (ox - s[0]) ** 2 + (oy - s[1]) ** 2 >= RESCUE_SEP * RESCUE_SEP
                 for ox, oy in accepted
@@ -481,6 +482,7 @@ for _ in range(3):
                 break
         if spot is not None:
             add_via(spot)
+            stitched.add((spot.x, spot.y))
             bridged += 1
             placed = True
     if not placed or not filler.Fill(board.Zones()):
