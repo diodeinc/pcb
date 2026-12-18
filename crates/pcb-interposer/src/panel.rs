@@ -57,8 +57,9 @@ pub struct Panel {
 
 impl Panel {
     /// The panel turned face down, left to right: what a bed sees of a
-    /// panel probed on its top face.
-    pub fn mirrored(mut self) -> Self {
+    /// panel probed on its top face. For the panel's own features only,
+    /// before [`Panel::with_tile`] adds the fixture plate's.
+    fn mirrored(mut self) -> Self {
         let width = self.width;
         let flip = |[x, y]: [f64; 2]| [width - x, y];
         for outline in &mut self.outline {
@@ -89,6 +90,45 @@ impl Panel {
         self.face_down = !self.face_down;
         self
     }
+
+    /// Add the folded A7 tile's corner tooling (fixture connector plate
+    /// registration) at the sheet's origin corner, where the S13 lands
+    /// are ([`crate::pattern::oriented_s13`]); exactly coincident holes
+    /// collapse. The tile is the fixture's, not the panel's: it stays put
+    /// however the panel lies.
+    fn with_tile(mut self) -> Self {
+        let (mate_w, mate_h) = mate_dims(self.width, self.height);
+        let inset = CORNER_TOOLING_INSET_MM;
+        let mut tile_holes: Vec<[f64; 2]> = Vec::new();
+        for xy in [
+            [inset, inset],
+            [mate_w - inset, inset],
+            [mate_w - inset, mate_h - inset],
+            [inset, mate_h - inset],
+        ] {
+            if !self
+                .holes
+                .iter()
+                .any(|(hole, _)| (hole[0] - xy[0]).abs() < EPS && (hole[1] - xy[1]).abs() < EPS)
+            {
+                self.holes.push((xy, CORNER_TOOLING_DIA_MM));
+                tile_holes.push(xy);
+            }
+        }
+        // Rail fiducials can land next to a tile corner hole (their positions
+        // depend on the packed board's dimensions). The tile is the fixture
+        // contract and cannot move, so the colliding fiducial copy is dropped
+        // instead — the others carry the registration.
+        let clear_of_tile = |fid: &[f64; 2]| {
+            tile_holes.iter().all(|hole| {
+                let d = ((hole[0] - fid[0]).powi(2) + (hole[1] - fid[1]).powi(2)).sqrt();
+                d >= CORNER_TOOLING_DIA_MM / 2.0 + 1.5
+            })
+        };
+        self.fids_top.retain(clear_of_tile);
+        self.fids_bottom.retain(clear_of_tile);
+        self
+    }
 }
 
 /// One outline primitive. Arcs carry a KiCad-style mid point.
@@ -105,8 +145,22 @@ pub enum Outline {
     },
 }
 
-/// Extract the panel features from an imported IPC-2581 file.
+/// Extract the panel features from an imported IPC-2581 file, for a panel
+/// lying face up.
 pub fn extract(design: &Design) -> Result<Panel> {
+    extract_facing(design, false)
+}
+
+/// [`extract`], for a panel that lies `face_down` when its top face is
+/// the probed one. Its own features turn over with it, left to right; the
+/// fixture plate's registration holes do not.
+pub fn extract_facing(design: &Design, face_down: bool) -> Result<Panel> {
+    let panel = features(design)?;
+    Ok(if face_down { panel.mirrored() } else { panel }.with_tile())
+}
+
+/// The panel's own features, face up.
+fn features(design: &Design) -> Result<Panel> {
     let doc = &design.geometry;
     let (_, step) = root_step(doc).context("panel has no step")?;
     let profile = step
@@ -229,38 +283,6 @@ pub fn extract(design: &Design) -> Result<Panel> {
     if holes.is_empty() {
         bail!("panel has no non-plated tooling holes; is this a board-array file?");
     }
-
-    // The folded A7 tile's corner tooling (fixture connector plate
-    // registration); exactly coincident holes collapse.
-    let (mate_w, mate_h) = mate_dims(width, height);
-    let inset = CORNER_TOOLING_INSET_MM;
-    let mut tile_holes: Vec<[f64; 2]> = Vec::new();
-    for xy in [
-        [inset, inset],
-        [mate_w - inset, inset],
-        [mate_w - inset, mate_h - inset],
-        [inset, mate_h - inset],
-    ] {
-        if !holes
-            .iter()
-            .any(|(hole, _)| (hole[0] - xy[0]).abs() < EPS && (hole[1] - xy[1]).abs() < EPS)
-        {
-            holes.push((xy, CORNER_TOOLING_DIA_MM));
-            tile_holes.push(xy);
-        }
-    }
-    // Rail fiducials can land next to a tile corner hole (their positions
-    // depend on the packed board's dimensions). The tile is the fixture
-    // contract and cannot move, so the colliding fiducial copy is dropped
-    // instead — the others carry the registration.
-    let clear_of_tile = |fid: &[f64; 2]| {
-        tile_holes.iter().all(|hole| {
-            let d = ((hole[0] - fid[0]).powi(2) + (hole[1] - fid[1]).powi(2)).sqrt();
-            d >= CORNER_TOOLING_DIA_MM / 2.0 + 1.5
-        })
-    };
-    fids_top.retain(clear_of_tile);
-    fids_bottom.retain(clear_of_tile);
 
     Ok(Panel {
         width,

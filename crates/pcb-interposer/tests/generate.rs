@@ -1070,6 +1070,39 @@ fn module_options() -> Options {
     }
 }
 
+/// A panel lying face down turns its own tooling over with it, but the
+/// S13 fixture plate's registration holes stay at the tile's corners,
+/// where the bed's lands are.
+#[test]
+fn a_face_down_panel_keeps_the_tile_registration() {
+    let (_, design) = import(MODULE_PANEL);
+    let panel = pcb_interposer::panel::extract_facing(&design, true).expect("panel extracts");
+    assert_eq!((panel.width, panel.height), (148.0, 210.0));
+    assert!(panel.face_down);
+    let hole = |at: [f64; 2]| {
+        panel
+            .holes
+            .iter()
+            .any(|&(hole, _)| (hole[0] - at[0]).abs() < 1e-6 && (hole[1] - at[1]).abs() < 1e-6)
+    };
+    // The panel's own corner holes, (3, 207) and (145, 3) face up, turn
+    // over left to right.
+    assert!(
+        hole([145.0, 207.0]) && hole([3.0, 3.0]),
+        "{:?}",
+        panel.holes
+    );
+    // The folded A7 tile, 74 x 105 mm at the origin corner: one corner
+    // is the panel's own turned hole, the other three are added.
+    for corner in [[3.0, 3.0], [71.0, 3.0], [71.0, 102.0], [3.0, 102.0]] {
+        assert!(hole(corner), "{corner:?} of {:?}", panel.holes);
+    }
+    assert_eq!(panel.holes.len(), 5, "{:?}", panel.holes);
+    for land in pcb_interposer::pattern::oriented_s13(panel.width, panel.height) {
+        assert!(land.xy[0] < 74.0 && land.xy[1] < 105.0, "{land:?}");
+    }
+}
+
 #[test]
 fn larger_panel_lies_over_the_bed() {
     let path = std::env::temp_dir().join(format!("module-panel-{}.xml", std::process::id()));
