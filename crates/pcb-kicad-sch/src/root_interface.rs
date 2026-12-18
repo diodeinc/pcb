@@ -6,19 +6,20 @@ use anyhow::{Context, Result, bail};
 use pcb_sch::{AttributeValue, InstanceRef, Schematic};
 use serde_json::Value;
 
-/// Net names keyed by netlist id, shared by every signature walker.
-pub(crate) fn net_names_by_id(netlist: &Schematic) -> Result<BTreeMap<u64, &str>> {
-    let mut names = BTreeMap::new();
+/// Nets keyed by netlist id, shared by every signature walker.
+pub(crate) fn nets_by_id(netlist: &Schematic) -> Result<BTreeMap<u64, &pcb_sch::Net>> {
+    let mut nets = BTreeMap::new();
     for net in netlist.nets.values() {
-        if let Some(previous) = names.insert(net.id, net.name.as_str()) {
+        if let Some(previous) = nets.insert(net.id, net) {
             bail!(
-                "nets '{previous}' and '{}' have the same id {}",
+                "nets '{}' and '{}' have the same id {}",
+                previous.name,
                 net.name,
                 net.id
             );
         }
     }
-    Ok(names)
+    Ok(nets)
 }
 
 /// A signature-net callback: dotted io path, resolved net name, the leaf
@@ -35,7 +36,7 @@ pub(crate) fn visit_signature_nets(
     signature: &Value,
     owner: &str,
     strict: bool,
-    net_names: &BTreeMap<u64, &str>,
+    nets: &BTreeMap<u64, &pcb_sch::Net>,
     visit: &mut SignatureNetVisitor,
 ) -> Result<()> {
     let Some(parameters) = signature.get("parameters").and_then(Value::as_array) else {
@@ -62,7 +63,7 @@ pub(crate) fn visit_signature_nets(
             io_name,
             owner,
             strict,
-            net_names,
+            nets,
             visit,
         )?;
     }
@@ -75,7 +76,7 @@ fn visit_signature_value(
     io_path: &str,
     owner: &str,
     strict: bool,
-    net_names: &BTreeMap<u64, &str>,
+    nets: &BTreeMap<u64, &pcb_sch::Net>,
     visit: &mut SignatureNetVisitor,
 ) -> Result<()> {
     if let Some(net) = value.get("Net").and_then(Value::as_object) {
@@ -86,10 +87,13 @@ fn visit_signature_value(
             .get("id")
             .and_then(Value::as_u64)
             .with_context(|| format!("{owner} signature net {io_path} has no integer id"))?;
-        let net_name = net_names.get(&id).with_context(|| {
+        let resolved = nets.get(&id).with_context(|| {
             format!("{owner} signature net {io_path} references unknown net id {id}")
         })?;
-        return visit(io_path, net_name, value, default_value);
+        if resolved.kind == "NotConnected" {
+            return Ok(());
+        }
+        return visit(io_path, resolved.name.as_str(), value, default_value);
     }
 
     let Some(fields) = value
@@ -118,7 +122,7 @@ fn visit_signature_value(
             &nested_path,
             owner,
             false,
-            net_names,
+            nets,
             visit,
         )?;
     }
@@ -136,13 +140,13 @@ pub(crate) fn ports_by_net(
     let Some(AttributeValue::Json(signature)) = module.attributes.get("__signature") else {
         return Ok(BTreeMap::new());
     };
-    let net_names = net_names_by_id(netlist)?;
+    let nets = nets_by_id(netlist)?;
     let mut ports = BTreeMap::<String, BTreeSet<String>>::new();
     visit_signature_nets(
         signature,
         &format!("module '{module_ref}'"),
         true,
-        &net_names,
+        &nets,
         &mut |io_path, net_name, _value, default_value| {
             // A default symbol represents the endpoint directly, so the
             // external interface port does not need a persisted endpoint.
@@ -172,13 +176,13 @@ pub(crate) fn symbol_ports_by_net(
     let Some(AttributeValue::Json(signature)) = module.attributes.get("__signature") else {
         return Ok(BTreeMap::new());
     };
-    let net_names = net_names_by_id(netlist)?;
+    let nets = nets_by_id(netlist)?;
     let mut ports = BTreeMap::<String, BTreeSet<String>>::new();
     visit_signature_nets(
         signature,
         &format!("module '{module_ref}'"),
         true,
-        &net_names,
+        &nets,
         &mut |io_path, net_name, _value, default_value| {
             if default_value.and_then(net_symbol_value).is_some() {
                 ports
@@ -263,5 +267,52 @@ mod tests {
             ports["CSI_A_CLK_P"],
             BTreeSet::from(["CSI_A.CLK.P".to_string()])
         );
+    }
+
+    #[test]
+    fn skips_nets_marked_not_connected_in_netlist() {
+        let module = ModuleRef::from_path(Path::new("/tmp/root.zen"), "root");
+        let root_ref = InstanceRef::new(module.clone(), Vec::new());
+        let mut root = Instance::module(module);
+        root.attributes.insert(
+            "__signature".to_string(),
+            AttributeValue::Json(serde_json::json!({
+                "parameters": [{
+                    "name": "NC_PORT",
+                    "is_config": false,
+                    "value": {
+                        "Net": {
+                            "id": 9,
+                            "name": "NC_NET",
+                            "kind": "Net",
+                            "properties": {}
+                        }
+                    },
+                    "default_value": {
+                        "Net": {
+                            "id": 9,
+                            "name": "NC_NET",
+                            "kind": "Net",
+                            "properties": {
+                                "__symbol_value": "NC_SYM"
+                            }
+                        }
+                    }
+                }]
+            })),
+        );
+        let mut netlist = Schematic::new();
+        netlist.root_ref = Some(root_ref.clone());
+        netlist.add_instance(root_ref.clone(), root);
+        netlist.add_net(Net {
+            kind: "NotConnected".to_string(),
+            id: 9,
+            name: "NC_NET".to_string(),
+            ports: Vec::new(),
+            properties: Default::default(),
+        });
+
+        assert!(ports_by_net(&netlist, &root_ref).unwrap().is_empty());
+        assert!(symbol_ports_by_net(&netlist, &root_ref).unwrap().is_empty());
     }
 }

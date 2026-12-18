@@ -1,0 +1,11 @@
+"""A child module with one port complete inside the child and one wired on root."""
+
+Project(name="RootWithInternalNet", path="kicad", layout=False)
+
+Child = Module("internal_net_child.zen")
+Resistor = Module("@stdlib/generics/Resistor.zen")
+
+EXT_SIG = Net("EXT_SIG")
+
+Child(name="CHILD", EXTERNAL=EXT_SIG)
+Resistor(name="R_EXT", value="10kohms", package="0402", P1=EXT_SIG, P2=Net("ROOT_ONLY"))

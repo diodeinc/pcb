@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use pcb_sch::InstanceRef;
 
 use crate::{
-    SchDocument, SchItem, SchPage, SymbolInstance, SymbolSlotKey,
+    Point, SchDocument, SchItem, SchPage, SymbolInstance, SymbolSlotKey,
     connectivity::kicad::{PagesByFile, page_instances},
     deterministic_uuid,
     kicad::find_child,
@@ -218,7 +218,7 @@ pub(crate) fn sheet_id(module_path: &str) -> String {
 pub(crate) fn prune_obsolete_pages(
     document: &mut SchDocument,
     modules: &[LinkedModule],
-) -> Result<()> {
+) -> Result<Vec<(String, Point)>> {
     let module_paths = document
         .pages
         .iter()
@@ -294,9 +294,25 @@ pub(crate) fn prune_obsolete_pages(
             break;
         }
     }
+    let mut removed_anchors = Vec::new();
     for (parent, child, sheet_id) in relationships {
         if !retained.contains(&child) {
-            document.pages[parent]
+            let parent_page = &mut document.pages[parent];
+            if retained.contains(&parent) {
+                for item in &parent_page.items {
+                    if let SchItem::Sheet(sheet) = item
+                        && sheet.id == sheet_id
+                    {
+                        removed_anchors.extend(
+                            sheet
+                                .pins
+                                .iter()
+                                .map(|pin| (parent_page.id.clone(), pin.at)),
+                        );
+                    }
+                }
+            }
+            parent_page
                 .items
                 .retain(|item| !matches!(item, SchItem::Sheet(sheet) if sheet.id == sheet_id));
         }
@@ -307,7 +323,7 @@ pub(crate) fn prune_obsolete_pages(
         index += 1;
         keep
     });
-    Ok(())
+    Ok(removed_anchors)
 }
 
 pub(crate) fn is_descendant(path: &str, ancestor: &str) -> bool {

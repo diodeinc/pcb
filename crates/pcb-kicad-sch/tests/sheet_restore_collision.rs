@@ -40,16 +40,23 @@ fn restoring_a_sheet_repairs_connectivity_introduced_at_its_pin() {
         .items
         .iter()
         .find_map(|item| match item {
-            SchItem::Label(label) if label.text == "SINK" => Some(label.at),
+            SchItem::Sheet(sheet) if sheet.file.value == "FILTER_B.kicad_sch" => sheet
+                .pins
+                .iter()
+                .find(|pin| pin.name == "OUTPUT")
+                .map(|pin| pin.at),
             _ => None,
         })
-        .expect("fixture drives SINK on the root page");
+        .expect("FILTER_B has an OUTPUT sheet pin for SINK");
 
     // Model user wiring added while the restored sheet was absent. Without
     // its pin, this merely extends SINK; placing the sheet makes the wire
     // incorrectly join FILTER_A.INPUT (SOURCE) to SINK.
     root.items.retain(|item| {
-        !matches!(item, SchItem::Label(label) if label.text == "SOURCE" && label.at == source_pin)
+        !matches!(
+            item,
+            SchItem::NoConnect(marker) if marker.at == source_pin || marker.at == sink
+        )
     });
     let elbow = Point::new(sink.x + 25.4, source_pin.y);
     root.items.extend([
