@@ -20,9 +20,9 @@ use pcb_ir::geom::copper_balance::{
     SpatialCopperBalanceLayerRequest, SpatialCopperBalanceRequest, StackMomentField,
     generate_spatial_dense_copper_balance,
 };
-use pcb_ir::geom::path::{ContourBuf, PathCmd, stroke_to_fill};
+use pcb_ir::geom::path::ContourBuf;
 use pcb_ir::geom::region::{rings_to_contours, simplify_shapes};
-use pcb_ir::geom::{ContourSet, FillRule, PathOp, Point, StrokeStyle};
+use pcb_ir::geom::{ContourSet, FillRule, PathOp, Point};
 use serde::Serialize;
 
 use crate::ipc2581::Ipc2581;
@@ -366,7 +366,7 @@ pub fn balance_features(result: &DenseCopperBalanceResult) -> Result<BalanceFeat
             ..BalanceFeatureSets::default()
         }),
         DenseCopperBalanceMode::Perforated { .. } => {
-            let mut web = ipc_region_features(&rim_region(result)?)?;
+            let mut web = ipc_region_features(&result.rim_region()?)?;
             web.extend(ipc_web_features(&result.web));
             Ok(BalanceFeatureSets {
                 web,
@@ -374,35 +374,6 @@ pub fn balance_features(result: &DenseCopperBalanceResult) -> Result<BalanceFeat
             })
         }
     }
-}
-
-/// The copper of the round-stroked perimeter rim rings, as one filled region.
-fn rim_region(result: &DenseCopperBalanceResult) -> Result<ContourSet> {
-    let resolution = result.usable.resolution;
-    let mut outlines = Vec::new();
-    for rim in result.web.iter().filter(|polyline| polyline.rim) {
-        let Some((&first, rest)) = rim.points.split_first() else {
-            continue;
-        };
-        let ring = ContourBuf::new(
-            std::iter::once(PathCmd::move_to(first))
-                .chain(rest.iter().map(|&point| PathCmd::line_to(point)))
-                .collect(),
-        );
-        outlines.extend(
-            stroke_to_fill(
-                &[ring],
-                StrokeStyle::round(rim.width_mm),
-                resolution.accuracy,
-            )?
-            .unwrap_or_default(),
-        );
-    }
-    Ok(ContourSet::from_contours(
-        &outlines,
-        FillRule::NonZero,
-        resolution,
-    )?)
 }
 
 fn ipc_web_features(polylines: &[HoneycombPolyline]) -> Vec<SetFeature> {
