@@ -39,9 +39,8 @@ See the [file-backed example](../examples/dfm-pdk.toml) for conditional limits
 and more rule families, and the [PDK types](../src/commands/dfm/pdk.rs) for the
 complete accepted fields. The example is illustrative, not a qualified process.
 
-One PDK file is a kit with named profiles. A built-in name such as
-`jlcpcb-1oz` selects both a kit and one profile. A built-in name without a
-profile, such as `jlc`, and a custom file select the profile from the design:
+One PDK file is a kit with named profiles. Both built-in kits and custom
+files select the profile from the design:
 the first executable profile whose `profile.support` the design meets,
 `drill_spans` included, trying
 `default_profile` first and then the other profiles in name order. The report
@@ -92,7 +91,7 @@ The schema gives each kind of constraint one place:
   (`copper_layers`, `board_thickness`, `outer_copper_weight`,
   `inner_copper_weight`, and `templates` of `name`, `default`, and
   `dielectric_gaps_mm`), each build with inner layers. JLCPCB's are
-  generated into `pdks/jlcpcb.toml` by `pdks/update_jlcpcb_stackups.py`.
+  generated into `pdks/global.toml` by `pdks/update_jlcpcb_stackups.py`.
 - `rules.board` holds limits on the whole board: `surface_finish` and
   `soldermask_color` list the values `allowed`, and `size` states a
   `minimum`, a `maximum`, or both as two board extents.
@@ -136,8 +135,8 @@ A profile's `technologies` list qualifies flexible designs. A stackup whose
 dielectric material is polyimide (or Kapton) is `flex`, or `rigid_flex` when a
 rigid dielectric material is stated too. Automatic selection considers only the
 profiles that list that technology; a profile that lists none states no process
-and never qualifies a flexible design. When neither the selected nor
-an explicitly named profile qualifies it, no rule of the PDK applies and the
+and never qualifies a flexible design. When no profile qualifies the design,
+no rule of the PDK applies and the
 check stops as `incomplete`, naming the materials and the missing process; it
 never judges a flex board against rigid copper-weight, thickness, or
 soldermask limits, nor passes it. A design that states no flexible material
@@ -493,9 +492,11 @@ pcb dfm board.zen -o board.dfm
 synchronizing it first, and checks the canonical board. Use `pcb ipc dfm check`
 to inspect existing manufacturing files.
 
-`--pdk` defaults to `standard` and accepts an exact built-in name or a TOML
-path. `standard`, `advanced`, `jlc`, `jlcpcb-1oz`, and `ipc-1a` through
-`ipc-3c` are bundled. `ipc` selects the opinionated Class 2 / Producibility Level B default.
+Use `--pdk standard` for US bare board fabrication and `--pdk global` for
+Global fabrication. `pcb dfm` and `pcb ipc dfm check` default to `standard`;
+`pcb quote` and the board editor default to Global fabrication.
+Older selectors still work for existing scripts, including pinned profiles.
+`--pdk` also accepts a TOML path.
 Use `./standard` to select a same-named file. Both sources use the same parser
 and checks. `--layout-target` accepts
 `board` or `board-array` and defaults to `board-array`.
@@ -508,13 +509,16 @@ The bundled TOML files own the exact thresholds and source citations:
   Both profiles retain stronger Diode limits and tighten weaker ones to the
   most relaxed JLCPCB 1 oz values. This is Diode policy, not a qualified
   manufacturer's process.
-- [`jlcpcb`](../pdks/jlcpcb.toml) covers a subset of JLCPCB's rigid FR-4 service
+- [`global`](../pdks/global.toml) covers a subset of JLCPCB's rigid FR-4 service
   for 2–32 copper layers, even counts only: JLCPCB quotes no 3-, 5- or
-  7-layer board. `jlc` selects `one-ounce` or `two-ounce` by finished
-  outer copper weight; `jlcpcb-1oz` fixes `one-ounce`. Track width and spacing
+  7-layer board. `global` selects `one-ounce` or `two-ounce` by finished
+  outer copper weight. Track width and spacing
   depend on each layer's weight. Profiles also check board thickness, finish,
   soldermask color, and size; outer copper outside 1 oz or 2 oz fails support.
-- [`advanced`](../pdks/advanced.toml) covers rigid boards a fine-line fab's
+
+Additional TOML files are available by path:
+
+- [`advanced.toml`](../pdks/advanced.toml) covers rigid boards a fine-line fab's
   instant quote prices: 1–8 copper layers, 1 oz outer and 0.5–2 oz inner
   copper, through holes only, ENIG or immersion silver, green or black mask.
   Where those quotes priced a tighter design, its minimum sits just below that
@@ -530,7 +534,7 @@ The bundled TOML files own the exact thresholds and source citations:
   the fab publishes a range per layer count rather than nominal values. Slot,
   hole-to-hole and soldermask limits, which the fab does not publish, are the
   standard kit's.
-- [`ipc`](../pdks/ipc.toml) preserves Classes 1–3 crossed with Producibility
+- [`ipc.toml`](../pdks/ipc.toml) preserves Classes 1–3 crossed with Producibility
   Levels A–C as executable **partial Diode baselines**, not IPC profile matrices.
   Aspect-ratio, hole-to-copper, and hole/slot-to-edge limits vary by level, not
   class. Diode chose these opinionated values using IPC design topics as context;
@@ -538,7 +542,7 @@ The bundled TOML files own the exact thresholds and source citations:
   and do not imply IPC certification. A pass covers only the selected profile's
   `coverage` metadata and enabled checks.
 
-The JLCPCB kit deliberately omits the one-layer NPTH-only service, heavier copper,
+The Global kit deliberately omits the one-layer NPTH-only service, heavier copper,
 thicker boards for 12 or more layers, thickness-dependent size limits,
 the HASL exclusion for boards of 0.4 mm and thinner,
 local 3 mil BGA exceptions, dielectric layup templates, and panel spacing,
@@ -548,7 +552,7 @@ minimums. Plated-slot clearance and enclosure remain outside the kit's coverage.
 are rigid FR-4 only: JLCPCB's flex service is not qualified here, so a polyimide
 design checked with it stops as `incomplete` rather than failing rigid limits.
 
-Both copper-weight profiles in the standard and JLC kits use these tight
+Both copper-weight profiles in the Standard and Global kits use these tight
 dimensional review bands. Below the minimum is an error; from the minimum to
 below the target is a warning; the target or above passes.
 
@@ -559,14 +563,14 @@ below the target is a warning; the target or above passes.
 | Standard | NPTH-to-copper | 0.190 | 0.200 |
 | Standard | Routed-edge-to-copper | 0.371 | 0.381 (15 mil) |
 | Standard | PTH-to-PTH drill spacing | 0.400 | 0.450 |
-| JLC | NPTH-, nonplated-slot-, and routed-edge-to-copper | 0.190 | 0.200 |
+| Global | NPTH-, nonplated-slot-, and routed-edge-to-copper | 0.190 | 0.200 |
 
 These bands are Diode review policy, not manufacturer-qualified
 fabrication tolerances. JLC's published clearance minimum remains 0.20 mm;
 a warning still calls for review of that requirement. Other limits and existing
 advisory tiers are unchanged.
 
-The JLC kit also lowers five error floors below JLC's published minimums:
+The Global kit also lowers five error floors below JLC's published minimums:
 
 | Profile | Check | Minimum (mm) | Target (mm) | JLC published (mm) |
 | --- | --- | --- | --- | --- |
@@ -646,7 +650,7 @@ findings or geometry.
   exact TOML `source`, SHA-256, and the selected profile's `support`: the
   `copper_layers` range (`exact`, `minimum`, and `maximum`) and the other
   support bounds as the PDK states them. `profile_selection` names the
-  `profile`, its `mode` (`explicit` or `automatic`), and the `rejected`
+  `profile`, its `mode` (`automatic` or `explicit` for a pinned profile), and the `rejected`
   profiles tried before it, each with the `reasons` it does not fit.
 - `summary`: rule counts by status, `findings`, `errors` and `warnings` by
   severity, and `unresolved`, the measurements no rule could decide.

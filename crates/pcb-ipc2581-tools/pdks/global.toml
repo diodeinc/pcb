@@ -2,10 +2,10 @@ schema_version = 2
 default_profile = "one-ounce"
 
 [pdk]
-id = "jlcpcb-rigid-fr4"
-name = "JLCPCB rigid FR-4"
+id = "global"
+name = "Global"
 revision = "mouse-bites-2026-11-12"
-manufacturer = "JLCPCB"
+manufacturer = "Diode"
 process = "Rigid FR-4, 1 oz or 2 oz outer copper"
 
 [sources.hole-pair-review-guidance]
@@ -84,32 +84,32 @@ even_copper_layers = true
 outer_copper_weight = ["2 oz"]
 
 [[rules.drilling.hole_diameter]]
-id = "jlc.drilling.minimum_via_hole_diameter"
+id = "global.drilling.minimum_via_hole_diameter"
 select = { hole = "via" }
 limit = { minimum = "0.15 mm", preferred = "0.20 mm" }
 source = "jlc-capabilities"
 
 [[rules.drilling.hole_diameter]]
-id = "jlc.drilling.minimum_pth_hole_diameter"
+id = "global.drilling.minimum_pth_hole_diameter"
 select = { hole = "pth" }
 limit = { minimum = "0.15 mm", preferred = "0.50 mm" }
 source = "jlc-capabilities"
 
 [[rules.drilling.hole_diameter]]
-id = "jlc.drilling.minimum_npth_hole_diameter"
+id = "global.drilling.minimum_npth_hole_diameter"
 select = { hole = "npth" }
 # Published service minimum; smaller NPTHs risk solder/mask blockage.
 limit = { minimum = "0.50 mm" }
 source = "jlc-capabilities"
 
 [[rules.drilling.hole_diameter]]
-id = "jlc.drilling.minimum_mouse_bite_hole_diameter"
+id = "global.drilling.minimum_mouse_bite_hole_diameter"
 select = { hole = "mouse_bite" }
 limit = { minimum = "15 mil" }
 source = "mouse-bite-order-evidence"
 
 [[rules.drilling.slot_width]]
-id = "jlc.drilling.minimum_plated_slot_width"
+id = "global.drilling.minimum_plated_slot_width"
 select = { plating = "plated" }
 cases = [
   { id = "2-layer", when = { copper_layers = { exact = 2 } }, limit = { minimum = "0.50 mm" } },
@@ -118,55 +118,55 @@ cases = [
 source = "jlc-capabilities"
 
 [[rules.drilling.slot_width]]
-id = "jlc.drilling.minimum_nonplated_slot_width"
+id = "global.drilling.minimum_nonplated_slot_width"
 select = { plating = "nonplated" }
 limit = { minimum = "1.0 mm" }
 source = "jlc-capabilities"
 
 [[rules.drilling.hole_to_hole_clearance]]
-id = "jlc.drilling.minimum_hole_clearance.via_via"
+id = "global.drilling.minimum_hole_clearance.via_via"
 select = { first_hole = "via", second_hole = "via" }
 limit = { minimum = "0.199 mm", preferred = "0.20 mm" }
 source = "precision-review-guidance"
 
 [[rules.drilling.hole_to_hole_clearance]]
-id = "jlc.drilling.minimum_hole_clearance.via_pth"
+id = "global.drilling.minimum_hole_clearance.via_pth"
 select = { first_hole = "via", second_hole = "pth" }
 limit = { preferred = "0.45 mm" }
 source = "hole-pair-review-guidance"
 
 [[rules.drilling.hole_to_hole_clearance]]
-id = "jlc.drilling.minimum_hole_clearance.via_npth"
+id = "global.drilling.minimum_hole_clearance.via_npth"
 select = { first_hole = "via", second_hole = "npth" }
 limit = { preferred = "0.45 mm" }
 source = "hole-pair-review-guidance"
 
 [[rules.drilling.hole_to_hole_clearance]]
-id = "jlc.drilling.minimum_hole_clearance.pth_pth"
+id = "global.drilling.minimum_hole_clearance.pth_pth"
 select = { first_hole = "pth", second_hole = "pth" }
 limit = { minimum = "0.40 mm", preferred = "0.45 mm" }
 source = "precision-review-guidance"
 
 [[rules.drilling.hole_to_hole_clearance]]
-id = "jlc.drilling.minimum_hole_clearance.pth_npth"
+id = "global.drilling.minimum_hole_clearance.pth_npth"
 select = { first_hole = "pth", second_hole = "npth" }
 limit = { preferred = "0.45 mm" }
 source = "hole-pair-review-guidance"
 
 [[rules.drilling.hole_to_hole_clearance]]
-id = "jlc.drilling.minimum_hole_clearance.npth_npth"
+id = "global.drilling.minimum_hole_clearance.npth_npth"
 select = { first_hole = "npth", second_hole = "npth" }
 limit = { preferred = "0.45 mm" }
 source = "hole-pair-review-guidance"
 
 [[rules.copper.annular_ring]]
-id = "jlc.copper.minimum_via_annular_ring"
+id = "global.copper.minimum_via_annular_ring"
 select = { hole = "via" }
 limit = { minimum = "0.05 mm", preferred = "0.075 mm" }
 source = "jlc-capabilities"
 
 [[rules.copper.annular_ring]]
-id = "jlc.copper.minimum_pth_annular_ring"
+id = "global.copper.minimum_pth_annular_ring"
 profiles = ["one-ounce"]
 select = { hole = "pth" }
 cases = [
@@ -176,7 +176,7 @@ cases = [
 source = "jlc-capabilities"
 
 [[rules.copper.annular_ring]]
-id = "jlc.copper.minimum_pth_annular_ring_2oz"
+id = "global.copper.minimum_pth_annular_ring_2oz"
 profiles = ["two-ounce"]
 select = { hole = "pth" }
 limit = { minimum = "0.250 mm", preferred = "0.254 mm" }
@@ -186,25 +186,25 @@ source = "precision-review-guidance"
 # ring of copper around the hole for the sealing film and recommends a
 # 0.45 mm NPTH pad annular ring.
 [[rules.copper.annular_ring]]
-id = "jlc.copper.npth_land_annular_ring"
+id = "global.copper.npth_land_annular_ring"
 select = { hole = "npth" }
 limit = { preferred = "0.45 mm" }
 source = "jlc-capabilities"
 
 [[rules.copper.hole_clearance]]
-id = "jlc.copper.minimum_hole_clearance.via"
+id = "global.copper.minimum_hole_clearance.via"
 select = { hole = "via" }
 limit = { minimum = "0.20 mm" }
 source = "jlc-capabilities"
 
 [[rules.copper.hole_clearance]]
-id = "jlc.copper.minimum_hole_clearance.npth"
+id = "global.copper.minimum_hole_clearance.npth"
 select = { hole = "npth" }
 limit = { minimum = "0.19 mm", preferred = "0.20 mm" }
 source = "clearance-review-guidance"
 
 [[rules.copper.hole_clearance]]
-id = "jlc.copper.minimum_hole_clearance.pth"
+id = "global.copper.minimum_hole_clearance.pth"
 select = { hole = "pth" }
 cases = [
   { id = "outer", when = { copper = { position = "outer" } }, limit = { minimum = "0.24 mm", preferred = "0.35 mm" } },
@@ -213,14 +213,14 @@ cases = [
 source = "precision-review-guidance"
 
 [[rules.copper.slot_clearance]]
-id = "jlc.copper.minimum_nonplated_slot_clearance"
+id = "global.copper.minimum_nonplated_slot_clearance"
 select = { plating = "nonplated" }
 limit = { minimum = "0.19 mm", preferred = "0.20 mm" }
 source = "clearance-review-guidance"
 
 # Track width and spacing depend on each layer's own finished copper weight.
 [[rules.copper.feature_width]]
-id = "jlc.copper.minimum_feature_width"
+id = "global.copper.minimum_feature_width"
 cases = [
   { id = "2-layer-1oz", when = { copper_layers = { exact = 2 }, copper = { position = "outer", weight = "1 oz" } }, limit = { minimum = "0.10 mm" } },
   { id = "2-layer-2oz", when = { copper_layers = { exact = 2 }, copper = { position = "outer", weight = "2 oz" } }, limit = { minimum = "0.16 mm" } },
@@ -233,7 +233,7 @@ cases = [
 source = "jlc-capabilities"
 
 [[rules.copper.clearance]]
-id = "jlc.copper.minimum_clearance"
+id = "global.copper.minimum_clearance"
 cases = [
   { id = "2-layer-1oz", when = { copper_layers = { exact = 2 }, copper = { position = "outer", weight = "1 oz" } }, limit = { minimum = "0.10 mm" } },
   { id = "2-layer-2oz", when = { copper_layers = { exact = 2 }, copper = { position = "outer", weight = "2 oz" } }, limit = { minimum = "0.16 mm" } },
@@ -246,23 +246,23 @@ cases = [
 source = "jlc-capabilities"
 
 [[rules.copper.board_edge_clearance]]
-id = "jlc.copper.minimum_board_edge_clearance"
+id = "global.copper.minimum_board_edge_clearance"
 limit = { minimum = "0.19 mm", preferred = "0.20 mm" }
 source = "clearance-review-guidance"
 
 [[rules.copper.vscore_clearance]]
-id = "jlc.copper.minimum_vscore_clearance"
+id = "global.copper.minimum_vscore_clearance"
 limit = { minimum = "0.40 mm" }
 source = "jlc-capabilities"
 
 [[rules.soldermask.web]]
-id = "jlc.soldermask.minimum_web"
+id = "global.soldermask.minimum_web"
 profiles = ["one-ounce"]
 limit = { preferred = "0.10 mm" }
 source = "diode-mask-guidance"
 
 [[rules.soldermask.web]]
-id = "jlc.soldermask.minimum_web_2oz"
+id = "global.soldermask.minimum_web_2oz"
 profiles = ["two-ounce"]
 limit = { preferred = "0.20 mm" }
 source = "jlc-capabilities"
@@ -271,7 +271,7 @@ source = "jlc-capabilities"
 # jlc-capabilities: "2.5 mm and above are for 12+ layer PCBs only". The
 # stackup templates also list some at fewer layers; the capability page wins.
 [[rules.stackup.board_thickness]]
-id = "jlc.stackup.board_thickness"
+id = "global.stackup.board_thickness"
 cases = [
   { id = "up-to-11-layer", when = { copper_layers = { minimum = 1, maximum = 11 } }, limit = { nominal = ["0.4 mm", "0.6 mm", "0.8 mm", "1.0 mm", "1.2 mm", "1.6 mm", "2.0 mm"], tolerance = "0.1 mm", tolerance_percent = 10 } },
   { id = "12-layer-and-up", when = { copper_layers = { minimum = 12, maximum = 32 } }, limit = { nominal = ["0.4 mm", "0.6 mm", "0.8 mm", "1.0 mm", "1.2 mm", "1.6 mm", "2.0 mm", "2.5 mm", "3.0 mm", "3.2 mm", "3.5 mm", "4.0 mm", "4.5 mm"], tolerance = "0.1 mm", tolerance_percent = 10 } },
@@ -279,13 +279,13 @@ cases = [
 source = "jlc-capabilities"
 
 [[rules.stackup.copper_weight]]
-id = "jlc.stackup.outer_copper_weight"
+id = "global.stackup.outer_copper_weight"
 select = { position = "outer" }
 limit = { allowed = ["1 oz", "2 oz"] }
 source = "jlc-capabilities"
 
 [[rules.stackup.copper_weight]]
-id = "jlc.stackup.inner_copper_weight"
+id = "global.stackup.inner_copper_weight"
 select = { position = "inner" }
 limit = { allowed = ["0.5 oz", "1 oz", "2 oz"] }
 source = "jlc-capabilities"
@@ -293,12 +293,12 @@ source = "jlc-capabilities"
 # 0.025 mm absorbs rounding and prepreg press-out variation (7628 spans
 # 0.188-0.218 mm across JLC templates) but not a missing or extra ply.
 [[rules.stackup.dielectric_gaps]]
-id = "jlc.stackup.dielectric_gaps"
+id = "global.stackup.dielectric_gaps"
 limit = { tolerance = "0.025 mm" }
 source = "jlc-stackup-templates"
 
 [[rules.board.surface_finish]]
-id = "jlc.board.surface_finish"
+id = "global.board.surface_finish"
 cases = [
   { id = "up-to-5-layer", when = { copper_layers = { minimum = 2, maximum = 5 } }, limit = { allowed = ["hasl", "lead_free_hasl", "enig", "osp"] } },
   { id = "6-layer-and-up", when = { copper_layers = { minimum = 6, maximum = 32 } }, limit = { allowed = ["enig", "osp"] } },
@@ -306,12 +306,12 @@ cases = [
 source = "jlc-capabilities"
 
 [[rules.board.soldermask_color]]
-id = "jlc.board.soldermask_color"
+id = "global.board.soldermask_color"
 limit = { allowed = ["green", "purple", "red", "yellow", "blue", "white", "black"] }
 source = "jlc-capabilities"
 
 [[rules.board.size]]
-id = "jlc.board.size"
+id = "global.board.size"
 cases = [
   { id = "2-layer", when = { copper_layers = { exact = 2 } }, limit = { minimum = ["3 mm", "3 mm"], maximum = ["670 mm", "600 mm"] } },
   { id = "4-layer", when = { copper_layers = { minimum = 3, maximum = 5 } }, limit = { minimum = ["3 mm", "3 mm"], maximum = ["663 mm", "593 mm"] } },

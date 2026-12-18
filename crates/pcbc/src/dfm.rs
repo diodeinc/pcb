@@ -18,7 +18,7 @@ pub struct DfmArgs {
     /// Path to a .zen, .kicad_pcb, or .kicad_pro file. Checks the saved layout as-is.
     #[arg(value_name = "FILE", value_hint = clap::ValueHint::FilePath)]
     pub file: PathBuf,
-    /// Built-in PDK name or fabrication PDK TOML path
+    /// Fabrication PDK: standard (US), global (Global), or a TOML path
     #[arg(long, default_value = "standard")]
     pub pdk: PathBuf,
     /// Write the full report, a SQLite database, to this path. A JSON summary
