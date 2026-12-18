@@ -53,7 +53,7 @@ struct ReleaseInfo {
     git_hash: String,
     staging_dir: PathBuf,
     layout: Option<ReleaseLayout>,
-    design_bom: design_bom::DesignBom,
+    design_bom: Vec<pcb_sch::bom::UngroupedBomEntry>,
     output_dir: PathBuf,
     output_name: String,
     suppress: Vec<String>,
@@ -415,7 +415,7 @@ fn preflight_board_release(
             git_hash,
             staging_dir,
             layout: None,
-            design_bom: Default::default(),
+            design_bom: Vec::new(),
             output_dir,
             output_name,
             suppress: options.suppress.clone(),
@@ -720,12 +720,12 @@ fn run_release_preflight(
                 return Ok(());
             }
         }
-        if !options.exclude.contains(&ArtifactType::Ipc2581) {
-            info.design_bom = design_bom::from_schematic(&schematic)?;
-        }
+    }
+    let bom = schematic.bom();
+    if info.layout.is_some() && !options.exclude.contains(&ArtifactType::Ipc2581) {
+        info.design_bom = bom.filter_excluded().ungrouped_entries();
     }
     if options.check_bom_offers {
-        let bom = schematic.bom();
         diagnostics.extend(execute_task("Checking BOM offers", start_time, |_| {
             Ok(check_bom_offers(&info.zen_path, &bom))
         })?);

@@ -317,7 +317,9 @@ impl Bom {
                 let designator = instance.reference_designator.clone().unwrap();
                 let path = instance_ref.instance_path.join(".");
                 let bom_entry = BomEntry {
-                    mpn: instance.mpn(),
+                    mpn: instance
+                        .mpn()
+                        .or_else(|| instance.string_attr(&["__bom_mpn"])),
                     manufacturer: instance.manufacturer(),
                     description: trim_description(instance.description()),
                     package: instance.package(),
@@ -633,6 +635,24 @@ mod tests {
             internal_connectivity: Default::default(),
             symbol_positions: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn dnp_preserves_an_authored_mpn_without_a_manufacturer() {
+        let instance = test_instance(HashMap::from([
+            ("__bom_mpn".into(), AttributeValue::String("ALT-100".into())),
+            ("dnp".into(), AttributeValue::Boolean(true)),
+        ]));
+        let mut schematic = Schematic::new();
+        schematic.add_instance(
+            crate::InstanceRef::new(instance.type_ref.clone(), vec!["U".into()]),
+            instance,
+        );
+        let bom = schematic.bom();
+        let entry = &bom.entries["U"];
+        assert!(entry.dnp);
+        assert_eq!(entry.mpn.as_deref(), Some("ALT-100"));
+        assert!(entry.manufacturer.is_none());
     }
 
     #[test]

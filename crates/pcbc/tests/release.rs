@@ -685,8 +685,16 @@ fn test_publish_board_full() {
                 .unwrap()
         })
         .collect::<Vec<_>>();
+    let schematic: pcb_sch::Schematic = serde_json::from_reader(
+        File::open(manufacturing.parent().unwrap().join("netlist.json")).unwrap(),
+    )
+    .unwrap();
+    let expected = schematic.bom().filter_excluded().ungrouped_entries();
     assert_eq!(entries.len(), 5);
-    assert!(entries.iter().all(|entry| entry["fields"].is_object()));
+    assert_eq!(entries.len(), expected.len());
+    for line in expected {
+        assert!(entries.contains(&serde_json::to_value(line).unwrap()));
+    }
     assert_snapshot!("publish_full", sb.snapshot_dir(&staging_dir));
 
     let archive = zip::ZipArchive::new(
