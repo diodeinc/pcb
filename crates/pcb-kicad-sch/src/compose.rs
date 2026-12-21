@@ -2352,6 +2352,86 @@ fn apply_connectivity_repair(
     Ok(())
 }
 
+struct DriverTargets {
+    root_page: usize,
+    targets: BTreeMap<String, Vec<PinTarget>>,
+    specs: BTreeMap<String, net_symbols::NetSymbolSpec>,
+    root_ports: BTreeMap<String, BTreeSet<String>>,
+}
+
+fn driver_targets(
+    document: &SchDocument,
+    netlist: &Schematic,
+    nets: &BTreeSet<String>,
+) -> Result<DriverTargets> {
+    let root_page = document
+        .root_page_ids
+        .iter()
+        .find_map(|id| document.pages.iter().position(|page| &page.id == id))
+        .context("KiCad schematic project has no loaded root page")?;
+    let expected_slots = component_slots::component_symbols(netlist)?
+        .into_iter()
+        .map(|(slot, _)| slot)
+        .collect::<BTreeSet<_>>();
+    let placed = placed_symbols_from_document(document, &expected_slots)?;
+    let targets = connectivity_targets(netlist, &placed, nets)?;
+    let specs = net_symbols::specs(netlist)?;
+    let root_ports = netlist
+        .root_ref
+        .as_ref()
+        .map(|root| root_interface::ports_by_net(netlist, root))
+        .transpose()?
+        .unwrap_or_default();
+    Ok(DriverTargets {
+        root_page,
+        targets,
+        specs,
+        root_ports,
+    })
+}
+
+impl DriverTargets {
+    fn pin_pages(&self, net: &str) -> BTreeSet<usize> {
+        self.targets
+            .get(net)
+            .into_iter()
+            .flatten()
+            .filter(|pin| !pin.hidden)
+            .map(|pin| pin.page_index)
+            .collect()
+    }
+
+    fn port_page(&self, net: &str) -> Option<usize> {
+        self.root_ports.contains_key(net).then_some(self.root_page)
+    }
+}
+
+/// Power symbols for a read-only preview, keyed by net and then page ID.
+/// Unlike repair planning this does not simulate label placement or cut wires.
+pub fn power_symbol_drivers(
+    document: &SchDocument,
+    netlist: &Schematic,
+    nets: &BTreeSet<String>,
+) -> Result<BTreeMap<String, BTreeMap<String, net_symbols::NetSymbolSpec>>> {
+    if nets.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let drivers = driver_targets(document, netlist, nets)?;
+    let mut result = BTreeMap::new();
+    for net in nets {
+        if let Some(spec) = drivers.specs.get(net) {
+            let mut pages = drivers.pin_pages(net);
+            pages.extend(drivers.port_page(net));
+            let pages = pages
+                .into_iter()
+                .map(|i| (document.pages[i].id.clone(), spec.clone()))
+                .collect();
+            result.insert(net.clone(), pages);
+        }
+    }
+    Ok(result)
+}
+
 /// The name driver a realizer must use for each reconnected net on each page
 /// where the net has visible pins or an interface port. Power-symbol nets use
 /// their netlist symbol; an island cut off from the same net on another page
@@ -2366,25 +2446,9 @@ pub(crate) fn plan_net_driver_kinds(
     if nets.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let root_page = document
-        .root_page_ids
-        .iter()
-        .find_map(|id| document.pages.iter().position(|page| &page.id == id))
-        .context("KiCad schematic project has no loaded root page")?;
-    let expected_slots = component_slots::component_symbols(netlist)?
-        .into_iter()
-        .map(|(slot, _)| slot)
-        .collect::<BTreeSet<_>>();
-    let placed = placed_symbols_from_document(document, &expected_slots)?;
-    let targets = connectivity_targets(netlist, &placed, nets)?;
-    let contexts = page_driver_contexts(document, netlist, root_page)?;
-    let specs = net_symbols::specs(netlist)?;
-    let root_ports = netlist
-        .root_ref
-        .as_ref()
-        .map(|root| root_interface::ports_by_net(netlist, root))
-        .transpose()?
-        .unwrap_or_default();
+    let drivers = driver_targets(document, netlist, nets)?;
+    let DriverTargets { targets, specs, .. } = &drivers;
+    let contexts = page_driver_contexts(document, netlist, drivers.root_page)?;
 
     // The realizer names islands page by page first and globalizes only what
     // stays cut off; decide on the same simulated document.
@@ -2400,12 +2464,9 @@ pub(crate) fn plan_net_driver_kinds(
     let mut kinds = BTreeMap::new();
     for net_name in nets {
         let net_targets = targets.get(net_name).map(Vec::as_slice).unwrap_or(&[]);
-        let mut pages = net_targets
-            .iter()
-            .filter(|target| !target.hidden)
-            .map(|target| target.page_index)
-            .collect::<BTreeSet<_>>();
-        let pin_pages = pages.clone();
+        let pin_pages = drivers.pin_pages(net_name);
+        let mut pages = pin_pages.clone();
+        pages.extend(drivers.port_page(net_name));
         // An island cut off from the same net on another page needs a global
         // driver whatever the page's interface says. This is the realizer's
         // own rule, so a consumer following the intent lands on the same
@@ -2419,9 +2480,6 @@ pub(crate) fn plan_net_driver_kinds(
                 .map(|island| net_targets[island.canonical_target].page_index)
                 .collect::<BTreeSet<_>>()
         };
-        if root_ports.contains_key(net_name) {
-            pages.insert(root_page);
-        }
         // A page whose module interface exposes the net owes it a
         // hierarchical endpoint even when none of the net's pins sit there.
         if !specs.contains_key(net_name) {

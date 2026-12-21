@@ -30,6 +30,7 @@ mod symbol;
 pub mod analysis;
 mod compose;
 
+pub use compose::power_symbol_drivers;
 pub use field_autoplace::{Bounds, autoplace_symbol_fields};
 pub use identity::{
     SymbolSlotKey, canonical_component_path, deterministic_uuid, normalize_schematic_path,
@@ -42,6 +43,7 @@ pub use model::{
     Point, Rotation, SchDocument, SchItem, SchPage, Sheet, SheetPin, Symbol, SymbolDefinition,
     SymbolField, SymbolInstance, SymbolLibrary, TextEffects, TextSize, Wire,
 };
+pub use net_symbols::NetSymbolSpec;
 pub use placement::off_page_warnings;
 pub use project::{
     LoadedProject, MissingSchematic, load_available_project, load_project, project_root_schematics,
