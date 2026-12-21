@@ -270,3 +270,81 @@ fn interposer_keeps_added_parts_from_under_the_shroud() {
         .unwrap_or_else(|| panic!("{placed}"));
     assert!((-91.5..-79.5).contains(&y), "{placed}");
 }
+
+/// `--check` builds nothing: it lists what the panel's test points get
+/// wrong for the fixture the other options ask for, and fails when there
+/// is anything. The module panel's 21 boards need `--mux-swd` to share
+/// the bed's eight cells; without it one press tests eight.
+#[test]
+fn interposer_check_lists_findings_and_builds_nothing() {
+    let mut sandbox = Sandbox::new();
+    sandbox.write("panel.xml", PANEL);
+    let root = sandbox.default_cwd().to_path_buf();
+    let mut check = |args: &[&str]| {
+        let output = sandbox
+            .run(
+                "pcbc",
+                [
+                    "ipc2581",
+                    "interposer",
+                    "panel.xml",
+                    "--bed",
+                    "switchyard-rev1",
+                ]
+                .iter()
+                .chain(args),
+            )
+            .stdout_capture()
+            .stderr_null()
+            .unchecked()
+            .run()
+            .unwrap();
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).to_string(),
+        )
+    };
+
+    let (passed, text) = check(&["--mux-swd", "--check"]);
+    assert!(passed, "{text}");
+    assert!(text.contains("21 of 21 boards tested"), "{text}");
+    assert!(text.ends_with("no findings\n"), "{text}");
+
+    let (passed, text) = check(&["--check", "json"]);
+    assert!(!passed, "{text}");
+    let report: serde_json::Value = serde_json::from_str(&text).expect("a JSON report");
+    assert_eq!(report["verdict"], "fail");
+    assert_eq!(
+        report["tested"]["boards_tested"].as_array().unwrap().len(),
+        8
+    );
+    let findings = report["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "{text}");
+    assert_eq!(findings[0]["code"], "ict.untested");
+    assert_eq!(findings[0]["severity"], "error");
+
+    // Told to, it passes what it found as a warning, and says so.
+    let (passed, text) = check(&["--check", "json", "--check-warn", "ict.untested"]);
+    assert!(passed, "{text}");
+    let report: serde_json::Value = serde_json::from_str(&text).expect("a JSON report");
+    assert_eq!(report["verdict"], "pass");
+    assert_eq!(report["findings"][0]["code"], "ict.untested");
+    assert_eq!(report["findings"][0]["severity"], "warning");
+    // Another code's warning leaves this one an error.
+    let (passed, text) = check(&["--check", "--check-warn", "ict.pitch"]);
+    assert!(!passed, "{text}");
+    assert!(text.starts_with("error: ict.untested: "), "{text}");
+
+    // It is the check's alone: a build takes no telling.
+    let (passed, _) = check(&["--check-warn", "ict.untested", "-o", "out.kicad_pcb"]);
+    assert!(!passed);
+
+    // No file but the panel is there afterwards.
+    let files: Vec<_> = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap())
+        .filter(|entry| entry.file_type().unwrap().is_file())
+        .map(|entry| entry.file_name())
+        .collect();
+    assert_eq!(files, ["panel.xml"]);
+}

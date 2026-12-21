@@ -1375,3 +1375,221 @@ fn probe_buses_leave_the_debug_port_to_a_connector() {
     }
     assert!(map["dropped"].as_array().unwrap().is_empty());
 }
+
+/// `xml` with its one `from` replaced by `to`.
+fn with(xml: &str, from: &str, to: &str) -> String {
+    assert_eq!(xml.matches(from).count(), 1, "{from}");
+    xml.replace(from, to)
+}
+
+/// [`bench_panel`] with holes its locating pins fit and R1 clear of the
+/// bed's dowels: a panel Switchyard's bench finds no fault with. Its
+/// boards' test points are TP1–TP5, 4 mm apart along y = 19 on the
+/// sheet, from x = 19 on board 0 and x = 64 on board 1.
+fn clean_bench_panel() -> String {
+    with(
+        &bench_panel(2.1),
+        r#"<Location x="13.0" y="4.0"/>"#,
+        r#"<Location x="25.0" y="4.0"/>"#,
+    )
+}
+
+fn check_bench(xml: &str, footprints: Footprints) -> pcb_interposer::check::Report {
+    static RUN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let run = RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("check-{}-{run}.xml", std::process::id()));
+    std::fs::write(&path, xml).unwrap();
+    let report = pcb_interposer::check(
+        &path,
+        &Options {
+            footprints,
+            layers: Layers::Four,
+            bed: Bed::SwitchyardRev1,
+            ..Options::default()
+        },
+    );
+    std::fs::remove_file(&path).ok();
+    report
+}
+
+/// A report's findings as (code, test points, board).
+fn found(report: &pcb_interposer::check::Report) -> Vec<(&str, Vec<&str>, Option<u32>)> {
+    report
+        .findings
+        .iter()
+        .map(|finding| {
+            (
+                finding.code.as_str(),
+                finding.refdes.iter().map(String::as_str).collect(),
+                finding.board,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn check_passes_a_panel_that_breaks_nothing() {
+    let report = check_bench(&clean_bench_panel(), Footprints::IctOnly);
+    assert!(report.passed(), "{:?}", report.findings);
+    let tested = report.tested.expect("a plan");
+    assert_eq!(tested.probed_face, "bottom");
+    assert_eq!((tested.boards_total, tested.boards), (2, vec![0, 1]));
+    assert_eq!(tested.contacts, 10);
+}
+
+/// Each constraint a panel can break is a finding of its own code, on
+/// the test points and the board that break it.
+#[test]
+fn check_names_each_constraint_a_panel_breaks() {
+    let clean = clean_bench_panel();
+    // The panel with TP`n` of each board at (x, y) in the board's frame.
+    let tp = |n: u32, x: f64, y: f64| {
+        let at = |place: String| {
+            format!(
+                "<Component refDes=\"TP{n}\" packageRef=\"TestPoint_ICT\" layerRef=\"BOTTOM\" \
+                 part=\"TP{n}\" mountType=\"SMT\">\n          <Location {place}/>"
+            )
+        };
+        with(
+            &clean,
+            &at(format!("x=\"{}\" y=\"15.0\"", 4 * n)),
+            &at(format!("x=\"{x}\" y=\"{y}\"")),
+        )
+    };
+
+    // TP2 2.5 mm from TP1: under the 3.0 mm pitch. At 3.0 mm it is not.
+    let report = check_bench(&tp(2, 6.5, 15.0), Footprints::IctOnly);
+    assert_eq!(found(&report), [("ict.pitch", vec!["TP1", "TP2"], None)]);
+    assert_eq!(report.tested.expect("a plan").contacts, 10);
+    assert!(check_bench(&tp(2, 7.0, 15.0), Footprints::IctOnly).passed());
+
+    // A role on another footprint: left out, or probed when asked to be.
+    let pad = with(
+        &clean,
+        r#"<RefDes name="TP4" packageRef="TestPoint_ICT""#,
+        r#"<RefDes name="TP4" packageRef="TestPoint_Pad_D1.0mm""#,
+    );
+    let report = check_bench(&pad, Footprints::IctOnly);
+    assert_eq!(found(&report), [("ict.footprint", vec!["TP4"], None)]);
+    assert!(report.findings[0].message.contains("not probed"));
+    assert_eq!(report.tested.expect("a plan").contacts, 8);
+    let report = check_bench(&pad, Footprints::Any);
+    assert_eq!(found(&report), [("ict.footprint", vec!["TP4"], None)]);
+    assert!(report.findings[0].message.contains("probing it anyway"));
+    assert_eq!(report.tested.expect("a plan").contacts, 10);
+
+    // A role no bed knows, which the TestPoint module still allows.
+    let report = check_bench(&with(&clean, "\"vusb\"", "\"swd\""), Footprints::IctOnly);
+    assert_eq!(found(&report), [("ict.role", vec!["TP5"], None)]);
+    assert_eq!(report.tested.expect("a plan").contacts, 8);
+
+    // Test points on both faces: no fixture, and the one finding says why.
+    let report = check_bench(
+        &with(
+            &clean,
+            r#"<Component refDes="TP2" packageRef="TestPoint_ICT" layerRef="BOTTOM""#,
+            r#"<Component refDes="TP2" packageRef="TestPoint_ICT" layerRef="TOP""#,
+        ),
+        Footprints::IctOnly,
+    );
+    assert_eq!(
+        found(&report),
+        [("ict.faces", vec!["TP2", "TP1", "TP3", "TP4", "TP5"], None)]
+    );
+    assert!(report.tested.is_none());
+
+    // Board 0's TP3 4.0 mm from the MH7 screw at (52.5, 31.25), whose Ø6
+    // keep-out and the pogo's courtyard need 4.5 mm: no fixture. Board
+    // 1's, 45 mm on, is clear of every screw and dowel.
+    let report = check_bench(&tp(3, 41.5, 2.75), Footprints::IctOnly);
+    assert_eq!(found(&report), [("ict.bed_keepout", vec!["TP3"], Some(0))]);
+    assert!(report.findings[0].message.contains("MH7 screw hole"));
+    assert!(report.tested.is_none());
+
+    // Board 0's TP3 2.5 mm from the interposer's fiducial at (28.5, 7.0),
+    // whose mask opening and the pogo's courtyard need 3.0 mm: that board
+    // goes untested, and the other, 3.9 mm from the next fiducial, is
+    // tested alone.
+    let report = check_bench(&tp(3, 13.5, 24.5), Footprints::IctOnly);
+    assert_eq!(
+        found(&report)[..2],
+        [
+            ("ict.obstructed", vec!["TP3"], Some(0)),
+            ("ict.untested", vec![], None)
+        ]
+    );
+    assert_eq!(report.tested.expect("a plan").boards, [1]);
+
+    // The fixture's own trouble: holes too small for the locating pins,
+    // and a DUT part over a dowel.
+    let report = check_bench(&bench_panel(2.0), Footprints::IctOnly);
+    let fixture: Vec<&str> = report
+        .findings
+        .iter()
+        .filter(|finding| finding.code.as_str() == "fixture")
+        .map(|finding| finding.message.as_str())
+        .collect();
+    assert_eq!(fixture.len(), report.findings.len());
+    assert!(
+        fixture
+            .iter()
+            .any(|m| m.contains("no pair of the panel's tooling holes"))
+    );
+    assert!(
+        fixture
+            .iter()
+            .any(|m| m.contains("DUT part B0.R1 reaches within"))
+    );
+}
+
+/// A demoted finding is still reported, as a warning, and no longer
+/// fails the check; findings of other codes fail it as before.
+#[test]
+fn check_demotes_only_the_codes_it_is_told_to() {
+    use pcb_interposer::check::{Code, Severity};
+    // Board 0's TP3 on the interposer's fiducial, as above: that pogo is
+    // obstructed, and so its board goes untested.
+    let moved = with(
+        &clean_bench_panel(),
+        "part=\"TP3\" mountType=\"SMT\">\n          <Location x=\"12\" y=\"15.0\"/>",
+        "part=\"TP3\" mountType=\"SMT\">\n          <Location x=\"13.5\" y=\"24.5\"/>",
+    );
+    let severities = |codes: &[Code]| {
+        let mut report = check_bench(&moved, Footprints::IctOnly);
+        report.demote(codes);
+        let severities: Vec<(&str, Severity)> = report
+            .findings
+            .iter()
+            .map(|finding| (finding.code.as_str(), finding.severity))
+            .collect();
+        (report.passed(), severities, report.to_text())
+    };
+    let (error, warning) = (Severity::Error, Severity::Warning);
+
+    let (passed, found, _) = severities(&[]);
+    assert!(!passed);
+    assert_eq!(found, [("ict.obstructed", error), ("ict.untested", error)]);
+
+    let (passed, found, text) = severities(&[Code::Untested]);
+    assert!(!passed);
+    assert_eq!(
+        found,
+        [("ict.obstructed", error), ("ict.untested", warning)]
+    );
+    assert!(text.contains("\nwarning: ict.untested: "), "{text}");
+    assert!(text.ends_with("1 error, 1 warning\n"), "{text}");
+
+    let (passed, found, text) = severities(&[Code::Untested, Code::Obstructed]);
+    assert!(passed);
+    assert_eq!(
+        found,
+        [("ict.obstructed", warning), ("ict.untested", warning)]
+    );
+    assert!(text.ends_with("0 errors, 2 warnings\n"), "{text}");
+
+    // Every code has a name the command line takes, and only those.
+    for code in Code::ALL {
+        assert_eq!(code.as_str().parse(), Ok(code));
+    }
+    assert!("ict.everything".parse::<Code>().is_err());
+}

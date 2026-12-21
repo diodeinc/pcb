@@ -3,9 +3,9 @@
 //! The board-array file carries the board's components once (in the
 //! repeated board step) and the placement grid as step repeats; the BOM
 //! carries each component's `Ict` role. A component with a role but not on
-//! the `TestPoint_ICT` footprint draws a warning, since its pad may be too
-//! small for a pogo, and is probed only under [`Footprints::Any`]. This
-//! joins the three into one
+//! the `TestPoint_ICT` footprint is a finding ([`audit`]), since its pad
+//! may be too small for a pogo, and is probed only under
+//! [`Footprints::Any`]. This joins the three into one
 //! contact list in the interposer's Y-down sheet frame — one entry per
 //! fixture-facing test point per board instance.
 
@@ -18,6 +18,8 @@ use pcb_ir::dialects::assembly::LayoutOccurrenceId;
 use pcb_ir::dialects::ipc::{ArtworkScope, Design};
 use pcb_ir::geom::{Affine2, Point};
 
+use crate::check::{Code, Finding, Refused};
+use crate::geom::distance;
 use crate::pattern::Role;
 
 /// One ICT contact of one board instance.
@@ -174,12 +176,8 @@ pub fn probed_face(ipc: &Ipc2581, design: &Design, footprints: Footprints) -> Re
             .collect()
     };
     let (top, bottom) = (on(Side::Top), on(Side::Bottom));
-    if !top.is_empty() && !bottom.is_empty() {
-        bail!(
-            "the panel has ICT contacts on both faces (top: {}; bottom: {}); a fixture probes one",
-            top.join(", "),
-            bottom.join(", ")
-        );
+    if let Some(finding) = both_faces("panel", &top, &bottom) {
+        return Err(Refused::one(finding).into());
     }
     Ok(if top.is_empty() {
         Side::Bottom
@@ -197,8 +195,26 @@ pub(crate) struct BoardContact {
     pub side: Option<Side>,
 }
 
+/// The finding for test points on both faces of a `what`, when there are
+/// some on each.
+pub(crate) fn both_faces(what: &str, top: &[&str], bottom: &[&str]) -> Option<Finding> {
+    (!top.is_empty() && !bottom.is_empty()).then(|| {
+        Finding::new(
+            Code::Faces,
+            format!(
+                "the {what} has ICT contacts on both faces (top: {}; bottom: {}); a fixture \
+                 probes one",
+                top.join(", "),
+                bottom.join(", ")
+            ),
+        )
+        .on(top.iter().chain(bottom).copied())
+    })
+}
+
 /// The board step's test points that `footprints` admits and that a pogo
-/// can reach without crowding another, in component order.
+/// can reach without crowding another, in component order. What it leaves
+/// out, and why, is [`audit`]'s to say.
 pub(crate) fn board_contacts(
     ipc: &Ipc2581,
     board_step: &Step,
@@ -220,12 +236,9 @@ pub(crate) fn board_contacts(
         .collect();
     let dropped = crowded(&points);
     located()
-        .filter(|(_, refdes, _)| !dropped.contains(*refdes))
+        .filter(|(_, refdes, _)| !dropped.contains_key(*refdes))
         .filter_map(|(component, refdes, BomRole { ict, path, .. })| {
-            let Some(role) = parse_role(ict) else {
-                eprintln!("warning: skipped {refdes}: unrecognized ict role {ict}");
-                return None;
-            };
+            let role = parse_role(ict)?;
             Some(BoardContact {
                 contact: PanelContact {
                     board: 0,
@@ -270,12 +283,13 @@ pub enum Footprints {
 pub(crate) struct BomRole {
     pub ict: String,
     pub path: String,
+    /// The footprint, when the BOM names one.
+    pub package: Option<String>,
     pub fitted: bool,
 }
 
 /// Designator → role from the BOM, for the test points `footprints`
-/// admits. Each test point with a role on another footprint draws a
-/// warning either way.
+/// admits.
 pub(crate) fn bom_roles(ipc: &Ipc2581, footprints: Footprints) -> BTreeMap<String, BomRole> {
     let mut roles = BTreeMap::new();
     let Some(bom) = ipc.bom() else {
@@ -306,33 +320,15 @@ pub(crate) fn bom_roles(ipc: &Ipc2581, footprints: Footprints) -> BTreeMap<Strin
             }
             let package = ref_des.package_ref.map(|package| ipc.resolve(package));
             let fitted = package.is_some_and(is_ict_package);
-            if !fitted {
-                // Loudly either way: a pad not sized for a pogo may be
-                // missed once tolerances stack up, or crowd its neighbours.
-                if first_warning(&refdes, package) {
-                    let action = match footprints {
-                        Footprints::IctOnly => {
-                            "not probed (pass --probe-non-ict-footprints to probe it)"
-                        }
-                        Footprints::Any => {
-                            "probing it anyway, but its pad may be too small for a pogo"
-                        }
-                    };
-                    eprintln!(
-                        "\x1b[1;31mWARNING:\x1b[0m {refdes} has ict role `{ict}` but footprint \
-                         `{}`, not the TestPoint ICT variant; {action}",
-                        package.unwrap_or("none")
-                    );
-                }
-                if footprints == Footprints::IctOnly {
-                    continue;
-                }
+            if !fitted && footprints == Footprints::IctOnly {
+                continue;
             }
             roles.insert(
                 refdes,
                 BomRole {
                     ict: ict.clone(),
                     path: path.clone(),
+                    package: package.map(str::to_string),
                     fitted,
                 },
             );
@@ -349,10 +345,10 @@ pub const MIN_POGO_PITCH_MM: f64 = 2.0 * crate::pogo::COURTYARD_RADIUS_MM;
 /// [`MIN_POGO_PITCH_MM`], centre to centre, in the board's own frame.
 /// ICT-footprint points always keep theirs; the rest are admitted fewest
 /// conflicts first (then by designator), each only if it clears every
-/// point already admitted. Each one dropped draws a warning.
-pub(crate) fn crowded(points: &[(&str, [f64; 2], bool)]) -> std::collections::BTreeSet<String> {
-    let near =
-        |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) < MIN_POGO_PITCH_MM - 1e-6;
+/// point already admitted. Each one dropped, with the point it crowds
+/// and their pitch.
+pub(crate) fn crowded(points: &[(&str, [f64; 2], bool)]) -> BTreeMap<String, (String, f64)> {
+    let near = |a: [f64; 2], b: [f64; 2]| distance(a, b) < MIN_POGO_PITCH_MM - 1e-6;
     let mut kept: Vec<(&str, [f64; 2])> = points
         .iter()
         .filter(|(_, _, fitted)| *fitted)
@@ -370,20 +366,112 @@ pub(crate) fn crowded(points: &[(&str, [f64; 2], bool)]) -> std::collections::BT
         })
         .collect();
     loose.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| natural(a.1).cmp(&natural(b.1))));
-    let mut dropped = std::collections::BTreeSet::new();
+    let mut dropped = BTreeMap::new();
     for (_, refdes, at) in loose {
         if let Some((other, at2)) = kept.iter().find(|(_, at2)| near(at, *at2)) {
-            eprintln!(
-                "\x1b[1;31mWARNING:\x1b[0m {refdes} not probed: {:.2} mm from {other}, under the \
-                 {MIN_POGO_PITCH_MM:.1} mm pogo pitch",
-                (at[0] - at2[0]).hypot(at[1] - at2[1])
-            );
-            dropped.insert(refdes.to_string());
+            dropped.insert(refdes.to_string(), (other.to_string(), distance(at, *at2)));
         } else {
             kept.push((refdes, at));
         }
     }
     dropped
+}
+
+/// What the board step's test points get wrong whatever the bed: a role
+/// on a footprint that is not the TestPoint ICT variant, points under the
+/// pogo pitch, and roles nobody knows. `footprints` decides which are
+/// probed all the same, and so what each finding says happens.
+pub(crate) fn audit(ipc: &Ipc2581, board_step: &Step, footprints: Footprints) -> Vec<Finding> {
+    let roles = bom_roles(ipc, Footprints::Any);
+    let located: Vec<(&str, [f64; 2], &BomRole)> = board_step
+        .components
+        .iter()
+        .filter_map(|component| {
+            let refdes = ipc.resolve(component.ref_des?);
+            let at = [component.location.x, component.location.y];
+            Some((refdes, at, roles.get(refdes)?))
+        })
+        .collect();
+    let admitted: Vec<(&str, [f64; 2], &BomRole)> = located
+        .iter()
+        .filter(|(_, _, role)| role.fitted || footprints == Footprints::Any)
+        .copied()
+        .collect();
+    let points: Vec<(&str, [f64; 2], bool)> = admitted
+        .iter()
+        .map(|&(refdes, at, role)| (refdes, at, role.fitted))
+        .collect();
+    let dropped = crowded(&points);
+
+    let mut findings = Vec::new();
+    // A pad not sized for a pogo may be missed once tolerances stack up,
+    // or crowd its neighbours: said whether it is probed or not.
+    for (refdes, _, role) in located.iter().filter(|(_, _, role)| !role.fitted) {
+        let action = match footprints {
+            Footprints::IctOnly => "not probed (pass --probe-non-ict-footprints to probe it)",
+            Footprints::Any => "probing it anyway, but its pad may be too small for a pogo",
+        };
+        findings.push(
+            Finding::new(
+                Code::Footprint,
+                format!(
+                    "{refdes} has ict role `{}` but footprint `{}`, not the TestPoint ICT \
+                     variant; {action}",
+                    role.ict,
+                    role.package.as_deref().unwrap_or("none")
+                ),
+            )
+            .on([*refdes]),
+        );
+    }
+    for (refdes, (other, pitch)) in &dropped {
+        findings.push(
+            Finding::new(
+                Code::Pitch,
+                format!(
+                    "{refdes} not probed: {pitch:.2} mm from {other}, under the \
+                     {MIN_POGO_PITCH_MM:.1} mm pogo pitch"
+                ),
+            )
+            .on([refdes.as_str(), other.as_str()]),
+        );
+    }
+    let probed: Vec<(&str, [f64; 2], &BomRole)> = admitted
+        .into_iter()
+        .filter(|(refdes, _, _)| !dropped.contains_key(*refdes))
+        .collect();
+    // What is left under the pitch is on the ICT footprint, and probed:
+    // nothing yields, and the two pogos' lands meet.
+    for (i, (a, at, _)) in probed.iter().enumerate() {
+        for (b, at2, _) in &probed[i + 1..] {
+            let pitch = distance(*at, *at2);
+            if pitch < MIN_POGO_PITCH_MM - 1e-6 {
+                findings.push(
+                    Finding::new(
+                        Code::Pitch,
+                        format!(
+                            "{a} and {b} are {pitch:.2} mm apart, under the \
+                             {MIN_POGO_PITCH_MM:.1} mm pogo pitch; both are probed, and their \
+                             pogos crowd each other"
+                        ),
+                    )
+                    .on([*a, *b]),
+                );
+            }
+        }
+    }
+    for (refdes, _, role) in &probed {
+        if parse_role(&role.ict).is_none() {
+            findings.push(
+                Finding::new(
+                    Code::Role,
+                    format!("skipped {refdes}: unrecognized ict role {}", role.ict),
+                )
+                .on([*refdes]),
+            );
+        }
+    }
+    findings
 }
 
 /// A designator's sort key: its letters, then its number.
@@ -395,19 +483,6 @@ fn natural(refdes: &str) -> (String, u64) {
         refdes[..split].to_string(),
         refdes[split..].parse().unwrap_or(0),
     )
-}
-
-/// Whether this is the first footprint warning for `refdes`: one run
-/// builds the interposer, its plate and its map from the same export, and
-/// each would otherwise repeat every warning.
-fn first_warning(refdes: &str, package: Option<&str>) -> bool {
-    use std::sync::{Mutex, OnceLock};
-    static WARNED: OnceLock<Mutex<std::collections::BTreeSet<(String, String)>>> = OnceLock::new();
-    WARNED
-        .get_or_init(Default::default)
-        .lock()
-        .map(|mut warned| warned.insert((refdes.to_string(), package.unwrap_or("").to_string())))
-        .unwrap_or(true)
 }
 
 /// The `TestPoint` ICT variant's footprint, allowing the `_<n>` suffix
@@ -441,7 +516,7 @@ mod tests {
             ("TP4", [12.2, 0.0], false),
             ("TP5", [14.0, 0.0], false),
         ];
-        let dropped: Vec<String> = crowded(&points).into_iter().collect();
+        let dropped: Vec<String> = crowded(&points).into_keys().collect();
         assert_eq!(dropped, ["TP2", "TP4"]);
     }
 

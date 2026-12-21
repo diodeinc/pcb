@@ -219,6 +219,12 @@ struct AssemblyArgs {
     population: PopulationArgs,
 }
 
+#[derive(ValueEnum, Debug, Clone, Copy)]
+enum CheckFormat {
+    Text,
+    Json,
+}
+
 #[derive(Args)]
 struct InterposerArgs {
     /// Board-array IPC-2581 XML file (`board-array create` output), or a
@@ -237,9 +243,28 @@ struct InterposerArgs {
     /// be too small or too close together for a pogo
     #[arg(long)]
     probe_non_ict_footprints: bool,
+    /// Build nothing: list what the input's ICT test points get wrong for
+    /// this bed and fixture, as text or as JSON (`--check json`), and fail
+    /// when there is anything. Takes the options the build would, so it
+    /// checks the fixture they ask for
+    #[arg(
+        long,
+        value_name = "FORMAT",
+        num_args = 0..=1,
+        default_missing_value = "text",
+        conflicts_with_all = ["output", "project", "fixture_map", "upper_shroud", "lower_relief", "fixture_bom", "route", "ipc"],
+    )]
+    check: Option<CheckFormat>,
+    /// Not to be used. With --check, report findings of this code (as the
+    /// check prints it, `ict.untested` for one) as warnings, which do not
+    /// fail it. The fixture is no better for it: it still tests less than
+    /// the panel, or cannot be built at all, and whoever reads the passing
+    /// check does not know. Fix the test points or the panel instead
+    #[arg(long, value_name = "CODE", value_delimiter = ',')]
+    check_warn: Vec<pcb_interposer::check::Code>,
     /// Output `.kicad_pcb` path; a sibling `.kicad_pro` is written too, and a
     /// `.kicad_dru` on a bed with high voltage
-    #[arg(short, long, value_hint = clap::ValueHint::FilePath, required_unless_present = "project")]
+    #[arg(short, long, value_hint = clap::ValueHint::FilePath, required_unless_present_any = ["project", "check"])]
     output: Option<PathBuf>,
     /// Write the interposer as a Zener project in this directory instead:
     /// `<dir>/<name>.zen` owns the netlist and `<dir>/layout/` holds the
@@ -680,6 +705,8 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
             input,
             single_board,
             probe_non_ict_footprints,
+            check,
+            check_warn,
             output,
             project,
             fixture_map,
@@ -743,6 +770,31 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
                 front_strip,
                 project: project.is_some(),
             };
+            // Not clap's `requires`: it waives a requirement on an option
+            // that conflicts with one given, as --check does with every
+            // build's --output or --project.
+            anyhow::ensure!(
+                check.is_some() || check_warn.is_empty(),
+                "--check-warn is for --check: a build warns of what it finds and stops at what it \
+                 cannot build, whatever it is told"
+            );
+            if let Some(format) = check {
+                let mut report = pcb_interposer::check(&input, &options);
+                report.demote(&check_warn);
+                let text = match format {
+                    CheckFormat::Text => report.to_text(),
+                    CheckFormat::Json => report.to_json(),
+                };
+                pcb_ui::write_stdout(|stdout| stdout.write_all(text.as_bytes()))?;
+                if !report.passed() {
+                    let count = report.count(pcb_interposer::check::Severity::Error);
+                    anyhow::bail!(
+                        "ICT check failed: {count} error{}",
+                        if count == 1 { "" } else { "s" }
+                    );
+                }
+                return Ok(());
+            }
             let output = match (&project, output) {
                 (Some(dir), _) => interposer_project(&input, &options, dir, route, allow_under_shroud)?,
                 (None, Some(output)) => {

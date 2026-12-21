@@ -123,12 +123,8 @@ pub fn place(ipc: &Ipc2581, design: &Design, bed: Bed, footprints: Footprints) -
             .collect()
     };
     let (top, bottom) = (on(Side::Top), on(Side::Bottom));
-    if !top.is_empty() && !bottom.is_empty() {
-        bail!(
-            "the board has ICT contacts on both faces (top: {}; bottom: {}); a fixture probes one",
-            top.join(", "),
-            bottom.join(", ")
-        );
+    if let Some(finding) = crate::contacts::both_faces("board", &top, &bottom) {
+        return Err(crate::check::Refused::one(finding).into());
     }
     let mirrored = !top.is_empty();
 

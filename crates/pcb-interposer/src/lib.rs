@@ -28,6 +28,7 @@
 extern crate anstream;
 
 pub mod bed;
+pub mod check;
 pub mod contacts;
 pub mod dsn;
 pub mod emit;
@@ -103,8 +104,7 @@ pub struct Options {
 /// the top face for every tested contact, and nets bound on both ends —
 /// the unrouted airwires are the routing pass's specification.
 pub fn generate(panel_xml: &Path, options: &Options) -> Result<(String, String, Option<String>)> {
-    let built = build(panel_xml, options)?;
-    report(&built);
+    let built = build_and_report(panel_xml, options)?;
     let Options {
         bed,
         layers,
@@ -127,8 +127,7 @@ pub fn project(panel_xml: &Path, options: &Options, name: &str) -> Result<Vec<(S
         project: true,
         ..*options
     };
-    let built = build(panel_xml, &options)?;
-    report(&built);
+    let built = build_and_report(panel_xml, &options)?;
     let straps = options.bed.id_straps(&built.lands, options.interposer_id)?;
     let input = panel_xml
         .file_name()
@@ -165,7 +164,7 @@ pub struct Regions {
 
 /// The regions of the interposer for a panel file ([`place`]).
 pub fn regions(panel_xml: &Path, options: &Options) -> Result<Regions> {
-    let built = build(panel_xml, options)?;
+    let built = build(panel_xml, options, &mut Vec::new())?;
     let panel = &built.panel;
     let board = panel
         .envelope
@@ -194,21 +193,67 @@ pub fn regions(panel_xml: &Path, options: &Options) -> Result<Regions> {
     })
 }
 
-/// What the build found that whoever runs it should know.
+/// What a panel file's ICT test points get wrong for the bed and fixture
+/// `options` name ([`mod@check`]): everything building its interposer
+/// would warn of or refuse, with nothing built.
+pub fn check(panel_xml: &Path, options: &Options) -> check::Report {
+    let mut findings = Vec::new();
+    let tested = match build(panel_xml, options, &mut findings) {
+        Ok(Built {
+            panel,
+            plan: Some(plan),
+            ..
+        }) => Some(check::Tested {
+            probed_face: if panel.face_down { "top" } else { "bottom" },
+            boards_total: plan.boards_total,
+            boards: plan.tested,
+            contacts: plan.bindings.len(),
+        }),
+        Ok(_) => {
+            // An interposer with no pogos is still a board, so the
+            // generator builds it; nobody checking test points wants it.
+            findings.push(check::Finding::new(
+                check::Code::Untested,
+                "no test point is probed; mark test points with the TestPoint `ict` config",
+            ));
+            None
+        }
+        Err(error) => {
+            match error.downcast::<check::Refused>() {
+                Ok(refused) => findings.extend(refused.findings),
+                Err(error) => findings.push(check::Finding::new(
+                    check::Code::Unbuildable,
+                    format!("{error:#}"),
+                )),
+            }
+            None
+        }
+    };
+    check::Report { findings, tested }
+}
+
+/// Build, and tell whoever runs it what the build found: each finding as
+/// a warning, also ahead of the error that stops it, then the notes.
+fn build_and_report(panel_xml: &Path, options: &Options) -> Result<Built> {
+    let mut findings = Vec::new();
+    let built = build(panel_xml, options, &mut findings);
+    for finding in &findings {
+        eprintln!("\x1b[1;31mWARNING:\x1b[0m {}", finding.message);
+    }
+    let built = built?;
+    report(&built);
+    Ok(built)
+}
+
+/// What the build did that whoever runs it should know.
 fn report(built: &Built) {
     let Built {
         panel,
         plan,
         placement,
         lay,
-        fixture,
         ..
     } = built;
-    if let Some(fixture) = fixture {
-        for issue in &fixture.issues {
-            eprintln!("\x1b[1;31mWARNING:\x1b[0m {issue}");
-        }
-    }
     if placement.is_none() && panel.face_down {
         eprintln!(
             "note: the panel's test points are on its top face: it goes on the fixture face \
@@ -245,12 +290,7 @@ fn report(built: &Built) {
         && let Some(own) = plan.cells.first()
         && own.len() > 1
     {
-        eprintln!(
-            "note: each board needs {} bed cells; testing {} of {} boards",
-            own.len(),
-            plan.tested.len(),
-            plan.boards_total
-        );
+        eprintln!("note: each board needs {} bed cells", own.len());
     }
     if let Some(mux) = plan.as_ref().and_then(|plan| plan.mux.as_ref()) {
         let boards = mux.buses.iter().map(|bus| bus.boards.len()).sum::<usize>();
@@ -274,23 +314,49 @@ fn report(built: &Built) {
             );
         }
     }
-    if let Some(plan) = plan
-        && !plan.dropped.is_empty()
-    {
-        let names: Vec<String> = plan
-            .dropped
-            .iter()
-            .map(|&contact| {
-                let contact = &plan.contacts[contact];
-                format!("B{}.{} ({})", contact.board, contact.refdes, contact.ict)
-            })
+}
+
+/// What a plan leaves out: the boards one press does not test, and the
+/// contacts of tested boards the bed has no land for.
+fn shortfalls(plan: &plan::Plan) -> Vec<check::Finding> {
+    let mut findings = Vec::new();
+    if (plan.tested.len() as u32) < plan.boards_total {
+        let untested: Vec<String> = (0..plan.boards_total)
+            .filter(|board| !plan.tested.contains(board))
+            .map(|board| board.to_string())
             .collect();
-        eprintln!(
-            "warning: {} contacts have no free land of their role and are not wired: {}",
-            names.len(),
-            names.join(", ")
+        findings.push(check::Finding::new(
+            check::Code::Untested,
+            format!(
+                "one press of the fixture tests {} of {} boards; it leaves out board{} {}",
+                plan.tested.len(),
+                plan.boards_total,
+                if untested.len() == 1 { "" } else { "s" },
+                untested.join(", ")
+            ),
+        ));
+    }
+    if !plan.dropped.is_empty() {
+        let dropped = || plan.dropped.iter().map(|&contact| &plan.contacts[contact]);
+        let names: Vec<String> = dropped()
+            .map(|contact| format!("B{}.{} ({})", contact.board, contact.refdes, contact.ict))
+            .collect();
+        let mut refdes: Vec<&str> = dropped().map(|contact| contact.refdes.as_str()).collect();
+        refdes.sort_unstable();
+        refdes.dedup();
+        findings.push(
+            check::Finding::new(
+                check::Code::NoLand,
+                format!(
+                    "{} contacts have no free land of their role and are not wired: {}",
+                    names.len(),
+                    names.join(", ")
+                ),
+            )
+            .on(refdes),
         );
     }
+    findings
 }
 
 /// Compute the fixture map for a panel file: which boards one insertion
@@ -303,7 +369,7 @@ pub fn fixture_map(panel_xml: &Path, options: &Options) -> Result<String> {
         placement,
         lay,
         ..
-    } = build(panel_xml, options)?;
+    } = build(panel_xml, options, &mut Vec::new())?;
     let plan = plan.context("panel has no ICT contacts to plan")?;
     Ok(plan::to_json(
         &plan,
@@ -334,7 +400,7 @@ pub fn fixture(panel_xml: &Path, options: &Options) -> Result<FixtureFiles> {
         boards,
         fixture,
         ..
-    } = build(panel_xml, options)?;
+    } = build(panel_xml, options, &mut Vec::new())?;
     let plan = plan.context("panel has no ICT contacts to plan")?;
     let bed = options.bed;
     let fixture = fixture.with_context(|| {
@@ -412,7 +478,10 @@ fn dut_thickness(ipc: &ipc2581::Ipc2581) -> f64 {
         .unwrap_or(1.6)
 }
 
-fn build(panel_xml: &Path, options: &Options) -> Result<Built> {
+/// Everything an interposer for a panel file is generated from. What the
+/// panel's test points get wrong on the way goes to `findings`
+/// ([`mod@check`]), also when the build fails after finding it.
+fn build(panel_xml: &Path, options: &Options, findings: &mut Vec<check::Finding>) -> Result<Built> {
     let Options {
         mode,
         footprints,
@@ -430,6 +499,8 @@ fn build(panel_xml: &Path, options: &Options) -> Result<Built> {
     let design = import_design(&ipc, Resolution::default()).context("import IPC-2581 panel")?;
     let (mut panel, contacts, boards, placement, lay, tooling, parts) = match mode {
         Mode::Panel => {
+            let (board_step, _) = contacts::board_instances(&ipc, &design)?;
+            findings.extend(contacts::audit(&ipc, board_step, footprints));
             // A panel probed on its top face lies face down: everything
             // of it turns over, left to right.
             let face = contacts::probed_face(&ipc, &design, footprints)?;
@@ -505,6 +576,8 @@ fn build(panel_xml: &Path, options: &Options) -> Result<Built> {
             if front_strip > 0.0 {
                 bail!("a front strip is for a panel laid over the bed's zone, not a single board");
             }
+            let board_step = contacts::ipc_step(&ipc, &design, root_step(&design, true)?.name)?;
+            findings.extend(contacts::audit(&ipc, board_step, footprints));
             let placed = single::place(&ipc, &design, bed, footprints)?;
             let placement = placed.placement;
             let place = move |p: [f64; 2]| placement.apply(p);
@@ -535,18 +608,22 @@ fn build(panel_xml: &Path, options: &Options) -> Result<Built> {
         }
     }
     let lands = bed.lands(panel.width, panel.height)?;
+    let keepouts = pogo_keepouts(&panel);
+    findings.extend(plan::obstructed(&contacts, &keepouts, panel.envelope));
     let mut plan = if contacts.is_empty() {
         None
     } else {
-        Some(plan::plan(
+        let plan = plan::plan(
             contacts,
             &lands,
-            &pogo_keepouts(&panel),
+            &keepouts,
             panel.envelope,
             bed,
             cell_use,
             share,
-        )?)
+        )?;
+        findings.extend(shortfalls(&plan));
+        Some(plan)
     };
     if let (true, Some(plan)) = (options.project, &mut plan) {
         zen::rename(plan);
@@ -600,6 +677,11 @@ fn build(panel_xml: &Path, options: &Options) -> Result<Built> {
                     }
                 }
             }
+            findings.extend(
+                issues
+                    .iter()
+                    .map(|issue| check::Finding::new(check::Code::Fixture, issue)),
+            );
             Some(Fixture {
                 stack,
                 parts,
