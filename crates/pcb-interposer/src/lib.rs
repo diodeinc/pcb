@@ -198,7 +198,18 @@ pub fn regions(panel_xml: &Path, options: &Options) -> Result<Regions> {
 /// would warn of or refuse, with nothing built.
 pub fn check(panel_xml: &Path, options: &Options) -> check::Report {
     let mut findings = Vec::new();
-    let tested = match build(panel_xml, options, &mut findings) {
+    let built = build(panel_xml, options, &mut findings);
+    // A number given is one a build would strap, and refuses when the bed
+    // cannot. None given is no fault of the test points.
+    if let (Ok(built), Some(_)) = (&built, options.interposer_id)
+        && let Err(error) = options.bed.id_straps(&built.lands, options.interposer_id)
+    {
+        findings.push(check::Finding::new(
+            check::Code::Unbuildable,
+            format!("{error:#}"),
+        ));
+    }
+    let tested = match built {
         Ok(Built {
             panel,
             plan: Some(plan),
@@ -212,9 +223,19 @@ pub fn check(panel_xml: &Path, options: &Options) -> check::Report {
         Ok(_) => {
             // An interposer with no pogos is still a board, so the
             // generator builds it; nobody checking test points wants it.
+            // Points that are marked and left out each have a finding.
+            use check::Code::{Footprint, Pitch, Role};
+            let marked = findings
+                .iter()
+                .any(|finding| matches!(finding.code, Footprint | Pitch | Role));
             findings.push(check::Finding::new(
                 check::Code::Untested,
-                "no test point is probed; mark test points with the TestPoint `ict` config",
+                if marked {
+                    "no test point is probed: every one marked is left out, each for the reason \
+                     its own finding gives"
+                } else {
+                    "no test point is probed; mark test points with the TestPoint `ict` config"
+                },
             ));
             None
         }
@@ -623,6 +644,7 @@ fn build(panel_xml: &Path, options: &Options, findings: &mut Vec<check::Finding>
             share,
         )?;
         findings.extend(shortfalls(&plan));
+        findings.extend(plan::crowded(&plan));
         Some(plan)
     };
     if let (true, Some(plan)) = (options.project, &mut plan) {

@@ -333,6 +333,13 @@ fn interposer_check_lists_findings_and_builds_nothing() {
     assert!(text.contains("21 of 21 boards tested"), "{text}");
     assert!(text.ends_with("no findings\n"), "{text}");
 
+    // The report is all a check writes to stdout, whatever else the
+    // options have the command say.
+    let (passed, text) = check(&["--mux-swd", "--order", "DO-AB123", "--check", "json"]);
+    assert!(passed, "{text}");
+    let report: serde_json::Value = serde_json::from_str(&text).expect("a JSON report");
+    assert_eq!(report["verdict"], "pass");
+
     let (passed, text) = check(&["--check", "json"]);
     assert!(!passed, "{text}");
     let report: serde_json::Value = serde_json::from_str(&text).expect("a JSON report");

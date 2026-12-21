@@ -63,7 +63,7 @@ use anyhow::{Result, bail};
 
 use crate::bed::Bed;
 use crate::check::{Code, Finding, Refused};
-use crate::contacts::PanelContact;
+use crate::contacts::{MIN_POGO_PITCH_MM, PanelContact};
 use crate::geom::distance;
 use crate::mux::Share;
 use crate::pattern::{Land, Role};
@@ -226,6 +226,40 @@ pub(crate) fn obstructed(
             )
         })
         .collect()
+}
+
+/// The pogos of different boards that crowd each other across the gap
+/// between the boards: under [`MIN_POGO_PITCH_MM`], centre to centre, on
+/// the sheet. Both are fitted all the same. Within a board
+/// [`crate::contacts::audit`] has said so, once for every copy.
+pub(crate) fn crowded(plan: &Plan) -> Vec<Finding> {
+    let pogos: Vec<&PanelContact> = plan
+        .bindings
+        .iter()
+        .map(|binding| &plan.contacts[binding.contact])
+        .collect();
+    let mut findings = Vec::new();
+    for (i, a) in pogos.iter().enumerate() {
+        for b in &pogos[i + 1..] {
+            let pitch = distance(a.xy, b.xy);
+            if a.board != b.board && pitch < MIN_POGO_PITCH_MM - 1e-6 {
+                findings.push(
+                    Finding::new(
+                        Code::Pitch,
+                        format!(
+                            "{} and {} are {pitch:.2} mm apart, under the \
+                             {MIN_POGO_PITCH_MM:.1} mm pogo pitch; both are probed, and their \
+                             pogos crowd each other",
+                            placed(a),
+                            placed(b)
+                        ),
+                    )
+                    .on([a.refdes.as_str(), b.refdes.as_str()]),
+                );
+            }
+        }
+    }
+    findings
 }
 
 /// A contact, by its board, designator, path and place on the sheet.

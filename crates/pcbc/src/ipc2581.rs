@@ -730,10 +730,16 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
             let interposer_id = match order {
                 Some(order) => {
                     let id = pcb_interposer::bed::order_id(&order)?;
-                    println!(
+                    let notice = format!(
                         "Interposer ID {id} checks order {}",
                         order.trim().to_ascii_uppercase()
                     );
+                    // A check's stdout is its report and nothing else.
+                    if check.is_some() {
+                        eprintln!("{notice}");
+                    } else {
+                        println!("{notice}");
+                    }
                     Some(id)
                 }
                 None => interposer_id,

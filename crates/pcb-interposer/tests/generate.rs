@@ -1395,6 +1395,15 @@ fn clean_bench_panel() -> String {
 }
 
 fn check_bench(xml: &str, footprints: Footprints) -> pcb_interposer::check::Report {
+    check_bench_id(xml, footprints, None)
+}
+
+/// The same, for a fixture strapped as interposer `id`.
+fn check_bench_id(
+    xml: &str,
+    footprints: Footprints,
+    interposer_id: Option<u16>,
+) -> pcb_interposer::check::Report {
     static RUN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let run = RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!("check-{}-{run}.xml", std::process::id()));
@@ -1405,6 +1414,7 @@ fn check_bench(xml: &str, footprints: Footprints) -> pcb_interposer::check::Repo
             footprints,
             layers: Layers::Four,
             bed: Bed::SwitchyardRev1,
+            interposer_id,
             ..Options::default()
         },
     );
@@ -1482,6 +1492,53 @@ fn check_names_each_constraint_a_panel_breaks() {
     let report = check_bench(&with(&clean, "\"vusb\"", "\"swd\""), Footprints::IctOnly);
     assert_eq!(found(&report), [("ict.role", vec!["TP5"], None)]);
     assert_eq!(report.tested.expect("a plan").contacts, 8);
+    // It gets no pogo, so 2.5 mm from TP4 it crowds none.
+    let report = check_bench(
+        &with(&tp(5, 18.5, 15.0), "\"vusb\"", "\"swd\""),
+        Footprints::IctOnly,
+    );
+    assert_eq!(found(&report), [("ict.role", vec!["TP5"], None)]);
+
+    // The boards edge to edge, each 30 mm wide, with TP1 1.2 mm from one
+    // side and TP5 1.2 mm from the other: 27.6 mm apart on a board, and
+    // 2.4 mm across the join from the next board's.
+    let joined = with(
+        &with(&tp(1, 1.2, 15.0), r#"dx="45.0""#, r#"dx="30.0""#),
+        "part=\"TP5\" mountType=\"SMT\">\n          <Location x=\"20\" y=\"15.0\"/>",
+        "part=\"TP5\" mountType=\"SMT\">\n          <Location x=\"28.8\" y=\"15.0\"/>",
+    );
+    let report = check_bench(&joined, Footprints::IctOnly);
+    assert_eq!(found(&report), [("ict.pitch", vec!["TP5", "TP1"], None)]);
+    let message = &report.findings[0].message;
+    assert!(message.contains("board 0 TP5"), "{message}");
+    assert!(message.contains("board 1 TP1"), "{message}");
+    assert!(message.contains("2.40 mm apart"), "{message}");
+    assert_eq!(report.tested.expect("a plan").contacts, 10);
+
+    // Every point marked, none on the ICT footprint: nothing is probed,
+    // and not for want of marking.
+    let pads = clean.replace(
+        r#"packageRef="TestPoint_ICT" populate"#,
+        r#"packageRef="TestPoint_Pad_D1.0mm" populate"#,
+    );
+    let report = check_bench(&pads, Footprints::IctOnly);
+    let codes: Vec<&str> = found(&report).iter().map(|found| found.0).collect();
+    assert_eq!(
+        codes,
+        [["ict.footprint"; 5].as_slice(), &["ict.untested"]].concat()
+    );
+    let message = &report.findings[5].message;
+    assert!(
+        message.contains("every one marked is left out"),
+        "{message}"
+    );
+    assert!(!message.contains("mark test points"), "{message}");
+
+    // An interposer number the bed's straps cannot spell: a build stops
+    // at it, so the check says so. A good one, or none yet, is no finding.
+    let report = check_bench_id(&clean, Footprints::IctOnly, Some(0));
+    assert_eq!(found(&report), [("unbuildable", vec![], None)]);
+    assert!(check_bench_id(&clean, Footprints::IctOnly, Some(433)).passed());
 
     // Test points on both faces: no fixture, and the one finding says why.
     let report = check_bench(

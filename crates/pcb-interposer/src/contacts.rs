@@ -441,11 +441,25 @@ pub(crate) fn audit(ipc: &Ipc2581, board_step: &Step, footprints: Footprints) ->
         .filter(|(refdes, _, _)| !dropped.contains_key(*refdes))
         .collect();
     // What is left under the pitch is on the ICT footprint, and probed:
-    // nothing yields, and the two pogos' lands meet.
-    for (i, (a, at, _)) in probed.iter().enumerate() {
-        for (b, at2, _) in &probed[i + 1..] {
+    // nothing yields, and the two pogos' lands meet. A pogo stands only
+    // on a point whose role a bed knows, and two only on the same face.
+    let sides: BTreeMap<&str, Option<Side>> = board_step
+        .components
+        .iter()
+        .filter_map(|component| {
+            let refdes = ipc.resolve(component.ref_des?);
+            Some((refdes, component_side(ipc, component)))
+        })
+        .collect();
+    let pogos: Vec<(&str, [f64; 2])> = probed
+        .iter()
+        .filter(|(_, _, role)| parse_role(&role.ict).is_some())
+        .map(|(refdes, at, _)| (*refdes, *at))
+        .collect();
+    for (i, (a, at)) in pogos.iter().enumerate() {
+        for (b, at2) in &pogos[i + 1..] {
             let pitch = distance(*at, *at2);
-            if pitch < MIN_POGO_PITCH_MM - 1e-6 {
+            if sides.get(a) == sides.get(b) && pitch < MIN_POGO_PITCH_MM - 1e-6 {
                 findings.push(
                     Finding::new(
                         Code::Pitch,
