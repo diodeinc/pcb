@@ -62,7 +62,8 @@
 use anyhow::{Result, bail};
 
 use crate::bed::Bed;
-use crate::contacts::PanelContact;
+use crate::check::{Code, Finding, Refused};
+use crate::contacts::{MIN_POGO_PITCH_MM, PanelContact};
 use crate::geom::distance;
 use crate::mux::Share;
 use crate::pattern::{Land, Role};
@@ -146,6 +147,129 @@ struct DemandRow {
     at: [f64; 2],
 }
 
+/// The contacts whose pogo would sit over one of the bed's dowels or
+/// screws, one finding per contact and feature. No interposer can be
+/// built with one.
+pub(crate) fn blocked(contacts: &[PanelContact], bed: Bed) -> Vec<Finding> {
+    let pogo = crate::pogo::COURTYARD_RADIUS_MM;
+    let alignment = bed.alignment();
+    contacts
+        .iter()
+        .flat_map(|contact| {
+            alignment.iter().filter_map(move |feature| {
+                let reach = feature.keepout_dia / 2.0 + pogo;
+                let gap = distance(contact.xy, feature.at);
+                (gap < reach).then(|| {
+                    Finding::new(
+                        Code::BedKeepout,
+                        format!(
+                            "{} is {gap:.2} mm from the bed's {} {} hole at ({:.2}, {:.2}); its \
+                             pogo needs {reach:.2} mm",
+                            placed(contact),
+                            feature.name,
+                            if feature.clamps { "screw" } else { "alignment" },
+                            feature.at[0],
+                            feature.at[1],
+                        ),
+                    )
+                    .on([contact.refdes.as_str()])
+                    .board(contact.board)
+                })
+            })
+        })
+        .collect()
+}
+
+/// The contacts whose pogo would sit in one of `keepouts`, the
+/// interposer's fixed-feature disks (center, radius), or with its
+/// courtyard past `envelope`, one finding per contact. Each one's board
+/// goes untested.
+pub(crate) fn obstructed(
+    contacts: &[PanelContact],
+    keepouts: &[([f64; 2], f64)],
+    envelope: Option<[f64; 4]>,
+) -> Vec<Finding> {
+    let pogo = crate::pogo::COURTYARD_RADIUS_MM;
+    contacts
+        .iter()
+        .filter_map(|contact| {
+            let [x, y] = contact.xy;
+            let why = match envelope {
+                Some([x0, y0, x1, y1])
+                    if x - pogo < x0 || x + pogo > x1 || y - pogo < y0 || y + pogo > y1 =>
+                {
+                    format!(
+                        "does not keep its pogo's {pogo:.1} mm inside the bed's envelope, x \
+                         {x0:.1}–{x1:.1} and y {y0:.1}–{y1:.1} mm"
+                    )
+                }
+                _ => {
+                    let (center, radius) = keepouts
+                        .iter()
+                        .find(|(center, radius)| distance(contact.xy, *center) < *radius)?;
+                    format!(
+                        "is {:.2} mm from the interposer's tooling hole or fiducial at ({:.2}, \
+                         {:.2}); its pogo needs {radius:.2} mm",
+                        distance(contact.xy, *center),
+                        center[0],
+                        center[1],
+                    )
+                }
+            };
+            Some(
+                Finding::new(
+                    Code::Obstructed,
+                    format!("{} {why}; its board goes untested", placed(contact)),
+                )
+                .on([contact.refdes.as_str()])
+                .board(contact.board),
+            )
+        })
+        .collect()
+}
+
+/// The pogos of different boards that crowd each other across the gap
+/// between the boards: under [`MIN_POGO_PITCH_MM`], centre to centre, on
+/// the sheet. Both are fitted all the same. Within a board
+/// [`crate::contacts::audit`] has said so, once for every copy.
+pub(crate) fn crowded(plan: &Plan) -> Vec<Finding> {
+    let pogos: Vec<&PanelContact> = plan
+        .bindings
+        .iter()
+        .map(|binding| &plan.contacts[binding.contact])
+        .collect();
+    let mut findings = Vec::new();
+    for (i, a) in pogos.iter().enumerate() {
+        for b in &pogos[i + 1..] {
+            let pitch = distance(a.xy, b.xy);
+            if a.board != b.board && pitch < MIN_POGO_PITCH_MM - 1e-6 {
+                findings.push(
+                    Finding::new(
+                        Code::Pitch,
+                        format!(
+                            "{} and {} are {pitch:.2} mm apart, under the \
+                             {MIN_POGO_PITCH_MM:.1} mm pogo pitch; both are probed, and their \
+                             pogos crowd each other",
+                            placed(a),
+                            placed(b)
+                        ),
+                    )
+                    .on([a.refdes.as_str(), b.refdes.as_str()]),
+                );
+            }
+        }
+    }
+    findings
+}
+
+/// A contact, by its board, designator, path and place on the sheet.
+fn placed(contact: &PanelContact) -> String {
+    format!(
+        "board {} {} ({}) at ({:.2}, {:.2})",
+        contact.board, contact.refdes, contact.path, contact.xy[0], contact.xy[1],
+    )
+}
+
 /// Compute the plan for a panel's contacts against a bed's lands.
 /// `keepouts` are fixed-feature disks (center, radius) a pogo pad must
 /// stay out of.
@@ -163,58 +287,25 @@ pub fn plan(
     }
     // A pogo over the bed's dowels or screws cannot be built at all, on
     // any board instance: fail rather than leave the board untested.
-    let pogo = crate::pogo::COURTYARD_RADIUS_MM;
-    let blocked: Vec<String> = contacts
-        .iter()
-        .flat_map(|contact| {
-            bed.alignment().into_iter().filter_map(move |feature| {
-                let reach = feature.keepout_dia / 2.0 + pogo;
-                let gap = distance(contact.xy, feature.at);
-                (gap < reach).then(|| {
-                    format!(
-                        "board {} {} ({}) at ({:.2}, {:.2}) is {gap:.2} mm from the bed's {} {} \
-                         hole at ({:.2}, {:.2}); its pogo needs {reach:.2} mm",
-                        contact.board,
-                        contact.refdes,
-                        contact.path,
-                        contact.xy[0],
-                        contact.xy[1],
-                        feature.name,
-                        if feature.clamps { "screw" } else { "alignment" },
-                        feature.at[0],
-                        feature.at[1],
-                    )
-                })
-            })
-        })
-        .collect();
+    let blocked = blocked(&contacts, bed);
     if !blocked.is_empty() {
-        bail!(
-            "{} contact{} would put a pogo in a bed alignment or screw keep-out:\n  {}",
-            blocked.len(),
-            if blocked.len() == 1 { "" } else { "s" },
-            blocked.join("\n  ")
-        );
+        return Err(Refused {
+            summary: Some(format!(
+                "{} contact{} would put a pogo in a bed alignment or screw keep-out:",
+                blocked.len(),
+                if blocked.len() == 1 { "" } else { "s" },
+            )),
+            findings: blocked,
+        }
+        .into());
     }
     let boards_total = contacts.iter().map(|c| c.board).max().unwrap_or(0) + 1;
-    // A pogo's whole courtyard must sit inside the bed's envelope.
-    let inside = |xy: [f64; 2]| {
-        envelope.is_none_or(|[x0, y0, x1, y1]| {
-            let r = crate::pogo::COURTYARD_RADIUS_MM;
-            xy[0] - r >= x0 && xy[0] + r <= x1 && xy[1] - r >= y0 && xy[1] + r <= y1
-        })
-    };
+    let obstructed = obstructed(&contacts, keepouts, envelope);
     let valid: Vec<u32> = (0..boards_total)
         .filter(|&board| {
-            contacts
+            obstructed
                 .iter()
-                .filter(|contact| contact.board == board)
-                .all(|contact| {
-                    inside(contact.xy)
-                        && keepouts
-                            .iter()
-                            .all(|(center, radius)| distance(contact.xy, *center) >= *radius)
-                })
+                .all(|finding| finding.board != Some(board))
         })
         .collect();
     if valid.is_empty() {

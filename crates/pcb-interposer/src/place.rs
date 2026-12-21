@@ -63,8 +63,6 @@ board_path, report_path, MODE = sys.argv[1:4]
 BX0, BY0, BX1, BY1, DX0, DY0, DX1, DY1, UNDER, GAP, EDGE = [float(v) for v in sys.argv[4:15]]
 # The upper shroud's footprint, on a bed whose fixture has one.
 SHROUD = tuple(float(v) for v in sys.argv[15:19]) or None
-# The generator's own footprints, by name.
-OWN = ("806-22-001-30-0xx191", "Alignment_", "ToolingHole_", "Mate_Pad_", "Fiducial_")
 STEP = 0.5
 # How far onto the board a pad reaches before its part counts as on it.
 ON = 0.05
@@ -110,19 +108,6 @@ def inside(fp):
     return any(
         overlaps((mm(b.GetLeft()), mm(b.GetTop()), mm(b.GetRight()), mm(b.GetBottom())), (BX0, BY0, BX1, BY1), -ON)
         for b in pads
-    )
-
-
-def generated(fp):
-    """A spring pin, hole, land or fiducial of the generator's own: its
-    path and its footprint both. A connector somebody added as `J1.J` is
-    not one."""
-    path = fp.GetFieldText("Path") if fp.HasField("Path") else ""
-    name = str(fp.GetFPID().GetLibItemName())
-    return (
-        path.endswith((".J", ".H", ".FID", ".TP"))
-        and "." not in path[: path.rindex(".")]
-        and name.startswith(OWN)
     )
 
 
@@ -235,16 +220,20 @@ for fp in sorted(loose, key=lambda fp: (-area(fp), fp.GetReference())):
         anchors.setdefault(net, []).append((px, py))
     lines.append("%s at (%.1f, %.1f), turned %d°" % (fp.GetReference(), x, y, 90 * turn))
 
-# A part on the top face under the fixture's upper shroud, which has
+# A footprint on the top face under the fixture's upper shroud, which has
 # holes for spring pins only, or, with board beside the DUT, under the DUT.
 # One still beside the board is under neither, whatever its outline crosses.
+# Each goes out with its path and name: whoever reads the report knows the
+# generator's own spring pins from the parts somebody added.
 covered = ([SHROUD] if SHROUD else []) + ([(DX0, DY0, DX1, DY1)] if UNDER == 0 else [])
 under = []
 for fp in board.GetFootprints():
     r = rect_of(fp)
-    on_top = fp.GetLayer() == pcbnew.F_Cu and inside(fp) and not generated(fp)
+    on_top = fp.GetLayer() == pcbnew.F_Cu and inside(fp)
     if on_top and any(overlaps(r, c, 0.0) for c in covered):
-        under.append("%s (x %.1f to %.1f, y %.1f to %.1f mm)" % (fp.GetReference(), r[0], r[2], r[1], r[3]))
+        outline = "%s (x %.1f to %.1f, y %.1f to %.1f mm)" % (fp.GetReference(), r[0], r[2], r[1], r[3])
+        path = fp.GetFieldText("Path") if fp.HasField("Path") else ""
+        under.append((outline, path, str(fp.GetFPID().GetLibItemName())))
 
 if lines:
     pcbnew.SaveBoard(board_path, board)
@@ -253,7 +242,7 @@ with open(report_path, "w") as report:
         "\n".join(
             ["placed " + line for line in lines]
             + ["failed " + ref for ref in failed]
-            + ["under " + ref for ref in sorted(under)]
+            + ["under %s\t%s\t%s" % (path, name, outline) for outline, path, name in sorted(under)]
         )
     )
 "#;
@@ -274,15 +263,14 @@ with open(report_path, "w") as report:
     report.write(str(len(loose)))
 "#;
 
-/// What [`place`] did and found.
-#[derive(Debug, Default)]
-pub struct Placed {
+/// What a run of the placement script reports.
+struct Report {
     /// The parts it moved onto the board, one line each.
-    pub placed: Vec<String>,
+    placed: Vec<String>,
     /// Parts on the top face under the fixture's upper shroud, or under
     /// the DUT of a board with a strip beside it, each with its outline in
     /// the board's frame: somebody's to move, or to cut the shroud for.
-    pub under: Vec<String>,
+    under: Vec<String>,
 }
 
 /// What the tracks on the board are to a part looking for a place.
@@ -296,28 +284,79 @@ pub enum Tracks {
 
 /// Move the parts that sit wholly off the board at `board_path` onto it,
 /// as a first guess; a part with a pad on the board is one somebody
-/// placed, and stays.
-pub fn place(board_path: &Path, regions: Regions, tracks: Tracks) -> Result<Placed> {
+/// placed, and stays. Returns the parts it moved, one line each. None of
+/// them goes under the shroud or, on a board with a strip beside the DUT,
+/// under the DUT, so [`under`] finds the same before and after.
+pub fn place(board_path: &Path, regions: Regions, tracks: Tracks) -> Result<Vec<String>> {
     let text = std::fs::read_to_string(board_path)
         .with_context(|| format!("read {}", board_path.display()))?;
     if !any_off_board(&text, regions.board) {
-        return Ok(Placed::default());
+        return Ok(Vec::new());
     }
     let mode = match tracks {
         Tracks::Kept => "place",
         Tracks::Rerouted => "reroute",
     };
-    run(board_path, regions, mode)
+    Ok(run(board_path, regions, mode)?.placed)
 }
 
-/// The parts on the top face under the shroud or the DUT of the board at
-/// `board_path` ([`Placed::under`]). Places nothing and leaves the board
-/// as it is: what to look at before taking its routing off.
+/// The parts on the top face of the board at `board_path` that are under
+/// the fixture's upper shroud, or under the DUT of a board with a strip
+/// beside it, each with its outline in the board's frame. Places nothing
+/// and leaves the board as it is: what to look at before placing parts or
+/// taking the routing off.
+///
+/// Only a part somebody added can be under either, and only KiCad
+/// measures one: a board with the generator's footprints alone, or with
+/// nothing over it, needs no KiCad to say there are none.
 pub fn under(board_path: &Path, regions: Regions) -> Result<Vec<String>> {
+    let text = std::fs::read_to_string(board_path)
+        .with_context(|| format!("read {}", board_path.display()))?;
+    let covered = regions.shroud.is_some() || regions.under_dut == 0.0;
+    if !covered || !any_added(&text) {
+        return Ok(Vec::new());
+    }
     Ok(run(board_path, regions, "check")?.under)
 }
 
-fn run(board_path: &Path, regions: Regions, mode: &str) -> Result<Placed> {
+/// The generator's own footprints, by the start of their names.
+const OWN: [&str; 5] = [
+    "806-22-001-30-0xx191",
+    "Alignment_",
+    "ToolingHole_",
+    "Mate_Pad_",
+    "Fiducial_",
+];
+
+/// Whether a footprint is a spring pin, hole, land or fiducial of the
+/// generator's own, going by both its path in the project and its name
+/// in its library. A connector somebody added as `J1.J` is not one.
+fn generated(path: &str, name: &str) -> bool {
+    let own_path = path.rsplit_once('.').is_some_and(|(parent, leaf)| {
+        !parent.contains('.') && ["J", "H", "FID", "TP"].contains(&leaf)
+    });
+    own_path && OWN.iter().any(|own| name.starts_with(own))
+}
+
+/// Whether the board `text` has a footprint that is not the generator's
+/// own: a part somebody added.
+fn any_added(text: &str) -> bool {
+    text.split("\n\t(footprint ").skip(1).any(|footprint| {
+        // `"library:name"` opens a footprint.
+        let id = footprint
+            .strip_prefix('"')
+            .and_then(|rest| rest.split_once('"'))
+            .map_or("", |(id, _)| id);
+        let name = id.rsplit_once(':').map_or(id, |(_, name)| name);
+        let path = footprint
+            .split_once("(property \"Path\" \"")
+            .and_then(|(_, rest)| rest.split_once('"'))
+            .map_or("", |(path, _)| path);
+        !generated(path, name)
+    })
+}
+
+fn run(board_path: &Path, regions: Regions, mode: &str) -> Result<Report> {
     let report = tempfile::NamedTempFile::new().context("create placement report file")?;
     let under = regions.under_dut;
     let numbers = regions
@@ -339,14 +378,24 @@ fn run(board_path: &Path, regions: Regions, mode: &str) -> Result<Placed> {
         .filter_map(|line| line.strip_prefix("failed "))
         .collect();
     if let (false, Some([x0, y0, x1, y1])) = (failed.is_empty(), regions.shroud) {
+        let [bx0, by0, bx1, by1] = regions.board;
+        // Board the shroud leaves bare, a front strip say, was not room
+        // enough. Less than a part keeps to the edge is no such board.
+        let strip =
+            bx0 + EDGE_MM < x0 || by0 + EDGE_MM < y0 || x1 + EDGE_MM < bx1 || y1 + EDGE_MM < by1;
         anyhow::bail!(
             "no room on the interposer for {}: the fixture's upper shroud covers x {x0:.1} to \
              {x1:.1}, y {y0:.1} to {y1:.1} mm and has holes for the spring pins only, so a new \
-             part goes outside it. A panel larger than the bed's zone takes a --front-strip for \
-             such parts, set when its project is first written: write a new project for one. \
-             Otherwise place the part by hand, cut the shroud to clear it, and route with \
-             --allow-under-shroud",
-            failed.join(", ")
+             part goes outside it{}. Otherwise place the part by hand, cut the shroud to clear \
+             it, and route with --allow-under-shroud",
+            failed.join(", "),
+            if strip {
+                ", and the board outside it has no room left. Move the parts there closer \
+                 together, or write a new project with a wider --front-strip"
+            } else {
+                ". A panel larger than the bed's zone takes a --front-strip for such parts, set \
+                 when its project is first written: write a new project for one"
+            }
         );
     }
     if !failed.is_empty() {
@@ -364,9 +413,17 @@ fn run(board_path: &Path, regions: Regions, mode: &str) -> Result<Placed> {
             .map(str::to_string)
             .collect()
     };
-    Ok(Placed {
+    Ok(Report {
         placed: lines("placed "),
-        under: lines("under "),
+        // Each as `path`, `name` and the part with its outline.
+        under: lines("under ")
+            .iter()
+            .filter_map(|line| {
+                let mut fields = line.splitn(3, '\t');
+                let (path, name, outline) = (fields.next()?, fields.next()?, fields.next()?);
+                (!generated(path, name)).then(|| outline.to_string())
+            })
+            .collect(),
     })
 }
 
@@ -493,6 +550,39 @@ mod tests {
         assert!(any_off_board(&part(-4.5, &[-0.51, 0.51]), rect));
         assert!(!any_off_board(&part(-4.5, &[-0.51, 0.0, 0.51]), rect));
         assert!(!any_off_board(&part(-4.0, &[-0.51, 0.51]), rect));
+    }
+
+    #[test]
+    fn tells_a_part_somebody_added_from_the_generators_own() {
+        let board = |footprints: &[(&str, &str)]| {
+            let footprints: String = footprints
+                .iter()
+                .map(|(id, path)| {
+                    format!(
+                        "\n\t(footprint \"{id}\"\n\t\t(layer \"F.Cu\")\n\t\t(at 1 3)\n\t\t\
+                         (property \"Reference\" \"X1\"\n\t\t\t(at 0 0 0)\n\t\t)\n\t\t\
+                         (property \"Path\" \"{path}\"\n\t\t\t(at 0 0 0)\n\t\t)\n\t)"
+                    )
+                })
+                .collect();
+            format!("(kicad_pcb{footprints}\n)")
+        };
+        let own = [
+            ("interposer:806-22-001-30-0xx191", "B0_TP1.J"),
+            ("interposer:Mate_Pad_1.4mm", "LAND3.TP"),
+            ("Fiducial_1mm_Mask2mm", "FID1.FID"),
+        ];
+        assert!(!any_added(&board(&own)));
+        assert!(!any_added("(kicad_pcb)"));
+        // A resistor; a connector at a path like a spring pin's; and a
+        // spring pin's footprint somewhere of somebody's own.
+        for added in [
+            ("Resistor_SMD:R_0402_1005Metric", "R1.R"),
+            ("Connector:PinHeader_1x06", "J1.J"),
+            ("interposer:806-22-001-30-0xx191", "Probe.J1.J"),
+        ] {
+            assert!(any_added(&board(&[own[0], added, own[1]])), "{added:?}");
+        }
     }
 
     #[test]
