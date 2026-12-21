@@ -132,7 +132,8 @@ fn interposer_drops_stale_design_rules() {
 /// one somebody put under the shroud stops routing until they say the
 /// shroud is cut to clear it. A project's board is the one its layout
 /// has: a strip asked for later is not on it, and a run that stops leaves
-/// the routing it found.
+/// the routing it found. Every run names the parts under the shroud, and
+/// one with no room on a strip says so, not that the board has none.
 #[test]
 fn interposer_keeps_added_parts_from_under_the_shroud() {
     const PART: &str = "\nResistor = Module(\"@stdlib/generics/Resistor.zen\")\n\
@@ -176,6 +177,7 @@ fn interposer_keeps_added_parts_from_under_the_shroud() {
     assert!(!ok, "{text}");
     assert!(text.contains("no room on the interposer for R1"), "{text}");
     assert!(text.contains("upper shroud covers"), "{text}");
+    assert!(text.contains("write a new project for one"), "{text}");
 
     // A strip asked for now is not on the board the project has: still
     // no room, and no part put where the strip would be.
@@ -251,6 +253,27 @@ fn interposer_keeps_added_parts_from_under_the_shroud() {
             .contains(TRACK),
         "{text}"
     );
+
+    // A run that routes nothing, with nothing left to place, names the
+    // part under the shroud all the same.
+    let (ok, text) = run("covered", &[]);
+    assert!(ok, "{text}");
+    assert!(
+        text.contains("warning: R1 (x -33.0 to -31.0, y -70.5 to -69.5 mm) on the top face under"),
+        "{text}"
+    );
+
+    // A strip too narrow for the part: the board has one, so the advice
+    // is a wider strip, not a strip.
+    let narrow = ["--front-strip", "1"];
+    let (ok, text) = run("narrow", &narrow);
+    assert!(ok, "{text}");
+    add_part("narrow");
+    let (ok, text) = run("narrow", &narrow);
+    assert!(!ok, "{text}");
+    assert!(text.contains("no room on the interposer for R1"), "{text}");
+    assert!(text.contains("a wider --front-strip"), "{text}");
+    assert!(!text.contains("write a new project for one"), "{text}");
 
     // A strip in front of the panel is clear of the shroud: the part goes
     // there. The sheet's front edge is at y = -79.5.

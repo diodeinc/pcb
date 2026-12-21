@@ -1501,46 +1501,42 @@ fn interposer_project(
         )
     };
     const CUT: &str = "the shroud needs cutting to clear each before it is printed";
-    if route {
-        // Look before the routing comes off: a refusal leaves the board
-        // as it was.
-        let under = place::under(&board, regions)?;
-        if !under.is_empty() && !allow_under_shroud {
-            anyhow::bail!(
-                "{}; move {} clear (a panel larger than the bed's zone takes a --front-strip when \
-                 its project is first written), or cut the shroud to clear {1} and pass \
-                 --allow-under-shroud",
-                covered(&under),
-                if under.len() == 1 { "it" } else { "them" }
-            );
-        }
-        if !under.is_empty() {
-            eprintln!("warning: {}; {CUT}", covered(&under));
-        }
+    // Look before anything moves or the routing comes off: a refusal
+    // leaves the board as it was, and a part placed below goes under
+    // neither the shroud nor the DUT.
+    let under = place::under(&board, regions)?;
+    if route && !under.is_empty() && !allow_under_shroud {
+        anyhow::bail!(
+            "{}; move {} clear (a panel larger than the bed's zone takes a --front-strip when its \
+             project is first written), or cut the shroud to clear {1} and pass \
+             --allow-under-shroud",
+            covered(&under),
+            if under.len() == 1 { "it" } else { "them" }
+        );
+    }
+    if !under.is_empty() {
+        eprintln!("warning: {}; {CUT}", covered(&under));
     }
     let tracks = if route {
         Tracks::Rerouted
     } else {
         Tracks::Kept
     };
-    let found = place::place(&board, regions, tracks)?;
+    let placed = place::place(&board, regions, tracks)?;
     if route {
         let ripped = place::unroute(&board)?;
         if ripped > 0 {
             println!("Removed {ripped} tracks and vias to route again");
         }
     }
-    for part in &found.placed {
+    for part in &placed {
         println!("✓ Placed {part}");
     }
-    if !found.placed.is_empty() {
+    if !placed.is_empty() {
         println!(
             "  These places are a first guess. Move the parts in KiCad to where they belong; a \
              part on the board stays where it is put, and routing moves none."
         );
-    }
-    if !route && !found.under.is_empty() {
-        eprintln!("warning: {}; {CUT}", covered(&found.under));
     }
     Ok(board)
 }

@@ -274,15 +274,14 @@ with open(report_path, "w") as report:
     report.write(str(len(loose)))
 "#;
 
-/// What [`place`] did and found.
-#[derive(Debug, Default)]
-pub struct Placed {
+/// What a run of the placement script reports.
+struct Report {
     /// The parts it moved onto the board, one line each.
-    pub placed: Vec<String>,
+    placed: Vec<String>,
     /// Parts on the top face under the fixture's upper shroud, or under
     /// the DUT of a board with a strip beside it, each with its outline in
     /// the board's frame: somebody's to move, or to cut the shroud for.
-    pub under: Vec<String>,
+    under: Vec<String>,
 }
 
 /// What the tracks on the board are to a part looking for a place.
@@ -296,28 +295,32 @@ pub enum Tracks {
 
 /// Move the parts that sit wholly off the board at `board_path` onto it,
 /// as a first guess; a part with a pad on the board is one somebody
-/// placed, and stays.
-pub fn place(board_path: &Path, regions: Regions, tracks: Tracks) -> Result<Placed> {
+/// placed, and stays. Returns the parts it moved, one line each. None of
+/// them goes under the shroud or, on a board with a strip beside the DUT,
+/// under the DUT, so [`under`] finds the same before and after.
+pub fn place(board_path: &Path, regions: Regions, tracks: Tracks) -> Result<Vec<String>> {
     let text = std::fs::read_to_string(board_path)
         .with_context(|| format!("read {}", board_path.display()))?;
     if !any_off_board(&text, regions.board) {
-        return Ok(Placed::default());
+        return Ok(Vec::new());
     }
     let mode = match tracks {
         Tracks::Kept => "place",
         Tracks::Rerouted => "reroute",
     };
-    run(board_path, regions, mode)
+    Ok(run(board_path, regions, mode)?.placed)
 }
 
-/// The parts on the top face under the shroud or the DUT of the board at
-/// `board_path` ([`Placed::under`]). Places nothing and leaves the board
-/// as it is: what to look at before taking its routing off.
+/// The parts on the top face of the board at `board_path` that are under
+/// the fixture's upper shroud, or under the DUT of a board with a strip
+/// beside it, each with its outline in the board's frame. Places nothing
+/// and leaves the board as it is: what to look at before placing parts or
+/// taking the routing off.
 pub fn under(board_path: &Path, regions: Regions) -> Result<Vec<String>> {
     Ok(run(board_path, regions, "check")?.under)
 }
 
-fn run(board_path: &Path, regions: Regions, mode: &str) -> Result<Placed> {
+fn run(board_path: &Path, regions: Regions, mode: &str) -> Result<Report> {
     let report = tempfile::NamedTempFile::new().context("create placement report file")?;
     let under = regions.under_dut;
     let numbers = regions
@@ -339,14 +342,24 @@ fn run(board_path: &Path, regions: Regions, mode: &str) -> Result<Placed> {
         .filter_map(|line| line.strip_prefix("failed "))
         .collect();
     if let (false, Some([x0, y0, x1, y1])) = (failed.is_empty(), regions.shroud) {
+        let [bx0, by0, bx1, by1] = regions.board;
+        // Board the shroud leaves bare, a front strip say, was not room
+        // enough. Less than a part keeps to the edge is no such board.
+        let strip =
+            bx0 + EDGE_MM < x0 || by0 + EDGE_MM < y0 || x1 + EDGE_MM < bx1 || y1 + EDGE_MM < by1;
         anyhow::bail!(
             "no room on the interposer for {}: the fixture's upper shroud covers x {x0:.1} to \
              {x1:.1}, y {y0:.1} to {y1:.1} mm and has holes for the spring pins only, so a new \
-             part goes outside it. A panel larger than the bed's zone takes a --front-strip for \
-             such parts, set when its project is first written: write a new project for one. \
-             Otherwise place the part by hand, cut the shroud to clear it, and route with \
-             --allow-under-shroud",
-            failed.join(", ")
+             part goes outside it{}. Otherwise place the part by hand, cut the shroud to clear \
+             it, and route with --allow-under-shroud",
+            failed.join(", "),
+            if strip {
+                ", and the board outside it has no room left. Move the parts there closer \
+                 together, or write a new project with a wider --front-strip"
+            } else {
+                ". A panel larger than the bed's zone takes a --front-strip for such parts, set \
+                 when its project is first written: write a new project for one"
+            }
         );
     }
     if !failed.is_empty() {
@@ -364,7 +377,7 @@ fn run(board_path: &Path, regions: Regions, mode: &str) -> Result<Placed> {
             .map(str::to_string)
             .collect()
     };
-    Ok(Placed {
+    Ok(Report {
         placed: lines("placed "),
         under: lines("under "),
     })
