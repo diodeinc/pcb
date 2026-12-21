@@ -10,7 +10,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ### Added
 
-- `pcb ipc check` reports whether an IPC-2581 file is what a release's manufacturing file must be: schema-valid, with nets on copper, components with packages and pin-linked pads placed where their pads are and a BOM reference that states their population, a stackup that states thickness and copper weights, a plating status on every hole, one copper and one mask layer per outer side, and paired fiducials. A value the file does not state fails; nothing is assumed. Surface finish, solder mask color, and the Diode design BOM are not checked, so a file that passes can still be refused by release creation. `--format json` prints a versioned report with the input's SHA-256 and each requirement's problems, and the command exits non-zero when any requirement fails.
+- `pcb ipc check` reports whether an IPC-2581 file is ready to be a release's manufacturing file, with `--format json` for callers.
 
 ### Fixed
 
