@@ -69,7 +69,8 @@ enum Commands {
         output: PathBuf,
         /// State a value the upload leaves out. Keys: surface-finish (an
         /// IPC-2581 finish such as ENIG-N), soldermask-color (a color name),
-        /// board-thickness (mm), outer-copper-weight and inner-copper-weight (oz)
+        /// board-thickness (mm), and in oz outer-copper-weight (top and bottom
+        /// copper) and inner-copper-weight (every other copper layer)
         #[arg(long, value_name = "KEY=VALUE")]
         set: Vec<String>,
         #[arg(short, long, default_value = "text")]

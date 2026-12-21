@@ -358,7 +358,7 @@ impl Plan<'_> {
                 r#"<General type="MATERIAL"><Property text="Color : {}"/></General>"#,
                 escape(color)
             );
-            let mut edited = HashSet::new();
+            let mut stacked = Vec::new();
             let mut placed = 0usize;
             for (name, top) in unstated {
                 // Allegro keeps its mask layers out of the Stackup, where a
@@ -378,28 +378,23 @@ impl Plan<'_> {
                     placed += 1;
                     continue;
                 };
-                match self.spec_of(layer) {
-                    Some(spec) if !edited.insert(doc.span(spec).start) => {}
-                    Some(spec) => {
-                        // KiCad writes its placeholder where the color goes.
-                        let placeholder = doc
-                            .children(spec)
-                            .into_iter()
-                            .flat_map(|item| doc.children(item))
-                            .find(|property| {
-                                doc.attr(*property, "text")
-                                    .is_some_and(|text| text.starts_with("Color :"))
-                            });
-                        self.edits.push(match placeholder {
-                            Some(property) => {
-                                doc.set_attr(property, "text", &format!("Color : {color}"))
-                            }
-                            None => self.first_inside(spec, general.clone()),
-                        });
-                    }
-                    None => self.new_spec(layer, &format!("SOLDERMASK_{name}"), &general),
-                }
+                stacked.push((layer, name));
             }
+            self.state_in_specs(&stacked, "SOLDERMASK", &general, |doc, spec| {
+                // KiCad writes its placeholder where the color goes.
+                let placeholder = doc
+                    .children(spec)
+                    .into_iter()
+                    .flat_map(|item| doc.children(item))
+                    .find(|property| {
+                        doc.attr(*property, "text")
+                            .is_some_and(|text| text.starts_with("Color :"))
+                    });
+                match placeholder {
+                    Some(property) => doc.set_attr(property, "text", &format!("Color : {color}")),
+                    None => first_inside(doc, spec, general.clone()),
+                }
+            })?;
             if placed > 0 {
                 self.changes.push(format!(
                     "placed {placed} solder mask layers in the Stackup, outside the outer copper, to hold their color"
@@ -410,24 +405,18 @@ impl Plan<'_> {
         }
 
         let imported = pcb_ir::import::ipc2581::import_design(ipc, resolution)?;
-        for (key, weight, sides) in [
-            (
-                "outer-copper-weight",
-                stated.outer_copper_weight_oz,
-                &[Side::Top, Side::Bottom][..],
-            ),
-            (
-                "inner-copper-weight",
-                stated.inner_copper_weight_oz,
-                &[Side::Internal][..],
-            ),
+        // Every copper layer is one or the other: outer on the top or the
+        // bottom side, inner anywhere else.
+        for (key, weight, outer) in [
+            ("outer-copper-weight", stated.outer_copper_weight_oz, true),
+            ("inner-copper-weight", stated.inner_copper_weight_oz, false),
         ] {
             let Some(weight) = weight else { continue };
             let unstated = layers
                 .iter()
                 .filter(|layer| {
                     crate::layers::is_copper(layer.layer_function)
-                        && layer.side.is_some_and(|side| sides.contains(&side))
+                        && matches!(layer.side, Some(Side::Top | Side::Bottom)) == outer
                         && !copper_weight_oz(&imported, layer.name).is_some_and(|oz| oz > 0.0)
                 })
                 .map(|layer| ipc.resolve(layer.name))
@@ -440,18 +429,16 @@ impl Plan<'_> {
                 r#"<Conductor type="WEIGHT"><Property value="{}" unit="OZ"/></Conductor>"#,
                 ipc2581::write::fmt_num(weight)
             );
+            let mut stacked = Vec::new();
             for name in unstated {
                 let layer = stack_layer(name).with_context(|| {
                     format!("copper layer '{name}' is not in the Stackup, so its weight cannot be stated")
                 })?;
-                match self.spec_of(layer) {
-                    Some(spec) => {
-                        let edit = self.first_inside(spec, conductor.clone());
-                        self.edits.push(edit);
-                    }
-                    None => self.new_spec(layer, &format!("COPPER_{name}"), &conductor),
-                }
+                stacked.push((layer, name));
             }
+            self.state_in_specs(&stacked, "COPPER", &conductor, |doc, spec| {
+                first_inside(doc, spec, conductor.clone())
+            })?;
             self.changes.push(format!("stated {key}={weight} oz"));
         }
 
@@ -545,7 +532,7 @@ impl Plan<'_> {
             "the Stackup numbers only some of its layers, so a layer cannot be placed in it"
         );
         ensure!(
-            sequences.windows(2).all(|pair| pair[0] < pair[1]),
+            !numbered || sequences.windows(2).all(|pair| pair[0] < pair[1]),
             "the Stackup does not list its layers in sequence order, so a layer cannot be placed in it"
         );
         // Numbering continues from the first layer's own number.
@@ -646,25 +633,71 @@ impl Plan<'_> {
         }
     }
 
-    /// The Spec a StackupLayer references; its last SpecRef is the one read.
-    fn spec_of(&self, stackup_layer: Node) -> Option<Node> {
+    /// State a value for `layers`, each a StackupLayer and its layer's name:
+    /// `write` puts it in the Spec a layer reads, and a layer that reads none
+    /// gets a new Spec of `content`, named after `prefix`.
+    ///
+    /// A Spec other StackupLayers read too is not written in, since that
+    /// would state the value for them as well. The layers get a copy of it.
+    fn state_in_specs(
+        &mut self,
+        layers: &[(Node, &str)],
+        prefix: &str,
+        content: &str,
+        write: impl for<'d> Fn(&Doc<'d>, Node) -> Edit,
+    ) -> Result<()> {
         let doc = self.doc;
-        let id = doc
-            .children(stackup_layer)
+        let at = |node: Node| doc.span(node).start;
+        let mut by_spec = Vec::<(Node, Vec<Node>)>::new();
+        for (layer, name) in layers {
+            match self.spec_of(*layer) {
+                Some(spec) => match by_spec.iter_mut().find(|(known, _)| at(*known) == at(spec)) {
+                    Some((_, readers)) => readers.push(*layer),
+                    None => by_spec.push((spec, vec![*layer])),
+                },
+                None => self.new_spec(*layer, &format!("{prefix}_{name}"), content),
+            }
+        }
+        for (spec, readers) in by_spec {
+            let shared = doc.find_all("StackupLayer").into_iter().any(|layer| {
+                !readers.iter().any(|reader| at(*reader) == at(layer))
+                    && self.spec_of(layer).is_some_and(|read| at(read) == at(spec))
+            });
+            if !shared {
+                self.edits.push(write(doc, spec));
+                continue;
+            }
+            let name = doc.attr(spec, "name").context("a Spec has no name")?;
+            let name = self.unique_spec_name(name);
+            let copy = Doc::parse(doc.source(spec))?;
+            let root = copy.root()?;
+            let edits = vec![copy.set_attr(root, "name", &name), write(&copy, root)];
+            self.new_specs.push_str(&copy.apply(edits)?);
+            for reader in readers {
+                let spec_ref = self
+                    .spec_ref_of(reader)
+                    .context("a Spec is read by no SpecRef")?;
+                self.edits.push(doc.set_attr(spec_ref, "id", &name));
+            }
+        }
+        Ok(())
+    }
+
+    /// The SpecRef a StackupLayer's Spec is read through: its last.
+    fn spec_ref_of(&self, stackup_layer: Node) -> Option<Node> {
+        let doc = self.doc;
+        doc.children(stackup_layer)
             .into_iter()
             .rfind(|child| doc.name(*child) == "SpecRef")
-            .and_then(|spec_ref| doc.attr(spec_ref, "id"))?;
+    }
+
+    /// The Spec a StackupLayer reads.
+    fn spec_of(&self, stackup_layer: Node) -> Option<Node> {
+        let doc = self.doc;
+        let id = doc.attr(self.spec_ref_of(stackup_layer)?, "id")?;
         doc.find_all("Spec")
             .into_iter()
             .find(|spec| doc.attr(*spec, "name") == Some(id))
-    }
-
-    /// `xml` as the first content of `node`, where every Spec item may go.
-    fn first_inside(&self, node: Node, xml: String) -> Edit {
-        match self.doc.children(node).first() {
-            Some(first) => self.doc.insert_before(*first, xml),
-            None => self.doc.append_inside(node, xml),
-        }
     }
 
     /// A new Spec holding `content`, referenced from `stackup_layer`.
@@ -688,6 +721,14 @@ impl Plan<'_> {
             name = format!("{base}_{suffix}");
         }
         name
+    }
+}
+
+/// `xml` as the first content of `node`, where every Spec item may go.
+fn first_inside(doc: &Doc, node: Node, xml: String) -> Edit {
+    match doc.children(node).first() {
+        Some(first) => doc.insert_before(*first, xml),
+        None => doc.append_inside(node, xml),
     }
 }
 
@@ -817,8 +858,8 @@ mod tests {
         assert_eq!(
             failed,
             [
-                (Requirement::SurfaceFinish, Some("surface-finish")),
-                (Requirement::SoldermaskColor, Some("soldermask-color")),
+                (Requirement::SurfaceFinish, &["surface-finish"][..]),
+                (Requirement::SoldermaskColor, &["soldermask-color"][..]),
             ]
         );
     }
@@ -913,5 +954,60 @@ mod tests {
                 ("B.Silkscreen", "11"),
             ]
         );
+    }
+
+    /// A Spec's weight outranks a layer's thickness, so a weight written in
+    /// a Spec two layers read would restate the one that needed nothing.
+    #[test]
+    fn a_stated_weight_leaves_a_layer_sharing_the_spec_as_it_was() {
+        let upload = EXPORT
+            .replacen(r#"<SpecRef id="B.Cu_1"/>"#, r#"<SpecRef id="F.Cu_1"/>"#, 1)
+            .replacen(
+                r#"layerOrGroupRef="F.Cu" thickness="0.0350""#,
+                r#"layerOrGroupRef="F.Cu" thickness="0.0""#,
+                1,
+            );
+        let pairs = [
+            "outer-copper-weight=2",
+            "surface-finish=ENIG-N",
+            "soldermask-color=green",
+        ];
+        let xml = import_stating(&upload, &pairs).unwrap().xml.unwrap();
+        let ipc = Ipc2581::parse(&xml).unwrap();
+        let design = pcb_ir::import::ipc2581::import_design(&ipc, Resolution::default()).unwrap();
+        let weight = |name: &str| {
+            let layers = &ipc.ecad().unwrap().cad_data.layers;
+            let layer = layers.iter().find(|layer| ipc.resolve(layer.name) == name);
+            copper_weight_oz(&design, layer.unwrap().name).unwrap()
+        };
+        assert_eq!(weight("F.Cu"), 2.0);
+        assert!((weight("B.Cu") - 1.0).abs() < 0.01, "{}", weight("B.Cu"));
+    }
+
+    /// `sequence` is optional; a Stackup without it is ordered as written.
+    #[test]
+    fn a_finish_is_placed_in_a_stackup_that_numbers_no_layer() {
+        let mut upload = EXPORT.to_owned();
+        for number in 0..=8 {
+            upload = upload.replace(&format!(r#" sequence="{number}""#), "");
+        }
+        assert!(!upload.contains("sequence="));
+        let pairs = ["surface-finish=ENIG-N", "soldermask-color=green"];
+        let xml = import_stating(&upload, &pairs).unwrap().xml.unwrap();
+        assert!(!xml.contains("sequence="));
+        let order = [
+            "F.Mask",
+            "COATING_TOP",
+            "F.Cu",
+            "DIELECTRIC_1",
+            "B.Cu",
+            "COATING_BOTTOM",
+            "B.Mask",
+        ]
+        .map(|name| {
+            xml.find(&format!(r#"<StackupLayer layerOrGroupRef="{name}""#))
+                .unwrap()
+        });
+        assert!(order.is_sorted(), "{order:?}");
     }
 }

@@ -90,15 +90,15 @@ impl Requirement {
         }
     }
 
-    /// The `pcb ipc import --set` key that states what this requirement
+    /// The `pcb ipc import --set` keys that state what this requirement
     /// misses, when stating a value can meet it.
-    pub fn set_key(self) -> Option<&'static str> {
+    pub fn set_keys(self) -> &'static [&'static str] {
         match self {
-            Self::SurfaceFinish => Some("surface-finish"),
-            Self::SoldermaskColor => Some("soldermask-color"),
-            Self::BoardThickness => Some("board-thickness"),
-            Self::CopperWeights => Some("outer-copper-weight or inner-copper-weight"),
-            _ => None,
+            Self::SurfaceFinish => &["surface-finish"],
+            Self::SoldermaskColor => &["soldermask-color"],
+            Self::BoardThickness => &["board-thickness"],
+            Self::CopperWeights => &["outer-copper-weight", "inner-copper-weight"],
+            _ => &[],
         }
     }
 }
@@ -137,10 +137,10 @@ pub struct RequirementResult {
     pub id: Requirement,
     pub title: &'static str,
     pub ok: bool,
-    /// On a failure a stated value can meet: the key `pcb ipc import --set`
+    /// On a failure a stated value can meet: the keys `pcb ipc import --set`
     /// takes it under.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub set: Option<&'static str>,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    pub set: &'static [&'static str],
     pub problems: Vec<Problem>,
 }
 
@@ -224,7 +224,11 @@ pub fn check(xml: &str, resolution: Resolution) -> Result<Report> {
                 id,
                 title: id.title(),
                 ok: problems.is_empty(),
-                set: id.set_key().filter(|_| !problems.is_empty()),
+                set: if problems.is_empty() {
+                    &[]
+                } else {
+                    id.set_keys()
+                },
                 problems,
             }
         })
@@ -771,8 +775,18 @@ pub(crate) fn print_report(report: &Report) {
                 println!("      {example}");
             }
         }
-        if let Some(key) = result.set {
-            println!("    state it with: pcb ipc import --set {key}=<value>");
+        let sets = result
+            .set
+            .iter()
+            .map(|key| format!("--set {key}=<value>"))
+            .collect::<Vec<_>>();
+        match sets.as_slice() {
+            [] => {}
+            [set] => println!("    state it with: pcb ipc import {set}"),
+            sets => println!(
+                "    state it with one or more of: pcb ipc import {}",
+                sets.join(" ")
+            ),
         }
     }
     let failed = report.failed().count();
