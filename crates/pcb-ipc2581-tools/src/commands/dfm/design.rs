@@ -184,6 +184,18 @@ impl<'a> Design<'a> {
         resolution: Resolution,
     ) -> Result<Vec<Self>> {
         let wanted = rules::pools(rules, !imported.stackups.is_empty());
+        Self::frames_wanting(imported, scope, rules, wanted, resolution)
+    }
+
+    /// The frames with exactly the `wanted` pools extracted, for a caller
+    /// that reads a pool no rule of `rules` asks for.
+    pub fn frames_wanting(
+        imported: &'a ipc::Design,
+        scope: ArtworkScope,
+        rules: &[Rule],
+        wanted: Pools,
+        resolution: Resolution,
+    ) -> Result<Vec<Self>> {
         let occurrences = imported.layout_occurrences(scope)?;
         let mut steps = Vec::<(u32, Vec<LayoutOccurrenceId>)>::new();
         for &(step, occ) in &occurrences {

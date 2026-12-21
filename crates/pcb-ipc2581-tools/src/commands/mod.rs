@@ -5,6 +5,7 @@ pub mod board_array_auto;
 pub mod bom;
 #[cfg(feature = "cli")]
 pub mod bom_edit;
+pub mod check;
 pub mod cpl;
 pub mod dfm;
 #[cfg(feature = "cli")]
@@ -16,6 +17,7 @@ pub(crate) mod fabrication;
 pub mod html_export;
 pub mod hydrate;
 pub mod ict;
+pub mod import;
 pub mod info;
 pub mod outline;
 pub mod population_edit;

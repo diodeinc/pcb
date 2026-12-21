@@ -35,6 +35,47 @@ enum Commands {
     },
     /// Emit the deterministic PCBA assembly report as JSON
     Assembly(AssemblyArgs),
+    /// Check that the file states everything a release's manufacturing IPC-2581 must
+    ///
+    /// Nets on copper, components with packages and pin-linked pads, a BOM
+    /// with the Diode design BOM, a stackup that states thickness, copper
+    /// weights, finish and mask color, plated or non-plated on every hole,
+    /// one copper and one mask layer per outer side, and paired fiducials.
+    /// A value the file does not state fails; nothing is assumed. Exits
+    /// non-zero when any requirement fails.
+    Check {
+        /// IPC-2581 XML file to check
+        #[arg(value_hint = clap::ValueHint::FilePath)]
+        file: PathBuf,
+        #[arg(short, long, default_value = "text")]
+        format: OutputFormat,
+    },
+    /// Import an uploaded IPC-2581 file as a release's manufacturing IPC-2581
+    ///
+    /// Deterministic: the same upload and the same --set values give the same
+    /// file. Import puts known exporter deviations from the schema right,
+    /// marks the BOM LayoutOnly, and writes a value the upload leaves
+    /// unstated only when --set states it; it never assumes one and never
+    /// replaces one the upload states. Every change is recorded in the
+    /// file's history. The result must pass `pcb ipc check`; otherwise
+    /// nothing is written, the failed requirements are printed with the
+    /// --set key that meets each, and the command exits non-zero.
+    Import {
+        /// Uploaded IPC-2581 XML file (.xml or .xml.zst)
+        #[arg(value_hint = clap::ValueHint::FilePath)]
+        input: PathBuf,
+        /// Output IPC-2581 XML file (.xml or .xml.zst)
+        #[arg(short, long, value_hint = clap::ValueHint::FilePath)]
+        output: PathBuf,
+        /// State a value the upload leaves out. Keys: surface-finish (an
+        /// IPC-2581 finish such as ENIG-N), soldermask-color (a color name),
+        /// board-thickness (mm), and in oz outer-copper-weight (top and bottom
+        /// copper) and inner-copper-weight (every other copper layer)
+        #[arg(long, value_name = "KEY=VALUE")]
+        set: Vec<String>,
+        #[arg(short, long, default_value = "text")]
+        format: OutputFormat,
+    },
     /// Generate Bill of Materials (BOM)
     Bom {
         /// IPC-2581 XML file to inspect
@@ -595,6 +636,25 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
                 stdout.write_all(b"\n")
             })?;
             Ok(())
+        }
+        Commands::Check { file, format } => {
+            if commands::check::execute(&file, format, resolution)? {
+                Ok(())
+            } else {
+                anyhow::bail!("{} is not release-ready", file.display())
+            }
+        }
+        Commands::Import {
+            input,
+            output,
+            set,
+            format,
+        } => {
+            if commands::import::execute(&input, &output, &set, format, resolution)? {
+                Ok(())
+            } else {
+                anyhow::bail!("{} was not imported", input.display())
+            }
         }
         Commands::Bom {
             file,

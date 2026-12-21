@@ -224,16 +224,27 @@ impl<'a> Doc<'a> {
     /// there (so inserting at an element and replacing it compose). Appends
     /// into the same self-closing element share its expansion. A checksum
     /// trailer is dropped because it describes the unedited text.
-    pub fn apply(&self, mut edits: Vec<Edit>) -> Result<String> {
+    pub fn apply(&self, edits: Vec<Edit>) -> Result<String> {
         let (source, _) = crate::checksum::split_trailer(self.source);
+        self.splice(0..source.len(), edits)
+    }
+
+    /// The source of `node` with `edits` applied as [`Doc::apply`] applies
+    /// them. Every edit must lie within the node.
+    pub fn edited(&self, node: Node, edits: Vec<Edit>) -> Result<String> {
+        self.splice(self.span(node), edits)
+    }
+
+    fn splice(&self, range: Range<usize>, mut edits: Vec<Edit>) -> Result<String> {
+        let source = self.source;
         edits.sort_by_key(|edit| (edit.at, edit.delete > 0));
 
         let grows: usize = edits
             .iter()
             .map(|edit| edit.insert.len() + edit.end_tag.as_ref().map_or(0, |tag| tag.len() + 1))
             .sum();
-        let mut out = String::with_capacity(source.len() + grows);
-        let mut cursor = 0usize;
+        let mut out = String::with_capacity(range.len() + grows);
+        let mut cursor = range.start;
         // The self-closing element being appended into, and the end tag it is owed.
         let mut expanded: Option<(usize, &str)> = None;
         for edit in &edits {
@@ -243,9 +254,9 @@ impl<'a> Doc<'a> {
                 if let Some((_, end_tag)) = expanded.take() {
                     out.push_str(end_tag);
                 }
-                if edit.at < cursor {
+                if edit.at < cursor || edit.at + edit.delete > range.end {
                     return Err(Ipc2581Error::InvalidStructure(format!(
-                        "overlapping edits at byte {}",
+                        "overlapping or out-of-range edits at byte {}",
                         edit.at
                     )));
                 }
@@ -261,7 +272,7 @@ impl<'a> Doc<'a> {
         if let Some((_, end_tag)) = expanded {
             out.push_str(end_tag);
         }
-        out.push_str(&source[cursor..]);
+        out.push_str(&source[cursor..range.end]);
         Ok(out)
     }
 }
