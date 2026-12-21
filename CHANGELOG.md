@@ -8,6 +8,10 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+### Added
+
+- `pcb ipc check` reports whether an IPC-2581 file states everything a release's manufacturing file must: nets on copper, components with packages and pin-linked pads placed where their pads are, a BOM with the Diode design BOM, a stackup that states thickness, copper weights, surface finish and solder mask color, a plating status on every hole, one copper and one mask layer per outer side, and paired fiducials. A value the file does not state fails; nothing is assumed. `--format json` lists each requirement with its problems, and the command exits non-zero when any fails.
+
 ### Fixed
 
 - `Board(layers=..., outer_copper_weight="2oz")` uses 0.07 mm outer copper and the 2oz Default netclass for 2, 6, 8 and 10 layers, not only 4. Like 4-layer 2oz boards, they omit the impedance netclasses, whose widths assume 1oz outer copper.
