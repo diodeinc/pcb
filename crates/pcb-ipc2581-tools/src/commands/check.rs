@@ -89,18 +89,6 @@ impl Requirement {
             Self::Fiducials => "Fiducials are typed and paired with their mask opening",
         }
     }
-
-    /// The `pcb ipc import --set` keys that state what this requirement
-    /// misses, when stating a value can meet it.
-    pub fn set_keys(self) -> &'static [&'static str] {
-        match self {
-            Self::SurfaceFinish => &["surface-finish"],
-            Self::SoldermaskColor => &["soldermask-color"],
-            Self::BoardThickness => &["board-thickness"],
-            Self::CopperWeights => &["outer-copper-weight", "inner-copper-weight"],
-            _ => &[],
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -111,6 +99,10 @@ pub struct Problem {
     pub count: Option<usize>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub examples: Vec<String>,
+    /// When stating a value meets the problem: the key `pcb ipc import
+    /// --set` takes that value under.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub set: Option<&'static str>,
 }
 
 impl Problem {
@@ -119,7 +111,13 @@ impl Problem {
             message: message.into(),
             count: None,
             examples: Vec::new(),
+            set: None,
         }
+    }
+
+    fn stated_by(mut self, key: &'static str) -> Self {
+        self.set = Some(key);
+        self
     }
 
     /// One problem for every item of `items`, or none when it is empty.
@@ -128,6 +126,7 @@ impl Problem {
             message: message.into(),
             count: Some(items.len()),
             examples: items.into_iter().take(EXAMPLES).collect(),
+            set: None,
         })
     }
 }
@@ -137,10 +136,6 @@ pub struct RequirementResult {
     pub id: Requirement,
     pub title: &'static str,
     pub ok: bool,
-    /// On a failure a stated value can meet: the keys `pcb ipc import --set`
-    /// takes it under.
-    #[serde(skip_serializing_if = "<[_]>::is_empty")]
-    pub set: &'static [&'static str],
     pub problems: Vec<Problem>,
 }
 
@@ -224,11 +219,6 @@ pub fn check(xml: &str, resolution: Resolution) -> Result<Report> {
                 id,
                 title: id.title(),
                 ok: problems.is_empty(),
-                set: if problems.is_empty() {
-                    &[]
-                } else {
-                    id.set_keys()
-                },
                 problems,
             }
         })
@@ -279,6 +269,7 @@ fn schema(xml: &str) -> Vec<Problem> {
             .take(SCHEMA_KINDS)
             .map(|(message, at, count)| format!("{count} × {message} (first at {at})"))
             .collect(),
+        set: None,
     }]
 }
 
@@ -570,30 +561,45 @@ fn stackup(
     if !details.overall_thickness_mm.is_some_and(|mm| mm > 0.0) {
         add(
             Requirement::BoardThickness,
-            vec![Problem::new("the Stackup states no overallThickness")],
+            vec![
+                Problem::new("the Stackup states no overallThickness").stated_by("board-thickness"),
+            ],
         );
     }
     let layers = || imported.layer_definitions.iter();
-    let unweighted = layers()
-        .filter(|layer| is_copper(layer.layer_function))
-        .filter(|layer| !copper_weight_oz(imported, layer.name).is_some_and(|oz| oz > 0.0))
-        .map(|layer| imported.resolve(layer.name).to_owned())
-        .collect();
+    // Outer copper is on the top or the bottom side, inner anywhere else;
+    // import states the weight of each under its own key.
+    let unweighted = |outer: bool| {
+        layers()
+            .filter(|layer| is_copper(layer.layer_function))
+            .filter(|layer| matches!(layer.side, Some(Side::Top | Side::Bottom)) == outer)
+            .filter(|layer| !copper_weight_oz(imported, layer.name).is_some_and(|oz| oz > 0.0))
+            .map(|layer| imported.resolve(layer.name).to_owned())
+            .collect()
+    };
+    let outer = Problem::of(
+        "outer copper layers state neither a copper weight nor a thickness in the Stackup",
+        unweighted(true),
+    )
+    .map(|problem| problem.stated_by("outer-copper-weight"));
+    let inner = Problem::of(
+        "inner copper layers state neither a copper weight nor a thickness in the Stackup",
+        unweighted(false),
+    )
+    .map(|problem| problem.stated_by("inner-copper-weight"));
     add(
         Requirement::CopperWeights,
-        Problem::of(
-            "copper layers state neither a copper weight nor a thickness in the Stackup",
-            unweighted,
-        )
-        .into_iter()
-        .collect(),
+        outer.into_iter().chain(inner).collect(),
     );
     if details.surface_finish.is_none() {
         add(
             Requirement::SurfaceFinish,
-            vec![Problem::new(
-                "no coating layer of the Stackup references a Spec with a SurfaceFinish",
-            )],
+            vec![
+                Problem::new(
+                    "no coating layer of the Stackup references a Spec with a SurfaceFinish",
+                )
+                .stated_by("surface-finish"),
+            ],
         );
     }
     let inks = accessor.stackup_inks();
@@ -615,6 +621,7 @@ fn stackup(
             "solder mask layers have no Stackup Spec that states a color",
             uncolored,
         )
+        .map(|problem| problem.stated_by("soldermask-color"))
         .into_iter()
         .collect(),
     );
@@ -650,6 +657,7 @@ fn hole_plating(imported: &Design) -> Result<Vec<Problem>> {
                 ),
                 count: Some(unstated),
                 examples: Vec::new(),
+                set: None,
             });
         }
     }
@@ -774,19 +782,9 @@ pub(crate) fn print_report(report: &Report) {
             for example in &problem.examples {
                 println!("      {example}");
             }
-        }
-        let sets = result
-            .set
-            .iter()
-            .map(|key| format!("--set {key}=<value>"))
-            .collect::<Vec<_>>();
-        match sets.as_slice() {
-            [] => {}
-            [set] => println!("    state it with: pcb ipc import {set}"),
-            sets => println!(
-                "    state it with one or more of: pcb ipc import {}",
-                sets.join(" ")
-            ),
+            if let Some(key) = problem.set {
+                println!("    state it with: pcb ipc import --set {key}=<value>");
+            }
         }
     }
     let failed = report.failed().count();

@@ -380,7 +380,7 @@ impl Plan<'_> {
                 };
                 stacked.push((layer, name));
             }
-            self.state_in_specs(&stacked, "SOLDERMASK", &general, |doc, spec| {
+            self.state_in_specs(&stacked, "SOLDERMASK", &general, |spec| {
                 // KiCad writes its placeholder where the color goes.
                 let placeholder = doc
                     .children(spec)
@@ -436,7 +436,7 @@ impl Plan<'_> {
                 })?;
                 stacked.push((layer, name));
             }
-            self.state_in_specs(&stacked, "COPPER", &conductor, |doc, spec| {
+            self.state_in_specs(&stacked, "COPPER", &conductor, |spec| {
                 first_inside(doc, spec, conductor.clone())
             })?;
             self.changes.push(format!("stated {key}={weight} oz"));
@@ -644,7 +644,7 @@ impl Plan<'_> {
         layers: &[(Node, &str)],
         prefix: &str,
         content: &str,
-        write: impl for<'d> Fn(&Doc<'d>, Node) -> Edit,
+        write: impl Fn(Node) -> Edit,
     ) -> Result<()> {
         let doc = self.doc;
         let at = |node: Node| doc.span(node).start;
@@ -664,15 +664,13 @@ impl Plan<'_> {
                     && self.spec_of(layer).is_some_and(|read| at(read) == at(spec))
             });
             if !shared {
-                self.edits.push(write(doc, spec));
+                self.edits.push(write(spec));
                 continue;
             }
             let name = doc.attr(spec, "name").context("a Spec has no name")?;
             let name = self.unique_spec_name(name);
-            let copy = Doc::parse(doc.source(spec))?;
-            let root = copy.root()?;
-            let edits = vec![copy.set_attr(root, "name", &name), write(&copy, root)];
-            self.new_specs.push_str(&copy.apply(edits)?);
+            let copy = doc.edited(spec, vec![doc.set_attr(spec, "name", &name), write(spec)])?;
+            self.new_specs.push_str(&copy);
             for reader in readers {
                 let spec_ref = self
                     .spec_ref_of(reader)
@@ -853,13 +851,13 @@ mod tests {
         let failed = imported
             .report
             .failed()
-            .map(|result| (result.id, result.set))
+            .map(|result| (result.id, result.problems[0].set))
             .collect::<Vec<_>>();
         assert_eq!(
             failed,
             [
-                (Requirement::SurfaceFinish, &["surface-finish"][..]),
-                (Requirement::SoldermaskColor, &["soldermask-color"][..]),
+                (Requirement::SurfaceFinish, Some("surface-finish")),
+                (Requirement::SoldermaskColor, Some("soldermask-color")),
             ]
         );
     }
@@ -967,6 +965,15 @@ mod tests {
                 r#"layerOrGroupRef="F.Cu" thickness="0.0""#,
                 1,
             );
+        // The check names the one key that states the missing weight.
+        let report = check::check(&upload, Resolution::default()).unwrap();
+        let keys = report
+            .failed()
+            .filter(|result| result.id == Requirement::CopperWeights)
+            .flat_map(|result| &result.problems)
+            .map(|problem| problem.set)
+            .collect::<Vec<_>>();
+        assert_eq!(keys, [Some("outer-copper-weight")]);
         let pairs = [
             "outer-copper-weight=2",
             "surface-finish=ENIG-N",
