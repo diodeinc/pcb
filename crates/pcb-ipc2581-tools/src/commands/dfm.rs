@@ -51,12 +51,13 @@ fn par_into_map<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> R + Sync + Sen
     items.into_par_iter().map(f).collect()
 }
 
-/// Copper of one board whose net DFM cannot tell, one message per copper
-/// layer: netless traces and fills that bridge nets or are drilled. A
+/// Why DFM cannot tell the net of one board's copper, one message per
+/// cause: netless traces and fills that bridge nets or are drilled, or an
+/// input of that judgment, such as the drills, that cannot be extracted. A
 /// netless pad, text, or an island touching at most one net is attributed
 /// and is not reported. Checks on conductors do not run on such copper.
 pub fn unattributed_copper(imported: &Design, resolution: Resolution) -> Result<Vec<String>> {
-    use rules::{CopperUse, Pools, RuleKind};
+    use rules::{CopperUse, RuleKind};
     // Attribution as the copper clearance rule sees it, drills included.
     let wanted = RuleKind::CopperClearance(CopperUse::Functional)
         .semantics()
@@ -66,7 +67,7 @@ pub fn unattributed_copper(imported: &Design, resolution: Resolution) -> Result<
     Ok(designs
         .iter()
         .flat_map(|design| &design.blockers)
-        .filter(|(pools, _)| pools.intersects(Pools::COPPER | Pools::CONDUCTOR_OWNERSHIP))
+        .filter(|(pools, _)| pools.intersects(wanted))
         .map(|(_, message)| message.clone())
         .collect())
 }
