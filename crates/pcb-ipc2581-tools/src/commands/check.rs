@@ -893,11 +893,10 @@ mod tests {
             ),
             (
                 "elements out of schema order",
+                // On one line: the fixture's line endings differ by platform.
                 ready.replacen(
-                    r#"<Xform rotation="90.0"/>
-              <Oval width="1.150" height="0.50"/>"#,
-                    r#"<Oval width="1.150" height="0.50"/>
-              <Xform rotation="90.0"/>"#,
+                    r#"<Location x="20.0" y="-20.0"/>"#,
+                    r#"<Location x="20.0" y="-20.0"/><Xform rotation="0.0"/>"#,
                     1,
                 ),
                 &[Requirement::Schema],
