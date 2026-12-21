@@ -331,7 +331,7 @@ fn components(imported: &Design, resolution: Resolution) -> Result<(Vec<Problem>
             }
             report::DiagnosticCode::MissingPhysicalTerminations => {
                 "populated components have no copper pad that names one of their pins \
-                 (a <Pad> with a PinRef)"
+                 (a <Pad> with a padstackDefRef and a PinRef)"
             }
             _ => continue,
         };
@@ -388,32 +388,39 @@ fn components(imported: &Design, resolution: Resolution) -> Result<(Vec<Problem>
                 .collect::<BTreeSet<_>>();
             unlinked.extend(pins.iter().map(|pin| format!("{label} pin {pin}")));
         }
-        // A surface-mount pin is soldered on the side its part is placed on.
+        // A surface-mount pin is soldered on the side its part is placed on,
+        // so only its pads there count as its pads. A pin may have others.
         let face = match component.side {
             report::Side::Top => Some((Side::Top, "top")),
             report::Side::Bottom => Some((Side::Bottom, "bottom")),
             _ => None,
         };
-        if let Some((face, name)) = face {
-            let away = linked.iter().find(|termination| {
-                termination.pin_type == report::PinType::Surface
-                    && !termination
-                        .lands
-                        .iter()
-                        .any(|land| layer_sides.get(land.layer.as_str()) == Some(&Some(face)))
-            });
-            if let Some(termination) = away {
-                offside.push(format!(
-                    "{label} is placed on the {name} side, where pin {} has no pad",
-                    termination.pin
-                ));
-            }
+        let solderable = |termination: &report::Termination| {
+            let on = |face| {
+                let mut lands = termination.lands.iter();
+                lands.any(|land| layer_sides.get(land.layer.as_str()) == Some(&Some(face)))
+            };
+            termination.pin_type != report::PinType::Surface
+                || face.is_none_or(|(face, _)| on(face))
+        };
+        let (pads, elsewhere): (Vec<&report::Termination>, Vec<&report::Termination>) = linked
+            .into_iter()
+            .copied()
+            .partition(|termination| solderable(termination));
+        let away = elsewhere
+            .iter()
+            .map(|termination| termination.pin.as_str())
+            .find(|pin| !pads.iter().any(|pad| pad.pin == *pin));
+        if let (Some(pin), Some((_, name))) = (away, face) {
+            offside.push(format!(
+                "{label} is placed on the {name} side, where pin {pin} has no pad"
+            ));
         }
         // A pin drawn as several lands is in place when any of them is where
         // the placement puts the package pin of that number.
         let [a, b, c, d, tx, ty] = component.transform;
         let mut offsets = BTreeMap::<&str, Option<f64>>::new();
-        for termination in linked {
+        for termination in pads {
             let nearest = package
                 .pins
                 .iter()
@@ -459,7 +466,7 @@ fn components(imported: &Design, resolution: Resolution) -> Result<(Vec<Problem>
     ));
     problems.extend(Problem::of(
         "populated components have electrical pins that no copper pad names \
-         (a <Pad> with a PinRef)",
+         (a <Pad> with a padstackDefRef and a PinRef)",
         unlinked,
     ));
     let mut placement = Vec::new();
@@ -482,7 +489,11 @@ fn components(imported: &Design, resolution: Resolution) -> Result<(Vec<Problem>
         let corrected = imported
             .components
             .iter()
-            .filter(|component| component.corrected_source_rotation.is_some())
+            .filter(|component| {
+                component
+                    .corrected_source_rotation
+                    .is_some_and(|written| !defect.is_standard(written))
+            })
             .map(|component| match component.source.ref_des {
                 Some(designator) => imported.resolve(designator).to_owned(),
                 None => "a component with no reference designator".to_owned(),
@@ -768,6 +779,14 @@ mod tests {
             on("F.Mask", "", "2.0")(copper(ready.to_owned()))
         };
         assert_eq!(failed(&with_fiducial("POSITIVE")), []);
+        // A surface pin keeps its pad when it has another on the far side.
+        let far_pad = ready.replacen(
+            r#"<LayerFeature layerRef="B.Cu">"#,
+            r#"<LayerFeature layerRef="B.Cu"><Set net="N5"><Pad padstackDefRef="PADSTACK_7"><Location x="21.30" y="-18.60"/><StandardPrimitiveRef id="ROUNDRECT_3"/><PinRef componentRef="J18" pin="5"/></Pad></Set>"#,
+            1,
+        );
+        assert_ne!(far_pad, ready);
+        assert_eq!(failed(&far_pad), []);
         let cases: [(&str, String, &[Requirement]); 12] = [
             (
                 "copper without nets",
