@@ -9,7 +9,7 @@
 //! are not, since release exports do not state them today, and neither is
 //! the Diode design BOM, which release creation asks for on top of this.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 #[cfg(feature = "cli")]
 use std::path::Path;
 
@@ -17,7 +17,7 @@ use std::path::Path;
 use anyhow::Context;
 use anyhow::Result;
 use ipc2581::Ipc2581;
-use ipc2581::types::LayerFunction;
+use ipc2581::types::{LayerFunction, Side};
 use pcb_ir::dialects::ipc::{
     ArtworkScope, Design, LayerId, PlatingKind, TwoSidedSurfaceLayers, is_copper,
 };
@@ -348,7 +348,13 @@ fn components(imported: &Design, resolution: Resolution) -> Result<(Vec<Problem>
         .iter()
         .map(|termination| (termination.id.as_str(), termination))
         .collect::<HashMap<_, _>>();
-    let (mut pinless, mut unplaced, mut misplaced) = (Vec::new(), Vec::new(), Vec::new());
+    let layer_sides = imported
+        .layer_definitions
+        .iter()
+        .map(|layer| (imported.resolve(layer.name), layer.side))
+        .collect::<HashMap<_, _>>();
+    let (mut pinless, mut unlinked) = (Vec::new(), Vec::new());
+    let (mut unplaced, mut misplaced, mut offside) = (Vec::new(), Vec::new(), Vec::new());
     for component in &report.components {
         let label = component
             .reference_designator
@@ -365,15 +371,49 @@ fn components(imported: &Design, resolution: Resolution) -> Result<(Vec<Problem>
             pinless.push(format!("{label} ({})", package.name));
             continue;
         }
+        let linked = component
+            .termination_ids
+            .iter()
+            .filter_map(|id| terminations.get(id.as_str()))
+            .collect::<Vec<_>>();
+        // A part with no linked pad at all is a diagnostic above; here some
+        // of a populated part's electrical pins have a pad and others none.
+        if component.population == report::Population::Populate && !linked.is_empty() {
+            let pins = package
+                .pins
+                .iter()
+                .filter(|pin| pin.electrical_type == Some(report::PinElectricalType::Electrical))
+                .map(|pin| pin.number.as_str())
+                .filter(|number| !linked.iter().any(|termination| termination.pin == *number))
+                .collect::<BTreeSet<_>>();
+            unlinked.extend(pins.iter().map(|pin| format!("{label} pin {pin}")));
+        }
+        // A surface-mount pin is soldered on the side its part is placed on.
+        let face = match component.side {
+            report::Side::Top => Some((Side::Top, "top")),
+            report::Side::Bottom => Some((Side::Bottom, "bottom")),
+            _ => None,
+        };
+        if let Some((face, name)) = face {
+            let away = linked.iter().find(|termination| {
+                termination.pin_type == report::PinType::Surface
+                    && !termination
+                        .lands
+                        .iter()
+                        .any(|land| layer_sides.get(land.layer.as_str()) == Some(&Some(face)))
+            });
+            if let Some(termination) = away {
+                offside.push(format!(
+                    "{label} is placed on the {name} side, where pin {} has no pad",
+                    termination.pin
+                ));
+            }
+        }
         // A pin drawn as several lands is in place when any of them is where
         // the placement puts the package pin of that number.
         let [a, b, c, d, tx, ty] = component.transform;
         let mut offsets = BTreeMap::<&str, Option<f64>>::new();
-        for termination in component
-            .termination_ids
-            .iter()
-            .filter_map(|id| terminations.get(id.as_str()))
-        {
+        for termination in linked {
             let nearest = package
                 .pins
                 .iter()
@@ -417,6 +457,11 @@ fn components(imported: &Design, resolution: Resolution) -> Result<(Vec<Problem>
         "components have pads but their package defines no pins",
         pinless,
     ));
+    problems.extend(Problem::of(
+        "populated components have electrical pins that no copper pad names \
+         (a <Pad> with a PinRef)",
+        unlinked,
+    ));
     let mut placement = Vec::new();
     placement.extend(Problem::of(
         "pads name a pin their package does not locate, so the placement cannot be verified",
@@ -427,6 +472,32 @@ fn components(imported: &Design, resolution: Resolution) -> Result<(Vec<Problem>
          does not follow IPC-2581C, which rotates a bottom-side part and then mirrors it",
         misplaced,
     ));
+    placement.extend(Problem::of(
+        "surface-mount components have pins with no pad on the side the component is placed on",
+        offside,
+    ));
+    // The importer turns these rotations into the standard form, so the
+    // comparison above passes; the file still states the other form.
+    if let Some(defect) = &imported.flipped_rotation_defect {
+        let corrected = imported
+            .components
+            .iter()
+            .filter(|component| component.corrected_source_rotation.is_some())
+            .map(|component| match component.source.ref_des {
+                Some(designator) => imported.resolve(designator).to_owned(),
+                None => "a component with no reference designator".to_owned(),
+            })
+            .collect();
+        placement.extend(Problem::of(
+            format!(
+                "{} wrote the rotation of bottom-side components in a non-standard form, \
+                 which pcb corrects on reading and the file still states; re-export with \
+                 KiCad 10.0.5 or later",
+                defect.exporter
+            ),
+            corrected,
+        ));
+    }
     Ok((problems, placement))
 }
 
@@ -509,7 +580,7 @@ fn fiducials(ipc: &Ipc2581, surfaces: &TwoSidedSurfaceLayers) -> Vec<Problem> {
         return Vec::new();
     };
     let layer = |name| ecad.cad_data.layers.iter().find(|layer| layer.name == name);
-    let mut unpaired = Vec::new();
+    let (mut unpaired, mut cleared) = (Vec::new(), Vec::new());
     let mut problems = Vec::new();
     for step in &ecad.cad_data.steps {
         for (side, copper, mask) in [
@@ -538,6 +609,9 @@ fn fiducials(ipc: &Ipc2581, surfaces: &TwoSidedSurfaceLayers) -> Vec<Problem> {
                 )
             };
             for fiducial in &copper {
+                if fiducial.polarity == Polarity::Clear {
+                    cleared.push(at(fiducial));
+                }
                 let matches = mask
                     .iter()
                     .enumerate()
@@ -576,6 +650,11 @@ fn fiducials(ipc: &Ipc2581, surfaces: &TwoSidedSurfaceLayers) -> Vec<Problem> {
     problems.extend(Problem::of(
         "typed fiducials are not paired one to one with a mask opening",
         unpaired,
+    ));
+    problems.extend(Problem::of(
+        "copper fiducials are drawn with negative polarity, which clears copper \
+         instead of adding it",
+        cleared,
     ));
     problems
 }
@@ -676,7 +755,20 @@ mod tests {
     fn each_requirement_fails_when_its_fact_is_taken_away() {
         let ready = EXPORT;
         assert_eq!(failed(ready), []);
-        let cases: [(&str, String, &[Requirement]); 9] = [
+        // A copper fiducial under a mask opening, in a Set of `polarity`.
+        let with_fiducial = |polarity: &str| {
+            let on = |layer: &str, set: &str, diameter: &str| {
+                let features = format!(r#"<LayerFeature layerRef="{layer}">"#);
+                let fiducial = format!(
+                    r#"{features}<Set{set}><GlobalFiducial><Location x="1.0" y="1.0"/><Circle diameter="{diameter}"/></GlobalFiducial></Set>"#
+                );
+                move |xml: String| xml.replacen(&features, &fiducial, 1)
+            };
+            let copper = on("F.Cu", &format!(r#" polarity="{polarity}""#), "1.0");
+            on("F.Mask", "", "2.0")(copper(ready.to_owned()))
+        };
+        assert_eq!(failed(&with_fiducial("POSITIVE")), []);
+        let cases: [(&str, String, &[Requirement]); 12] = [
             (
                 "copper without nets",
                 without_attribute(ready, "net"),
@@ -686,6 +778,20 @@ mod tests {
                 "pads that name no pin",
                 ready.replace(r#"<PinRef componentRef="J18""#, r#"<PinRef"#),
                 &[Requirement::Components],
+            ),
+            (
+                "one pin whose pad does not name it",
+                ready.replacen(r#"<PinRef componentRef="J18" pin="5"/>"#, "", 1),
+                &[Requirement::Components],
+            ),
+            (
+                "a component declared on the side its pads are not on",
+                ready.replacen(
+                    r#"layerRef="F.Cu" mountType="SMT">"#,
+                    r#"layerRef="B.Cu" mountType="SMT">"#,
+                    1,
+                ),
+                &[Requirement::ComponentPlacement],
             ),
             (
                 "a component turned away from its pads",
@@ -730,6 +836,11 @@ mod tests {
                     r#"<LayerFeature layerRef="F.Cu"><Set><GlobalFiducial><Location x="1.0" y="1.0"/><Circle diameter="1.0"/></GlobalFiducial></Set>"#,
                     1,
                 ),
+                &[Requirement::Fiducials],
+            ),
+            (
+                "a fiducial that clears copper under its mask opening",
+                with_fiducial("NEGATIVE"),
                 &[Requirement::Fiducials],
             ),
             (
