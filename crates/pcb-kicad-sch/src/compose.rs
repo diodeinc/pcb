@@ -2391,14 +2391,8 @@ fn driver_targets(
 }
 
 impl DriverTargets {
-    fn pin_pages(&self, net: &str) -> BTreeSet<usize> {
-        self.targets
-            .get(net)
-            .into_iter()
-            .flatten()
-            .filter(|pin| !pin.hidden)
-            .map(|pin| pin.page_index)
-            .collect()
+    fn pins(&self, net: &str) -> &[PinTarget] {
+        self.targets.get(net).map(Vec::as_slice).unwrap_or_default()
     }
 
     fn port_page(&self, net: &str) -> Option<usize> {
@@ -2406,8 +2400,14 @@ impl DriverTargets {
     }
 }
 
-/// Power symbols for a read-only preview, keyed by net and then page ID.
-/// Unlike repair planning this does not simulate label placement or cut wires.
+fn pin_pages(pins: &[PinTarget]) -> BTreeSet<usize> {
+    pins.iter()
+        .filter(|pin| !pin.hidden)
+        .map(|pin| pin.page_index)
+        .collect()
+}
+
+/// Preview power symbols by net and page ID without simulating repairs.
 pub fn power_symbol_drivers(
     document: &SchDocument,
     netlist: &Schematic,
@@ -2420,7 +2420,7 @@ pub fn power_symbol_drivers(
     let mut result = BTreeMap::new();
     for net in nets {
         if let Some(spec) = drivers.specs.get(net) {
-            let mut pages = drivers.pin_pages(net);
+            let mut pages = pin_pages(drivers.pins(net));
             pages.extend(drivers.port_page(net));
             let pages = pages
                 .into_iter()
@@ -2432,12 +2432,7 @@ pub fn power_symbol_drivers(
     Ok(result)
 }
 
-/// The name driver a realizer must use for each reconnected net on each page
-/// where the net has visible pins or an interface port. Power-symbol nets use
-/// their netlist symbol; an island cut off from the same net on another page
-/// needs a global label; a page whose module interface exposes the net uses a
-/// hierarchical label; a net whose pins span pages without such an interface
-/// needs a global label; everything else is a local label.
+/// Choose a power symbol or label for each reconnected net on each page.
 pub(crate) fn plan_net_driver_kinds(
     document: &SchDocument,
     netlist: &Schematic,
@@ -2450,8 +2445,7 @@ pub(crate) fn plan_net_driver_kinds(
     let DriverTargets { targets, specs, .. } = &drivers;
     let contexts = page_driver_contexts(document, netlist, drivers.root_page)?;
 
-    // The realizer names islands page by page first and globalizes only what
-    // stays cut off; decide on the same simulated document.
+    // Simulate page-local labels before checking which islands still need global labels.
     let label_targets = targets
         .iter()
         .filter(|(net_name, _)| !specs.contains_key(*net_name))
@@ -2463,14 +2457,10 @@ pub(crate) fn plan_net_driver_kinds(
 
     let mut kinds = BTreeMap::new();
     for net_name in nets {
-        let net_targets = targets.get(net_name).map(Vec::as_slice).unwrap_or(&[]);
-        let pin_pages = drivers.pin_pages(net_name);
+        let net_targets = drivers.pins(net_name);
+        let pin_pages = pin_pages(net_targets);
         let mut pages = pin_pages.clone();
         pages.extend(drivers.port_page(net_name));
-        // An island cut off from the same net on another page needs a global
-        // driver whatever the page's interface says. This is the realizer's
-        // own rule, so a consumer following the intent lands on the same
-        // label kind and the pages actually join.
         let global_pages = if specs.contains_key(net_name) {
             BTreeSet::new()
         } else {
@@ -2480,8 +2470,7 @@ pub(crate) fn plan_net_driver_kinds(
                 .map(|island| net_targets[island.canonical_target].page_index)
                 .collect::<BTreeSet<_>>()
         };
-        // A page whose module interface exposes the net owes it a
-        // hierarchical endpoint even when none of the net's pins sit there.
+        // Interfaces can expose a net even on pages without pins.
         if !specs.contains_key(net_name) {
             pages.extend(
                 contexts
@@ -2506,8 +2495,6 @@ pub(crate) fn plan_net_driver_kinds(
                         names: names.clone(),
                     }
                 } else if spans_pages && !pin_pages.contains(&page_index) {
-                    // The simulated pass above leaves a page with pins of the
-                    // net globally named only where it stays cut off.
                     NetDriverKind::Global
                 } else {
                     NetDriverKind::Local
