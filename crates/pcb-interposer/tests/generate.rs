@@ -1472,6 +1472,19 @@ fn check_names_each_constraint_a_panel_breaks() {
     assert_eq!(found(&report), [("ict.pitch", vec!["TP1", "TP2"], None)]);
     assert_eq!(report.tested.expect("a plan").contacts, 10);
     assert!(check_bench(&tp(2, 7.0, 15.0), Footprints::IctOnly).passed());
+    // TP2 on a layer that names no face may be beside TP1 all the same.
+    let unsided = with(
+        &with(
+            &tp(2, 6.5, 15.0),
+            r#"<Component refDes="TP2" packageRef="TestPoint_ICT" layerRef="BOTTOM""#,
+            r#"<Component refDes="TP2" packageRef="TestPoint_ICT" layerRef="TOP""#,
+        ),
+        r#"<Layer name="TOP" layerFunction="CONDUCTOR" side="TOP" polarity="POSITIVE"/>"#,
+        r#"<Layer name="TOP" layerFunction="CONDUCTOR" polarity="POSITIVE"/>"#,
+    );
+    let report = check_bench(&unsided, Footprints::IctOnly);
+    assert_eq!(found(&report), [("ict.pitch", vec!["TP1", "TP2"], None)]);
+    assert_eq!(report.tested.expect("a plan").contacts, 10);
 
     // A role on another footprint: left out, or probed when asked to be.
     let pad = with(

@@ -442,7 +442,9 @@ pub(crate) fn audit(ipc: &Ipc2581, board_step: &Step, footprints: Footprints) ->
         .collect();
     // What is left under the pitch is on the ICT footprint, and probed:
     // nothing yields, and the two pogos' lands meet. A pogo stands only
-    // on a point whose role a bed knows, and two only on the same face.
+    // on a point whose role a bed knows, and never two on a pair known to
+    // be on opposite faces; a point whose layer names no face may be on
+    // either.
     let sides: BTreeMap<&str, Option<Side>> = board_step
         .components
         .iter()
@@ -459,7 +461,12 @@ pub(crate) fn audit(ipc: &Ipc2581, board_step: &Step, footprints: Footprints) ->
     for (i, (a, at)) in pogos.iter().enumerate() {
         for (b, at2) in &pogos[i + 1..] {
             let pitch = distance(*at, *at2);
-            if sides.get(a) == sides.get(b) && pitch < MIN_POGO_PITCH_MM - 1e-6 {
+            let face = |refdes: &str| sides.get(refdes).copied().flatten();
+            let opposite = matches!(
+                (face(a), face(b)),
+                (Some(Side::Top), Some(Side::Bottom)) | (Some(Side::Bottom), Some(Side::Top))
+            );
+            if !opposite && pitch < MIN_POGO_PITCH_MM - 1e-6 {
                 findings.push(
                     Finding::new(
                         Code::Pitch,
