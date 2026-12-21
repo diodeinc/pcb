@@ -165,14 +165,20 @@ pub fn check(xml: &str, resolution: Resolution) -> Result<Report> {
             add(Requirement::Components, components);
             add(Requirement::ComponentPlacement, placement);
         }
-        Err(error) => add(
-            Requirement::Components,
-            refused("the assembly report cannot be built", error),
-        ),
+        // Placement is read from the same report, so it is unjudged too.
+        Err(error) => {
+            let problems = refused("the assembly report cannot be built", error);
+            add(Requirement::Components, problems.clone());
+            add(Requirement::ComponentPlacement, problems);
+        }
     }
     add(Requirement::DesignBom, design_bom(&imported));
     stackup(&accessor, &imported, &mut add);
-    add(Requirement::HolePlating, hole_plating(&imported)?);
+    add(
+        Requirement::HolePlating,
+        hole_plating(&imported)
+            .unwrap_or_else(|error| refused("the drill layers cannot be read", error)),
+    );
     add(
         Requirement::SurfaceLayers,
         match &surfaces {

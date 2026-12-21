@@ -56,14 +56,17 @@ fn par_into_map<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> R + Sync + Sen
 /// netless pad, text, or an island touching at most one net is attributed
 /// and is not reported. Checks on conductors do not run on such copper.
 pub fn unattributed_copper(imported: &Design, resolution: Resolution) -> Result<Vec<String>> {
-    use rules::Pools;
-    let wanted = Pools::COPPER | Pools::CONDUCTOR_OWNERSHIP;
+    use rules::{CopperUse, Pools, RuleKind};
+    // Attribution as the copper clearance rule sees it, drills included.
+    let wanted = RuleKind::CopperClearance(CopperUse::Functional)
+        .semantics()
+        .pools;
     let scope = LayoutTarget::Board.artwork_scope();
     let designs = design::Design::frames_wanting(imported, scope, &[], wanted, resolution)?;
     Ok(designs
         .iter()
         .flat_map(|design| &design.blockers)
-        .filter(|(pools, _)| pools.intersects(wanted))
+        .filter(|(pools, _)| pools.intersects(Pools::COPPER | Pools::CONDUCTOR_OWNERSHIP))
         .map(|(_, message)| message.clone())
         .collect())
 }
