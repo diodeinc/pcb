@@ -37,12 +37,15 @@ enum Commands {
     Assembly(AssemblyArgs),
     /// Check that the file states everything a release's manufacturing IPC-2581 must
     ///
-    /// Nets on copper, components with packages and pin-linked pads, a BOM
-    /// with the Diode design BOM, a stackup that states thickness, copper
-    /// weights, finish and mask color, plated or non-plated on every hole,
-    /// one copper and one mask layer per outer side, and paired fiducials.
-    /// A value the file does not state fails; nothing is assumed. Exits
-    /// non-zero when any requirement fails.
+    /// A schema-valid file with nets on copper, components with packages and
+    /// pin-linked pads placed where their pads are and a BOM reference that
+    /// states their population, a stackup that states thickness and copper
+    /// weights, plated or non-plated on every hole, one copper and one mask
+    /// layer per outer side, and paired fiducials. A value the file does not
+    /// state fails; nothing is assumed. Surface finish, solder mask color,
+    /// and the Diode design BOM are not checked. Exits non-zero when any
+    /// requirement fails; --format json prints each requirement with its
+    /// problems.
     Check {
         /// IPC-2581 XML file to check
         #[arg(value_hint = clap::ValueHint::FilePath)]

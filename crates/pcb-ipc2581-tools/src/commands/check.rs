@@ -4,14 +4,20 @@
 //! Each requirement is judged from the file alone and never by layer name.
 //! A value the file does not state is a failure, never a default: the
 //! failure names the value a person has to state.
+//!
+//! Only standard IPC-2581 is required. Surface finish and solder mask color
+//! are not, since release exports do not state them today, and neither is
+//! the Diode design BOM, which release creation asks for on top of this.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 #[cfg(feature = "cli")]
 use std::path::Path;
 
+#[cfg(feature = "cli")]
+use anyhow::Context;
 use anyhow::Result;
 use ipc2581::Ipc2581;
-use ipc2581::types::{BomCategory, LayerFunction, Side};
+use ipc2581::types::LayerFunction;
 use pcb_ir::dialects::ipc::{
     ArtworkScope, Design, LayerId, PlatingKind, TwoSidedSurfaceLayers, is_copper,
 };
@@ -20,16 +26,24 @@ use pcb_ir::import::ipc2581::{StepFiducial, extract_step_fiducials};
 use serde::Serialize;
 
 use crate::LayoutTarget;
-use crate::accessors::{DESIGN_BOM_SOURCE, IpcAccessor, copper_weight_oz};
+use crate::accessors::{IpcAccessor, copper_weight_oz};
 use crate::assembly::{self, report};
 
 /// How far a pin's land may sit from where its component's placement puts
-/// the package pin. Exporters round both to their own grids.
-const PIN_POSITION_TOLERANCE_MM: f64 = 0.01;
+/// the package pin. Exporters round both to their own grids: a file in
+/// thousandths of an inch puts a pin of a part turned 45° up to 0.036 mm
+/// off. A wrong mirror or rotation moves a pin by its pitch, many times this.
+const PIN_POSITION_TOLERANCE_MM: f64 = 0.05;
 /// The factory pairs a fiducial with its mask opening by exact position.
 const FIDUCIAL_POSITION_TOLERANCE_MM: f64 = 1e-6;
 /// Examples kept per problem; the count is always exact.
 const EXAMPLES: usize = 5;
+/// Kinds of schema violation listed.
+const SCHEMA_KINDS: usize = 12;
+/// Version of the JSON `pcb ipc check --format json` prints. A field that
+/// is renamed, removed, or given another meaning raises it; a new field
+/// does not.
+pub const REPORT_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -38,27 +52,21 @@ pub enum Requirement {
     CopperNets,
     Components,
     ComponentPlacement,
-    DesignBom,
     BoardThickness,
     CopperWeights,
-    SurfaceFinish,
-    SoldermaskColor,
     HolePlating,
     SurfaceLayers,
     Fiducials,
 }
 
 impl Requirement {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 9] = [
         Self::Schema,
         Self::CopperNets,
         Self::Components,
         Self::ComponentPlacement,
-        Self::DesignBom,
         Self::BoardThickness,
         Self::CopperWeights,
-        Self::SurfaceFinish,
-        Self::SoldermaskColor,
         Self::HolePlating,
         Self::SurfaceLayers,
         Self::Fiducials,
@@ -73,11 +81,8 @@ impl Requirement {
             Self::ComponentPlacement => {
                 "Component placements put every pin on its pad, bottom side included"
             }
-            Self::DesignBom => "The BOM has a header and the Diode design BOM",
             Self::BoardThickness => "The stackup states the board thickness",
             Self::CopperWeights => "The stackup states every copper layer's weight",
-            Self::SurfaceFinish => "The stackup states the surface finish",
-            Self::SoldermaskColor => "The stackup states the solder mask color",
             Self::HolePlating => "Every hole states whether it is plated",
             Self::SurfaceLayers => {
                 "Each outer side has exactly one copper and one solder mask layer"
@@ -172,7 +177,6 @@ pub fn check(xml: &str, resolution: Resolution) -> Result<Report> {
             add(Requirement::ComponentPlacement, problems);
         }
     }
-    add(Requirement::DesignBom, design_bom(&imported));
     stackup(&accessor, &imported, &mut add);
     add(
         Requirement::HolePlating,
@@ -214,23 +218,47 @@ pub fn check(xml: &str, resolution: Resolution) -> Result<Report> {
     })
 }
 
+/// Schema violations by kind: an exporter repeats one deviation hundreds
+/// of times, so each kind is listed once with its count and first place.
 fn schema(xml: &str) -> Vec<Problem> {
-    match ipc2581::validate(xml) {
-        Ok(()) => Vec::new(),
-        Err(error) => {
-            let text = error.to_string();
-            let mut violations = text
-                .strip_prefix("IPC-2581 schema validation failed: ")
-                .unwrap_or(&text)
-                .split("; ")
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
-            violations.dedup();
-            Problem::of("the file violates the IPC-2581C schema", violations)
-                .into_iter()
-                .collect()
+    let Err(error) = ipc2581::validate(xml) else {
+        return Vec::new();
+    };
+    let text = error.to_string();
+    let violations = text
+        .strip_prefix("IPC-2581 schema validation failed: ")
+        .unwrap_or(&text)
+        .split("; ");
+    let mut kinds = Vec::<(&str, &str, usize)>::new();
+    let mut total = 0usize;
+    for violation in violations {
+        total += 1;
+        // `line:column: message`
+        let (at, message) = violation
+            .match_indices(": ")
+            .find(|(index, _)| {
+                violation[..*index]
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || byte == b':')
+            })
+            .map_or(("", violation), |(index, _)| {
+                (&violation[..index], &violation[index + 2..])
+            });
+        match kinds.iter_mut().find(|(known, ..)| *known == message) {
+            Some((.., count)) => *count += 1,
+            None => kinds.push((message, at, 1)),
         }
     }
+    kinds.sort_by_key(|(.., count)| std::cmp::Reverse(*count));
+    vec![Problem {
+        message: "the file violates the IPC-2581C schema".into(),
+        count: Some(total),
+        examples: kinds
+            .into_iter()
+            .take(SCHEMA_KINDS)
+            .map(|(message, at, count)| format!("{count} × {message} (first at {at})"))
+            .collect(),
+    }]
 }
 
 /// Copper whose net cannot be told. DFM classifies conductors by net and
@@ -402,118 +430,13 @@ fn components(imported: &Design, resolution: Resolution) -> Result<(Vec<Problem>
     Ok((problems, placement))
 }
 
-/// The BOM as the API's release creation reads it: a header, and on every
-/// item either a `DesignEntry` per designator or the `LayoutOnly` mark.
-fn design_bom(imported: &Design) -> Vec<Problem> {
-    let Some(bom) = imported.bom() else {
-        return vec![Problem::new("the file has no Bom section")];
-    };
-    let mut problems = Vec::new();
-    if bom.header.is_none() {
-        problems.push(Problem::new("the Bom has no BomHeader"));
-    }
-    let (mut layout_items, mut design_items) = (0usize, 0usize);
-    let (mut incomplete, mut uncategorized, mut unpopulated, mut duplicates) =
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let mut seen = HashSet::new();
-    for item in &bom.items {
-        let number = imported.resolve(item.oem_design_number_ref);
-        let design = item
-            .characteristics
-            .iter()
-            .flat_map(|characteristics| &characteristics.textuals)
-            .filter(|textual| {
-                textual
-                    .definition_source
-                    .map(|source| imported.resolve(source))
-                    == Some(DESIGN_BOM_SOURCE)
-            })
-            .filter_map(|textual| Some((imported.resolve(textual.name?), textual.value)))
-            .collect::<Vec<_>>();
-        let layout_only = design.iter().any(|(name, value)| {
-            *name == "LayoutOnly" && value.map(|value| imported.resolve(value)) == Some("true")
-        });
-        let entries = design
-            .iter()
-            .filter_map(|(name, _)| name.strip_prefix("DesignEntry:"))
-            .collect::<HashSet<_>>();
-        let references = item.reference_designators().collect::<Vec<_>>();
-        for reference in &references {
-            let name = imported.resolve(reference.name);
-            if !seen.insert(name) {
-                duplicates.push(name.to_owned());
-            }
-            if layout_only
-                && item.category != Some(BomCategory::Document)
-                && reference.populate.is_none()
-            {
-                unpopulated.push(name.to_owned());
-            }
-        }
-        if layout_only {
-            layout_items += 1;
-            if !entries.is_empty() {
-                incomplete.push(number.to_owned());
-            } else if !matches!(
-                item.category,
-                Some(
-                    BomCategory::Electrical
-                        | BomCategory::Programmable
-                        | BomCategory::Mechanical
-                        | BomCategory::Material
-                        | BomCategory::Document
-                )
-            ) {
-                uncategorized.push(number.to_owned());
-            }
-        } else if !references.is_empty()
-            && references
-                .iter()
-                .all(|reference| entries.contains(imported.resolve(reference.name)))
-            && entries.len() == references.len()
-        {
-            design_items += 1;
-        } else {
-            incomplete.push(number.to_owned());
-        }
-    }
-    if layout_items > 0 && design_items > 0 {
-        problems.push(Problem::new(
-            "the BOM mixes LayoutOnly items with DesignEntry items; a release uses one form",
-        ));
-    }
-    problems.extend(Problem::of(
-        format!(
-            "BOM items carry no Diode design BOM ({DESIGN_BOM_SOURCE}): each needs a \
-             DesignEntry per designator, or LayoutOnly"
-        ),
-        incomplete,
-    ));
-    problems.extend(Problem::of(
-        "LayoutOnly BOM items have no ELECTRICAL, PROGRAMMABLE, MECHANICAL, MATERIAL \
-         or DOCUMENT category",
-        uncategorized,
-    ));
-    problems.extend(Problem::of(
-        "BOM designators do not state populate",
-        unpopulated,
-    ));
-    problems.extend(Problem::of("BOM designators repeat", duplicates));
-    problems
-}
-
 fn stackup(
     accessor: &IpcAccessor,
     imported: &Design,
     add: &mut impl FnMut(Requirement, Vec<Problem>),
 ) {
     let Some(details) = accessor.stackup_details() else {
-        for requirement in [
-            Requirement::BoardThickness,
-            Requirement::CopperWeights,
-            Requirement::SurfaceFinish,
-            Requirement::SoldermaskColor,
-        ] {
+        for requirement in [Requirement::BoardThickness, Requirement::CopperWeights] {
             add(requirement, vec![Problem::new("the file has no Stackup")]);
         }
         return;
@@ -524,8 +447,9 @@ fn stackup(
             vec![Problem::new("the Stackup states no overallThickness")],
         );
     }
-    let layers = || imported.layer_definitions.iter();
-    let unweighted = layers()
+    let unweighted = imported
+        .layer_definitions
+        .iter()
         .filter(|layer| is_copper(layer.layer_function))
         .filter(|layer| !copper_weight_oz(imported, layer.name).is_some_and(|oz| oz > 0.0))
         .map(|layer| imported.resolve(layer.name).to_owned())
@@ -535,36 +459,6 @@ fn stackup(
         Problem::of(
             "copper layers state neither a copper weight nor a thickness in the Stackup",
             unweighted,
-        )
-        .into_iter()
-        .collect(),
-    );
-    if details.surface_finish.is_none() {
-        add(
-            Requirement::SurfaceFinish,
-            vec![Problem::new(
-                "no coating layer of the Stackup references a Spec with a SurfaceFinish",
-            )],
-        );
-    }
-    let inks = accessor.stackup_inks();
-    let uncolored = layers()
-        .filter(|layer| {
-            layer.layer_function == LayerFunction::Soldermask
-                && matches!(layer.side, Some(Side::Top | Side::Bottom))
-        })
-        .filter(|layer| {
-            !inks
-                .iter()
-                .any(|(inked, ink)| inked.name == layer.name && ink.is_stated())
-        })
-        .map(|layer| imported.resolve(layer.name).to_owned())
-        .collect();
-    add(
-        Requirement::SoldermaskColor,
-        Problem::of(
-            "solder mask layers have no Stackup Spec that states a color",
-            uncolored,
         )
         .into_iter()
         .collect(),
@@ -689,107 +583,75 @@ fn fiducials(ipc: &Ipc2581, surfaces: &TwoSidedSurfaceLayers) -> Vec<Problem> {
 /// Print the report and say whether the file is release-ready.
 #[cfg(feature = "cli")]
 pub fn execute(file: &Path, format: crate::OutputFormat, resolution: Resolution) -> Result<bool> {
-    use colored::Colorize;
+    /// What `--format json` prints: the report, and which bytes it judges.
+    #[derive(Serialize)]
+    struct Output<'a> {
+        schema_version: u32,
+        input: super::dfm::report::FileIdentity,
+        #[serde(flatten)]
+        report: &'a Report,
+    }
 
-    let xml = crate::utils::file::load_ipc_file(file)?;
+    let bytes = std::fs::read(file)
+        .with_context(|| format!("failed to read IPC-2581 file {}", file.display()))?;
+    let xml = crate::utils::file::ipc_text(file, &bytes)?;
     let report = check(&xml, resolution)?;
     match format {
         crate::OutputFormat::Json => {
-            let json = serde_json::to_vec_pretty(&report)?;
+            let json = serde_json::to_vec_pretty(&Output {
+                schema_version: REPORT_SCHEMA_VERSION,
+                input: super::dfm::report::FileIdentity::new(file.display().to_string(), &bytes),
+                report: &report,
+            })?;
             pcb_ui::write_stdout(|stdout| {
                 stdout.write_all(&json)?;
                 stdout.write_all(b"\n")
             })?;
         }
-        crate::OutputFormat::Text => {
-            for result in &report.requirements {
-                let mark = if result.ok {
-                    "✓".green()
-                } else {
-                    "✗".red()
-                };
-                println!("{mark} {}", result.title);
-                for problem in &result.problems {
-                    match problem.count {
-                        Some(count) => println!("    {} ({count})", problem.message),
-                        None => println!("    {}", problem.message),
-                    }
-                    for example in &problem.examples {
-                        println!("      {example}");
-                    }
-                }
+        crate::OutputFormat::Text => print_report(&report),
+    }
+    Ok(report.ready)
+}
+
+/// The report as text: every requirement, and under a failed one its
+/// problems.
+#[cfg(feature = "cli")]
+fn print_report(report: &Report) {
+    use colored::Colorize;
+
+    for result in &report.requirements {
+        let mark = if result.ok {
+            "✓".green()
+        } else {
+            "✗".red()
+        };
+        println!("{mark} {}", result.title);
+        for problem in &result.problems {
+            match problem.count {
+                Some(count) => println!("    {} ({count})", problem.message),
+                None => println!("    {}", problem.message),
             }
-            let failed = report.failed().count();
-            if failed == 0 {
-                println!("\n{}", "Release-ready".green().bold());
-            } else {
-                println!(
-                    "\n{}",
-                    format!(
-                        "Not release-ready: {failed} of {} requirements fail",
-                        report.requirements.len()
-                    )
-                    .red()
-                    .bold()
-                );
+            for example in &problem.examples {
+                println!("      {example}");
             }
         }
     }
-    Ok(report.ready)
+    let failed = report.failed().count();
+    if failed == 0 {
+        println!("\n{}", "Release-ready".green().bold());
+    } else {
+        let total = report.requirements.len();
+        let summary = format!("Not release-ready: {failed} of {total} requirements fail");
+        println!("\n{}", summary.red().bold());
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A KiCad export of one connector that states neither finish nor mask
-    /// color and carries no design BOM.
+    /// A KiCad export of one connector.
     const EXPORT: &str = include_str!("dfm/fixtures/usb_micro_b.xml");
-
-    const FINISH_SPEC: &str = r#"<Spec name="FINISH"><SurfaceFinish type="ENIG-N"/></Spec>"#;
-    const LAYOUT_ONLY: &str = r#"<Textual definitionSource="urn:diode:ipc2581:design-bom:v1" textualCharacteristicName="LayoutOnly" textualCharacteristicValue="true"/>"#;
-
-    /// The export with those three stated, as a release needs them.
-    fn ready() -> String {
-        let coating = |name: &str, side: &str| {
-            format!(
-                r#"<Layer name="{name}" layerFunction="COATINGCOND" polarity="POSITIVE" side="{side}"/>"#
-            )
-        };
-        let coated = |name: &str| {
-            format!(
-                r#"<StackupLayer layerOrGroupRef="{name}" thickness="0.0" tolPlus="0.0" tolMinus="0.0" sequence="0"><SpecRef id="FINISH"/></StackupLayer>"#
-            )
-        };
-        let edited = EXPORT
-            .replace("Color : Not specified", "Color : Green")
-            .replace("</CadHeader>", &format!("{FINISH_SPEC}</CadHeader>"))
-            .replacen(
-                "<Stackup ",
-                &format!(
-                    "{}{}<Stackup ",
-                    coating("FINISH_TOP", "TOP"),
-                    coating("FINISH_BOTTOM", "BOTTOM")
-                ),
-                1,
-            )
-            .replacen(
-                "</StackupGroup>",
-                &format!(
-                    "{}{}</StackupGroup>",
-                    coated("FINISH_TOP"),
-                    coated("FINISH_BOTTOM")
-                ),
-                1,
-            )
-            .replacen(
-                "</Characteristics>",
-                &format!("{LAYOUT_ONLY}</Characteristics>"),
-                1,
-            );
-        assert_ne!(edited, EXPORT);
-        edited
-    }
 
     fn failed(xml: &str) -> Vec<Requirement> {
         let report = check(xml, Resolution::default()).unwrap();
@@ -811,25 +673,13 @@ mod tests {
     }
 
     #[test]
-    fn a_release_export_fails_only_for_what_it_leaves_unstated() {
-        assert_eq!(
-            failed(EXPORT),
-            [
-                Requirement::DesignBom,
-                Requirement::SurfaceFinish,
-                Requirement::SoldermaskColor
-            ]
-        );
-        assert_eq!(failed(&ready()), []);
-    }
-
-    #[test]
     fn each_requirement_fails_when_its_fact_is_taken_away() {
-        let ready = ready();
-        let cases: [(&str, String, &[Requirement]); 12] = [
+        let ready = EXPORT;
+        assert_eq!(failed(ready), []);
+        let cases: [(&str, String, &[Requirement]); 9] = [
             (
                 "copper without nets",
-                without_attribute(&ready, "net"),
+                without_attribute(ready, "net"),
                 &[Requirement::CopperNets],
             ),
             (
@@ -847,11 +697,6 @@ mod tests {
                 &[Requirement::ComponentPlacement],
             ),
             (
-                "no design BOM",
-                ready.replace(LAYOUT_ONLY, ""),
-                &[Requirement::DesignBom],
-            ),
-            (
                 "no board thickness",
                 ready.replace(r#"overallThickness="1.60""#, r#"overallThickness="0.0""#),
                 &[Requirement::BoardThickness],
@@ -860,16 +705,6 @@ mod tests {
                 "copper without a weight",
                 ready.replace(r#"thickness="0.0350""#, r#"thickness="0.0""#),
                 &[Requirement::CopperWeights],
-            ),
-            (
-                "no finish",
-                ready.replace(FINISH_SPEC, r#"<Spec name="FINISH"/>"#),
-                &[Requirement::SurfaceFinish],
-            ),
-            (
-                "one mask without a color",
-                ready.replacen("Color : Green", "Color : Not specified", 2),
-                &[Requirement::SoldermaskColor],
             ),
             (
                 "a drill drawn as a pad",

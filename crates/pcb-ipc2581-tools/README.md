@@ -15,6 +15,28 @@ at 10 µm and copper balancing at 50 µm. KiCad exports, external commands, and
 interposer generation are not controlled by this flag. Smaller budgets may cost
 more time and memory; coarse approximation can lose small features.
 
+## Release readiness
+
+`check` says whether a file is what a release's `manufacturing/ipc2581.xml`
+must be, and exits non-zero when it is not. A file that cannot be read as
+IPC-2581 is an error on stderr, not a report. It requires standard IPC-2581
+only: surface finish, solder mask color, and the Diode design BOM are not
+checked, so release creation can still refuse a file that passes.
+
+```bash
+pcb ipc check design.xml --format json
+```
+
+The JSON has `schema_version` (1), `input` (`path`, and the `sha256` and
+`size_bytes` of the bytes on disk, compressed if the file is), `ready`, and
+`requirements`. Every requirement is listed, in a fixed order, with its `id`,
+`title`, `ok`, and `problems`; a problem has a `message` and, when it covers
+several things, their `count` and the first few as `examples`. The ids are `schema`,
+`copper_nets`, `components`, `component_placement`, `board_thickness`, `copper_weights`, `hole_plating`, `surface_layers`, and
+`fiducials`. Messages and examples are for people; act on `ready`, `id`, and
+`ok`. A new field or requirement keeps `schema_version`; a renamed or removed
+one raises it.
+
 ## Assembly and production metadata
 
 `assembly` reports the complete board array by default; `--scope board` selects
