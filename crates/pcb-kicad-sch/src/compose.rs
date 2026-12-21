@@ -2352,20 +2352,18 @@ fn apply_connectivity_repair(
     Ok(())
 }
 
-/// The name driver a realizer must use for each reconnected net on each page
-/// where the net has visible pins or an interface port. Power-symbol nets use
-/// their netlist symbol; an island cut off from the same net on another page
-/// needs a global label; a page whose module interface exposes the net uses a
-/// hierarchical label; a net whose pins span pages without such an interface
-/// needs a global label; everything else is a local label.
-pub(crate) fn plan_net_driver_kinds(
+struct DriverTargets {
+    root_page: usize,
+    targets: BTreeMap<String, Vec<PinTarget>>,
+    specs: BTreeMap<String, net_symbols::NetSymbolSpec>,
+    root_ports: BTreeMap<String, BTreeSet<String>>,
+}
+
+fn driver_targets(
     document: &SchDocument,
     netlist: &Schematic,
     nets: &BTreeSet<String>,
-) -> Result<BTreeMap<String, BTreeMap<String, NetDriverKind>>> {
-    if nets.is_empty() {
-        return Ok(BTreeMap::new());
-    }
+) -> Result<DriverTargets> {
     let root_page = document
         .root_page_ids
         .iter()
@@ -2377,7 +2375,6 @@ pub(crate) fn plan_net_driver_kinds(
         .collect::<BTreeSet<_>>();
     let placed = placed_symbols_from_document(document, &expected_slots)?;
     let targets = connectivity_targets(netlist, &placed, nets)?;
-    let contexts = page_driver_contexts(document, netlist, root_page)?;
     let specs = net_symbols::specs(netlist)?;
     let root_ports = netlist
         .root_ref
@@ -2385,9 +2382,70 @@ pub(crate) fn plan_net_driver_kinds(
         .map(|root| root_interface::ports_by_net(netlist, root))
         .transpose()?
         .unwrap_or_default();
+    Ok(DriverTargets {
+        root_page,
+        targets,
+        specs,
+        root_ports,
+    })
+}
 
-    // The realizer names islands page by page first and globalizes only what
-    // stays cut off; decide on the same simulated document.
+impl DriverTargets {
+    fn pins(&self, net: &str) -> &[PinTarget] {
+        self.targets.get(net).map(Vec::as_slice).unwrap_or_default()
+    }
+
+    fn port_page(&self, net: &str) -> Option<usize> {
+        self.root_ports.contains_key(net).then_some(self.root_page)
+    }
+}
+
+fn pin_pages(pins: &[PinTarget]) -> BTreeSet<usize> {
+    pins.iter()
+        .filter(|pin| !pin.hidden)
+        .map(|pin| pin.page_index)
+        .collect()
+}
+
+/// Preview power symbols by net and page ID without simulating repairs.
+pub fn power_symbol_drivers(
+    document: &SchDocument,
+    netlist: &Schematic,
+    nets: &BTreeSet<String>,
+) -> Result<BTreeMap<String, BTreeMap<String, net_symbols::NetSymbolSpec>>> {
+    if nets.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let drivers = driver_targets(document, netlist, nets)?;
+    let mut result = BTreeMap::new();
+    for net in nets {
+        if let Some(spec) = drivers.specs.get(net) {
+            let mut pages = pin_pages(drivers.pins(net));
+            pages.extend(drivers.port_page(net));
+            let pages = pages
+                .into_iter()
+                .map(|i| (document.pages[i].id.clone(), spec.clone()))
+                .collect();
+            result.insert(net.clone(), pages);
+        }
+    }
+    Ok(result)
+}
+
+/// Choose a power symbol or label for each reconnected net on each page.
+pub(crate) fn plan_net_driver_kinds(
+    document: &SchDocument,
+    netlist: &Schematic,
+    nets: &BTreeSet<String>,
+) -> Result<BTreeMap<String, BTreeMap<String, NetDriverKind>>> {
+    if nets.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let drivers = driver_targets(document, netlist, nets)?;
+    let DriverTargets { targets, specs, .. } = &drivers;
+    let contexts = page_driver_contexts(document, netlist, drivers.root_page)?;
+
+    // Simulate page-local labels before checking which islands still need global labels.
     let label_targets = targets
         .iter()
         .filter(|(net_name, _)| !specs.contains_key(*net_name))
@@ -2399,17 +2457,10 @@ pub(crate) fn plan_net_driver_kinds(
 
     let mut kinds = BTreeMap::new();
     for net_name in nets {
-        let net_targets = targets.get(net_name).map(Vec::as_slice).unwrap_or(&[]);
-        let mut pages = net_targets
-            .iter()
-            .filter(|target| !target.hidden)
-            .map(|target| target.page_index)
-            .collect::<BTreeSet<_>>();
-        let pin_pages = pages.clone();
-        // An island cut off from the same net on another page needs a global
-        // driver whatever the page's interface says. This is the realizer's
-        // own rule, so a consumer following the intent lands on the same
-        // label kind and the pages actually join.
+        let net_targets = drivers.pins(net_name);
+        let pin_pages = pin_pages(net_targets);
+        let mut pages = pin_pages.clone();
+        pages.extend(drivers.port_page(net_name));
         let global_pages = if specs.contains_key(net_name) {
             BTreeSet::new()
         } else {
@@ -2419,11 +2470,7 @@ pub(crate) fn plan_net_driver_kinds(
                 .map(|island| net_targets[island.canonical_target].page_index)
                 .collect::<BTreeSet<_>>()
         };
-        if root_ports.contains_key(net_name) {
-            pages.insert(root_page);
-        }
-        // A page whose module interface exposes the net owes it a
-        // hierarchical endpoint even when none of the net's pins sit there.
+        // Interfaces can expose a net even on pages without pins.
         if !specs.contains_key(net_name) {
             pages.extend(
                 contexts
@@ -2448,8 +2495,6 @@ pub(crate) fn plan_net_driver_kinds(
                         names: names.clone(),
                     }
                 } else if spans_pages && !pin_pages.contains(&page_index) {
-                    // The simulated pass above leaves a page with pins of the
-                    // net globally named only where it stays cut off.
                     NetDriverKind::Global
                 } else {
                     NetDriverKind::Local

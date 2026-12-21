@@ -83,7 +83,8 @@ impl SymbolDefinition {
         Ok(definition)
     }
 
-    pub(crate) fn default_fields(&self) -> Result<BTreeMap<String, SymbolField>> {
+    /// Library properties before symbol placement, in library coordinates.
+    pub fn default_fields(&self) -> Result<BTreeMap<String, SymbolField>> {
         let items = SexprList::from_sexpr(&self.sexpr)
             .with_context(|| format!("symbol '{}' definition is not a list", self.lib_id))?;
         let mut fields = BTreeMap::new();
@@ -1389,7 +1390,8 @@ fn no_connect_to_sexpr(no_connect: &NoConnect) -> Sexpr {
     Sexpr::list(items)
 }
 
-pub(crate) fn sheet_to_sexpr(sheet: &Sheet) -> Sexpr {
+/// Serialize one sheet relationship, including retained unplaced sheets.
+pub fn sheet_to_sexpr(sheet: &Sheet) -> Sexpr {
     let mut items = vec![Sexpr::symbol("sheet")];
     if let Some(at) = sheet.at {
         items.push(Sexpr::list(vec![
