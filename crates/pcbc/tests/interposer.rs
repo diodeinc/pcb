@@ -207,6 +207,24 @@ fn interposer_keeps_added_parts_from_under_the_shroud() {
     assert!(text.contains("no room on the interposer for R1"), "{text}");
     assert!(!text.contains("on the top face under"), "{text}");
 
+    // Over the edge, its pads reaching onto the board though their
+    // centres are past it, the part is one somebody placed: routing stops
+    // for the shroud over it, and leaves it where it is.
+    move_part("0 74.1");
+    let (ok, text) = run("covered", &["--route"]);
+    assert!(!ok, "{text}");
+    assert!(
+        text.contains("R1 (x -1.0 to 1.0, y 73.6 to 74.6 mm)"),
+        "{text}"
+    );
+    assert!(!text.contains("no room on the interposer"), "{text}");
+    assert!(
+        std::fs::read_to_string(&board_path)
+            .unwrap()
+            .contains("\n\t\t(at 0 74.1)"),
+        "{text}"
+    );
+
     // Somebody places it under the shroud all the same, and draws a
     // track: routing stops, and the track is still there.
     const TRACK: &str = "00000000-0000-4000-8000-00000000beef";

@@ -66,6 +66,8 @@ SHROUD = tuple(float(v) for v in sys.argv[15:19]) or None
 # The generator's own footprints, by name.
 OWN = ("806-22-001-30-0xx191", "Alignment_", "ToolingHole_", "Mate_Pad_", "Fiducial_")
 STEP = 0.5
+# How far onto the board a pad reaches before its part counts as on it.
+ON = 0.05
 board = pcbnew.LoadBoard(board_path)
 mm = pcbnew.ToMM
 
@@ -97,10 +99,18 @@ def overlaps(a, b, gap):
 
 
 def inside(fp):
-    """Whether any of the part is on the board: one somebody placed. A
-    connector may hang over the edge, its own origin past it."""
-    points = [pad.GetPosition() for pad in fp.Pads()] or [fp.GetPosition()]
-    return any(BX0 <= mm(p.x) <= BX1 and BY0 <= mm(p.y) <= BY1 for p in points)
+    """Whether any of the part's pads reach onto the board: one somebody
+    placed. A connector may hang over the edge, its own origin and its
+    pads' centres past it. A part beside the board may touch the edge, so
+    a pad is on the board from ON in."""
+    pads = [pad.GetBoundingBox() for pad in fp.Pads()]
+    if not pads:
+        at = fp.GetPosition()
+        return BX0 <= mm(at.x) <= BX1 and BY0 <= mm(at.y) <= BY1
+    return any(
+        overlaps((mm(b.GetLeft()), mm(b.GetTop()), mm(b.GetRight()), mm(b.GetBottom())), (BX0, BY0, BX1, BY1), -ON)
+        for b in pads
+    )
 
 
 def generated(fp):
@@ -420,21 +430,29 @@ pub fn moved(before: &std::collections::BTreeMap<String, String>, text: &str) ->
         .collect()
 }
 
-/// Whether a footprint of the board `text` sits outside `board`: the
-/// only case that needs KiCad to place it.
+/// Whether a footprint of the board `text` may sit off `board`, no pad of
+/// it on the board: the only case that needs KiCad to place it. That is a
+/// footprint whose origin is outside, or one every pad of which is farther
+/// from the origin than the origin is from the edge, whichever way the
+/// footprint is turned. KiCad measures the pads and settles the second.
 fn any_off_board(text: &str, [x0, y0, x1, y1]: [f64; 4]) -> bool {
+    // The `(at x y ...)` that follows `open`.
+    let at = |node: &str, open: &str| {
+        let (at, _) = node.split_once(open)?.1.split_once(')')?;
+        let mut at = at.split(' ').filter_map(|v| v.parse::<f64>().ok());
+        Some((at.next()?, at.next()?))
+    };
     text.split("\n\t(footprint ").skip(1).any(|footprint| {
-        let at = footprint
-            .split_once("\n\t\t(at ")
-            .and_then(|(_, rest)| rest.split_once(')'))
-            .map(|(at, _)| at.split(' ').filter_map(|v| v.parse::<f64>().ok()));
-        let Some(mut at) = at else {
+        let Some((x, y)) = at(footprint, "\n\t\t(at ") else {
             return false;
         };
-        match (at.next(), at.next()) {
-            (Some(x), Some(y)) => !(x0..=x1).contains(&x) || !(y0..=y1).contains(&y),
-            _ => false,
-        }
+        // How far in from the edge the origin is.
+        let margin = (x - x0).min(x1 - x).min(y - y0).min(y1 - y);
+        let mut pads = footprint.split("\n\t\t(pad ").skip(1).peekable();
+        margin < 0.0
+            || pads.peek().is_some()
+                && pads
+                    .all(|pad| at(pad, "\n\t\t\t(at ").is_none_or(|(px, py)| px.hypot(py) > margin))
     })
 }
 
@@ -457,14 +475,24 @@ mod tests {
 
     #[test]
     fn finds_a_footprint_beside_the_board() {
-        let board = |x: f64| {
+        let part = |x: f64, pads: &[f64]| {
+            let pads: String = pads
+                .iter()
+                .map(|px| format!("\n\t\t(pad \"1\" smd rect\n\t\t\t(at {px} 0 90)\n\t\t)"))
+                .collect();
             format!(
-                "(kicad_pcb\n\t(footprint \"a:b\"\n\t\t(layer \"F.Cu\")\n\t\t(uuid \"u\")\n\t\t(at {x} 3 90)\n\t)\n)"
+                "(kicad_pcb\n\t(footprint \"a:b\"\n\t\t(layer \"F.Cu\")\n\t\t(uuid \"u\")\n\t\t(at {x} 3 90){pads}\n\t)\n)"
             )
         };
         let rect = [-5.0, 0.0, 105.0, 74.0];
-        assert!(!any_off_board(&board(-4.5), rect));
-        assert!(any_off_board(&board(120.0), rect));
+        assert!(!any_off_board(&part(-4.5, &[]), rect));
+        assert!(any_off_board(&part(120.0, &[]), rect));
+        // With its origin on the board, half a millimetre in, a part may
+        // still have every pad past the edge: not one with a pad nearer
+        // the origin than that, nor one farther in.
+        assert!(any_off_board(&part(-4.5, &[-0.51, 0.51]), rect));
+        assert!(!any_off_board(&part(-4.5, &[-0.51, 0.0, 0.51]), rect));
+        assert!(!any_off_board(&part(-4.0, &[-0.51, 0.51]), rect));
     }
 
     #[test]
