@@ -24,12 +24,16 @@ use crate::accessors::{DESIGN_BOM_SOURCE, IpcAccessor, copper_weight_oz};
 use crate::assembly::{self, report};
 
 /// How far a pin's land may sit from where its component's placement puts
-/// the package pin. Exporters round both to their own grids.
-const PIN_POSITION_TOLERANCE_MM: f64 = 0.01;
+/// the package pin. Exporters round both to their own grids: a file in
+/// thousandths of an inch puts a pin of a part turned 45° up to 0.036 mm
+/// off. A wrong mirror or rotation moves a pin by its pitch, many times this.
+const PIN_POSITION_TOLERANCE_MM: f64 = 0.05;
 /// The factory pairs a fiducial with its mask opening by exact position.
 const FIDUCIAL_POSITION_TOLERANCE_MM: f64 = 1e-6;
 /// Examples kept per problem; the count is always exact.
 const EXAMPLES: usize = 5;
+/// Kinds of schema violation listed.
+const SCHEMA_KINDS: usize = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -85,6 +89,18 @@ impl Requirement {
             Self::Fiducials => "Fiducials are typed and paired with their mask opening",
         }
     }
+
+    /// The `pcb ipc import --set` key that states what this requirement
+    /// misses, when stating a value can meet it.
+    pub fn set_key(self) -> Option<&'static str> {
+        match self {
+            Self::SurfaceFinish => Some("surface-finish"),
+            Self::SoldermaskColor => Some("soldermask-color"),
+            Self::BoardThickness => Some("board-thickness"),
+            Self::CopperWeights => Some("outer-copper-weight or inner-copper-weight"),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -121,6 +137,10 @@ pub struct RequirementResult {
     pub id: Requirement,
     pub title: &'static str,
     pub ok: bool,
+    /// On a failure a stated value can meet: the key `pcb ipc import --set`
+    /// takes it under.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub set: Option<&'static str>,
     pub problems: Vec<Problem>,
 }
 
@@ -204,6 +224,7 @@ pub fn check(xml: &str, resolution: Resolution) -> Result<Report> {
                 id,
                 title: id.title(),
                 ok: problems.is_empty(),
+                set: id.set_key().filter(|_| !problems.is_empty()),
                 problems,
             }
         })
@@ -214,23 +235,47 @@ pub fn check(xml: &str, resolution: Resolution) -> Result<Report> {
     })
 }
 
+/// Schema violations by kind: an exporter repeats one deviation hundreds
+/// of times, so each kind is listed once with its count and first place.
 fn schema(xml: &str) -> Vec<Problem> {
-    match ipc2581::validate(xml) {
-        Ok(()) => Vec::new(),
-        Err(error) => {
-            let text = error.to_string();
-            let mut violations = text
-                .strip_prefix("IPC-2581 schema validation failed: ")
-                .unwrap_or(&text)
-                .split("; ")
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
-            violations.dedup();
-            Problem::of("the file violates the IPC-2581C schema", violations)
-                .into_iter()
-                .collect()
+    let Err(error) = ipc2581::validate(xml) else {
+        return Vec::new();
+    };
+    let text = error.to_string();
+    let violations = text
+        .strip_prefix("IPC-2581 schema validation failed: ")
+        .unwrap_or(&text)
+        .split("; ");
+    let mut kinds = Vec::<(&str, &str, usize)>::new();
+    let mut total = 0usize;
+    for violation in violations {
+        total += 1;
+        // `line:column: message`
+        let (at, message) = violation
+            .match_indices(": ")
+            .find(|(index, _)| {
+                violation[..*index]
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || byte == b':')
+            })
+            .map_or(("", violation), |(index, _)| {
+                (&violation[..index], &violation[index + 2..])
+            });
+        match kinds.iter_mut().find(|(known, ..)| *known == message) {
+            Some((.., count)) => *count += 1,
+            None => kinds.push((message, at, 1)),
         }
     }
+    kinds.sort_by_key(|(.., count)| std::cmp::Reverse(*count));
+    vec![Problem {
+        message: "the file violates the IPC-2581C schema".into(),
+        count: Some(total),
+        examples: kinds
+            .into_iter()
+            .take(SCHEMA_KINDS)
+            .map(|(message, at, count)| format!("{count} × {message} (first at {at})"))
+            .collect(),
+    }]
 }
 
 /// Copper whose net cannot be told. DFM classifies conductors by net and
@@ -689,8 +734,6 @@ fn fiducials(ipc: &Ipc2581, surfaces: &TwoSidedSurfaceLayers) -> Vec<Problem> {
 /// Print the report and say whether the file is release-ready.
 #[cfg(feature = "cli")]
 pub fn execute(file: &Path, format: crate::OutputFormat, resolution: Resolution) -> Result<bool> {
-    use colored::Colorize;
-
     let xml = crate::utils::file::load_ipc_file(file)?;
     let report = check(&xml, resolution)?;
     match format {
@@ -701,41 +744,45 @@ pub fn execute(file: &Path, format: crate::OutputFormat, resolution: Resolution)
                 stdout.write_all(b"\n")
             })?;
         }
-        crate::OutputFormat::Text => {
-            for result in &report.requirements {
-                let mark = if result.ok {
-                    "✓".green()
-                } else {
-                    "✗".red()
-                };
-                println!("{mark} {}", result.title);
-                for problem in &result.problems {
-                    match problem.count {
-                        Some(count) => println!("    {} ({count})", problem.message),
-                        None => println!("    {}", problem.message),
-                    }
-                    for example in &problem.examples {
-                        println!("      {example}");
-                    }
-                }
-            }
-            let failed = report.failed().count();
-            if failed == 0 {
-                println!("\n{}", "Release-ready".green().bold());
-            } else {
-                println!(
-                    "\n{}",
-                    format!(
-                        "Not release-ready: {failed} of {} requirements fail",
-                        report.requirements.len()
-                    )
-                    .red()
-                    .bold()
-                );
-            }
-        }
+        crate::OutputFormat::Text => print_report(&report),
     }
     Ok(report.ready)
+}
+
+/// The report as text: every requirement, and under a failed one its
+/// problems and the value to state when stating one meets it.
+#[cfg(feature = "cli")]
+pub(crate) fn print_report(report: &Report) {
+    use colored::Colorize;
+
+    for result in &report.requirements {
+        let mark = if result.ok {
+            "✓".green()
+        } else {
+            "✗".red()
+        };
+        println!("{mark} {}", result.title);
+        for problem in &result.problems {
+            match problem.count {
+                Some(count) => println!("    {} ({count})", problem.message),
+                None => println!("    {}", problem.message),
+            }
+            for example in &problem.examples {
+                println!("      {example}");
+            }
+        }
+        if let Some(key) = result.set {
+            println!("    state it with: pcb ipc import --set {key}=<value>");
+        }
+    }
+    let failed = report.failed().count();
+    if failed == 0 {
+        println!("\n{}", "Release-ready".green().bold());
+    } else {
+        let total = report.requirements.len();
+        let summary = format!("Not release-ready: {failed} of {total} requirements fail");
+        println!("\n{}", summary.red().bold());
+    }
 }
 
 #[cfg(test)]

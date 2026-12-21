@@ -17,6 +17,7 @@ pub(crate) mod fabrication;
 pub mod html_export;
 pub mod hydrate;
 pub mod ict;
+pub mod import;
 pub mod info;
 pub mod outline;
 pub mod population_edit;

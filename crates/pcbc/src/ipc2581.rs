@@ -50,6 +50,31 @@ enum Commands {
         #[arg(short, long, default_value = "text")]
         format: OutputFormat,
     },
+    /// Import an uploaded IPC-2581 file as a release's manufacturing IPC-2581
+    ///
+    /// Deterministic: the same upload and the same --set values give the same
+    /// file. Import puts known exporter deviations from the schema right,
+    /// marks the BOM LayoutOnly, and writes a value the upload leaves
+    /// unstated only when --set states it; it never assumes one and never
+    /// replaces one the upload states. Every change is recorded in the
+    /// file's history. The result must pass `pcb ipc check`; otherwise
+    /// nothing is written, the failed requirements are printed with the
+    /// --set key that meets each, and the command exits non-zero.
+    Import {
+        /// Uploaded IPC-2581 XML file (.xml or .xml.zst)
+        #[arg(value_hint = clap::ValueHint::FilePath)]
+        input: PathBuf,
+        /// Output IPC-2581 XML file (.xml or .xml.zst)
+        #[arg(short, long, value_hint = clap::ValueHint::FilePath)]
+        output: PathBuf,
+        /// State a value the upload leaves out. Keys: surface-finish (an
+        /// IPC-2581 finish such as ENIG-N), soldermask-color (a color name),
+        /// board-thickness (mm), outer-copper-weight and inner-copper-weight (oz)
+        #[arg(long, value_name = "KEY=VALUE")]
+        set: Vec<String>,
+        #[arg(short, long, default_value = "text")]
+        format: OutputFormat,
+    },
     /// Generate Bill of Materials (BOM)
     Bom {
         /// IPC-2581 XML file to inspect
@@ -616,6 +641,18 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
                 Ok(())
             } else {
                 anyhow::bail!("{} is not release-ready", file.display())
+            }
+        }
+        Commands::Import {
+            input,
+            output,
+            set,
+            format,
+        } => {
+            if commands::import::execute(&input, &output, &set, format, resolution)? {
+                Ok(())
+            } else {
+                anyhow::bail!("{} was not imported", input.display())
             }
         }
         Commands::Bom {

@@ -11,6 +11,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 ### Added
 
 - `pcb ipc check` reports whether an IPC-2581 file states everything a release's manufacturing file must: nets on copper, components with packages and pin-linked pads placed where their pads are, a BOM with the Diode design BOM, a stackup that states thickness, copper weights, surface finish and solder mask color, a plating status on every hole, one copper and one mask layer per outer side, and paired fiducials. A value the file does not state fails; nothing is assumed. `--format json` lists each requirement with its problems, and the command exits non-zero when any fails.
+- `pcb ipc import <upload> -o <file>` turns an uploaded IPC-2581 file into a release's manufacturing file, or says why it cannot. It puts known Allegro deviations from the schema right, marks the BOM `LayoutOnly`, and writes a value the upload leaves unstated only when `--set KEY=VALUE` states it (`surface-finish`, `soldermask-color`, `board-thickness`, `outer-copper-weight`, `inner-copper-weight`); it never assumes a value and never replaces one the upload states. Each change and the upload's SHA-256 are recorded in the file's history. Nothing is written unless the result passes `pcb ipc check`; the failed requirements are printed with the `--set` key that meets each.
 
 ## [0.4.119] - 2026-12-18
 
