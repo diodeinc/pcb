@@ -1,14 +1,18 @@
 use crate::common;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::process::Command;
 use std::sync::Arc;
 
 use common::kicad_builder::{KicadBuilder, TestPin};
 use pcb_kicad_sch::{
-    SchDocument, SchItem, Symbol, SymbolDefinition, connectivity::ConnectivityGraph,
-    patch_page_source, reconcile::plan_reconciliation,
+    SchDocument, SchItem, Symbol, SymbolDefinition,
+    analysis::{SchematicIssue, inspect_schematic},
+    connectivity::ConnectivityGraph,
+    patch_page_source,
+    reconcile::{plan_reconciliation, plan_repairs},
 };
-use pcb_sch::AttributeValue;
+use pcb_sch::{AttributeValue, Schematic};
 use pcb_sexpr::{
     Sexpr,
     formatter::{FormatMode, format_tree},
@@ -50,8 +54,7 @@ fn cache_alias_lookup_is_distinct_from_library_identity() {
         .local_label("ALIAS_NET", (15.0, 0.0));
     let mut document = builder.build();
     managed_mut(&mut document, "ALIAS").lib_name = Some("Part_1".into());
-    let source = document.pages[0].to_kicad_sch();
-    let mut reopened = SchDocument::from_kicad_sch(&source).unwrap();
+    let mut reopened = SchDocument::from_kicad_sch(&document.pages[0].to_kicad_sch()).unwrap();
     let alias = managed(&reopened, "ALIAS");
     assert_eq!(alias.lib_id, "Test:Part");
     assert_eq!(alias.library_key(), "Part_1");
@@ -60,7 +63,7 @@ fn cache_alias_lookup_is_distinct_from_library_identity() {
         let group = graph
             .groups
             .iter()
-            .find(|group| group.names.contains(name))
+            .find(|g| g.names.contains(name))
             .unwrap();
         assert_eq!(group.terminals.len(), 1);
         assert!(group.terminals.iter().all(|terminal| matches!(terminal,
@@ -79,48 +82,27 @@ fn cache_alias_lookup_is_distinct_from_library_identity() {
 
 #[test]
 fn save_apply_reopen_preserves_distinct_native_alias_presentation() {
-    let mut netlist = common::compile_fixture("analysis", "simple.zen");
-    for instance in netlist.instances.values_mut() {
-        if instance.reference_designator.as_deref() == Some("R2") {
-            instance.attributes.insert(
-                "value".into(),
-                AttributeValue::String("explicit value".into()),
-            );
-        }
-    }
-    let document = plan_reconciliation(None, &netlist, "Alias.kicad_sch")
+    let (mut netlist, _, base_id, base) = fixture_baseline("simple.zen", "R1.R");
+    netlist
+        .instances
+        .values_mut()
+        .find(|i| i.reference_designator.as_deref() == Some("R2"))
         .unwrap()
-        .apply(None)
-        .unwrap();
+        .attributes
+        .insert(
+            "value".into(),
+            AttributeValue::String("explicit value".into()),
+        );
+    let document = reconcile(None, &netlist);
+    let alias = with_circle(&base.renamed("Native_1").unwrap(), 3.81);
+
     for keep_base in [true, false] {
         let mut saved = document.clone();
-        let base_id = managed(&saved, "R1.R").lib_id.clone();
-        let base = saved.pages[0].library.definitions[&base_id].clone();
-        let alias = with_name(&base, "Native_1");
-        let mut alias = alias;
-        let section = Arc::make_mut(&mut alias.sexpr)
-            .as_list_mut()
-            .unwrap()
-            .iter_mut()
-            .filter_map(Sexpr::as_list_mut)
-            .find(|items| items.first().and_then(Sexpr::as_sym) == Some("symbol"))
-            .unwrap();
-        section.push(
-            pcb_sexpr::parse(
-                r#"(circle (center 0 0) (radius 3.81)
-            (stroke (width 0.254) (type default)) (fill (type none)))"#,
-            )
-            .unwrap(),
-        );
-        managed_mut(&mut saved, "R1.R").lib_name = Some(alias.lib_id.clone());
+        set_page_alias(&mut saved, &alias, &["R1.R"]);
         if !keep_base {
             managed_mut(&mut saved, "R2.R").lib_name = Some(alias.lib_id.clone());
             saved.pages[0].library.definitions.remove(&base_id);
         }
-        saved.pages[0]
-            .library
-            .definitions
-            .insert(alias.lib_id.clone(), alias.clone());
         let source = saved.pages[0].to_kicad_sch();
         let saved = SchDocument::from_kicad_sch(&source).unwrap();
         let plan = plan_reconciliation(Some(&saved), &netlist, "Alias.kicad_sch").unwrap();
@@ -131,98 +113,63 @@ fn save_apply_reopen_preserves_distinct_native_alias_presentation() {
             managed(&applied, "R2.R").field_value("Value"),
             Some("explicit value")
         );
-        assert_eq!(applied.pages[0].library.definitions["Native_1"], alias);
+        assert_eq!(defs(&applied)["Native_1"], alias);
         if keep_base {
-            assert_eq!(applied.pages[0].library.definitions[&base_id], base);
+            assert_eq!(defs(&applied)[&base_id], base);
         }
         let output = patch_page_source(&source, &applied.pages[0])
             .unwrap()
             .unwrap_or(source);
-        let reopened = SchDocument::from_kicad_sch(&output).unwrap();
-        let second = plan_reconciliation(Some(&reopened), &netlist, "Alias.kicad_sch").unwrap();
-        assert!(second.is_empty(), "{:#?}", second.edits());
-        assert!(
-            patch_page_source(&output, &second.apply(Some(&reopened)).unwrap().pages[0])
-                .unwrap()
-                .is_none(),
-            "second apply must be byte unchanged"
-        );
+        assert_source_unchanged(&output, &netlist);
     }
 }
 
 #[test]
 fn refreshing_one_shared_alias_does_not_change_the_other_instance() {
     for use_alias in [false, true] {
-        let mut netlist = common::compile_fixture("analysis", "simple.zen");
-        let mut saved = plan_reconciliation(None, &netlist, "Alias.kicad_sch")
-            .unwrap()
-            .apply(None)
-            .unwrap();
-        let base_id = managed(&saved, "R1.R").lib_id.clone();
-        let base = saved.pages[0].library.definitions[&base_id].clone();
-        let alias = with_name(&base, if use_alias { "Native_1" } else { &base_id });
-        for path in ["R1.R", "R2.R"] {
-            managed_mut(&mut saved, path).lib_name = use_alias.then(|| alias.lib_id.clone());
-        }
+        let (mut netlist, mut saved, base_id, base) = fixture_baseline("simple.zen", "R1.R");
+        let alias = if use_alias {
+            with_circle(&base.renamed("Native_1").unwrap(), 3.81)
+        } else {
+            base.clone()
+        };
         saved.pages[0].library.definitions.clear();
         saved.pages[0]
             .library
             .definitions
             .insert(alias.lib_id.clone(), alias.clone());
+        for path in ["R1.R", "R2.R"] {
+            managed_mut(&mut saved, path).lib_name = use_alias.then(|| alias.lib_id.clone());
+        }
 
         // Same library identity, but an authoritative replacement changes a pin's name.
         // Equal physical numbers alone must not preserve the old electrical interface.
-        let raw = format_tree(&base.sexpr, FormatMode::Normal);
-        let old_name = alias.placed_pins(managed(&saved, "R1.R")).unwrap()[0]
-            .name
-            .clone();
-        let replacement = raw.replace(&format!("(name \"{old_name}\""), "(name \"CHANGED\"");
-        assert_ne!(raw, replacement);
-        let instance = netlist
-            .instances
-            .values_mut()
-            .find(|instance| instance.reference_designator.as_deref() == Some("R1"))
-            .unwrap();
-        instance
-            .attributes
-            .insert("__symbol_value".into(), AttributeValue::String(replacement));
-        let plan = plan_reconciliation(Some(&saved), &netlist, "Alias.kicad_sch").unwrap();
-        let applied = plan.apply(Some(&saved)).unwrap();
-        let first = managed(&applied, "R1.R");
-        let second = managed(&applied, "R2.R");
+        let replacement = replace_first_pin_name(&base, managed(&saved, "R1.R"), "CHANGED");
+        set_symbol_raw(&mut netlist, "R1", &replacement);
+
+        let applied = reconcile(Some(&saved), &netlist);
+        let (first, second) = (managed(&applied, "R1.R"), managed(&applied, "R2.R"));
         assert_eq!(first.lib_id, base_id);
         assert_ne!(first.library_key(), second.library_key());
-        assert_eq!(
-            applied.pages[0].library.definitions[second.library_key()],
-            alias
-        );
+        assert_eq!(defs(&applied)[second.library_key()], alias);
         assert!(
-            applied.pages[0].library.definitions[first.library_key()]
+            defs(&applied)[first.library_key()]
                 .placed_pins(first)
                 .unwrap()
                 .iter()
                 .any(|pin| pin.name == "CHANGED")
         );
-        let source = applied.pages[0].to_kicad_sch();
-        let reopened = SchDocument::from_kicad_sch(&source).unwrap();
-        let second = plan_reconciliation(Some(&reopened), &netlist, "Alias.kicad_sch").unwrap();
-        assert!(second.is_empty(), "{:#?}", second.edits());
+        assert_reopen_unchanged(&applied, &netlist);
     }
 }
 
 #[test]
 fn stale_alias_pin_or_unit_interfaces_are_refreshed() {
-    let netlist = common::compile_fixture("analysis", "simple.zen");
-    let document = plan_reconciliation(None, &netlist, "Alias.kicad_sch")
-        .unwrap()
-        .apply(None)
-        .unwrap();
-    let base_id = managed(&document, "R1.R").lib_id.clone();
-    let base = document.pages[0].library.definitions[&base_id].clone();
+    let (netlist, document, base_id, base) = fixture_baseline("simple.zen", "R1.R");
     // Equivalent expanded numbers still need identical raw pin-instance keys.
     for replacement_number in [Some("99"), Some("[1]"), Some("[1-1]"), None] {
         let mut saved = document.clone();
-        let mut alias = with_name(&base, "Native_1");
+        let mut alias = base.renamed("Native_1").unwrap();
         if let Some(number) = replacement_number {
             let raw = format_tree(&alias.sexpr, FormatMode::Normal);
             let changed = raw.replace("(number \"1\"", &format!("(number \"{number}\""));
@@ -243,89 +190,43 @@ fn stale_alias_pin_or_unit_interfaces_are_refreshed() {
                 .unwrap(),
             );
         }
-        managed_mut(&mut saved, "R1.R").lib_name = Some(alias.lib_id.clone());
-        saved.pages[0]
-            .library
-            .definitions
-            .insert(alias.lib_id.clone(), alias);
-        let plan = plan_reconciliation(Some(&saved), &netlist, "Alias.kicad_sch").unwrap();
-        let applied = plan.apply(Some(&saved)).unwrap();
+        set_page_alias(&mut saved, &alias, &["R1.R"]);
+        let applied = reconcile(Some(&saved), &netlist);
         let symbol = managed(&applied, "R1.R");
         assert_eq!(symbol.lib_id, base_id);
         assert_eq!(
             symbol
                 .pins
                 .iter()
-                .map(|pin| &pin.number)
+                .map(|p| &p.number)
                 .collect::<BTreeSet<_>>(),
-            applied.pages[0].library.definitions[symbol.library_key()]
+            defs(&applied)[symbol.library_key()]
                 .placed_pins(symbol)
                 .unwrap()
                 .iter()
-                .map(|pin| &pin.number)
+                .map(|p| &p.number)
                 .collect::<BTreeSet<_>>(),
             "pin instances must reference raw numbers in the retained definition"
         );
-        assert_eq!(
-            applied.pages[0].library.definitions[symbol.library_key()],
-            base
-        );
-        assert!(
-            !applied.pages[0]
-                .library
-                .definitions
-                .contains_key("Native_1")
-        );
-        let source = applied.pages[0].to_kicad_sch();
-        let reopened = SchDocument::from_kicad_sch(&source).unwrap();
-        let second = plan_reconciliation(Some(&reopened), &netlist, "Alias.kicad_sch").unwrap();
-        assert!(second.is_empty());
-        assert!(
-            patch_page_source(&source, &second.apply(Some(&reopened)).unwrap().pages[0])
-                .unwrap()
-                .is_none(),
-            "second apply must be byte unchanged"
-        );
+        assert_eq!(defs(&applied)[symbol.library_key()], base);
+        assert!(!defs(&applied).contains_key("Native_1"));
+        assert_reopen_unchanged(&applied, &netlist);
     }
 }
 
 #[test]
 fn explicit_library_replacement_is_not_mistaken_for_a_cache_rename() {
-    let mut netlist = common::compile_fixture("analysis", "simple.zen");
-    let mut saved = plan_reconciliation(None, &netlist, "Alias.kicad_sch")
-        .unwrap()
-        .apply(None)
-        .unwrap();
-    let base_id = managed(&saved, "R1.R").lib_id.clone();
-    let base = saved.pages[0].library.definitions[&base_id].clone();
-    let alias = with_name(&base, "Native_1");
-    managed_mut(&mut saved, "R1.R").lib_name = Some(alias.lib_id.clone());
-    saved.pages[0]
-        .library
-        .definitions
-        .insert(alias.lib_id.clone(), alias);
-    let replacement = with_name(&base, "Other:Resistor");
-    netlist
-        .instances
-        .values_mut()
-        .find(|instance| instance.reference_designator.as_deref() == Some("R1"))
-        .unwrap()
-        .attributes
-        .insert(
-            "__symbol_value".into(),
-            AttributeValue::String(format_tree(&replacement.sexpr, FormatMode::Normal)),
-        );
-    let applied = plan_reconciliation(Some(&saved), &netlist, "Alias.kicad_sch")
-        .unwrap()
-        .apply(Some(&saved))
-        .unwrap();
+    let (mut netlist, mut saved, base_id, base) = fixture_baseline("simple.zen", "R1.R");
+    set_page_alias(
+        &mut saved,
+        &with_circle(&base.renamed("Native_1").unwrap(), 3.81),
+        &["R1.R"],
+    );
+    set_symbol_def(&mut netlist, "R1", &base.renamed("Other:Resistor").unwrap());
+    let applied = reconcile(Some(&saved), &netlist);
     assert_eq!(managed(&applied, "R1.R").lib_id, "Other:Resistor");
     assert_eq!(managed(&applied, "R2.R").lib_id, base_id);
-    assert!(
-        plan_reconciliation(Some(&applied), &netlist, "Alias.kicad_sch")
-            .unwrap()
-            .is_empty()
-    );
+    assert_reopen_unchanged(&applied, &netlist);
 }
 
 #[test]
@@ -337,180 +238,192 @@ fn kicad_normalized_lib_symbol_is_unchanged_without_creating_duplicate_alias() {
     assert!(!saved_source.contains("(offset 0.508)"));
     assert!(!saved_source.contains("(at 0 -19.54 0)"));
 
-    let reopened = SchDocument::from_kicad_sch(&saved_source).unwrap();
-    let plan = plan_reconciliation(Some(&reopened), &netlist, "Normalized.kicad_sch").unwrap();
-    assert!(plan.is_empty(), "{:#?}", plan.edits());
-    let applied = plan.apply(Some(&reopened)).unwrap();
-    assert!(
-        patch_page_source(&saved_source, &applied.pages[0])
-            .unwrap()
-            .is_none(),
-        "KiCad-normalized lib_symbols must report schematic unchanged"
-    );
+    let applied = assert_source_unchanged(&saved_source, &netlist);
     assert_eq!(resistor_def_ids(&applied, &base_id), vec![&base_id]);
-    for path in ["A.R", "B.R", "C.R"] {
-        assert_eq!(managed(&applied, path).lib_name, None);
-    }
+    assert_eq!(
+        lib_names(&applied, &["A.R", "B.R", "C.R"]),
+        [None, None, None]
+    );
 }
 
 #[test]
 fn existing_redundant_duplicate_alias_collapses_back_to_base_definition() {
-    let netlist = common::compile_fixture("analysis", "renumber_after.zen");
-    let mut saved = plan_reconciliation(None, &netlist, "Duplicate.kicad_sch")
-        .unwrap()
-        .apply(None)
-        .unwrap();
-    let base_id = managed(&saved, "A.R").lib_id.clone();
-    let base = saved.pages[0].library.definitions[&base_id].clone();
-    let duplicate = base.renamed(&format!("{base_id}_1")).unwrap();
-    saved.pages[0]
-        .library
-        .definitions
-        .insert(duplicate.lib_id.clone(), duplicate.clone());
-    for path in ["A.R", "B.R"] {
-        managed_mut(&mut saved, path).lib_name = Some(duplicate.lib_id.clone());
-    }
+    let (netlist, mut saved, base_id, base) = renumber_baseline();
+    set_page_alias(
+        &mut saved,
+        &base.renamed(&format!("{base_id}_1")).unwrap(),
+        &["A.R", "B.R"],
+    );
 
-    let applied = plan_reconciliation(Some(&saved), &netlist, "Duplicate.kicad_sch")
-        .unwrap()
-        .apply(Some(&saved))
-        .unwrap();
+    let applied = reconcile(Some(&saved), &netlist);
     assert_eq!(resistor_def_ids(&applied, &base_id), vec![&base_id]);
-    assert_eq!(applied.pages[0].library.definitions[&base_id], base);
-    for path in ["A.R", "B.R", "C.R"] {
-        assert_eq!(managed(&applied, path).lib_name, None);
-    }
-
-    let source = applied.pages[0].to_kicad_sch();
-    let reopened = SchDocument::from_kicad_sch(&source).unwrap();
-    let second = plan_reconciliation(Some(&reopened), &netlist, "Duplicate.kicad_sch").unwrap();
-    assert!(second.is_empty(), "{:#?}", second.edits());
+    assert_eq!(defs(&applied)[&base_id], base);
+    assert_eq!(
+        lib_names(&applied, &["A.R", "B.R", "C.R"]),
+        [None, None, None]
+    );
+    assert_reopen_unchanged(&applied, &netlist);
 }
 
 #[test]
 fn updating_shared_lib_symbol_for_all_instances_updates_in_place_without_duplicate_alias() {
-    let mut netlist = common::compile_fixture("analysis", "renumber_after.zen");
-    let saved = plan_reconciliation(None, &netlist, "SharedUpdate.kicad_sch")
-        .unwrap()
-        .apply(None)
-        .unwrap();
-    let base_id = managed(&saved, "A.R").lib_id.clone();
-    let updated = with_circle(&saved.pages[0].library.definitions[&base_id], 3.81);
-    set_resistor_symbols(
-        &mut netlist,
-        &format_tree(&updated.sexpr, FormatMode::Normal),
-    );
+    let (mut netlist, saved, base_id, base) = renumber_baseline();
+    let updated = with_circle(&base, 3.81);
+    set_all_resistors(&mut netlist, &updated);
 
-    let applied = plan_reconciliation(Some(&saved), &netlist, "SharedUpdate.kicad_sch")
-        .unwrap()
-        .apply(Some(&saved))
-        .unwrap();
+    let applied = reconcile(Some(&saved), &netlist);
     assert_eq!(resistor_def_ids(&applied, &base_id), vec![&base_id]);
-    assert_eq!(applied.pages[0].library.definitions[&base_id], updated);
-    for path in ["A.R", "B.R", "C.R"] {
-        assert_eq!(managed(&applied, path).lib_name, None);
-    }
-
-    let source = applied.pages[0].to_kicad_sch();
-    let reopened = SchDocument::from_kicad_sch(&source).unwrap();
-    let second = plan_reconciliation(Some(&reopened), &netlist, "SharedUpdate.kicad_sch").unwrap();
-    assert!(second.is_empty(), "{:#?}", second.edits());
+    assert_eq!(defs(&applied)[&base_id], updated);
+    assert_eq!(
+        lib_names(&applied, &["A.R", "B.R", "C.R"]),
+        [None, None, None]
+    );
+    assert_reopen_unchanged(&applied, &netlist);
 }
 
 #[test]
 fn real_lib_symbol_difference_for_one_instance_allocates_distinct_alias() {
-    let mut netlist = common::compile_fixture("analysis", "renumber_after.zen");
-    let saved = plan_reconciliation(None, &netlist, "Diverged.kicad_sch")
-        .unwrap()
-        .apply(None)
-        .unwrap();
-    let base_id = managed(&saved, "A.R").lib_id.clone();
-    let original = saved.pages[0].library.definitions[&base_id].clone();
+    let (mut netlist, saved, base_id, original) = renumber_baseline();
     let modified = with_circle(&original, 2.54);
+    set_symbol_def(&mut netlist, "R1", &modified);
 
-    let r1 = netlist
-        .instances
-        .values_mut()
-        .find(|instance| instance.reference_designator.as_deref() == Some("R1"))
-        .unwrap();
-    r1.attributes.insert(
-        "__symbol_value".into(),
-        AttributeValue::String(format_tree(&modified.sexpr, FormatMode::Normal)),
+    let applied = reconcile(Some(&saved), &netlist);
+    let alias_id = format!("{base_id}_1");
+    assert_eq!(
+        lib_names(&applied, &["A.R", "B.R", "C.R"]),
+        [Some(alias_id.as_str()), None, None]
     );
+    assert_eq!(defs(&applied)[&base_id], original);
+    assert_eq!(
+        defs(&applied)[&alias_id],
+        modified.renamed(&alias_id).unwrap()
+    );
+    assert_reopen_unchanged(&applied, &netlist);
+}
 
-    let applied = plan_reconciliation(Some(&saved), &netlist, "Diverged.kicad_sch")
+#[test]
+fn alias_equal_to_old_base_keeps_drawing_when_authoritative_changes() {
+    let (mut netlist, mut saved, base_id, old_base) = renumber_baseline();
+    let alias_id = format!("{base_id}_1");
+    let alias = old_base.renamed(&alias_id).unwrap();
+    set_page_alias(&mut saved, &alias, &["A.R"]);
+
+    let updated = with_circle(&old_base, 3.81);
+    set_all_resistors(&mut netlist, &updated);
+
+    let applied = reconcile(Some(&saved), &netlist);
+    assert_eq!(
+        lib_names(&applied, &["A.R", "B.R", "C.R"]),
+        [Some(alias_id.as_str()), None, None]
+    );
+    assert_eq!(defs(&applied)[&base_id], updated);
+    assert_eq!(defs(&applied)[&alias_id], alias);
+    assert_reopen_unchanged(&applied, &netlist);
+}
+
+#[test]
+fn shared_alias_without_base_is_idempotent_when_one_pin_interface_changes() {
+    let (mut netlist, mut saved, base_id, base) = fixture_baseline("simple.zen", "R1.R");
+    let alias = format!("{base_id}_2");
+    saved.pages[0].library.definitions.remove(&base_id);
+    set_page_alias(
+        &mut saved,
+        &base.renamed(&alias).unwrap(),
+        &["R1.R", "R2.R"],
+    );
+    let changed_pins = replace_first_pin_name(&base, managed(&saved, "R2.R"), "CHANGED");
+    set_symbol_raw(&mut netlist, "R2", &changed_pins);
+
+    let applied = reconcile(Some(&saved), &netlist);
+    assert_eq!(
+        lib_names(&applied, &["R1.R", "R2.R"]),
+        [Some(alias.as_str()), None]
+    );
+    assert_eq!(resistor_def_ids(&applied, &base_id), vec![&base_id, &alias]);
+    assert_eq!(defs(&applied)[&alias], base.renamed(&alias).unwrap());
+    assert_reopen_unchanged(&applied, &netlist);
+}
+
+#[test]
+fn partial_repair_preserves_unprojected_symbol_definitions() {
+    let (mut netlist, mut saved, base_id, original) = renumber_baseline();
+    let updated = with_circle(&original, 3.81);
+    set_all_resistors(&mut netlist, &updated);
+
+    // Add a duplicate for A.R using its own stale alias; repair only that duplicate issue.
+    let stale_alias = original.renamed("StaleDup").unwrap();
+    saved.pages[0]
+        .library
+        .definitions
+        .insert(stale_alias.lib_id.clone(), stale_alias);
+    let mut dup = managed(&saved, "A.R").clone();
+    dup.id = "duplicate-a-r".into();
+    dup.lib_name = Some("StaleDup".into());
+    saved.pages[0].items.push(SchItem::Symbol(dup));
+
+    let inspection = inspect_schematic(&saved, &netlist).unwrap();
+    let dup_key = inspection
+        .issues
+        .iter()
+        .find(|i| matches!(&i.issue, SchematicIssue::DuplicateSymbol { slot, .. } if slot.component_path() == "A.R"))
+        .unwrap()
+        .key
+        .clone();
+    let repaired = plan_repairs(&saved, &netlist, &inspection, BTreeSet::from([dup_key]))
         .unwrap()
         .apply(Some(&saved))
         .unwrap();
+
     let alias_id = format!("{base_id}_1");
     assert_eq!(
-        managed(&applied, "A.R").lib_name.as_deref(),
-        Some(alias_id.as_str())
+        lib_names(&repaired, &["A.R", "B.R", "C.R"]),
+        [Some(alias_id.as_str()), None, None]
     );
-    assert_eq!(managed(&applied, "B.R").lib_name, None);
-    assert_eq!(managed(&applied, "C.R").lib_name, None);
-    assert_eq!(applied.pages[0].library.definitions[&base_id], original);
     assert_eq!(
-        applied.pages[0].library.definitions[&alias_id],
-        modified.renamed(&alias_id).unwrap()
+        defs(&repaired)[&alias_id],
+        updated.renamed(&alias_id).unwrap()
     );
-
-    let source = applied.pages[0].to_kicad_sch();
-    let reopened = SchDocument::from_kicad_sch(&source).unwrap();
-    let second = plan_reconciliation(Some(&reopened), &netlist, "Diverged.kicad_sch").unwrap();
-    assert!(second.is_empty(), "{:#?}", second.edits());
+    assert_eq!(defs(&repaired)[&base_id], original);
+    assert!(!defs(&repaired).contains_key("StaleDup"));
 }
 
 #[test]
 #[ignore = "requires KiCad 10 CLI"]
 fn kicad_resave_of_default_pin_names_and_keywords_stays_unchanged() {
     let (netlist, _, generated) = renumber_fixture_with_default_pin_names();
-    let directory = tempfile::tempdir().unwrap();
-    let file = directory.path().join("Resave.kicad_sch");
-    std::fs::write(&file, generated.pages[0].to_kicad_sch()).unwrap();
+    let resaved = kicad_upgrade_page(&generated.pages[0].to_kicad_sch());
+    assert_source_unchanged(&resaved, &netlist);
+}
 
-    let upgraded = std::process::Command::new("kicad-cli")
-        .args(["sch", "upgrade", "--force"])
-        .arg(&file)
-        .output()
-        .unwrap();
-    assert!(
-        upgraded.status.success(),
-        "{}",
-        String::from_utf8_lossy(&upgraded.stderr)
+#[test]
+#[ignore = "requires KiCad 10 CLI"]
+fn alias_without_base_survives_kicad_resave() {
+    let (netlist, mut saved, base_id, base) = renumber_baseline();
+    saved.pages[0].library.definitions.remove(&base_id);
+    set_page_alias(
+        &mut saved,
+        &base.renamed("Native_1").unwrap(),
+        &["A.R", "B.R", "C.R"],
     );
-
-    let resaved = std::fs::read_to_string(&file).unwrap();
-    let reopened = SchDocument::from_kicad_sch(&resaved).unwrap();
-    let plan = plan_reconciliation(Some(&reopened), &netlist, "Resave.kicad_sch").unwrap();
-    assert!(plan.is_empty(), "{:#?}", plan.edits());
-    let applied = plan.apply(Some(&reopened)).unwrap();
-    assert!(
-        patch_page_source(&resaved, &applied.pages[0])
-            .unwrap()
-            .is_none(),
-        "reconciling after real KiCad 10 resave must be byte unchanged"
-    );
+    let resaved = kicad_upgrade_page(&saved.pages[0].to_kicad_sch());
+    assert_source_unchanged(&resaved, &netlist);
 }
 
 #[test]
 #[ignore = "requires KiCad 10 CLI"]
 fn native_netlist_export_preserves_alias_pin_partitions_after_two_applies() {
-    let netlist = common::compile_fixture("analysis", "simple.zen");
-    let mut document = plan_reconciliation(None, &netlist, "Alias.kicad_sch")
-        .unwrap()
-        .apply(None)
-        .unwrap();
-    let base_id = managed(&document, "R1.R").lib_id.clone();
-    let alias = with_name(&document.pages[0].library.definitions[&base_id], "Native_1");
-    managed_mut(&mut document, "R1.R").lib_name = Some(alias.lib_id.clone());
-    document.pages[0]
-        .library
-        .definitions
-        .insert(alias.lib_id.clone(), alias);
+    let (netlist, mut document, _, base) = fixture_baseline("simple.zen", "R1.R");
+    set_page_alias(
+        &mut document,
+        &with_circle(&base.renamed("Native_1").unwrap(), 3.81),
+        &["R1.R"],
+    );
+
     let directory = tempfile::tempdir().unwrap();
-    let file = directory.path().join("Alias.kicad_sch");
-    let output = directory.path().join("Alias.net");
+    let (file, output) = (
+        directory.path().join("Alias.kicad_sch"),
+        directory.path().join("Alias.net"),
+    );
     let expected: BTreeSet<BTreeSet<(String, String)>> = [
         vec![("R1", "1")],
         vec![("R1", "2"), ("R2", "1")],
@@ -519,33 +432,27 @@ fn native_netlist_export_preserves_alias_pin_partitions_after_two_applies() {
     .into_iter()
     .map(|pins| {
         pins.into_iter()
-            .map(|(reference, pin)| (reference.to_owned(), pin.to_owned()))
+            .map(|(r, p)| (r.to_owned(), p.to_owned()))
             .collect()
     })
     .collect();
+
     let mut source = document.pages[0].to_kicad_sch();
     for apply in 0..3 {
         std::fs::write(&file, &source).unwrap();
-        let exported = std::process::Command::new("kicad-cli")
-            .args([
+        run_kicad_cli(
+            &[
                 "sch",
                 "export",
                 "netlist",
                 "--format",
                 "kicadsexpr",
                 "--output",
-            ])
-            .arg(&output)
-            .arg(&file)
-            .output()
-            .unwrap();
-        assert!(
-            exported.status.success(),
-            "{}",
-            String::from_utf8_lossy(&exported.stderr)
+            ],
+            &[&output, &file],
         );
         let native = pcb_sexpr::parse(&std::fs::read_to_string(&output).unwrap()).unwrap();
-        let partitions = native
+        let partitions: BTreeSet<BTreeSet<_>> = native
             .find_list("nets")
             .unwrap()
             .iter()
@@ -561,20 +468,78 @@ fn native_netlist_export_preserves_alias_pin_partitions_after_two_applies() {
                             pcb_sexpr::kicad::string_prop(node, "pin").unwrap(),
                         )
                     })
-                    .collect::<BTreeSet<_>>()
+                    .collect()
             })
-            .collect::<BTreeSet<_>>();
+            .collect();
         assert_eq!(partitions, expected, "native export after {apply} applies");
         let reopened = SchDocument::from_kicad_sch(&source).unwrap();
-        let applied = plan_reconciliation(Some(&reopened), &netlist, "Alias.kicad_sch")
-            .unwrap()
-            .apply(Some(&reopened))
-            .unwrap();
+        let applied = reconcile(Some(&reopened), &netlist);
         let patch = patch_page_source(&source, &applied.pages[0]).unwrap();
         if apply > 0 {
             assert!(patch.is_none(), "second apply changes source bytes");
         }
         source = patch.unwrap_or(source);
+    }
+}
+
+fn reconcile(existing: Option<&SchDocument>, netlist: &Schematic) -> SchDocument {
+    plan_reconciliation(existing, netlist, "Alias.kicad_sch")
+        .unwrap()
+        .apply(existing)
+        .unwrap()
+}
+
+fn assert_source_unchanged(source: &str, netlist: &Schematic) -> SchDocument {
+    let reopened = SchDocument::from_kicad_sch(source).unwrap();
+    let plan = plan_reconciliation(Some(&reopened), netlist, "Alias.kicad_sch").unwrap();
+    assert!(plan.is_empty(), "{:#?}", plan.edits());
+    let applied = plan.apply(Some(&reopened)).unwrap();
+    assert!(
+        patch_page_source(source, &applied.pages[0])
+            .unwrap()
+            .is_none(),
+        "reconciling must be byte unchanged"
+    );
+    applied
+}
+
+fn assert_reopen_unchanged(document: &SchDocument, netlist: &Schematic) {
+    assert_source_unchanged(&document.pages[0].to_kicad_sch(), netlist);
+}
+
+fn fixture_baseline(
+    fixture: &str,
+    path: &str,
+) -> (Schematic, SchDocument, String, SymbolDefinition) {
+    let netlist = common::compile_fixture("analysis", fixture);
+    let saved = reconcile(None, &netlist);
+    let base_id = managed(&saved, path).lib_id.clone();
+    let base = defs(&saved)[&base_id].clone();
+    (netlist, saved, base_id, base)
+}
+
+fn renumber_baseline() -> (Schematic, SchDocument, String, SymbolDefinition) {
+    fixture_baseline("renumber_after.zen", "A.R")
+}
+
+fn defs(document: &SchDocument) -> &BTreeMap<String, SymbolDefinition> {
+    &document.pages[0].library.definitions
+}
+
+fn lib_names<'a>(document: &'a SchDocument, paths: &[&str]) -> Vec<Option<&'a str>> {
+    paths
+        .iter()
+        .map(|path| managed(document, path).lib_name.as_deref())
+        .collect()
+}
+
+fn set_page_alias(document: &mut SchDocument, alias: &SymbolDefinition, paths: &[&str]) {
+    document.pages[0]
+        .library
+        .definitions
+        .insert(alias.lib_id.clone(), alias.clone());
+    for path in paths {
+        managed_mut(document, path).lib_name = Some(alias.lib_id.clone());
     }
 }
 
@@ -600,15 +565,15 @@ fn managed_mut<'a>(document: &'a mut SchDocument, path: &str) -> &'a mut Symbol 
         .unwrap()
 }
 
-fn with_name(definition: &SymbolDefinition, name: &str) -> SymbolDefinition {
-    let stem = definition.lib_id.rsplit(':').next().unwrap();
-    let source = format_tree(&definition.sexpr, FormatMode::Normal)
-        .replace(
-            &format!("\"{}\"", definition.lib_id),
-            &format!("\"{name}\""),
-        )
-        .replace(&format!("\"{stem}_"), &format!("\"{name}_"));
-    SymbolDefinition::from_kicad_symbol_sexpr(&source).unwrap()
+fn replace_first_pin_name(def: &SymbolDefinition, symbol: &Symbol, new_name: &str) -> String {
+    let raw = format_tree(&def.sexpr, FormatMode::Normal);
+    let old_name = def.placed_pins(symbol).unwrap()[0].name.clone();
+    let replacement = raw.replace(
+        &format!("(name \"{old_name}\""),
+        &format!("(name \"{new_name}\""),
+    );
+    assert_ne!(raw, replacement);
+    replacement
 }
 
 fn with_circle(definition: &SymbolDefinition, radius: f64) -> SymbolDefinition {
@@ -630,7 +595,26 @@ fn with_circle(definition: &SymbolDefinition, radius: f64) -> SymbolDefinition {
     updated
 }
 
-fn set_resistor_symbols(netlist: &mut pcb_sch::Schematic, raw: &str) {
+fn set_symbol_raw(netlist: &mut Schematic, refdes: &str, raw: &str) {
+    netlist
+        .instances
+        .values_mut()
+        .find(|i| i.reference_designator.as_deref() == Some(refdes))
+        .unwrap()
+        .attributes
+        .insert("__symbol_value".into(), AttributeValue::String(raw.into()));
+}
+
+fn set_symbol_def(netlist: &mut Schematic, refdes: &str, def: &SymbolDefinition) {
+    set_symbol_raw(
+        netlist,
+        refdes,
+        &format_tree(&def.sexpr, FormatMode::Normal),
+    );
+}
+
+fn set_all_resistors(netlist: &mut Schematic, def: &SymbolDefinition) {
+    let raw = format_tree(&def.sexpr, FormatMode::Normal);
     for instance in netlist.instances.values_mut() {
         if instance
             .reference_designator
@@ -639,32 +623,45 @@ fn set_resistor_symbols(netlist: &mut pcb_sch::Schematic, raw: &str) {
         {
             instance
                 .attributes
-                .insert("__symbol_value".into(), AttributeValue::String(raw.into()));
+                .insert("__symbol_value".into(), AttributeValue::String(raw.clone()));
         }
     }
 }
 
 fn resistor_def_ids<'a>(document: &'a SchDocument, base_id: &str) -> Vec<&'a String> {
-    document.pages[0]
-        .library
-        .definitions
+    defs(document)
         .keys()
         .filter(|id| id.starts_with(base_id))
         .collect()
 }
 
-fn renumber_fixture_with_default_pin_names() -> (pcb_sch::Schematic, String, SchDocument) {
-    let mut netlist = common::compile_fixture("analysis", "renumber_after.zen");
-    let baseline = plan_reconciliation(None, &netlist, "Normalized.kicad_sch")
-        .unwrap()
-        .apply(None)
-        .unwrap();
-    let base_id = managed(&baseline, "A.R").lib_id.clone();
-    let mut sexpr = (*baseline.pages[0].library.definitions[&base_id].sexpr).clone();
-    let items = sexpr.as_list_mut().unwrap();
-    let mut updated_pin_names = false;
-    let mut updated_keywords = false;
-    for child in &mut items[2..] {
+fn run_kicad_cli(args: &[&str], paths: &[&std::path::Path]) {
+    let mut cmd = Command::new("kicad-cli");
+    cmd.args(args);
+    for path in paths {
+        cmd.arg(path);
+    }
+    let output = cmd.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn kicad_upgrade_page(source: &str) -> String {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("Resave.kicad_sch");
+    std::fs::write(&file, source).unwrap();
+    run_kicad_cli(&["sch", "upgrade", "--force"], &[&file]);
+    std::fs::read_to_string(&file).unwrap()
+}
+
+fn renumber_fixture_with_default_pin_names() -> (Schematic, String, SchDocument) {
+    let (mut netlist, _, base_id, base) = renumber_baseline();
+    let mut sexpr = (*base.sexpr).clone();
+    let (mut updated_pin_names, mut updated_keywords) = (false, false);
+    for child in &mut sexpr.as_list_mut().unwrap()[2..] {
         let Some(list) = child.as_list_mut() else {
             continue;
         };
@@ -674,13 +671,13 @@ fn renumber_fixture_with_default_pin_names() -> (pcb_sch::Schematic, String, Sch
                 updated_pin_names = true;
             }
             Some("property") if list.get(1).and_then(Sexpr::as_atom) == Some("ki_keywords") => {
-                for prop_child in &mut list[3..] {
-                    if prop_child
+                for prop in &mut list[3..] {
+                    if prop
                         .as_list()
                         .and_then(|at| at.first().and_then(Sexpr::as_sym))
                         == Some("at")
                     {
-                        *prop_child = pcb_sexpr::parse("(at 0 -19.54 0)").unwrap();
+                        *prop = pcb_sexpr::parse("(at 0 -19.54 0)").unwrap();
                         updated_keywords = true;
                     }
                 }
@@ -689,10 +686,11 @@ fn renumber_fixture_with_default_pin_names() -> (pcb_sch::Schematic, String, Sch
         }
     }
     assert!(updated_pin_names && updated_keywords);
-    set_resistor_symbols(&mut netlist, &format_tree(&sexpr, FormatMode::Normal));
-    let generated = plan_reconciliation(None, &netlist, "Normalized.kicad_sch")
-        .unwrap()
-        .apply(None)
-        .unwrap();
+    let def = SymbolDefinition {
+        lib_id: base_id.clone(),
+        sexpr: Arc::new(sexpr),
+    };
+    set_all_resistors(&mut netlist, &def);
+    let generated = reconcile(None, &netlist);
     (netlist, base_id, generated)
 }

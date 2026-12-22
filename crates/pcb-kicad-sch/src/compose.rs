@@ -171,16 +171,26 @@ pub(crate) fn reconcile_document(
         Vec::new()
     };
 
-    let retained_native_symbols = if complete {
-        native_symbol_locations(&document)?
-    } else {
-        BTreeSet::new()
-    };
-    for slot in &remove_slots {
-        remove_component_slot(&mut document, slot);
+    if complete {
+        retain_expected_and_native_symbols(&mut document, &expected_slots)?;
+        prune_unused_symbol_definitions(&mut document);
     }
-    for location in &remove_locations {
-        remove_symbol_location(&mut document, location);
+    if !remove_slots.is_empty() || !remove_locations.is_empty() {
+        for page in &mut document.pages {
+            let page_id = page.id.clone();
+            page.items.retain(|item| {
+                let SchItem::Symbol(symbol) = item else {
+                    return true;
+                };
+                let matches_slot =
+                    symbol_slot(symbol).is_some_and(|slot| remove_slots.contains(&slot));
+                !matches_slot
+                    && !remove_locations.contains(&SymbolLocation {
+                        page_id: page_id.clone(),
+                        symbol_id: symbol.id.clone(),
+                    })
+            });
+        }
     }
     let placement_page = placement_page_id
         .map(|page_id| {
@@ -192,21 +202,13 @@ pub(crate) fn reconcile_document(
         })
         .transpose()?;
     let net_symbol_specs = net_symbols::specs(netlist)?;
-    // Pre-resolve each projected slot's target library definition and record
-    // existing symbols that will vacate their current cached definition so
-    // updating a shared part across multiple instances updates the base entry
-    // in place instead of minting redundant `_1` aliases.
-    let mut planned_projections = Vec::with_capacity(project_slots.len());
-    let mut vacating = BTreeSet::new();
-    let mut parsed_definitions = BTreeMap::new();
+    let mut projections = Vec::with_capacity(project_slots.len());
     for slot in &project_slots {
         let selected = selected_existing.get(slot);
-        let page_index = if let Some(selected) = selected {
-            selected.page_index
-        } else if let Some(placement_page) = placement_page {
-            placement_page
-        } else {
-            hierarchy.page_for_new_component(slot.component_path())?
+        let page_index = match (selected, placement_page) {
+            (Some(selected), _) => selected.page_index,
+            (None, Some(page)) => page,
+            (None, None) => hierarchy.page_for_new_component(slot.component_path())?,
         };
         let instance = instances.get(slot.component_path()).with_context(|| {
             format!(
@@ -224,58 +226,21 @@ pub(crate) fn reconcile_document(
                     slot.component_path()
                 )
             })?;
-        let cached_definition = resolve_projected_definition(
-            &document.pages[page_index],
-            selected,
-            authoritative,
-            &mut parsed_definitions,
-        )?;
-        if let Some(candidates) = existing_slots.get(slot) {
-            for candidate in candidates {
-                let keeps_current = selected.is_some_and(|selected| {
-                    selected.page_index == candidate.page_index
-                        && selected.symbol.id == candidate.symbol.id
-                }) && document.pages[candidate.page_index]
-                    .library
-                    .definitions
-                    .get(candidate.symbol.library_key())
-                    == Some(&cached_definition);
-                if !keeps_current {
-                    vacating.insert((candidate.page_index, candidate.symbol.id.clone()));
-                }
-            }
-        }
-        planned_projections.push(PlannedProjection {
+        projections.push(Projection {
             slot,
             page_index,
             instance,
             selected,
             authoritative,
-            cached_definition,
         });
     }
-    for projection in &planned_projections {
-        project_component_slot(
-            &mut document,
-            netlist,
-            projection,
-            &net_symbol_specs,
-            &vacating,
-        )?;
-        vacating.remove(&(projection.page_index, projection.slot.symbol_id()));
-        if let Some(candidates) = existing_slots.get(projection.slot) {
-            for candidate in candidates {
-                vacating.remove(&(candidate.page_index, candidate.symbol.id.clone()));
-            }
-        }
-    }
-    if complete {
-        retain_expected_and_native_symbols(
-            &mut document,
-            &expected_slots,
-            &retained_native_symbols,
-        );
-    }
+    project_component_slots(
+        &mut document,
+        netlist,
+        &project_slots,
+        &projections,
+        &net_symbol_specs,
+    )?;
 
     let mut placed = placed_symbols_from_document(&document, &expected_slots)?;
     pack_generated_symbols(
@@ -490,135 +455,163 @@ fn repair_targets(
     })
 }
 
-struct PlannedProjection<'a> {
+struct Projection<'a> {
     slot: &'a SymbolSlotKey,
     page_index: usize,
     instance: &'a Instance,
     selected: Option<&'a ExistingSymbol>,
     authoritative: &'a SymbolDefinition,
-    cached_definition: SymbolDefinition,
 }
 
-fn resolve_projected_definition(
-    page: &SchPage,
-    selected: Option<&ExistingSymbol>,
-    authoritative: &SymbolDefinition,
-    parsed_definitions: &mut BTreeMap<usize, symbol::ParsedSymbolDefinition>,
-) -> Result<SymbolDefinition> {
-    // A native save may give an instance its own presentation without changing
-    // the library identity. Keep that presentation unless the symbol is replaced,
-    // its electrical interface needs repair, or the alias merely duplicates an
-    // existing base definition. Missing base entries are normal.
-    if let Some(previous) = selected.map(|selected| &selected.symbol)
-        && previous.lib_name.is_some()
-        && authoritative.lib_id == previous.lib_id
-        && let Some(cached) = page.library.definitions.get(previous.library_key())
-        && !(page.library.definitions.contains_key(&authoritative.lib_id)
-            && cached == &authoritative.renamed(&cached.lib_id)?)
-    {
-        let cached_key = std::sync::Arc::as_ptr(&cached.sexpr) as usize;
-        if let std::collections::btree_map::Entry::Vacant(entry) =
-            parsed_definitions.entry(cached_key)
-        {
-            entry.insert(symbol::ParsedSymbolDefinition::parse(cached)?);
-        }
-        let auth_key = std::sync::Arc::as_ptr(&authoritative.sexpr) as usize;
-        if let std::collections::btree_map::Entry::Vacant(entry) =
-            parsed_definitions.entry(auth_key)
-        {
-            entry.insert(symbol::ParsedSymbolDefinition::parse(authoritative)?);
-        }
-        if parsed_definitions[&cached_key].same_pin_interface(&parsed_definitions[&auth_key]) {
-            return Ok(cached.clone());
-        }
-    }
-    Ok(authoritative.clone())
+/// Whether two definitions differ at most in their library key.
+fn same_drawing(a: &SymbolDefinition, b: &SymbolDefinition) -> Result<bool> {
+    Ok(a == b || (a.lib_id != b.lib_id && a == &b.renamed(&a.lib_id)?))
 }
 
-fn project_component_slot(
+fn project_component_slots(
     document: &mut SchDocument,
     netlist: &Schematic,
-    projection: &PlannedProjection<'_>,
+    project_slots: &BTreeSet<SymbolSlotKey>,
+    projections: &[Projection<'_>],
     net_symbol_specs: &BTreeMap<String, net_symbols::NetSymbolSpec>,
-    vacating: &BTreeSet<(usize, String)>,
 ) -> Result<()> {
-    let PlannedProjection {
-        slot,
-        page_index,
-        instance,
-        selected,
-        authoritative,
-        cached_definition,
-    } = projection;
-    let page_index = *page_index;
-    let symbol_id = slot.symbol_id();
-    if document.pages.iter().any(|page| {
-        page.items.iter().any(|item| {
-            item.id() == Some(symbol_id.as_str())
-                && !matches!(item, SchItem::Symbol(symbol) if symbol.field_value("Path") == Some(slot.component_path()) && symbol.unit == slot.unit())
-        })
-    }) {
-        bail!(
-            "managed symbol UUID '{}' is already used by another schematic item",
-            symbol_id
-        );
+    let is_projected =
+        |symbol: &Symbol| symbol_slot(symbol).is_some_and(|slot| project_slots.contains(&slot));
+
+    // An instance keeps its cached definition while that still is the
+    // authoritative drawing. A native save may also give it a drawing of its own
+    // under an alias, which it keeps while the pin interfaces match.
+    let mut used_keys = vec![BTreeSet::new(); document.pages.len()];
+    let mut current = BTreeSet::new();
+    let mut own_drawings = BTreeSet::new();
+    for projection in projections {
+        let authoritative = projection.authoritative;
+        let Some(previous) = projection
+            .selected
+            .map(|selected| &selected.symbol)
+            .filter(|symbol| symbol.lib_id == authoritative.lib_id)
+        else {
+            continue;
+        };
+        let key = previous.library_key();
+        let library = &document.pages[projection.page_index].library;
+        let Some(cached) = library.definitions.get(key) else {
+            continue;
+        };
+        if same_drawing(cached, authoritative)? {
+            current.insert(projection.slot);
+        } else if previous.lib_name.is_some()
+            && symbol::ParsedSymbolDefinition::parse(cached)?
+                .same_pin_interface(&symbol::ParsedSymbolDefinition::parse(authoritative)?)
+        {
+            own_drawings.insert(projection.slot);
+        } else {
+            continue;
+        }
+        used_keys[projection.page_index].insert(key.to_owned());
     }
 
-    let previous = selected.map(|selected| &selected.symbol);
-    let at = previous.map(|symbol| symbol.at).unwrap_or_default();
-    let rotation = match previous {
-        Some(symbol) => symbol.rotation,
-        None => initial_component_rotation(netlist, slot, authoritative, net_symbol_specs)?,
-    };
-    let mirror = previous.and_then(|symbol| symbol.mirror);
-    // Derive fields and library identity from the authoritative definition, never a cache key.
-    let mut symbol = build_component_symbol(
-        netlist,
-        instance,
-        slot,
-        authoritative,
-        at,
-        rotation,
-        mirror,
-        previous,
-    )?;
-
-    cache_symbol_definition(
-        &mut document.pages[page_index],
-        page_index,
-        &mut symbol,
-        cached_definition,
-        vacating,
-    )?;
-    if let Some(selected) = selected {
-        let selected_page_id = document.pages[selected.page_index].id.clone();
-        let mut replacement = Some(symbol);
-        for page in &mut document.pages {
-            page.items.retain_mut(|item| {
-                let matches_slot = matches!(
-                    item,
-                    SchItem::Symbol(symbol)
-                        if symbol.field_value("Path") == Some(slot.component_path())
-                            && symbol.unit == slot.unit()
-                );
-                if !matches_slot {
-                    return true;
-                }
-                if replacement.is_some()
-                    && page.id == selected_page_id
-                    && item.id() == Some(selected.symbol.id.as_str())
-                {
-                    *item = SchItem::Symbol(replacement.take().expect("checked replacement"));
-                    true
+    // Free the keys that only projected symbols used, so a shared definition
+    // updates in place.
+    let projected_ids = project_slots
+        .iter()
+        .map(|slot| (slot.symbol_id(), slot))
+        .collect::<BTreeMap<_, _>>();
+    for (page, used) in document.pages.iter_mut().zip(&mut used_keys) {
+        let mut vacated = BTreeSet::new();
+        for item in &page.items {
+            if let Some(id) = item.id()
+                && let Some(&slot) = projected_ids.get(id)
+                && !matches!(item, SchItem::Symbol(symbol) if symbol_slot(symbol).as_ref() == Some(slot))
+            {
+                bail!("managed symbol UUID '{id}' is already used by another schematic item");
+            }
+            if let SchItem::Symbol(symbol) = item {
+                let keys = if is_projected(symbol) {
+                    &mut vacated
                 } else {
-                    false
-                }
-            });
+                    &mut *used
+                };
+                keys.insert(symbol.library_key().to_owned());
+            }
         }
-        if replacement.is_some() {
-            bail!("selected managed symbol '{}' is absent", selected.symbol.id);
+        page.library
+            .definitions
+            .retain(|key, _| used.contains(key) || !vacated.contains(key));
+    }
+
+    let mut replacements = BTreeMap::new();
+    let mut additions = Vec::new();
+    for projection in projections {
+        let previous = projection.selected.map(|selected| &selected.symbol);
+        let rotation = match previous {
+            Some(symbol) => symbol.rotation,
+            None => initial_component_rotation(
+                netlist,
+                projection.slot,
+                projection.authoritative,
+                net_symbol_specs,
+            )?,
+        };
+        // Derive fields and library identity from the authoritative definition, never a cache key.
+        let mut symbol = build_component_symbol(
+            netlist,
+            projection.instance,
+            projection.slot,
+            projection.authoritative,
+            previous.map(|symbol| symbol.at).unwrap_or_default(),
+            rotation,
+            previous.and_then(|symbol| symbol.mirror),
+            previous,
+        )?;
+        let page = &mut document.pages[projection.page_index];
+        if current.contains(projection.slot) || own_drawings.contains(projection.slot) {
+            symbol.lib_name = previous.and_then(|symbol| symbol.lib_name.clone());
+        } else {
+            cache_symbol_definition(page, &mut symbol, projection.authoritative)?;
         }
-    } else {
+        match previous {
+            Some(previous) => {
+                replacements.insert((projection.page_index, previous.id.clone()), symbol);
+            }
+            None => additions.push((projection.page_index, symbol)),
+        }
+    }
+
+    // An alias of the authoritative drawing is redundant once the base holds it.
+    for projection in projections {
+        if let Some(selected) = projection.selected
+            && current.contains(projection.slot)
+            && let library = &document.pages[projection.page_index].library
+            && library.definitions.get(&projection.authoritative.lib_id)
+                == Some(projection.authoritative)
+            && let Some(symbol) =
+                replacements.get_mut(&(projection.page_index, selected.symbol.id.clone()))
+        {
+            symbol.lib_name = None;
+        }
+    }
+
+    for (page_index, page) in document.pages.iter_mut().enumerate() {
+        page.items.retain_mut(|item| {
+            let SchItem::Symbol(symbol) = item else {
+                return true;
+            };
+            if !is_projected(symbol) {
+                return true;
+            }
+            let replacement = replacements.remove(&(page_index, symbol.id.clone()));
+            let selected = replacement.is_some();
+            if let Some(replacement) = replacement {
+                *symbol = replacement;
+            }
+            selected
+        });
+    }
+    if let Some((_, id)) = replacements.into_keys().next() {
+        bail!("selected managed symbol '{id}' is absent");
+    }
+    for (page_index, symbol) in additions {
         document.pages[page_index]
             .items
             .push(SchItem::Symbol(symbol));
@@ -764,31 +757,6 @@ fn opposite_spin(spin: LabelSpin) -> LabelSpin {
     }
 }
 
-fn remove_component_slot(document: &mut SchDocument, slot: &SymbolSlotKey) {
-    for page in &mut document.pages {
-        page.items.retain(|item| {
-            !matches!(
-                item,
-                SchItem::Symbol(symbol)
-                    if symbol.field_value("Path") == Some(slot.component_path())
-                        && symbol.unit == slot.unit()
-            )
-        });
-    }
-}
-
-fn remove_symbol_location(document: &mut SchDocument, location: &SymbolLocation) {
-    if let Some(page) = document
-        .pages
-        .iter_mut()
-        .find(|page| page.id == location.page_id)
-    {
-        page.items.retain(
-            |item| !matches!(item, SchItem::Symbol(symbol) if symbol.id == location.symbol_id),
-        );
-    }
-}
-
 fn placed_symbols_from_document(
     document: &SchDocument,
     expected_slots: &BTreeSet<SymbolSlotKey>,
@@ -830,54 +798,34 @@ fn placed_symbols_from_document(
 /// are semantic net-name drivers, so they remain available for connectivity
 /// analysis and minimally destructive repair. Off-board symbols are
 /// native documentation, not a missing component.
-fn native_symbol_locations(document: &SchDocument) -> Result<BTreeSet<SymbolLocation>> {
-    let mut locations = BTreeSet::new();
-    for page in &document.pages {
-        for item in &page.items {
-            let SchItem::Symbol(symbol) = item else {
-                continue;
-            };
-            let Some(definition) = page.library.definitions.get(symbol.library_key()) else {
-                continue;
-            };
-            let definition = symbol::ParsedSymbolDefinition::parse(definition)?;
-            if definition.power_scope().is_some() || definition.is_native_off_board(symbol) {
-                locations.insert(SymbolLocation {
-                    page_id: page.id.clone(),
-                    symbol_id: symbol.id.clone(),
-                });
-            }
-        }
-    }
-    Ok(locations)
+fn is_native_symbol(library: &crate::SymbolLibrary, symbol: &Symbol) -> Result<bool> {
+    let Some(definition) = library.definitions.get(symbol.library_key()) else {
+        return Ok(false);
+    };
+    let definition = symbol::ParsedSymbolDefinition::parse(definition)?;
+    Ok(definition.power_scope().is_some() || definition.is_native_off_board(symbol))
 }
 
 fn retain_expected_and_native_symbols(
     document: &mut SchDocument,
     expected_slots: &BTreeSet<SymbolSlotKey>,
-    retained_native_symbols: &BTreeSet<SymbolLocation>,
-) {
+) -> Result<()> {
     for page in &mut document.pages {
-        let page_id = page.id.clone();
-        page.items.retain(|item| {
-            let SchItem::Symbol(symbol) = item else {
-                return true;
-            };
-            if retained_native_symbols.contains(&SymbolLocation {
-                page_id: page_id.clone(),
-                symbol_id: symbol.id.clone(),
-            }) {
-                return true;
+        for item in std::mem::take(&mut page.items) {
+            if let SchItem::Symbol(symbol) = &item
+                && !symbol_slot(symbol).is_some_and(|slot| expected_slots.contains(&slot))
+                && !is_native_symbol(&page.library, symbol)?
+            {
+                continue;
             }
-            let Some(slot) = symbol
-                .field_value("Path")
-                .and_then(|path| SymbolSlotKey::new(path, symbol.unit))
-            else {
-                return false;
-            };
-            expected_slots.contains(&slot) && symbol.id == slot.symbol_id()
-        });
+            page.items.push(item);
+        }
     }
+    Ok(())
+}
+
+fn symbol_slot(symbol: &Symbol) -> Option<SymbolSlotKey> {
+    SymbolSlotKey::new(symbol.field_value("Path")?, symbol.unit)
 }
 
 #[derive(Clone)]
@@ -893,10 +841,7 @@ fn existing_slot_locations(document: &SchDocument) -> BTreeMap<SymbolSlotKey, Ve
             SchItem::Symbol(symbol) => Some(symbol),
             _ => None,
         }) {
-            let Some(path) = symbol.field_value("Path") else {
-                continue;
-            };
-            let Some(slot) = SymbolSlotKey::new(path, symbol.unit) else {
+            let Some(slot) = symbol_slot(symbol) else {
                 continue;
             };
             locations.entry(slot).or_default().push(ExistingSymbol {
@@ -4010,43 +3955,32 @@ fn insert_net_symbol(
         );
     }
     let page = &mut document.pages[page_index];
-    cache_symbol_definition(page, page_index, &mut symbol, definition, &BTreeSet::new())?;
+    cache_symbol_definition(page, &mut symbol, definition)?;
     page.items.push(SchItem::Symbol(symbol));
     Ok(())
 }
 
-/// Install a definition without changing another instance's cached geometry.
+/// Point a symbol at a definition, cached under the first of `<id>`, `<id>_1`,
+/// `<id>_2`, ... that is free or already holds it.
 fn cache_symbol_definition(
     page: &mut SchPage,
-    page_index: usize,
     symbol: &mut Symbol,
     definition: &SymbolDefinition,
-    vacating: &BTreeSet<(usize, String)>,
 ) -> Result<()> {
     let mut cached = definition.clone();
     for suffix in 1.. {
         match page.library.definitions.get(&cached.lib_id) {
-            Some(existing)
-                if existing != &cached
-                    && page.items.iter().any(|item| {
-                        matches!(item, SchItem::Symbol(other)
-                            if other.id != symbol.id
-                                && other.library_key() == cached.lib_id
-                                && !vacating.contains(&(page_index, other.id.clone())))
-                    }) =>
-            {
-                cached = definition.renamed(&format!("{}_{}", definition.lib_id, suffix))?;
+            Some(existing) if existing != &cached => {
+                cached = definition.renamed(&format!("{}_{suffix}", definition.lib_id))?;
             }
-            _ => {
-                symbol.lib_name = (cached.lib_id != symbol.lib_id).then(|| cached.lib_id.clone());
-                page.library
-                    .definitions
-                    .insert(cached.lib_id.clone(), cached);
-                return Ok(());
-            }
+            _ => break,
         }
     }
-    unreachable!()
+    symbol.lib_name = (cached.lib_id != symbol.lib_id).then(|| cached.lib_id.clone());
+    page.library
+        .definitions
+        .insert(cached.lib_id.clone(), cached);
+    Ok(())
 }
 
 fn prune_unused_symbol_definitions(document: &mut SchDocument) {
