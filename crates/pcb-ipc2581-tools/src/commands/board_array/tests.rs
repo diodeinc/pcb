@@ -2596,7 +2596,9 @@ fn polygon_bounds(polygon: &Polygon) -> BBox {
 /// Rail artwork is drawn on whatever the frame has left: on every sheet, in
 /// both packing orientations, with and without order labels, none of it
 /// reaches the array edge, a routed slot, a hole or a fiducial's mask
-/// opening. Only the serial blanks need copper beyond the outer 5 mm.
+/// opening, and no legend ink comes near a global fiducial, where a machine
+/// could take it for the mark. Only the serial blanks need copper beyond the
+/// outer 5 mm.
 #[test]
 fn rail_art_keeps_to_the_frame_and_clear_of_tooling() {
     use AutoSheetSize::{A4, A5, A6, A7};
@@ -2631,6 +2633,7 @@ fn rail_art_keeps_to_the_frame_and_clear_of_tooling() {
         // Hole edges, and the mask openings of each side's fiducials.
         let mut holes = Vec::new();
         let mut openings = Vec::new();
+        let mut global_fiducials = Vec::new();
         for (scope, layer_feature) in tooling {
             let origins = match scope {
                 GeneratedFeatureScope::Array => vec![Point::new(0.0, 0.0)],
@@ -2649,19 +2652,24 @@ fn rail_art_keeps_to_the_frame_and_clear_of_tooling() {
                     SetFeature::Fiducial(fiducial)
                         if layer_feature.layer_name.ends_with("Mask") =>
                     {
-                        openings.push((
+                        let opening = (
                             layer_feature.layer_name.starts_with('F'),
                             Point::new(
                                 fiducial.location.x + origin.x,
                                 fiducial.location.y + origin.y,
                             ),
-                        ))
+                        );
+                        openings.push(opening);
+                        if *scope == GeneratedFeatureScope::Array {
+                            global_fiducials.push(opening);
+                        }
                     }
                     _ => {}
                 }
             }
         }
         assert!(!holes.is_empty() && openings.len() >= 8, "{case}");
+        assert_eq!(global_fiducials.len(), 8, "{case}");
         let slots = spec
             .separation
             .cutouts()
@@ -2782,6 +2790,15 @@ fn rail_art_keeps_to_the_frame_and_clear_of_tooling() {
                     .all(|&(_, center)| distance(bounds, center) >= 1.0 + 0.15),
                 "{what} is on a fiducial's mask opening"
             );
+            if layer.ends_with("Silk") {
+                assert!(
+                    global_fiducials
+                        .iter()
+                        .filter(|(top_side, _)| *top_side == top)
+                        .all(|&(_, center)| distance(bounds, center) >= 2.1 - 1e-6),
+                    "{what} is beside a global fiducial"
+                );
+            }
             if !layer.ends_with("Silk") && !serial_areas.contains(&bounds) {
                 assert!(
                     !bounds.expand(-1e-6).intersects(inside_band),
