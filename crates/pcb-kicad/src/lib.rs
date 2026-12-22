@@ -550,6 +550,18 @@ pub fn run_erc_report(
     erc::ErcReport::from_file(temp_path).context("Failed to parse ERC report")
 }
 
+/// A temporary directory that only this user can read or write, whatever
+/// the umask: for code that is about to be run.
+pub fn private_temp_dir() -> std::io::Result<TempDir> {
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    builder.tempdir()
+}
+
 /// Builder pattern for Python script execution in the KiCad Python environment
 #[derive(Debug, Default)]
 pub struct PythonScriptBuilder {
@@ -618,16 +630,16 @@ impl PythonScriptBuilder {
 
     /// Execute the script in the KiCad Python environment
     pub fn run(self) -> Result<()> {
-        // Create a temporary file for the script
-        let mut temp_file =
-            NamedTempFile::new().context("Failed to create temporary file for Python script")?;
-
-        temp_file
-            .write_all(self.script.as_bytes())
+        // In a directory of its own: Python looks for what a script imports
+        // beside the script first, and the temporary directory is every
+        // user's to write.
+        let script_dir =
+            private_temp_dir().context("Failed to create temporary directory for Python script")?;
+        let script_path = script_dir.path().join("script.py");
+        std::fs::write(&script_path, &self.script)
             .context("Failed to write Python script to temporary file")?;
 
-        let temp_file_path = temp_file
-            .path()
+        let temp_file_path = script_path
             .to_str()
             .ok_or_else(|| anyhow!("Failed to convert temporary file path to string"))?;
 
@@ -668,6 +680,18 @@ mod tests {
     use super::{read_board_kicad_major_version, version_major};
     use std::fs;
     use tempfile::tempdir;
+
+    #[cfg(unix)]
+    #[test]
+    fn private_temp_dir_is_this_users_alone() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = super::private_temp_dir().expect("tempdir");
+        let mode = fs::metadata(dir.path())
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
 
     #[test]
     fn version_major_extracts_first_number() {

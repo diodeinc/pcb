@@ -231,7 +231,7 @@ steps:
       uv sync --locked --no-default-groups --group test
       ty check
 
-      uv run --no-sync pytest bin/tests --junitxml=target/pytest/junit.xml
+      uv run --no-sync pytest bin/tests crates/pcb-interposer/scripts/tests --junitxml=target/pytest/junit.xml
     artifact_paths: target/pytest/junit.xml
 
   - label: ":python: Python checks"

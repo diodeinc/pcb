@@ -67,6 +67,8 @@
               ./crates/pcbc/src/templates
               ./crates/pcb-component-gen/templates
               ./crates/ipc2581/IPC-2581C.xsd
+              # Python the compiler embeds and runs in KiCad.
+              (lib.fileset.fileFilter (file: file.hasExt "py") ./crates)
               ./crates/pcb-interposer/beds
               ./crates/pcb-interposer/footprints
               ./crates/odbpp/src/to_artwork/standard_font
@@ -174,7 +176,7 @@
             }
           );
         in
-        {
+        rec {
           ci = pkgs.mkShell (
             {
               packages = [
@@ -203,6 +205,21 @@
               );
             }
           );
+
+          # Everything `pcb ipc2581 interposer --route` runs, pinned: the ci
+          # shell's KiCad, the Java FreeRouting needs, the FreeRouting
+          # release `crates/pcbc/src/freerouting` expects (so routing
+          # downloads nothing), and OpenSCAD to render the upper shroud.
+          interposer = ci.overrideAttrs (old: {
+            nativeBuildInputs = old.nativeBuildInputs ++ [
+              pkgs.jdk25_headless
+              pkgs.openscad
+            ];
+            FREEROUTING_JAR = pkgs.fetchurl {
+              url = "https://github.com/freerouting/freerouting/releases/download/v2.3.0/freerouting-2.3.0.jar";
+              sha256 = "3cf18d608437740bc497db6b8ef5888e2e60a08de0def20691d1bad0c0e0ee24";
+            };
+          });
 
           release = pkgs.mkShell {
             packages = [
