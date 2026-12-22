@@ -35,6 +35,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ### Fixed
 
+- `pcb apply schematic` marks a generated sheet pin no-connect when its net stays inside the sheet, instead of adding a local label that fails KiCad ERC, and replaces the marker with a label once the net leaves the sheet.
 - `pcb ipc interposer` puts USB pairs in the USB net class.
 - `pcb ipc interposer --route` keeps traces off GND pad escapes, fiducials, alignment keep-outs and the board edge, sets GND vias on the land rim, and repairs GND islands, retrying up to 3 times.
 

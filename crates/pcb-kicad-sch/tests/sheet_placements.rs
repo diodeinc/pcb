@@ -1,14 +1,12 @@
 use crate::common;
 
-use std::collections::BTreeSet;
-
 use common::kicad_builder::KicadBuilder;
 use pcb_kicad_sch::{
     Label, LabelKind, LabelShape, NoConnect, Point, SchDocument, SchItem, SchPage, Sheet,
-    analysis::{SchematicIssue, SchematicIssueKey, inspect_schematic},
-    parse_kicad_sch_page, patch_page_source, plan_connectivity_repair,
+    analysis::{SchematicIssue, inspect_schematic},
+    parse_kicad_sch_page, patch_page_source,
     reconcile::{plan_reconciliation, plan_repairs},
-    restore_sheet_placements, sync_sheet_placements, verify_connectivity_repair,
+    restore_sheet_placements, sync_sheet_placements,
 };
 use serde_json::json;
 
@@ -819,62 +817,26 @@ fn equivalent_global_wiring_preserves_intentional_sheet_pin_no_connect() {
 }
 
 #[test]
-fn scoped_missing_port_repair_preserves_unselected_component_pin_no_connect() {
-    let netlist = common::compile_fixture("hierarchy", "internal_net_child.zen");
-    let mut doc = reconcile(None, &netlist);
-    let root = &mut doc.pages[0];
-    let pin_at = root
-        .items
-        .iter()
-        .find_map(|item| match item {
-            SchItem::Label(l)
-                if matches!(l.kind, LabelKind::Hierarchical { .. }) && l.text == "INTERNAL" =>
-            {
-                Some(l.at)
-            }
-            _ => None,
-        })
-        .unwrap();
-    root.items.retain(|item| {
-        !matches!(
-            item,
-            SchItem::Label(l)
-                if matches!(l.kind, LabelKind::Hierarchical { .. }) && l.text == "INTERNAL"
-        )
-    });
-    let marker_id = "unselected-component-pin-nc".to_string();
-    root.items.push(SchItem::NoConnect(NoConnect {
-        id: marker_id.clone(),
-        at: pin_at,
-        unsupported: Vec::new(),
-    }));
+fn scoped_repair_reconnects_a_net_whose_sheet_pin_is_marked_no_connect() {
+    let internal = common::compile_fixture("hierarchy", "root_with_internal_net.zen");
+    let connected = common::compile_fixture("hierarchy", "root_with_internal_net_connected.zen");
+    let doc = reconcile(None, &internal);
 
-    let inspection = inspect_schematic(&doc, &netlist).unwrap();
-    let missing_port = inspection
+    let inspection = inspect_schematic(&doc, &connected).unwrap();
+    let selected = inspection
         .issues
         .iter()
-        .find(|i| matches!(i.issue, SchematicIssue::MissingPort { .. }))
-        .unwrap()
-        .key
-        .clone();
-    assert!(inspection.issues.iter().any(|i| matches!(
-        &i.key,
-        SchematicIssueKey::UnexpectedNoConnect { id, .. } if id == &marker_id
-    )));
-
-    let selected = BTreeSet::from([missing_port]);
-    let intent =
-        plan_connectivity_repair(&doc, &netlist, &inspection, &selected, &BTreeSet::new()).unwrap();
-    let repaired = plan_repairs(&doc, &netlist, &inspection, selected)
+        .map(|issue| issue.key.clone())
+        .collect();
+    let repaired = plan_repairs(&doc, &connected, &inspection, selected)
         .unwrap()
         .apply(Some(&doc))
         .unwrap();
-    verify_connectivity_repair(&doc, &inspection, &netlist, &intent, &repaired).unwrap();
     assert!(
-        repaired.pages[0]
-            .items
-            .iter()
-            .any(|item| matches!(item, SchItem::NoConnect(nc) if nc.id == marker_id))
+        inspect_schematic(&repaired, &connected)
+            .unwrap()
+            .analysis
+            .is_equivalent()
     );
 }
 
