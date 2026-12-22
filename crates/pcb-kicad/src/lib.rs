@@ -618,16 +618,16 @@ impl PythonScriptBuilder {
 
     /// Execute the script in the KiCad Python environment
     pub fn run(self) -> Result<()> {
-        // Create a temporary file for the script
-        let mut temp_file =
-            NamedTempFile::new().context("Failed to create temporary file for Python script")?;
-
-        temp_file
-            .write_all(self.script.as_bytes())
+        // In a directory of its own: Python looks for what a script imports
+        // beside the script first, and the temporary directory is every
+        // user's to write.
+        let script_dir =
+            TempDir::new().context("Failed to create temporary directory for Python script")?;
+        let script_path = script_dir.path().join("script.py");
+        std::fs::write(&script_path, &self.script)
             .context("Failed to write Python script to temporary file")?;
 
-        let temp_file_path = temp_file
-            .path()
+        let temp_file_path = script_path
             .to_str()
             .ok_or_else(|| anyhow!("Failed to convert temporary file path to string"))?;
 
