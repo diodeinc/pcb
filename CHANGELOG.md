@@ -29,6 +29,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ### Changed
 
+- `pcb gltf export` splits flat board layers into evenly shaped triangles instead of long slivers, so GPUs draw boards faster. Shapes are unchanged and files grow by about 1%.
 - `pcb ipc interposer` names an ENIG finish on two-layer boards too and gives each pogo its exact part number.
 - `pcb ipc interposer` fails when a panel has ICT test points on both faces.
 
