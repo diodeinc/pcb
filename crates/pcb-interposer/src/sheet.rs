@@ -6,7 +6,10 @@
 //! by quarter turns and slides in [`STEP_MM`] steps until no pogo sits on
 //! one of the bed's alignment features or fiducials. The sheet may
 //! overhang the zone on three sides; past the zone's far edge (largest y)
-//! the bench has no room. Among the lays that fit, the
+//! the bench has no room. Among the lays that fit, one that leaves two of
+//! the sheet's tooling holes clear of the bed's screws and dowels for the
+//! DUT's locating pins comes first: a sheet the size of the zone has its
+//! corner holes on the bed's corner screws until it slides. Then the
 //! sheet's long side runs along the zone's, for the least overhang; then
 //! the smallest interposer wins, counting each pogo over one of the bed's
 //! lands as so much more board (a pogo and a land back to back leave
@@ -123,7 +126,7 @@ pub fn lay(panel: &Panel, contacts: &[PanelContact], bed: Bed) -> Result<Lay> {
     let lands: Vec<[f64; 2]> = bed.lands(A7_H, A7_W)?.iter().map(|land| land.xy).collect();
     let um = |d: f64| (d * 1000.0).round() as i64;
 
-    let mut best: Option<((i64, i64, i64), Lay)> = None;
+    let mut best: Option<((i64, i64, i64, i64), Lay)> = None;
     for quarter_turns in 0..4u8 {
         let pts: Vec<[f64; 2]> = contacts
             .iter()
@@ -180,7 +183,14 @@ pub fn lay(panel: &Panel, contacts: &[PanelContact], bed: Bed) -> Result<Lay> {
                 // overhang; then a small interposer with few pogos over
                 // lands, a pogo worth CROWDED_MM2 of board.
                 let across = i64::from((w >= h) != (ex1 - ex0 >= ey1 - ey0));
+                let holes: Vec<([f64; 2], f64)> = panel
+                    .holes
+                    .iter()
+                    .map(|&(p, dia)| (lay.apply(p), dia))
+                    .collect();
+                let unlocated = i64::from(!crate::shroud::pin_sites(&holes, bed));
                 let score = (
+                    unlocated,
                     across,
                     um((area + CROWDED_MM2 * crowded as f64) / 100.0),
                     um(distance(middle, center)),
@@ -242,6 +252,56 @@ pub fn fit(panel: Panel, lay: &Lay, bed: Bed, front_strip: f64) -> Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pattern::Role;
+
+    /// An A7 sheet as the panelizer makes it: portrait, with a tooling
+    /// hole 3 mm in from each corner. Laid flush over Switchyard's zone,
+    /// every hole is on one of the bed's corner screws, 3.2 mm in.
+    #[test]
+    fn a_sheet_slides_until_two_tooling_holes_clear_the_screws() {
+        let bed = Bed::SwitchyardRev1;
+        let holes: Vec<([f64; 2], f64)> = [[3.0, 3.0], [71.0, 3.0], [3.0, 102.0], [71.0, 102.0]]
+            .into_iter()
+            .map(|at| (at, 2.1))
+            .collect();
+        let panel = Panel {
+            width: 74.0,
+            height: 105.0,
+            outline: Vec::new(),
+            holes: holes.clone(),
+            fids_top: Vec::new(),
+            fids_bottom: Vec::new(),
+            mouse_bites: Vec::new(),
+            envelope: None,
+            shrouded: None,
+            face_down: false,
+        };
+        let contact = PanelContact {
+            board: 0,
+            refdes: "TP1".into(),
+            path: String::new(),
+            role: Role::Ls,
+            ict: "ls".into(),
+            xy: [20.0, 40.0],
+        };
+        let laid = |lay: &Lay| -> Vec<([f64; 2], f64)> {
+            holes
+                .iter()
+                .map(|&(at, dia)| (lay.apply(at), dia))
+                .collect()
+        };
+
+        let lay = lay(&panel, &[contact], bed).expect("a lay");
+        assert!(crate::shroud::pin_sites(&laid(&lay), bed), "{lay:?}");
+        // The least slide that does it, in the search's half-millimetre
+        // steps: 5.25 mm from a screw's centre is what a pin needs.
+        assert_eq!(lay.offset, [0.0, -5.5]);
+        let flush = Lay {
+            offset: [0.0, 0.0],
+            ..lay
+        };
+        assert!(!crate::shroud::pin_sites(&laid(&flush), bed));
+    }
 
     #[test]
     fn a_turned_sheet_keeps_its_corner_at_the_offset() {

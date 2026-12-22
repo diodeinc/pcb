@@ -300,6 +300,61 @@ pub fn footprint(panel: &Panel, bed: Bed, nest: Option<[f64; 4]>) -> [f64; 4] {
     grown([x0, y0, x1, y1], bed)
 }
 
+/// Why a Ø`dia` panel hole takes no locating pin, when it takes none.
+fn misfit(dia: f64) -> Option<String> {
+    if dia - HOLE_TOL_MM < PIN_MAX_MM + MIN_SLIP_MM {
+        return Some(format!(
+            "too small for a Ø2 m6 pin (needs ≥ Ø{:.2})",
+            PIN_MAX_MM + MIN_SLIP_MM + HOLE_TOL_MM
+        ));
+    }
+    if dia + HOLE_TOL_MM - PIN_DIA_MM > MAX_PLAY_MM {
+        return Some(format!(
+            "too loose on a Ø2 pin (needs ≤ Ø{:.2})",
+            PIN_DIA_MM + MAX_PLAY_MM - HOLE_TOL_MM
+        ));
+    }
+    None
+}
+
+/// The pin's printed hole, as a radius.
+fn press_radius() -> f64 {
+    (PIN_DIA_MM + PRINT_ALLOWANCE_MM - PIN_PRESS_MM) / 2.0
+}
+
+/// Which of `bed`'s screws or dowels a pin at `at` is too close to, when
+/// it is to one.
+fn blocked_by_bed(at: [f64; 2], bed: Bed) -> Option<String> {
+    let press = press_radius();
+    bed.alignment().into_iter().find_map(|feature| {
+        let gap = distance(at, feature.at);
+        let need = if feature.clamps {
+            counterbore_radius() + PRINT_ALLOWANCE_MM / 2.0 + press + MIN_WEB_MM
+        } else {
+            socket_reach(&feature) + PRINT_ALLOWANCE_MM / 2.0 + press + MIN_WEB_MM
+        }
+        .max(feature.keepout_dia / 2.0 + PIN_DIA_MM / 2.0);
+        (gap < need).then(|| format!("{gap:.2} mm from {} (needs {need:.2})", feature.name))
+    })
+}
+
+/// Whether `holes`, in the bed's frame, hold two a locating pin fits that
+/// clear `bed`'s screws and dowels and sit far enough apart: what a lay
+/// of the panel has to leave ([`crate::sheet::lay`]). [`choose_pins`]
+/// then checks the rest.
+pub(crate) fn pin_sites(holes: &[([f64; 2], f64)], bed: Bed) -> bool {
+    let sites: Vec<[f64; 2]> = holes
+        .iter()
+        .filter(|&&(at, dia)| misfit(dia).is_none() && blocked_by_bed(at, bed).is_none())
+        .map(|&(at, _)| at)
+        .collect();
+    sites.iter().enumerate().any(|(i, &a)| {
+        sites[i + 1..]
+            .iter()
+            .any(|&b| distance(a, b) >= MIN_PIN_SPAN_MM)
+    })
+}
+
 /// Choose the DUT's two locating pins among the panel's tooling holes:
 /// holes a Ø2 m6 pin fits, clear of the shroud's edge, the screw heads,
 /// the dowel sockets and their keep-outs, the pogos, the DUT's parts and
@@ -312,7 +367,6 @@ pub fn choose_pins(
     parts: &[Part],
     lands: &[Land],
 ) -> Locating {
-    let r = PIN_DIA_MM / 2.0;
     let mut rejected = Vec::new();
     let mut fit: Vec<Pin> = Vec::new();
     if holes.is_empty() {
@@ -323,44 +377,18 @@ pub fn choose_pins(
     for &(at, dia) in holes {
         let why =
             |reason: String| format!("Ø{dia:.2} hole at ({:.2}, {:.2}): {reason}", at[0], at[1]);
-        if dia - HOLE_TOL_MM < PIN_MAX_MM + MIN_SLIP_MM {
-            rejected.push(why(format!(
-                "too small for a Ø2 m6 pin (needs ≥ Ø{:.2})",
-                PIN_MAX_MM + MIN_SLIP_MM + HOLE_TOL_MM
-            )));
+        if let Some(reason) = misfit(dia) {
+            rejected.push(why(reason));
             continue;
         }
-        if dia + HOLE_TOL_MM - PIN_DIA_MM > MAX_PLAY_MM {
-            rejected.push(why(format!(
-                "too loose on a Ø2 pin (needs ≤ Ø{:.2})",
-                PIN_DIA_MM + MAX_PLAY_MM - HOLE_TOL_MM
-            )));
-            continue;
-        }
-        let press = (PIN_DIA_MM + PRINT_ALLOWANCE_MM - PIN_PRESS_MM) / 2.0;
+        let press = press_radius();
         let [x0, y0, x1, y1] = shroud;
         let edge = (at[0] - x0).min(x1 - at[0]).min(at[1] - y0).min(y1 - at[1]);
         if edge < press + MIN_WEB_MM {
             rejected.push(why(format!("{edge:.2} mm from the shroud's edge")));
             continue;
         }
-        let mut blocked = None;
-        for feature in bed.alignment() {
-            let gap = distance(at, feature.at);
-            let need = if feature.clamps {
-                counterbore_radius() + PRINT_ALLOWANCE_MM / 2.0 + press + MIN_WEB_MM
-            } else {
-                socket_reach(&feature) + PRINT_ALLOWANCE_MM / 2.0 + press + MIN_WEB_MM
-            }
-            .max(feature.keepout_dia / 2.0 + r);
-            if gap < need {
-                blocked = Some(format!(
-                    "{gap:.2} mm from {} (needs {need:.2})",
-                    feature.name
-                ));
-                break;
-            }
-        }
+        let mut blocked = blocked_by_bed(at, bed);
         if blocked.is_none()
             && let Some(p) = pogos
                 .iter()

@@ -23,6 +23,8 @@ pub enum Code {
     Footprint,
     /// An `ict` role no bed knows.
     Role,
+    /// Test points the export lists as one BOM item, under one role.
+    Merged,
     /// Two probed test points closer than a spring pin's pitch.
     Pitch,
     /// Test points on both faces of the board.
@@ -44,9 +46,10 @@ pub enum Code {
 }
 
 impl Code {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Footprint,
         Self::Role,
+        Self::Merged,
         Self::Pitch,
         Self::Faces,
         Self::BedKeepout,
@@ -61,6 +64,7 @@ impl Code {
         match self {
             Self::Footprint => "ict.footprint",
             Self::Role => "ict.role",
+            Self::Merged => "ict.merged",
             Self::Pitch => "ict.pitch",
             Self::Faces => "ict.faces",
             Self::BedKeepout => "ict.bed_keepout",

@@ -19,6 +19,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 - `pcb ipc interposer --ipc` states the Switchyard stack-dowel hole and slot tolerance.
 - TestPoint `ict="analog"` marks an analog-only contact.
 - `pcb ipc interposer --check` builds nothing and lists what a panel's ICT test points get wrong for the bed and fixture the other options ask for: footprint, role, pogo pitch, face, the bed's dowels and screws, the interposer's fiducials, boards left untested, lands, and the fixture's locating pins. Each finding has a stable code; `--check json` writes them for other tools, and the command fails when there are any. A build prints the same findings as its warnings, once each. `--check-warn <CODE>` reports findings of a code as warnings that do not fail the check; it is not to be used, since the fixture still tests less than the panel or cannot be built.
+- `pcb ipc interposer` reports test points an export lists as one BOM item (`ict.merged`): each then has that item's one role, whatever its own. KiCad's IPC-2581 export does this unless it is run with `--bom-col-int-id Path`.
 - `pcb ipc interposer` warns of ICT-footprint test points under the 3.0 mm pogo pitch, on one board or across two neighbours, and of boards one press leaves untested.
 - `pcb ipc interposer --upper-shroud`, `--lower-relief` and `--fixture-bom` write the Switchyard bench fixture's printed upper shroud, lower-shroud relief map and hardware BOM.
 - `pcb ipc interposer --project <dir>` writes the interposer as a Zener project whose layout is the generated board. Run again after adding parts to its source, it syncs the layout and puts each new part on the board as a first guess; parts placed in KiCad stay where they are, and `--route` routes around them, moving none. New parts keep out from under the fixture's upper shroud; `--allow-under-shroud` routes with a part placed under it by hand, for a shroud cut to clear it.
@@ -35,6 +36,8 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 ### Fixed
 
 - `pcb ipc interposer` puts USB pairs in the USB net class.
+- `pcb ipc interposer --bed switchyard-rev1` slides a panel laid over the bench's zone until two of its tooling holes clear the screws and dowels for the DUT's locating pins. An A7 panel's corner holes sat on the bench's corner screws, and the fixture could not locate it.
+- `pcb ipc interposer --single-board` given a panel file says that the fixture is for one of its boards alone.
 - `pcb ipc interposer --route` keeps traces off GND pad escapes, fiducials, alignment keep-outs and the board edge, sets GND vias on the land rim, and repairs GND islands, retrying up to 3 times.
 
 ## [0.4.119] - 2026-12-18

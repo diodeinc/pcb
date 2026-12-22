@@ -1547,6 +1547,37 @@ fn check_names_each_constraint_a_panel_breaks() {
     );
     assert!(!message.contains("mark test points"), "{message}");
 
+    // An export that lists the five test points as one BOM item, as
+    // KiCad's does unless it groups by path: each takes TP1's role, and
+    // only this finding says so.
+    let mut merged = clean.clone();
+    for n in 2..=5 {
+        let start = merged
+            .find(&format!(r#"    <BomItem OEMDesignNumberRef="TP{n}""#))
+            .unwrap();
+        let end = start + merged[start..].find("</BomItem>\n").unwrap() + "</BomItem>\n".len();
+        merged.replace_range(start..end, "");
+        let own = r#"      <Characteristics category="ELECTRICAL">
+        <Textual textualCharacteristicName="Ict" textualCharacteristicValue="vtarget"/>"#;
+        merged = with(
+            &merged,
+            own,
+            &format!(
+                r#"      <RefDes name="TP{n}" packageRef="TestPoint_ICT" populate="true" layerRef="BOTTOM"/>
+{own}"#
+            ),
+        );
+    }
+    let report = check_bench(&merged, Footprints::IctOnly);
+    assert_eq!(
+        found(&report)[0],
+        ("ict.merged", vec!["TP1", "TP2", "TP3", "TP4", "TP5"], None)
+    );
+    let message = &report.findings[0].message;
+    assert!(message.contains("the role `vtarget`"), "{message}");
+    assert!(message.contains("--bom-col-int-id Path"), "{message}");
+    assert!(!report.passed());
+
     // An interposer number the bed's straps cannot spell: a build stops
     // at it, so the check says so. A good one, or none yet, is no finding.
     let report = check_bench_id(&clean, Footprints::IctOnly, Some(0));
