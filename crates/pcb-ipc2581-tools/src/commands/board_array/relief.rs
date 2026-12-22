@@ -22,22 +22,22 @@ use crate::models::{
     ComponentModelRef, MODEL_ATTRIBUTE_PREFIX, component_model_refs, decode_model,
 };
 
-const CLEARANCE_MM: f64 = 0.5;
+pub(super) const CLEARANCE_MM: f64 = 0.5;
 
 pub(super) fn pockets(
-    bodies: &ContourSet,
+    overhang: &ContourSet,
+    clearance: &ContourSet,
     board: &ContourSet,
     nominal: &ContourSet,
     web_mm: f64,
 ) -> Result<ContourSet> {
-    let overhang = bodies.difference(board)?;
     if overhang.is_empty() {
-        return Ok(overhang);
+        return Ok(overhang.clone());
     }
     // Only inside a notch can the slot oppose a pocket. Closing against
     // the straight edge at its mouth would round away tab landings.
     let radius = web_mm / 2.0;
-    let in_notch = overhang
+    let in_notch = clearance
         .intersection(&convex_hull(board)?)?
         .difference(nominal)?;
     let expanded = overhang.disk_dilate(CLEARANCE_MM + radius)?;
@@ -56,7 +56,7 @@ pub(super) fn pockets(
     // the erosion radius, without closing unrelated outline slots.
     let nearby = nominal
         .disk_dilate(radius)?
-        .intersection(&in_notch.disk_dilate(CLEARANCE_MM + web_mm + radius)?)?;
+        .intersection(&in_notch.disk_dilate(web_mm + radius)?)?;
     Ok(expanded.union(&nearby)?.disk_erode(radius)?)
 }
 

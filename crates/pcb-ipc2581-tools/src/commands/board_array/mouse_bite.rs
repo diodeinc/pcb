@@ -64,7 +64,9 @@ pub(super) fn generate(
     let mut kept: Vec<usize> = (0..candidates.len()).collect();
     let mut dropped = Vec::new();
     let mut selection = placement.selection.clone();
-    let (tabs, inside) = loop {
+    let strict = resolution.strict();
+    let slot = placement.slot.difference(cell.board)?;
+    let (tabs, inside, voids) = loop {
         // No straight-edge tab could be built: hold the board at its corners.
         if selection.chosen.is_empty()
             && let Some(corners) = corners.take()
@@ -90,11 +92,21 @@ pub(super) fn generate(
                 cache[c]
                     .get_or_init(|| cell.tab(candidates[c].site, preset, resolution))
                     .as_ref()
-                    .map_err(|error| (c, error))
+                    .map_err(|error| (c, format!("{error:#}")))
             })
             .collect::<Result<Vec<_>, _>>();
         let (c, error) = match built {
-            Ok(tabs) => break (tabs, candidates[kept[selection.chosen[0]]].site),
+            Ok(tabs) => {
+                let necks = ContourSet::union_all(strict, tabs.iter().map(|tab| tab.neck.clone()))?;
+                let voids = routable_components(&routed_void(&slot, &necks)?);
+                let Some(i) = blocked_clearance(&placement.clearance, &voids, &tabs)? else {
+                    break (tabs, candidates[kept[selection.chosen[0]]].site, voids);
+                };
+                (
+                    kept[selection.chosen[i]],
+                    "tab shoulder enters component clearance".to_owned(),
+                )
+            }
             Err(rejected) => rejected,
         };
         let site = candidates[c].site;
@@ -118,13 +130,6 @@ pub(super) fn generate(
             dropped_note(&dropped)
         )
     });
-    // The router clears the slot except where necks bridge it.
-    let strict = resolution.strict();
-    let necks = ContourSet::union_all(strict, tabs.iter().map(|tab| tab.neck.clone()))?;
-    let voids = routable_components(&routed_void(
-        &placement.slot.difference(cell.board)?,
-        &necks,
-    )?);
     let perforations =
         ContourSet::union_all(strict, tabs.iter().map(|tab| tab.perforations.clone()))?;
 
@@ -174,6 +179,34 @@ pub(super) fn generate(
         per_board: tabs.len(),
         warning,
     })
+}
+
+/// Check the actual cutouts once per cell, including all cutter fillets.
+/// Only a neck within the cutter diameter can affect `routed_void` here.
+fn blocked_clearance(
+    clearance: &ContourSet,
+    voids: &[ContourSet],
+    tabs: &[&TabGeometry],
+) -> Result<Option<usize>> {
+    if clearance.is_empty() {
+        return Ok(None);
+    }
+    let mut remaining = clearance.clone();
+    for cut in voids {
+        remaining = remaining.difference(cut)?;
+    }
+    // Coincident pocket and model offsets can differ by their polygonization error.
+    let conflict = remaining.disk_erode(remaining.uncertainty_mm)?;
+    if conflict.is_empty() {
+        return Ok(None);
+    }
+    let nearby = conflict.disk_dilate(2.0 * SparkFunShallow::CUTTER_RADIUS_MM)?;
+    for (i, tab) in tabs.iter().enumerate() {
+        if !nearby.intersection(&tab.neck)?.is_empty() {
+            return Ok(Some(i));
+        }
+    }
+    bail!("routed slot leaves frame material inside component clearance")
 }
 
 /// What keeps tabs off the outline: how much of it each obstacle covers.

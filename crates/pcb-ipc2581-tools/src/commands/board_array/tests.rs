@@ -2233,6 +2233,48 @@ fn courtyard_without_a_model_only_reserves_space() {
 }
 
 #[test]
+fn relieved_rail_analysis_uses_the_remaining_shared_width() {
+    let analyze = |end| {
+        placement::analyze(
+            &board_with_bodies(&[(11.0, 3.0, end, 7.0)]),
+            &placement::PRESET,
+            Resolution::default(),
+        )
+    };
+    let report = analyze(16.0).unwrap();
+    let width = report["placement"]["model"]["rail_width_mm"]
+        .as_f64()
+        .unwrap();
+    assert!((width - 5.1).abs() < 0.01, "{width}");
+    assert!(
+        analyze(17.0)
+            .unwrap_err()
+            .to_string()
+            .contains("margin right")
+    );
+}
+
+#[test]
+fn relieved_tab_shoulder_keeps_the_component_clear() {
+    let res = Resolution::default();
+    let preset = &placement::PRESET;
+    let ipc = Ipc2581::parse(&board_with_bodies(&[(11.0, 5.51, 14.0, 8.0)])).unwrap();
+    let mut placed = placement::place(&ipc, preset, None, res).unwrap();
+    // Force a first choice that clears the nominal footprint by 0.01 mm.
+    placed.sites.candidates[0].site.point = Point::new(13.0, 4.0);
+    placed.sites.candidates[0].site.outward_normal = Point::new(1.0, 0.0);
+    placed.selection.chosen = vec![0];
+    let cell = placed.board.bbox().expand(5.0);
+    let stock = ContourSet::rectangle(cell.expand(5.0), res);
+    let tabs = mouse_bite::generate(&placed, cell, &stock, &[Point::ZERO], preset, res).unwrap();
+    assert!(
+        tabs.cutouts
+            .iter()
+            .any(|cut| cut.contains_point(Point::new(13.04, 5.12)))
+    );
+}
+
+#[test]
 fn mouse_bite_relief_clears_only_the_frame_under_overhangs() {
     use pcb_ir::dialects::ipc::{ProfileSet, profile_occurrences_for};
 
@@ -2289,8 +2331,14 @@ fn adjacent_pockets_clear_thin_frame_fingers_but_keep_wide_ones() {
         // Each facing wall takes another cutter radius from the gap.
         let xml = board_with_bodies(&[(11.0, 1.0, 35.0, 3.0), (11.0, 3.0 + gap, 35.0, 9.0)]);
         let ipc = Ipc2581::parse(&xml).unwrap();
-        let layout =
-            placement::place(&ipc, &placement::PRESET, None, Resolution::default()).unwrap();
+        let layout_options = options(1, 1, BoardMarginMm::all(25.0), BoardMarginMm::all(5.0));
+        let layout = placement::place(
+            &ipc,
+            &placement::PRESET,
+            Some(&layout_options),
+            Resolution::default(),
+        )
+        .unwrap();
         // 35.4 is near the outer wall: even there the merged pocket
         // should run straight across instead of tracking the scallop.
         for x in [14.6, 25.0, 34.0, 35.4] {
@@ -2332,6 +2380,12 @@ fn mouse_bite_relief_reaches_inside_a_notch_without_changing_the_board() {
     assert!(!placement.board.contains_point(Point::new(10.0, 4.1)));
     assert!(!placement.sites.frame.contains_point(Point::new(10.0, 8.0)));
     assert!(placement.sites.frame.contains_point(Point::new(10.0, 9.0)));
+
+    // Only the clearance extends past the slot, leaving a 1.7 mm finger.
+    let shallow = notched((4.0, 5.0, 6.3, 9.0)).replace("x=\"15\"", "x=\"9.9\"");
+    let ipc = Ipc2581::parse(&shallow).unwrap();
+    let placed = placement::place(&ipc, &placement::PRESET, None, Resolution::default()).unwrap();
+    assert!(!placed.sites.frame.contains_point(Point::new(7.6, 7.5)));
 
     // A pocket leaves a thin peninsula against the opposite wall's slot.
     // The wall starts at 15 - 1.4; the pocket ends at end + 0.5.

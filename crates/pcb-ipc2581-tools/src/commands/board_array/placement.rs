@@ -92,6 +92,7 @@ pub(super) struct Placement {
     pub prepared: eligibility::Prepared,
     pub board: ContourSet,
     pub slot: ContourSet,
+    pub clearance: ContourSet,
     pub sites: candidates::Sites,
     pub loads: Vec<pcb_ir::geom::Point>,
     pub model: Model,
@@ -129,8 +130,13 @@ pub(super) fn place(
     );
     let board = filled_outline(substrate);
     let nominal = board.disk_dilate(preset.routing_gap_mm)?;
+    let overhang = prepared.bodies.difference(&board)?;
+    let clearance = overhang
+        .disk_dilate(super::relief::CLEARANCE_MM)?
+        .difference(&board)?;
     let pockets = super::relief::pockets(
-        &prepared.bodies,
+        &overhang,
+        &clearance,
         &board,
         &nominal,
         preset.physics.neck_width_mm,
@@ -146,32 +152,28 @@ pub(super) fn place(
     )?;
     let loads = candidates::load_points(substrate, preset.load_point_spacing_mm);
     let bbox = substrate.bbox();
-    let rail_width_mm = if let Some(options) = options {
-        let bounds = slot.bbox();
-        let gap = BoardMarginMm {
-            top: bounds.max.y - bbox.max.y,
-            bottom: bbox.min.y - bounds.min.y,
-            left: bbox.min.x - bounds.min.x,
-            right: bounds.max.x - bbox.max.x,
-        };
-        for ((side, depth), (_, margin)) in
-            gap.sides().into_iter().zip(options.board_margin_mm.sides())
-        {
-            let required = depth + preset.frame_landing_mm;
-            ensure!(
-                margin + super::EPSILON >= required,
-                "increase board margin {side} to at least {required:.3} mm for component relief and frame landing"
-            );
-        }
-        super::narrowest_rail_mm(options, gap)
-    } else {
-        let tightest = super::minimum_auto_options(
-            2,
-            2,
-            BoardMarginMm::all(super::MIN_BOARD_CELL_FIDUCIAL_MARGIN_MM),
-        );
-        super::narrowest_rail_mm(&tightest, BoardMarginMm::all(preset.routing_gap_mm))
+    let tightest = super::minimum_auto_options(
+        2,
+        2,
+        BoardMarginMm::all(super::MIN_BOARD_CELL_FIDUCIAL_MARGIN_MM),
+    );
+    let options = options.unwrap_or(&tightest);
+    let bounds = slot.bbox();
+    let gap = BoardMarginMm {
+        top: bounds.max.y - bbox.max.y,
+        bottom: bbox.min.y - bounds.min.y,
+        left: bbox.min.x - bounds.min.x,
+        right: bounds.max.x - bbox.max.x,
     };
+    for ((side, depth), (_, margin)) in gap.sides().into_iter().zip(options.board_margin_mm.sides())
+    {
+        let required = depth + preset.frame_landing_mm;
+        ensure!(
+            margin + super::EPSILON >= required,
+            "increase board margin {side} to at least {required:.3} mm for component relief and frame landing"
+        );
+    }
+    let rail_width_mm = super::narrowest_rail_mm(options, gap);
     // Cross rails sit one board span apart, so the rail a tab lands on is
     // held that far apart at worst.
     let model = Model::new(
@@ -200,6 +202,7 @@ pub(super) fn place(
         prepared,
         board,
         slot,
+        clearance,
         sites,
         loads,
         model,
