@@ -2,7 +2,7 @@
 //! block, the sheet station, the fabrication coupons and the marks
 //! between them.
 
-use std::f64::consts::{SQRT_2, TAU};
+use std::f64::consts::SQRT_2;
 
 use anyhow::{Context, Result};
 use datamatrix::{DataMatrix, SymbolSize};
@@ -406,44 +406,6 @@ fn line_space(fill: Fill, legend: &Legend) -> Result<Stamp> {
     let mut stamp = Stamp::new(w, h);
     stamp.area(Layer::Mask, fill.rounded_rect((0.0, 0.0, w, h), 0.4)?);
     stamp.area(Layer::Copper, fill.rings(rings)?);
-    Ok(stamp)
-}
-
-/// A legend ring around a global fiducial, a different one for each, so the
-/// four are told apart: none, solid, dashed, dotted.
-pub(super) fn fiducial_ring(fill: Fill, index: usize) -> Result<Stamp> {
-    const RADIUS: f64 = 1.75;
-    let mut stamp = Stamp::new(0.0, 0.0);
-    let at = |turn: f64| {
-        let (sin, cos) = (turn * TAU).sin_cos();
-        (RADIUS * cos, RADIUS * sin)
-    };
-    match index {
-        1 => {
-            for step in 0..48 {
-                stamp.line(
-                    Layer::Silk,
-                    at(step as f64 / 48.0),
-                    at((step + 1) as f64 / 48.0),
-                    0.2,
-                );
-            }
-        }
-        2 => {
-            for dash in 0..8 {
-                for step in 0..5 {
-                    let turn = |step: usize| (dash as f64 + 0.1 + 0.5 * step as f64 / 5.0) / 8.0;
-                    stamp.line(Layer::Silk, at(turn(step)), at(turn(step + 1)), 0.2);
-                }
-            }
-        }
-        3 => {
-            for dot in 0..14 {
-                stamp.area(Layer::Silk, fill.disc(at(dot as f64 / 14.0), 0.16)?);
-            }
-        }
-        _ => {}
-    }
     Ok(stamp)
 }
 

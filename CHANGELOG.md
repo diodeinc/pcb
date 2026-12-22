@@ -31,6 +31,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 - `pcb ipc interposer` names an ENIG finish on two-layer boards too and gives each pogo its exact part number.
 - `pcb ipc interposer` fails when a panel has ICT test points on both faces.
+- `pcb ipc board-array create --auto` no longer draws legend rings around the array's global fiducials; assembly machines could take a ring for the mark. The legend stays clear of each fiducial as before.
 
 ### Fixed
 

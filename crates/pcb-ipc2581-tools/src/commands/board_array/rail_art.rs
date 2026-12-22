@@ -167,7 +167,6 @@ pub(super) fn add_rail_art(
         let mut panel = Panel::new(
             spec,
             top,
-            layers.mask,
             view_to_packing,
             (width, height),
             // Rails along the packing frame's top and bottom stand upright
@@ -337,8 +336,6 @@ struct Panel {
     height: f64,
     /// What a piece must not touch: tooling, slots, and the pieces before it.
     keepouts: Vec<BBox>,
-    /// The centres of this side's global fiducials, upper left first.
-    global_fiducials: Vec<Point>,
     /// The solid frame between each edge and the nearest routed slot, by
     /// `Rail as usize`.
     frame: [f64; 4],
@@ -354,7 +351,6 @@ impl Panel {
     fn new(
         spec: &BoardArraySpec,
         top: bool,
-        mask_layer: &str,
         view_to_packing: pcb_ir::geom::Affine2,
         (width, height): (f64, f64),
         tooling_on_sides: bool,
@@ -377,7 +373,6 @@ impl Panel {
             })
             .collect::<Vec<_>>();
         let mut keepouts = Vec::new();
-        let mut global_fiducials = Vec::new();
         for (scope, layer_feature) in &spec.generated_geometry.layer_features {
             let origins: &[(f64, f64)] = match scope {
                 GeneratedFeatureScope::Array => &[(0.0, 0.0)],
@@ -404,9 +399,6 @@ impl Panel {
                         SetFeature::Fiducial(fiducial) => {
                             let center = at(fiducial.location.x, fiducial.location.y);
                             let global = *scope == GeneratedFeatureScope::Array;
-                            if global && layer_feature.layer_name == mask_layer {
-                                global_fiducials.push(center);
-                            }
                             keepouts.push(around(center, if global { 2.1 } else { 1.6 }));
                         }
                         _ => {}
@@ -414,7 +406,6 @@ impl Panel {
                 }
             }
         }
-        global_fiducials.sort_by(|a, b| b.y.total_cmp(&a.y).then(a.x.total_cmp(&b.x)));
 
         let mut slots = BBox::empty();
         for cutout in spec.separation.cutouts() {
@@ -460,7 +451,6 @@ impl Panel {
             width,
             height,
             keepouts,
-            global_fiducials,
             // Indexed by `Rail as usize`.
             frame: [
                 slots.min.y,
@@ -656,7 +646,6 @@ impl Panel {
     /// out.
     fn compose(&mut self, fill: Fill, legend: &Legend) -> Result<()> {
         use Anchor::{End, Middle, Start};
-        self.fiducial_rings(fill)?;
         let [identity, data] = self.canvas;
         self.place(&stamps::brand(fill)?, (identity, Start));
         self.place(&stamps::sheet_station(fill, legend)?, (identity, End));
@@ -684,15 +673,6 @@ impl Panel {
         self.place(&stamps::graduation(fill)?, (identity, Start));
         self.place(&stamps::coupons(fill, legend)?, (data, End));
         self.place(&stamps::morse(fill)?, (identity, Middle));
-        Ok(())
-    }
-
-    /// A different legend ring on each global fiducial.
-    fn fiducial_rings(&mut self, fill: Fill) -> Result<()> {
-        for (index, center) in self.global_fiducials.clone().into_iter().enumerate() {
-            let ring = stamps::fiducial_ring(fill, index)?;
-            self.draw(&ring, pcb_ir::geom::Affine2::translation(center));
-        }
         Ok(())
     }
 
