@@ -35,6 +35,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ### Fixed
 
+- `pcb apply schematic` leaves room for a new symbol's pins, so creating a schematic no longer fails when neighbouring unconnected pins would touch.
 - `pcb apply schematic` no longer reports `schematic updated` for unchanged symbols from most KiCad 6 to 8 libraries after KiCad saves the schematic. Symbols with some arcs still differ.
 - `pcb apply schematic` keeps a symbol's undeclared De Morgan drawing when KiCad 10 saves the schematic.
 - `pcb apply schematic` run twice no longer renames an embedded symbol alias the second time.
