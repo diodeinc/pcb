@@ -79,7 +79,7 @@ impl Rules {
 /// Run `script` on `request` and return its reply. A script that writes
 /// none replies `null`, which is `()`.
 pub(crate) fn run<T: DeserializeOwned>(script: &Script, request: &impl Serialize) -> Result<T> {
-    let dir = tempfile::tempdir().context("create script directory")?;
+    let dir = pcb_kicad::private_temp_dir().context("create script directory")?;
     let write = |name: &str, contents: &str| {
         let path = dir.path().join(name);
         std::fs::write(&path, contents).with_context(|| format!("write {}", path.display()))?;
