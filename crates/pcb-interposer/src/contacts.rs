@@ -288,6 +288,49 @@ pub(crate) struct BomRole {
     pub fitted: bool,
 }
 
+/// A BOM item's `Ict` role and zen path, when it has a role.
+fn item_role(ipc: &Ipc2581, item: &ipc2581::types::BomItem) -> Option<(String, String)> {
+    let chars = item.characteristics.as_ref()?;
+    let mut ict = None;
+    let mut path = String::new();
+    for textual in &chars.textuals {
+        let (Some(name), Some(value)) = (textual.name, textual.value) else {
+            continue;
+        };
+        let name = ipc.resolve(name);
+        if name.eq_ignore_ascii_case("ict") {
+            ict = Some(ipc.resolve(value).to_string());
+        } else if name.eq_ignore_ascii_case("path") {
+            path = ipc.resolve(value).to_string();
+        }
+    }
+    Some((ict?, path))
+}
+
+/// The test points each BOM item with a role lists, where it lists more
+/// than one, and the role. An export that groups parts alike in value
+/// and footprint, as KiCad's does unless told to group by `Path`, puts
+/// every ICT test point in one item: all then carry the first one's role
+/// and path, whatever their own are.
+fn merged(ipc: &Ipc2581) -> Vec<(Vec<String>, String)> {
+    let Some(bom) = ipc.bom() else {
+        return Vec::new();
+    };
+    bom.items
+        .iter()
+        .filter_map(|item| {
+            let (ict, _) = item_role(ipc, item)?;
+            let mut points: Vec<String> = item
+                .reference_designators()
+                .map(|ref_des| ipc.resolve(ref_des.name).to_string())
+                .filter(|refdes| !refdes.is_empty())
+                .collect();
+            points.sort_by_key(|refdes| natural(refdes));
+            (points.len() > 1).then_some((points, ict))
+        })
+        .collect()
+}
+
 /// Designator → role from the BOM, for the test points `footprints`
 /// admits.
 pub(crate) fn bom_roles(ipc: &Ipc2581, footprints: Footprints) -> BTreeMap<String, BomRole> {
@@ -296,23 +339,9 @@ pub(crate) fn bom_roles(ipc: &Ipc2581, footprints: Footprints) -> BTreeMap<Strin
         return roles;
     };
     for item in &bom.items {
-        let Some(chars) = item.characteristics.as_ref() else {
+        let Some((ict, path)) = item_role(ipc, item) else {
             continue;
         };
-        let mut ict = None;
-        let mut path = String::new();
-        for textual in &chars.textuals {
-            let (Some(name), Some(value)) = (textual.name, textual.value) else {
-                continue;
-            };
-            let name = ipc.resolve(name);
-            if name.eq_ignore_ascii_case("ict") {
-                ict = Some(ipc.resolve(value).to_string());
-            } else if name.eq_ignore_ascii_case("path") {
-                path = ipc.resolve(value).to_string();
-            }
-        }
-        let Some(ict) = ict else { continue };
         for ref_des in item.reference_designators() {
             let refdes = ipc.resolve(ref_des.name).to_string();
             if refdes.is_empty() {
@@ -404,6 +433,20 @@ pub(crate) fn audit(ipc: &Ipc2581, board_step: &Step, footprints: Footprints) ->
     let dropped = crowded(&points);
 
     let mut findings = Vec::new();
+    for (points, role) in merged(ipc) {
+        findings.push(
+            Finding::new(
+                Code::Merged,
+                format!(
+                    "{} are one BOM item in this export, so each has the role `{role}` whatever \
+                     its own is; export the board with `kicad-cli pcb export ipc2581 \
+                     --bom-col-int-id Path`, which keeps each test point's own role",
+                    points.join(", ")
+                ),
+            )
+            .on(points),
+        );
+    }
     // A pad not sized for a pogo may be missed once tolerances stack up,
     // or crowd its neighbours: said whether it is probed or not.
     for (refdes, _, role) in located.iter().filter(|(_, _, role)| !role.fitted) {

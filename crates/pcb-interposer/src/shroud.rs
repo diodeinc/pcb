@@ -300,6 +300,92 @@ pub fn footprint(panel: &Panel, bed: Bed, nest: Option<[f64; 4]>) -> [f64; 4] {
     grown([x0, y0, x1, y1], bed)
 }
 
+/// Why a Ø`dia` panel hole takes no locating pin, when it takes none.
+fn misfit(dia: f64) -> Option<String> {
+    if dia - HOLE_TOL_MM < PIN_MAX_MM + MIN_SLIP_MM {
+        return Some(format!(
+            "too small for a Ø2 m6 pin (needs ≥ Ø{:.2})",
+            PIN_MAX_MM + MIN_SLIP_MM + HOLE_TOL_MM
+        ));
+    }
+    if dia + HOLE_TOL_MM - PIN_DIA_MM > MAX_PLAY_MM {
+        return Some(format!(
+            "too loose on a Ø2 pin (needs ≤ Ø{:.2})",
+            PIN_DIA_MM + MAX_PLAY_MM - HOLE_TOL_MM
+        ));
+    }
+    None
+}
+
+/// The pin's printed hole, as a radius.
+fn press_radius() -> f64 {
+    (PIN_DIA_MM + PRINT_ALLOWANCE_MM - PIN_PRESS_MM) / 2.0
+}
+
+/// Which of `bed`'s screws or dowels a pin at `at` is too close to, when
+/// it is to one.
+fn blocked_by_bed(at: [f64; 2], bed: Bed) -> Option<String> {
+    let press = press_radius();
+    bed.alignment().into_iter().find_map(|feature| {
+        let gap = distance(at, feature.at);
+        let need = if feature.clamps {
+            counterbore_radius() + PRINT_ALLOWANCE_MM / 2.0 + press + MIN_WEB_MM
+        } else {
+            socket_reach(&feature) + PRINT_ALLOWANCE_MM / 2.0 + press + MIN_WEB_MM
+        }
+        .max(feature.keepout_dia / 2.0 + PIN_DIA_MM / 2.0);
+        (gap < need).then(|| format!("{gap:.2} mm from {} (needs {need:.2})", feature.name))
+    })
+}
+
+/// Which of `pogos` a pin at `at` is too close to, when it is to one.
+fn blocked_by_pogo(at: [f64; 2], pogos: &[[f64; 2]]) -> Option<String> {
+    pogos
+        .iter()
+        .find(|&&p| distance(p, at) < POGO_HOLE_DIA_MM / 2.0 + press_radius() + MIN_WEB_MM)
+        .map(|p| format!("too close to the pogo at ({:.2}, {:.2})", p[0], p[1]))
+}
+
+/// Which of `bed`'s `lands` or fiducials the interposer relief of a pin
+/// at `at` is too close to, when it is to one.
+fn blocked_by_relief(at: [f64; 2], bed: Bed, lands: &[Land]) -> Option<String> {
+    if let Some(land) = lands
+        .iter()
+        .find(|land| distance(land.xy, at) < PIN_RELIEF_MM / 2.0 + bed.land_dia() / 2.0 + 0.6)
+    {
+        return Some(format!(
+            "its interposer relief is too close to bed land {}",
+            land.label
+        ));
+    }
+    bed.fiducials()
+        .into_iter()
+        .find(|&fid| distance(fid, at) < PIN_RELIEF_MM / 2.0 + FIDUCIAL_MASK_MM / 2.0 + 0.6)
+        .map(|fid| {
+            format!(
+                "its interposer relief is too close to the fiducial at ({:.2}, {:.2})",
+                fid[0], fid[1]
+            )
+        })
+}
+
+/// Whether [`choose_pins`] finds two locating pins among `holes` under a
+/// shroud of footprint `shroud`, the DUT's parts aside: what a lay of the
+/// panel has to leave ([`crate::sheet::lay`]). The parts move with the
+/// panel, so no lay brings one nearer a hole.
+pub(crate) fn pin_sites(
+    holes: &[([f64; 2], f64)],
+    shroud: [f64; 4],
+    bed: Bed,
+    pogos: &[[f64; 2]],
+    lands: &[Land],
+) -> bool {
+    matches!(
+        choose_pins(holes, shroud, bed, pogos, &[], lands),
+        Locating::Pins(_)
+    )
+}
+
 /// Choose the DUT's two locating pins among the panel's tooling holes:
 /// holes a Ø2 m6 pin fits, clear of the shroud's edge, the screw heads,
 /// the dowel sockets and their keep-outs, the pogos, the DUT's parts and
@@ -312,7 +398,6 @@ pub fn choose_pins(
     parts: &[Part],
     lands: &[Land],
 ) -> Locating {
-    let r = PIN_DIA_MM / 2.0;
     let mut rejected = Vec::new();
     let mut fit: Vec<Pin> = Vec::new();
     if holes.is_empty() {
@@ -323,86 +408,30 @@ pub fn choose_pins(
     for &(at, dia) in holes {
         let why =
             |reason: String| format!("Ø{dia:.2} hole at ({:.2}, {:.2}): {reason}", at[0], at[1]);
-        if dia - HOLE_TOL_MM < PIN_MAX_MM + MIN_SLIP_MM {
-            rejected.push(why(format!(
-                "too small for a Ø2 m6 pin (needs ≥ Ø{:.2})",
-                PIN_MAX_MM + MIN_SLIP_MM + HOLE_TOL_MM
-            )));
+        if let Some(reason) = misfit(dia) {
+            rejected.push(why(reason));
             continue;
         }
-        if dia + HOLE_TOL_MM - PIN_DIA_MM > MAX_PLAY_MM {
-            rejected.push(why(format!(
-                "too loose on a Ø2 pin (needs ≤ Ø{:.2})",
-                PIN_DIA_MM + MAX_PLAY_MM - HOLE_TOL_MM
-            )));
-            continue;
-        }
-        let press = (PIN_DIA_MM + PRINT_ALLOWANCE_MM - PIN_PRESS_MM) / 2.0;
+        let press = press_radius();
         let [x0, y0, x1, y1] = shroud;
         let edge = (at[0] - x0).min(x1 - at[0]).min(at[1] - y0).min(y1 - at[1]);
         if edge < press + MIN_WEB_MM {
             rejected.push(why(format!("{edge:.2} mm from the shroud's edge")));
             continue;
         }
-        let mut blocked = None;
-        for feature in bed.alignment() {
-            let gap = distance(at, feature.at);
-            let need = if feature.clamps {
-                counterbore_radius() + PRINT_ALLOWANCE_MM / 2.0 + press + MIN_WEB_MM
-            } else {
-                socket_reach(&feature) + PRINT_ALLOWANCE_MM / 2.0 + press + MIN_WEB_MM
-            }
-            .max(feature.keepout_dia / 2.0 + r);
-            if gap < need {
-                blocked = Some(format!(
-                    "{gap:.2} mm from {} (needs {need:.2})",
-                    feature.name
-                ));
-                break;
-            }
-        }
-        if blocked.is_none()
-            && let Some(p) = pogos
+        let by_part = || {
+            parts
                 .iter()
-                .find(|&&p| distance(p, at) < POGO_HOLE_DIA_MM / 2.0 + press + MIN_WEB_MM)
-        {
-            blocked = Some(format!(
-                "too close to the pogo at ({:.2}, {:.2})",
-                p[0], p[1]
-            ));
-        }
-        if blocked.is_none()
-            && let Some(part) = parts.iter().find(|part| {
-                signed_distance(&part.outline, at)
-                    < PART_CLEARANCE_MM + PRINT_ALLOWANCE_MM / 2.0 + press + MIN_WEB_MM
-            })
-        {
-            blocked = Some(format!(
-                "too close to DUT part B{}.{}",
-                part.board, part.refdes
-            ));
-        }
-        if blocked.is_none()
-            && let Some(land) = lands.iter().find(|land| {
-                distance(land.xy, at) < PIN_RELIEF_MM / 2.0 + bed.land_dia() / 2.0 + 0.6
-            })
-        {
-            blocked = Some(format!(
-                "its interposer relief is too close to bed land {}",
-                land.label
-            ));
-        }
-        if blocked.is_none()
-            && let Some(fid) = bed
-                .fiducials()
-                .into_iter()
-                .find(|&fid| distance(fid, at) < PIN_RELIEF_MM / 2.0 + FIDUCIAL_MASK_MM / 2.0 + 0.6)
-        {
-            blocked = Some(format!(
-                "its interposer relief is too close to the fiducial at ({:.2}, {:.2})",
-                fid[0], fid[1]
-            ));
-        }
+                .find(|part| {
+                    signed_distance(&part.outline, at)
+                        < PART_CLEARANCE_MM + PRINT_ALLOWANCE_MM / 2.0 + press + MIN_WEB_MM
+                })
+                .map(|part| format!("too close to DUT part B{}.{}", part.board, part.refdes))
+        };
+        let blocked = blocked_by_bed(at, bed)
+            .or_else(|| blocked_by_pogo(at, pogos))
+            .or_else(by_part)
+            .or_else(|| blocked_by_relief(at, bed, lands));
         match blocked {
             Some(reason) => rejected.push(why(reason)),
             None => fit.push(Pin { at, hole_dia: dia }),

@@ -199,6 +199,9 @@ pub fn regions(panel_xml: &Path, options: &Options) -> Result<Regions> {
 pub fn check(panel_xml: &Path, options: &Options) -> check::Report {
     let mut findings = Vec::new();
     let built = build(panel_xml, options, &mut findings);
+    if let Ok(built) = &built {
+        note_left_out(built);
+    }
     // A number given is one a build would strap, and refuses when the bed
     // cannot. None given is no fault of the test points.
     if let (Ok(built), Some(_)) = (&built, options.interposer_id)
@@ -266,8 +269,21 @@ fn build_and_report(panel_xml: &Path, options: &Options) -> Result<Built> {
     Ok(built)
 }
 
+/// A single-board fixture made from a panel file is for one of its
+/// boards: whoever passed the panel may have meant them all.
+fn note_left_out(built: &Built) {
+    if built.left_out > 0 {
+        eprintln!(
+            "note: the input is a panel of {} boards; a single-board fixture is for one of them \
+             alone",
+            built.left_out + 1
+        );
+    }
+}
+
 /// What the build did that whoever runs it should know.
 fn report(built: &Built) {
+    note_left_out(built);
     let Built {
         panel,
         plan,
@@ -479,6 +495,8 @@ struct Built {
     /// How a panel that is not the bed's zone lies over it.
     lay: Option<sheet::Lay>,
     fixture: Option<Fixture>,
+    /// The boards of the input file a single-board fixture leaves out.
+    left_out: usize,
 }
 
 /// The bench fixture around the interposer, on a bed with stack dowels.
@@ -541,9 +559,8 @@ fn build(panel_xml: &Path, options: &Options, findings: &mut Vec<check::Finding>
                 let (a, b) = (over([*x0, 0.0])[0], over([*x1, 0.0])[0]);
                 (*x0, *x1) = (a.min(b), a.max(b));
             }
-            if sheet::needed(&raw, bed) {
-                // Another sheet than the bed's zone: laid over it.
-                let lay = sheet::lay(&raw, &contacts, bed)?;
+            if let Some(lay) = sheet::placed(&raw, &contacts, bed, front_strip)? {
+                // Not the bed's zone, or not located on it: laid over it.
                 for contact in &mut contacts {
                     contact.xy = lay.apply(contact.xy);
                 }
@@ -551,9 +568,9 @@ fn build(panel_xml: &Path, options: &Options, findings: &mut Vec<check::Finding>
                     *board = lay.apply_box(*board);
                 }
                 let tooling: Vec<([f64; 2], f64)> = raw
-                    .holes
-                    .iter()
-                    .map(|&(at, dia)| (lay.apply(at), dia))
+                    .tooling()
+                    .into_iter()
+                    .map(|(at, dia)| (lay.apply(at), dia))
                     .collect();
                 let (step, transforms) = contacts::board_instances(&ipc, &design)?;
                 let mut parts = Vec::new();
@@ -577,7 +594,7 @@ fn build(panel_xml: &Path, options: &Options, findings: &mut Vec<check::Finding>
                          the zone's own sheet"
                     );
                 }
-                let tooling = raw.holes.clone();
+                let tooling = raw.tooling();
                 let panel = bed.fit(raw);
                 let (step, transforms) = contacts::board_instances(&ipc, &design)?;
                 let mut parts = Vec::new();
@@ -619,6 +636,11 @@ fn build(panel_xml: &Path, options: &Options, findings: &mut Vec<check::Finding>
                 parts,
             )
         }
+    };
+    let left_out = match mode {
+        Mode::SingleBoard => contacts::board_instances(&ipc, &design)
+            .map_or(0, |(_, instances)| instances.len().saturating_sub(1)),
+        Mode::Panel => 0,
     };
     let mut contacts = contacts;
     if supply_from_logic {
@@ -722,5 +744,6 @@ fn build(panel_xml: &Path, options: &Options, findings: &mut Vec<check::Finding>
         placement,
         lay,
         fixture,
+        left_out,
     })
 }

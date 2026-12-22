@@ -37,6 +37,9 @@ pub struct Panel {
     pub outline: Vec<Outline>,
     /// NPTH tooling holes: (center, drill diameter).
     pub holes: Vec<([f64; 2], f64)>,
+    /// The ones among `holes` that are the fixture connector plate's
+    /// ([`Panel::with_tile`]): the panel itself has no hole there.
+    pub tile_holes: Vec<[f64; 2]>,
     /// Global fiducial centers per face.
     pub fids_top: Vec<[f64; 2]>,
     pub fids_bottom: Vec<[f64; 2]>,
@@ -56,6 +59,16 @@ pub struct Panel {
 }
 
 impl Panel {
+    /// The holes drilled in the panel itself, which a locating pin can
+    /// pass through.
+    pub fn tooling(&self) -> Vec<([f64; 2], f64)> {
+        self.holes
+            .iter()
+            .filter(|(at, _)| !self.tile_holes.contains(at))
+            .copied()
+            .collect()
+    }
+
     /// The panel turned face down, left to right: what a bed sees of a
     /// panel probed on its top face. For the panel's own features only,
     /// before [`Panel::with_tile`] adds the fixture plate's.
@@ -127,6 +140,7 @@ impl Panel {
         };
         self.fids_top.retain(clear_of_tile);
         self.fids_bottom.retain(clear_of_tile);
+        self.tile_holes = tile_holes;
         self
     }
 }
@@ -289,6 +303,7 @@ fn features(design: &Design) -> Result<Panel> {
         height,
         outline,
         holes,
+        tile_holes: Vec::new(),
         fids_top,
         fids_bottom,
         mouse_bites,
