@@ -2840,7 +2840,24 @@ fn add_hierarchy_connectivity(
             )?;
         }
     }
+    // A marker on a net that is already whole is the designer's choice.
+    let broken_nets = if unsettled_sheet_pins.iter().all(|pin| pin.added) {
+        BTreeSet::new()
+    } else {
+        crate::analysis::inspect_schematic(document, netlist)?
+            .issues
+            .into_iter()
+            .filter_map(|context| match context.issue {
+                SchematicIssue::DisconnectedNet { net_name, .. }
+                | SchematicIssue::MissingPort { net_name, .. } => Some(net_name),
+                _ => None,
+            })
+            .collect()
+    };
     for pin in unsettled_sheet_pins {
+        if !pin.added && !broken_nets.contains(&pin.net_name) {
+            continue;
+        }
         let key = format!("{}:{}", pin.module_path, pin.name);
         if leaves_sheet(document, &pin.net_name, pin.parent_page, pin.child_page) {
             document.pages[pin.parent_page].items.retain(|item| {

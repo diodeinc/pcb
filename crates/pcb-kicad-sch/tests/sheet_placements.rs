@@ -817,6 +817,38 @@ fn equivalent_global_wiring_preserves_intentional_sheet_pin_no_connect() {
 }
 
 #[test]
+fn sheet_pin_no_connect_survives_when_another_pin_carries_the_net() {
+    let netlist = common::compile_fixture("hierarchy", "root_with_shared_child_net.zen");
+    let sheet_id = pcb_kicad_sch::deterministic_uuid("zener:module-sheet:CHILD");
+    let mut doc = reconcile(None, &netlist);
+    let (pin_at, _, _) = pin_attachments(&doc, &sheet_id, "INTERNAL");
+    let root = doc
+        .pages
+        .iter_mut()
+        .find(|page| page.file_name.as_deref() == Some("root.kicad_sch"))
+        .unwrap();
+    root.items
+        .retain(|item| !matches!(item, SchItem::Label(label) if label.at == pin_at));
+    root.items.push(SchItem::NoConnect(NoConnect {
+        id: "user-intentional-sheet-pin-nc".into(),
+        at: pin_at,
+        unsupported: Vec::new(),
+    }));
+
+    assert!(
+        inspect_schematic(&doc, &netlist)
+            .unwrap()
+            .analysis
+            .is_equivalent()
+    );
+    assert!(
+        plan_reconciliation(Some(&doc), &netlist, "")
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn scoped_repair_reconnects_a_net_whose_sheet_pin_is_marked_no_connect() {
     let internal = common::compile_fixture("hierarchy", "root_with_internal_net.zen");
     let connected = common::compile_fixture("hierarchy", "root_with_internal_net_connected.zen");
