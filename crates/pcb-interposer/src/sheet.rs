@@ -114,8 +114,15 @@ fn foreign(panel: &Panel, bed: Bed) -> bool {
 
 /// Whether `lay` leaves two of `panel`'s tooling holes for the DUT's
 /// locating pins ([`crate::shroud::pin_sites`]), with a pogo at each of
-/// `contacts`.
-fn located(panel: &Panel, contacts: &[PanelContact], lay: &Lay, bed: Bed, lands: &[Land]) -> bool {
+/// `contacts` and the shroud the lay and `front_strip` give.
+fn located(
+    panel: &Panel,
+    contacts: &[PanelContact],
+    lay: &Lay,
+    bed: Bed,
+    lands: &[Land],
+    front_strip: f64,
+) -> bool {
     let holes: Vec<([f64; 2], f64)> = panel
         .tooling()
         .into_iter()
@@ -125,7 +132,9 @@ fn located(panel: &Panel, contacts: &[PanelContact], lay: &Lay, bed: Bed, lands:
         .iter()
         .map(|contact| lay.apply(contact.xy))
         .collect();
-    crate::shroud::pin_sites(&holes, bed, &pogos, lands)
+    let (envelope, shrouded) = extent(lay, bed, front_strip);
+    let shroud = crate::shroud::grown(shrouded.unwrap_or(envelope), bed);
+    crate::shroud::pin_sites(&holes, shroud, bed, &pogos, lands)
 }
 
 /// `panel`'s lay over `bed`'s zone, when it takes one. Any sheet but the
@@ -133,10 +142,15 @@ fn located(panel: &Panel, contacts: &[PanelContact], lay: &Lay, bed: Bed, lands:
 /// ([`Bed::fit`]) unless its tooling holes there leave no two for the
 /// locating pins and a lay does: an A7 sheet's corner holes are on the
 /// bed's corner screws until it slides, whichever way round its file
-/// holds it.
-pub fn placed(panel: &Panel, contacts: &[PanelContact], bed: Bed) -> Result<Option<Lay>> {
+/// holds it. `front_strip` is what [`fit`] will add along the front.
+pub fn placed(
+    panel: &Panel,
+    contacts: &[PanelContact],
+    bed: Bed,
+    front_strip: f64,
+) -> Result<Option<Lay>> {
     if foreign(panel, bed) {
-        return lay(panel, contacts, bed).map(Some);
+        return lay(panel, contacts, bed, front_strip).map(Some);
     }
     if bed.envelope().is_none() {
         return Ok(None);
@@ -147,17 +161,17 @@ pub fn placed(panel: &Panel, contacts: &[PanelContact], bed: Bed) -> Result<Opti
         offset: [0.0, 0.0],
         size: [panel.width, panel.height],
     };
-    if located(panel, contacts, &flush, bed, &lands) {
+    if located(panel, contacts, &flush, bed, &lands, front_strip) {
         return Ok(None);
     }
-    Ok(lay(panel, contacts, bed)
+    Ok(lay(panel, contacts, bed, front_strip)
         .ok()
-        .filter(|lay| located(panel, contacts, lay, bed, &lands)))
+        .filter(|lay| located(panel, contacts, lay, bed, &lands, front_strip)))
 }
 
 /// Lay `panel`, with its `contacts` in the sheet frame, over `bed`'s
-/// zone.
-pub fn lay(panel: &Panel, contacts: &[PanelContact], bed: Bed) -> Result<Lay> {
+/// zone, for an interposer with `front_strip` mm more along its front.
+pub fn lay(panel: &Panel, contacts: &[PanelContact], bed: Bed, front_strip: f64) -> Result<Lay> {
     let Some([ex0, ey0, ex1, ey1]) = bed.envelope() else {
         bail!("the {bed:?} bed has no zone to lay a panel over");
     };
@@ -230,7 +244,8 @@ pub fn lay(panel: &Panel, contacts: &[PanelContact], bed: Bed) -> Result<Lay> {
                 // overhang; then a small interposer with few pogos over
                 // lands, a pogo worth CROWDED_MM2 of board.
                 let across = i64::from((w >= h) != (ex1 - ex0 >= ey1 - ey0));
-                let unlocated = i64::from(!located(panel, contacts, &lay, bed, &lands));
+                let unlocated =
+                    i64::from(!located(panel, contacts, &lay, bed, &lands, front_strip));
                 let score = (
                     unlocated,
                     across,
@@ -257,18 +272,28 @@ pub fn lay(panel: &Panel, contacts: &[PanelContact], bed: Bed) -> Result<Lay> {
 /// What the DUT plate keeps back from the front strip.
 const STRIP_GAP_MM: f64 = 0.5;
 
-/// The interposer for a panel laid by `lay`: cut to the sheet and the
-/// bed's zone together, with `front_strip` mm more along the front. The
-/// panel's own holes and fiducials go, as [`Bed::fit`] has it.
-pub fn fit(panel: Panel, lay: &Lay, bed: Bed, front_strip: f64) -> Panel {
+/// What the interposer of a panel laid by `lay` spans: the sheet and the
+/// bed's zone together, with `front_strip` mm more along the front. With
+/// a strip, also what of it the fixture's upper shroud covers: the DUT
+/// plate stops just short of the strip.
+fn extent(lay: &Lay, bed: Bed, front_strip: f64) -> ([f64; 4], Option<[f64; 4]>) {
     let [ex0, ey0, ex1, ey1] = bed.envelope().expect("a laid panel's bed has a zone");
     let [sx0, sy0, sx1, sy1] = lay.rect();
-    let envelope = [
+    let [x0, y0, x1, y1] = [
         sx0.min(ex0),
         sy0.min(ey0) - front_strip,
         sx1.max(ex1),
         sy1.max(ey1),
     ];
+    let shrouded = (front_strip > 0.0).then_some([x0, y0 + front_strip + STRIP_GAP_MM, x1, y1]);
+    ([x0, y0, x1, y1], shrouded)
+}
+
+/// The interposer for a panel laid by `lay`: cut to the sheet and the
+/// bed's zone together, with `front_strip` mm more along the front. The
+/// panel's own holes and fiducials go, as [`Bed::fit`] has it.
+pub fn fit(panel: Panel, lay: &Lay, bed: Bed, front_strip: f64) -> Panel {
+    let (envelope, shrouded) = extent(lay, bed, front_strip);
     let [x0, y0, x1, y1] = envelope;
     let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
     Panel {
@@ -286,8 +311,7 @@ pub fn fit(panel: Panel, lay: &Lay, bed: Bed, front_strip: f64) -> Panel {
         fids_bottom: Vec::new(),
         mouse_bites: panel.mouse_bites.iter().map(|&at| lay.apply(at)).collect(),
         envelope: Some(envelope),
-        // The DUT plate stops just short of the strip.
-        shrouded: (front_strip > 0.0).then_some([x0, y0 + front_strip + STRIP_GAP_MM, x1, y1]),
+        shrouded,
         face_down: panel.face_down,
     }
 }
@@ -332,7 +356,7 @@ mod tests {
     /// Whether `lay` leaves `panel` two holes for its locating pins.
     fn pinned(panel: &Panel, contacts: &[PanelContact], lay: &Lay) -> bool {
         let lands = BED.lands(A7_H, A7_W).expect("lands");
-        located(panel, contacts, lay, BED, &lands)
+        located(panel, contacts, lay, BED, &lands, 0.0)
     }
 
     /// An A7 sheet as the panelizer makes it: portrait, with a tooling
@@ -346,7 +370,7 @@ mod tests {
             &[[3.0, 3.0], [71.0, 3.0], [3.0, 102.0], [71.0, 102.0]],
         );
         let contacts = contacts(&[[20.0, 40.0]]);
-        let lay = lay(&panel, &contacts, BED).expect("a lay");
+        let lay = lay(&panel, &contacts, BED, 0.0).expect("a lay");
         assert!(pinned(&panel, &contacts, &lay), "{lay:?}");
         // The least slide that does it, in the search's half-millimetre
         // steps: 5.25 mm from a screw's centre is what a pin needs.
@@ -366,7 +390,7 @@ mod tests {
     fn the_zones_own_sheet_slides_only_to_be_located() {
         let contacts = contacts(&[[40.0, 54.0]]);
         let placed = |height: f64, holes: &[[f64; 2]]| {
-            placed(&sheet(105.0, height, holes), &contacts, BED).expect("no error")
+            placed(&sheet(105.0, height, holes), &contacts, BED, 0.0).expect("no error")
         };
 
         let corners = |height: f64| {
@@ -402,9 +426,30 @@ mod tests {
             size: [105.0, 74.0],
         };
         assert!(!pinned(&panel, &contacts, &short));
-        let lay = placed(&panel, &contacts, BED)
+        let lay = placed(&panel, &contacts, BED, 0.0)
             .expect("no error")
             .expect("a lay");
+        assert!(pinned(&panel, &contacts, &lay), "{lay:?}");
+    }
+
+    /// Holes 1.75 mm from the sheet's front edge are too near the shroud's
+    /// edge for a pin once the sheet slides out past the zone's front,
+    /// where the shroud ends with the sheet. Turned half round they are
+    /// at the back, inside the zone, and take the pins.
+    #[test]
+    fn a_lay_keeps_locating_holes_inside_the_shroud() {
+        let panel = sheet(105.0, 73.95, &[[3.0, 1.75], [102.0, 1.75]]);
+        let contacts = contacts(&[[40.0, 54.0]]);
+        let forward = Lay {
+            quarter_turns: 0,
+            offset: [0.0, -3.95],
+            size: [105.0, 73.95],
+        };
+        assert!(!pinned(&panel, &contacts, &forward));
+        let lay = placed(&panel, &contacts, BED, 0.0)
+            .expect("no error")
+            .expect("a lay");
+        assert_eq!(lay.quarter_turns, 2, "{lay:?}");
         assert!(pinned(&panel, &contacts, &lay), "{lay:?}");
     }
 
@@ -418,7 +463,7 @@ mod tests {
         let mut panel = sheet(74.0, 104.0, &[own.as_slice(), &plate].concat());
         panel.tile_holes = plate.to_vec();
         let contacts = contacts(&[[18.5, 52.0], [55.5, 52.0]]);
-        let lay = lay(&panel, &contacts, BED).expect("a lay");
+        let lay = lay(&panel, &contacts, BED, 0.0).expect("a lay");
         assert!(
             pinned(&sheet(74.0, 104.0, &own), &contacts, &lay),
             "{lay:?}"

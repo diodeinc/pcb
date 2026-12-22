@@ -559,7 +559,7 @@ fn build(panel_xml: &Path, options: &Options, findings: &mut Vec<check::Finding>
                 let (a, b) = (over([*x0, 0.0])[0], over([*x1, 0.0])[0]);
                 (*x0, *x1) = (a.min(b), a.max(b));
             }
-            if let Some(lay) = sheet::placed(&raw, &contacts, bed)? {
+            if let Some(lay) = sheet::placed(&raw, &contacts, bed, front_strip)? {
                 // Not the bed's zone, or not located on it: laid over it.
                 for contact in &mut contacts {
                     contact.xy = lay.apply(contact.xy);

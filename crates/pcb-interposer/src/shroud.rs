@@ -369,32 +369,21 @@ fn blocked_by_relief(at: [f64; 2], bed: Bed, lands: &[Land]) -> Option<String> {
         })
 }
 
-/// Whether `holes`, in the bed's frame, hold two a locating pin fits, far
-/// enough apart and clear of `bed`'s screws, dowels, `lands` and
-/// fiducials and of `pogos`: what a lay of the panel has to leave
-/// ([`crate::sheet::lay`]). These are [`choose_pins`]'s own tests, all
-/// but the two no lay changes: the shroud's edge and the DUT's parts.
+/// Whether [`choose_pins`] finds two locating pins among `holes` under a
+/// shroud of footprint `shroud`, the DUT's parts aside: what a lay of the
+/// panel has to leave ([`crate::sheet::lay`]). The parts move with the
+/// panel, so no lay brings one nearer a hole.
 pub(crate) fn pin_sites(
     holes: &[([f64; 2], f64)],
+    shroud: [f64; 4],
     bed: Bed,
     pogos: &[[f64; 2]],
     lands: &[Land],
 ) -> bool {
-    let sites: Vec<[f64; 2]> = holes
-        .iter()
-        .filter(|&&(at, dia)| {
-            misfit(dia).is_none()
-                && blocked_by_bed(at, bed).is_none()
-                && blocked_by_pogo(at, pogos).is_none()
-                && blocked_by_relief(at, bed, lands).is_none()
-        })
-        .map(|&(at, _)| at)
-        .collect();
-    sites.iter().enumerate().any(|(i, &a)| {
-        sites[i + 1..]
-            .iter()
-            .any(|&b| distance(a, b) >= MIN_PIN_SPAN_MM)
-    })
+    matches!(
+        choose_pins(holes, shroud, bed, pogos, &[], lands),
+        Locating::Pins(_)
+    )
 }
 
 /// Choose the DUT's two locating pins among the panel's tooling holes:
