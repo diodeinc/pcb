@@ -569,9 +569,9 @@ fn build(panel_xml: &Path, options: &Options, findings: &mut Vec<check::Finding>
                     *board = lay.apply_box(*board);
                 }
                 let tooling: Vec<([f64; 2], f64)> = raw
-                    .holes
-                    .iter()
-                    .map(|&(at, dia)| (lay.apply(at), dia))
+                    .tooling()
+                    .into_iter()
+                    .map(|(at, dia)| (lay.apply(at), dia))
                     .collect();
                 let (step, transforms) = contacts::board_instances(&ipc, &design)?;
                 let mut parts = Vec::new();
@@ -595,7 +595,7 @@ fn build(panel_xml: &Path, options: &Options, findings: &mut Vec<check::Finding>
                          the zone's own sheet"
                     );
                 }
-                let tooling = raw.holes.clone();
+                let tooling = raw.tooling();
                 let panel = bed.fit(raw);
                 let (step, transforms) = contacts::board_instances(&ipc, &design)?;
                 let mut parts = Vec::new();

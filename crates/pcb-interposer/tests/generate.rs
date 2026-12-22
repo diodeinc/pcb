@@ -439,6 +439,7 @@ fn switchyard_rev1_carries_its_alignment() {
         height: 74.0,
         outline: Vec::new(),
         holes: Vec::new(),
+        tile_holes: Vec::new(),
         fids_top: Vec::new(),
         fids_bottom: Vec::new(),
         mouse_bites: Vec::new(),

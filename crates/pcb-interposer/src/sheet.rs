@@ -184,9 +184,9 @@ pub fn lay(panel: &Panel, contacts: &[PanelContact], bed: Bed) -> Result<Lay> {
                 // lands, a pogo worth CROWDED_MM2 of board.
                 let across = i64::from((w >= h) != (ex1 - ex0 >= ey1 - ey0));
                 let holes: Vec<([f64; 2], f64)> = panel
-                    .holes
-                    .iter()
-                    .map(|&(p, dia)| (lay.apply(p), dia))
+                    .tooling()
+                    .into_iter()
+                    .map(|(p, dia)| (lay.apply(p), dia))
                     .collect();
                 let unlocated = i64::from(!crate::shroud::pin_sites(&holes, bed));
                 let score = (
@@ -239,6 +239,7 @@ pub fn fit(panel: Panel, lay: &Lay, bed: Bed, front_strip: f64) -> Panel {
             })
             .collect(),
         holes: Vec::new(),
+        tile_holes: Vec::new(),
         fids_top: bed.fiducials(),
         fids_bottom: Vec::new(),
         mouse_bites: panel.mouse_bites.iter().map(|&at| lay.apply(at)).collect(),
@@ -269,6 +270,7 @@ mod tests {
             height: 105.0,
             outline: Vec::new(),
             holes: holes.clone(),
+            tile_holes: Vec::new(),
             fids_top: Vec::new(),
             fids_bottom: Vec::new(),
             mouse_bites: Vec::new(),
@@ -301,6 +303,43 @@ mod tests {
             ..lay
         };
         assert!(!crate::shroud::pin_sites(&laid(&flush), bed));
+    }
+
+    /// A sheet a millimetre short of A7 has the fixture connector plate's
+    /// corner holes beside its own, a millimetre off. Those are not holes
+    /// in the panel: the two a lay leaves clear are the panel's.
+    #[test]
+    fn a_lay_counts_only_holes_the_panel_has() {
+        let bed = Bed::SwitchyardRev1;
+        let own = [[3.0, 3.0], [71.0, 3.0], [3.0, 101.0], [71.0, 101.0]];
+        let plate = [[71.0, 102.0], [3.0, 102.0]];
+        let panel = Panel {
+            width: 74.0,
+            height: 104.0,
+            outline: Vec::new(),
+            holes: own.iter().chain(&plate).map(|&at| (at, 2.1)).collect(),
+            tile_holes: plate.to_vec(),
+            fids_top: Vec::new(),
+            fids_bottom: Vec::new(),
+            mouse_bites: Vec::new(),
+            envelope: None,
+            shrouded: None,
+            face_down: false,
+        };
+        let contacts: Vec<PanelContact> = [[18.5, 52.0], [55.5, 52.0]]
+            .into_iter()
+            .map(|xy| PanelContact {
+                board: 0,
+                refdes: "TP1".into(),
+                path: String::new(),
+                role: Role::Ls,
+                ict: "ls".into(),
+                xy,
+            })
+            .collect();
+        let lay = lay(&panel, &contacts, bed).expect("a lay");
+        let laid: Vec<([f64; 2], f64)> = own.iter().map(|&at| (lay.apply(at), 2.1)).collect();
+        assert!(crate::shroud::pin_sites(&laid, bed), "{lay:?}");
     }
 
     #[test]

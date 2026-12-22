@@ -267,6 +267,7 @@ pub fn place(ipc: &Ipc2581, design: &Design, bed: Bed, footprints: Footprints) -
             })
             .collect(),
         holes: Vec::new(),
+        tile_holes: Vec::new(),
         fids_top: bed.fiducials(),
         fids_bottom: Vec::new(),
         mouse_bites: Vec::new(),

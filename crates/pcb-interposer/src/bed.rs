@@ -222,6 +222,7 @@ impl Bed {
             })
             .collect();
         panel.holes.clear();
+        panel.tile_holes.clear();
         panel.fids_top = self.fiducials();
         panel.fids_bottom.clear();
         panel.envelope = Some([x0, y0, x1, y1]);
