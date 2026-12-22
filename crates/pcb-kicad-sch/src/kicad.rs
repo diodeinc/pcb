@@ -202,35 +202,12 @@ fn make_ids_unique(root: &mut Sexpr) -> Vec<(Span, String)> {
 
 /// KiCad changed exact `~` field values and library pin names/numbers from
 /// empty to literal text in format 20250318. Normalize only those legacy
-/// contexts, not schematic text or labels. KiCad 10 also requires an explicit
-/// body-style declaration to retain legacy De Morgan drawings on reload.
+/// symbol/property contexts, not schematic text or labels.
 fn normalize_kicad_9(node: &mut Sexpr, parent: &str) {
     let SexprKind::List(items) = &mut node.kind else {
         return;
     };
     let tag = list_tag(items).unwrap_or("").to_owned();
-    if tag == "symbol"
-        && parent == "lib_symbols"
-        && !items
-            .iter()
-            .any(|child| child.as_list().and_then(list_tag) == Some("body_styles"))
-        && items.iter().any(|child| {
-            let Some(section) = child.as_list() else {
-                return false;
-            };
-            list_tag(section) == Some("symbol")
-                && section.len() > 2
-                && section
-                    .get(1)
-                    .and_then(Sexpr::as_atom)
-                    .is_some_and(|name| name.ends_with("_2"))
-        })
-    {
-        items.push(Sexpr::list(vec![
-            Sexpr::symbol("body_styles"),
-            Sexpr::symbol("demorgan"),
-        ]));
-    }
     let value_index = match tag.as_str() {
         "property" => Some(2 + private_offset(items)),
         "name" | "number" if parent == "pin" => Some(1),
@@ -1091,7 +1068,11 @@ fn parse_effects(items: SexprList<'_>) -> Result<ParsedTextEffects> {
 fn parse_font_effects(items: SexprList<'_>, mut effects: TextEffects) -> Result<TextEffects> {
     for item in items.children_from(1) {
         let Some(list) = SexprList::from_sexpr(item) else {
-            effects.font_unsupported.push(item.clone());
+            match item.as_atom() {
+                Some("bold") => effects.bold = true,
+                Some("italic") => effects.italic = true,
+                _ => effects.font_unsupported.push(item.clone()),
+            }
             continue;
         };
 
@@ -1754,52 +1735,117 @@ fn library_to_sexpr(library: &SymbolLibrary) -> Sexpr {
 
 const DEFAULT_PIN_NAMES_OFFSET_IU: i64 = 5080; // 0.508 mm = 20 mil KiCad default
 
+/// KiCad 10 symbol header tags in save order, with the defaults a root symbol gains.
+const HEADER_TAGS: [(&str, Option<bool>); 11] = [
+    ("extends", None),
+    ("power", None),
+    ("body_styles", None),
+    ("pin_numbers", None),
+    ("pin_names", None),
+    ("exclude_from_sim", Some(false)),
+    ("in_bom", Some(true)),
+    ("on_board", Some(true)),
+    ("in_pos_files", Some(true)),
+    ("duplicate_pin_numbers_are_jumpers", Some(false)),
+    ("jumper_pin_groups", None),
+];
+
 fn mm_to_iu(value: f64) -> i64 {
     (value * 10_000.0).round() as i64
 }
 
 fn normalize_symbol_definition(sexpr: &mut Sexpr) {
+    if let SexprKind::List(items) = &mut sexpr.kind
+        && list_tag(items) == Some("symbol")
+    {
+        canonicalize_symbol_children(items, true);
+    }
+}
+
+fn iu_to_sexpr(iu: i64) -> Sexpr {
+    if iu % 10_000 == 0 {
+        Sexpr::int(iu / 10_000)
+    } else {
+        Sexpr::float(iu as f64 / 10_000.0)
+    }
+}
+
+/// Normalize legacy syntax inside a library draw item in one pass: round float
+/// coordinates/sizes to IU, expand bare `hide`/`bold`/`italic` flags, drop
+/// `(color 0 0 0 0)`, add default pin-label `effects`, and sort pin `alternate`s.
+fn normalize_draw_item(sexpr: &mut Sexpr) {
     let SexprKind::List(items) = &mut sexpr.kind else {
         return;
     };
-    if list_tag(items) == Some("symbol") {
-        canonicalize_symbol_children(items, true);
+    let is_pin = list_tag(items) == Some("pin");
+    let mut i = 1;
+    while i < items.len() {
+        match &mut items[i].kind {
+            SexprKind::F64(value) => {
+                let rounded = iu_to_sexpr(mm_to_iu(*value));
+                if items[i].kind != rounded.kind {
+                    items[i] = rounded;
+                }
+            }
+            SexprKind::Symbol(sym) if matches!(sym.as_str(), "hide" | "bold" | "italic") => {
+                items[i] = bool_property_to_sexpr(sym, true);
+            }
+            SexprKind::List(list) => match list_tag(list) {
+                Some("color")
+                    if list.len() == 5 && list[1..].iter().all(|v| atom_f64(v) == Some(0.0)) =>
+                {
+                    items.remove(i);
+                    continue;
+                }
+                Some("name" | "number") if is_pin && list.len() == 2 => {
+                    list.push(text_effects_to_sexpr(&TextEffects::default(), None));
+                }
+                Some("alternate") if is_pin => {}
+                _ => normalize_draw_item(&mut items[i]),
+            },
+            _ => {}
+        }
+        i += 1;
+    }
+    if is_pin {
+        let start = items
+            .iter()
+            .rposition(|c| c.as_list().and_then(list_tag) != Some("alternate"))
+            .map_or(0, |i| i + 1);
+        if items.len() - start > 1 {
+            items[start..].sort_by(|a, b| child_atom(a).cmp(&child_atom(b)));
+        }
     }
 }
 
 /// Round-trip a library property through the field model so it compares and
 /// serializes the way KiCad 10 writes it.
-///
-/// KiCad stores `ki_keywords`, `ki_fp_filters`, and `ki_locked` as library
-/// symbol metadata rather than positioned `SCH_FIELD`s, omitting empty keyword
-/// and footprint-filter lists and resetting position/style to defaults on save.
 fn normalize_library_property(sexpr: Sexpr) -> Option<Sexpr> {
     let Some(mut field) = SexprList::from_sexpr(&sexpr).and_then(|list| parse_property(list).ok())
     else {
         return Some(sexpr);
     };
+    field
+        .unsupported
+        .retain(|item| item.as_list().and_then(list_tag) != Some("id"));
     match field.name.as_str() {
-        "ki_keywords" => {
-            if field.value.is_empty() {
-                return None;
-            }
-            field = SymbolField::new(field.name, field.value, Point::default()).with_hidden(true);
-        }
-        "ki_fp_filters" => {
-            let value = field
-                .value
-                .split([' ', '\t', '\r', '\n'])
-                .filter(|token| !token.is_empty())
-                .collect::<Vec<_>>()
-                .join(" ");
+        "ki_keywords" | "ki_fp_filters" => {
+            let value = if field.name == "ki_fp_filters" {
+                field
+                    .value
+                    .split([' ', '\t', '\r', '\n'])
+                    .filter(|token| !token.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            } else {
+                field.value
+            };
             if value.is_empty() {
                 return None;
             }
             field = SymbolField::new(field.name, value, Point::default()).with_hidden(true);
         }
-        "ki_locked" => {
-            field = SymbolField::new(field.name, "", Point::default());
-        }
+        "ki_locked" => field = SymbolField::new(field.name, "", Point::default()),
         _ => {}
     }
     Some(property_to_sexpr(&field, true))
@@ -1809,42 +1855,25 @@ fn normalize_library_property(sexpr: Sexpr) -> Option<Sexpr> {
 /// defaults (`offset 0.508` mm = 20 mil and `hide no`), and rounds custom
 /// offsets to schematic internal units.
 fn normalize_pin_visibility_attr(sexpr: &Sexpr, tag: &str, allow_offset: bool) -> Option<Sexpr> {
-    let items = sexpr.as_list()?;
-    let mut offset_iu = None;
-    let mut hide = false;
-    let mut extra = Vec::new();
-    for child in &items[1..] {
-        if child.as_atom() == Some("hide") {
-            hide = true;
-            continue;
-        }
-        let Some(list) = child.as_list() else {
-            extra.push(child.clone());
-            continue;
-        };
-        match list_tag(list) {
-            Some("offset") if allow_offset && list.len() == 2 => {
-                if let Some(value) = atom_f64(&list[1]) {
-                    let iu = mm_to_iu(value);
-                    offset_iu = (iu != DEFAULT_PIN_NAMES_OFFSET_IU).then_some(iu);
-                } else {
-                    extra.push(child.clone());
-                }
+    let (mut offset_iu, mut hide, mut extra) = (None, false, Vec::new());
+    for child in &sexpr.as_list()?[1..] {
+        match child.as_list() {
+            None if child.as_atom() == Some("hide") => hide = true,
+            Some([t, v])
+                if allow_offset && t.as_sym() == Some("offset") && atom_f64(v).is_some() =>
+            {
+                let iu = mm_to_iu(atom_f64(v).unwrap());
+                offset_iu = (iu != DEFAULT_PIN_NAMES_OFFSET_IU).then_some(iu);
             }
-            Some("hide") if list.len() == 2 => match list[1].as_atom() {
-                Some("yes") => hide = true,
-                Some("no") => hide = false,
-                _ => extra.push(child.clone()),
-            },
+            Some([t, v]) if t.as_sym() == Some("hide") && atom_bool(v).is_some() => {
+                hide = atom_bool(v).unwrap();
+            }
             _ => extra.push(child.clone()),
         }
     }
     let mut result = vec![Sexpr::symbol(tag)];
     if let Some(iu) = offset_iu {
-        result.push(Sexpr::list(vec![
-            Sexpr::symbol("offset"),
-            Sexpr::float(iu as f64 / 10_000.0),
-        ]));
+        result.push(Sexpr::list(vec![Sexpr::symbol("offset"), iu_to_sexpr(iu)]));
     }
     if hide {
         result.push(bool_property_to_sexpr("hide", true));
@@ -1853,94 +1882,34 @@ fn normalize_pin_visibility_attr(sexpr: &Sexpr, tag: &str, allow_offset: bool) -
     (result.len() > 1).then(|| Sexpr::list(result))
 }
 
-fn bool_attr_value(sexpr: &Sexpr) -> Option<bool> {
-    let list = sexpr.as_list()?;
-    if list.len() != 2 {
-        return None;
-    }
-    match list[1].as_atom() {
-        Some("yes") => Some(true),
-        Some("no") => Some(false),
-        _ => None,
-    }
+/// The atom after a list's tag, such as a symbol's name.
+fn child_atom(sexpr: &Sexpr) -> Option<&str> {
+    sexpr.as_list()?.get(1)?.as_atom()
 }
 
-/// KiCad writes a library symbol as its header attributes, then properties,
-/// then unit sub-symbols, then `embedded_fonts`, and sorts each unit's draw
-/// items. Normalize KiCad 10 defaults and impose that order in one pass so a
-/// definition compares and serializes the same however its source wrote it.
+/// Unit names end in `_<unit>_<body_style>`, KiCad's unit sort key.
+fn unit_sort_key(unit: &Sexpr) -> (Option<u32>, Option<u32>) {
+    let mut suffix = child_atom(unit)
+        .unwrap_or("")
+        .rsplit('_')
+        .map(|part| part.parse::<u32>().ok());
+    let body_style = suffix.next().flatten();
+    (suffix.next().flatten(), body_style)
+}
+
+/// KiCad writes a library symbol as its ordered header attributes, properties,
+/// unit sub-symbols (with sorted draw items), then `embedded_fonts`. Normalize
+/// KiCad 10 defaults and impose that order in one pass.
 fn canonicalize_symbol_children(items: &mut Vec<Sexpr>, top_level: bool) {
     if items.len() <= 2 && !top_level {
         return;
     }
-    let mut header_before_flags = Vec::new();
-    let mut header_after_flags = Vec::new();
-    let mut is_derived = false;
-    let mut exclude_from_sim: Option<bool> = None;
-    let mut in_bom: Option<bool> = None;
-    let mut on_board: Option<bool> = None;
-    let mut in_pos_files: Option<bool> = None;
-    let mut duplicate_pin_numbers_are_jumpers: Option<bool> = None;
-    let mut properties = Vec::new();
-    let mut draw_items = Vec::new();
-    let mut units = Vec::new();
-    let mut embedded_fonts = Vec::new();
+    let (mut header, mut properties) = (Vec::new(), Vec::new());
+    let (mut graphics, mut pins) = (Vec::new(), Vec::new());
+    let (mut units, mut embedded_fonts) = (Vec::new(), Vec::new());
     for mut child in items.split_off(2) {
         match child.as_list().and_then(list_tag) {
             Some("property") => properties.extend(normalize_library_property(child)),
-            Some("extends") if top_level => {
-                if child
-                    .as_list()
-                    .and_then(|list| list.get(1)?.as_atom())
-                    .is_some_and(|parent| !parent.is_empty())
-                {
-                    is_derived = true;
-                }
-                header_before_flags.push(child);
-            }
-            Some("pin_names") if top_level => {
-                header_before_flags.extend(normalize_pin_visibility_attr(
-                    &child,
-                    "pin_names",
-                    true,
-                ));
-            }
-            Some("pin_numbers") if top_level => {
-                header_before_flags.extend(normalize_pin_visibility_attr(
-                    &child,
-                    "pin_numbers",
-                    false,
-                ));
-            }
-            Some("power") if top_level => {
-                if child.as_list().is_some_and(|list| list.len() == 1) {
-                    child = Sexpr::list(vec![Sexpr::symbol("power"), Sexpr::symbol("global")]);
-                }
-                header_before_flags.push(child);
-            }
-            Some("body_styles") if top_level => header_before_flags.push(child),
-            Some("exclude_from_sim") if top_level => match bool_attr_value(&child) {
-                Some(value) => exclude_from_sim = Some(value),
-                None => header_after_flags.push(child),
-            },
-            Some("in_bom") if top_level => match bool_attr_value(&child) {
-                Some(value) => in_bom = Some(value),
-                None => header_after_flags.push(child),
-            },
-            Some("on_board") if top_level => match bool_attr_value(&child) {
-                Some(value) => on_board = Some(value),
-                None => header_after_flags.push(child),
-            },
-            Some("in_pos_files") if top_level => match bool_attr_value(&child) {
-                Some(value) => in_pos_files = Some(value),
-                None => header_after_flags.push(child),
-            },
-            Some("duplicate_pin_numbers_are_jumpers") if top_level => {
-                match bool_attr_value(&child) {
-                    Some(value) => duplicate_pin_numbers_are_jumpers = Some(value),
-                    None => header_after_flags.push(child),
-                }
-            }
             Some("symbol") => {
                 if let SexprKind::List(sub_items) = &mut child.kind {
                     canonicalize_symbol_children(sub_items, false);
@@ -1948,74 +1917,133 @@ fn canonicalize_symbol_children(items: &mut Vec<Sexpr>, top_level: bool) {
                 units.push(child);
             }
             Some("embedded_fonts") => embedded_fonts.push(child),
-            Some(
-                "arc" | "bezier" | "circle" | "polyline" | "rectangle" | "text" | "text_box"
-                | "pin",
-            ) => draw_items.push(child),
-            _ => header_after_flags.push(child),
+            Some("pin") => {
+                normalize_draw_item(&mut child);
+                pins.push(child);
+            }
+            Some("arc" | "bezier" | "circle" | "polyline" | "rectangle" | "text" | "text_box") => {
+                normalize_draw_item(&mut child);
+                graphics.push(child);
+            }
+            // KiCad ignores an empty parent.
+            Some("extends") if top_level && child_atom(&child).is_none_or(str::is_empty) => {}
+            Some("power") if top_level && child.as_list().is_some_and(|list| list.len() == 1) => {
+                header.push(Sexpr::list(vec![
+                    Sexpr::symbol("power"),
+                    Sexpr::symbol("global"),
+                ]));
+            }
+            Some(tag @ ("pin_numbers" | "pin_names")) if top_level => {
+                header.extend(normalize_pin_visibility_attr(
+                    &child,
+                    tag,
+                    tag == "pin_names",
+                ));
+            }
+            _ => header.push(child),
         }
     }
-    properties.sort_by_cached_key(|property| {
-        let name = symbol_property_name(property);
-        (field_rank(name), name.to_owned())
+    let has = |header: &[Sexpr], tag: &str| {
+        header
+            .iter()
+            .any(|child| child.as_list().and_then(list_tag) == Some(tag))
+    };
+    if top_level && !has(&header, "extends") {
+        for (name, default) in HEADER_TAGS {
+            if let Some(default) = default
+                && !has(&header, name)
+            {
+                header.push(bool_property_to_sexpr(name, default));
+            }
+        }
+        // KiCad 10 deletes De Morgan drawings that the symbol does not declare.
+        if !has(&header, "body_styles")
+            && units
+                .iter()
+                .any(|u| u.as_list().is_some_and(|l| l.len() > 2) && unit_sort_key(u).1 == Some(2))
+        {
+            header.push(Sexpr::list(vec![
+                Sexpr::symbol("body_styles"),
+                Sexpr::symbol("demorgan"),
+            ]));
+        }
+        let legacy_description = properties
+            .iter()
+            .position(|property| symbol_property_name(property) == "ki_description")
+            .and_then(|index| {
+                parse_property(SexprList::from_sexpr(&properties.remove(index))?).ok()
+            })
+            .map_or_else(String::new, |field| field.value.trim_ascii().to_owned());
+        for (i, name) in MANDATORY_FIELDS.into_iter().enumerate() {
+            if !properties.iter().any(|p| symbol_property_name(p) == name) {
+                let value = if name == "Description" {
+                    &legacy_description
+                } else {
+                    ""
+                };
+                properties.push(property_to_sexpr(
+                    &SymbolField::new(name, value, Point::default()).with_hidden(i >= 2),
+                    true,
+                ));
+            }
+        }
+        if !graphics.is_empty() || !pins.is_empty() {
+            let name = items.get(1).and_then(Sexpr::as_atom).unwrap_or("");
+            let unit_name = format!("{}_1_1", name.rsplit(':').next().unwrap_or(name));
+            let index = units
+                .iter()
+                .position(|unit| child_atom(unit) == Some(&unit_name))
+                .unwrap_or_else(|| {
+                    units.push(Sexpr::list(vec![
+                        Sexpr::symbol("symbol"),
+                        Sexpr::string(unit_name),
+                    ]));
+                    units.len() - 1
+                });
+            if let Some(unit) = units[index].as_list_mut() {
+                unit.append(&mut graphics);
+                unit.append(&mut pins);
+                canonicalize_symbol_children(unit, false);
+            }
+        }
+        if embedded_fonts.is_empty() {
+            embedded_fonts.push(bool_property_to_sexpr("embedded_fonts", false));
+        }
+    }
+    header.sort_by_key(|child| {
+        let tag = child.as_list().and_then(list_tag);
+        HEADER_TAGS
+            .iter()
+            .position(|(name, _)| Some(*name) == tag)
+            .unwrap_or(HEADER_TAGS.len())
     });
-    draw_items.sort_by(|a, b| {
+    properties.sort_by_key(|property| field_rank(symbol_property_name(property)));
+    graphics.sort_by_cached_key(|item| {
+        let item = item.as_list().unwrap_or_default();
+        (draw_item_rank(item), draw_item_sort_key(item))
+    });
+    pins.sort_by(|a, b| {
         let (a, b) = (
             a.as_list().unwrap_or_default(),
             b.as_list().unwrap_or_default(),
         );
-        draw_item_rank(a)
-            .cmp(&draw_item_rank(b))
-            .then_with(|| natord::compare(pin_number(a), pin_number(b)))
+        natord::compare(pin_number(a), pin_number(b))
             .then_with(|| draw_item_sort_key(a).cmp(&draw_item_sort_key(b)))
     });
-    // Unit names end in `_<unit>_<body_style>`, KiCad's unit sort key.
-    units.sort_by_cached_key(|unit| {
-        let name = unit.as_list().and_then(|list| list.get(1)?.as_str());
-        let mut suffix = name
-            .unwrap_or("")
-            .rsplit('_')
-            .map(|part| part.parse::<u32>().ok());
-        let body_style = suffix.next().flatten();
-        (suffix.next().flatten(), body_style)
-    });
-    items.extend(header_before_flags);
-    if top_level {
-        // KiCad 10 always emits these five root-symbol flags in this order
-        // (SCH_IO_KICAD_SEXPR_LIB_CACHE::SaveSymbol); normalize omitted KiCad 8/9
-        // defaults on root symbols, while preserving explicit flags on derived symbols.
-        for (name, value, default) in [
-            ("exclude_from_sim", exclude_from_sim, false),
-            ("in_bom", in_bom, true),
-            ("on_board", on_board, true),
-            ("in_pos_files", in_pos_files, true),
-            (
-                "duplicate_pin_numbers_are_jumpers",
-                duplicate_pin_numbers_are_jumpers,
-                false,
-            ),
-        ] {
-            if let Some(flag) = value.or_else(|| (!is_derived).then_some(default)) {
-                items.push(bool_property_to_sexpr(name, flag));
-            }
-        }
-        if !is_derived && embedded_fonts.is_empty() {
-            embedded_fonts.push(bool_property_to_sexpr("embedded_fonts", false));
-        }
-    }
-    items.extend(header_after_flags);
+    units.sort_by_cached_key(unit_sort_key);
+    items.extend(header);
     items.extend(properties);
-    items.extend(draw_items);
+    items.extend(graphics);
+    items.extend(pins);
     items.extend(units);
     items.extend(embedded_fonts);
 }
 
-/// `KICAD_T` order of the items a library unit can hold.
+/// `KICAD_T` order of the graphics a library unit can hold; pins follow them.
 fn draw_item_rank(items: &[Sexpr]) -> u8 {
     match list_tag(items) {
         Some("text") => 1,
         Some("text_box") => 2,
-        Some("pin") => 3,
         _ => 0,
     }
 }
@@ -2819,8 +2847,10 @@ mod tests {
         assert_eq!(symbol(&modern), "~");
         assert_eq!(symbol(&legacy), "");
         let exported = legacy.pages[0].to_kicad_sch();
-        assert!(exported.contains("(name \"\")"));
-        assert!(exported.contains("(number \"\")"));
+        assert!(exported.contains("(name \"\""));
+        assert!(exported.contains("(number \"\""));
+        assert!(!exported.contains("(name \"~\")"));
+        assert!(!exported.contains("(number \"~\")"));
         assert!(exported.contains("(text \"~\""));
         assert_eq!(SchDocument::from_kicad_sch(&exported).unwrap(), legacy);
         assert_eq!(
@@ -3026,26 +3056,6 @@ mod tests {
     }
 
     #[test]
-    fn symbol_definition_properties_have_canonical_order() {
-        let first = SymbolDefinition::from_kicad_symbol_sexpr(
-            r#"(symbol "Device:R"
-              (property "Reference" "R")
-              (property "Value" "1k")
-              (property "Manufacturer" "Example"))"#,
-        )
-        .unwrap();
-        let reordered = SymbolDefinition::from_kicad_symbol_sexpr(
-            r#"(symbol "Device:R"
-              (property "Manufacturer" "Example")
-              (property "Reference" "R")
-              (property "Value" "1k"))"#,
-        )
-        .unwrap();
-
-        assert_eq!(first, reordered);
-    }
-
-    #[test]
     fn symbol_definition_children_have_canonical_order() {
         let kicad_order = SymbolDefinition::from_kicad_symbol_sexpr(
             r#"(symbol "Device:L"
@@ -3090,6 +3100,9 @@ mod tests {
                 "duplicate_pin_numbers_are_jumpers",
                 "property",
                 "property",
+                "property",
+                "property",
+                "property",
                 "symbol",
                 "embedded_fonts"
             ]
@@ -3115,35 +3128,19 @@ mod tests {
     }
 
     #[test]
-    fn hides_internal_metadata_in_symbol_definitions() {
-        let definition = SymbolDefinition::from_kicad_symbol_sexpr(
-            r#"(symbol "Device:R"
-              (property "Reference" "R" (at 0 2.54 0))
-              (property "ki_keywords" "R res resistor" (at 0 0 0)
-                (effects (font (size 1.27 1.27))))
-              (property "ki_fp_filters" "R_*" (at 0 0 0)
-                (effects (font (size 1.27 1.27))))
-            )"#,
-        )
-        .expect("parse symbol definition");
-
-        let symbol = definition.sexpr.as_list().expect("symbol sexpr");
-        let keywords = find_property(symbol, "ki_keywords").expect("keywords property");
-        let filters = find_property(symbol, "ki_fp_filters").expect("filters property");
-
-        assert!(find_child(keywords, "hide").is_some());
-        assert!(find_child(filters, "hide").is_some());
-    }
-
-    #[test]
-    fn normalizes_default_pin_names_and_pin_numbers_like_kicad_10() {
+    fn normalizes_symbol_definitions_like_kicad_10() {
         let parse = |body: &str| {
-            SymbolDefinition::from_kicad_symbol_sexpr(&format!(r#"(symbol "Device:J" {body})"#))
-                .unwrap()
+            let def = SymbolDefinition::from_kicad_symbol_sexpr(&format!(
+                r#"(symbol "Device:J" {body})"#
+            ))
+            .unwrap();
+            let mut again = (*def.sexpr).clone();
+            normalize_symbol_definition(&mut again);
+            assert_eq!(*def.sexpr, again, "not idempotent: {body}");
+            def
         };
         for (input, expected) in [
-            ("(pin_numbers (hide no)) (pin_names (offset 0.508))", ""),
-            ("(pin_names (offset 0.5080) (hide no))", ""),
+            ("(pin_numbers (hide no)) (pin_names (offset 0.5080))", ""),
             (
                 "(pin_numbers hide) (pin_names (offset 0.508) (hide yes))",
                 "(pin_numbers (hide yes)) (pin_names (hide yes))",
@@ -3158,103 +3155,96 @@ mod tests {
             ),
             ("(power)", "(power global)"),
             (
-                "(pin_names (offset 0.508)) (exclude_from_sim no) (in_bom yes) (on_board yes)",
-                "(exclude_from_sim no) (in_bom yes) (on_board yes) (in_pos_files yes) (duplicate_pin_numbers_are_jumpers no) (embedded_fonts no)",
+                "(in_bom no) (pin_names (offset 1)) (pin_numbers hide) (body_styles demorgan) (power local)",
+                "(power local) (body_styles demorgan) (pin_numbers (hide yes)) (pin_names (offset 1)) (in_bom no)",
             ),
             ("(on_board yes) (in_bom yes) (exclude_from_sim no)", ""),
+            (
+                r#"(extends "") (duplicate_pin_numbers_are_jumpers yes)"#,
+                "(duplicate_pin_numbers_are_jumpers yes)",
+            ),
+            (
+                r#"(property "Reference" "J" (id 0) (at 0 0 0) (effects (font (size 1.27 1.27) italic) hide))"#,
+                r#"(property "Reference" "J" (at 0 0 0) (show_name no) (do_not_autoplace no) (hide yes) (effects (font (size 1.27 1.27) (italic yes))))"#,
+            ),
+            (
+                r#"(property "ki_description" " legacy " (at 1 1 0))"#,
+                r#"(property "Description" "legacy" (at 0 0 0) (hide yes))"#,
+            ),
+            (
+                r#"(property "ki_description" "old" (at 1 1 0)) (property "Description" "new" (at 1 2 0))"#,
+                r#"(property "Description" "new" (at 1 2 0))"#,
+            ),
+            (
+                r#"(property "ki_keywords" "rf sma" (at 0 -19 90) (show_name yes))
+                   (property "ki_fp_filters" "  SMA*\t\r\nBNC*\u{00A0}X  " (at 0 -22 0))
+                   (property "ki_locked" "1" (at 1 2 90) (hide yes))"#,
+                r#"(property "ki_locked" "" (at 0 0 0))
+                   (property "ki_keywords" "rf sma" (at 0 0 0) (hide yes))
+                   (property "ki_fp_filters" "SMA* BNC*\u{00A0}X" (at 0 0 0) (hide yes))"#,
+            ),
+            (
+                r#"(property "ki_keywords" "" (at 0 0 0)) (property "ki_fp_filters" " \t\r\n " (at 0 0 0))"#,
+                "",
+            ),
+            (
+                r#"(pin passive line (at 1.00004 0.00 0) (length 2.54) hide (name "~") (number "1") (alternate "Z" input line) (alternate "A" output line))"#,
+                r#"(symbol "J_1_1" (pin passive line (at 1 0 0) (length 2.54) (hide yes) (name "~" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27)))) (alternate "A" output line) (alternate "Z" input line)))"#,
+            ),
+            (
+                r#"(property "Manufacturer" "Example") (property "Reference" "J") (property "Value" "1k")"#,
+                r#"(property "Reference" "J") (property "Value" "1k") (property "Manufacturer" "Example")"#,
+            ),
+            (
+                r#"(symbol "J_1_2" (circle (center 0 0) (radius 1) (stroke (width 0) (type default) (color 0 0 0 0)) (fill (type none) (color 0 0 0 0))))"#,
+                r#"(body_styles demorgan) (symbol "J_1_2" (circle (center 0 0) (radius 1) (stroke (width 0) (type default)) (fill (type none))))"#,
+            ),
         ] {
             assert_eq!(parse(input), parse(expected), "{input}");
         }
-        assert_ne!(parse("(pin_names (offset 0.254))"), parse(""));
-        assert_ne!(parse("(in_pos_files no)"), parse(""));
-        assert_ne!(parse("(duplicate_pin_numbers_are_jumpers yes)"), parse(""));
-        assert_ne!(parse("(embedded_fonts yes)"), parse(""));
-        // Derived symbols (`extends`) do not get root-symbol default flags injected,
-        // but preserve any explicit flags they declare.
+        for (a, b) in [
+            ("(pin_names (offset 0.254))", ""),
+            ("(in_pos_files no)", ""),
+            ("(duplicate_pin_numbers_are_jumpers yes)", ""),
+            ("(embedded_fonts yes)", ""),
+            (
+                r#"(property "ki_keywords" "rf bnc" (at 0 0 0))"#,
+                r#"(property "ki_keywords" "rf sma" (at 0 0 0))"#,
+            ),
+            (
+                r#"(property "A" "1" (at 0 0 0)) (property "B" "2" (at 0 0 0))"#,
+                r#"(property "B" "2" (at 0 0 0)) (property "A" "1" (at 0 0 0))"#,
+            ),
+        ] {
+            assert_ne!(parse(a), parse(b), "{a} vs {b}");
+        }
+        // Empty lists, repeated nodes, and a derived symbol's description survive.
+        for (input, kept) in [
+            ("(future ())", "future"),
+            (
+                r#"(jumper_pin_groups ("1" "2")) (jumper_pin_groups ("3" "4"))"#,
+                "\"1\" \"2\"",
+            ),
+            (
+                r#"(extends "Base") (property "ki_description" "old" (at 0 0 0))"#,
+                "old",
+            ),
+        ] {
+            let text = parse(input).sexpr.to_string();
+            assert!(text.contains(kept), "{input}: {text}");
+        }
+        // Derived symbols (`extends`) preserve explicit flags without gaining root defaults.
         let derived = parse(r#"(extends "Base")"#);
-        let derived_items = derived.sexpr.as_list().expect("derived symbol list");
-        assert!(find_child(derived_items, "in_pos_files").is_none());
-        assert!(find_child(derived_items, "embedded_fonts").is_none());
-
-        let derived_with_flags =
+        assert_eq!(derived.sexpr.as_list().unwrap().len(), 3);
+        let derived_flags =
             parse(r#"(extends "Base") (duplicate_pin_numbers_are_jumpers yes) (in_bom no)"#);
-        assert_ne!(derived_with_flags, derived);
-        let derived_flag_items = derived_with_flags
-            .sexpr
-            .as_list()
-            .expect("derived symbol with flags");
         assert_eq!(
-            find_child(derived_flag_items, "in_bom").and_then(|list| list.get(1)?.as_atom()),
-            Some("no")
-        );
-        assert_eq!(
-            find_child(derived_flag_items, "duplicate_pin_numbers_are_jumpers")
-                .and_then(|list| list.get(1)?.as_atom()),
-            Some("yes")
-        );
-        assert!(find_child(derived_flag_items, "in_pos_files").is_none());
-
-        // An empty `(extends "")` is ignored by KiCad, so treat it as a root symbol
-        // and preserve explicit flags such as `duplicate_pin_numbers_are_jumpers`.
-        let empty_extends = parse(r#"(extends "") (duplicate_pin_numbers_are_jumpers yes)"#);
-        let empty_extends_items = empty_extends.sexpr.as_list().expect("empty extends list");
-        assert_eq!(
-            find_child(empty_extends_items, "duplicate_pin_numbers_are_jumpers")
-                .and_then(|list| list.get(1)?.as_atom()),
-            Some("yes")
-        );
-        assert_eq!(
-            find_child(empty_extends_items, "in_pos_files").and_then(|list| list.get(1)?.as_atom()),
-            Some("yes")
-        );
-    }
-
-    #[test]
-    fn normalizes_library_metadata_properties_like_kicad_10() {
-        let parse = |props: &str| {
-            SymbolDefinition::from_kicad_symbol_sexpr(&format!(
-                r#"(symbol "Connector:SMA"
-                  (property "Reference" "J" (at 0 2.54 0) (effects (font (size 1.27 1.27))))
-                  {props})"#
-            ))
-            .unwrap()
-        };
-        let displaced = parse(
-            r#"(property "Description" "Coax connector" (at 0 -5.08 0) (hide yes)
-                 (effects (font (size 1.27 1.27))))
-               (property "ki_keywords" "rf sma" (at 0 -19.54 90)
-                 (show_name yes) (do_not_autoplace yes)
-                 (effects (font (size 2.54 2.54) (bold yes)) (justify left)))
-               (property "ki_fp_filters" "  SMA*\t\r\nBNC*\u{00A0}X  " (at 0 -22.08 0)
-                 (effects (font (size 1.27 1.27)) (hide yes)))
-               (property "ki_locked" "1" (at 1 2 90) (hide yes)
-                 (effects (font (size 2.54 2.54))))"#,
-        );
-        let kicad_saved = parse(
-            r#"(property "Description" "Coax connector" (at 0 -5.08 0)
-                 (show_name no) (do_not_autoplace no) (hide yes) (effects (font (size 1.27 1.27))))
-               (property "ki_locked" "" (at 0 0 0)
-                 (show_name no) (do_not_autoplace no) (effects (font (size 1.27 1.27))))
-               (property "ki_keywords" "rf sma" (at 0 0 0)
-                 (show_name no) (do_not_autoplace no) (hide yes) (effects (font (size 1.27 1.27))))
-               (property "ki_fp_filters" "SMA* BNC*\u{00A0}X" (at 0 0 0)
-                 (show_name no) (do_not_autoplace no) (hide yes) (effects (font (size 1.27 1.27))))"#,
-        );
-        assert_eq!(displaced, kicad_saved);
-        assert_eq!(
-            parse(
-                r#"(property "ki_keywords" "" (at 0 -19.54 0) (hide yes) (effects (font (size 1.27 1.27))))
-                   (property "ki_fp_filters" " \t\r\n " (at 0 -22.08 0) (hide yes) (effects (font (size 1.27 1.27))))"#
-            ),
-            parse("")
-        );
-        assert_ne!(
-            parse(
-                r#"(property "ki_keywords" "rf bnc" (at 0 0 0) (hide yes) (effects (font (size 1.27 1.27))))"#
-            ),
-            parse(
-                r#"(property "ki_keywords" "rf sma" (at 0 0 0) (hide yes) (effects (font (size 1.27 1.27))))"#
-            )
+            derived_flags.sexpr.as_list().unwrap()[2..],
+            [
+                Sexpr::list(vec![Sexpr::symbol("extends"), Sexpr::string("Base")]),
+                bool_property_to_sexpr("in_bom", false),
+                bool_property_to_sexpr("duplicate_pin_numbers_are_jumpers", true),
+            ]
         );
     }
 
