@@ -54,10 +54,28 @@ pub struct Outcome {
     pub violations: usize,
 }
 
+/// Make `dir` ready to keep one run's attempts: a new directory, or an
+/// empty one. Every run numbers its attempts from one, so files an earlier
+/// run left there would pass for this run's. For calling before anything
+/// changes the board, so that a directory that cannot be used costs the
+/// board nothing.
+pub fn keep_in(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
+    let mut left = std::fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))?;
+    if left.next().is_some() {
+        bail!(
+            "{} is not empty: routing files are kept in a new or an empty directory, where no \
+             earlier run's can pass for this run's",
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
 /// Route the interposer board at `board` with `router`, and leave the best
 /// attempt there. Fails, with the board as it was, when routing moved or
 /// dropped a footprint: placement is not routing's to change. `keep` is a
-/// directory for each attempt's intermediate files.
+/// directory for each attempt's intermediate files ([`keep_in`]).
 pub fn route(
     board: &Path,
     bed: Bed,
@@ -126,15 +144,18 @@ pub fn route(
             );
             routed = run_router(attempt, repair + 1);
         }
-        keep_as(attempt, "routed.kicad_pcb", board)?;
+        // A file that could not be kept waits, like a routing error, until
+        // the guards are off and GND is stitched.
+        let kept = keep_as(attempt, "routed.kicad_pcb", board);
         guard::remove(board, &rules)?;
         // Stitch whatever board state routing left behind — a partial
         // result published before a routing error still gets a coherent
         // GND — then surface the routing error.
         let vias = stitch::stitch(board, &sites, &rules)?;
         anstream::println!("✓ Stitched {vias} GND vias");
-        keep_as(attempt, "stitched.kicad_pcb", board)?;
+        let kept = kept.and_then(|()| keep_as(attempt, "stitched.kicad_pcb", board));
         routed?;
+        kept?;
         let moved = place::moved(&poses, &String::from_utf8_lossy(&read()?));
         if !moved.is_empty() {
             write(&generated)?;
@@ -189,4 +210,22 @@ pub fn route(
 
 fn plural(count: usize) -> &'static str {
     if count == 1 { "" } else { "s" }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::keep_in;
+
+    #[test]
+    fn keeps_only_in_a_new_or_an_empty_directory() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path().join("kept/here");
+        keep_in(&dir).expect("a new directory");
+        keep_in(&dir).expect("an empty directory");
+        std::fs::create_dir(dir.join("attempt-1")).expect("an earlier run's attempt");
+        assert!(keep_in(&dir).is_err(), "an earlier run's files");
+        let file = temp.path().join("routing.log");
+        std::fs::write(&file, "").expect("write file");
+        assert!(keep_in(&file).is_err(), "a file");
+    }
 }

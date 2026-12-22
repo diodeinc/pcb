@@ -38,7 +38,8 @@ export does not do:
 | Stitch | `stitch` | `stitch.py` | GND is not routed: vias tie the two pours together around what the router drew. |
 | Check | `stitch`, `repair` | `unconnected.py`, `repair.py` | FreeRouting reports nets complete that it left open. A board with gaps is routed afresh, up to three attempts, and the best is kept. |
 
-`--keep-routing <dir>` keeps each attempt's DSN and boards.
+`--keep-routing <dir>` keeps each attempt's DSN and boards, in a new or an
+empty directory.
 
 ## The scripts
 

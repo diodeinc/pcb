@@ -336,8 +336,9 @@ struct InterposerArgs {
     /// to clear them
     #[arg(long, requires = "project")]
     allow_under_shroud: bool,
-    /// Keep each routing attempt's files in this directory: the DSN as
-    /// FreeRouting was handed it, and the board before and after stitching
+    /// Keep each routing attempt's files in this directory, a new or an
+    /// empty one: the DSN as FreeRouting was handed it, and the board
+    /// before and after stitching
     #[arg(long, requires = "route", value_hint = clap::ValueHint::DirPath)]
     keep_routing: Option<PathBuf>,
     /// Also export the finished board as manufacturing IPC-2581 XML
@@ -805,6 +806,10 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
                     );
                 }
                 return Ok(());
+            }
+            // Before a project gives up its routing to be routed again.
+            if let Some(dir) = &keep_routing {
+                pcb_interposer::route::keep_in(dir).context("--keep-routing")?;
             }
             let output = match (&project, output) {
                 (Some(dir), _) => interposer_project(&input, &options, dir, route, allow_under_shroud)?,

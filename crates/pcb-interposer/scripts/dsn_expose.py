@@ -142,10 +142,10 @@ def expose(src, exposed, hot_names):
 
 
 if __name__ == "__main__":
-    with open(sys.argv[1]) as source:
+    with open(sys.argv[1], encoding="utf-8") as source:
         req = json.load(source)
-    with open(req["dsn"]) as source:
+    with open(req["dsn"], encoding="utf-8") as source:
         dsn = source.read()
     dsn = expose(dsn, req["exposed"], req["hot_classes"])
-    with open(req["dsn"], "w") as out:
+    with open(req["dsn"], "w", encoding="utf-8") as out:
         out.write(dsn)

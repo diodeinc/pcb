@@ -36,13 +36,13 @@ RIM_DIRECTIONS = [(0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1), (-1, 0), 
 
 def request():
     """The request this script was run with."""
-    with open(sys.argv[1]) as source:
+    with open(sys.argv[1], encoding="utf-8") as source:
         return json.load(source)
 
 
 def reply(**found):
     """Write the script's reply."""
-    with open(sys.argv[2], "w") as out:
+    with open(sys.argv[2], "w", encoding="utf-8") as out:
         json.dump(found, out)
 
 
