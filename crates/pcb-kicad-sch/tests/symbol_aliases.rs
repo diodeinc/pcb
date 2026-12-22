@@ -329,6 +329,171 @@ fn explicit_library_replacement_is_not_mistaken_for_a_cache_rename() {
 }
 
 #[test]
+fn kicad_normalized_lib_symbol_is_unchanged_without_creating_duplicate_alias() {
+    let (netlist, base_id, generated) = renumber_fixture_with_default_pin_names();
+    let saved_source = generated.pages[0]
+        .to_kicad_sch()
+        .replace("(generator \"diode\")", "(generator \"eeschema\")");
+    assert!(!saved_source.contains("(offset 0.508)"));
+    assert!(!saved_source.contains("(at 0 -19.54 0)"));
+
+    let reopened = SchDocument::from_kicad_sch(&saved_source).unwrap();
+    let plan = plan_reconciliation(Some(&reopened), &netlist, "Normalized.kicad_sch").unwrap();
+    assert!(plan.is_empty(), "{:#?}", plan.edits());
+    let applied = plan.apply(Some(&reopened)).unwrap();
+    assert!(
+        patch_page_source(&saved_source, &applied.pages[0])
+            .unwrap()
+            .is_none(),
+        "KiCad-normalized lib_symbols must report schematic unchanged"
+    );
+    assert_eq!(resistor_def_ids(&applied, &base_id), vec![&base_id]);
+    for path in ["A.R", "B.R", "C.R"] {
+        assert_eq!(managed(&applied, path).lib_name, None);
+    }
+}
+
+#[test]
+fn existing_redundant_duplicate_alias_collapses_back_to_base_definition() {
+    let netlist = common::compile_fixture("analysis", "renumber_after.zen");
+    let mut saved = plan_reconciliation(None, &netlist, "Duplicate.kicad_sch")
+        .unwrap()
+        .apply(None)
+        .unwrap();
+    let base_id = managed(&saved, "A.R").lib_id.clone();
+    let base = saved.pages[0].library.definitions[&base_id].clone();
+    let duplicate = base.renamed(&format!("{base_id}_1")).unwrap();
+    saved.pages[0]
+        .library
+        .definitions
+        .insert(duplicate.lib_id.clone(), duplicate.clone());
+    for path in ["A.R", "B.R"] {
+        managed_mut(&mut saved, path).lib_name = Some(duplicate.lib_id.clone());
+    }
+
+    let applied = plan_reconciliation(Some(&saved), &netlist, "Duplicate.kicad_sch")
+        .unwrap()
+        .apply(Some(&saved))
+        .unwrap();
+    assert_eq!(resistor_def_ids(&applied, &base_id), vec![&base_id]);
+    assert_eq!(applied.pages[0].library.definitions[&base_id], base);
+    for path in ["A.R", "B.R", "C.R"] {
+        assert_eq!(managed(&applied, path).lib_name, None);
+    }
+
+    let source = applied.pages[0].to_kicad_sch();
+    let reopened = SchDocument::from_kicad_sch(&source).unwrap();
+    let second = plan_reconciliation(Some(&reopened), &netlist, "Duplicate.kicad_sch").unwrap();
+    assert!(second.is_empty(), "{:#?}", second.edits());
+}
+
+#[test]
+fn updating_shared_lib_symbol_for_all_instances_updates_in_place_without_duplicate_alias() {
+    let mut netlist = common::compile_fixture("analysis", "renumber_after.zen");
+    let saved = plan_reconciliation(None, &netlist, "SharedUpdate.kicad_sch")
+        .unwrap()
+        .apply(None)
+        .unwrap();
+    let base_id = managed(&saved, "A.R").lib_id.clone();
+    let updated = with_circle(&saved.pages[0].library.definitions[&base_id], 3.81);
+    set_resistor_symbols(
+        &mut netlist,
+        &format_tree(&updated.sexpr, FormatMode::Normal),
+    );
+
+    let applied = plan_reconciliation(Some(&saved), &netlist, "SharedUpdate.kicad_sch")
+        .unwrap()
+        .apply(Some(&saved))
+        .unwrap();
+    assert_eq!(resistor_def_ids(&applied, &base_id), vec![&base_id]);
+    assert_eq!(applied.pages[0].library.definitions[&base_id], updated);
+    for path in ["A.R", "B.R", "C.R"] {
+        assert_eq!(managed(&applied, path).lib_name, None);
+    }
+
+    let source = applied.pages[0].to_kicad_sch();
+    let reopened = SchDocument::from_kicad_sch(&source).unwrap();
+    let second = plan_reconciliation(Some(&reopened), &netlist, "SharedUpdate.kicad_sch").unwrap();
+    assert!(second.is_empty(), "{:#?}", second.edits());
+}
+
+#[test]
+fn real_lib_symbol_difference_for_one_instance_allocates_distinct_alias() {
+    let mut netlist = common::compile_fixture("analysis", "renumber_after.zen");
+    let saved = plan_reconciliation(None, &netlist, "Diverged.kicad_sch")
+        .unwrap()
+        .apply(None)
+        .unwrap();
+    let base_id = managed(&saved, "A.R").lib_id.clone();
+    let original = saved.pages[0].library.definitions[&base_id].clone();
+    let modified = with_circle(&original, 2.54);
+
+    let r1 = netlist
+        .instances
+        .values_mut()
+        .find(|instance| instance.reference_designator.as_deref() == Some("R1"))
+        .unwrap();
+    r1.attributes.insert(
+        "__symbol_value".into(),
+        AttributeValue::String(format_tree(&modified.sexpr, FormatMode::Normal)),
+    );
+
+    let applied = plan_reconciliation(Some(&saved), &netlist, "Diverged.kicad_sch")
+        .unwrap()
+        .apply(Some(&saved))
+        .unwrap();
+    let alias_id = format!("{base_id}_1");
+    assert_eq!(
+        managed(&applied, "A.R").lib_name.as_deref(),
+        Some(alias_id.as_str())
+    );
+    assert_eq!(managed(&applied, "B.R").lib_name, None);
+    assert_eq!(managed(&applied, "C.R").lib_name, None);
+    assert_eq!(applied.pages[0].library.definitions[&base_id], original);
+    assert_eq!(
+        applied.pages[0].library.definitions[&alias_id],
+        modified.renamed(&alias_id).unwrap()
+    );
+
+    let source = applied.pages[0].to_kicad_sch();
+    let reopened = SchDocument::from_kicad_sch(&source).unwrap();
+    let second = plan_reconciliation(Some(&reopened), &netlist, "Diverged.kicad_sch").unwrap();
+    assert!(second.is_empty(), "{:#?}", second.edits());
+}
+
+#[test]
+#[ignore = "requires KiCad 10 CLI"]
+fn kicad_resave_of_default_pin_names_and_keywords_stays_unchanged() {
+    let (netlist, _, generated) = renumber_fixture_with_default_pin_names();
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("Resave.kicad_sch");
+    std::fs::write(&file, generated.pages[0].to_kicad_sch()).unwrap();
+
+    let upgraded = std::process::Command::new("kicad-cli")
+        .args(["sch", "upgrade", "--force"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(
+        upgraded.status.success(),
+        "{}",
+        String::from_utf8_lossy(&upgraded.stderr)
+    );
+
+    let resaved = std::fs::read_to_string(&file).unwrap();
+    let reopened = SchDocument::from_kicad_sch(&resaved).unwrap();
+    let plan = plan_reconciliation(Some(&reopened), &netlist, "Resave.kicad_sch").unwrap();
+    assert!(plan.is_empty(), "{:#?}", plan.edits());
+    let applied = plan.apply(Some(&reopened)).unwrap();
+    assert!(
+        patch_page_source(&resaved, &applied.pages[0])
+            .unwrap()
+            .is_none(),
+        "reconciling after real KiCad 10 resave must be byte unchanged"
+    );
+}
+
+#[test]
 #[ignore = "requires KiCad 10 CLI"]
 fn native_netlist_export_preserves_alias_pin_partitions_after_two_applies() {
     let netlist = common::compile_fixture("analysis", "simple.zen");
@@ -444,4 +609,90 @@ fn with_name(definition: &SymbolDefinition, name: &str) -> SymbolDefinition {
         )
         .replace(&format!("\"{stem}_"), &format!("\"{name}_"));
     SymbolDefinition::from_kicad_symbol_sexpr(&source).unwrap()
+}
+
+fn with_circle(definition: &SymbolDefinition, radius: f64) -> SymbolDefinition {
+    let mut updated = definition.clone();
+    let section = Arc::make_mut(&mut updated.sexpr)
+        .as_list_mut()
+        .unwrap()
+        .iter_mut()
+        .filter_map(Sexpr::as_list_mut)
+        .find(|items| items.first().and_then(Sexpr::as_sym) == Some("symbol"))
+        .unwrap();
+    section.push(
+        pcb_sexpr::parse(&format!(
+            "(circle (center 0 0) (radius {radius}) \
+             (stroke (width 0.254) (type default)) (fill (type none)))"
+        ))
+        .unwrap(),
+    );
+    updated
+}
+
+fn set_resistor_symbols(netlist: &mut pcb_sch::Schematic, raw: &str) {
+    for instance in netlist.instances.values_mut() {
+        if instance
+            .reference_designator
+            .as_deref()
+            .is_some_and(|r| r.starts_with('R'))
+        {
+            instance
+                .attributes
+                .insert("__symbol_value".into(), AttributeValue::String(raw.into()));
+        }
+    }
+}
+
+fn resistor_def_ids<'a>(document: &'a SchDocument, base_id: &str) -> Vec<&'a String> {
+    document.pages[0]
+        .library
+        .definitions
+        .keys()
+        .filter(|id| id.starts_with(base_id))
+        .collect()
+}
+
+fn renumber_fixture_with_default_pin_names() -> (pcb_sch::Schematic, String, SchDocument) {
+    let mut netlist = common::compile_fixture("analysis", "renumber_after.zen");
+    let baseline = plan_reconciliation(None, &netlist, "Normalized.kicad_sch")
+        .unwrap()
+        .apply(None)
+        .unwrap();
+    let base_id = managed(&baseline, "A.R").lib_id.clone();
+    let mut sexpr = (*baseline.pages[0].library.definitions[&base_id].sexpr).clone();
+    let items = sexpr.as_list_mut().unwrap();
+    let mut updated_pin_names = false;
+    let mut updated_keywords = false;
+    for child in &mut items[2..] {
+        let Some(list) = child.as_list_mut() else {
+            continue;
+        };
+        match list.first().and_then(Sexpr::as_sym) {
+            Some("pin_names") => {
+                *child = pcb_sexpr::parse("(pin_names (offset 0.508))").unwrap();
+                updated_pin_names = true;
+            }
+            Some("property") if list.get(1).and_then(Sexpr::as_atom) == Some("ki_keywords") => {
+                for prop_child in &mut list[3..] {
+                    if prop_child
+                        .as_list()
+                        .and_then(|at| at.first().and_then(Sexpr::as_sym))
+                        == Some("at")
+                    {
+                        *prop_child = pcb_sexpr::parse("(at 0 -19.54 0)").unwrap();
+                        updated_keywords = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(updated_pin_names && updated_keywords);
+    set_resistor_symbols(&mut netlist, &format_tree(&sexpr, FormatMode::Normal));
+    let generated = plan_reconciliation(None, &netlist, "Normalized.kicad_sch")
+        .unwrap()
+        .apply(None)
+        .unwrap();
+    (netlist, base_id, generated)
 }
