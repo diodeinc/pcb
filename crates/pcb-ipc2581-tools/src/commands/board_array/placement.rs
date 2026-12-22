@@ -121,8 +121,20 @@ pub(super) fn place(
     options: Option<&super::BoardArrayCreateOptions>,
     resolution: Resolution,
 ) -> Result<Placement> {
-    let prepared = eligibility::prepare(ipc, preset.footprint(), resolution)?;
+    let imported = eligibility::import_board(ipc, resolution)?;
+    let prepared = eligibility::prepare(ipc, &imported, preset.footprint(), resolution)?;
     let substrate = &prepared.substrate;
+    let bbox = substrate.bbox();
+    let tightest;
+    let options = match options {
+        Some(options) => options,
+        None => {
+            let margin = super::auto_board_margin(ipc, &imported, bbox)?;
+            tightest = super::minimum_auto_options(2, 2, margin);
+            &tightest
+        }
+    };
+    drop(imported);
     let islands = substrate.connected_components().len();
     ensure!(
         islands == 1,
@@ -151,13 +163,6 @@ pub(super) fn place(
         resolution,
     )?;
     let loads = candidates::load_points(substrate, preset.load_point_spacing_mm);
-    let bbox = substrate.bbox();
-    let tightest = super::minimum_auto_options(
-        2,
-        2,
-        BoardMarginMm::all(super::MIN_BOARD_CELL_FIDUCIAL_MARGIN_MM),
-    );
-    let options = options.unwrap_or(&tightest);
     let bounds = slot.bbox();
     let gap = BoardMarginMm {
         top: bounds.max.y - bbox.max.y,

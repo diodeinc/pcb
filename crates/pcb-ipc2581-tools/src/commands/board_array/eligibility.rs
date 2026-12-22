@@ -89,17 +89,23 @@ enum Courtyard {
 /// selected here. Unresolved courtyard references are unsupported.
 pub fn analyze(xml: &str, footprint: OutlineFootprint, resolution: Resolution) -> Result<Value> {
     let ipc = Ipc2581::parse(xml).context("Failed to parse IPC-2581 input")?;
-    let mut report = prepare(&ipc, footprint, resolution)?.report();
+    let imported = import_board(&ipc, resolution)?;
+    let mut report = prepare(&ipc, &imported, footprint, resolution)?.report();
     report["source_xml_sha256"] = json!(hex::encode(Sha256::digest(xml.as_bytes())));
     Ok(report)
 }
 
+pub(super) fn import_board(ipc: &Ipc2581, resolution: Resolution) -> Result<Design> {
+    validate_courtyard_references(ipc)?;
+    import_design(ipc, resolution.strict())
+}
+
 pub(super) fn prepare(
     ipc: &Ipc2581,
+    imported: &Design,
     footprint: OutlineFootprint,
     resolution: Resolution,
 ) -> Result<Prepared> {
-    validate_courtyard_references(ipc)?;
     let thickness_mm = crate::accessors::IpcAccessor::new(ipc)
         .stackup_details()
         .and_then(|stackup| stackup.overall_thickness_mm)
@@ -107,7 +113,6 @@ pub(super) fn prepare(
     // Keep small substrate cutouts and courtyard regions; accuracy remains the
     // caller's existing geometry budget (--accuracy-um in the CLI).
     let resolution = resolution.strict();
-    let imported = import_design(ipc, resolution)?;
     let doc = &imported.geometry;
     if !root_step(doc).is_some_and(|(_, step)| step.kind == LayoutStepKind::Board)
         && layout_steps_by_kind(doc, LayoutStepKind::Board).count() != 1
@@ -122,13 +127,13 @@ pub(super) fn prepare(
              outline and export again"
         );
     }
-    let substrate = board_substrate(&imported, resolution)?;
-    let (mut evidence, ignored_footprints) = courtyard_evidence(&imported, resolution)?;
-    let models = super::relief::model_evidence(ipc, &imported, &substrate)?;
+    let substrate = board_substrate(imported, resolution)?;
+    let (mut evidence, ignored_footprints) = courtyard_evidence(imported, resolution)?;
+    let models = super::relief::model_evidence(ipc, imported, &substrate)?;
     let bodies = ContourSet::union_all(resolution, models.iter().map(|m| m.region.clone()))?;
     evidence.extend(models);
     evidence.extend(edge_plating_evidence(
-        &imported,
+        imported,
         &substrate,
         footprint.inward_mm,
         resolution,

@@ -2168,6 +2168,13 @@ fn model_relief_uses_the_placed_body_without_repacking() {
         (options.board_margin_mm, placed.slot)
     };
     let (margin, slot) = route(&xml);
+    // The 4.5 mm relief plus landing fits the automatic 8 mm left margin.
+    // The shared rail is 8 + 5 - 4.5 - 1.4 mm wide.
+    let report = placement::analyze(&xml, &placement::PRESET, res).unwrap();
+    let width = report["placement"]["model"]["rail_width_mm"]
+        .as_f64()
+        .unwrap();
+    assert!((width - 7.1).abs() < 0.01, "{width}");
     assert!(slot.contains_point(Point::new(-4.4, 5.0)));
     assert!(!slot.contains_point(Point::new(-4.6, 5.0)));
     assert!(!slot.contains_point(Point::new(-2.0, 2.0)));
