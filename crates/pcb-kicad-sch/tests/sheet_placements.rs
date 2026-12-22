@@ -872,6 +872,67 @@ fn scoped_repair_reconnects_a_net_whose_sheet_pin_is_marked_no_connect() {
     );
 }
 
+fn remove_child_module(netlist: &mut pcb_sch::Schematic) {
+    let removed: Vec<_> = netlist
+        .instances
+        .keys()
+        .filter(|r| r.instance_path.first().map(String::as_str) == Some("CHILD"))
+        .cloned()
+        .collect();
+    netlist.instances.retain(|r, _| !removed.contains(r));
+    for inst in netlist.instances.values_mut() {
+        inst.children.retain(|_, r| !removed.contains(r));
+    }
+    for net in netlist.nets.values_mut() {
+        net.ports.retain(|r| !removed.contains(r));
+    }
+}
+
+#[test]
+fn removing_a_module_keeps_labels_at_its_sheet_pins() {
+    let mut netlist = common::compile_fixture("hierarchy", "root_port_through_child.zen");
+    let sheet_id = pcb_kicad_sch::deterministic_uuid("zener:module-sheet:CHILD");
+    let mut doc = reconcile(None, &netlist);
+
+    // A labeled bus ends where the unused pin was marked.
+    let internal_at = assert_pin_no_connect(&doc, &sheet_id, "INTERNAL");
+    let root = doc
+        .pages
+        .iter_mut()
+        .find(|page| page.file_name.as_deref() == Some("root.kicad_sch"))
+        .unwrap();
+    root.items
+        .retain(|item| !matches!(item, SchItem::NoConnect(marker) if marker.at == internal_at));
+    root.items.push(SchItem::Label(Label::new(
+        "bus-label",
+        "DATA[0..1]",
+        internal_at,
+    )));
+    root.items.push(SchItem::Unsupported(
+        pcb_sexpr::parse(&format!(
+            "(bus (pts (xy {x} {y}) (xy {end} {y})) (uuid \"user-bus\"))",
+            x = internal_at.x,
+            y = internal_at.y,
+            end = internal_at.x - 25.4,
+        ))
+        .unwrap(),
+    ));
+
+    remove_child_module(&mut netlist);
+    let pruned = reconcile(Some(&doc), &netlist);
+    assert!(sheets(&pruned).next().is_none());
+    // The root port keeps its label even with no component left on its net.
+    for text in ["PORT", "DATA[0..1]"] {
+        assert!(
+            root_page(&pruned)
+                .items
+                .iter()
+                .any(|item| matches!(item, SchItem::Label(label) if label.text == text)),
+            "{text}"
+        );
+    }
+}
+
 #[test]
 fn removing_sheet_pins_or_modules_prunes_dangling_no_connects() {
     let mut netlist = common::compile_fixture("hierarchy", "root_with_internal_net.zen");
@@ -906,19 +967,7 @@ fn removing_sheet_pins_or_modules_prunes_dangling_no_connects() {
 
     // 2. Deleting the entire module prunes the parent sheet pin's no_connect marker.
     let internal_at = assert_pin_no_connect(&fresh, &sheet_id, "INTERNAL");
-    let removed: Vec<_> = netlist
-        .instances
-        .keys()
-        .filter(|r| r.instance_path.first().map(String::as_str) == Some("CHILD"))
-        .cloned()
-        .collect();
-    netlist.instances.retain(|r, _| !removed.contains(r));
-    for inst in netlist.instances.values_mut() {
-        inst.children.retain(|_, r| !removed.contains(r));
-    }
-    for net in netlist.nets.values_mut() {
-        net.ports.retain(|r| !removed.contains(r));
-    }
+    remove_child_module(&mut netlist);
     let pruned = reconcile(Some(&fresh), &netlist);
     assert!(sheets(&pruned).next().is_none());
     assert!(

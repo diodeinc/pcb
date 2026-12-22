@@ -385,9 +385,7 @@ pub(crate) fn reconcile_document(
     let page_count_before_cleanup = document.pages.len();
     if complete {
         prune_unused_symbol_definitions(&mut document);
-        let removed_anchors =
-            hierarchy::prune_obsolete_pages(&mut document, &self::linked_modules(netlist)?)?;
-        remove_dangling_attachments(&mut document, &removed_anchors)?;
+        hierarchy::prune_obsolete_pages(&mut document, &self::linked_modules(netlist)?)?;
     }
     // Only electrical edits or page removal invalidate the inspection.
     let inspection = if repairs_connectivity || document.pages.len() != page_count_before_cleanup {
@@ -1130,7 +1128,6 @@ fn sync_generated_sheet_pins(
             .map(|port| pin_id(port))
             .collect::<BTreeSet<_>>();
         let sheet_id = hierarchy::sheet_id(&module.path);
-        let parent_page_id = document.pages[parent_page].id.clone();
         let no_connects = document.pages[parent_page]
             .items
             .iter()
@@ -1170,7 +1167,7 @@ fn sync_generated_sheet_pins(
         // New pins skip the freed slots, so the labels and markers left there
         // dangle and are removed below.
         let freed = removed.iter().map(|pin| pin.at).collect::<Vec<_>>();
-        removed_anchors.extend(freed.iter().map(|at| (parent_page_id.clone(), *at)));
+        removed_anchors.extend(freed.iter().map(|at| (parent_page, *at)));
         let kept_names = sheet
             .pins
             .iter()
@@ -1327,7 +1324,7 @@ fn subtree_global_names(
 /// marker meets their connection point.
 fn remove_dangling_attachments(
     document: &mut SchDocument,
-    anchors: &[(String, Point)],
+    anchors: &[(usize, Point)],
 ) -> Result<()> {
     if anchors.is_empty() {
         return Ok(());
@@ -1337,10 +1334,8 @@ fn remove_dangling_attachments(
         return Ok(());
     };
     let mut removals = BTreeSet::new();
-    for (page_id, at) in anchors {
-        let Some(page) = document.pages.iter().find(|page| &page.id == page_id) else {
-            continue;
-        };
+    for (page_index, at) in anchors {
+        let page = &document.pages[*page_index];
         let symbol_pin_here = observed
             .islands
             .values()
@@ -1357,13 +1352,13 @@ fn remove_dangling_attachments(
         let mut attachments = page.items.iter().filter_map(|item| match item {
             SchItem::Label(label) if points_connect(label.at, *at) => {
                 Some(ConnectivityItemRef::Label {
-                    page_id: page_id.clone(),
+                    page_id: page.id.clone(),
                     id: label.id.clone(),
                 })
             }
             SchItem::NoConnect(marker) if points_connect(marker.at, *at) => {
                 Some(ConnectivityItemRef::NoConnect {
-                    page_id: page_id.clone(),
+                    page_id: page.id.clone(),
                     id: marker.id.clone(),
                 })
             }
