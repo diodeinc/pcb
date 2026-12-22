@@ -345,6 +345,25 @@ fn shared_alias_without_base_is_idempotent_when_one_pin_interface_changes() {
 }
 
 #[test]
+fn symbol_rebound_to_another_component_keeps_its_placement() {
+    let (netlist, original, ..) = renumber_baseline();
+    for (from, to) in [("B.R", "A.R"), ("A.R", "B.R")] {
+        let mut saved = original.clone();
+        saved.pages[0].items.retain(
+            |item| !matches!(item, SchItem::Symbol(symbol) if symbol.field_value("Path") == Some(to)),
+        );
+        let symbol = managed_mut(&mut saved, from);
+        symbol.fields.get_mut("Path").unwrap().value = to.into();
+        let at = symbol.at;
+
+        let applied = reconcile(Some(&saved), &netlist);
+        assert_eq!(managed(&applied, to).at, at);
+        assert_eq!(managed(&applied, from).id, managed(&original, from).id);
+        assert_reopen_unchanged(&applied, &netlist);
+    }
+}
+
+#[test]
 fn partial_repair_preserves_unprojected_symbol_definitions() {
     let (mut netlist, mut saved, base_id, original) = renumber_baseline();
     let updated = with_circle(&original, 3.81);

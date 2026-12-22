@@ -515,24 +515,24 @@ fn project_component_slots(
     // updates in place.
     let projected_ids = project_slots
         .iter()
-        .map(|slot| (slot.symbol_id(), slot))
-        .collect::<BTreeMap<_, _>>();
+        .map(SymbolSlotKey::symbol_id)
+        .collect::<BTreeSet<_>>();
     for (page, used) in document.pages.iter_mut().zip(&mut used_keys) {
         let mut vacated = BTreeSet::new();
         for item in &page.items {
+            if let SchItem::Symbol(symbol) = item {
+                let key = symbol.library_key().to_owned();
+                // Projection replaces this symbol, so neither its key nor its UUID stays taken.
+                if is_projected(symbol) {
+                    vacated.insert(key);
+                    continue;
+                }
+                used.insert(key);
+            }
             if let Some(id) = item.id()
-                && let Some(&slot) = projected_ids.get(id)
-                && !matches!(item, SchItem::Symbol(symbol) if symbol_slot(symbol).as_ref() == Some(slot))
+                && projected_ids.contains(id)
             {
                 bail!("managed symbol UUID '{id}' is already used by another schematic item");
-            }
-            if let SchItem::Symbol(symbol) = item {
-                let keys = if is_projected(symbol) {
-                    &mut vacated
-                } else {
-                    &mut *used
-                };
-                keys.insert(symbol.library_key().to_owned());
             }
         }
         page.library
