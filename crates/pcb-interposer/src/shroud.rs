@@ -338,14 +338,56 @@ fn blocked_by_bed(at: [f64; 2], bed: Bed) -> Option<String> {
     })
 }
 
-/// Whether `holes`, in the bed's frame, hold two a locating pin fits that
-/// clear `bed`'s screws and dowels and sit far enough apart: what a lay
-/// of the panel has to leave ([`crate::sheet::lay`]). [`choose_pins`]
-/// then checks the rest.
-pub(crate) fn pin_sites(holes: &[([f64; 2], f64)], bed: Bed) -> bool {
+/// Which of `pogos` a pin at `at` is too close to, when it is to one.
+fn blocked_by_pogo(at: [f64; 2], pogos: &[[f64; 2]]) -> Option<String> {
+    pogos
+        .iter()
+        .find(|&&p| distance(p, at) < POGO_HOLE_DIA_MM / 2.0 + press_radius() + MIN_WEB_MM)
+        .map(|p| format!("too close to the pogo at ({:.2}, {:.2})", p[0], p[1]))
+}
+
+/// Which of `bed`'s `lands` or fiducials the interposer relief of a pin
+/// at `at` is too close to, when it is to one.
+fn blocked_by_relief(at: [f64; 2], bed: Bed, lands: &[Land]) -> Option<String> {
+    if let Some(land) = lands
+        .iter()
+        .find(|land| distance(land.xy, at) < PIN_RELIEF_MM / 2.0 + bed.land_dia() / 2.0 + 0.6)
+    {
+        return Some(format!(
+            "its interposer relief is too close to bed land {}",
+            land.label
+        ));
+    }
+    bed.fiducials()
+        .into_iter()
+        .find(|&fid| distance(fid, at) < PIN_RELIEF_MM / 2.0 + FIDUCIAL_MASK_MM / 2.0 + 0.6)
+        .map(|fid| {
+            format!(
+                "its interposer relief is too close to the fiducial at ({:.2}, {:.2})",
+                fid[0], fid[1]
+            )
+        })
+}
+
+/// Whether `holes`, in the bed's frame, hold two a locating pin fits, far
+/// enough apart and clear of `bed`'s screws, dowels, `lands` and
+/// fiducials and of `pogos`: what a lay of the panel has to leave
+/// ([`crate::sheet::lay`]). These are [`choose_pins`]'s own tests, all
+/// but the two no lay changes: the shroud's edge and the DUT's parts.
+pub(crate) fn pin_sites(
+    holes: &[([f64; 2], f64)],
+    bed: Bed,
+    pogos: &[[f64; 2]],
+    lands: &[Land],
+) -> bool {
     let sites: Vec<[f64; 2]> = holes
         .iter()
-        .filter(|&&(at, dia)| misfit(dia).is_none() && blocked_by_bed(at, bed).is_none())
+        .filter(|&&(at, dia)| {
+            misfit(dia).is_none()
+                && blocked_by_bed(at, bed).is_none()
+                && blocked_by_pogo(at, pogos).is_none()
+                && blocked_by_relief(at, bed, lands).is_none()
+        })
         .map(|&(at, _)| at)
         .collect();
     sites.iter().enumerate().any(|(i, &a)| {
@@ -388,49 +430,19 @@ pub fn choose_pins(
             rejected.push(why(format!("{edge:.2} mm from the shroud's edge")));
             continue;
         }
-        let mut blocked = blocked_by_bed(at, bed);
-        if blocked.is_none()
-            && let Some(p) = pogos
+        let by_part = || {
+            parts
                 .iter()
-                .find(|&&p| distance(p, at) < POGO_HOLE_DIA_MM / 2.0 + press + MIN_WEB_MM)
-        {
-            blocked = Some(format!(
-                "too close to the pogo at ({:.2}, {:.2})",
-                p[0], p[1]
-            ));
-        }
-        if blocked.is_none()
-            && let Some(part) = parts.iter().find(|part| {
-                signed_distance(&part.outline, at)
-                    < PART_CLEARANCE_MM + PRINT_ALLOWANCE_MM / 2.0 + press + MIN_WEB_MM
-            })
-        {
-            blocked = Some(format!(
-                "too close to DUT part B{}.{}",
-                part.board, part.refdes
-            ));
-        }
-        if blocked.is_none()
-            && let Some(land) = lands.iter().find(|land| {
-                distance(land.xy, at) < PIN_RELIEF_MM / 2.0 + bed.land_dia() / 2.0 + 0.6
-            })
-        {
-            blocked = Some(format!(
-                "its interposer relief is too close to bed land {}",
-                land.label
-            ));
-        }
-        if blocked.is_none()
-            && let Some(fid) = bed
-                .fiducials()
-                .into_iter()
-                .find(|&fid| distance(fid, at) < PIN_RELIEF_MM / 2.0 + FIDUCIAL_MASK_MM / 2.0 + 0.6)
-        {
-            blocked = Some(format!(
-                "its interposer relief is too close to the fiducial at ({:.2}, {:.2})",
-                fid[0], fid[1]
-            ));
-        }
+                .find(|part| {
+                    signed_distance(&part.outline, at)
+                        < PART_CLEARANCE_MM + PRINT_ALLOWANCE_MM / 2.0 + press + MIN_WEB_MM
+                })
+                .map(|part| format!("too close to DUT part B{}.{}", part.board, part.refdes))
+        };
+        let blocked = blocked_by_bed(at, bed)
+            .or_else(|| blocked_by_pogo(at, pogos))
+            .or_else(by_part)
+            .or_else(|| blocked_by_relief(at, bed, lands));
         match blocked {
             Some(reason) => rejected.push(why(reason)),
             None => fit.push(Pin { at, hole_dia: dia }),
