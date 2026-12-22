@@ -11,6 +11,7 @@ mod gerber;
 mod import;
 mod info;
 mod inspect;
+mod interposer;
 mod ipc2581;
 mod layout;
 mod list;

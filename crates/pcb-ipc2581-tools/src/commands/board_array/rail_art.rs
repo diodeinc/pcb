@@ -2,9 +2,9 @@
 //! it is, and the coupons and marks a fabricator and an assembler read off it.
 //!
 //! The frame between the array edge and the routed slots is free once the
-//! tooling holes and fiducials are placed. Everything here but the row and
-//! column labels stays in its outer 5 mm. The pair of rails without rail
-//! tooling is the canvas: one rail names the maker and the sheet, the other
+//! tooling holes and fiducials are placed. Only grid labels and the two
+//! Data Matrix stations extend past the outer 5 mm. The rails without
+//! tooling are the canvas: one rail names the maker and the sheet, the other
 //! carries the Data Matrix and the title block. Each side is laid out as it
 //! is read, the bottom mirrored, in the orientation the array is emitted in.
 //!
@@ -18,11 +18,14 @@ mod stamps;
 use sha2::{Digest, Sha256};
 
 use super::*;
+use crate::accessors::{copper_weight_oz, nominal_copper_weight};
 use crate::commands::board_array_auto::AUTO_MAX_GRID_COUNT;
 use crate::generated::SerialMarking;
 use shape::{Fill, Layer, Mark, Shape, Stamp};
 use stamps::{BAND_MM, EDGE_MM, Legend};
 
+/// Keep the quiet zone clear of clamps, just like the fiducial mask opening.
+const MATRIX_INSET_MM: f64 = FIDUCIAL_EDGE_OFFSET_MM - FIDUCIAL_MASK_OPENING_DIAMETER_MM / 2.0;
 /// Where rail content starts and ends: clear of the corner tooling holes.
 const RAIL_INSET_MM: f64 = 5.4;
 /// Room between a piece and anything it must not touch.
@@ -83,7 +86,8 @@ pub(super) fn add_rail_art(
     let ecad = ipc.ecad().context("IPC-2581 file has no ECAD section")?;
     let surface = crate::layers::two_sided_surface_layers(ecad)?;
     // Top to bottom, as the layer ladder numbers them.
-    let stack = import_design(ipc, resolution)?
+    let design = import_design(ipc, resolution)?;
+    let stack = design
         .copper_stack()
         .into_iter()
         .map(|layer| ipc.resolve(layer).to_string())
@@ -120,6 +124,7 @@ pub(super) fn add_rail_art(
         boards: spec.grid.columns * spec.grid.rows,
         top: true,
         copper_layers: stack.len(),
+        copper_oz: None,
     };
     let mut used_layer_names = ecad
         .cad_data
@@ -140,6 +145,8 @@ pub(super) fn add_rail_art(
     ] {
         let top = side == Top;
         legend.top = top;
+        legend.copper_oz =
+            copper_weight_oz(&design, copper).and_then(|oz| nominal_copper_weight(oz, true));
         // A side without legend ink carries no artwork.
         let Some(silk) = ecad.cad_data.layers.iter().find(|layer| {
             matches!(
@@ -619,14 +626,16 @@ impl Panel {
     /// Draw a piece in the band at its home, else at the first spare place
     /// with room: the end of a canvas rail, then the middle of a tooling rail.
     fn place(&mut self, stamp: &Stamp, home: (Rail, Anchor)) -> bool {
-        self.place_on(stamp, home, |_| true)
+        let depth = EDGE_MM + (BAND_MM - EDGE_MM - stamp.h) / 2.0;
+        self.place_on(stamp, home, depth, |_| true)
     }
 
-    /// [`Panel::place`] on the rails `allowed` takes only.
+    /// Try each eligible rail at the requested depth from its outside edge.
     fn place_on(
         &mut self,
         stamp: &Stamp,
         home: (Rail, Anchor),
+        depth: f64,
         allowed: impl Fn(Rail) -> bool,
     ) -> bool {
         let [identity, data] = self.canvas;
@@ -640,7 +649,7 @@ impl Panel {
         ]
         .into_iter()
         .filter(|&(rail, _)| allowed(rail))
-        .any(|(rail, anchor)| self.put(rail, band_depth(stamp), stamp, anchor, PIECE_GAP_MM))
+        .any(|(rail, anchor)| self.put(rail, depth, stamp, anchor, PIECE_GAP_MM))
     }
 
     /// The pieces in the order they claim room; one that finds none is left
@@ -648,28 +657,30 @@ impl Panel {
     fn compose(&mut self, fill: Fill, legend: &Legend) -> Result<()> {
         use Anchor::{End, Middle, Start};
         self.fiducial_rings(fill)?;
-        self.grid_labels(fill)?;
         let [identity, data] = self.canvas;
         self.place(&stamps::brand(fill)?, (identity, Start));
         self.place(&stamps::sheet_station(fill, legend)?, (identity, End));
-        // The title block and the printed symbol are placed apart, each where
-        // it finds room. The block goes first, keeping as many fields as some
-        // place holds, the last dropped first; the short symbol fits behind
-        // it or on another rail.
+        // Keep as many title fields as fit, dropping the last first.
         for count in (1..=legend.fields.len()).rev() {
             if self.place(&stamps::title_block(&legend.fields[..count]), (data, Start)) {
                 break;
             }
         }
-        self.place(&stamps::data_matrix(fill, legend)?, (data, Start));
-        // Before the graduation, the coupons and the Morse bar, which it
-        // needs the side-rail room more than. The serial number's text cell
-        // is dropped before its symbol. Only on a side rail: the top and
-        // bottom rails are clamped while the serial is marked.
+        // The top and bottom are clamped during marking. Give the serial
+        // first choice of side rails, dropping its text before its symbol.
+        // The printed matrix can use any remaining rail.
         let side = |rail: Rail| !rail.is_horizontal();
-        if !self.place_on(&stamps::serial_blank(fill, true)?, (data, Start), side) {
-            self.place_on(&stamps::serial_blank(fill, false)?, (data, Start), side);
+        for text in [true, false] {
+            let blank = stamps::serial_blank(fill, text)?;
+            if self.place_on(&blank, (data, Start), MATRIX_INSET_MM, side) {
+                break;
+            }
         }
+        let matrix = stamps::data_matrix(fill, legend)?;
+        self.place_on(&matrix, (data, Start), MATRIX_INSET_MM, |_| true);
+        // Dense rows can leave less than a symbol between labels. Let the
+        // labels choose their depth around the two reserved areas.
+        self.grid_labels(fill)?;
         self.place(&stamps::graduation(fill)?, (identity, Start));
         self.place(&stamps::coupons(fill, legend)?, (data, End));
         self.place(&stamps::morse(fill)?, (identity, Middle));
@@ -731,9 +742,4 @@ impl Panel {
         }
         Ok(())
     }
-}
-
-/// The depth that centres a stamp in the band.
-fn band_depth(stamp: &Stamp) -> f64 {
-    EDGE_MM + (BAND_MM - EDGE_MM - stamp.h) / 2.0
 }

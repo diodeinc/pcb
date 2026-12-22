@@ -60,7 +60,7 @@ variant = config(Variant, help="Test point style and size")
 ict = config(
     str,
     optional=True,
-    allowed=["swd", "swdio", "swclk", "nrst", "swo", "gnd", "vusb", "vtarget", "usb_dp", "usb_dm", "ls"],
+    allowed=["swd", "swdio", "swclk", "nrst", "swo", "gnd", "vusb", "vtarget", "usb_dp", "usb_dm", "ls", "analog"],
     help="Optional ICT fixture role, copied onto the footprint. Implies the TestPoint_ICT footprint, whose 3mm courtyard reserves the interposer pogo pitch.",
 )
 P1 = io(Net)

@@ -2,10 +2,10 @@ schema_version = 2
 default_profile = "one-ounce"
 
 [pdk]
-id = "jlcpcb-rigid-fr4"
-name = "JLCPCB rigid FR-4"
+id = "global"
+name = "Global"
 revision = "mouse-bites-2026-11-12"
-manufacturer = "JLCPCB"
+manufacturer = "Diode"
 process = "Rigid FR-4, 1 oz or 2 oz outer copper"
 
 [sources.hole-pair-review-guidance]

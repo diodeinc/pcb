@@ -84,17 +84,20 @@ For optimizer details, see the owning
 ## Generated geometry
 
 Perforated fill lowers the solved triangular-lattice void field directly to a
-dark-only hexagonal honeycomb web of round-capped stroked polylines: one
-perimeter trace along the safe-region boundary plus shared Voronoi cell walls
+dark-only hexagonal honeycomb web: one perimeter rim along the safe-region
+boundary plus round-capped stroked polylines along shared Voronoi cell walls
 quantized to a small ladder of standard widths and chained by width. Walls are
 clipped strictly inside the safe region, dangling interior stubs are pruned, and
 any rim wall enclosing a void narrower than `minimum_partial_void_inradius_mm`
 is removed so no copper or void slivers survive at boundaries.
 
 Both IPC-2581 (`diode.copper_balance="web"` in one positive `<Set>`) and Gerber
-X2 (`%TA.AperFunction,CopperBalancing*%` standard circular `C` apertures with
-chained `D01` draws) represent the exact same stroked geometry—dark-only, with
-no regions, aperture macros, aperture blocks, or clear polarity.
+X2 (`%TA.AperFunction,CopperBalancing*%`) represent the same geometry, dark-only
+with no aperture macros, aperture blocks, or clear polarity. Walls are standard
+circular `C` apertures with chained `D01` draws. The rim is the filled outline
+of its round stroke, a contour in IPC-2581 and a `G36`/`G37` region in Gerber:
+CAM tools can take a closed copper line around a 1-up array's board for the PCB
+outline.
 
 ## Pass-specific inputs
 

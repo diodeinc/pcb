@@ -92,9 +92,7 @@ selection in `properties={"alternatives": ...}`. Alternatives must be freely
 swappable without changing electrical behavior, footprint, or fit; mutually
 exclusive functional or mechanical configurations are not alternatives.
 
-For otherwise equivalent MPNs, prefer automated-assembly packaging: tape/reel
-or cut tape, then tray, tube, and bulk. Prefer manufacturer pickup aids for
-non-flat parts; flag an unavoidable pickup limitation.
+Prefer manufacturer pickup aids for non-flat parts; flag an unavoidable pickup limitation.
 
 Express requirements through stdlib generic parameters; set `mpn` or
 `manufacturer` only when those parameters cannot represent the design. Use

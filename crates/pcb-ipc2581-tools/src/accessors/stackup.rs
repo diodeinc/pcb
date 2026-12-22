@@ -74,9 +74,24 @@ fn standard_copper_oz(
         .then_some(first)
 }
 
+pub(crate) fn copper_weight_oz(
+    imported: &pcb_ir::dialects::ipc::Design,
+    layer: Symbol,
+) -> Option<f64> {
+    let sl = imported
+        .stackups
+        .iter()
+        .flat_map(|s| &s.layers)
+        .find(|c| c.layer_ref == layer)?;
+    stated_copper_oz(
+        sl.spec_ref.and_then(|s| imported.specs.get(&s)),
+        sl.thickness,
+    )
+}
+
 /// The copper weight a stackup layer states, in oz/ft²: its spec's
 /// `Conductor` weight, otherwise its thickness.
-pub(crate) fn stated_copper_oz(spec: Option<&Spec>, thickness_mm: Option<f64>) -> Option<f64> {
+fn stated_copper_oz(spec: Option<&Spec>, thickness_mm: Option<f64>) -> Option<f64> {
     /// Finished thickness of one ounce per square foot of copper.
     const COPPER_MM_PER_OZ: f64 = 0.0348;
     spec.and_then(|spec| spec.copper_weight_oz)

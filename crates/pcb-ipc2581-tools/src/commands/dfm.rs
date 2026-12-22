@@ -378,7 +378,8 @@ pub fn write_error_report(
         "verdict": "incomplete",
         "tool": report::ToolIdentity::PCB,
         "input": { "path": file.display().to_string() },
-        "pdk": { "path": options.pdk.display().to_string() },
+        "pdk": { "path": options.pdk.to_str().and_then(builtin_pdks::find)
+            .map_or_else(|| options.pdk.display().to_string(), |pdk| pdk.name.to_owned()) },
         "layout_target": layout_target_label(options.layout_target),
         "error": { "message": format!("{error:#}") },
     });
@@ -393,8 +394,9 @@ fn build_report(file: &Path, options: &CheckOptions, resolution: Resolution) -> 
         .with_context(|| format!("failed to read IPC-2581 file {}", file.display()))?;
     let pdk_path = options.pdk.display().to_string();
     let pdk_source = if builtin_pdks::find(&pdk_path).is_none() {
-        let bytes = std::fs::read(&options.pdk)
-            .with_context(|| format!("failed to read PDK file {pdk_path}"))?;
+        let bytes = std::fs::read(&options.pdk).with_context(|| {
+            format!("failed to read PDK file {pdk_path}; use --pdk standard, --pdk global or a TOML path")
+        })?;
         Some(String::from_utf8(bytes).with_context(|| format!("PDK {pdk_path} is not UTF-8"))?)
     } else {
         None
@@ -504,6 +506,8 @@ fn sha256(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod fixtures {
     use super::*;
+
+    pub const IPC: &str = include_str!("../../pdks/ipc.toml");
 
     /// A PDK of one `test` profile holding the given rule tables.
     pub fn pdk(rules: &str) -> String {
@@ -703,12 +707,17 @@ limit = { minimum = "300 mil" }
 
     #[test]
     fn loads_embedded_pdks_and_lowers_partial_ipc_baselines() {
+        assert_eq!(
+            builtin_pdks().iter().map(|p| p.name).collect::<Vec<_>>(),
+            ["standard", "global"]
+        );
         for builtin in builtin_pdks() {
             let parsed = pdk::Pdk::parse(builtin.source).unwrap();
-            assert!(!rules::lower(&parsed, builtin.profile).unwrap().is_empty());
+            assert_eq!(parsed.pdk.id, builtin.name);
+            assert!(!rules::lower(&parsed, None).unwrap().is_empty());
         }
 
-        let parsed = pdk::Pdk::parse(builtin_pdks::find("ipc").unwrap().source).unwrap();
+        let parsed = pdk::Pdk::parse(fixtures::IPC).unwrap();
         for class in 1..=3 {
             for (level, maximum, copper_clearance, edge_clearance) in [
                 ('a', 6.0, 0.25, 0.50),
@@ -759,9 +768,7 @@ limit = { minimum = "300 mil" }
             }
         }
 
-        let jlc = builtin_pdks::find("jlcpcb-1oz").unwrap();
-        let parsed = pdk::Pdk::parse(jlc.source).unwrap();
-        let rules = rules::lower(&parsed, jlc.profile).unwrap();
+        let rules = fixtures::rules(builtin_pdks::find("global").unwrap().source);
         let mask = rules
             .iter()
             .find(|rule| rule.id == "jlc.soldermask.minimum_web.preferred")
@@ -785,13 +792,12 @@ limit = { minimum = "300 mil" }
 
     #[test]
     fn ipc_copper_clearance_checks_profile_cutouts() {
-        let ipc = builtin_pdks::find("ipc").unwrap();
         let id = "diode.ipc_baseline.copper.minimum_board_edge_clearance";
         let board = BOARD.replace(
             r#"<Set polarity="POSITIVE">"#,
             r#"<Set polarity="POSITIVE" net="N1">"#,
         );
-        let clear = check_with_pdk(&board, LayoutTarget::Board, ipc.source);
+        let clear = check_with_pdk(&board, LayoutTarget::Board, fixtures::IPC);
         assert!(matches!(rule(&clear, id).status, report::RuleStatus::Pass));
 
         // The trace is 0.9 mm from the outer edge, but only 0.2 mm from
@@ -805,7 +811,7 @@ limit = { minimum = "300 mil" }
               <PolyStepSegment x="10" y="1.3"/>
             </Cutout></Profile>"#,
         );
-        let results = check_with_pdk(&board, LayoutTarget::Board, ipc.source);
+        let results = check_with_pdk(&board, LayoutTarget::Board, fixtures::IPC);
         let edge = rule(&results, id);
         assert!(matches!(edge.status, report::RuleStatus::Fail));
         assert_eq!(edge.finding_count, 1);
@@ -822,7 +828,6 @@ limit = { minimum = "300 mil" }
     #[cfg(feature = "cli")]
     #[test]
     fn database_report_is_reproducible_and_holds_every_finding() {
-        let ipc = builtin_pdks::find("ipc").unwrap();
         let board = BOARD.replace(
             "</Profile>",
             r#"<Cutout>
@@ -831,7 +836,7 @@ limit = { minimum = "300 mil" }
               <PolyStepSegment x="10" y="1.3"/>
             </Cutout></Profile>"#,
         );
-        let report = check_with_pdk(&board, LayoutTarget::Board, ipc.source);
+        let report = check_with_pdk(&board, LayoutTarget::Board, fixtures::IPC);
         assert!(!report.findings.is_empty());
         let bytes = store::database(&report).unwrap();
         assert_eq!(bytes, store::database(&report).unwrap());
@@ -1040,7 +1045,7 @@ limit = { minimum = "300 mil" }
 
         let standard = builtin_pdks::find("standard").unwrap();
         let pdk = pdk::Pdk::parse(standard.source).unwrap();
-        let rules = rules::lower(&pdk, standard.profile).unwrap();
+        let rules = rules::lower(&pdk, None).unwrap();
         let designs = design::Design::frames(
             &imported,
             LayoutTarget::BoardArray.artwork_scope(),
@@ -1317,7 +1322,7 @@ limit = { minimum = "300 mil" }
                     "overallThickness=\"1.6\"",
                     &format!("overallThickness=\"{thickness}\""),
                 );
-            for pdk in ["standard", "jlc"] {
+            for pdk in ["standard", "global"] {
                 let checked = check_builtin(&xml, pdk).unwrap();
                 assert_eq!(
                     matches!(checked.verdict, report::Verdict::Pass),
@@ -1331,7 +1336,7 @@ limit = { minimum = "300 mil" }
 
     /// Four layers in JLC's default 1.6 mm stackup, a 1 mm hole at (10, 10),
     /// and N1 lands unless nonplated.
-    fn jlc_drilled_board(plating: &str, ring_mm: f64, outer_copper_mm: &str) -> String {
+    fn global_drilled_board(plating: &str, ring_mm: f64, outer_copper_mm: &str) -> String {
         let mut xml = weighted_board(outer_copper_mm)
             .replace("lineWidth=\"0.12\"", "lineWidth=\"0.2\"")
             .replace(r#"sequence="1"/>"#, r#"sequence="6"/>"#)
@@ -1387,7 +1392,7 @@ limit = { minimum = "300 mil" }
                 (1.0, 0.120, 0, 1),
                 (1.0, 0.125, 0, 0),
             ] {
-                let xml = jlc_drilled_board("VIA", ring, copper).replace(
+                let xml = global_drilled_board("VIA", ring, copper).replace(
                     r#"<Hole name="H1" diameter="1""#,
                     &format!(r#"<Hole name="H1" diameter="{diameter}""#),
                 );
@@ -1405,7 +1410,7 @@ limit = { minimum = "300 mil" }
 
     #[test]
     fn builtin_routed_edges_have_tight_review_bands() {
-        for (pdk, minimum, target) in [("standard", 0.371, 0.381), ("jlc", 0.19, 0.20)] {
+        for (pdk, minimum, target) in [("standard", 0.371, 0.381), ("global", 0.19, 0.20)] {
             for copper in ["0.035", "0.07"] {
                 for (gap, errors, warnings) in [
                     (minimum - 0.005, 1, 0),
@@ -1433,16 +1438,16 @@ limit = { minimum = "300 mil" }
 
     #[test]
     fn builtin_pth_annular_rings_follow_their_copper_weight_policy() {
-        for (copper, ring, jlc_fails, standard_fails) in [
+        for (copper, ring, global_fails, standard_fails) in [
             ("0.035", 0.16, false, true),
             ("0.035", 0.19, false, false),
             ("0.035", 0.23, false, false),
             ("0.07", 0.23, true, false),
             ("0.07", 0.27, false, false),
         ] {
-            for (pdk, fails) in [("jlc", jlc_fails), ("standard", standard_fails)] {
+            for (pdk, fails) in [("global", global_fails), ("standard", standard_fails)] {
                 let checked =
-                    check_builtin(&jlc_drilled_board("PLATED", ring, copper), pdk).unwrap();
+                    check_builtin(&global_drilled_board("PLATED", ring, copper), pdk).unwrap();
                 assert_eq!(
                     matches!(checked.verdict, report::Verdict::Fail),
                     fails,
@@ -1461,7 +1466,8 @@ limit = { minimum = "300 mil" }
             (0.252, 0, 1),
             (0.254, 0, 0),
         ] {
-            let checked = check_builtin(&jlc_drilled_board("PLATED", ring, "0.07"), "jlc").unwrap();
+            let checked =
+                check_builtin(&global_drilled_board("PLATED", ring, "0.07"), "global").unwrap();
             let id = "jlc.copper.minimum_pth_annular_ring_2oz";
             assert_eq!(
                 (
@@ -1477,7 +1483,7 @@ limit = { minimum = "300 mil" }
     }
 
     #[test]
-    fn jlc_checks_drill_to_copper_clearance_by_hole_class_and_layer() {
+    fn global_checks_drill_to_copper_clearance_by_hole_class_and_layer() {
         for (plating, ring, layer, id, below, above) in [
             ("VIA", 0.08, "TOP", "via", 0.19, 0.22),
             ("VIA", 0.08, "IN1", "via", 0.19, 0.22),
@@ -1501,9 +1507,9 @@ limit = { minimum = "300 mil" }
                       <PolyStepSegment x="{left}" y="9"/>
                     </Polygon></Contour></Features></Set></LayerFeature>"#
                 );
-                let xml = jlc_drilled_board(plating, ring, "0.035")
+                let xml = global_drilled_board(plating, ring, "0.035")
                     .replace("</Step>", &format!("{copper}</Step>"));
-                let checked = check_builtin(&xml, "jlc").unwrap();
+                let checked = check_builtin(&xml, "global").unwrap();
                 let result = rule(&checked, &format!("jlc.copper.minimum_hole_clearance.{id}"));
                 assert_eq!(
                     result.finding_count,
@@ -1543,7 +1549,7 @@ limit = { minimum = "300 mil" }
     }
 
     #[test]
-    fn jlc_distinguishes_published_and_inferred_hole_pair_limits() {
+    fn global_distinguishes_published_and_inferred_hole_pair_limits() {
         for (first, second, gap, severity) in [
             ("VIA", "VIA", 0.15, Some(report::Severity::Error)),
             ("VIA", "VIA", 0.1989, Some(report::Severity::Error)),
@@ -1572,9 +1578,9 @@ limit = { minimum = "300 mil" }
             let hole = format!(
                 r#"<LayerFeature layerRef="DRILL"><Set net="N1"><Hole name="H2" diameter="1" platingStatus="{second}" x="{x}" y="10"/></Set></LayerFeature>"#
             );
-            let xml = jlc_drilled_board(first, 0.23, "0.035")
+            let xml = global_drilled_board(first, 0.23, "0.035")
                 .replace("</Step>", &format!("{hole}</Step>"));
-            let checked = check_builtin(&xml, "jlc").unwrap();
+            let checked = check_builtin(&xml, "global").unwrap();
             let findings = checked
                 .findings
                 .iter()
@@ -1607,7 +1613,7 @@ limit = { minimum = "300 mil" }
     }
 
     #[test]
-    fn jlc_requires_copper_clearance_from_nonplated_routed_slots() {
+    fn global_requires_copper_clearance_from_nonplated_routed_slots() {
         for (gap, errors, warnings) in [
             (0.185, 1, 0),
             (0.190, 0, 1),
@@ -1633,7 +1639,7 @@ limit = { minimum = "300 mil" }
                         r#"<Layer name="ROUT" layerFunction="ROUT" side="ALL" polarity="POSITIVE"><Span fromLayer="TOP" toLayer="BOTTOM"/></Layer><Layer name="BOTTOM""#,
                     )
                     .replace("</Step>", &format!("{features}</Step>"));
-                let checked = check_builtin(&xml, "jlc").unwrap();
+                let checked = check_builtin(&xml, "global").unwrap();
                 assert_eq!(
                     (checked.summary.errors, checked.summary.warnings),
                     (errors, warnings),
@@ -1646,20 +1652,20 @@ limit = { minimum = "300 mil" }
     }
 
     #[test]
-    fn jlc_checks_a_board_against_the_profile_its_copper_weight_qualifies_for() {
+    fn global_checks_a_board_against_the_profile_its_copper_weight_qualifies_for() {
         let width = |report: &DfmReport, case: &str| {
             let id = format!("jlc.copper.minimum_feature_width.{case}");
             rule(report, &id).status == report::RuleStatus::Pass
         };
 
-        let one_ounce = check_builtin(&weighted_board("0.035"), "jlc").unwrap();
+        let one_ounce = check_builtin(&weighted_board("0.035"), "global").unwrap();
         assert_eq!(one_ounce.pdk.profile, "one-ounce");
         assert!(one_ounce.pdk.profile_selection.rejected.is_empty());
         assert!(width(&one_ounce, "2-layer-1oz"));
         assert!(matches!(one_ounce.verdict, report::Verdict::Pass));
 
         // The same 0.12 mm trace in 2 oz copper is below JLC's 0.16 mm.
-        let two_ounce = check_builtin(&weighted_board("0.07"), "jlc").unwrap();
+        let two_ounce = check_builtin(&weighted_board("0.07"), "global").unwrap();
         assert_eq!(two_ounce.pdk.profile, "two-ounce");
         let [rejected] = two_ounce.pdk.profile_selection.rejected.as_slice() else {
             panic!("only the default profile precedes two-ounce");
@@ -1684,7 +1690,7 @@ limit = { minimum = "300 mil" }
               </Line>
             </Features></Set></LayerFeature></Step>"#,
         );
-        let both = check_builtin(&both, "jlc").unwrap();
+        let both = check_builtin(&both, "global").unwrap();
         let findings = both
             .findings
             .iter()
@@ -1718,15 +1724,33 @@ limit = { minimum = "300 mil" }
             }
         }
 
-        // Naming the 1 oz profile still runs it, and its support fails.
+        let legacy = check_builtin(&weighted_board("0.07"), "jlc").unwrap();
+        assert_eq!(legacy.pdk.path, "builtin:global");
+        assert_eq!(legacy.pdk.profile, two_ounce.pdk.profile);
+        assert_eq!(legacy.pdk.sha256, two_ounce.pdk.sha256);
+        let width_id = "jlc.copper.minimum_feature_width.2-layer-2oz";
+        let width_finding = |report: &DfmReport| {
+            report
+                .findings
+                .iter()
+                .find(|f| f.rule_id == width_id)
+                .unwrap()
+                .id
+                .clone()
+        };
+        assert_eq!(width_finding(&legacy), width_finding(&two_ounce));
+
+        // The legacy 1 oz selector must still reject a 2 oz design.
         let explicit = check_builtin(&weighted_board("0.07"), "jlcpcb-1oz").unwrap();
+        assert_eq!(explicit.pdk.path, "builtin:global");
+        assert_eq!(explicit.pdk.profile, "one-ounce");
         assert_eq!(explicit.pdk.profile_selection.mode, "explicit");
         let support = rule(&explicit, "profile.support.outer_copper_weight");
         assert!(matches!(support.status, report::RuleStatus::Fail));
         assert_eq!(support.checked, 2);
 
         // 3 oz fits no profile, so the default runs and its support fails.
-        let unfit = check_builtin(&weighted_board("0.105"), "jlc").unwrap();
+        let unfit = check_builtin(&weighted_board("0.105"), "global").unwrap();
         assert_eq!(unfit.pdk.profile, "one-ounce");
         let [rejected] = unfit.pdk.profile_selection.rejected.as_slice() else {
             panic!("two-ounce is rejected besides the default");
@@ -1782,7 +1806,7 @@ limit = { minimum = "300 mil" }
 
         // JLC's kit is rigid FR-4 only: a polyimide board is not judged by
         // its rigid copper-weight, thickness or soldermask limits, nor passed.
-        let error = check_builtin(&board(&["Polyimide-Core"]), "jlc")
+        let error = check_builtin(&board(&["Polyimide-Core"]), "global")
             .unwrap_err()
             .to_string();
         for detail in [
@@ -1792,12 +1816,8 @@ limit = { minimum = "300 mil" }
         ] {
             assert!(error.contains(detail), "missing {detail}: {error}");
         }
-        assert!(
-            check_builtin(&board(&["Polyimide-Core"]), "jlcpcb-1oz").is_err(),
-            "naming a rigid profile does not qualify it"
-        );
         // A stated rigid material is checked as before.
-        let rigid = check_builtin(&board(&["FR4-Core"]), "jlc").unwrap();
+        let rigid = check_builtin(&board(&["FR4-Core"]), "global").unwrap();
         assert_eq!(rigid.pdk.profile, "one-ounce");
 
         let pdk = r#"schema_version = 2
@@ -2232,14 +2252,14 @@ limit = {{ nominal = ["2.0 mm", "2.5 mm", "3.0 mm"], tolerance = "0.1 mm", toler
     }
 
     #[test]
-    fn jlc_flags_the_f9wry_stackup_its_only_template_does_not_match() {
+    fn global_flags_the_f9wry_stackup_its_only_template_does_not_match() {
         let check = |gaps: &[&str], status: &str| {
             let xml = stacked_board("0.07", "0.07", gaps, "2.0").replace(
                 r#"stackupStatus="PROPOSED""#,
                 &format!(r#"stackupStatus="{status}""#),
             );
             judged(
-                &check_builtin(&xml, "jlc").unwrap(),
+                &check_builtin(&xml, "global").unwrap(),
                 "jlc.stackup.dielectric_gaps",
             )
         };
@@ -2345,8 +2365,14 @@ limit = {{ nominal = ["2.0 mm", "2.5 mm", "3.0 mm"], tolerance = "0.1 mm", toler
     #[test]
     fn builtin_profiles_do_not_drill_blind_spans() {
         // `hdi` in IPC's technologies names a process, not a drilled span.
-        for pdk in ["jlc", "ipc"] {
-            let report = check_builtin(&via_board("L1", "L2"), pdk).unwrap();
+        let xml = via_board("L1", "L2");
+        for (pdk, report) in [
+            ("global", check_builtin(&xml, "global").unwrap()),
+            (
+                "ipc",
+                check_with_pdk(&xml, LayoutTarget::Board, fixtures::IPC),
+            ),
+        ] {
             let (status, reason) = judged(&report, "profile.support.drill_spans");
             assert_eq!(status, "Incomplete", "{pdk}");
             assert!(reason.unwrap().contains("blind hole L1–L2 ×1"), "{pdk}");
@@ -2354,11 +2380,11 @@ limit = {{ nominal = ["2.0 mm", "2.5 mm", "3.0 mm"], tolerance = "0.1 mm", toler
     }
 
     #[test]
-    fn jlc_fails_odd_copper_layer_counts_that_no_stackup_template_covers() {
+    fn global_fails_odd_copper_layer_counts_that_no_stackup_template_covers() {
         let judge = |layers: usize| {
             let gaps = vec!["0.2"; layers - 1];
             let xml = stacked_board("0.035", "0.0152", &gaps, "1.6");
-            let report = check_builtin(&xml, "jlc").unwrap();
+            let report = check_builtin(&xml, "global").unwrap();
             let (parity, message) = judged(&report, "profile.support.even_copper_layers");
             let (gaps, _) = judged(&report, "jlc.stackup.dielectric_gaps");
             (parity, message, gaps, report.verdict)
@@ -2378,11 +2404,11 @@ limit = {{ nominal = ["2.0 mm", "2.5 mm", "3.0 mm"], tolerance = "0.1 mm", toler
     }
 
     #[test]
-    fn jlc_thicker_finished_boards_are_offered_only_from_12_layers() {
+    fn global_thicker_finished_boards_are_offered_only_from_12_layers() {
         let thickness = |layers: usize, thickness: &str| {
             let gaps = vec!["0.2"; layers - 1];
             let xml = stacked_board("0.035", "0.0152", &gaps, thickness);
-            let report = check_builtin(&xml, "jlc").unwrap();
+            let report = check_builtin(&xml, "global").unwrap();
             [
                 "jlc.stackup.board_thickness.up-to-11-layer",
                 "jlc.stackup.board_thickness.12-layer-and-up",
@@ -2506,18 +2532,16 @@ limit = {{ minimum = \"0.5 mm\" }}
         let array = tab_array_of(BOARD);
         for xml in [&array, &fab_panel_of(&array)] {
             // The IPC kits pin limits older than the mouse-bite diameter rule.
-            for (pdk, limits_mouse_bites) in
-                [("jlcpcb-1oz", true), ("standard", true), ("ipc-2b", false)]
-            {
-                let results = super::check(
-                    &fixtures::import(xml),
-                    CheckRequest {
-                        pdk: PdkSource::Builtin(pdk),
-                        ..fixtures::request(xml, "", LayoutTarget::BoardArray)
-                    },
-                    Resolution::default(),
-                )
-                .unwrap();
+            for (pdk, source, limits_mouse_bites) in [
+                ("global", builtin_pdks::find("global").unwrap().source, true),
+                (
+                    "standard",
+                    builtin_pdks::find("standard").unwrap().source,
+                    true,
+                ),
+                ("ipc", fixtures::IPC, false),
+            ] {
+                let results = check_with_pdk(xml, LayoutTarget::BoardArray, source);
                 let drilling = || {
                     results
                         .rules

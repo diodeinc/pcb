@@ -208,10 +208,9 @@ impl ExportArgs {
     /// Export the board and its `copper` with `write`, to the output path
     /// or the board path with `extension`. The assembly is named after the
     /// board file and `${NAME}` text variables come from the project file
-    /// beside it. The output is replaced atomically, so a failure leaves any
-    /// previous output alone. Warnings are printed, whether or not the export
-    /// succeeds; models that could not be read fail the command once the
-    /// file is written.
+    /// beside it. A failed write leaves any previous output alone. Unreadable
+    /// models warn on visual exports and fail manufacturing exports after
+    /// writing. `--require-complete` rejects incomplete output in either case.
     pub fn run(
         &self,
         extension: &str,
@@ -263,7 +262,7 @@ impl ExportArgs {
                 .with_context(|| format!("Failed to write {}", path.display()))?;
         }
         written.with_context(|| format!("Failed to export {}", board.display()))?;
-        if report.failed_models > 0 {
+        if report.failed_models > 0 && (!options.visual || self.require_complete) {
             bail!(
                 "{} written, but {} model(s) could not be read",
                 output.display(),

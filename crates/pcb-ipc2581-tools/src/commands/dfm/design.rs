@@ -29,6 +29,7 @@ use super::report::{
 };
 use super::rules::{self, Pools, Rule};
 use super::{par_into_map, par_join, par_map};
+use crate::accessors::copper_weight_oz;
 use crate::assembly::{self, ComponentFacts};
 use crate::layers;
 
@@ -2003,18 +2004,6 @@ fn unattributed_copper(imported: &ipc::Design, layers: &[CopperLayer]) -> Vec<Bl
             layer.layer.name,
         )))
     }).collect()
-}
-
-fn copper_weight_oz(imported: &ipc::Design, layer: Symbol) -> Option<f64> {
-    let sl = imported
-        .stackups
-        .iter()
-        .flat_map(|s| &s.layers)
-        .find(|c| c.layer_ref == layer)?;
-    crate::accessors::stated_copper_oz(
-        sl.spec_ref.and_then(|s| imported.specs.get(&s)),
-        sl.thickness,
-    )
 }
 
 fn side_label(side: Side) -> Option<&'static str> {

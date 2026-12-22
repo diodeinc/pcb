@@ -154,6 +154,11 @@ pub enum GenericComponent {
     PinHeader(PinHeader),
     Rectifier(Rectifier),
     Resistor(Resistor),
+    Thermistor {
+        resistance: PhysicalValue,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        voltage: Option<PhysicalValue>,
+    },
     Tvs(Tvs),
     Zener(Zener),
 }
@@ -317,11 +322,13 @@ impl Bom {
                 let designator = instance.reference_designator.clone().unwrap();
                 let path = instance_ref.instance_path.join(".");
                 let bom_entry = BomEntry {
-                    mpn: instance.mpn(),
+                    mpn: instance
+                        .mpn()
+                        .or_else(|| instance.string_attr(&["__bom_mpn"])),
                     manufacturer: instance.manufacturer(),
                     description: trim_description(instance.description()),
                     package: instance.package(),
-                    value: instance.value(),
+                    value: instance.string_attr(&["value", "Value"]),
                     alternatives: instance.alternatives_attr(),
                     generic_data: detect_generic_component(instance),
                     dnp: instance.dnp(),
@@ -425,34 +432,35 @@ impl Bom {
         groups
     }
 
-    pub fn grouped_json(&self) -> String {
-        serde_json::to_string_pretty(&self.grouped_entries()).unwrap()
+    pub fn grouped_json(&self, board_quantity: i32) -> String {
+        use super::availability::unit_price_from_breaks;
+        let mut groups = self.grouped_entries();
+        for group in &mut groups {
+            let Some(a) = &mut group.availability else {
+                continue;
+            };
+            let qty = group.quantity as i64 * i64::from(board_quantity);
+            for summary in a.us.iter_mut().chain(&mut a.global) {
+                if let Some(breaks) = &summary.price_breaks {
+                    summary.price = unit_price_from_breaks(breaks, qty);
+                }
+            }
+            for offer in &mut a.offers {
+                if !offer.price_breaks.is_empty() {
+                    offer.price = unit_price_from_breaks(&offer.price_breaks, qty);
+                }
+            }
+        }
+        serde_json::to_string_pretty(&groups).unwrap()
     }
 
-    /// Filter out components that have skip_bom=true
-    /// Returns a new Bom with excluded components removed
-    pub fn filter_excluded(&self) -> Self {
-        let entries: HashMap<_, _> = self
-            .entries
-            .iter()
-            .filter(|(_, entry)| !entry.skip_bom)
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-
-        let designators: HashMap<_, _> = entries
-            .keys()
-            .filter_map(|path| {
-                self.designators
-                    .get(path)
-                    .map(|d| (path.clone(), d.clone()))
-            })
-            .collect();
-
-        Bom {
-            entries,
-            designators,
-            availability: HashMap::new(),
-        }
+    /// Keep authored BOM lines (including DNP) and discard prior sourcing results.
+    pub fn filter_excluded(mut self) -> Self {
+        self.entries.retain(|_, entry| !entry.skip_bom);
+        self.designators
+            .retain(|path, _| self.entries.contains_key(path));
+        self.availability.clear();
+        self
     }
 }
 
@@ -468,6 +476,12 @@ fn positive_integer_attr(instance: &crate::Instance, keys: &[&str]) -> Option<u3
 
 fn detect_generic_component(instance: &crate::Instance) -> Option<GenericComponent> {
     match instance.component_type()?.as_str() {
+        "thermistor" => {
+            return Some(GenericComponent::Thermistor {
+                resistance: instance.physical_attr(&["Resistance", "resistance"])?,
+                voltage: instance.physical_attr(&["Voltage", "voltage"]),
+            });
+        }
         "resistor" => {
             if let Some(resistance) = instance.physical_attr(&["Resistance", "resistance"]) {
                 let voltage = instance.physical_attr(&["Voltage", "voltage"]);
@@ -636,6 +650,38 @@ mod tests {
     }
 
     #[test]
+    fn design_bom_preserves_thermistor_ratings_and_dnp_identity() {
+        let instance = test_instance(HashMap::from([
+            ("__bom_mpn".into(), AttributeValue::String("ALT-100".into())),
+            ("type".into(), AttributeValue::String("thermistor".into())),
+            ("resistance".into(), AttributeValue::String("10kohm".into())),
+            ("voltage".into(), AttributeValue::String("30V".into())),
+            ("Value".into(), AttributeValue::String("Legacy".into())),
+            ("dnp".into(), AttributeValue::Boolean(true)),
+        ]));
+        let mut schematic = Schematic::new();
+        schematic.add_instance(
+            crate::InstanceRef::new(instance.type_ref.clone(), vec!["U".into()]),
+            instance,
+        );
+        let line = serde_json::to_value(&schematic.bom().ungrouped_entries()[0]).unwrap();
+        assert_eq!(line["component_type"], "Thermistor");
+        assert_eq!(line["resistance"]["nominal"], "10000");
+        assert_eq!(line["voltage"]["nominal"], "30");
+        assert_eq!(line["dnp"], true);
+        assert_eq!(line["mpn"], "ALT-100");
+        assert_eq!(line["value"], "Legacy");
+        assert!(line.get("manufacturer").is_none());
+
+        let instance = schematic.instances.values_mut().next().unwrap();
+        instance.add_attribute("value", AttributeValue::String("Canonical".into()));
+        assert_eq!(
+            schematic.bom().entries["U"].value.as_deref(),
+            Some("Canonical")
+        );
+    }
+
+    #[test]
     fn trim_description_preserves_utf8_at_the_truncation_boundary() {
         let description = format!("{}Ω{}", "a".repeat(95), "b".repeat(10));
 
@@ -735,7 +781,8 @@ mod tests {
             groups[0].members[1].entry.description.as_deref(),
             Some("1 uF")
         );
-        let json: serde_json::Value = serde_json::from_str(&bom.grouped_json()).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(&bom.grouped_json(crate::bom::BOARD_QUANTITY)).unwrap();
         assert_eq!(json[0]["quantity"], 2);
         assert_eq!(json[0]["designators"], serde_json::json!(["C2", "C10"]));
         assert_eq!(json[0]["members"][1]["path"], "root.C10");
@@ -776,12 +823,16 @@ mod tests {
             .rev()
             .map(|line| (line.path, line.entry))
             .collect();
-        assert_eq!(reordered.grouped_json(), bom.grouped_json());
+        assert_eq!(
+            reordered.grouped_json(crate::bom::BOARD_QUANTITY),
+            bom.grouped_json(crate::bom::BOARD_QUANTITY)
+        );
 
         #[cfg(feature = "table")]
         {
             let mut output = Vec::new();
-            bom.write_table(&mut output).unwrap();
+            bom.write_table(&mut output, crate::bom::BOARD_QUANTITY)
+                .unwrap();
             let table = String::from_utf8(output).unwrap();
             assert!(table.contains("C2,C10"), "{table}");
             println!("{table}");

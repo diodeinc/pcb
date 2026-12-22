@@ -219,23 +219,123 @@ struct AssemblyArgs {
     population: PopulationArgs,
 }
 
+#[derive(ValueEnum, Debug, Clone, Copy)]
+enum CheckFormat {
+    Text,
+    Json,
+}
+
 #[derive(Args)]
 struct InterposerArgs {
-    /// Board-array IPC-2581 XML file (`board-array create` output)
+    /// Board-array IPC-2581 XML file (`board-array create` output), or a
+    /// board export with --single-board. The fixture probes the face the
+    /// ICT test points are on; a panel probed on top goes on it face down
     #[arg(value_hint = clap::ValueHint::FilePath)]
     input: PathBuf,
-    /// Output `.kicad_pcb` path; a sibling `.kicad_pro` is written too
-    #[arg(short, long, value_hint = clap::ValueHint::FilePath)]
-    output: PathBuf,
+    /// Test one singulated board in a nest instead of the panel: the
+    /// input's board, placed on the bed (face down when its test points
+    /// are on top), may overhang the bed along its pogo rows; the upper
+    /// shroud nests it
+    #[arg(long)]
+    single_board: bool,
+    /// Also put pogos on test points that have an `ict` role but not the
+    /// TestPoint ICT footprint (warned about either way); their pads may
+    /// be too small or too close together for a pogo
+    #[arg(long)]
+    probe_non_ict_footprints: bool,
+    /// Build nothing: list what the input's ICT test points get wrong for
+    /// this bed and fixture, as text or as JSON (`--check json`), and fail
+    /// when there is anything. Takes the options the build would, so it
+    /// checks the fixture they ask for
+    #[arg(
+        long,
+        value_name = "FORMAT",
+        num_args = 0..=1,
+        default_missing_value = "text",
+        conflicts_with_all = ["output", "project", "fixture_map", "upper_shroud", "lower_relief", "fixture_bom", "route", "ipc"],
+    )]
+    check: Option<CheckFormat>,
+    /// Not to be used. With --check, report findings of this code (as the
+    /// check prints it, `ict.untested` for one) as warnings, which do not
+    /// fail it. The fixture is no better for it: it still tests less than
+    /// the panel, or cannot be built at all, and whoever reads the passing
+    /// check does not know. Fix the test points or the panel instead
+    #[arg(long, value_name = "CODE", value_delimiter = ',')]
+    check_warn: Vec<pcb_interposer::check::Code>,
+    /// Output `.kicad_pcb` path; a sibling `.kicad_pro` is written too, and a
+    /// `.kicad_dru` on a bed with high voltage
+    #[arg(short, long, value_hint = clap::ValueHint::FilePath, required_unless_present_any = ["project", "check"])]
+    output: Option<PathBuf>,
+    /// Write the interposer as a Zener project in this directory instead:
+    /// `<dir>/<name>.zen` owns the netlist and `<dir>/layout/` holds the
+    /// board. With a project already there, keep its source, sync its
+    /// layout, and find parts added to the source a place on the board
+    #[arg(long, value_hint = clap::ValueHint::DirPath, conflicts_with = "output")]
+    project: Option<PathBuf>,
     /// Also write the fixture map (tested boards + contact→land bindings) as JSON
     #[arg(long, value_hint = clap::ValueHint::FilePath)]
     fixture_map: Option<PathBuf>,
-    /// Copper layers, 2 or 4; 4 adds two inner GND planes
+    /// Also write the upper shroud, the stiff printed part between the
+    /// interposer and the DUT, as OpenSCAD source (beds with stack dowels);
+    /// `-D 'part="assembly"'` renders the assembled stack
+    #[arg(long, value_hint = clap::ValueHint::FilePath)]
+    upper_shroud: Option<PathBuf>,
+    /// Also write the lower shroud's relief map: what reaches below the
+    /// interposer, where, and how deep a relief it needs, as JSON
+    #[arg(long, value_hint = clap::ValueHint::FilePath)]
+    lower_relief: Option<PathBuf>,
+    /// Also write the fixture BOM and stack report as Markdown
+    #[arg(long, value_hint = clap::ValueHint::FilePath)]
+    fixture_bom: Option<PathBuf>,
+    /// Copper layers, 2, 4 or 4-signal; 4 adds two inner GND planes and, on a
+    /// bed with high voltage, holds its exposed clearance on every net;
+    /// 4-signal a GND plane (In1) and a signal layer (In2)
     #[arg(long, default_value = "2")]
     layers: pcb_interposer::Layers,
+    /// Fixture bed the bottom lands mate: s13 or switchyard-rev1
+    #[arg(long, default_value = "s13")]
+    bed: pcb_interposer::Bed,
+    /// On switchyard-rev1, keep a board that spans several cells on one
+    /// primary cell for VTarget, VLogic and SWD together, instead of
+    /// putting each on whichever of its cells is nearest
+    #[arg(long)]
+    primary_cell: bool,
+    /// On switchyard-rev1, test every board of a panel with more boards
+    /// than the bed has cells: boards share a cell's supply, SWD and other
+    /// lines as a bus, and one reset line per group of boards, one from
+    /// each bus, picks which group is out of reset
+    #[arg(long, conflicts_with = "probe_swd")]
+    mux_swd: bool,
+    /// On switchyard-rev1, test every board of a panel with probes plugged
+    /// into the interposer doing the programming: boards share SWCLK and
+    /// SWDIO on this many buses (by default the fewer of the panel grid's
+    /// rows and columns), which reach no land and want a connector added
+    /// to the project; each board has a reset line of its own from the
+    /// bed, and each bus's other lines one land
+    #[arg(long, value_name = "BUSES", num_args = 0..=1, default_missing_value = "0")]
+    probe_swd: Option<usize>,
+    /// Feed test points marked `vtarget` from the bed's logic supply: for
+    /// boards whose one rail is their I/O rail
+    #[arg(long)]
+    supply_from_vlogic: bool,
+    /// Extra board in mm along the front of a panel larger than the bed's
+    /// zone, for parts added by hand
+    #[arg(long, default_value = "0")]
+    front_strip: f64,
+    /// Interposer number (1-1023) the bed's ID straps encode; required by switchyard-rev1
+    #[arg(long)]
+    interposer_id: Option<u16>,
+    /// Order number to derive the interposer number from instead (a 10-bit check of it, not the number itself)
+    #[arg(long, conflicts_with = "interposer_id")]
+    order: Option<String>,
     /// Auto-route the interposer with FreeRouting (requires Java 25+)
     #[arg(long)]
     route: bool,
+    /// Route a project even with parts placed by hand under the fixture's
+    /// upper shroud, and list them instead: the shroud is then yours to cut
+    /// to clear them
+    #[arg(long, requires = "project")]
+    allow_under_shroud: bool,
     /// Also export the finished board as manufacturing IPC-2581 XML
     #[arg(long, value_hint = clap::ValueHint::FilePath)]
     ipc: Option<PathBuf>,
@@ -373,8 +473,8 @@ enum DfmCommands {
         /// IPC-2581 XML file to check
         #[arg(value_hint = clap::ValueHint::FilePath)]
         file: PathBuf,
-        /// Built-in PDK name or fabrication PDK TOML path
-        #[arg(long, default_value = "standard")]
+        /// Fabrication PDK: standard (US), global (Global), or a TOML path
+        #[arg(long, default_value = crate::dfm::DEFAULT_DFM_PDK)]
         pdk: PathBuf,
         /// What to check: the canonical board, or the file's root step with every repeat materialized.
         #[arg(long, default_value = "board-array")]
@@ -603,25 +703,149 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
         } => bom(&file, format, offline),
         Commands::Interposer(InterposerArgs {
             input,
+            single_board,
+            probe_non_ict_footprints,
+            check,
+            check_warn,
             output,
+            project,
             fixture_map,
+            upper_shroud,
+            lower_relief,
+            fixture_bom,
             layers,
+            bed,
+            primary_cell,
+            mux_swd,
+            probe_swd,
+            supply_from_vlogic,
+            front_strip,
+            interposer_id,
+            order,
             route,
+            allow_under_shroud,
             ipc,
             no_models,
         }) => {
-            let (pcb, pro) = pcb_interposer::generate(&input, layers)?;
-            std::fs::write(&output, pcb).with_context(|| format!("write {}", output.display()))?;
-            let pro_path = output.with_extension("kicad_pro");
-            std::fs::write(&pro_path, pro)
-                .with_context(|| format!("write {}", pro_path.display()))?;
-            println!(
-                "✓ Wrote interposer {} and {}",
-                output.display(),
-                pro_path.display()
+            let interposer_id = match order {
+                Some(order) => {
+                    let id = pcb_interposer::bed::order_id(&order)?;
+                    let notice = format!(
+                        "Interposer ID {id} checks order {}",
+                        order.trim().to_ascii_uppercase()
+                    );
+                    // A check's stdout is its report and nothing else.
+                    if check.is_some() {
+                        eprintln!("{notice}");
+                    } else {
+                        println!("{notice}");
+                    }
+                    Some(id)
+                }
+                None => interposer_id,
+            };
+            let cell_use = if primary_cell {
+                pcb_interposer::CellUse::Primary
+            } else {
+                pcb_interposer::CellUse::Split
+            };
+            let footprints = if probe_non_ict_footprints {
+                pcb_interposer::Footprints::Any
+            } else {
+                pcb_interposer::Footprints::IctOnly
+            };
+            let mode = if single_board {
+                pcb_interposer::Mode::SingleBoard
+            } else {
+                pcb_interposer::Mode::Panel
+            };
+            let options = pcb_interposer::Options {
+                mode,
+                footprints,
+                layers,
+                bed,
+                cell_use,
+                interposer_id,
+                share: match (mux_swd, probe_swd) {
+                    (true, _) => pcb_interposer::Share::Bed,
+                    (false, Some(0)) => pcb_interposer::Share::Probe(None),
+                    (false, Some(buses)) => pcb_interposer::Share::Probe(Some(buses)),
+                    (false, None) => pcb_interposer::Share::None,
+                },
+                supply_from_logic: supply_from_vlogic,
+                front_strip,
+                project: project.is_some(),
+            };
+            // Not clap's `requires`: it waives a requirement on an option
+            // that conflicts with one given, as --check does with every
+            // build's --output or --project.
+            anyhow::ensure!(
+                check.is_some() || check_warn.is_empty(),
+                "--check-warn is for --check: a build warns of what it finds and stops at what it \
+                 cannot build, whatever it is told"
             );
+            if let Some(format) = check {
+                let mut report = pcb_interposer::check(&input, &options);
+                report.demote(&check_warn);
+                let text = match format {
+                    CheckFormat::Text => report.to_text(),
+                    CheckFormat::Json => report.to_json(),
+                };
+                pcb_ui::write_stdout(|stdout| stdout.write_all(text.as_bytes()))?;
+                if !report.passed() {
+                    let count = report.count(pcb_interposer::check::Severity::Error);
+                    anyhow::bail!(
+                        "ICT check failed: {count} error{}",
+                        if count == 1 { "" } else { "s" }
+                    );
+                }
+                return Ok(());
+            }
+            let output = match (&project, output) {
+                (Some(dir), _) => interposer_project(&input, &options, dir, route, allow_under_shroud)?,
+                (None, Some(output)) => {
+                    let (pcb, pro, rules) = pcb_interposer::generate(&input, &options)?;
+                    std::fs::write(&output, pcb)
+                        .with_context(|| format!("write {}", output.display()))?;
+                    std::fs::write(output.with_extension("kicad_pro"), pro)
+                        .with_context(|| format!("write project beside {}", output.display()))?;
+                    // Rules an earlier run left would bind this board too.
+                    let dru_path = output.with_extension("kicad_dru");
+                    match rules {
+                        Some(rules) => std::fs::write(&dru_path, rules)
+                            .with_context(|| format!("write {}", dru_path.display()))?,
+                        None if dru_path.exists() => std::fs::remove_file(&dru_path)
+                            .with_context(|| format!("remove stale {}", dru_path.display()))?,
+                        None => {}
+                    }
+                    println!(
+                        "✓ Wrote interposer {} and {}",
+                        output.display(),
+                        output.with_extension("kicad_pro").display()
+                    );
+                    output
+                }
+                (None, None) => unreachable!("clap requires --output without --project"),
+            };
+            let pro_path = output.with_extension("kicad_pro");
+            if upper_shroud.is_some() || lower_relief.is_some() || fixture_bom.is_some() {
+                let files =
+                    pcb_interposer::fixture(&input, &options)?;
+                for (path, text, what) in [
+                    (upper_shroud, files.shroud, "upper shroud"),
+                    (lower_relief, files.relief, "lower-shroud relief map"),
+                    (fixture_bom, files.bom, "fixture BOM"),
+                ] {
+                    if let Some(path) = path {
+                        std::fs::write(&path, text)
+                            .with_context(|| format!("write {}", path.display()))?;
+                        println!("✓ Wrote {what} {}", path.display());
+                    }
+                }
+            }
             if let Some(map_path) = fixture_map {
-                let map = pcb_interposer::fixture_map(&input)?;
+                let map =
+                    pcb_interposer::fixture_map(&input, &options)?;
                 std::fs::write(&map_path, map)
                     .with_context(|| format!("write {}", map_path.display()))?;
                 println!("✓ Wrote fixture map {}", map_path.display());
@@ -632,17 +856,132 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
                     .context("output path has no file name")?
                     .to_string_lossy()
                     .to_string();
-                // Stitch whatever board state routing left behind — a
-                // partial result published before a routing error still
-                // gets a coherent GND — then surface the routing error.
-                let routed = crate::freerouting::execute(&output, &pro_path, &board_name, 20);
-                let vias = pcb_interposer::stitch::stitch(&output)?;
-                println!("✓ Stitched {vias} GND vias");
-                routed?;
+                // FreeRouting occasionally reports a net complete while its
+                // session drops one leg, more often under tight clearances;
+                // KiCad's connectivity of the stitched board is the check,
+                // and a fresh run usually closes the gap. The best attempt
+                // is kept.
+                const ATTEMPTS: usize = 3;
+                let generated =
+                    std::fs::read(&output).with_context(|| format!("read {}", output.display()))?;
+                // Placement is not routing's to change.
+                let poses = pcb_interposer::place::poses(&String::from_utf8_lossy(&generated));
+                // FreeRouting does not always hold the clearance it is
+                // given at vias; each offender's net is ripped up and
+                // rerouted around a guard, a bounded number of times.
+                const REPAIRS: usize = 3;
+                let uniform = layers.uniform_clearance(bed);
+                // Over GND planes, FreeRouting is deterministic, so a
+                // rerun changes the guards instead: unguarded GND pads
+                // first, then a via site reserved in each, which reopens
+                // a pad sealed off unguarded but crowds other boards.
+                let rings = |attempt: usize| {
+                    use pcb_interposer::guard::Rings;
+                    match layers {
+                        pcb_interposer::Layers::Four if attempt == 1 => Rings::None,
+                        pcb_interposer::Layers::Four => Rings::Sites,
+                        pcb_interposer::Layers::Two | pcb_interposer::Layers::FourSignal => {
+                            Rings::Pour
+                        }
+                    }
+                };
+                let route = |output: &Path| {
+                    crate::freerouting::execute(output, &pro_path, &board_name, 20, &|dsn| {
+                        // A uniform clearance is the DSN's own already.
+                        match (uniform, bed.hv_clearance()) {
+                            (None, Some(hv)) => pcb_interposer::dsn::expose(dsn, hv),
+                            _ => Ok(()),
+                        }
+                    })
+                };
+                // Best attempt: fewest unconnected plus offending vias.
+                let attempts = match layers {
+                    pcb_interposer::Layers::Four => 2,
+                    pcb_interposer::Layers::Two | pcb_interposer::Layers::FourSignal => ATTEMPTS,
+                };
+                let mut best: Option<((usize, usize), Vec<u8>)> = None;
+                for attempt in 1..=attempts {
+                    std::fs::write(&output, &generated)
+                        .with_context(|| format!("write {}", output.display()))?;
+                    let sites = pcb_interposer::guard::add(&output, rings(attempt), uniform)?;
+                    let mut routed = route(&output);
+                    for _ in 0..REPAIRS {
+                        if routed.is_err() {
+                            break;
+                        }
+                        let ripped = pcb_interposer::repair::rip_up(&output, bed)?;
+                        if ripped == 0 {
+                            break;
+                        }
+                        println!(
+                            "{ripped} via{} too close to a pad or the edge; ripping up and rerouting",
+                            if ripped == 1 { "" } else { "s" }
+                        );
+                        routed = route(&output);
+                    }
+                    pcb_interposer::guard::remove(&output)?;
+                    // Stitch whatever board state routing left behind — a
+                    // partial result published before a routing error still
+                    // gets a coherent GND — then surface the routing error.
+                    let vias = pcb_interposer::stitch::stitch(&output, &sites)?;
+                    println!("✓ Stitched {vias} GND vias");
+                    routed?;
+                    let moved = pcb_interposer::place::moved(
+                        &poses,
+                        &std::fs::read_to_string(&output)
+                            .with_context(|| format!("read {}", output.display()))?,
+                    );
+                    if !moved.is_empty() {
+                        std::fs::write(&output, &generated)
+                            .with_context(|| format!("write {}", output.display()))?;
+                        anyhow::bail!(
+                            "routing moved or dropped {}; the board is back as it was before \
+                             routing",
+                            moved.join(", ")
+                        );
+                    }
+                    let gaps = pcb_interposer::stitch::unconnected(&output)?;
+                    let faults = pcb_interposer::repair::violations(&output, bed)?;
+                    if best
+                        .as_ref()
+                        .is_none_or(|((g, f), _)| gaps + faults < g + f)
+                    {
+                        best = Some(((gaps, faults), std::fs::read(&output)?));
+                    }
+                    if gaps + faults == 0 {
+                        break;
+                    }
+                    if attempt < attempts {
+                        println!(
+                            "{gaps} connection{} unconnected, {faults} via{} breaking clearance; rerouting (attempt {}/{attempts})",
+                            if gaps == 1 { "" } else { "s" },
+                            if faults == 1 { "" } else { "s" },
+                            attempt + 1
+                        );
+                    }
+                }
+                if let Some(((gaps, faults), board)) = best {
+                    std::fs::write(&output, board)
+                        .with_context(|| format!("write {}", output.display()))?;
+                    if gaps > 0 {
+                        eprintln!(
+                            "warning: {gaps} connection{} still unconnected after {attempts} routing attempts",
+                            if gaps == 1 { "" } else { "s" }
+                        );
+                    }
+                    if faults > 0 {
+                        eprintln!(
+                            "warning: {faults} via{} still too close to a pad or the board edge",
+                            if faults == 1 { "" } else { "s" }
+                        );
+                    }
+                }
             }
             if let Some(ipc_path) = ipc {
                 crate::release::export_ipc2581(&output, &ipc_path, !no_models)
                     .context("export interposer IPC-2581")?;
+                pcb_interposer::tolerance::hold(&ipc_path, bed)
+                    .context("state the alignment holes' tolerances")?;
                 println!("✓ Wrote IPC-2581 {}", ipc_path.display());
             }
             Ok(())
@@ -1037,14 +1376,21 @@ fn bom(file: &Path, format: BomFormat, offline: bool) -> anyhow::Result<()> {
         let token = pcb_diode_api::auth::get_api_token_with_context(&ctx)
             .context("Not authenticated. Run `pcb auth login` to authenticate.")?;
         // A BOM without sourcing data must not pass for a successful lookup.
-        pcb_diode_api::match_bom_with_context(&ctx, token.as_deref(), None, &mut bom).context(
+        pcb_diode_api::match_bom_with_context(
+            &ctx,
+            token.as_deref(),
+            None,
+            &mut bom,
+            pcb_sch::bom::BOARD_QUANTITY,
+        )
+        .context(
             "Failed to fetch availability data (use --offline for a BOM without sourcing data)",
         )?;
         spinner.finish();
     }
     pcb_ui::write_stdout(|writer| match format {
         BomFormat::Json => write!(writer, "{}", bom.ungrouped_json()),
-        BomFormat::Text => bom.write_table(writer),
+        BomFormat::Text => bom.write_table(writer, pcb_sch::bom::BOARD_QUANTITY),
         BomFormat::Jlc => unreachable!("JLC output is handled before availability lookup"),
     })?;
     Ok(())
@@ -1054,7 +1400,10 @@ fn extract_bom_from_ipc(accessor: &IpcAccessor) -> Bom {
     let mut entries = std::collections::HashMap::new();
     let mut designators = std::collections::HashMap::new();
     for line in extract_bom_lines(accessor) {
-        let generic_data = build_generic_component(&line.characteristics);
+        let generic_data = line
+            .design_entry
+            .and_then(|entry| serde_json::from_value::<GenericComponent>(entry).ok())
+            .or_else(|| build_generic_component(&line.characteristics));
         entries.insert(
             line.path.clone(),
             BomEntry {
@@ -1081,6 +1430,121 @@ fn extract_bom_from_ipc(accessor: &IpcAccessor) -> Bom {
         designators.insert(line.path, line.designator);
     }
     Bom::new(entries, designators)
+}
+
+/// Write, or bring up to date, the interposer's Zener project in `dir`,
+/// and return its layout board. A new project is written whole. One
+/// already there keeps its source: its layout is synced to it, and parts
+/// the source gained are found a place on the board.
+fn interposer_project(
+    input: &Path,
+    options: &pcb_interposer::Options,
+    dir: &Path,
+    route: bool,
+    allow_under_shroud: bool,
+) -> anyhow::Result<PathBuf> {
+    let name = dir
+        .file_name()
+        .context("the project directory has no name")?
+        .to_string_lossy()
+        .to_string();
+    let source = dir.join(format!("{name}.zen"));
+    let board = dir.join("layout").join(format!("{name}.kicad_pcb"));
+    if source.exists() {
+        println!("Keeping {}", source.display());
+    } else {
+        let files = pcb_interposer::project(input, options, &name)?;
+        // Rules an earlier project left there would bind this board too.
+        let rules = format!("layout/{name}.kicad_dru");
+        if !files.iter().any(|(path, _)| *path == rules) && dir.join(&rules).exists() {
+            std::fs::remove_file(dir.join(&rules))
+                .with_context(|| format!("remove stale {rules}"))?;
+        }
+        for (path, contents) in files {
+            let path = dir.join(path);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("create {}", parent.display()))?;
+            }
+            std::fs::write(&path, contents).with_context(|| format!("write {}", path.display()))?;
+        }
+        println!("✓ Wrote interposer project {}", source.display());
+    }
+    crate::layout::execute(crate::layout::LayoutArgs {
+        file: source,
+        no_open: true,
+        ..Default::default()
+    })?;
+    use pcb_interposer::place::{self, Tracks};
+    let mut regions = pcb_interposer::regions(input, options)?;
+    // A project keeps the outline its board was written with, or one
+    // somebody has drawn since: parts go on that board, not on the one
+    // these arguments describe. One that agrees with them changes nothing.
+    let layout =
+        std::fs::read_to_string(&board).with_context(|| format!("read {}", board.display()))?;
+    if let Some(drawn) = place::outline(&layout)
+        && drawn
+            .iter()
+            .zip(regions.board)
+            .any(|(drawn, asked)| (drawn - asked).abs() > 0.01)
+    {
+        let span =
+            |[x0, y0, x1, y1]: [f64; 4]| format!("x {x0:.1} to {x1:.1}, y {y0:.1} to {y1:.1} mm");
+        eprintln!(
+            "warning: the project's board spans {}, not the {} these arguments describe: a \
+             project keeps the outline it was written with. For another --front-strip, write \
+             a new project",
+            span(drawn),
+            span(regions.board)
+        );
+        regions.board = drawn;
+    }
+    let covered = |under: &[String]| {
+        format!(
+            "{} on the top face under the DUT or the fixture's upper shroud, which has holes for \
+             the spring pins only",
+            under.join(", "),
+        )
+    };
+    const CUT: &str = "the shroud needs cutting to clear each before it is printed";
+    // Look before anything moves or the routing comes off: a refusal
+    // leaves the board as it was, and a part placed below goes under
+    // neither the shroud nor the DUT.
+    let under = place::under(&board, regions)?;
+    if route && !under.is_empty() && !allow_under_shroud {
+        anyhow::bail!(
+            "{}; move {} clear (a panel larger than the bed's zone takes a --front-strip when its \
+             project is first written), or cut the shroud to clear {1} and pass \
+             --allow-under-shroud",
+            covered(&under),
+            if under.len() == 1 { "it" } else { "them" }
+        );
+    }
+    if !under.is_empty() {
+        eprintln!("warning: {}; {CUT}", covered(&under));
+    }
+    let tracks = if route {
+        Tracks::Rerouted
+    } else {
+        Tracks::Kept
+    };
+    let placed = place::place(&board, regions, tracks)?;
+    if route {
+        let ripped = place::unroute(&board)?;
+        if ripped > 0 {
+            println!("Removed {ripped} tracks and vias to route again");
+        }
+    }
+    for part in &placed {
+        println!("✓ Placed {part}");
+    }
+    if !placed.is_empty() {
+        println!(
+            "  These places are a first guess. Move the parts in KiCad to where they belong; a \
+             part on the board stays where it is put, and routing moves none."
+        );
+    }
+    Ok(board)
 }
 
 #[cfg(test)]
@@ -1131,9 +1595,14 @@ mod tests {
             Some("resistor description")
         );
         assert!(matches!(
-            bom.entries["ipc::R2"].generic_data,
+            bom.entries["ipc::R10"].generic_data,
             Some(GenericComponent::Resistor(_))
         ));
+        let lines: serde_json::Value = serde_json::from_str(&bom.ungrouped_json()).unwrap();
+        assert_eq!(lines[0]["mpn"], "PRIMARY");
+        assert_eq!(lines[0]["component_type"], "Inductor");
+        assert_eq!(lines[0]["current"]["nominal"], "2");
+        assert_eq!(lines[1]["component_type"], "Resistor");
     }
 
     #[test]

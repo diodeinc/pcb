@@ -12,7 +12,8 @@ use pcb_zen_core::{
 use rayon::prelude::*;
 use serde_json::Value as JsonValue;
 use starlark::collections::SmallMap;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing::{info_span, instrument};
@@ -85,7 +86,10 @@ impl BuildEvalState {
                 .then(|| resolve_root_schematic_project_path(root_output))
                 .flatten()
                 .map(|path| {
-                    std::thread::spawn(move || pcbc::kicad_schematic::KicadProject::load(&path))
+                    let provider = self.file_provider.clone();
+                    std::thread::spawn(move || {
+                        pcbc::kicad_schematic::KicadProject::load_with_provider(&path, &provider)
+                    })
                 })
         });
         let pending_linked = spawned_preload.flatten();
@@ -302,6 +306,11 @@ pub struct BuildArgs {
     #[arg(long = "diagnostics", value_name = "PATH", value_hint = clap::ValueHint::AnyPath)]
     pub diagnostics: Option<PathBuf>,
 
+    /// Write JSON dependencies for one .zen file to a new file at PATH.
+    /// Lists absolute file paths (including missing inputs) and directories searched.
+    #[arg(long, value_name = "PATH", value_hint = clap::ValueHint::FilePath)]
+    pub dep_info: Option<PathBuf>,
+
     /// Disable network access (offline mode) - only use vendored dependencies
     #[arg(long = "offline")]
     pub offline: bool,
@@ -439,11 +448,40 @@ enum TargetOutput {
     Components(usize),
 }
 
+// Keep both the spelling used by the evaluator and the target of any symlink.
+// A missing file can still have a symlinked parent.
+fn absolute_inputs(paths: &mut BTreeSet<PathBuf>) -> Result<()> {
+    for path in std::mem::take(paths) {
+        let path = std::path::absolute(path)?;
+        paths.insert(pcb_zen_core::normalize_path(&path));
+        for prefix in path.ancestors() {
+            if let Ok(target) = prefix.canonicalize() {
+                paths.insert(pcb_zen_core::normalize_path(
+                    &target.join(path.strip_prefix(prefix)?),
+                ));
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn execute(args: BuildArgs) -> Result<()> {
     anyhow::ensure!(
         !(args.netlist && args.diagnostics.as_deref() == Some(Path::new("-"))),
         "--diagnostics - cannot be used with --netlist because both write JSON to stdout"
     );
+    // Directory builds also depend on target discovery and ignore rules.
+    if let Some(path) = &args.dep_info {
+        anyhow::ensure!(
+            matches!(args.paths.as_slice(), [target] if target.is_file()),
+            "--dep-info requires a single .zen file target"
+        );
+        anyhow::ensure!(
+            args.diagnostics.as_ref() != Some(path),
+            "--dep-info and --diagnostics must use different paths"
+        );
+    }
 
     let _warmup = std::thread::spawn(|| {
         let _ = pcb_zen_core::EvalContext::build_globals();
@@ -453,7 +491,10 @@ pub fn execute(args: BuildArgs) -> Result<()> {
     let resolution = crate::resolve::resolve(build_input.resolve_path(), args.offline)?;
     let workspace_root = resolution.workspace_info.root.clone();
     let zen_files = build_input.collect_zen_files(&resolution.workspace_info)?;
-    let eval_state = BuildEvalState::new(resolution);
+    let mut eval_state = BuildEvalState::new(resolution);
+    if args.dep_info.is_some() {
+        Arc::make_mut(&mut eval_state.file_provider).track_inputs();
+    }
 
     let deny_warnings = args.deny.iter().any(|d| d == "warnings");
     let (mut has_errors, mut has_warnings) = (false, false);
@@ -559,6 +600,31 @@ pub fn execute(args: BuildArgs) -> Result<()> {
             Some(TargetOutput::Components(count)) => print_component_count(&file_name, count),
             None => {}
         }
+    }
+    if let Some(path) = args.dep_info {
+        let mut inputs = eval_state
+            .file_provider
+            .take_inputs()
+            .expect("tracking enabled for --dep-info");
+        inputs.files.extend(args.paths);
+        let cache = eval_state.resolution.workspace_info.workspace_cache_dir();
+        for root in eval_state.resolution.package_roots().values() {
+            inputs.files.insert(root.join("pcb.toml"));
+            // Resolution prefers a vendor copy even if it appears after this build.
+            if let Ok(package) = root.strip_prefix(&cache) {
+                let vendor = workspace_root.join("vendor").join(package);
+                inputs.files.insert(vendor.join("pcb.toml"));
+                inputs.files.insert(vendor);
+            }
+        }
+        inputs
+            .files
+            .extend(["pcb.toml", "pcb.lock", "pcb.sum"].map(|name| workspace_root.join(name)));
+        absolute_inputs(&mut inputs.files)?;
+        absolute_inputs(&mut inputs.directories)?;
+        std::fs::File::create_new(&path)
+            .with_context(|| format!("Failed to create dep-info at {}", path.display()))?
+            .write_all(&serde_json::to_vec(&inputs)?)?;
     }
     if single_file {
         std::mem::forget(eval_state);

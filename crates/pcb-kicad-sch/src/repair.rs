@@ -136,18 +136,7 @@ pub fn plan_connectivity_repair(
         selected_keys,
         forced_removals,
     )?;
-    let cleared_no_connects = removed_no_connect_anchors(document, &intent.removals);
-    let drivers_doc = if intent.removals.is_empty() && intent.relocated_symbols.is_empty() {
-        Cow::Borrowed(document)
-    } else {
-        Cow::Owned(intent.apply_edits(document)?)
-    };
-    intent.drivers = compose::plan_net_driver_kinds(
-        &drivers_doc,
-        netlist,
-        &intent.reconnect_nets,
-        &cleared_no_connects,
-    )?;
+    intent.drivers = compose::plan_net_driver_kinds(document, netlist, &intent.reconnect_nets)?;
     Ok(intent)
 }
 
@@ -187,17 +176,13 @@ pub(crate) fn plan_connectivity_repair_core(
         .flat_map(|context| repair_problems(&context.issue))
         .collect::<BTreeSet<_>>();
     let mut reconnect_nets = BTreeSet::new();
-    let mut missing_port_nets = BTreeSet::new();
     let mut selected_no_connects = BTreeSet::new();
 
     for context in &selected {
         match &context.issue {
-            SchematicIssue::DisconnectedNet { net_name, .. } => {
+            SchematicIssue::DisconnectedNet { net_name, .. }
+            | SchematicIssue::MissingPort { net_name, .. } => {
                 reconnect_nets.insert(net_name.clone());
-            }
-            SchematicIssue::MissingPort { net_name, .. } => {
-                reconnect_nets.insert(net_name.clone());
-                missing_port_nets.insert(net_name.clone());
             }
             SchematicIssue::UnexpectedNet { net_name, islands } => {
                 let mut drivers = BTreeSet::new();
@@ -418,14 +403,6 @@ pub(crate) fn plan_connectivity_repair_core(
         netlist,
         &relocate_symbols,
     )?);
-    removals.extend(stale_sheet_pin_no_connects(
-        &simulated,
-        netlist,
-        &current_observed,
-        &current_analysis,
-        &reconnect_nets,
-        &missing_port_nets,
-    )?);
 
     // Additions are coordinates in the document after this intent's edits.
     // Relocation leaves pin-attached annotations behind, so remove those and
@@ -467,176 +444,6 @@ pub(crate) fn plan_connectivity_repair_core(
         drivers: BTreeMap::new(),
         no_connect_additions,
     })
-}
-
-fn stale_sheet_pin_no_connects(
-    document: &SchDocument,
-    netlist: &Schematic,
-    observed: &PhysicalConnectivity,
-    analysis: &ConnectivityAnalysis,
-    reconnect_nets: &BTreeSet<String>,
-    missing_port_nets: &BTreeSet<String>,
-) -> Result<BTreeSet<ConnectivityItemRef>> {
-    if reconnect_nets.is_empty()
-        || !document.pages.iter().any(|page| {
-            page.items
-                .iter()
-                .any(|item| matches!(item, SchItem::NoConnect(_)))
-        })
-    {
-        return Ok(BTreeSet::new());
-    }
-    let net_symbol_specs = crate::net_symbols::specs(netlist)?;
-    let root_ports = if missing_port_nets.is_empty() {
-        BTreeMap::new()
-    } else {
-        netlist
-            .root_ref
-            .as_ref()
-            .map(|root| crate::root_interface::ports_by_net(netlist, root))
-            .transpose()?
-            .unwrap_or_default()
-    };
-    let mut removals = BTreeSet::new();
-    for net_name in reconnect_nets {
-        if net_symbol_specs.contains_key(net_name) {
-            continue;
-        }
-        let Some(net_analysis) = analysis.nets.get(net_name) else {
-            continue;
-        };
-        let missing_root_port =
-            missing_port_nets.contains(net_name) && root_ports.contains_key(net_name);
-        if net_analysis.connected_islands.len() <= 1 && !missing_root_port {
-            continue;
-        }
-        let group_pages = net_analysis
-            .connected_islands
-            .iter()
-            .map(|group| {
-                group
-                    .iter()
-                    .map(|island| island.page_id.as_str())
-                    .collect::<BTreeSet<_>>()
-            })
-            .collect::<Vec<_>>();
-        let mut removed_for_root_port = false;
-        for (group_index, group) in net_analysis.connected_islands.iter().enumerate() {
-            for island_ref in group {
-                let Some(island) = observed.islands.get(island_ref) else {
-                    continue;
-                };
-                if !is_sheet_pin_no_connect_island(island) {
-                    continue;
-                }
-                let page_id = island_ref.page_id.as_str();
-                let group_reaches_page_by_name = group.iter().any(|candidate| {
-                    let Some(candidate_island) = observed.islands.get(candidate) else {
-                        return false;
-                    };
-                    (candidate.page_id == page_id && candidate_island.names.contains(net_name))
-                        || island_has_global_label(
-                            document,
-                            &candidate.page_id,
-                            candidate_island,
-                            net_name,
-                        )
-                });
-                let bridges_other_group = !group_reaches_page_by_name
-                    && group_pages.iter().enumerate().any(|(other_index, pages)| {
-                        other_index != group_index && pages.contains(page_id)
-                    });
-                let anchors_missing_root_port = missing_root_port
-                    && !removed_for_root_port
-                    && document.root_page_ids.iter().any(|id| id == page_id)
-                    && !net_analysis.islands.iter().any(|candidate| {
-                        candidate.page_id == page_id
-                            && observed
-                                .islands
-                                .get(candidate)
-                                .is_some_and(|island| !island.pins.is_empty())
-                    });
-                if bridges_other_group || anchors_missing_root_port {
-                    if anchors_missing_root_port {
-                        removed_for_root_port = true;
-                    }
-                    removals.extend(
-                        island
-                            .items
-                            .iter()
-                            .filter(|item| matches!(item, ConnectivityItemRef::NoConnect { .. }))
-                            .cloned(),
-                    );
-                }
-            }
-        }
-    }
-    Ok(removals)
-}
-
-fn island_has_global_label(
-    document: &SchDocument,
-    page_id: &str,
-    island: &PhysicalIsland,
-    net_name: &str,
-) -> bool {
-    let Some(drivers) = island.named_drivers.get(net_name) else {
-        return false;
-    };
-    let Some(page) = document.pages.iter().find(|page| page.id == page_id) else {
-        return false;
-    };
-    drivers.iter().any(|driver| match driver {
-        ConnectivityItemRef::Label {
-            page_id: driver_page,
-            id,
-        } if driver_page == page_id => page.items.iter().any(|item| {
-            matches!(
-                item,
-                SchItem::Label(label)
-                    if label.id == *id && matches!(label.kind, crate::LabelKind::Global { .. })
-            )
-        }),
-        _ => false,
-    })
-}
-
-pub(crate) fn removed_no_connect_anchors(
-    document: &SchDocument,
-    removals: &BTreeSet<ConnectivityItemRef>,
-) -> Vec<(String, Point)> {
-    removals
-        .iter()
-        .filter_map(|item_ref| match item_ref {
-            ConnectivityItemRef::NoConnect { page_id, id } => {
-                let page = document.pages.iter().find(|page| &page.id == page_id)?;
-                let at = page.items.iter().find_map(|item| match item {
-                    SchItem::NoConnect(marker) if &marker.id == id => Some(marker.at),
-                    _ => None,
-                })?;
-                Some((page_id.clone(), at))
-            }
-            _ => None,
-        })
-        .collect()
-}
-
-pub(crate) fn is_sheet_pin_no_connect_island(island: &PhysicalIsland) -> bool {
-    island.pins.is_empty()
-        && island
-            .items
-            .iter()
-            .any(|item| matches!(item, ConnectivityItemRef::SheetPin { .. }))
-        && island
-            .items
-            .iter()
-            .any(|item| matches!(item, ConnectivityItemRef::NoConnect { .. }))
-        && island.items.iter().all(|item| {
-            matches!(
-                item,
-                ConnectivityItemRef::SheetPin { .. } | ConnectivityItemRef::NoConnect { .. }
-            )
-        })
 }
 
 fn no_connects_on_relocated_symbols(

@@ -1135,7 +1135,11 @@ fn explicit_copper_balance_region_round_trips_as_panel_geometry() {
     .pop()
     .unwrap();
     let features = balance_features(&balance).unwrap();
-    let polyline_count = features.web.len();
+    let polyline_count = features
+        .web
+        .iter()
+        .filter(|feature| matches!(feature, SetFeature::Stroke(_)))
+        .count();
     let features = features.into_layer_features("TOP");
     spec.generated_geometry.layer_features.extend(
         features
@@ -1177,14 +1181,13 @@ fn explicit_copper_balance_region_round_trips_as_panel_geometry() {
                 && !feature.is_fiducial())
             .all(copper_balance)
     );
-    // All balancing features are positive strokes; paint them into one region.
+    // All balancing features are positive strokes and the filled rim; paint
+    // them into one region.
     let round_trip = top
         .features
         .iter()
         .filter(|feature| {
-            feature.source_step_kind == LayoutStepKind::Panel
-                && feature.kind == FeatureKind::Trace
-                && copper_balance(feature)
+            feature.source_step_kind == LayoutStepKind::Panel && copper_balance(feature)
         })
         .fold(ContourSet::empty(resolution), |image, feature| {
             assert_eq!(feature.polarity, pcb_ir::geom::Polarity::Dark);
@@ -1208,10 +1211,10 @@ fn explicit_copper_balance_region_round_trips_as_panel_geometry() {
 
     let package = manufacturing_package(&parsed, ArtworkScope::ArrayFlattened).unwrap();
     let top_gerber = gerber(&package, "F_Cu.gtl").unwrap();
-    // Perforated balancing emits standard round-aperture D01 draws only: no
-    // G36/G37 regions, no macros, no aperture blocks, and no clear polarity.
-    assert!(!top_gerber.contains("G36*"));
-    assert!(!top_gerber.contains("G37*"));
+    // Perforated balancing emits standard round-aperture D01 draws and a
+    // G36/G37 rim region: no macros, no aperture blocks, no clear polarity.
+    assert!(top_gerber.contains("G36*"));
+    assert!(top_gerber.contains("G37*"));
     assert!(top_gerber.contains("%SRX"));
     assert!(top_gerber.contains("%TA.AperFunction,CopperBalancing*%"));
     assert!(top_gerber.contains("D01*"));
@@ -2593,7 +2596,7 @@ fn polygon_bounds(polygon: &Polygon) -> BBox {
 /// Rail artwork is drawn on whatever the frame has left: on every sheet, in
 /// both packing orientations, with and without order labels, none of it
 /// reaches the array edge, a routed slot, a hole or a fiducial's mask
-/// opening, and its copper and mask openings stay in the outer 5 mm.
+/// opening. Only the serial blanks need copper beyond the outer 5 mm.
 #[test]
 fn rail_art_keeps_to_the_frame_and_clear_of_tooling() {
     use AutoSheetSize::{A4, A5, A6, A7};
@@ -2602,6 +2605,10 @@ fn rail_art_keeps_to_the_frame_and_clear_of_tooling() {
         ((40.0, 30.0), A6, order_labels()),
         ((40.0, 30.0), A5, ArrayLabels::default()),
         ((40.0, 30.0), A4, order_labels()),
+        // The printed symbol would take the last side-rail spot on one face.
+        ((22.0, 32.0), A7, order_labels()),
+        // Seven rows leave less than a symbol between adjacent row labels.
+        ((54.0, 3.5), A7, ArrayLabels::default()),
         ((13.0, 10.0), A7, order_labels()),
         ((13.0, 10.0), A6, ArrayLabels::default()),
         ((60.0, 18.0), A5, order_labels()),
@@ -2662,6 +2669,12 @@ fn rail_art_keeps_to_the_frame_and_clear_of_tooling() {
             .map(polygon_bounds)
             .collect::<Vec<_>>();
 
+        let serial_areas = art
+            .iter()
+            .filter(|(_, layer)| layer.serial_marking.is_some())
+            .flat_map(|(_, layer)| &layer.features)
+            .filter_map(drawn_bounds)
+            .collect::<Vec<_>>();
         let art = art
             .iter()
             .map(|(_, layer_feature)| (&layer_feature.layer_name, &layer_feature.features))
@@ -2688,10 +2701,9 @@ fn rail_art_keeps_to_the_frame_and_clear_of_tooling() {
         let distance = |bounds: BBox, point: Point| bounds.distance_to(BBox::from_point(point));
         // Each side keeps room for a serial number the size of its Data
         // Matrix: solid copper with no ink and no mask opening on it.
-        for (copper, side) in [("TOP", 'F'), ("BOTTOM", 'B')] {
-            let blank = art
-                .iter()
-                .filter(|(layer, _)| *layer == copper)
+        let matrix = |name: &str| {
+            art.iter()
+                .filter(|(layer, _)| *layer == name)
                 .filter_map(|(_, feature)| drawn_bounds(feature))
                 .find(|bounds| {
                     let (long, short) = (
@@ -2700,7 +2712,27 @@ fn rail_art_keeps_to_the_frame_and_clear_of_tooling() {
                     );
                     (long - 11.4).abs() < 1e-3 && (short - 4.2).abs() < 1e-3
                 })
-                .unwrap_or_else(|| panic!("{case}: no serial blank on {copper}"));
+                .unwrap_or_else(|| panic!("{case}: no Data Matrix on {name}"))
+        };
+        for (copper, silk, side) in [("TOP", "F.Silk", 'F'), ("BOTTOM", "B.Silk", 'B')] {
+            let blank = matrix(copper);
+            assert!(
+                serial_areas.contains(&blank),
+                "{case}: undeclared blank on {copper}"
+            );
+            for b in [blank, matrix(silk)] {
+                let x = b.min.x.min(width - b.max.x);
+                let y = b.min.y.min(height - b.max.y);
+                let inset = x.min(y);
+                assert!((inset - 2.85).abs() < 1e-6, "{case}: {b:?} inset {inset}");
+                // Even the smaller local keepout leaves 0.95 mm beyond the mask.
+                assert!(
+                    openings
+                        .iter()
+                        .all(|&(_, center)| distance(b, center) >= 1.0 + 0.95 - 1e-6),
+                    "{case}: {b:?} too close to a fiducial"
+                );
+            }
             // On a side rail of the array as emitted, clear of the clamped
             // top and bottom: an array packed turned is emitted a quarter
             // turn round, its packing bottom and top as its sides.
@@ -2710,7 +2742,7 @@ fn rail_art_keeps_to_the_frame_and_clear_of_tooling() {
                 (blank.min.x, blank.max.x, width)
             };
             assert!(
-                high <= 5.0 + 1e-6 || low >= extent - 5.0 - 1e-6,
+                (low.min(extent - high) - 2.85).abs() < 1e-6,
                 "{case}: serial blank on {copper} at {blank:?} is not on a side rail"
             );
             for (layer, feature) in &art {
@@ -2750,7 +2782,7 @@ fn rail_art_keeps_to_the_frame_and_clear_of_tooling() {
                     .all(|&(_, center)| distance(bounds, center) >= 1.0 + 0.15),
                 "{what} is on a fiducial's mask opening"
             );
-            if !layer.ends_with("Silk") {
+            if !layer.ends_with("Silk") && !serial_areas.contains(&bounds) {
                 assert!(
                     !bounds.expand(-1e-6).intersects(inside_band),
                     "{what} leaves the outer 5 mm"
@@ -2940,6 +2972,60 @@ fn rail_art_keeps_every_title_field_with_long_labels() {
             })
             .fold(0.0, f64::max);
         assert!(longest > 78.0, "{silk} title block is {longest} mm long");
+    }
+}
+
+#[test]
+fn rail_art_comb_follows_each_outer_copper_weight() {
+    for (inner, stack, finest) in [
+        ("", "", 0.16),
+        (
+            r#"
+  <Layer name="GND" layerFunction="SIGNAL" side="INTERNAL" polarity="POSITIVE"/>
+  <Layer name="PWR" layerFunction="SIGNAL" side="INTERNAL" polarity="POSITIVE"/>"#,
+            r#"
+      <StackupLayer layerOrGroupRef="GND" thickness="0.018" sequence="2"/>
+      <StackupLayer layerOrGroupRef="PWR" thickness="0.018" sequence="3"/>"#,
+            0.15,
+        ),
+    ] {
+        let layers = format!(
+            r#"{SURFACE_LAYERS}{inner}
+{LEGEND_LAYERS}
+  <Stackup name="Primary" overallThickness="1.6">
+    <StackupGroup name="Primary_Group">
+      <StackupLayer layerOrGroupRef="TOP" thickness="0.070" sequence="1"/>{stack}
+      <StackupLayer layerOrGroupRef="BOTTOM" thickness="0.035" sequence="4"/>
+    </StackupGroup>
+  </Stackup>"#
+        );
+        let xml = board_fixture(&layers, "", &rectangle(0.0, 0.0, 40.0, 30.0), "");
+        let (spec, tooling) = rail_art_spec(&xml, AutoSheetSize::A5, &order_labels());
+        for (layer, count, minimum) in [("TOP", 15, finest), ("BOTTOM", 20, 0.13)] {
+            // The registration ring is also 1.7 mm across, but square in bounds.
+            let bars: Vec<_> = spec.generated_geometry.layer_features[tooling..]
+                .iter()
+                .filter(|(_, set)| set.layer_name == layer)
+                .flat_map(|(_, set)| &set.features)
+                .filter_map(drawn_bounds)
+                .filter(|b| {
+                    (b.width().max(b.height()) - 1.7).abs() < 1e-6
+                        && b.width().min(b.height()) < 0.3
+                })
+                .collect();
+            assert_eq!(bars.len(), count, "{layer}");
+            let width = bars
+                .iter()
+                .map(|b| b.width().min(b.height()))
+                .fold(f64::INFINITY, f64::min);
+            let gap = bars
+                .iter()
+                .enumerate()
+                .flat_map(|(i, b)| bars[..i].iter().map(move |other| b.distance_to(*other)))
+                .fold(f64::INFINITY, f64::min);
+            assert!((width - minimum).abs() < 1e-6, "{layer}: {width}");
+            assert!((gap - minimum).abs() < 1e-6, "{layer}: {gap}");
+        }
     }
 }
 

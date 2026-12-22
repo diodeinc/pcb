@@ -101,7 +101,7 @@ fn definitions_by_net(netlist: &Schematic) -> Result<BTreeMap<String, SymbolDefi
     // are empty, so use signatures only as an unambiguous fallback.
     let mut signature_definitions = BTreeMap::new();
     let authoritative_names = definitions.keys().cloned().collect::<BTreeSet<_>>();
-    let nets = crate::root_interface::nets_by_id(netlist)?;
+    let net_names = crate::root_interface::net_names_by_id(netlist)?;
     for (instance_ref, instance) in &netlist.instances {
         if instance.kind != InstanceKind::Module {
             continue;
@@ -113,7 +113,7 @@ fn definitions_by_net(netlist: &Schematic) -> Result<BTreeMap<String, SymbolDefi
             signature,
             &format!("module '{instance_ref}'"),
             false,
-            &nets,
+            &net_names,
             &mut |io_path, net_name, value, default_value| {
                 if authoritative_names.contains(net_name) {
                     return Ok(());

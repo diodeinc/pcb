@@ -671,7 +671,24 @@ fn test_publish_board_full() {
 
     let staging_dir = find_staging_dir(&sb, "TestBoard");
     let manufacturing = sb.default_cwd().join(&staging_dir).join("manufacturing");
-    pcb_ipc2581_tools::ipc2581::Ipc2581::parse_file(manufacturing.join("ipc2581.xml")).unwrap();
+    use pcb_ipc2581_tools::{
+        accessors::IpcAccessor, commands::bom::extract_bom_lines, ipc2581::Ipc2581,
+    };
+    let ipc = Ipc2581::parse_file(manufacturing.join("ipc2581.xml")).unwrap();
+    let entries = extract_bom_lines(&IpcAccessor::new(&ipc))
+        .into_iter()
+        .filter_map(|line| line.design_entry)
+        .collect::<Vec<_>>();
+    let schematic: pcb_sch::Schematic = serde_json::from_reader(
+        File::open(manufacturing.parent().unwrap().join("netlist.json")).unwrap(),
+    )
+    .unwrap();
+    let expected = schematic.bom().filter_excluded().ungrouped_entries();
+    assert_eq!(entries.len(), 5);
+    assert_eq!(entries.len(), expected.len());
+    for line in expected {
+        assert!(entries.contains(&serde_json::to_value(line).unwrap()));
+    }
     assert_snapshot!("publish_full", sb.snapshot_dir(&staging_dir));
 
     let archive = zip::ZipArchive::new(

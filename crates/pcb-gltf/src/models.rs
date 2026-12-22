@@ -216,6 +216,13 @@ fn step_primitives(
     notes: &mut Vec<String>,
 ) -> Result<Vec<(ModelMaterial, Primitive)>, String> {
     let (tessellated, stats) = tessellate_step_bytes(bytes)?;
+    if stats
+        .failures
+        .iter()
+        .any(|failure| failure.kind == triangulate::stats::FailureKind::RefinementLimit)
+    {
+        return Err("STEP tessellation exceeded the refinement limit".to_owned());
+    }
     if !stats.failures.is_empty() {
         notes.push(format!(
             "{} of {} faces could not be tessellated",

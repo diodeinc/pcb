@@ -1,6 +1,8 @@
 use anyhow::{Context, Result};
 use clap::ValueEnum;
 use log::{debug, warn};
+use pcb_ipc2581_tools::commands::provenance_edit::board_name_edits;
+use pcb_ipc2581_tools::ipc2581::{Ipc2581, edit::Doc};
 use pcb_kicad::{KiCadCliBuilder, ensure_board_compatible_with_installed_kicad};
 use pcb_layout::utils as layout_utils;
 use pcb_ui::{Colorize, Spinner, Style, StyledText};
@@ -23,6 +25,8 @@ use std::path::{Path, PathBuf};
 use zip::{ZipWriter, write::FileOptions};
 
 use pcb_zen::git;
+
+mod design_bom;
 
 #[derive(ValueEnum, Debug, Clone, PartialEq)]
 #[value(rename_all = "lowercase")]
@@ -51,6 +55,8 @@ struct ReleaseInfo {
     git_hash: String,
     staging_dir: PathBuf,
     layout: Option<ReleaseLayout>,
+    // None means the board has no schematic components. Some([]) means all were excluded.
+    design_bom: Option<Vec<pcb_sch::bom::UngroupedBomEntry>>,
     output_dir: PathBuf,
     output_name: String,
     suppress: Vec<String>,
@@ -359,7 +365,10 @@ fn run_check_preflight(
     }
 
     if options.check_bom_offers {
-        diagnostics.extend(check_bom_offers(zen_path, &schematic.bom()));
+        diagnostics.extend(check_bom_offers(
+            zen_path,
+            schematic.bom().filter_excluded(),
+        ));
     }
 
     pcb_zen_core::FilterHiddenPass.apply(diagnostics);
@@ -412,6 +421,7 @@ fn preflight_board_release(
             git_hash,
             staging_dir,
             layout: None,
+            design_bom: None,
             output_dir,
             output_name,
             suppress: options.suppress.clone(),
@@ -717,10 +727,15 @@ fn run_release_preflight(
             }
         }
     }
+    let bom = schematic.bom();
+    let layout_only = bom.is_empty();
+    let bom = bom.filter_excluded();
+    if !layout_only && info.layout.is_some() && !options.exclude.contains(&ArtifactType::Ipc2581) {
+        info.design_bom = Some(bom.ungrouped_entries());
+    }
     if options.check_bom_offers {
-        let bom = schematic.bom();
         diagnostics.extend(execute_task("Checking BOM offers", start_time, |_| {
-            Ok(check_bom_offers(&info.zen_path, &bom))
+            Ok(check_bom_offers(&info.zen_path, bom))
         })?);
     }
 
@@ -939,7 +954,7 @@ fn bom_offer_diagnostics(board_path: &Path, bom: &pcb_sch::bom::Bom) -> pcb_zen_
 }
 
 /// BOM offer findings are warnings, so every failure to check them is a warning too.
-fn check_bom_offers(zen_path: &Path, bom: &pcb_sch::bom::Bom) -> Diagnostics {
+fn check_bom_offers(zen_path: &Path, bom: pcb_sch::bom::Bom) -> Diagnostics {
     match match_sourcing_bom(zen_path, bom) {
         Ok(None) => Diagnostics::default(),
         Ok(Some(bom)) => bom_offer_diagnostics(zen_path, &bom),
@@ -957,16 +972,21 @@ fn check_bom_offers(zen_path: &Path, bom: &pcb_sch::bom::Bom) -> Diagnostics {
 /// Match the placed BOM parts, or return `None` when there are none to source.
 fn match_sourcing_bom(
     zen_path: &Path,
-    bom: &pcb_sch::bom::Bom,
+    mut bom: pcb_sch::bom::Bom,
 ) -> Result<Option<pcb_sch::bom::Bom>> {
-    let mut bom = bom.filter_excluded();
     bom.entries.retain(|_, entry| !entry.dnp);
     if bom.is_empty() {
         return Ok(None);
     }
 
     let ctx = pcb_diode_api::WorkspaceContext::from_path(zen_path);
-    pcb_diode_api::match_bom_with_context(&ctx, None, None, &mut bom)?;
+    pcb_diode_api::match_bom_with_context(
+        &ctx,
+        None,
+        None,
+        &mut bom,
+        pcb_sch::bom::BOARD_QUANTITY,
+    )?;
     anyhow::ensure!(
         bom.availability.len() == bom.entries.len(),
         "BOM matching could not complete"
@@ -1062,14 +1082,18 @@ fn generate_manufacturing(
         let ipc2581_path = manufacturing_dir.join("ipc2581.xml");
         let warnings =
             export_ipc2581_returning_warnings(&kicad_pcb_path, &ipc2581_path, embed_models)?;
-        // Named for the board and version released, not the layout file.
-        let xml = fs::read_to_string(&ipc2581_path)?;
-        let xml = pcb_ipc2581_tools::commands::provenance_edit::name_board(
-            &xml,
-            &info.board_name,
-            &info.version,
-        )
-        .context("Failed to name the board in the IPC-2581 file")?;
+        let xml = {
+            let source = fs::read_to_string(&ipc2581_path)?;
+            let doc = Doc::parse(&source)?;
+            let mut edits = board_name_edits(&doc, &info.board_name, &info.version)?;
+            edits.extend(design_bom::edits(
+                &doc,
+                info.design_bom.as_deref(),
+                &info.zen_path,
+            )?);
+            doc.apply(edits)?
+        };
+        Ipc2581::parse(&xml).context("Invalid release IPC-2581")?;
         fs::write(&ipc2581_path, xml)?;
         if !warnings.is_empty() {
             spinner.suspend(|| {
@@ -1311,9 +1335,12 @@ mod tests {
             distributor: "test".to_string(),
             stock: 1,
             price: Some(1.0),
+            price_breaks: Vec::new(),
             part_id: None,
             mpn: None,
             manufacturer: None,
+            mounting: None,
+            packaging: None,
             datasheet_url: None,
             part_collections: Vec::new(),
         };

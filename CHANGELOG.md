@@ -10,6 +10,58 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ### Added
 
+- `pcb ipc2581 fab-drawing` notes hole and slot sizes the design holds to a tolerance of their own.
+- `pcb ipc interposer --bed switchyard-rev1` targets the Switchyard rev-1 bench: cells sized to each board's contacts, 60 V clearances, stack-dowel and clamp-screw keep-outs, and the bench interposer zone.
+- `pcb ipc interposer --interposer-id` (or `--order`) straps the Switchyard interposer ID; `--primary-cell` keeps a board's supplies and SWD on one cell.
+- `pcb ipc interposer --single-board` builds the interposer for one singulated board, laid face down when its test points are on top.
+- `pcb ipc interposer --layers 4-signal` leaves In2 for routing; `--layers 4` holds the Switchyard 60 V clearance on every net.
+- `pcb ipc interposer --probe-non-ict-footprints` probes `ict` test points on other footprints; each is warned about either way.
+- `pcb ipc interposer --ipc` states the Switchyard stack-dowel hole and slot tolerance.
+- TestPoint `ict="analog"` marks an analog-only contact.
+- `pcb ipc interposer --check` builds nothing and lists what a panel's ICT test points get wrong for the bed and fixture the other options ask for: footprint, role, pogo pitch, face, the bed's dowels and screws, the interposer's fiducials, boards left untested, lands, and the fixture's locating pins. Each finding has a stable code; `--check json` writes them for other tools, and the command fails when there are any. A build prints the same findings as its warnings, once each. `--check-warn <CODE>` reports findings of a code as warnings that do not fail the check; it is not to be used, since the fixture still tests less than the panel or cannot be built.
+- `pcb ipc interposer` warns of ICT-footprint test points under the 3.0 mm pogo pitch, on one board or across two neighbours, and of boards one press leaves untested.
+- `pcb ipc interposer --upper-shroud`, `--lower-relief` and `--fixture-bom` write the Switchyard bench fixture's printed upper shroud, lower-shroud relief map and hardware BOM.
+- `pcb ipc interposer --project <dir>` writes the interposer as a Zener project whose layout is the generated board. Run again after adding parts to its source, it syncs the layout and puts each new part on the board as a first guess; parts placed in KiCad stay where they are, and `--route` routes around them, moving none. New parts keep out from under the fixture's upper shroud; `--allow-under-shroud` routes with a part placed under it by hand, for a shroud cut to clear it.
+- `pcb ipc interposer --mux-swd` tests every board of a panel with more boards than Switchyard has cells: boards share a cell as a bus, and shared reset lines pick one board of each bus.
+- `pcb ipc interposer --probe-swd` tests every board of such a panel with probes plugged into the interposer: SWCLK and SWDIO run as a few long buses to nets for a connector added to the project, each board has a reset line of its own, and each bus's other lines one land. `--supply-from-vlogic` feeds `vtarget` test points from the bed's logic supply.
+- `pcb ipc interposer --bed switchyard-rev1` takes panels larger than the bench's A7 zone, laid over it clear of the dowels and screws; `--front-strip` adds board in front, clear of the upper shroud, for hand-added parts. The fixture map gives how the sheet lies over the bed as `lay`.
+- `pcb ipc interposer` takes a panel whose ICT test points are on its top face: the panel goes on the fixture face down, turned over left to right, and the pogos, locating pins and part pockets follow. The fixture map names the `probed_face`.
+
+### Changed
+
+- `pcb gltf export` splits flat board layers into evenly shaped triangles instead of long slivers, so GPUs draw boards faster. Shapes are unchanged and files grow by about 1%.
+- `pcb ipc interposer` names an ENIG finish on two-layer boards too and gives each pogo its exact part number.
+- `pcb ipc interposer` fails when a panel has ICT test points on both faces.
+
+### Fixed
+
+- `pcb ipc interposer` puts USB pairs in the USB net class.
+- `pcb ipc interposer --route` keeps traces off GND pad escapes, fiducials, alignment keep-outs and the board edge, sets GND vias on the land rim, and repairs GND islands, retrying up to 3 times.
+
+## [0.4.119] - 2026-12-18
+
+## [0.4.118] - 2026-12-18
+
+### Added
+
+- `pcb bom -q N` checks sourcing for N boards (default 5). JSON offers include supplier packaging and mounting when available.
+
+## [0.4.117] - 2026-12-18
+
+## [0.4.116] - 2026-12-17
+
+## [0.4.115] - 2026-12-16
+
+### Fixed
+
+- `pcb ipc board-array create` keeps the printed Data Matrix and serial blank 2.85 mm from the edge of automatic mouse-bite arrays so clamps can clear them. Both keep their original size without reducing the number of boards per sheet.
+- `pcb ipc board-array create` no longer fails when a footprint's courtyard does not close, such as a side that overshoots its corner or a crosshair with no outline. Tabs keep clear of the box around that courtyard's lines instead.
+- `pcb ipc board-array create --copper-balance` emits the perimeter rim of the balancing web as filled regions (`G36`/`G37` in Gerber) instead of a closed stroked line. CAM tools that took the closed copper line around a 1-up array's board for the PCB outline now read the array frame.
+
+## [0.4.114] - 2026-12-15
+
+### Added
+
 - `pcb ipc board-array create` declares an area on each board for the board's own serial: a square for an inverse QR code, printed light on the bare solder mask, as a `diode.marking_area` of `board_serial_qr` on the board cell. The square is the symbol alone; the mask around it is its quiet zone. It is the design's `QR` part when the board is bare of legend ink there and for the quiet zone around it, otherwise the clearest free 5 mm square on the top, or on the bottom when the top has none. A board with no room for one gets none. Pass `--no-board-serial` to leave the boards unmarked.
 
 ### Changed
@@ -2808,7 +2860,13 @@ Tvs(package="DO-214AA", direction="Unidirectional", reverse_standoff_voltage="24
 - Error on invalid type passed to `io()`
 - Format the auto-generated component .zen files
 
-[Unreleased]: https://github.com/diodeinc/pcb/compare/v0.4.113...HEAD
+[Unreleased]: https://github.com/diodeinc/pcb/compare/v0.4.119...HEAD
+[0.4.119]: https://github.com/diodeinc/pcb/compare/v0.4.118...v0.4.119
+[0.4.118]: https://github.com/diodeinc/pcb/compare/v0.4.117...v0.4.118
+[0.4.117]: https://github.com/diodeinc/pcb/compare/v0.4.116...v0.4.117
+[0.4.116]: https://github.com/diodeinc/pcb/compare/v0.4.115...v0.4.116
+[0.4.115]: https://github.com/diodeinc/pcb/compare/v0.4.114...v0.4.115
+[0.4.114]: https://github.com/diodeinc/pcb/compare/v0.4.113...v0.4.114
 [0.4.113]: https://github.com/diodeinc/pcb/compare/v0.4.112...v0.4.113
 [0.4.112]: https://github.com/diodeinc/pcb/compare/v0.4.111...v0.4.112
 [0.4.111]: https://github.com/diodeinc/pcb/compare/v0.4.110...v0.4.111

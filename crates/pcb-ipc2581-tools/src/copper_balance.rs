@@ -365,16 +365,21 @@ pub fn balance_features(result: &DenseCopperBalanceResult) -> Result<BalanceFeat
             plane: ipc_region_features(&result.usable)?,
             ..BalanceFeatureSets::default()
         }),
-        DenseCopperBalanceMode::Perforated { .. } => Ok(BalanceFeatureSets {
-            web: ipc_web_features(&result.web),
-            ..BalanceFeatureSets::default()
-        }),
+        DenseCopperBalanceMode::Perforated { .. } => {
+            let mut web = ipc_region_features(&result.rim_region()?)?;
+            web.extend(ipc_web_features(&result.web));
+            Ok(BalanceFeatureSets {
+                web,
+                ..BalanceFeatureSets::default()
+            })
+        }
     }
 }
 
 fn ipc_web_features(polylines: &[HoneycombPolyline]) -> Vec<SetFeature> {
     polylines
         .iter()
+        .filter(|polyline| !polyline.rim)
         .filter_map(|polyline| {
             let (&first, rest) = polyline.points.split_first()?;
             if rest.is_empty() {
@@ -547,11 +552,26 @@ mod tests {
             result.solution
         );
         assert!(!result.web.is_empty());
-        // Perforated balancing lowers to dark-only round-capped stroked
-        // polylines in one positive set — no solid plane, no negative voids.
+        // Perforated balancing lowers to dark-only round-capped stroked walls
+        // and a filled perimeter rim in one positive set — no solid plane,
+        // no negative voids.
         assert!(features.plane.is_empty());
-        assert_eq!(features.web.len(), result.web.len());
-        assert!(features.web.iter().all(|feature| {
+        let (strokes, regions): (Vec<_>, Vec<_>) = features
+            .web
+            .iter()
+            .partition(|feature| matches!(feature, SetFeature::Stroke(_)));
+        assert_eq!(
+            strokes.len(),
+            result.web.iter().filter(|polyline| !polyline.rim).count()
+        );
+        assert!(result.web.iter().any(|polyline| polyline.rim));
+        assert!(!regions.is_empty());
+        assert!(regions.iter().all(|feature| {
+            matches!(feature, SetFeature::UserPrimitive(FeatureUserPrimitive {
+                primitive: UserPrimitive::UserSpecial(special), ..
+            }) if matches!(special.shapes[..], [UserShape { shape: UserShapeType::Contour(_), .. }]))
+        }));
+        assert!(strokes.iter().all(|feature| {
             matches!(
                 feature,
                 SetFeature::Stroke(Stroke {

@@ -192,6 +192,9 @@ fn cap(out: &mut Primitive, rings: &[Vec<DVec2>], z: f64, up: bool, net: Option<
         Validation::with_fill_rule(FillRule::EvenOdd),
         Solver::default(),
     );
+    // Without this, large pours and the body become slivers across the whole
+    // board, which are slow to rasterize.
+    triangulator.delaunay(true);
     let triangulation = triangulator.triangulate(&contours);
     let normal = if up { DVec3::Z } else { DVec3::NEG_Z };
     let base = out.positions.len() as u32;
