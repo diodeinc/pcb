@@ -36,7 +36,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 ### Fixed
 
 - `pcb ipc interposer` puts USB pairs in the USB net class.
-- `pcb ipc interposer --bed switchyard-rev1` slides a panel laid over the bench's zone until two of its tooling holes clear the screws and dowels for the DUT's locating pins. An A7 panel's corner holes sat on the bench's corner screws, and the fixture could not locate it.
+- `pcb ipc interposer --bed switchyard-rev1` slides a panel over the bench's zone until two of its tooling holes clear the screws and dowels for the DUT's locating pins, whichever way round its file holds the sheet. An A7 panel's corner holes sat on the bench's corner screws, and the fixture could not locate it.
 - `pcb ipc interposer --single-board` given a panel file says that the fixture is for one of its boards alone.
 - `pcb ipc interposer --route` keeps traces off GND pad escapes, fiducials, alignment keep-outs and the board edge, sets GND vias on the land rim, and repairs GND islands, retrying up to 3 times.
 

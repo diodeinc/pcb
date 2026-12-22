@@ -1,8 +1,9 @@
-//! A panel that is not the bed's zone, laid over it.
+//! A panel laid over the bed's zone.
 //!
 //! A bed with an envelope cuts the interposer to its own zone
 //! ([`crate::bed::Bed::fit`]), which is the whole panel when the panel is
-//! the zone's sheet. Any other sheet is laid over the zone here. It turns
+//! the zone's sheet and can be located where it lies. Any other sheet is
+//! laid over the zone here ([`placed`]). It turns
 //! by quarter turns and slides in [`STEP_MM`] steps until no pogo sits on
 //! one of the bed's alignment features or fiducials. The sheet may
 //! overhang the zone on three sides; past the zone's far edge (largest y)
@@ -100,12 +101,40 @@ fn turn([x, y]: [f64; 2], [w, h]: [f64; 2], quarter_turns: u8) -> [f64; 2] {
     }
 }
 
-/// Whether `bed` needs `panel` laid over its zone: it has a zone, and the
-/// panel is some other sheet.
-pub fn needed(panel: &Panel, bed: Bed) -> bool {
+/// Whether `panel` is some other sheet than `bed`'s zone.
+fn foreign(panel: &Panel, bed: Bed) -> bool {
     bed.envelope().is_some_and(|[x0, y0, x1, y1]| {
         (panel.width - (x1 - x0)).abs() > 0.1 || (panel.height - (y1 - y0)).abs() > 0.1
     })
+}
+
+/// Whether `lay` leaves two of `panel`'s tooling holes for the DUT's
+/// locating pins ([`crate::shroud::pin_sites`]).
+fn located(panel: &Panel, lay: &Lay, bed: Bed) -> bool {
+    let holes: Vec<([f64; 2], f64)> = panel
+        .tooling()
+        .into_iter()
+        .map(|(p, dia)| (lay.apply(p), dia))
+        .collect();
+    crate::shroud::pin_sites(&holes, bed)
+}
+
+/// `panel`'s lay over `bed`'s zone, when it takes one. Any sheet but the
+/// zone's own does. The zone's own stays where the bed fits it
+/// ([`Bed::fit`]) unless its tooling holes there leave no two for the
+/// locating pins and a lay does: an A7 sheet's corner holes are on the
+/// bed's corner screws until it slides, whichever way round its file
+/// holds it.
+pub fn placed(panel: &Panel, contacts: &[PanelContact], bed: Bed) -> Result<Option<Lay>> {
+    if foreign(panel, bed) {
+        return lay(panel, contacts, bed).map(Some);
+    }
+    if bed.envelope().is_none() || crate::shroud::pin_sites(&panel.tooling(), bed) {
+        return Ok(None);
+    }
+    Ok(lay(panel, contacts, bed)
+        .ok()
+        .filter(|lay| located(panel, lay, bed)))
 }
 
 /// Lay `panel`, with its `contacts` in the sheet frame, over `bed`'s
@@ -183,12 +212,7 @@ pub fn lay(panel: &Panel, contacts: &[PanelContact], bed: Bed) -> Result<Lay> {
                 // overhang; then a small interposer with few pogos over
                 // lands, a pogo worth CROWDED_MM2 of board.
                 let across = i64::from((w >= h) != (ex1 - ex0 >= ey1 - ey0));
-                let holes: Vec<([f64; 2], f64)> = panel
-                    .tooling()
-                    .into_iter()
-                    .map(|(p, dia)| (lay.apply(p), dia))
-                    .collect();
-                let unlocated = i64::from(!crate::shroud::pin_sites(&holes, bed));
+                let unlocated = i64::from(!located(panel, &lay, bed));
                 let score = (
                     unlocated,
                     across,
@@ -303,6 +327,46 @@ mod tests {
             ..lay
         };
         assert!(!crate::shroud::pin_sites(&laid(&flush), bed));
+    }
+
+    /// The zone's own sheet, as a file may hold an A7: landscape. With a
+    /// tooling hole 3 mm in from each corner it slides as the panelizer's
+    /// portrait A7 does; with holes clear of the screws, or with none that
+    /// a slide could clear, it stays where the bed fits it.
+    #[test]
+    fn the_zones_own_sheet_slides_only_to_be_located() {
+        let bed = Bed::SwitchyardRev1;
+        let sheet = |holes: &[[f64; 2]]| Panel {
+            width: 105.0,
+            height: 74.0,
+            outline: Vec::new(),
+            holes: holes.iter().map(|&at| (at, 2.1)).collect(),
+            tile_holes: Vec::new(),
+            fids_top: Vec::new(),
+            fids_bottom: Vec::new(),
+            mouse_bites: Vec::new(),
+            envelope: None,
+            shrouded: None,
+            face_down: false,
+        };
+        let contact = PanelContact {
+            board: 0,
+            refdes: "TP1".into(),
+            path: String::new(),
+            role: Role::Ls,
+            ict: "ls".into(),
+            xy: [40.0, 54.0],
+        };
+        let placed = |holes: &[[f64; 2]]| {
+            placed(&sheet(holes), std::slice::from_ref(&contact), bed).expect("no error")
+        };
+
+        let corners = [[3.0, 3.0], [102.0, 3.0], [3.0, 71.0], [102.0, 71.0]];
+        let lay = placed(&corners).expect("a lay");
+        assert_eq!(lay.quarter_turns % 2, 0, "{lay:?}");
+        assert_eq!(lay.offset, [0.0, -5.5]);
+        assert_eq!(placed(&[[3.0, 55.0], [102.0, 55.0]]), None);
+        assert_eq!(placed(&[]), None);
     }
 
     /// A sheet a millimetre short of A7 has the fixture connector plate's

@@ -891,15 +891,20 @@ fn bench_panel(rail: f64) -> String {
     )
 }
 
+/// The bench panel with every tooling hole Ø2.0: none takes a Ø2 m6 pin.
+fn unpinnable_bench_panel() -> String {
+    bench_panel(2.0).replace(r#"diameter="2.1""#, r#"diameter="2.0""#)
+}
+
 #[test]
 fn bench_panel_locates_on_its_own_tooling() {
     let bed = Bed::SwitchyardRev1;
     let mode = pcb_interposer::Mode::Panel;
     let path = std::env::temp_dir().join(format!("bench-panel-{}.xml", std::process::id()));
 
-    // The board-array generator's own tooling cannot take Ø2 m6 pins: the
-    // rail holes are Ø2.0, the corner holes sit on MH1–MH4.
-    std::fs::write(&path, bench_panel(2.0)).unwrap();
+    // Holes too small for Ø2 m6 pins locate nothing, wherever the panel
+    // lies: it stays on the zone, and the fixture says what is missing.
+    std::fs::write(&path, unpinnable_bench_panel()).unwrap();
     let files = pcb_interposer::fixture(
         &path,
         &Options {
@@ -918,7 +923,6 @@ fn bench_panel_locates_on_its_own_tooling() {
         files.bom
     );
     assert!(files.bom.contains("too small for a Ø2 m6 pin"));
-    assert!(files.bom.contains("from MH3"));
     assert!(!files.shroud.contains("DUT locating pins"));
     // R1 on the first board reaches into DW1's keep-out.
     assert!(
@@ -928,8 +932,37 @@ fn bench_panel_locates_on_its_own_tooling() {
     );
     assert_eq!(files.shroud.matches("polygon([").count(), 2);
 
-    // Ø2.1 rail holes take them, 70 mm apart; the pins reach down into
-    // drilled reliefs in the interposer and stop short of its underside.
+    // The board-array generator's own tooling: the rail holes are Ø2.0,
+    // and the Ø2.1 corner holes sit on MH1–MH4 while the panel lies on the
+    // zone. It slides 5.5 mm toward the front, and two corner holes take
+    // the pins.
+    std::fs::write(&path, bench_panel(2.0)).unwrap();
+    let files = pcb_interposer::fixture(
+        &path,
+        &Options {
+            mode,
+            footprints: Footprints::IctOnly,
+            layers: Layers::Four,
+            bed,
+            cell_use: CellUse::Split,
+            ..Options::default()
+        },
+    )
+    .expect("fixture");
+    assert!(files.shroud.contains("DUT locating pins"), "{}", files.bom);
+    for pin in ["(102.000, -2.500)", "(3.000, 65.500)"] {
+        assert!(
+            files
+                .bom
+                .contains(&format!("{pin} in the panel's Ø2.10 tooling hole")),
+            "{}",
+            files.bom
+        );
+    }
+
+    // Ø2.1 rail holes take them, 70 mm apart, with the panel on the zone;
+    // the pins reach down into drilled reliefs in the interposer and stop
+    // short of its underside.
     std::fs::write(&path, bench_panel(2.1)).unwrap();
     let files = pcb_interposer::fixture(
         &path,
@@ -1624,7 +1657,7 @@ fn check_names_each_constraint_a_panel_breaks() {
 
     // The fixture's own trouble: holes too small for the locating pins,
     // and a DUT part over a dowel.
-    let report = check_bench(&bench_panel(2.0), Footprints::IctOnly);
+    let report = check_bench(&unpinnable_bench_panel(), Footprints::IctOnly);
     let fixture: Vec<&str> = report
         .findings
         .iter()
