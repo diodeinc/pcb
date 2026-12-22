@@ -54,7 +54,7 @@ pub(super) fn generate(
     preset: &Preset,
     resolution: Resolution,
 ) -> Result<Tabs> {
-    let cell = Cell::new(&placement.prepared.substrate, cell, preset, resolution)?;
+    let cell = Cell::new(placement, cell, resolution)?;
     let mut candidates = &placement.sites.candidates;
     // Corners placement has not already joined to the candidates.
     let mut corners = Some(&placement.sites.corners).filter(|c| !c.is_empty());
@@ -121,7 +121,10 @@ pub(super) fn generate(
     // The router clears the slot except where necks bridge it.
     let strict = resolution.strict();
     let necks = ContourSet::union_all(strict, tabs.iter().map(|tab| tab.neck.clone()))?;
-    let voids = routed_void(&cell.slot.difference(&cell.board)?, &necks)?.connected_components();
+    let voids = routable_components(&routed_void(
+        &placement.slot.difference(cell.board)?,
+        &necks,
+    )?);
     let perforations =
         ContourSet::union_all(strict, tabs.iter().map(|tab| tab.perforations.clone()))?;
 
@@ -229,44 +232,25 @@ const LOCAL_MM: f64 = 10.0;
 
 /// One board in its cell, in the board's own coordinates: everything a tab of
 /// that board is built against.
-struct Cell {
+struct Cell<'a> {
     /// The board's outer boundary, filled: slots follow it, and a board's own
     /// holes stay the board's.
-    board: ContourSet,
-    /// The board grown by the routing gap.
-    slot: ContourSet,
+    board: &'a ContourSet,
     /// Cell material beyond the slot, continuous with the rails around it.
     frame: ContourSet,
     region: ContourSet,
 }
 
-impl Cell {
-    fn new(
-        substrate: &ContourSet,
-        cell: BBox,
-        preset: &Preset,
-        resolution: Resolution,
-    ) -> Result<Self> {
-        let board = ContourSet::from_regularized(
-            substrate
-                .rings
-                .iter()
-                .filter(|ring| ring_signed_area(ring) > 0.0)
-                .cloned()
-                .collect(),
-            substrate.resolution,
-            substrate.uncertainty_mm,
-        );
-        let slot = board.disk_dilate(preset.routing_gap_mm)?;
+impl<'a> Cell<'a> {
+    fn new(placement: &'a Placement, cell: BBox, resolution: Resolution) -> Result<Self> {
         let region = ContourSet::rectangle(cell, resolution.strict());
-        let frame = region.difference(&slot)?;
+        let frame = region.difference(&placement.slot)?;
         ensure!(
-            routable_components(&frame, resolution) == 1,
+            routable_components(&frame).len() == 1,
             "the routed slot cuts frame material loose from the rails around the board"
         );
         Ok(Self {
-            board,
-            slot,
+            board: &placement.board,
             frame,
             region,
         })
@@ -337,17 +321,15 @@ fn rail_witness(stock: &ContourSet) -> Result<Point> {
 
 /// Connected pieces of `region` at the cutter's own significance: an island
 /// smaller than the cutter radius squared is residue of booleans along
-/// coincident edges, not something a router leaves.
-fn routable_components(region: &ContourSet, resolution: Resolution) -> usize {
-    let routable = resolution.with_tolerance(SparkFunShallow::CUTTER_RADIUS_MM);
+/// coincident edges, not something a router can cut or leave behind.
+fn routable_components(region: &ContourSet) -> Vec<ContourSet> {
     region
         .connected_components()
         .into_iter()
         .filter(|piece| {
-            !ContourSet::from_regularized(piece.rings.clone(), routable, piece.uncertainty_mm)
-                .is_empty()
+            ring_signed_area(&piece.rings[0]) > SparkFunShallow::CUTTER_RADIUS_MM.powi(2)
         })
-        .count()
+        .collect()
 }
 
 /// Every board must connect to the frame through its tabs, and cutting every

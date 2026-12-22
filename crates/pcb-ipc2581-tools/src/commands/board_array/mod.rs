@@ -7,12 +7,14 @@ pub mod eligibility;
 pub mod mouse_bite;
 pub mod placement;
 pub mod plan;
+mod relief;
 
 use super::PanelCreation;
 use super::board_array_auto::{
     AutoSheetSize, TargetSizeMm, auto_board_array_plan, auto_board_array_plan_for_sheet,
 };
 use crate::generated::GeneratedLayerFeature;
+#[cfg(test)]
 use crate::geometry;
 use crate::ipc2581::Ipc2581;
 #[cfg(feature = "cli")]
@@ -347,7 +349,7 @@ pub fn create_board_array(
     let ipc = Ipc2581::parse(xml).context("Failed to parse IPC-2581 input")?;
     let spec = build_board_array_spec(
         &ipc,
-        primary_board_layout(&ipc)?,
+        primary_board_layout(&ipc, resolution)?,
         options,
         Panelization::Manual,
         separation,
@@ -371,8 +373,8 @@ pub fn create_auto_board_array(
     resolution: Resolution,
 ) -> Result<PanelCreation> {
     let ipc = Ipc2581::parse(xml).context("Failed to parse IPC-2581 input")?;
-    let board = primary_board_layout(&ipc)?;
-    let (options, panelization) = auto_board_array_options(&ipc, board, sheet, resolution)?;
+    let board = primary_board_layout(&ipc, resolution)?;
+    let (options, panelization) = auto_board_array_options(&ipc, &board, sheet)?;
     let mut spec = build_board_array_spec(
         &ipc,
         board,
@@ -395,12 +397,10 @@ pub fn create_auto_board_array(
 
 fn auto_board_array_options(
     ipc: &Ipc2581,
-    board: PrimaryBoardLayout,
+    board: &PrimaryBoardLayout,
     sheet: Option<AutoSheetSize>,
-    resolution: Resolution,
 ) -> Result<(BoardArrayCreateOptions, Panelization)> {
-    let imported = import_design(ipc, resolution)?;
-    let board_margin = auto_board_margin(ipc, &imported, board.bbox)?;
+    let board_margin = auto_board_margin(ipc, &board.design, board.bbox)?;
     let board_width = board.bbox.width();
     let board_height = board.bbox.height();
 
@@ -450,23 +450,20 @@ fn minimum_auto_options(
     }
 }
 
-/// The narrowest rail a tab of this array lands on once a slot of
-/// `routing_gap_mm` is routed around every board: the strip between two
-/// boards, or between an outer board and the array edge.
-fn narrowest_rail_mm(options: &BoardArrayCreateOptions, routing_gap_mm: f64) -> f64 {
+/// Bound the rail width by the deepest pocket on each side, including
+/// both cuts into the shared rail between adjacent boards.
+fn narrowest_rail_mm(options: &BoardArrayCreateOptions, gap: BoardMarginMm) -> f64 {
     let (margin, rail) = (options.board_margin_mm, options.edge_rail_mm);
     let outer = [
-        rail.top + margin.top,
-        rail.right + margin.right,
-        rail.bottom + margin.bottom,
-        rail.left + margin.left,
-    ]
-    .map(|width| width - routing_gap_mm);
+        rail.top + margin.top - gap.top,
+        rail.right + margin.right - gap.right,
+        rail.bottom + margin.bottom - gap.bottom,
+        rail.left + margin.left - gap.left,
+    ];
     let between = [
-        (options.columns > 1).then(|| margin.horizontal_sum()),
-        (options.rows > 1).then(|| margin.vertical_sum()),
-    ]
-    .map(|gap| gap.map(|gap| gap - 2.0 * routing_gap_mm));
+        (options.columns > 1).then(|| margin.horizontal_sum() - gap.horizontal_sum()),
+        (options.rows > 1).then(|| margin.vertical_sum() - gap.vertical_sum()),
+    ];
     outer
         .into_iter()
         .chain(between.into_iter().flatten())
@@ -595,15 +592,16 @@ fn write_board_array_creation(
     })
 }
 
-#[derive(Debug, Clone, Copy)]
 struct PrimaryBoardLayout {
+    design: Design,
     source_step_ref: ipc2581::Symbol,
     bbox: pcb_ir::geom::BBox,
 }
 
-fn primary_board_layout(ipc: &Ipc2581) -> Result<PrimaryBoardLayout> {
-    let layout = geometry::extract_layout(ipc)?;
-    let (_, root) = root_step(&layout).context("IPC-2581 board step has no layout root")?;
+fn primary_board_layout(ipc: &Ipc2581, resolution: Resolution) -> Result<PrimaryBoardLayout> {
+    let design = import_design(ipc, resolution)?;
+    let (_, root) =
+        root_step(&design.geometry).context("IPC-2581 board step has no layout root")?;
     match root.kind {
         LayoutStepKind::Board => {}
         LayoutStepKind::Panel => bail!(
@@ -629,6 +627,7 @@ fn primary_board_layout(ipc: &Ipc2581) -> Result<PrimaryBoardLayout> {
     Ok(PrimaryBoardLayout {
         source_step_ref: root.source_step_ref,
         bbox: root.bbox,
+        design,
     })
 }
 
@@ -710,7 +709,7 @@ fn build_board_array_spec(
         reserve_unique_name(&mut used_layer_names, TOOLING_HOLE_LAYER_BASE_NAME);
     let separation = match separation {
         Separation::VScore => {
-            let edges = crate::accessors::castellations(&import_design(ipc, resolution)?)?;
+            let edges = crate::accessors::castellations(&root.design)?;
             ensure!(
                 !edges.castellated,
                 "the board has castellated edges, which V-scoring would cut through; use mouse-bite separation (--mouse-bite)"
@@ -732,12 +731,7 @@ fn build_board_array_spec(
         }
         Separation::MouseBite => {
             let preset = &placement::PRESET;
-            let placement = placement::place(
-                ipc,
-                preset,
-                narrowest_rail_mm(options, preset.routing_gap_mm),
-                resolution,
-            )?;
+            let placement = placement::place(ipc, preset, Some(options), resolution)?;
             let stock = array_stock(array_width, array_height, resolution)?;
             let offsets = (0..rows)
                 .flat_map(|row| {
@@ -753,6 +747,19 @@ fn build_board_array_spec(
                 root.bbox.min - Point::new(board_margin.left, board_margin.bottom),
                 root.bbox.max + Point::new(board_margin.right, board_margin.top),
             );
+            if let Some(points) = tooling::board_cell_fiducials(&grid, board_margin) {
+                let slot = placement.slot.prepare_query();
+                for (x, y) in points {
+                    let center = cell.min + Point::new(x, y);
+                    ensure!(
+                        slot.signed_distance(center)
+                            .is_some_and(|d| d.mm >= FIDUCIAL_MASK_OPENING_DIAMETER_MM / 2.0),
+                        "increase board margin: component relief reaches a board-cell fiducial at ({:.3}, {:.3})",
+                        center.x,
+                        center.y
+                    );
+                }
+            }
             let tabs =
                 mouse_bite::generate(&placement, cell, &stock, &offsets, preset, resolution)?;
             // Declared, so DFM does not hold them to the limits of a board NPTH.
@@ -800,6 +807,7 @@ fn build_board_array_spec(
             &mut generated_geometry,
             &mut used_layer_names,
             ipc,
+            &root.design,
             Point::new(board_offset_x, board_offset_y),
             resolution,
         )

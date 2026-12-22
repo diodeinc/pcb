@@ -1,0 +1,304 @@
+//! Component clearance in the stock already reserved by the packing plan.
+use std::collections::HashMap;
+
+use anyhow::{Context, Result, ensure};
+use glam::{DVec2, DVec3};
+use ipc2581::Ipc2581;
+use pcb_ir::dialects::{
+    Side,
+    assembly::Population,
+    ipc::{ArtworkScope, Design, analysis::board_step},
+};
+use pcb_ir::geom::{
+    Affine2, BBox, ContourSet, FillRule, Point, Resolution, attachment::transform_region,
+    region::ring_signed_area,
+};
+use pcb_step::scene::model_transform;
+use rayon::prelude::*;
+use triangulate::colored_mesh::tessellate_step_bytes;
+
+use super::eligibility::Evidence;
+use crate::models::{
+    ComponentModelRef, MODEL_ATTRIBUTE_PREFIX, component_model_refs, decode_model,
+};
+
+const CLEARANCE_MM: f64 = 0.5;
+
+pub(super) fn pockets(
+    bodies: &ContourSet,
+    board: &ContourSet,
+    nominal: &ContourSet,
+    web_mm: f64,
+) -> Result<ContourSet> {
+    let overhang = bodies.difference(board)?;
+    if overhang.is_empty() {
+        return Ok(overhang);
+    }
+    // Only inside a notch can the slot oppose a pocket. Closing against
+    // the straight edge at its mouth would round away tab landings.
+    let radius = web_mm / 2.0;
+    let in_notch = overhang
+        .intersection(&convex_hull(board)?)?
+        .difference(nominal)?;
+    let expanded = overhang.disk_dilate(CLEARANCE_MM + radius)?;
+    let expanded = ContourSet::union_all(
+        board.resolution,
+        expanded
+            .connected_components()
+            .into_iter()
+            .map(|pocket| smooth_pocket(pocket, radius))
+            .collect::<Result<Vec<_>>>()?,
+    )?;
+    if in_notch.is_empty() {
+        return Ok(expanded.disk_erode(radius)?);
+    }
+    // Include the opposing wall through the full web width, plus
+    // the erosion radius, without closing unrelated outline slots.
+    let nearby = nominal
+        .disk_dilate(radius)?
+        .intersection(&in_notch.disk_dilate(CLEARANCE_MM + web_mm + radius)?)?;
+    Ok(expanded.union(&nearby)?.disk_erode(radius)?)
+}
+
+fn convex_hull(region: &ContourSet) -> Result<ContourSet> {
+    let mut points: Vec<_> = region
+        .rings
+        .iter()
+        .flatten()
+        .copied()
+        .map(DVec2::from_array)
+        .collect();
+    points.sort_unstable_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+    let mut hull = Vec::<DVec2>::new();
+    for _ in 0..2 {
+        let start = hull.len();
+        for &p in &points {
+            while hull.len() >= start + 2 {
+                let a = hull[hull.len() - 2];
+                let b = hull[hull.len() - 1];
+                if (b - a).perp_dot(p - a) > 0.0 {
+                    break;
+                }
+                hull.pop();
+            }
+            hull.push(p);
+        }
+        hull.pop();
+        points.reverse();
+    }
+    Ok(ContourSet::from_rings(
+        vec![hull.iter().map(|p| p.to_array()).collect()],
+        FillRule::NonZero,
+        region.resolution,
+    )?)
+}
+
+/// Bridge shallow scallops (e.g. successive antenna turns). Check each
+/// concavity independently so deeper recesses retain their material.
+fn smooth_pocket(pocket: ContourSet, radius: f64) -> Result<ContourSet> {
+    let hull = convex_hull(&pocket)?;
+    let limit = pocket.disk_dilate(radius)?;
+    let mut filled = Vec::new();
+    for bay in hull.difference(&pocket)?.connected_components() {
+        if bay.difference(&limit)?.is_empty() {
+            filled.push(bay);
+        }
+    }
+    filled.push(pocket);
+    Ok(ContourSet::union_all(hull.resolution, filled)?)
+}
+
+/// A placement courtyard need not enclose the model (e.g. an SMA barrel).
+/// Cull against the transformed mesh bounds, including at board notches.
+pub(super) fn model_evidence(
+    ipc: &Ipc2581,
+    design: &Design,
+    board: &ContourSet,
+) -> Result<Vec<Evidence>> {
+    let (_, step) = board_step(&design.geometry).context("missing board step")?;
+    let source = ipc
+        .ecad()
+        .context("missing ECAD section")?
+        .cad_data
+        .steps
+        .iter()
+        .find(|s| s.name == step.source_step_ref)
+        .context("missing board step")?;
+    let payloads: HashMap<_, _> = source
+        .nonstandard_attributes
+        .iter()
+        .filter_map(|a| {
+            Some((
+                ipc.resolve(a.name).strip_prefix(MODEL_ATTRIBUTE_PREFIX)?,
+                ipc.resolve(a.value?),
+            ))
+        })
+        .collect();
+    if payloads.is_empty() {
+        return Ok(Vec::new());
+    }
+    let boundary = board.prepare_query();
+    let inside = |bounds: BBox| {
+        boundary.segments_meeting(bounds).next().is_none()
+            && boundary.contains_regular_point(bounds.center())
+    };
+
+    let mut models: Vec<(ComponentModelRef, Vec<Affine2>)> = Vec::new();
+    let mut placements = Vec::new();
+    for occurrence in design.component_occurrences(ArtworkScope::Board)? {
+        let component = design
+            .component_definition(occurrence.id.component)
+            .unwrap();
+        let Some(id) = component.source.ref_des else {
+            continue;
+        };
+        if occurrence.population == Population::DoNotPopulate
+            || design
+                .preferred_bom_reference(component)
+                .and_then(|r| design.bom_item(r))
+                .is_some_and(|item| item.category == Some(ipc2581::types::BomCategory::Document))
+        {
+            continue;
+        }
+        let refs = component_model_refs(
+            component
+                .source
+                .nonstandard_attributes
+                .iter()
+                .filter_map(|a| Some((design.resolve(a.name), design.resolve(a.value?)))),
+        )
+        .unwrap_or_else(|err| {
+            log::warn!(
+                "{}: skipping invalid model references: {err}",
+                design.resolve(id)
+            );
+            Vec::new()
+        });
+        let indices = refs
+            .into_iter()
+            .map(|model| {
+                let index = models
+                    .iter()
+                    .position(|(m, _)| m == &model)
+                    .unwrap_or_else(|| {
+                        models.push((model, Vec::new()));
+                        models.len() - 1
+                    });
+                models[index].1.push(occurrence.root_from_component);
+                index
+            })
+            .collect::<Vec<_>>();
+        placements.push((id, occurrence.root_from_component, indices));
+    }
+
+    // Project once in footprint coordinates, regardless of array size.
+    let projections = models
+        .par_iter()
+        .map(|(model, instances)| {
+            let data = payloads.get(model.sha256.as_str())?;
+            project(model, data, board.resolution, |bounds| {
+                instances.iter().all(|&at| inside(bounds.transformed(at)))
+            })
+            .inspect_err(|err| {
+                log::warn!("{}: skipping model: {err}", model.sha256);
+            })
+            .ok()
+        })
+        .collect::<Vec<_>>();
+    let mut evidence = Vec::new();
+    for (id, at, indices) in placements {
+        let parts = indices
+            .into_iter()
+            .filter_map(|i| projections[i].as_ref())
+            .filter(|part| !part.is_empty() && !inside(part.bbox().transformed(at)))
+            .map(|part| transform_region(part, at))
+            .collect::<Result<Vec<_>, _>>()?;
+        if parts.is_empty() {
+            continue;
+        }
+        let region = ContourSet::union_all(board.resolution, parts)?;
+        let name = design.resolve(id);
+        evidence.push(Evidence {
+            id: format!("model:{name}"),
+            label: format!("{name}'s body"),
+            side: Side::None,
+            region,
+        });
+    }
+    Ok(evidence)
+}
+
+/// Project the real STEP faces along Z. Giving every triangle the same
+/// winding makes a nonzero fill their union, even on overlapping shells.
+fn project(
+    model: &ComponentModelRef,
+    data: &str,
+    resolution: Resolution,
+    interior: impl FnOnce(BBox) -> bool,
+) -> Result<ContourSet> {
+    ensure!(
+        model
+            .offset_mm
+            .into_iter()
+            .chain(model.rotate_deg)
+            .chain(model.scale)
+            .all(f64::is_finite),
+        "invalid model transform"
+    );
+    let bytes = decode_model(&model.sha256, data)?;
+    let (mesh, stats) = tessellate_step_bytes(&bytes).map_err(anyhow::Error::msg)?;
+    ensure!(stats.is_complete(), "incomplete STEP mesh");
+    let transform = model_transform(
+        DVec2::ZERO,
+        0.0,
+        false,
+        model.offset_mm.into(),
+        model.rotate_deg.into(),
+        (0.0, 0.0),
+    );
+    let mut bounds = BBox::empty();
+    let parts = mesh
+        .submeshes
+        .into_iter()
+        .map(|part| {
+            let points: Vec<_> = part
+                .positions
+                .iter()
+                .map(|&v| {
+                    let p = transform.transform_point3(
+                        DVec3::from_array(v.map(f64::from)) * DVec3::from_array(model.scale),
+                    );
+                    bounds.include_point(Point::new(p.x, p.y));
+                    [p.x, p.y]
+                })
+                .collect();
+            (points, part.indices)
+        })
+        .collect::<Vec<_>>();
+    ensure!(bounds.is_valid(), "invalid STEP bounds");
+    if interior(bounds) {
+        return Ok(ContourSet::empty(resolution));
+    }
+    let mut triangles = Vec::new();
+    for (points, indices) in parts {
+        for indices in indices.as_chunks::<3>().0 {
+            let mut ring = indices.map(|i| points[i as usize]).to_vec();
+            let area = ring_signed_area(&ring);
+            if area < 0.0 {
+                ring.reverse();
+            }
+            if area != 0.0 {
+                triangles.push(ring);
+            }
+        }
+    }
+    // Collapse adjacent faces in batches before overlaying complex parts.
+    let batches = triangles
+        .into_par_iter()
+        .chunks(2048)
+        .map(|rings| ContourSet::from_rings(rings, FillRule::NonZero, resolution))
+        .collect::<Result<Vec<_>, _>>()?;
+    let projection = ContourSet::union_all(resolution, batches)?;
+    ensure!(!projection.is_empty(), "empty STEP projection");
+    Ok(projection)
+}

@@ -55,6 +55,7 @@ uppsala = { workspace = true }
 sha2 = { workspace = true }
 subsetter = { workspace = true, optional = true }
 toml = { workspace = true }
+triangulate = { workspace = true, features = ["parallel"] }
 ttf-parser = { workspace = true, optional = true }
 uuid = { workspace = true, features = ["serde"], optional = true }
 zstd = { workspace = true }

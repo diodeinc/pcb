@@ -252,7 +252,10 @@ fn board_array_tooling_points(
 /// measured from the board bbox; offsets into the margin are measured from the
 /// board-cell outer edge. The primary side is top/left and uses a 3 mm span
 /// inset; the opposite side uses 7 mm.
-fn board_cell_fiducials(grid: &ArrayGrid, margin: BoardMarginMm) -> Option<FiducialPoints> {
+pub(super) fn board_cell_fiducials(
+    grid: &ArrayGrid,
+    margin: BoardMarginMm,
+) -> Option<FiducialPoints> {
     let (width, height) = (grid.board_width_mm, grid.board_height_mm);
     let eligible = |&margins: &RailPair| {
         let (span, near, far) = match margins {

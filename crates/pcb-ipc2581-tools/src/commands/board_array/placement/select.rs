@@ -353,15 +353,25 @@ impl<'a> Evaluator<'a> {
     /// a separation violation never has to be repaired.
     fn greedy(&self) -> Selection {
         let n = self.sites.len();
-        let mut incumbent = (0..n)
+        let seeds = (0..n)
             .map(|a| vec![a])
             .chain((0..n).flat_map(|a| (a + 1..n).map(move |b| vec![a, b])))
-            .filter(|set| self.clear(set[0], &set[1..]))
-            .map(|pair| self.evaluate(&pair))
-            .reduce(|a, b| if b.better_than(&a) { b } else { a })
+            .filter(|set| self.clear(set[0], &set[1..]));
+        let mut incumbent = self
+            .best_separated(seeds, 0)
             .unwrap_or_else(|| self.evaluate(&[]));
         while !incumbent.satisfied() {
-            match self.best_neighbor(&incumbent, Move::Add) {
+            // An earlier tab may exclude every site that can reach the
+            // worst load. More distant tabs can stiffen the rigid plane
+            // indefinitely without ever fixing that local bending.
+            let blocked = incumbent.worst_point.is_some_and(|j| {
+                !(0..n).any(|i| {
+                    self.within_reach[i][j / 64] & (1 << (j % 64)) != 0
+                        && (incumbent.chosen.contains(&i) || self.clear(i, &incumbent.chosen))
+                })
+            });
+            let kind = if blocked { Move::Swap } else { Move::Add };
+            match self.best_neighbor(&incumbent, kind) {
                 Some(better) if better.better_than(&incumbent) => incumbent = better,
                 _ => break,
             }
@@ -413,11 +423,20 @@ impl<'a> Evaluator<'a> {
                 })
                 .collect(),
         };
-        let start = from.worst_point.unwrap_or(0);
+        self.best_separated(neighbors, from.worst_point.unwrap_or(0))
+    }
+
+    /// Both seed pairs and neighbors are already separated. Stop scanning
+    /// a set as soon as one load exceeds the best complete result so far.
+    fn best_separated(
+        &self,
+        sets: impl IntoIterator<Item = Vec<usize>>,
+        start: usize,
+    ) -> Option<Selection> {
         let mut best: Option<Selection> = None;
-        for chosen in &neighbors {
+        for chosen in sets {
             let bound = best.as_ref().map_or(f64::INFINITY, |b| b.deflection_mm);
-            if let Some(candidate) = self.evaluate_bounded(chosen, start, bound)
+            if let Some(candidate) = self.evaluate_bounded(&chosen, start, bound)
                 && best.as_ref().is_none_or(|b| candidate.better_than(b))
             {
                 best = Some(candidate);
@@ -431,8 +450,13 @@ impl<'a> Evaluator<'a> {
     fn exhaustive(&self, k: usize) -> Option<Selection> {
         let mut best: Option<Selection> = None;
         self.search(k, &mut Vec::with_capacity(k), &mut |chosen| {
-            let candidate = self.evaluate(chosen);
-            if candidate.satisfied() && best.as_ref().is_none_or(|b| candidate.better_than(b)) {
+            let bound = best
+                .as_ref()
+                .map_or(self.model.deflection_limit_mm, |b| b.deflection_mm);
+            if let Some(candidate) = self.evaluate_bounded(chosen, 0, bound)
+                && candidate.satisfied()
+                && best.as_ref().is_none_or(|b| candidate.better_than(b))
+            {
                 best = Some(candidate);
             }
         });
@@ -488,17 +512,6 @@ impl<'a> Evaluator<'a> {
             selection.violations.push(Violation::NoTabs);
             return Some(selection);
         };
-        let separation = chosen
-            .iter()
-            .enumerate()
-            .flat_map(|(i, &a)| chosen[i + 1..].iter().map(move |&b| self.spacing[a][b]))
-            .fold(f64::INFINITY, f64::min);
-        if separation < model.min_separation_mm {
-            selection.violations.push(Violation::Separation {
-                distance_mm: separation,
-                minimum_mm: model.min_separation_mm,
-            });
-        }
         selection.deflection_mm = 0.0;
         let count = self.rows.len();
         for j in (start..count).chain(0..start).filter(|&j| self.holdable(j)) {
@@ -509,6 +522,18 @@ impl<'a> Evaluator<'a> {
                     return None;
                 }
             }
+        }
+        // Only compute pairwise distances for sets that survive the bound.
+        let separation = chosen
+            .iter()
+            .enumerate()
+            .flat_map(|(i, &a)| chosen[i + 1..].iter().map(move |&b| self.spacing[a][b]))
+            .fold(f64::INFINITY, f64::min);
+        if separation < model.min_separation_mm {
+            selection.violations.push(Violation::Separation {
+                distance_mm: separation,
+                minimum_mm: model.min_separation_mm,
+            });
         }
         if selection.deflection_mm > model.deflection_limit_mm {
             selection.violations.push(Violation::Deflection {
@@ -687,6 +712,15 @@ mod tests {
     fn tabs(w: f64, h: f64, thickness_mm: f64) -> Selection {
         let (outline, sites) = rectangle(w, h, 5.0);
         select(&sites, &outline, &model(thickness_mm))
+    }
+
+    #[test]
+    fn swaps_a_blocking_tab_instead_of_saturating_the_other_edges() {
+        let (outline, mut sites) = rectangle(60.0, 30.0, 5.0);
+        // A connector occupies the first 25 mm of the bottom edge.
+        sites.retain(|s| s.point.y != 0.0 || s.point.x >= 25.0);
+        let selection = select(&sites, &outline, &model(0.7));
+        assert!(selection.satisfied(), "{selection:?}");
     }
 
     #[test]

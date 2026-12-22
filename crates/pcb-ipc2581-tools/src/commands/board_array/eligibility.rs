@@ -60,6 +60,7 @@ pub(super) struct Prepared {
     pub thickness_mm: Option<f64>,
     pub substrate: ContourSet,
     pub evidence: Vec<Evidence>,
+    pub bodies: ContourSet,
     pub intervals: Vec<pcb_ir::geom::attachment::outline::OutlineInterval>,
     /// What the analysis report states beside the geometry.
     footprint: OutlineFootprint,
@@ -123,6 +124,9 @@ pub(super) fn prepare(
     }
     let substrate = board_substrate(&imported, resolution)?;
     let (mut evidence, ignored_footprints) = courtyard_evidence(&imported, resolution)?;
+    let models = super::relief::model_evidence(ipc, &imported, &substrate)?;
+    let bodies = ContourSet::union_all(resolution, models.iter().map(|m| m.region.clone()))?;
+    evidence.extend(models);
     evidence.extend(edge_plating_evidence(
         &imported,
         &substrate,
@@ -146,6 +150,7 @@ pub(super) fn prepare(
         thickness_mm,
         substrate,
         evidence,
+        bodies,
         intervals,
         footprint,
         resolution,
@@ -180,7 +185,7 @@ impl Prepared {
             "units": "mm",
             "ignored_footprints": self.ignored_footprints,
             "policy": {
-                "missing_courtyard": "ignore-footprint",
+                "missing_courtyard": "use-embedded-model-if-available",
                 "unclosed_courtyard": "bound-strokes",
                 "width_mm": footprint.width_mm, "inward_mm": footprint.inward_mm,
                 "outward_mm": footprint.outward_mm,
@@ -189,9 +194,9 @@ impl Prepared {
                 "boundary_mm": TOLERANCE.boundary_mm, "numerical_mm": TOLERANCE.numerical_mm,
             },
             "limitations": [
-                "Eligible means clear only of courtyards and of plating the outline cuts through, on the prepared polygon model; interval endpoints carry no guarantee.",
+                "Eligibility checks courtyards, projected edge models and plating the outline cuts through. Interval endpoints carry no guarantee.",
                 "Closed courtyard contours are filled conservatively, regardless of outline ink styling. Both board sides are included without additional mirroring.",
-                "Footprints without courtyard evidence contribute no obstruction and are listed in ignored_footprints. Clearance is conditional on supplied courtyards being complete; ignored physical components may overhang. A courtyard that does not close blocks the box around its strokes instead.",
+                "ignored_footprints lists missing courtyard evidence. An embedded model can still block a tab. An open courtyard blocks the box around its strokes. Only usable embedded STEP models generate component relief cuts.",
                 "General keep-out export coverage is not established. Copper inside the outline, stackup and 3D collisions are not checked.",
                 "No tabs, perforations, frame connections, router access, mechanics or panel export are generated."
             ],
@@ -1135,7 +1140,10 @@ mod tests {
             report["ignored_footprints"],
             json!(["NO_COURTYARD:component-1"])
         );
-        assert_eq!(report["policy"]["missing_courtyard"], "ignore-footprint");
+        assert_eq!(
+            report["policy"]["missing_courtyard"],
+            "use-embedded-model-if-available"
+        );
         assert!(
             report["intervals"]
                 .as_array()

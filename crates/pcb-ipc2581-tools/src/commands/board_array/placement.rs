@@ -1,10 +1,9 @@
 //! Where mouse-bite tabs go on one canonical board. Analysis only: no tab
-//! geometry, routing, frame, or panel export.
+//! geometry or panel export.
 //!
 //! [`candidates`] finds where a tab could sit on the eligible outline and
 //! [`select`] chooses the fewest of them that hold the board under a process
-//! load. The panel is assumed to route a slot of `routing_gap_mm` that
-//! follows the outline, with frame material beyond it.
+//! load. Placement and export share the same relieved frame boundary.
 
 pub mod candidates;
 pub mod select;
@@ -13,11 +12,12 @@ use anyhow::{Context, Result, ensure};
 use ipc2581::Ipc2581;
 use pcb_ir::geom::{
     ContourSet, Resolution, attachment::outline::OutlineFootprint, mouse_bite::SparkFunShallow,
+    region::ring_signed_area,
 };
 use serde_json::{Value, json};
 use sha2::Digest;
 
-use super::eligibility;
+use super::{BoardMarginMm, eligibility};
 use select::{Model, Physics};
 
 /// Opinionated placement preset, in millimeters and newtons. Not user knobs.
@@ -90,18 +90,34 @@ impl Preset {
 /// One board's eligibility, candidate sites and chosen tabs.
 pub(super) struct Placement {
     pub prepared: eligibility::Prepared,
+    pub board: ContourSet,
+    pub slot: ContourSet,
     pub sites: candidates::Sites,
     pub loads: Vec<pcb_ir::geom::Point>,
     pub model: Model,
     pub selection: select::Selection,
 }
 
-/// Place tabs on the canonical board of `ipc`, landing on rails at least
-/// `rail_width_mm` wide.
+/// A board hole stays with the board. An island of frame enclosed by a
+/// relief pocket would come loose, so the router clears it too.
+fn filled_outline(region: &ContourSet) -> ContourSet {
+    ContourSet::from_regularized(
+        region
+            .rings
+            .iter()
+            .filter(|ring| ring_signed_area(ring) > 0.0)
+            .cloned()
+            .collect(),
+        region.resolution,
+        region.uncertainty_mm,
+    )
+}
+
+/// Place tabs on the canonical board of `ipc`.
 pub(super) fn place(
     ipc: &Ipc2581,
     preset: &Preset,
-    rail_width_mm: f64,
+    options: Option<&super::BoardArrayCreateOptions>,
     resolution: Resolution,
 ) -> Result<Placement> {
     let prepared = eligibility::prepare(ipc, preset.footprint(), resolution)?;
@@ -111,9 +127,51 @@ pub(super) fn place(
         islands == 1,
         "placement models one connected board; this substrate has {islands} separate islands"
     );
-    let mut sites = candidates::find(substrate, &prepared.intervals, preset, resolution)?;
+    let board = filled_outline(substrate);
+    let nominal = board.disk_dilate(preset.routing_gap_mm)?;
+    let pockets = super::relief::pockets(
+        &prepared.bodies,
+        &board,
+        &nominal,
+        preset.physics.neck_width_mm,
+    )?;
+    let slot = filled_outline(&nominal.union(&pockets)?);
+    let mut sites = candidates::find_with_slot(
+        substrate,
+        &nominal,
+        &slot,
+        &prepared.intervals,
+        preset,
+        resolution,
+    )?;
     let loads = candidates::load_points(substrate, preset.load_point_spacing_mm);
     let bbox = substrate.bbox();
+    let rail_width_mm = if let Some(options) = options {
+        let bounds = slot.bbox();
+        let gap = BoardMarginMm {
+            top: bounds.max.y - bbox.max.y,
+            bottom: bbox.min.y - bounds.min.y,
+            left: bbox.min.x - bounds.min.x,
+            right: bounds.max.x - bbox.max.x,
+        };
+        for ((side, depth), (_, margin)) in
+            gap.sides().into_iter().zip(options.board_margin_mm.sides())
+        {
+            let required = depth + preset.frame_landing_mm;
+            ensure!(
+                margin + super::EPSILON >= required,
+                "increase board margin {side} to at least {required:.3} mm for component relief and frame landing"
+            );
+        }
+        super::narrowest_rail_mm(options, gap)
+    } else {
+        let tightest = super::minimum_auto_options(
+            2,
+            2,
+            BoardMarginMm::all(super::MIN_BOARD_CELL_FIDUCIAL_MARGIN_MM),
+        );
+        super::narrowest_rail_mm(&tightest, BoardMarginMm::all(preset.routing_gap_mm))
+    };
     // Cross rails sit one board span apart, so the rail a tab lands on is
     // held that far apart at worst.
     let model = Model::new(
@@ -140,6 +198,8 @@ pub(super) fn place(
     }
     Ok(Placement {
         prepared,
+        board,
+        slot,
         sites,
         loads,
         model,
@@ -152,19 +212,14 @@ pub(super) fn place(
 /// would leave.
 pub fn analyze(xml: &str, preset: &Preset, resolution: Resolution) -> Result<Value> {
     let ipc = Ipc2581::parse(xml).context("Failed to parse IPC-2581 input")?;
-    let tightest = super::minimum_auto_options(
-        2,
-        2,
-        super::BoardMarginMm::all(super::MIN_BOARD_CELL_FIDUCIAL_MARGIN_MM),
-    );
-    let rail_width_mm = super::narrowest_rail_mm(&tightest, preset.routing_gap_mm);
-    let placement = place(&ipc, preset, rail_width_mm, resolution)?;
+    let placement = place(&ipc, preset, None, resolution)?;
     let Placement {
         prepared,
         sites,
         loads,
         model,
         selection,
+        ..
     } = &placement;
     let substrate = &prepared.substrate;
     let bbox = substrate.bbox();
