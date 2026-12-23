@@ -43,6 +43,8 @@ pub struct EmbeddedFile {
     /// it saves, while the checksum beside it depends on the KiCad version
     /// that wrote it. See [`same_file`].
     pub payload: String,
+    /// Whether it is a 3D model, which only its footprint refers to.
+    pub model: bool,
     pub text: String,
 }
 
@@ -54,16 +56,19 @@ pub fn same_file(a: &str, b: &str) -> bool {
     a == b || decoded(a).is_some_and(|file| Some(file) == decoded(b))
 }
 
-/// The name for a file called `name` on a board that has another file of that
-/// name: `part.step` with the start of its checksum, as `part-1a2b3c4d.step`.
-pub fn name_by_content(name: &str, payload: &str) -> String {
-    let file = decode_embedded_payload(payload.as_bytes());
-    let checksum = embedded_file_checksum(&file.unwrap_or_else(|_| payload.into()));
-    let checksum = checksum[..8].to_lowercase();
-    match name.rsplit_once('.') {
-        Some((stem, extension)) => format!("{stem}-{checksum}.{extension}"),
-        None => format!("{name}-{checksum}"),
-    }
+/// The names a board can hold a model called `name` by, best first: its own,
+/// then `part-1a2b3c4d.step` with the start of its checksum, which goes on
+/// again for each such name that another file has.
+pub fn board_names(name: &str, payload: &str) -> impl Iterator<Item = String> {
+    std::iter::successors(Some(name.to_string()), move |name| {
+        let file = decode_embedded_payload(payload.as_bytes());
+        let checksum = embedded_file_checksum(&file.unwrap_or_else(|_| payload.into()));
+        let checksum = checksum[..8].to_lowercase();
+        Some(match name.rsplit_once('.') {
+            Some((stem, extension)) => format!("{stem}-{checksum}.{extension}"),
+            None => format!("{name}-{checksum}"),
+        })
+    })
 }
 
 /// Library footprints by FPID.
@@ -124,9 +129,8 @@ impl LibFootprint {
         })
     }
 
-    /// The footprint with the embedded files in `names` renamed, along with
-    /// the models and fields that refer to them.
-    pub fn with_files_renamed(&self, names: &BTreeMap<String, String>) -> Result<Self> {
+    /// The footprint with the embedded models in `names` renamed.
+    pub fn with_models_renamed(&self, names: &BTreeMap<String, String>) -> Result<Self> {
         let arena = Arena::new();
         let root = arena.parse(&self.text)?;
         let items = root.as_list().context("footprint is not a list")?;
@@ -137,12 +141,8 @@ impl LibFootprint {
             .map(|name| (name, ""));
         let links = items
             .iter()
-            .filter_map(|item| match tag(item) {
-                Some("model") => item.as_list()?.get(1),
-                Some("property") => item.as_list()?.get(2),
-                _ => None,
-            })
-            .map(|link| (link, "kicad-embed://"));
+            .filter(|item| tag(item) == Some("model"))
+            .filter_map(|model| Some((model.as_list()?.get(1)?, "kicad-embed://")));
         let edits = files.chain(links).filter_map(|(node, scheme)| {
             let name = names.get(node.as_atom()?.strip_prefix(scheme)?)?;
             Some(Edit {
@@ -186,6 +186,7 @@ pub fn embedded_file(src: &str, file: &Node<'_>) -> Option<(String, EmbeddedFile
         .unwrap_or("")
         .split_ascii_whitespace()
         .collect();
+    let model = child_text(parts, "type") == Some("model");
     let rest: Vec<String> = parts[1..]
         .iter()
         .filter(|part| tag(part) != Some("name"))
@@ -198,7 +199,14 @@ pub fn embedded_file(src: &str, file: &Node<'_>) -> Option<(String, EmbeddedFile
         })
         .collect();
     let text = format!("(file (name {}) {})", quote_string(name), rest.join(" "));
-    Some((name.to_string(), EmbeddedFile { payload, text }))
+    Some((
+        name.to_string(),
+        EmbeddedFile {
+            payload,
+            model,
+            text,
+        },
+    ))
 }
 
 /// The names of the files a placed footprint lists in its own

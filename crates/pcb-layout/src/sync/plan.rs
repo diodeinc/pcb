@@ -16,7 +16,7 @@ use std::path::Path;
 use super::board::{Alignment, Board, Footprint, Group, align, child_list, child_text, extract};
 use super::footprint::{
     Donor, EmbeddedFile, Frame, LibFootprint, Library, Models, Pose, Spot, attr_flags, bbox,
-    embedded_file, embedded_names, footprint_uuid, group_uuid, instantiate, name_by_content,
+    board_names, embedded_file, embedded_names, footprint_uuid, group_uuid, instantiate,
     outline_bbox, same_file, uuids,
 };
 use super::fragment::{self, Copy, Fragments};
@@ -481,8 +481,10 @@ fn same_text(a: &str, b: &str) -> bool {
 /// A board holds one file per name for all its footprints, so of different
 /// files with one name only one has that name on the board: the one the board
 /// has, while a footprint uses it, or else the first. The others are named by
-/// their content, which gives a file the same name on every sync. `kept` are
-/// the names used by the board's footprints that stay as they are.
+/// their content, which gives a file the same name on every sync: see
+/// [`board_names`]. Only models are renamed, as the netlist can link to other
+/// files. `kept` are the names used by the board's footprints that stay as
+/// they are.
 fn name_files(
     library: &mut Library,
     board_files: &BTreeMap<String, EmbeddedFile>,
@@ -511,18 +513,19 @@ fn name_files(
             if free(name) {
                 continue;
             }
-            let other = name_by_content(name, &file.payload);
-            if !free(&other) {
+            if !file.model {
                 bail!(
-                    "Cannot embed file `{name}` of footprint {fpid}: the board has different \
-                     files named `{name}` and `{other}`"
+                    "Cannot embed file `{name}` of footprint {fpid}: another footprint on the \
+                     board has a different file under that name"
                 );
             }
+            let other = board_names(name, &file.payload).find(|name| free(name));
+            let other = other.context("some name is free")?;
             renamed.insert(name.clone(), other);
         }
         if !renamed.is_empty() {
             *footprint = footprint
-                .with_files_renamed(&renamed)
+                .with_models_renamed(&renamed)
                 .with_context(|| format!("footprint {fpid}"))?;
         }
     }
@@ -777,7 +780,11 @@ pub fn plan(
         let stale = library.into_iter().flatten().find(|(name, library)| {
             let held = |on_board: &str| Some(&board_files.get(on_board)?.payload);
             let renamed = |on_board: &&&str| {
-                held(on_board).is_some_and(|held| name_by_content(name, held) == **on_board)
+                held(on_board).is_some_and(|held| {
+                    board_names(name, held)
+                        .take_while(|name| name.len() <= on_board.len())
+                        .any(|name| name == **on_board)
+                })
             };
             let on_board = names
                 .get(name.as_str())

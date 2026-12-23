@@ -514,6 +514,86 @@ fn fpid_change_leaves_model_of_kept_footprint() -> Result<()> {
     assert_in_sync(&schematic, &layout.pcb_file)
 }
 
+#[test]
+fn a_model_whose_other_name_is_taken_gets_another() -> Result<()> {
+    let (temp, resolution) = prepare_simple_workspace()?;
+    let zen_file = temp.path().join("MyBoard.zen");
+    write_footprint_versions(&temp)?;
+    add_second_sensor(&temp)?;
+    use_new_footprint_version(&temp.path().join("BMI270B.zen"))?;
+    let schematic = evaluate_board(&zen_file, resolution)?;
+    let mut diagnostics = Diagnostics::default();
+    let layout = process_layout(&schematic, LayoutOptions::default(), &mut diagnostics)?
+        .context("layout was not generated")?;
+    let (taken, _) = shown_model(&std::fs::read_to_string(&layout.pcb_file)?, "IC2")?;
+
+    // IC1 also embeds a third file, under the name that IC2's model got.
+    let footprint_file = temp.path().join("eda/BMI270.kicad_mod");
+    let source = std::fs::read_to_string(&footprint_file)?;
+    let third = embed_step_in_footprint(&source, b"a third file", &taken)?
+        .replace("(type model)", "(type other)")
+        .replace("kicad-embed://", "");
+    std::fs::write(
+        &footprint_file,
+        embed_step_in_footprint(&third, OLD_STEP, "BMI270.step")?,
+    )?;
+    std::fs::remove_file(&layout.pcb_file)?;
+    process_layout(&schematic, LayoutOptions::default(), &mut diagnostics)?;
+    let board = std::fs::read_to_string(&layout.pcb_file)?;
+    assert!(board.contains(&embedded_file_checksum(b"a third file")));
+    assert_eq!(shown_model(&board, "IC1")?.1, OLD_STEP);
+    let (name, model) = shown_model(&board, "IC2")?;
+    assert_ne!(name, taken);
+    assert_eq!(model, NEW_STEP);
+    assert_in_sync(&schematic, &layout.pcb_file)?;
+
+    // The warning for a changed model finds it under that name too.
+    let footprint_file = temp.path().join("eda/BMI270_v2.kicad_mod");
+    let source = std::fs::read_to_string(&footprint_file)?;
+    let newer = NEW_STEP.to_ascii_uppercase();
+    std::fs::write(
+        &footprint_file,
+        embed_step_in_footprint(&source, &newer, "BMI270.step")?,
+    )?;
+    let mut diagnostics = Diagnostics::default();
+    process_layout(&schematic, LayoutOptions::default(), &mut diagnostics)?;
+    let stale: Vec<_> = diagnostics.diagnostics.iter().map(|d| &d.body).collect();
+    assert_eq!(stale.len(), 1, "{stale:?}");
+    assert!(
+        stale[0].starts_with("IC2 keeps its board copy"),
+        "{stale:?}"
+    );
+    Ok(())
+}
+
+/// Only a model is sure to be referred to by the footprint alone: the netlist can link to a
+/// datasheet, and would link to the wrong one.
+#[test]
+fn different_datasheets_of_one_name_are_refused() -> Result<()> {
+    let (temp, resolution) = prepare_simple_workspace()?;
+    let zen_file = temp.path().join("MyBoard.zen");
+    write_footprint_versions(&temp)?;
+    add_second_sensor(&temp)?;
+    let schematic = evaluate_board(&zen_file, resolution.clone())?;
+    let mut diagnostics = Diagnostics::default();
+    for name in ["BMI270", "BMI270_v2"] {
+        let file = temp.path().join(format!("eda/{name}.kicad_mod"));
+        let source = std::fs::read_to_string(&file)?;
+        std::fs::write(file, source.replace("(type model)", "(type datasheet)"))?;
+    }
+    let layout = process_layout(&schematic, LayoutOptions::default(), &mut diagnostics)?
+        .context("layout was not generated")?;
+    let before = std::fs::read_to_string(&layout.pcb_file)?;
+
+    use_new_footprint_version(&temp.path().join("BMI270B.zen"))?;
+    let schematic = evaluate_board(&zen_file, resolution)?;
+    let error = process_layout(&schematic, LayoutOptions::default(), &mut diagnostics)
+        .expect_err("two datasheets of one name should be refused");
+    assert!(format!("{error:#}").contains("BMI270.step"), "{error:#}");
+    assert_eq!(std::fs::read_to_string(&layout.pcb_file)?, before);
+    Ok(())
+}
+
 /// Add J1, a copy of IC1 that sync does not manage. Without its Path property and KIID path it
 /// stays on the board; with its Path property and a different KIID path, sync deletes it.
 fn add_unmanaged_copy_of_ic1(
