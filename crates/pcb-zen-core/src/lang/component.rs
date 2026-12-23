@@ -3,7 +3,7 @@
 use allocative::Allocative;
 use anyhow::anyhow;
 use pcb_sch::physical::PhysicalValue;
-use pcb_sexpr::kicad::footprint::{FootprintExclusions, exclusions};
+use pcb_sexpr::kicad::footprint::excluded_from_pos_files;
 use starlark::{
     any::ProvidesStaticType,
     codemap::ResolvedSpan,
@@ -843,21 +843,20 @@ fn resolve_component_footprint(
     )))
 }
 
-/// What the component's footprint file excludes itself from. A file that
-/// cannot be read excludes nothing here; footprint validation reports it.
-fn footprint_exclusions(footprint: &str, ctx: &crate::EvalContext) -> FootprintExclusions {
+/// Whether the component's footprint file keeps it out of the pick-and-place
+/// file. One that cannot be read does not; footprint validation reports it.
+fn footprint_excluded_from_pos_files(footprint: &str, ctx: &crate::EvalContext) -> bool {
     let Some(path) = ctx.get_source_path().and_then(|source_path| {
         resolve_file_backed_footprint(footprint, source_path, ctx.resolution())
     }) else {
-        return FootprintExclusions::default();
+        return false;
     };
-    let cache = &ctx.caches().footprint_exclusions_cache;
+    let cache = &ctx.caches().footprint_pos_exclusion_cache;
     cache.get(&path).unwrap_or_else(|| {
         let found = ctx
             .file_provider()
             .read_file(&path)
-            .map(|text| exclusions(&text))
-            .unwrap_or_default();
+            .is_ok_and(|text| excluded_from_pos_files(&text));
         cache.insert(path, found);
         found
     })
@@ -1175,14 +1174,14 @@ impl<'v> StarlarkType<'v> for ComponentView<'v> {
             &properties_map,
             &["Exclude_from_bom", "exclude_from_bom"],
         )
-        .unwrap_or_else(|| !final_symbol.in_bom() || footprint_exclusions(&footprint, ctx).bom);
+        .unwrap_or(!final_symbol.in_bom());
         let final_skip_pos = consolidate_bool_property(
             skip_pos,
             &properties_map,
             &["Exclude_from_pos_files", "exclude_from_pos_files"],
         )
         .unwrap_or_else(|| {
-            !final_symbol.in_pos_files() || footprint_exclusions(&footprint, ctx).pos
+            !final_symbol.in_pos_files() || footprint_excluded_from_pos_files(&footprint, ctx)
         });
         let final_prefix = prefix
             .or_else(|| final_symbol.properties().get("Reference").cloned())

@@ -505,8 +505,7 @@ pub struct EvalCaches {
     prelude_modules: [OnceLock<FrozenModule>; 4],
     pub(crate) symbol_cache: SingleFlightCache<SymbolCacheKey, Result<SymbolValue, String>>,
     pub(crate) spice_cache: CacheMap<SpiceCacheKey, CachedSpiceModel>,
-    pub(crate) footprint_exclusions_cache:
-        CacheMap<PathBuf, pcb_sexpr::kicad::footprint::FootprintExclusions>,
+    pub(crate) footprint_pos_exclusion_cache: CacheMap<PathBuf, bool>,
     pub(crate) footprint_pads_cache: CacheMap<PathBuf, Option<std::collections::BTreeSet<String>>>,
     pub(crate) symbol_check_cache: CacheMap<
         (PathBuf, String, Option<PathBuf>),
