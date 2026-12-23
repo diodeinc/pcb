@@ -1810,7 +1810,7 @@ fn iu_to_sexpr(iu: i64) -> Sexpr {
 }
 
 /// Children of library draw items and properties, and of the lists inside them,
-/// in the order KiCad writes them. Only pin alternates can repeat.
+/// in the order KiCad writes them.
 const LIBRARY_ITEM_TAGS: [&str; 31] = [
     "exclude_from_sim",
     "start",
@@ -1861,55 +1861,47 @@ fn normalize_library_item(sexpr: &mut Sexpr) {
                 .collect(),
         )
     };
-    // Defaults come first, so that what the library writes overrides them.
+    let stroke = || {
+        vec![
+            list("width", vec![Sexpr::int(0)]),
+            list("type", vec![Sexpr::symbol("default")]),
+        ]
+    };
     let defaults = match tag.as_str() {
         "alternate" => return,
         "arc" | "bezier" | "circle" | "polyline" | "rectangle" | "text_box" => vec![
-            list(
-                "stroke",
-                vec![
-                    list("width", vec![Sexpr::int(0)]),
-                    list("type", vec![Sexpr::symbol("default")]),
-                ],
-            ),
+            list("stroke", stroke()),
             list("fill", vec![list("type", vec![Sexpr::symbol("none")])]),
         ],
+        "stroke" => stroke(),
         "name" | "number" => vec![text_effects_to_sexpr(&TextEffects::default(), None)],
         _ => Vec::new(),
     };
-    items.splice(1..1, defaults);
+    for child in defaults {
+        if !child
+            .as_list()
+            .and_then(list_tag)
+            .is_some_and(|tag| has_tag(items, tag))
+        {
+            items.push(child);
+        }
+    }
+    // Some libraries write a flag both ways, as in `hide (hide yes)`.
+    for flag in ["hide", "bold", "italic"] {
+        if has_tag(items, flag) {
+            items.retain(|item| item.as_sym() != Some(flag));
+        }
+    }
     for item in &mut items[1..] {
         match &item.kind {
             SexprKind::F64(value) => *item = iu_to_sexpr(mm_to_iu(*value)),
             SexprKind::Symbol(sym) if matches!(sym.as_str(), "hide" | "bold" | "italic") => {
                 *item = bool_property_to_sexpr(sym, true);
             }
-            _ => {}
+            _ => normalize_library_item(item),
         }
     }
-
-    const ALTERNATE: usize = LIBRARY_ITEM_TAGS.len();
-    // Atoms, then known children in order, then the rest.
-    let rank = |item: &Sexpr| {
-        item.as_list().map_or(0, |list| {
-            let known = |tag| LIBRARY_ITEM_TAGS.iter().position(|known| *known == tag);
-            1 + list_tag(list).and_then(known).unwrap_or(ALTERNATE)
-        })
-    };
-    let mut children: Vec<Sexpr> = Vec::with_capacity(items.len());
-    for item in items.drain(..) {
-        let place = rank(&item);
-        let earlier = (1..ALTERNATE)
-            .contains(&place)
-            .then(|| children.iter_mut().find(|other| rank(other) == place))
-            .flatten();
-        match earlier {
-            Some(earlier) => repeat_child(earlier, item),
-            None => children.push(item),
-        }
-    }
-    children.iter_mut().for_each(normalize_library_item);
-    children.retain(|item| {
+    items.retain(|item| {
         !item.as_list().is_some_and(|list| {
             list_tag(list) == Some("color")
                 && list.len() == 5
@@ -1917,30 +1909,24 @@ fn normalize_library_item(sexpr: &mut Sexpr) {
         })
     });
     if tag == "arc" {
-        make_arc_clockwise(&mut children);
+        make_arc_clockwise(items);
     }
-    children.sort_by(|a, b| {
-        rank(a).cmp(&rank(b)).then_with(|| match rank(a) {
-            ALTERNATE => child_atom(a).cmp(&child_atom(b)),
-            _ => std::cmp::Ordering::Equal,
-        })
+    // Atoms, then known children in order, then the rest. A repeated child keeps
+    // its place among the others, because KiCad reads them one after another.
+    items.sort_by_cached_key(|item| {
+        let tag = item
+            .as_list()
+            .map(|list| list_tag(list).unwrap_or_default());
+        let known = LIBRARY_ITEM_TAGS
+            .iter()
+            .position(|known| tag == Some(*known));
+        let alternate = child_atom(item).filter(|_| tag == Some("alternate"));
+        (
+            tag.is_some(),
+            known.unwrap_or(LIBRARY_ITEM_TAGS.len()),
+            alternate.map(str::to_owned),
+        )
     });
-    *items = children;
-}
-
-/// Read a repeated child as KiCad does: some add to the earlier one, and the
-/// others replace it.
-fn repeat_child(earlier: &mut Sexpr, mut next: Sexpr) {
-    if let (Some(items), Some(added)) = (earlier.as_list_mut(), next.as_list_mut())
-        && let Some(tag @ ("pts" | "stroke" | "effects" | "font" | "justify")) = list_tag(added)
-    {
-        if tag == "effects" {
-            items.retain(|item| item.as_list().and_then(list_tag) != Some("justify"));
-        }
-        items.extend(added.drain(1..));
-    } else {
-        *earlier = next;
-    }
 }
 
 /// KiCad writes every library arc clockwise.
@@ -3296,25 +3282,12 @@ mod tests {
             ),
             // A second save must find KiCad's form of these, not write the library's back.
             (
-                r#"(pin passive line (hide yes) (at 0 0 0) (name "A") (length 2.54) (number "1"))"#,
+                r#"(pin passive line hide (hide yes) (at 0 0 0) (name "A") (length 2.54) (number "1"))"#,
                 r#"(symbol "J_1_1" (pin passive line (at 0 0 0) (length 2.54) (hide yes) (name "A" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27))))))"#,
             ),
             (
                 r#"(arc (start 2.54 2.54) (end 2.54 0) (mid 3.81 1.27) (stroke (width 0.1))) (arc (start 2.54 0) (mid 3.81 1.27) (end 2.54 2.54))"#,
                 r#"(symbol "J_1_1" (arc (start 2.54 2.54) (mid 3.81 1.27) (end 2.54 0) (stroke (width 0) (type default)) (fill (type none))) (arc (start 2.54 2.54) (mid 3.81 1.27) (end 2.54 0) (stroke (width 0.1) (type default)) (fill (type none))))"#,
-            ),
-            // KiCad adds to some repeated children and replaces the others.
-            (
-                r#"(text "T" (at 0 0 0) (effects (font (size 2 2) bold) (justify left)) (effects (font italic)))"#,
-                r#"(symbol "J_1_1" (text "T" (at 0 0 0) (effects (font (size 2 2) (bold yes) (italic yes)))))"#,
-            ),
-            (
-                r#"(polyline (pts (xy 0 0) (xy 1 0)) (pts (xy 1 1) (xy 0 1)) (stroke (width 0.3) (type dash)) (stroke (type dot)))"#,
-                r#"(symbol "J_1_1" (polyline (pts (xy 0 0) (xy 1 0) (xy 1 1) (xy 0 1)) (stroke (width 0.3) (type dot)) (fill (type none))))"#,
-            ),
-            (
-                r#"(arc (start 0 0) (start 0 2) (mid 1 1) (end 0 1))"#,
-                r#"(symbol "J_1_1" (arc (start 0 2) (mid 1 1) (end 0 1) (stroke (width 0) (type default)) (fill (type none))))"#,
             ),
             (
                 r#"(property "Reference" "J" (at -2.54383 5.080000000000001 0))"#,
@@ -3336,6 +3309,11 @@ mod tests {
             ("(in_pos_files no)", ""),
             ("(duplicate_pin_numbers_are_jumpers yes)", ""),
             ("(embedded_fonts yes)", ""),
+            // KiCad joins both point lists.
+            (
+                "(polyline (pts (xy 0 0) (xy 1 0)) (pts (xy 1 1) (xy 0 1)))",
+                "(polyline (pts (xy 1 1) (xy 0 1)))",
+            ),
             (
                 r#"(property "ki_keywords" "rf bnc" (at 0 0 0))"#,
                 r#"(property "ki_keywords" "rf sma" (at 0 0 0))"#,
