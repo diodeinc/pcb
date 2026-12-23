@@ -201,8 +201,6 @@ pub(crate) struct BoardSection {
 }
 
 pub(crate) fn board_section(design: &Design, stackup: &StackupDetails) -> Option<BoardSection> {
-    let copper =
-        [Side::Top, Side::Bottom].map(|side| layers_of(design, LayerRole::Copper, side).next());
     let layers = &stackup.layers;
     let conductor = |layer: &StackupLayerInfo| layer.layer_type == StackupLayerType::Conductor;
     let outer = [
@@ -213,9 +211,12 @@ pub(crate) fn board_section(design: &Design, stackup: &StackupDetails) -> Option
         let mm = layer.thickness_mm?;
         (mm.is_finite() && mm >= 0.0 && (mm > 0.0 || !conductor(layer))).then_some(mm)
     };
-    // Match the stackup ends to the actual faces, in either stack order.
-    // An internal conductor is not a substitute for a missing surface foil.
+    // Prefer this region's foil. A declaration alone lets STEP draw a
+    // default foil, but only a matching stackup end supplies a measurement.
     let ends = outer.map(|i| design.layer_id(&layers[i?].name));
+    let copper = [Side::Top, Side::Bottom].map(|side| {
+        layers_of(design, LayerRole::Copper, side).min_by_key(|id| !ends.contains(&Some(*id)))
+    });
     let faces = copper.map(|id| outer[ends.iter().position(|end| *end == id)?]);
     let inner = match faces {
         [Some(a), Some(b)] => {

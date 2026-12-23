@@ -2359,11 +2359,18 @@ fn thick_stackup_relief_uses_the_span_between_copper_surfaces() {
     assert_incomplete_stackup(&xml.replacen("0.035", "0", 1));
     assert_incomplete_stackup(&xml.replace("3.13", "0"));
 
-    // A second region can omit the total while specifying every layer.
-    let flex = xml.replace("3.13", "0.33").replace(
-        "<Stackup name=\"Primary\">",
-        r#"<Stackup name="rigid" overallThickness="1.6"/><Stackup name="flex">"#,
-    );
+    // Flex uses its own bottom foil, not the first one declared, and has no total.
+    let flex = xml
+        .replace("3.13", "0.33")
+        .replace(
+            "<Stackup name=\"Primary\">",
+            r#"<Layer name="FLEX_BOT" layerFunction="SIGNAL" side="BOTTOM" polarity="POSITIVE"/>
+        <Stackup name="rigid" overallThickness="1.6"/><Stackup name="flex">"#,
+        )
+        .replace(
+            r#"layerOrGroupRef="BOTTOM""#,
+            r#"layerOrGroupRef="FLEX_BOT""#,
+        );
     let interior = flex.replace("<Location x=\"11\"", "<Location x=\"4\"");
     assert_stackup_thickness(&interior, 0.4);
     // STEP can draw an unspecified foil, but it cannot certify its stiffness.
