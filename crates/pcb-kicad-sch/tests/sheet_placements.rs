@@ -4,7 +4,7 @@ use common::kicad_builder::KicadBuilder;
 use pcb_kicad_sch::{
     Label, LabelKind, LabelShape, NoConnect, Point, SchDocument, SchItem, SchPage, Sheet,
     analysis::{SchematicIssue, inspect_schematic},
-    parse_kicad_sch_page, patch_page_source,
+    load_project, parse_kicad_sch_page, patch_page_source,
     reconcile::{plan_reconciliation, plan_repairs},
     restore_sheet_placements, sync_sheet_placements,
 };
@@ -620,10 +620,24 @@ fn root_page(doc: &SchDocument) -> &SchPage {
 }
 
 fn reconcile(existing: Option<&SchDocument>, netlist: &pcb_sch::Schematic) -> SchDocument {
-    plan_reconciliation(existing, netlist, "root.kicad_sch")
+    let applied = plan_reconciliation(existing, netlist, "root.kicad_sch")
         .unwrap()
         .apply(existing)
-        .unwrap()
+        .unwrap();
+    reopen(&applied)
+}
+
+/// The document as loaded back from its saved schematic files.
+fn reopen(doc: &SchDocument) -> SchDocument {
+    load_project("root.kicad_pro", |path| {
+        Ok(doc
+            .pages
+            .iter()
+            .find(|page| page.file_name.as_deref() == Some(path))
+            .map(SchPage::to_kicad_sch))
+    })
+    .unwrap()
+    .document
 }
 
 fn root_page_mut(doc: &mut SchDocument) -> &mut SchPage {
@@ -677,19 +691,17 @@ fn assert_pin_local_label(doc: &SchDocument, pin_name: &str, text: &str) {
     assert_eq!(labels[0].text, text);
 }
 
-/// The document matches the netlist and a further apply changes nothing.
+/// The saved document matches the netlist and a further apply changes nothing.
 fn assert_settled(doc: &SchDocument, netlist: &pcb_sch::Schematic) {
-    let inspection = inspect_schematic(doc, netlist).unwrap();
+    let doc = reopen(doc);
+    let inspection = inspect_schematic(&doc, netlist).unwrap();
     assert!(
         inspection.analysis.is_equivalent(),
         "{:#?}",
         inspection.analysis.issues()
     );
-    assert!(
-        plan_reconciliation(Some(doc), netlist, "")
-            .unwrap()
-            .is_empty()
-    );
+    let plan = plan_reconciliation(Some(&doc), netlist, "root.kicad_sch").unwrap();
+    assert!(plan.is_empty(), "{:#?}", plan.edits());
 }
 
 /// Swap a sheet pin's label for a marker, as a designer would.

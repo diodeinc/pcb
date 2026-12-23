@@ -165,10 +165,10 @@ pub(crate) fn reconcile_document(
         document.pages.len(),
     )?;
     materialize_hierarchy(&mut document, netlist, &hierarchy)?;
-    let unsettled_sheet_pins = if complete {
+    let synced_sheet_pins = if complete {
         sync_generated_sheet_pins(&mut document, netlist)?
     } else {
-        Vec::new()
+        SyncedSheetPins::default()
     };
 
     if complete {
@@ -258,7 +258,7 @@ pub(crate) fn reconcile_document(
         &placed,
         &net_symbol_specs,
         &hierarchy,
-        unsettled_sheet_pins,
+        synced_sheet_pins,
     )?;
 
     // A projected component's expected connectivity is already known from the
@@ -972,15 +972,21 @@ fn materialize_hierarchy(
     Ok(())
 }
 
-/// A pin of an existing generated sheet whose connection full reconciliation
-/// must settle: one it just added, or one still marked `no_connect`.
-struct UnsettledSheetPin {
+/// A pin of an existing generated sheet and the net it carries.
+struct GeneratedSheetPin {
     parent_page: usize,
     child_page: usize,
     module_path: String,
     net_name: String,
     pin: SheetPin,
-    added: bool,
+}
+
+/// Sheet pins whose nets full reconciliation may still have to attach.
+#[derive(Default)]
+struct SyncedSheetPins {
+    added: Vec<GeneratedSheetPin>,
+    /// Pins that were already there and carry a `no_connect` marker.
+    marked: Vec<GeneratedSheetPin>,
 }
 
 /// Make each generated module sheet's pins match its module's interface.
@@ -995,7 +1001,7 @@ struct UnsettledSheetPin {
 fn sync_generated_sheet_pins(
     document: &mut SchDocument,
     netlist: &Schematic,
-) -> Result<Vec<UnsettledSheetPin>> {
+) -> Result<SyncedSheetPins> {
     let page_by_file = crate::connectivity::kicad::PagesByFile::new(&document.pages);
     let mut targets = Vec::new();
     for module in linked_modules(netlist)? {
@@ -1046,7 +1052,7 @@ fn sync_generated_sheet_pins(
         .filter(|net| !net.ports.is_empty())
         .map(|net| net.name.clone())
         .collect::<BTreeSet<_>>();
-    let mut unsettled = Vec::new();
+    let mut synced = SyncedSheetPins::default();
     let mut removed_anchors = Vec::new();
     for ((module, parent_page, child_page), globally_named) in
         targets.into_iter().zip(globally_named)
@@ -1128,50 +1134,46 @@ fn sync_generated_sheet_pins(
             {
                 continue;
             }
-            let existing = sheet
-                .pins
-                .iter()
-                .find(|pin| &pin.name == port_name || pin.id == id);
-            let added = existing.is_none();
-            let pin = match existing {
-                Some(pin) if no_connects.iter().any(|at| points_connect(*at, pin.at)) => {
-                    pin.clone()
-                }
-                Some(_) => continue,
-                None => {
-                    // The first free slot on the left edge, below the generated header.
-                    let pin_at = (2..)
-                        .map(|slot| Point::new(at.x, at.y + slot as f64 * SHEET_PIN_SPACING_MM))
-                        .find(|point| {
-                            !sheet
-                                .pins
-                                .iter()
-                                .map(|pin| pin.at)
-                                .chain(freed.iter().copied())
-                                .any(|at| points_coincide(at, *point))
-                        })
-                        .expect("an unbounded range has a free slot");
-                    let pin = SheetPin {
-                        id,
-                        name: port_name.clone(),
-                        at: pin_at,
-                        rotation: Rotation::Deg180,
-                        shape: LabelShape::Bidirectional,
-                        effects: crate::TextEffects::default(),
-                        unsupported: Vec::new(),
-                    };
-                    sheet.pins.push(pin.clone());
-                    pin
-                }
-            };
-            unsettled.push(UnsettledSheetPin {
+            let generated = |pin: SheetPin| GeneratedSheetPin {
                 parent_page,
                 child_page,
                 module_path: module.path.clone(),
                 net_name: net_name.clone(),
                 pin,
-                added,
-            });
+            };
+            if let Some(pin) = sheet
+                .pins
+                .iter()
+                .find(|pin| &pin.name == port_name || pin.id == id)
+            {
+                if no_connects.iter().any(|at| points_connect(*at, pin.at)) {
+                    synced.marked.push(generated(pin.clone()));
+                }
+                continue;
+            }
+            // The first free slot on the left edge, below the generated header.
+            let pin_at = (2..)
+                .map(|slot| Point::new(at.x, at.y + slot as f64 * SHEET_PIN_SPACING_MM))
+                .find(|point| {
+                    !sheet
+                        .pins
+                        .iter()
+                        .map(|pin| pin.at)
+                        .chain(freed.iter().copied())
+                        .any(|at| points_coincide(at, *point))
+                })
+                .expect("an unbounded range has a free slot");
+            let pin = SheetPin {
+                id,
+                name: port_name.clone(),
+                at: pin_at,
+                rotation: Rotation::Deg180,
+                shape: LabelShape::Bidirectional,
+                effects: crate::TextEffects::default(),
+                unsupported: Vec::new(),
+            };
+            sheet.pins.push(pin.clone());
+            synced.added.push(generated(pin));
         }
         // Generated sheets keep one pin spacing below their last pin.
         let bottom = sheet
@@ -1179,9 +1181,10 @@ fn sync_generated_sheet_pins(
             .iter()
             .map(|pin| pin.at.y - at.y + SHEET_PIN_SPACING_MM)
             .fold(size.y, f64::max);
-        if unsettled
-            .iter()
-            .any(|pin| pin.added && pin.module_path == module.path)
+        if synced
+            .added
+            .last()
+            .is_some_and(|pin| pin.module_path == module.path)
             && bottom > size.y + GEOMETRY_EPS_MM
         {
             sheet.size = Some(Point::new(size.x, bottom));
@@ -1195,7 +1198,7 @@ fn sync_generated_sheet_pins(
         });
     }
     remove_dangling_attachments(document, &removed_anchors)?;
-    Ok(unsettled)
+    Ok(synced)
 }
 
 /// A page and every page below it.
@@ -2679,15 +2682,28 @@ fn relocate_symbol(
     Ok(())
 }
 
+/// Nets whose pins or ports the document does not join yet.
+fn broken_net_names(document: &SchDocument, netlist: &Schematic) -> Result<BTreeSet<String>> {
+    Ok(crate::analysis::inspect_schematic(document, netlist)?
+        .issues
+        .into_iter()
+        .filter_map(|context| match context.issue {
+            SchematicIssue::DisconnectedNet { net_name, .. }
+            | SchematicIssue::MissingPort { net_name, .. } => Some(net_name),
+            _ => None,
+        })
+        .collect())
+}
+
 fn add_hierarchy_connectivity(
     document: &mut SchDocument,
     netlist: &Schematic,
     placed: &BTreeMap<SymbolSlotKey, PlacedSymbol>,
     net_symbol_specs: &BTreeMap<String, net_symbols::NetSymbolSpec>,
     plan: &hierarchy::HierarchyPlan,
-    mut unsettled_sheet_pins: Vec<UnsettledSheetPin>,
+    SyncedSheetPins { added, mut marked }: SyncedSheetPins,
 ) -> Result<()> {
-    if plan.sheets.is_empty() && unsettled_sheet_pins.is_empty() {
+    if plan.sheets.is_empty() && added.is_empty() && marked.is_empty() {
         return Ok(());
     }
     let all_nets = named_connected_nets(netlist)
@@ -2700,7 +2716,7 @@ fn add_hierarchy_connectivity(
         .sheets
         .iter()
         .map(|sheet| sheet.child_page)
-        .chain(unsettled_sheet_pins.iter().map(|pin| pin.child_page))
+        .chain(added.iter().chain(&marked).map(|pin| pin.child_page))
         .collect::<BTreeSet<_>>()
         .into_iter()
         .map(|page| (page, subtree_pages(document, &page_by_file, page)))
@@ -2784,41 +2800,21 @@ fn add_hierarchy_connectivity(
             )?;
         }
     }
-    // An existing marker is stale only if its net leaves the sheet and is
-    // broken. On a net that is already whole it is the designer's choice.
-    unsettled_sheet_pins.retain(|unsettled| {
-        unsettled.added
-            || leaves_sheet(
-                &unsettled.net_name,
-                unsettled.parent_page,
-                unsettled.child_page,
-            )
-    });
-    if unsettled_sheet_pins
-        .iter()
-        .any(|unsettled| !unsettled.added)
-    {
-        let broken_nets = crate::analysis::inspect_schematic(document, netlist)?
-            .issues
-            .into_iter()
-            .filter_map(|context| match context.issue {
-                SchematicIssue::DisconnectedNet { net_name, .. }
-                | SchematicIssue::MissingPort { net_name, .. } => Some(net_name),
-                _ => None,
-            })
-            .collect::<BTreeSet<_>>();
-        unsettled_sheet_pins
-            .retain(|unsettled| unsettled.added || broken_nets.contains(&unsettled.net_name));
+    // A marker is stale only if its net leaves the sheet and is broken. On a
+    // net that is already whole it is the designer's choice.
+    marked.retain(|pin| leaves_sheet(&pin.net_name, pin.parent_page, pin.child_page));
+    if !marked.is_empty() {
+        let broken_nets = broken_net_names(document, netlist)?;
+        marked.retain(|pin| broken_nets.contains(&pin.net_name));
     }
-    for unsettled in unsettled_sheet_pins {
-        let UnsettledSheetPin {
+    for sheet_pin in added.into_iter().chain(marked) {
+        let GeneratedSheetPin {
             parent_page,
             child_page,
             module_path,
             net_name,
             pin,
-            ..
-        } = unsettled;
+        } = sheet_pin;
         let key = format!("{module_path}:{}", pin.name);
         settle_parent(
             document,
