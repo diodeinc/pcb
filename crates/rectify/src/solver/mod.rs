@@ -161,15 +161,18 @@ mod tests {
         let rows = [-3.81, -2.54, -1.27, 1.27, 2.54, 3.81];
         let leads: String = rows
             .iter()
-            .map(|y| format!(r#"(pad "1" smd rect (at -7.65 {y}) (size 4.6 0.8) (layers "F.Cu"))"#))
+            .enumerate()
+            .map(|(i, y)| {
+                format!(r#"(pad "{i}" smd rect (at -7.65 {y}) (size 4.6 0.8) (layers "F.Cu"))"#)
+            })
             .collect();
         let footprint = format!(
             r#"(footprint "test"
   (fp_rect (start -9.325 -5) (end 5.625 5) (layer "F.Fab"))
   {leads}
-  (pad "4" smd rect (at -0.925 -2.775) (size 4.55 5.25) (layers "F.Cu"))
-  (pad "4" smd rect (at 1.5 0) (size 9.4 10.8) (layers "F.Cu"))
-  (pad "4" smd rect (at 3.925 2.775) (size 4.55 5.25) (layers "F.Cu"))
+  (pad "tab" smd rect (at -0.925 -2.775) (size 4.55 5.25) (layers "F.Cu"))
+  (pad "tab" smd rect (at 1.5 0) (size 9.4 10.8) (layers "F.Cu"))
+  (pad "tab" smd rect (at 3.925 2.775) (size 4.55 5.25) (layers "F.Cu"))
 )"#
         );
         let mut part = vec![

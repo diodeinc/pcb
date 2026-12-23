@@ -19,8 +19,9 @@ use crate::raster::{pad_to_polygon, point_inside_polygon};
 pub struct FootprintData {
     pub path: PathBuf,
     pub name: String,
-    /// SMD pads with F.Cu copper, in footprint-local coordinates.
-    pub lands: Vec<PadShape>,
+    /// SMD pads with F.Cu copper and their pad numbers, in footprint-local
+    /// coordinates.
+    pub lands: Vec<(String, PadShape)>,
     /// Actual drilled board holes from through-hole pads. These use `(drill ...)`
     /// geometry, not copper pad size, and include mechanical / non-plated holes.
     pub physical_drills: Vec<PadShape>,
@@ -275,7 +276,7 @@ fn is_thermal_via(drill: Option<&PadShape>, name: &str, lands: &[(String, PadSha
 
 /// One shape per land. Large lands are often drawn as one pad with smaller
 /// pads of the same number inside it, for solder paste openings.
-fn merge_nested_lands(lands: &[(String, PadShape)]) -> Vec<PadShape> {
+fn merge_nested_lands(lands: &[(String, PadShape)]) -> Vec<(String, PadShape)> {
     /// Nested pads often share an edge with the land around them.
     const EDGE_SLACK_MM: f64 = 0.02;
     let area = |land: &PadShape| land.size[0] * land.size[1];
@@ -295,7 +296,7 @@ fn merge_nested_lands(lands: &[(String, PadShape)]) -> Vec<PadShape> {
                 other_name == name && area(other) > area(land) && is_inside(land, other)
             })
         })
-        .map(|(_, land)| land.clone())
+        .cloned()
         .collect()
 }
 
@@ -727,7 +728,7 @@ mod tests {
         )
         .unwrap();
 
-        let lands: Vec<_> = fp.lands.iter().map(|land| land.at).collect();
+        let lands: Vec<_> = fp.lands.iter().map(|(_, land)| land.at).collect();
         // A pad that reaches past the land adds copper, so it stays.
         assert_eq!(lands, [[-3.0, 0.0], [0.0, 0.0], [1.4, 0.0]]);
         // Another net's hole and holes outside the land stay pins.
@@ -748,7 +749,7 @@ mod tests {
 
         assert_eq!(fp.connected_holes[0].at, [2.0, 3.0]);
         // At 90 degrees the pad's own +X points up the board, toward -Y.
-        let [x, y] = fp.lands[0].at;
+        let [x, y] = fp.lands[0].1.at;
         assert!((x - 6.0).abs() < 1e-9 && (y - 2.5).abs() < 1e-9);
     }
 

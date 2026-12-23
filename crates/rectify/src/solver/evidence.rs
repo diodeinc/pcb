@@ -102,6 +102,8 @@ impl Hit {
 /// Everything on the footprint that a placement is checked against.
 pub(super) struct Board {
     pub(super) lands: Targets,
+    /// Pad number of each land. Lands with the same number are one net.
+    land_numbers: Vec<String>,
     /// Connected drills first, then mechanical ones.
     pub(super) drills: Targets,
     connected_drills: usize,
@@ -124,7 +126,8 @@ impl Board {
             .cloned()
             .collect();
         let drill_mask = raster::rasterize_pad_union(&drills, RESOLUTION_MM);
-        let land_mask = raster::rasterize_pad_union(&fp.lands, RESOLUTION_MM);
+        let (land_numbers, lands): (Vec<String>, Vec<PadShape>) = fp.lands.iter().cloned().unzip();
+        let land_mask = raster::rasterize_pad_union(&lands, RESOLUTION_MM);
         let copper = [&land_mask, &drill_mask]
             .into_iter()
             .flatten()
@@ -151,7 +154,8 @@ impl Board {
         }
         let fab = fp.fab.filter(is_outline);
         Self {
-            lands: Targets::new(&fp.lands),
+            lands: Targets::new(&lands),
+            land_numbers,
             drills: Targets::new(&drills),
             connected_drills: fp.connected_holes.len(),
             land_mask,
@@ -206,8 +210,9 @@ impl<'a> Seat<'a> {
 pub(super) struct Evidence {
     /// Every land has a lead or terminal on it.
     pub(super) lands_touched: f64,
-    /// Share of lands joined to another land by one patch of contact. The metal
-    /// of a real part never does this, though a flat plastic underside can.
+    /// Share of lands joined to a land of another number by one patch of
+    /// contact. The metal of a real part never does this, though a flat plastic
+    /// underside can.
     pub(super) bridged_lands: f64,
     /// How far leads sit from the centers of their lands.
     pub(super) land_offset: f64,
@@ -290,7 +295,8 @@ impl Evidence {
         let flag = |on: bool| f64::from(u8::from(on));
         Self {
             lands_touched: flag(lands.iter().all(|hit| hit.count > 0.0)),
-            bridged_lands: bridged_lands(patches) / board.lands.centers.len().max(1) as f64,
+            bridged_lands: bridged_lands(patches, &board.land_numbers)
+                / board.lands.centers.len().max(1) as f64,
             land_offset: board.lands.mean_offset(&lands, LAND_OFFSET_LIMIT_MM),
             pins_in_drills: hit_share(pins),
             pegs_in_drills: hit_share(pegs),
@@ -330,13 +336,14 @@ impl Evidence {
     }
 }
 
-/// Counts lands that share a contact patch, given `(patch, land)` pairs.
-fn bridged_lands(mut patches: Vec<(Option<usize>, usize)>) -> f64 {
+/// Counts lands that share a contact patch with a land of another number, given
+/// `(patch, land)` pairs.
+fn bridged_lands(mut patches: Vec<(Option<usize>, usize)>, numbers: &[String]) -> f64 {
     patches.sort_unstable();
     patches.dedup();
     let mut lands: Vec<usize> = patches
         .chunk_by(|a, b| a.0 == b.0)
-        .filter(|patch| patch.len() > 1)
+        .filter(|patch| patch.iter().any(|p| numbers[p.1] != numbers[patch[0].1]))
         .flatten()
         .map(|&(_, land)| land)
         .collect();
@@ -391,5 +398,22 @@ fn outline_error(board: &Board, seat: &Seat, [tx, ty]: [f64; 2]) -> OutlineError
     OutlineError {
         mm,
         relative: (mm / (0.5 * short_side)).min(1.0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_lands_with_different_numbers_can_be_bridged() {
+        let numbers = ["1", "9", "9", "2"].map(String::from);
+        let bridged = |pairs: &[(usize, usize)]| {
+            bridged_lands(pairs.iter().map(|&(p, l)| (Some(p), l)).collect(), &numbers)
+        };
+        // One lead across both parts of land 9, and separate leads on 1 and 2.
+        assert_eq!(bridged(&[(0, 0), (1, 1), (1, 2), (1, 1), (2, 3)]), 0.0);
+        // The same patch also reaches land 2.
+        assert_eq!(bridged(&[(0, 0), (1, 1), (1, 2), (1, 3)]), 3.0);
     }
 }
