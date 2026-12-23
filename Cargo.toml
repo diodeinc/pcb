@@ -172,7 +172,7 @@ tracing-subscriber = { version = "0.3", default-features = false, features = ["r
 tracing-chrome = "0.7"
 
 # rectify and pcb-gltf: STEP tessellation (foxtrot); rectify: raster grids and FFT numerics
-triangulate = { git = "https://github.com/diodeinc/foxtrot.git", rev = "f9cc5285a063fc78762b1860c8099e4e598a1082" }
+triangulate = { git = "https://github.com/diodeinc/foxtrot.git", rev = "c68b8b60f2ef44badce73bccb6ced20df70e7ff0" }
 # pcb-gltf: mesh optimization and EXT_meshopt_compression (pure Rust meshoptimizer)
 meshopt-rs = { git = "https://github.com/yzsolt/meshopt-rs", rev = "7b64153167830dfe4fb28d6bd699a28d106f172e" }
 ndarray = "0.17"
