@@ -42,6 +42,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 - `pcb layout` accepts footprints that embed different 3D models under one filename, instead of failing: each keeps its own model, and the board holds the second as `<name>-<checksum>.step`.
 - `pcb apply schematic` no longer reports `schematic updated` for unchanged symbols from most KiCad 6 to 8 libraries after KiCad saves the schematic. Symbols with some arcs still differ.
 - `pcb apply schematic` keeps a symbol's undeclared De Morgan drawing when KiCad 10 saves the schematic.
+- `pcb sim` simulates a 0 ohm stdlib resistor as 1 milliohm, so it no longer hangs a transient or aborts it with "Timestep too small".
 - `pcb apply schematic` run twice no longer renames an embedded symbol alias the second time.
 - `pcb apply schematic` no longer fails after a placed symbol's `Path` is changed to another component to reuse its placement.
 - A symbol that `extends` another keeps the parent's Reference, Footprint, Datasheet and other built-in fields that KiCad saved empty on it, as after `kicad-cli sym upgrade`. An empty custom field still overrides the parent's, as in KiCad.

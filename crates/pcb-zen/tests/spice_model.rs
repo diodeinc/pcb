@@ -567,3 +567,36 @@ Resistor(name="R1", value="1kohm", package="0402", P1=Net("A"), P2=Net("B"))
         .collect();
     assert!(errors.is_empty(), "{errors:#?}");
 }
+
+#[test]
+fn zero_ohm_resistor_simulates_as_one_milliohm() {
+    let env = TestProject::new();
+    env.add_file(
+        "bench.zen",
+        r#"
+Resistor = Module("@stdlib/generics/Resistor.zen")
+Resistor(name="ZERO", value="0ohm 1%", package="0402", P1=Net("A"), P2=Net("B"))
+Resistor(name="SHUNT", value="0.2mohm", package="0402", P1=Net("C"), P2=Net("D"))
+"#,
+    );
+
+    let result = env.eval("bench.zen");
+    let schematic = result
+        .output
+        .expect("evaluate bench")
+        .to_schematic()
+        .unwrap();
+    let mut netlist = Vec::new();
+    gen_sim(&schematic, &mut netlist).unwrap();
+    let netlist = String::from_utf8(netlist).unwrap();
+
+    assert!(netlist.contains(" A B R RVAL=1m "), "{netlist}");
+    assert!(netlist.contains(" C D R RVAL=200u "), "{netlist}");
+
+    // The part itself keeps its real value.
+    let kicad = pcb_sch::kicad_netlist::to_kicad_netlist(&schematic).unwrap();
+    for property in ["value", "resistance"] {
+        let expected = format!(r#"(property (name "{property}") (value "0"))"#);
+        assert!(kicad.contains(&expected), "{kicad}");
+    }
+}
