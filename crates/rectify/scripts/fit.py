@@ -93,7 +93,11 @@ def load(dirs: list[pathlib.Path], weight: float, kind: str, *flags: str) -> lis
 
 
 def similarity_keys(path: pathlib.Path) -> list[tuple]:
-    """Two footprints that share any key are the same part or package family."""
+    """Two footprints that share any key are the same part or package family.
+
+    The name key is known to be broad, for example all plain R, C, L and D chip
+    sizes share one, which errs on the safe side by making the split stricter.
+    """
     text = path.read_text(encoding="utf-8")
     words = re.findall(r"[a-z]{2,}", path.stem.lower())
     keys: list[tuple] = [("name", *words[:2]) if words else ("name", path.stem[:5])]
@@ -193,15 +197,24 @@ def main() -> None:
     print(f"{len(set(groups.values()))} groups of similar footprints")
 
     folds = [groups[case.path] % FOLDS for case in cases]
+    parts = [[c for c, f in zip(cases, folds) if f == i] for i in range(FOLDS)]
+    # `loss` counts only footprints for which the solver tried a right placement.
+    sizes = [sum(c.weight for c in part if c.right.any()) for part in parts]
+    if np.count_nonzero(sizes) < 2:
+        raise SystemExit(
+            "too few groups of similar footprints to cross-validate: "
+            "add footprints of other package families"
+        )
     best = (np.inf, 0.0, [])
     for l2 in L2_GRID:
         by_fold = [
             fit([c for c, f in zip(cases, folds) if f != fold], l2)
             for fold in range(FOLDS)
         ]
-        parts = [[c for c, f in zip(cases, folds) if f == i] for i in range(FOLDS)]
-        sizes = [sum(c.weight for c in part if c.right.any()) for part in parts]
-        losses = [loss(part, w)[0] if part else 0.0 for part, w in zip(parts, by_fold)]
+        losses = [
+            loss(part, w)[0] if size else 0.0
+            for part, size, w in zip(parts, sizes, by_fold)
+        ]
         mean = float(np.average(losses, weights=sizes))
         print(f"l2 {l2:g}: cross-validated loss {mean:.4f}")
         best = min(best, (mean, l2, by_fold), key=lambda item: item[0])
