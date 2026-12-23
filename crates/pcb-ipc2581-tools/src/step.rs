@@ -33,7 +33,7 @@ use pcb_step::{
 };
 
 use crate::BoardSide;
-use crate::accessors::{IpcAccessor, StackupLayerInfo, StackupLayerType};
+use crate::accessors::{IpcAccessor, StackupDetails, StackupLayerInfo, StackupLayerType};
 use crate::geometry::composite::{design_style, outer_copper};
 use crate::layers::{ir_side, layer_role};
 use crate::models::{component_model_refs, extract_step_models};
@@ -180,35 +180,32 @@ fn empty_scene() -> Scene {
     }
 }
 
-/// The body, outer copper, legend and mask, and the board's surfaces
-/// `(bottom, top)`.
-fn layers(
-    ipc: &Ipc2581,
-    design: &Design,
-    resolution: Resolution,
-) -> Result<(Vec<Layer>, (f64, f64))> {
-    // Which stackup a board uses is a region association this does not read.
-    if design.stackups.len() != 1 {
-        bail!("IPC-2581 design must have exactly one stackup");
-    }
-    let accessor = IpcAccessor::new(ipc);
-    let stackup = accessor
-        .stackup_details()
-        .context("IPC-2581 design has no stackup")?;
-    let sides = [Side::Top, Side::Bottom];
-    let layers_of = |role: LayerRole, side: Side| {
-        (design.layer_definitions.iter().enumerate())
-            .filter(move |(_, layer)| {
-                layer_role(layer.layer_function) == role && ir_side(layer.side) == side
-            })
-            .map(|(index, _)| LayerId(index as u32))
-    };
+fn layers_of(design: &Design, role: LayerRole, side: Side) -> impl Iterator<Item = LayerId> + '_ {
+    design
+        .layer_definitions
+        .iter()
+        .enumerate()
+        .filter(move |(_, layer)| {
+            layer_role(layer.layer_function) == role && ir_side(layer.side) == side
+        })
+        .map(|(index, _)| LayerId(index as u32))
+}
+
+pub(crate) struct BoardSection {
+    copper: [Option<LayerId>; 2],
+    core: f64,
+    /// Bottom and top mounting planes in the STEP scene, in mm.
+    pub(crate) surface: (f64, f64),
+}
+
+pub(crate) fn board_section(design: &Design, stackup: &StackupDetails) -> Option<BoardSection> {
     // Each side's outer copper and its thickness, which the stackup's outer
     // conductors give when it lists them.
     let conductors: Vec<_> = (stackup.layers.iter())
         .filter(|layer| layer.layer_type == StackupLayerType::Conductor)
         .collect();
-    let copper = sides.map(|side| layers_of(LayerRole::Copper, side).next());
+    let copper =
+        [Side::Top, Side::Bottom].map(|side| layers_of(design, LayerRole::Copper, side).next());
     let foil = [conductors.first(), conductors.last()].map(|layer| {
         layer
             .and_then(|layer| layer.thickness_mm)
@@ -239,15 +236,36 @@ fn layers(
     };
     let core = match inner {
         Some(core) => core,
-        None => {
-            stackup
-                .overall_thickness_mm
-                .context("IPC-2581 stackup has no thickness")?
-                - foil[0]
-                - foil[1]
-        }
+        None => stackup.overall_thickness_mm? - foil[0] - foil[1],
     };
-    let surface = (-foil[1], core + foil[0]);
+    Some(BoardSection {
+        copper,
+        core,
+        surface: (-foil[1], core + foil[0]),
+    })
+}
+
+/// The body, outer copper, legend and mask, and the board's surfaces
+/// `(bottom, top)`.
+fn layers(
+    ipc: &Ipc2581,
+    design: &Design,
+    resolution: Resolution,
+) -> Result<(Vec<Layer>, (f64, f64))> {
+    // Which stackup a board uses is a region association this does not read.
+    if design.stackups.len() != 1 {
+        bail!("IPC-2581 design must have exactly one stackup");
+    }
+    let accessor = IpcAccessor::new(ipc);
+    let stackup = accessor
+        .stackup_details()
+        .context("IPC-2581 design has no stackup")?;
+    let BoardSection {
+        copper,
+        core,
+        surface,
+    } = board_section(design, &stackup).context("IPC-2581 stackup has no thickness")?;
+    let sides = [Side::Top, Side::Bottom];
 
     let profile =
         ContourSet::from_contours(&profile_contours(design), FillRule::EvenOdd, resolution)?;
@@ -284,8 +302,8 @@ fn layers(
             .intersection(&profile)?
             .difference(&drills[index])?;
         let (z0, z1) = match side {
-            Side::Top => (core, core + foil[0]),
-            _ => (-foil[1], 0.0),
+            Side::Top => (core, surface.1),
+            _ => (surface.0, 0.0),
         };
         layers.push(Layer {
             kind: LayerKind::Copper {
@@ -309,7 +327,7 @@ fn layers(
         faces: Face::of_region(region),
     };
     let image = |role: LayerRole, side: Side| {
-        let images = layers_of(role, side)
+        let images = layers_of(design, role, side)
             .map(|layer| design.composed_layer_image(layer, ArtworkScope::Board, resolution))
             .collect::<Result<Vec<_>>>()?;
         Ok::<_, anyhow::Error>(ContourSet::union_all(resolution, images)?)
@@ -330,7 +348,10 @@ fn layers(
         }
     }
     for (index, side) in sides.into_iter().enumerate() {
-        if layers_of(LayerRole::Soldermask, side).next().is_none() {
+        if layers_of(design, LayerRole::Soldermask, side)
+            .next()
+            .is_none()
+        {
             continue;
         }
         // The mask image is where the mask is open.

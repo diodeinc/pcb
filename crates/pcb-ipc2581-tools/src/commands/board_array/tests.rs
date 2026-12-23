@@ -2242,6 +2242,44 @@ fn model_relief_uses_the_placed_body_without_repacking() {
 }
 
 #[test]
+fn thick_stackup_relief_uses_the_span_between_copper_surfaces() {
+    // The tongue lies 2.57 to 2.95 mm below the top face, outside the
+    // clearance band of a 1.6 mm board but inside a 3.2 mm board.
+    let xml = board_with_bodies(&[(11.0, 3.0, 16.0, 7.0)])
+        .replace(
+            "2.5,2,1\"/>",
+            r#"2.5,2,0.25"/>
+          <NonstandardAttribute name="diode.model.0.offset_mm" type="STRING" value="0,0,-3"/>"#,
+        )
+        .replace(
+            SURFACE_LAYERS,
+            &format!(
+                r#"{SURFACE_LAYERS}
+  <Layer name="CORE" layerFunction="DIELCORE" side="INTERNAL" polarity="POSITIVE"/>
+  <Stackup name="Primary">
+    <StackupGroup name="g">
+      <StackupLayer layerOrGroupRef="TOP" thickness="0.035" sequence="1"/>
+      <StackupLayer layerOrGroupRef="CORE" thickness="3.13" sequence="2"/>
+      <StackupLayer layerOrGroupRef="BOTTOM" thickness="0.035" sequence="3"/>
+    </StackupGroup>
+  </Stackup>"#
+            ),
+        );
+    let cuts = |xml: &str| {
+        let ipc = Ipc2581::parse(xml).unwrap();
+        placement::place(&ipc, &placement::PRESET, None, Resolution::default())
+            .unwrap()
+            .slot
+            .contains_point(Point::new(15.5, 5.0))
+    };
+    assert!(!cuts(&xml.replace("3.13", "1.53")));
+    assert!(cuts(&xml));
+    assert!(cuts(
+        &xml.replace("<Stackup ", "<Stackup overallThickness=\"1.6\" ")
+    ));
+}
+
+#[test]
 fn courtyard_without_a_model_only_reserves_space() {
     let xml = board_fixture_with_courtyard_mm(7.0, -5.0, 27.0, 15.0);
     let ipc = Ipc2581::parse(&xml).unwrap();
