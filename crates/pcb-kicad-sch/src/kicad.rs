@@ -6,7 +6,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use pcb_sexpr::{
     PatchSet, Sexpr, SexprKind, Span,
     formatter::{FormatMode, format_tree},
-    kicad::symbol::private_offset,
+    kicad::{OVERBAR_VERSION, overbar, symbol::private_offset},
     parse,
 };
 
@@ -19,6 +19,9 @@ use crate::model::{
 };
 
 pub const KICAD_SCH_VERSION: i64 = 20260306;
+pub(crate) const KICAD_10_SYMBOL_LIB_VERSION: i32 = 20251024;
+/// The format from which a lone `~` is text; it meant an empty value before.
+const LITERAL_TILDE_VERSION: i32 = 20250318;
 pub(crate) const GENERATOR: &str = "diode";
 pub(crate) const GENERATOR_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -43,7 +46,20 @@ impl SymbolDefinition {
     /// Parse a KiCad library symbol definition from either a raw `(symbol ...)`
     /// S-expression or a wrapper containing one.
     pub fn from_kicad_symbol_sexpr(content: &str) -> Result<Self> {
-        let root = parse(content).map_err(|err| anyhow!("failed to parse KiCad symbol: {err}"))?;
+        Self::from_symbol_library(content, KICAD_10_SYMBOL_LIB_VERSION)
+    }
+
+    /// Like [`Self::from_kicad_symbol_sexpr`], for a definition from a symbol
+    /// library of format `version`, with the meaning KiCad 10 gives that format.
+    pub(crate) fn from_symbol_library(content: &str, version: i32) -> Result<Self> {
+        let mut root =
+            parse(content).map_err(|err| anyhow!("failed to parse KiCad symbol: {err}"))?;
+        if version < LITERAL_TILDE_VERSION {
+            normalize_empty_values(&mut root, "");
+        }
+        if i64::from(version) < OVERBAR_VERSION {
+            normalize_overbars(&mut root);
+        }
         let definition = symbol_definition_from_sexpr(&root)
             .ok_or_else(|| anyhow!("expected KiCad symbol definition"))?;
         validate_symbol_graphics_for_kicad_10(&definition.sexpr).with_context(|| {
@@ -121,7 +137,7 @@ pub fn parse_kicad_sch_page(file_name: Option<&str>, content: &str) -> Result<Sc
         })
         .context("kicad_sch missing version")?;
     match version {
-        20250114 => normalize_kicad_9(&mut root, ""),
+        20250114 => normalize_empty_values(&mut root, ""),
         KICAD_SCH_VERSION => {}
         // KiCad 6 keeps units and references in root `symbol_instances`, which `sch upgrade` drops.
         ..20230121 => bail!(
@@ -203,7 +219,7 @@ fn make_ids_unique(root: &mut Sexpr) -> Vec<(Span, String)> {
 /// KiCad changed exact `~` field values and library pin names/numbers from
 /// empty to literal text in format 20250318. Normalize only those legacy
 /// symbol/property contexts, not schematic text or labels.
-fn normalize_kicad_9(node: &mut Sexpr, parent: &str) {
+fn normalize_empty_values(node: &mut Sexpr, parent: &str) {
     let SexprKind::List(items) = &mut node.kind else {
         return;
     };
@@ -220,8 +236,28 @@ fn normalize_kicad_9(node: &mut Sexpr, parent: &str) {
         value.kind = SexprKind::String(String::new());
     }
     for child in items {
-        normalize_kicad_9(child, &tag);
+        normalize_empty_values(child, &tag);
     }
+}
+
+/// Rewrite the `~...~` overbars of a library symbol from before KiCad 6.
+fn normalize_overbars(node: &mut Sexpr) {
+    let SexprKind::List(items) = &mut node.kind else {
+        return;
+    };
+    let value_index = match list_tag(items) {
+        Some("property") if items.get(1).and_then(Sexpr::as_atom) == Some("Value") => 2,
+        Some("name" | "number" | "text") => 1,
+        _ => 0,
+    };
+    if value_index > 0
+        && let Some(value) = items.get_mut(value_index)
+        && let Some(new) = value.as_atom().map(overbar)
+        && value.as_atom() != Some(&new)
+    {
+        value.kind = SexprKind::String(new);
+    }
+    items.iter_mut().for_each(normalize_overbars);
 }
 
 /// Parse a `kicad_sch` root list whose tag the caller has checked.

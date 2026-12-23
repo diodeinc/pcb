@@ -5,11 +5,13 @@ use pcb_sch::{
     ATTR_SYMBOL_FORMAT_VERSION, AttributeValue, Instance, InstanceKind, InstanceRef, Schematic,
 };
 
-use crate::{Symbol, SymbolDefinition, SymbolSlotKey, canonical_component_path, symbol};
+use crate::{
+    Symbol, SymbolDefinition, SymbolSlotKey, canonical_component_path,
+    kicad::KICAD_10_SYMBOL_LIB_VERSION, symbol,
+};
 
 pub(crate) const SYMBOL_VALUE_ATTR: &str = "__symbol_value";
 pub(crate) const SYMBOL_PATH_ATTR: &str = "symbol_path";
-const KICAD_10_SYMBOL_LIB_VERSION: i32 = 20251024;
 
 pub(crate) fn validate_symbol_library_versions(netlist: &Schematic) -> Result<()> {
     for (instance_ref, instance) in &netlist.instances {
@@ -38,37 +40,41 @@ pub(crate) fn validate_symbol_library_version(
     if !has_symbol_value && !has_symbol_path {
         return Ok(());
     }
-    let version = match attributes.get(ATTR_SYMBOL_FORMAT_VERSION) {
+    if symbol_format_version(owner, attributes)?.is_none() {
+        bail!("{owner} does not declare its KiCad symbol-library format version");
+    }
+    Ok(())
+}
+
+fn symbol_format_version(
+    owner: &str,
+    attributes: &HashMap<String, AttributeValue>,
+) -> Result<Option<i32>> {
+    match attributes.get(ATTR_SYMBOL_FORMAT_VERSION) {
         Some(AttributeValue::Number(version))
             if version.fract() == 0.0
                 && *version >= i32::MIN as f64
                 && *version <= i32::MAX as f64 =>
         {
-            *version as i32
+            Ok(Some(*version as i32))
         }
         Some(_) => bail!("{owner} has an invalid KiCad symbol-library format version"),
-        None => bail!(
-            "{owner} does not declare its KiCad symbol-library format version; pcb apply supports only KiCad 10+ symbols"
-        ),
-    };
-    if version < KICAD_10_SYMBOL_LIB_VERSION {
-        bail!(
-            "{owner} uses KiCad symbol-library format version {version}; pcb apply supports KiCad 10+ symbols (format version {KICAD_10_SYMBOL_LIB_VERSION} or newer)"
-        );
+        None => Ok(None),
     }
-    Ok(())
 }
 
+/// A symbol definition as its library writes it, and the library's format version.
+type RawSymbol<'a> = (&'a str, i32);
 type ComponentRawSlots = Vec<(String, Option<usize>)>;
 
 fn parse_unique_raws<T: Send>(
     netlist: &Schematic,
-    parse: impl Fn(&str) -> Result<T> + Sync,
+    parse: impl Fn(RawSymbol) -> Result<T> + Sync,
 ) -> Result<(ComponentRawSlots, Vec<T>)> {
     use rayon::prelude::*;
 
     let mut items = Vec::new();
-    let mut unique = HashMap::<&str, usize>::new();
+    let mut unique = HashMap::<RawSymbol, usize>::new();
     let mut raws = Vec::new();
     for (instance_ref, instance) in &netlist.instances {
         if instance.kind != InstanceKind::Component {
@@ -95,8 +101,8 @@ fn parse_unique_raws<T: Send>(
     Ok((items, parsed))
 }
 
-fn parse_symbol_and_units(raw: &str) -> Result<(SymbolDefinition, Vec<u32>)> {
-    let def = SymbolDefinition::from_kicad_symbol_sexpr(raw)
+fn parse_symbol_and_units((raw, version): RawSymbol) -> Result<(SymbolDefinition, Vec<u32>)> {
+    let def = SymbolDefinition::from_symbol_library(raw, version)
         .context("failed to parse component symbol definition")?;
     let units = symbol::ParsedSymbolDefinition::parse(&def)?
         .unit_indices()
@@ -200,8 +206,8 @@ pub(crate) fn symbol_definition(
     attributes: &HashMap<String, AttributeValue>,
 ) -> Result<Option<SymbolDefinition>> {
     raw_symbol_definition(netlist, owner, attributes)?
-        .map(|raw| {
-            SymbolDefinition::from_kicad_symbol_sexpr(raw)
+        .map(|(raw, version)| {
+            SymbolDefinition::from_symbol_library(raw, version)
                 .with_context(|| format!("failed to parse {owner} symbol definition"))
         })
         .transpose()
@@ -211,7 +217,7 @@ fn raw_symbol_definition<'a>(
     netlist: &'a Schematic,
     owner: &str,
     attributes: &'a HashMap<String, AttributeValue>,
-) -> Result<Option<&'a str>> {
+) -> Result<Option<RawSymbol<'a>>> {
     let raw = if let Some(raw) = string_attribute(owner, attributes, SYMBOL_VALUE_ATTR)? {
         Some(raw)
     } else if let Some(path) = string_attribute(owner, attributes, SYMBOL_PATH_ATTR)? {
@@ -225,7 +231,8 @@ fn raw_symbol_definition<'a>(
     } else {
         None
     };
-    Ok(raw)
+    let version = symbol_format_version(owner, attributes)?.unwrap_or(KICAD_10_SYMBOL_LIB_VERSION);
+    Ok(raw.map(|raw| (raw, version)))
 }
 
 pub(crate) fn attribute_string<'a>(instance: &'a Instance, key: &str) -> Result<Option<&'a str>> {
