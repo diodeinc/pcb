@@ -1,0 +1,8 @@
+(kicad_symbol_lib (version 20251024) (generator "kicad_symbol_editor") (generator_version "10.0")
+  (symbol "UnconnectedPins"
+    (property "Reference" "U" (at 0 3.81 0) (effects (font (size 1.27 1.27))))
+    (property "Value" "UnconnectedPins" (at 0 -3.81 0) (hide yes) (effects (font (size 1.27 1.27))))
+    (symbol "UnconnectedPins_1_1"
+      (rectangle (start -5.08 2.54) (end 5.08 -2.54) (stroke (width 0.254) (type default)) (fill (type background)))
+      (pin passive line (at -7.62 0 0) (length 2.54) (name "A" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27)))))
+      (pin passive line (at 7.62 0 180) (length 2.54) (name "B" (effects (font (size 1.27 1.27)))) (number "2" (effects (font (size 1.27 1.27))))))))

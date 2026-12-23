@@ -186,15 +186,7 @@ pub(crate) fn symbol_visual_bounds(
     symbol: &Symbol,
     definition: &SymbolDefinition,
 ) -> Result<Option<Bounds>> {
-    let parsed = symbol::ParsedSymbolDefinition::parse(definition)?;
-    let pins = parsed.placed_pins(symbol)?;
-    let mut bounds = symbol_body_bounds(definition, symbol).or_else(|| {
-        Bounds::from_points(
-            pins.iter()
-                .filter(|pin| !pin.hidden)
-                .flat_map(|pin| [pin.point, pin.body_point]),
-        )
-    });
+    let mut bounds = symbol_geometry_bounds(symbol, definition)?;
     for field in symbol
         .fields
         .values()

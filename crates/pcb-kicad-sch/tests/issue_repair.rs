@@ -967,6 +967,15 @@ fn repeated_shared_sheet_unmanaged_symbol_does_not_bail_repair() {
     .expect("repeated-sheet unbound repair must plan, not bail");
 }
 
+/// Pins without a net have no label to reserve room for them, so placement must
+/// keep neighbouring pins apart by the symbol's own extent.
+#[test]
+fn facing_unconnected_pins_are_placed_apart() {
+    let netlist = common::compile_fixture("analysis", "unconnected_pins.zen");
+    plan_reconciliation(None, &netlist, "unconnected_pins.kicad_sch")
+        .expect("neighbouring unconnected pins must not touch");
+}
+
 /// A KiCad wire joining two pins the netlist marks NotConnected is a real
 /// electrical divergence: it is reported, unwired NotConnected pins stay
 /// silent, and the repair cuts one segment per path next to the pin instead
