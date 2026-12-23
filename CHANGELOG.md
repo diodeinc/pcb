@@ -43,6 +43,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 - `pcb apply schematic` no longer fails after a placed symbol's `Path` is changed to another component to reuse its placement.
 - `pcb ipc interposer` puts USB pairs in the USB net class.
 - `pcb ipc interposer --route` keeps traces off GND pad escapes, fiducials, alignment keep-outs and the board edge, sets GND vias on the land rim, and repairs GND islands, retrying up to 3 times.
+- `pcb rectify check` and `pcb rectify fix` on several footprints list each one that could not be evaluated with the reason, in text and `--jsonl` output, instead of only counting them.
 
 ## [0.4.119] - 2026-12-18
 

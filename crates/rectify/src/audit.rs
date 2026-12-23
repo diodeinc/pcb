@@ -4,10 +4,11 @@
 //!   1. `rotation_mismatch`  — predicted rotation fails the selected audit mode
 //!   2. `offset_mismatch`    — rotation passes, L∞ offset fails selected mode
 //!
-//! Default output groups failures by tier with up to `--top N` examples each.
-//! `--jsonl` emits flagged audit rows, candidate correction records, apply
-//! error records, and a trailing machine-readable summary for batch review
-//! tooling.
+//! Default output groups failures by tier with up to `--top N` examples each,
+//! then lists every footprint that could not be evaluated.
+//! `--jsonl` emits flagged and errored audit rows, candidate correction
+//! records, apply error records, and a trailing machine-readable summary for
+//! batch review tooling.
 
 use std::path::{Path, PathBuf};
 
@@ -319,7 +320,7 @@ pub fn run(args: Args) -> Result<()> {
     if args.jsonl {
         for record in &records {
             match record.verdict {
-                "ok" | "skip" | "error" => {}
+                "ok" | "skip" => {}
                 _ => println!("{}", serde_json::to_string(record)?),
             }
         }
@@ -349,6 +350,17 @@ pub fn run(args: Args) -> Result<()> {
             }
             if count > limit {
                 eprintln!("  ... and {} more", count - limit);
+            }
+        }
+
+        if errors > 0 {
+            eprintln!("\nERRORS ({errors}) — footprints that could not be evaluated");
+            for rec in records.iter().filter(|rec| rec.verdict == "error") {
+                println!(
+                    "  error {}  {}",
+                    rec.path,
+                    rec.error.as_deref().unwrap_or("unknown error"),
+                );
             }
         }
 

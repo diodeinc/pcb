@@ -16,7 +16,8 @@ pcb rectify check path/to/components/ --strict
 
 The command searches directories recursively for `.kicad_mod` files. Use
 `--kind smd`, `--kind tht`, or `--kind mixed` to restrict the footprint type.
-`--jsonl` writes machine-readable findings and correction candidates.
+`--jsonl` writes machine-readable findings, evaluation errors, and correction
+candidates.
 
 Apply the proposed transforms only after reviewing the check output:
 
