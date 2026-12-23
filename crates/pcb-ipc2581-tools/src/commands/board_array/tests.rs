@@ -2282,6 +2282,18 @@ fn thick_stackup_relief_uses_the_span_between_copper_surfaces() {
         .as_f64()
         .unwrap();
     assert!((thickness - 3.2).abs() < 1e-6);
+
+    // A second region can omit the total while specifying every layer.
+    let flex = xml.replace("3.13", "0.33").replace(
+        "<Stackup name=\"Primary\">",
+        r#"<Stackup name="rigid" overallThickness="1.6"/><Stackup name="flex">"#,
+    );
+    let interior = flex.replace("<Location x=\"11\"", "<Location x=\"4\"");
+    let report = placement::analyze(&interior, &placement::PRESET, Resolution::default()).unwrap();
+    let thickness = report["placement"]["model"]["thickness_mm"]
+        .as_f64()
+        .unwrap();
+    assert!((thickness - 0.4).abs() < 1e-6);
 }
 
 #[test]

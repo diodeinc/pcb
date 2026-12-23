@@ -374,8 +374,12 @@ pub struct StackupLayerInfo {
 impl<'a> IpcAccessor<'a> {
     /// Extract detailed stackup information
     pub fn stackup_details(&self) -> Option<StackupDetails> {
+        self.stackup_details_at(0)
+    }
+
+    pub(crate) fn stackup_details_at(&self, index: usize) -> Option<StackupDetails> {
         let ecad = self.ecad()?;
-        let stackup = ecad.cad_data.stackups.first()?;
+        let stackup = ecad.cad_data.stackups.get(index)?;
 
         let layer_map: std::collections::HashMap<_, _> = ecad
             .cad_data
@@ -393,7 +397,7 @@ impl<'a> IpcAccessor<'a> {
             .collect();
 
         // The board's inks are its first mask's and its first legend's.
-        let inks = self.stackup_inks();
+        let inks = self.stackup_inks_at(index);
         let ink = |is: fn(LayerFunction) -> bool| {
             let first = inks.iter().find(|(layer, _)| is(layer.layer_function));
             first.map(|(_, ink)| ink.clone())
@@ -505,6 +509,10 @@ impl<'a> IpcAccessor<'a> {
     /// `Color : <name>` property. Each side's mask and legend is its own
     /// layer, so each keeps its own ink.
     pub fn stackup_inks(&self) -> Vec<(&'a Layer, ColorInfo)> {
+        self.stackup_inks_at(0)
+    }
+
+    fn stackup_inks_at(&self, index: usize) -> Vec<(&'a Layer, ColorInfo)> {
         let Some(ecad) = self.ecad() else {
             return Vec::new();
         };
@@ -515,7 +523,7 @@ impl<'a> IpcAccessor<'a> {
         };
         ecad.cad_data
             .stackups
-            .first()
+            .get(index)
             .into_iter()
             .flat_map(|stackup| &stackup.layers)
             .filter_map(|stackup_layer| {

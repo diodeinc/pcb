@@ -125,26 +125,27 @@ pub(super) fn prepare(
     }
     let substrate = board_substrate(imported, resolution)?;
     let (mut evidence, ignored_footprints) = courtyard_evidence(imported, resolution)?;
-    let stackup = if imported.stackups.len() == 1 {
-        crate::accessors::IpcAccessor::new(ipc).stackup_details()
-    } else {
-        None
+    let accessor = crate::accessors::IpcAccessor::new(ipc);
+    let span = |index| {
+        let stackup = accessor.stackup_details_at(index)?;
+        let (bottom, top) = crate::step::board_section(imported, &stackup)?.surface;
+        let mm = top - bottom;
+        (mm.is_finite() && mm > 0.0).then_some(mm)
     };
-    // Clip relative to the same mounting planes as STEP, even when the
-    // nominal thickness used for stiffness includes the solder mask.
-    let span_mm = stackup
-        .as_ref()
-        .and_then(|s| crate::step::board_section(imported, s))
-        .map(|section| section.surface.1 - section.surface.0)
-        .filter(|t| t.is_finite() && *t > 0.0);
     // The solver models one plate. Use the weakest region: bending
     // rigidity scales with thickness cubed, regardless of declaration order.
     let mut thickness_mm: Option<f64> = None;
-    for region in &imported.stackups {
+    let mut span_mm = None;
+    for (index, region) in imported.stackups.iter().enumerate() {
         let nominal = region
             .overall_thickness
             .filter(|t| t.is_finite() && *t > 0.0);
-        if let Some(t) = nominal.or(span_mm) {
+        // Only a single region gives an unambiguous pair of mounting planes.
+        let region_span = span(index);
+        if imported.stackups.len() == 1 {
+            span_mm = region_span;
+        }
+        if let Some(t) = nominal.or(region_span) {
             thickness_mm = Some(thickness_mm.map_or(t, |min| min.min(t)));
         } else if imported.stackups.len() > 1 {
             bail!(
