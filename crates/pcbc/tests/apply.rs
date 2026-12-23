@@ -1,12 +1,15 @@
 #![cfg(not(target_os = "windows"))]
 
-use std::{fs, os::unix::fs::PermissionsExt};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    thread,
+    time::{Duration, Instant},
+};
 
 use pcb_kicad_sch::SchItem;
 use pcb_test_utils::sandbox::Sandbox;
 use pcbc::kicad_schematic::KicadProject;
-
-use crate::remote_sandbox::wait_for;
 
 const BOARD_ZEN: &str = r#"
 Project(name="ApplyTest", path="hardware", layout=False)
@@ -98,7 +101,11 @@ fn apply_schematic_opens_the_created_output_with_kicad() {
 
     let output = sandbox.root_path().join("hardware/ApplyTest.kicad_sch");
     assert!(output.is_file());
-    wait_for("editor launch", || editor.with_extension("opened").exists());
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !editor.with_extension("opened").exists() {
+        assert!(Instant::now() < deadline, "the editor did not start");
+        thread::sleep(Duration::from_millis(10));
+    }
     let reopened = sandbox
         .run("pcbc", ["apply", "schematic", "board.zen"])
         .stdout_capture()
