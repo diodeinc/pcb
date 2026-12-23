@@ -1296,13 +1296,23 @@ fn test_relative_load_between_released_packages() {
     }
 }
 
-/// The board reaches the patched package B only through released A. The local B adds a
+/// The board reaches workspace package B, patched or not, only through released A. The local B adds a
 /// dependency on C, on D through a workspace package, and on A itself. Its
 /// manifest still lists E, which its source dropped, and syncing only the board keeps that.
 #[test]
-fn test_sync_follows_patched_package_behind_released_package() {
+fn test_sync_follows_workspace_package_behind_released_package() {
     const LEAF_ZEN: &str = "P = io(Net)\n";
-    for patch_dir in ["fork/B", "local/B", "../B"] {
+    for (dir, repository, patched) in [
+        ("fork/B", "github.com/example/demo", true),
+        ("local/B", "github.com/example/demo", true),
+        ("../B", "github.com/example/demo", true),
+        ("B", "github.com/acme/reg", false),
+    ] {
+        let patch = if patched {
+            format!("\n[patch]\n\"github.com/acme/reg/B\" = {{ path = \"{dir}\" }}\n")
+        } else {
+            String::new()
+        };
         let mut sandbox = Sandbox::new();
         let mut released = sandbox.git_fixture("https://github.com/acme/reg.git");
         for leaf in ["C", "D", "E"] {
@@ -1338,30 +1348,32 @@ fn test_sync_follows_patched_package_behind_released_package() {
             .cwd("ws")
             .write(
                 "pcb.toml",
-                format!(
-                    "{PCB_TOML}repository = \"github.com/example/demo\"\n\n[patch]\n\"github.com/acme/reg/B\" = {{ path = \"{patch_dir}\" }}\n"
-                ),
+                format!("{PCB_TOML}repository = \"{repository}\"\n{patch}"),
             )
             .write(
-                format!("{patch_dir}/pcb.toml"),
-                r#"[dependencies]
+                format!("{dir}/pcb.toml"),
+                format!(
+                    r#"[dependencies]
 "github.com/acme/reg/A" = "1.0.0"
 "github.com/acme/reg/C" = "1.0.0"
 "github.com/acme/reg/E" = "1.0.0"
-"github.com/example/demo/modules/M" = "0.1.0"
-"#,
+"{repository}/modules/M" = "0.1.0"
+"#
+                ),
             )
             .write(
-                format!("{patch_dir}/B.zen"),
-                r#"
+                format!("{dir}/B.zen"),
+                format!(
+                    r#"
 C = Module("github.com/acme/reg/C/C.zen")
-M = Module("github.com/example/demo/modules/M/M.zen")
+M = Module("{repository}/modules/M/M.zen")
 Leaf = Module("github.com/acme/reg/A/Leaf.zen")
 P = io(Net)
 C(name = "C", P = P)
 M(name = "M", P = P)
 Leaf(name = "L", P = P)
-"#,
+"#
+                ),
             )
             .write(
                 "modules/M/pcb.toml",
@@ -1381,7 +1393,7 @@ Leaf(name = "L", P = P)
         let build = run_pcbc_unchecked(&mut sandbox, ["build", "--offline", "board.zen"]);
         assert!(
             build.status.success(),
-            "build after syncing only the board, with B patched to {patch_dir}:\n{}",
+            "build after syncing only the board, with B in {dir}:\n{}",
             command_output(&build)
         );
 
@@ -1397,7 +1409,7 @@ Leaf(name = "L", P = P)
 "github.com/acme/reg/D@1" = "1.0.0"
 "github.com/acme/reg/E@1" = "1.0.0"
 "#,
-            "board manifest with B patched to {patch_dir}"
+            "board manifest with B in {dir}"
         );
         for args in [
             vec!["sync", "--check"],
@@ -1406,7 +1418,7 @@ Leaf(name = "L", P = P)
             let output = run_pcbc_unchecked(&mut sandbox, args.clone());
             assert!(
                 output.status.success(),
-                "{args:?} with B patched to {patch_dir}:\n{}",
+                "{args:?} with B in {dir}:\n{}",
                 command_output(&output)
             );
         }

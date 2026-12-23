@@ -247,10 +247,10 @@ impl PackageResolver {
 
     /// The remote packages that `dep_id` needs at `version`.
     ///
-    /// A path-patched package builds from its local copy, so what that source imports is added,
-    /// directly or through workspace packages. The released requirements stay, because the local
+    /// A workspace package builds from its local source, so what that source imports is added,
+    /// directly or through other workspace packages. The released requirements stay, because the local
     /// manifest can still list one of them after its source drops it. This scans instead of
-    /// calling `resolve_package`, because the local copy may import a package that led here.
+    /// calling `resolve_package`, because the local source may import a package that led here.
     fn remote_requirements(
         &mut self,
         dep_id: &ResolvedDepId,
@@ -262,18 +262,11 @@ impl PackageResolver {
             .with_context(|| format!("Failed to load {}@{version}", dep_id.path))?;
         let mut direct: Vec<_> = loaded.direct.into_iter().collect();
 
-        let path_patched = self.workspace.package(&dep_id.path).is_some()
-            && self
-                .workspace
-                .config
-                .as_ref()
-                .and_then(|config| config.patch.get(&dep_id.path))
-                .is_some_and(|patch| patch.path.is_some());
-        let mut local = if path_patched {
-            vec![dep_id.path.clone()]
-        } else {
-            Vec::new()
-        };
+        let mut local: Vec<_> = self
+            .workspace_package_dep(&dep_id.path)
+            .map(str::to_owned)
+            .into_iter()
+            .collect();
         let mut seen = BTreeSet::new();
         while let Some(url) = local.pop() {
             if seen.insert(url.clone()) {
