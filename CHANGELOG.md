@@ -29,21 +29,24 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ### Changed
 
+- `pcb apply schematic` accepts symbol libraries from KiCad 9 and older, as `pcb build` does, and writes their symbols the way KiCad 10 upgrades them.
 - `pcb gltf export` splits flat board layers into evenly shaped triangles instead of long slivers, so GPUs draw boards faster. Shapes are unchanged and files grow by about 1%.
 - `pcb ipc interposer` names an ENIG finish on two-layer boards too and gives each pogo its exact part number.
 - `pcb ipc interposer` fails when a panel has ICT test points on both faces.
 
 ### Fixed
 
-- `pcb sim` simulates a 0 ohm stdlib resistor as 1 milliohm, so it no longer hangs a transient or aborts it with "Timestep too small".
+- `pcb build` no longer warns that schematic analysis failed when `pcb apply schematic` has not generated the KiCad project yet. It is advice in `--diagnostics` and still blocks `pcb publish`.
 - `pcb apply schematic` marks a generated sheet pin no-connect while its net stays inside the sheet, instead of adding a label that fails KiCad ERC.
 - `pcb apply schematic` leaves room for a new symbol's pins, so creating a schematic no longer fails when neighbouring unconnected pins would touch.
 - `pcb apply schematic` no longer reports `schematic updated` for unchanged symbols from most KiCad 6 to 8 libraries after KiCad saves the schematic. Symbols with some arcs still differ.
 - `pcb apply schematic` keeps a symbol's undeclared De Morgan drawing when KiCad 10 saves the schematic.
+- `pcb sim` simulates a 0 ohm stdlib resistor as 1 milliohm, so it no longer hangs a transient or aborts it with "Timestep too small".
 - `pcb apply schematic` run twice no longer renames an embedded symbol alias the second time.
 - `pcb apply schematic` no longer fails after a placed symbol's `Path` is changed to another component to reuse its placement.
 - `pcb ipc interposer` puts USB pairs in the USB net class.
 - `pcb ipc interposer --route` keeps traces off GND pad escapes, fiducials, alignment keep-outs and the board edge, sets GND vias on the land rim, and repairs GND islands, retrying up to 3 times.
+- `pcb rectify check` and `pcb rectify fix` on several footprints list each one that could not be evaluated with the reason, in text and `--jsonl` output, instead of only counting them.
 
 ## [0.4.119] - 2026-12-18
 

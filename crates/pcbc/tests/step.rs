@@ -87,6 +87,58 @@ fn rectify_does_not_patch_from_an_incomplete_mesh() {
     assert!(stderr.contains("incomplete STEP mesh"), "{stderr}");
 }
 
+#[test]
+fn rectify_batch_names_every_footprint_it_cannot_evaluate() {
+    let dir = tempfile::tempdir().unwrap();
+    let malformed = dir.path().join("malformed.kicad_mod");
+    std::fs::write(&malformed, "not a footprint").unwrap();
+    let bad_step = dir.path().join("bad_step.kicad_mod");
+    std::fs::write(dir.path().join("bad.step"), "ISO-10303-21;\nHEADER").unwrap();
+    std::fs::write(
+        &bad_step,
+        r#"(footprint "Test" (layer "F.Cu") (attr smd)
+  (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu"))
+  (model "bad.step" (offset (xyz 0 0 0)) (scale (xyz 1 1 1)) (rotate (xyz 0 0 0)))
+)"#,
+    )
+    .unwrap();
+    let check = |args: &[&str]| {
+        let result = Command::new(env!("CARGO_BIN_EXE_pcbc"))
+            .args(["rectify", "check"])
+            .args(args)
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        String::from_utf8(result.stdout).unwrap()
+    };
+
+    let records: Vec<Value> = check(&["--jsonl"])
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .filter(|record: &Value| record["verdict"] == "error")
+        .collect();
+    assert_eq!(records.len(), 2, "{records:?}");
+    assert!(
+        records[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("STEP parse error"),
+        "{records:?}"
+    );
+
+    // `--top` limits examples of flagged footprints, never errors.
+    let text = check(&["--top", "1"]);
+    for (record, path) in records.iter().zip([&bad_step, &malformed]) {
+        assert_eq!(record["path"], path.to_str().unwrap());
+        let reason = record["error"].as_str().unwrap();
+        assert!(
+            text.contains(&format!("{}  {reason}", path.display())),
+            "{text}"
+        );
+    }
+}
+
 /// A board with an outline, silkscreen text, one footprint whose model is
 /// embedded (itself an export of a 2x2 mm board) and one DNP footprint
 /// whose model is not on disk.

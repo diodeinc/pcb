@@ -55,7 +55,7 @@ struct CheckArgs {
     /// Override rayon's global thread count.
     #[arg(long)]
     jobs: Option<usize>,
-    /// Emit one JSON record per flagged footprint.
+    /// Emit one JSON record per flagged or errored footprint.
     #[arg(long)]
     jsonl: bool,
     /// Limit examples per failure tier (0 = show all).
@@ -87,7 +87,7 @@ struct FixArgs {
     /// Override rayon's global thread count.
     #[arg(long)]
     jobs: Option<usize>,
-    /// Emit one JSON record per flagged footprint and applied correction.
+    /// Emit one JSON record per flagged or errored footprint and applied correction.
     #[arg(long)]
     jsonl: bool,
     /// Limit examples per failure tier (0 = show all).
@@ -153,7 +153,7 @@ enum Command {
         /// Override rayon's global thread count.
         #[arg(long)]
         jobs: Option<usize>,
-        /// Emit one JSON record per flagged footprint.
+        /// Emit one JSON record per flagged or errored footprint.
         #[arg(long)]
         jsonl: bool,
         /// Limit examples per failure tier (0 = show all).
