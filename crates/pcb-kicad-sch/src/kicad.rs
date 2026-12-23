@@ -1718,12 +1718,6 @@ fn label_to_sexpr(label: &Label) -> Sexpr {
 }
 
 fn field_to_sexpr(field: &SymbolField) -> Sexpr {
-    property_to_sexpr(field, false)
-}
-
-/// KiCad writes `hide` before `show_name` on a schematic property and after
-/// `do_not_autoplace` on a library property.
-fn property_to_sexpr(field: &SymbolField, library: bool) -> Sexpr {
     let mut items = vec![Sexpr::symbol("property")];
     if field.private {
         items.push(Sexpr::symbol("private"));
@@ -1738,19 +1732,13 @@ fn property_to_sexpr(field: &SymbolField, library: bool) -> Sexpr {
             angle_to_sexpr(field.rotation_deg.rem_euclid(360.0)),
         ]),
     ]);
-    let hide = (field.hidden || is_internal_kicad_metadata_property(&field.name))
-        .then(|| bool_property_to_sexpr("hide", true));
-    let flags = [
+    if field.hidden || is_internal_kicad_metadata_property(&field.name) {
+        items.push(bool_property_to_sexpr("hide", true));
+    }
+    items.extend([
         bool_property_to_sexpr("show_name", field.show_name),
         bool_property_to_sexpr("do_not_autoplace", field.do_not_autoplace),
-    ];
-    if library {
-        items.extend(flags);
-        items.extend(hide);
-    } else {
-        items.extend(hide);
-        items.extend(flags);
-    }
+    ]);
     items.push(text_effects_to_sexpr(&field.effects, field.justify));
     items.extend(field.unsupported.iter().cloned());
     Sexpr::list(items)
@@ -1821,50 +1809,140 @@ fn iu_to_sexpr(iu: i64) -> Sexpr {
     }
 }
 
-/// Normalize legacy syntax inside a library draw item in one pass: round float
-/// coordinates/sizes to IU, expand bare `hide`/`bold`/`italic` flags, drop
-/// `(color 0 0 0 0)`, add default pin-label `effects`, and sort pin `alternate`s.
-fn normalize_draw_item(sexpr: &mut Sexpr) {
+/// Children of library draw items and properties, and of the lists inside them,
+/// in the order KiCad writes them. KiCad keeps the last of a repeated child,
+/// except for pin alternates.
+const LIBRARY_ITEM_TAGS: [&str; 31] = [
+    "exclude_from_sim",
+    "start",
+    "mid",
+    "end",
+    "center",
+    "radius",
+    "pts",
+    "at",
+    "show_name",
+    "do_not_autoplace",
+    "face",
+    "size",
+    "margins",
+    "line_spacing",
+    "length",
+    "thickness",
+    "bold",
+    "italic",
+    "font",
+    "justify",
+    "hide",
+    "href",
+    "width",
+    "type",
+    "color",
+    "stroke",
+    "fill",
+    "name",
+    "number",
+    "effects",
+    "alternate",
+];
+
+/// Write a library draw item or property, or a list inside one, the way KiCad
+/// does: lengths rounded to IU, flags and defaults spelled out, in KiCad's order.
+fn normalize_library_item(sexpr: &mut Sexpr) {
     let SexprKind::List(items) = &mut sexpr.kind else {
         return;
     };
-    let is_pin = list_tag(items) == Some("pin");
-    let mut i = 1;
-    while i < items.len() {
-        match &mut items[i].kind {
-            SexprKind::F64(value) => {
-                let rounded = iu_to_sexpr(mm_to_iu(*value));
-                if items[i].kind != rounded.kind {
-                    items[i] = rounded;
-                }
-            }
-            SexprKind::Symbol(sym) if matches!(sym.as_str(), "hide" | "bold" | "italic") => {
-                items[i] = bool_property_to_sexpr(sym, true);
-            }
-            SexprKind::List(list) => match list_tag(list) {
-                Some("color")
-                    if list.len() == 5 && list[1..].iter().all(|v| atom_f64(v) == Some(0.0)) =>
-                {
-                    items.remove(i);
-                    continue;
-                }
-                Some("name" | "number") if is_pin && list.len() == 2 => {
-                    list.push(text_effects_to_sexpr(&TextEffects::default(), None));
-                }
-                Some("alternate") if is_pin => {}
-                _ => normalize_draw_item(&mut items[i]),
-            },
-            _ => {}
-        }
-        i += 1;
+    let tag = list_tag(items).unwrap_or_default().to_owned();
+    if tag == "alternate" {
+        return;
     }
-    if is_pin {
-        let start = items
-            .iter()
-            .rposition(|c| c.as_list().and_then(list_tag) != Some("alternate"))
-            .map_or(0, |i| i + 1);
-        if items.len() - start > 1 {
-            items[start..].sort_by(|a, b| child_atom(a).cmp(&child_atom(b)));
+    for item in &mut items[1..] {
+        match &item.kind {
+            SexprKind::F64(value) => *item = iu_to_sexpr(mm_to_iu(*value)),
+            SexprKind::Symbol(sym) if matches!(sym.as_str(), "hide" | "bold" | "italic") => {
+                *item = bool_property_to_sexpr(sym, true);
+            }
+            _ => normalize_library_item(item),
+        }
+    }
+    let list = |tag, children: Vec<Sexpr>| {
+        Sexpr::list(
+            std::iter::once(Sexpr::symbol(tag))
+                .chain(children)
+                .collect(),
+        )
+    };
+    let stroke = || {
+        vec![
+            list("width", vec![Sexpr::int(0)]),
+            list("type", vec![Sexpr::symbol("default")]),
+        ]
+    };
+    let defaults = match tag.as_str() {
+        "arc" | "bezier" | "circle" | "polyline" | "rectangle" | "text_box" => vec![
+            list("stroke", stroke()),
+            list("fill", vec![list("type", vec![Sexpr::symbol("none")])]),
+        ],
+        "stroke" => stroke(),
+        "name" | "number" => vec![text_effects_to_sexpr(&TextEffects::default(), None)],
+        _ => Vec::new(),
+    };
+    // Defaults come first, so that a child the library writes replaces them.
+    items.splice(1..1, defaults);
+    if tag == "arc" {
+        make_arc_clockwise(items);
+    }
+
+    items.retain(|item| {
+        !item.as_list().is_some_and(|list| {
+            list_tag(list) == Some("color")
+                && list.len() == 5
+                && list[1..].iter().all(|value| atom_f64(value) == Some(0.0))
+        })
+    });
+
+    const ALTERNATE: usize = LIBRARY_ITEM_TAGS.len();
+    // Atoms, then known children in order, then the rest.
+    let rank = |item: &Sexpr| {
+        item.as_list().map_or(0, |list| {
+            let known = |tag| LIBRARY_ITEM_TAGS.iter().position(|known| *known == tag);
+            1 + list_tag(list).and_then(known).unwrap_or(ALTERNATE)
+        })
+    };
+    let mut children: Vec<Sexpr> = Vec::with_capacity(items.len());
+    for item in items.drain(..) {
+        let place = rank(&item);
+        if (1..ALTERNATE).contains(&place) {
+            children.retain(|other| rank(other) != place);
+        }
+        children.push(item);
+    }
+    children.sort_by(|a, b| {
+        rank(a).cmp(&rank(b)).then_with(|| match rank(a) {
+            ALTERNATE => child_atom(a).cmp(&child_atom(b)),
+            _ => std::cmp::Ordering::Equal,
+        })
+    });
+    *items = children;
+}
+
+/// KiCad writes every library arc clockwise.
+fn make_arc_clockwise(arc: &mut [Sexpr]) {
+    let point = |tag| {
+        let at = find_child(arc, tag)?;
+        Some([atom_f64(at.get(1)?)?, atom_f64(at.get(2)?)?])
+    };
+    let (Some(start), Some(mid), Some(end)) = (point("start"), point("mid"), point("end")) else {
+        return;
+    };
+    let turn = (mid[0] - start[0]) * (end[1] - mid[1]) - (mid[1] - start[1]) * (end[0] - mid[0]);
+    if turn > 0.0 {
+        for child in arc.iter_mut().filter_map(Sexpr::as_list_mut) {
+            match list_tag(child) {
+                Some("start") => child[0] = Sexpr::symbol("end"),
+                Some("end") => child[0] = Sexpr::symbol("start"),
+                _ => {}
+            }
         }
     }
 }
@@ -1899,7 +1977,13 @@ fn normalize_library_property(sexpr: Sexpr) -> Option<Sexpr> {
         "ki_locked" => field = SymbolField::new(field.name, "", Point::default()),
         _ => {}
     }
-    Some(property_to_sexpr(&field, true))
+    Some(library_field_to_sexpr(&field))
+}
+
+fn library_field_to_sexpr(field: &SymbolField) -> Sexpr {
+    let mut property = field_to_sexpr(field);
+    normalize_library_item(&mut property);
+    property
 }
 
 /// KiCad 10 omits `(pin_names ...)` / `(pin_numbers ...)` when they carry only
@@ -1969,11 +2053,11 @@ fn canonicalize_symbol_children(items: &mut Vec<Sexpr>, top_level: bool) {
             }
             Some("embedded_fonts") => embedded_fonts.push(child),
             Some("pin") => {
-                normalize_draw_item(&mut child);
+                normalize_library_item(&mut child);
                 pins.push(child);
             }
             Some("arc" | "bezier" | "circle" | "polyline" | "rectangle" | "text" | "text_box") => {
-                normalize_draw_item(&mut child);
+                normalize_library_item(&mut child);
                 graphics.push(child);
             }
             // KiCad ignores an empty parent.
@@ -2032,9 +2116,8 @@ fn canonicalize_symbol_children(items: &mut Vec<Sexpr>, top_level: bool) {
                 } else {
                     ""
                 };
-                properties.push(property_to_sexpr(
+                properties.push(library_field_to_sexpr(
                     &SymbolField::new(name, value, Point::default()).with_hidden(i >= 2),
-                    true,
                 ));
             }
         }
@@ -3193,6 +3276,23 @@ mod tests {
             (
                 r#"(pin passive line (at 1.00004 0.00 0) (length 2.54) hide (name "~") (number "1") (alternate "Z" input line) (alternate "A" output line))"#,
                 r#"(symbol "J_1_1" (pin passive line (at 1 0 0) (length 2.54) (hide yes) (name "~" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27)))) (alternate "A" output line) (alternate "Z" input line)))"#,
+            ),
+            // A second save must find KiCad's form of these, not write the library's back.
+            (
+                r#"(pin passive line (hide yes) (at 0 0 0) (name "A") (length 2.54) (number "1"))"#,
+                r#"(symbol "J_1_1" (pin passive line (at 0 0 0) (length 2.54) (hide yes) (name "A" (effects (font (size 1.27 1.27)))) (number "1" (effects (font (size 1.27 1.27))))))"#,
+            ),
+            (
+                r#"(arc (start 2.54 2.54) (end 2.54 0) (mid 3.81 1.27) (stroke (width 0.1))) (arc (start 2.54 0) (mid 3.81 1.27) (end 2.54 2.54))"#,
+                r#"(symbol "J_1_1" (arc (start 2.54 2.54) (mid 3.81 1.27) (end 2.54 0) (stroke (width 0) (type default)) (fill (type none))) (arc (start 2.54 2.54) (mid 3.81 1.27) (end 2.54 0) (stroke (width 0.1) (type default)) (fill (type none))))"#,
+            ),
+            (
+                r#"(text "T" (at 0 0 0) (effects (font (size 1.27 1.27))) (effects (font (size 1.778 1.778) (bold yes))))"#,
+                r#"(symbol "J_1_1" (text "T" (at 0 0 0) (effects (font (size 1.778 1.778) (bold yes)))))"#,
+            ),
+            (
+                r#"(property "Reference" "J" (at -2.54383 5.080000000000001 0))"#,
+                r#"(property "Reference" "J" (at -2.5438 5.08 0))"#,
             ),
             (
                 r#"(property "Manufacturer" "Example") (property "Reference" "J") (property "Value" "1k")"#,
