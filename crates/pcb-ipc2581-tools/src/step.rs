@@ -196,6 +196,8 @@ pub(crate) struct BoardSection {
     core: f64,
     /// Bottom and top mounting planes in the STEP scene, in mm.
     pub(crate) surface: (f64, f64),
+    /// Copper-to-copper span without any assumed foil thicknesses.
+    pub(crate) measured_span_mm: Option<f64>,
 }
 
 pub(crate) fn board_section(design: &Design, stackup: &StackupDetails) -> Option<BoardSection> {
@@ -217,6 +219,7 @@ pub(crate) fn board_section(design: &Design, stackup: &StackupDetails) -> Option
     // its thickness and puts a dielectric between every two foils; else the
     // stated thickness less the foils, whatever it was measured over.
     let conductor = |layer: &StackupLayerInfo| layer.layer_type == StackupLayerType::Conductor;
+    let mut measured_span_mm = None;
     let inner = match (
         stackup.layers.iter().position(conductor),
         stackup.layers.iter().rposition(conductor),
@@ -228,6 +231,12 @@ pub(crate) fn board_section(design: &Design, stackup: &StackupDetails) -> Option
                     layer.layer_type.is_dielectric() && layer.thickness_mm.is_some_and(|t| t > 0.0)
                 })
             });
+            if separated {
+                measured_span_mm = stackup.layers[first..=last]
+                    .iter()
+                    .map(|layer| layer.thickness_mm.filter(|mm| mm.is_finite() && *mm > 0.0))
+                    .sum();
+            }
             (between.iter().map(|layer| layer.thickness_mm))
                 .sum::<Option<f64>>()
                 .filter(|_| separated)
@@ -242,6 +251,7 @@ pub(crate) fn board_section(design: &Design, stackup: &StackupDetails) -> Option
         copper,
         core,
         surface: (-foil[1], core + foil[0]),
+        measured_span_mm,
     })
 }
 
@@ -264,6 +274,7 @@ fn layers(
         copper,
         core,
         surface,
+        ..
     } = board_section(design, &stackup).context("IPC-2581 stackup has no thickness")?;
     let sides = [Side::Top, Side::Bottom];
 

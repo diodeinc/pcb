@@ -126,12 +126,6 @@ pub(super) fn prepare(
     let substrate = board_substrate(imported, resolution)?;
     let (mut evidence, ignored_footprints) = courtyard_evidence(imported, resolution)?;
     let accessor = crate::accessors::IpcAccessor::new(ipc);
-    let span = |index| {
-        let stackup = accessor.stackup_details_at(index)?;
-        let (bottom, top) = crate::step::board_section(imported, &stackup)?.surface;
-        let mm = top - bottom;
-        (mm.is_finite() && mm > 0.0).then_some(mm)
-    };
     // The solver models one plate. Use the weakest region: bending
     // rigidity scales with thickness cubed, regardless of declaration order.
     let mut thickness_mm: Option<f64> = None;
@@ -141,15 +135,21 @@ pub(super) fn prepare(
             .overall_thickness
             .filter(|t| t.is_finite() && *t > 0.0);
         // Only a single region gives an unambiguous pair of mounting planes.
-        let region_span = span(index);
+        let section = accessor
+            .stackup_details_at(index)
+            .and_then(|s| crate::step::board_section(imported, &s));
         if imported.stackups.len() == 1 {
-            span_mm = region_span;
+            span_mm = section
+                .as_ref()
+                .map(|s| s.surface.1 - s.surface.0)
+                .filter(|mm| mm.is_finite() && *mm > 0.0);
         }
-        if let Some(t) = nominal.or(region_span) {
+        if let Some(t) = nominal.or_else(|| section.as_ref()?.measured_span_mm) {
             thickness_mm = Some(thickness_mm.map_or(t, |min| min.min(t)));
-        } else if imported.stackups.len() > 1 {
+        } else if imported.stackups.len() > 1 || section.is_some() {
             bail!(
-                "unsupported input: multiple stackups require a thickness for each region to assess tab stiffness"
+                "unsupported input: tab stiffness requires an overall thickness or complete layer thicknesses for stackup {}",
+                imported.resolve(region.name)
             );
         }
     }

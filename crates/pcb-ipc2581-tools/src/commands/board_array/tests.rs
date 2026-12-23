@@ -2294,6 +2294,11 @@ fn thick_stackup_relief_uses_the_span_between_copper_surfaces() {
         .as_f64()
         .unwrap();
     assert!((thickness - 0.4).abs() < 1e-6);
+    // STEP can draw an unspecified foil, but it cannot certify its stiffness.
+    let incomplete = interior.replacen(" thickness=\"0.035\"", "", 1);
+    let err =
+        placement::analyze(&incomplete, &placement::PRESET, Resolution::default()).unwrap_err();
+    assert!(err.to_string().contains("tab stiffness"), "{err}");
 }
 
 #[test]
