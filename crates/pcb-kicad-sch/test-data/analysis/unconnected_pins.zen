@@ -1,0 +1,12 @@
+"""Facing unconnected pins regression design."""
+
+Project(name="UnconnectedPins", path="kicad", layout=False)
+
+for i in range(4):
+    Component(
+        name="U{}".format(i),
+        footprint="Package_DIP.pretty/DIP-8_W7.62mm.kicad_mod",
+        symbol=Symbol(library="unconnected_pins.kicad_sym"),
+        pins={"A": NotConnected(), "B": NotConnected()},
+        skip_bom=True,
+    )
