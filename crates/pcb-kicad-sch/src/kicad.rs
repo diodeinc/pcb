@@ -1886,12 +1886,6 @@ fn normalize_library_item(sexpr: &mut Sexpr) {
             items.push(child);
         }
     }
-    // Some libraries write a flag both ways, as in `hide (hide yes)`.
-    for flag in ["hide", "bold", "italic"] {
-        if has_tag(items, flag) {
-            items.retain(|item| item.as_sym() != Some(flag));
-        }
-    }
     for item in &mut items[1..] {
         match &item.kind {
             SexprKind::F64(value) => *item = iu_to_sexpr(mm_to_iu(*value)),
@@ -1926,6 +1920,14 @@ fn normalize_library_item(sexpr: &mut Sexpr) {
             known.unwrap_or(LIBRARY_ITEM_TAGS.len()),
             alternate.map(str::to_owned),
         )
+    });
+    // Some libraries write a flag both ways, as in `hide (hide yes)`.
+    items.dedup_by(|a, b| {
+        a == b
+            && matches!(
+                a.as_list().and_then(list_tag),
+                Some("hide" | "bold" | "italic")
+            )
     });
 }
 
@@ -3309,6 +3311,11 @@ mod tests {
             ("(in_pos_files no)", ""),
             ("(duplicate_pin_numbers_are_jumpers yes)", ""),
             ("(embedded_fonts yes)", ""),
+            // The last flag wins.
+            (
+                "(pin power_in line (at 0 0 0) (hide no) hide)",
+                "(pin power_in line (at 0 0 0) (hide no))",
+            ),
             // KiCad joins both point lists.
             (
                 "(polyline (pts (xy 0 0) (xy 1 0)) (pts (xy 1 1) (xy 0 1)))",
