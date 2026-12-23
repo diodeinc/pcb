@@ -1037,66 +1037,63 @@ path = "board.zen"
     assert_eq!(read_root_manifest(&sandbox), manifest);
 }
 
-/// A path patch inside the workspace is both a workspace member and the patched
-/// package, so its directory has two package URLs. Which one sorts first
-/// depends on the workspace repository.
-#[test]
-fn test_sync_keeps_dependencies_of_path_patched_package() {
-    for repository in ["", "repository = \"github.com/aaa/board\"\n"] {
-        let mut sandbox = Sandbox::new();
-        seed_simple_resistor_repo(&mut sandbox, "Add leaf", Some("SimpleResistor/v1.0.0"));
-        sandbox
-            .write(
-                "pcb.toml",
-                format!(
-                    r#"[workspace]
+/// Workspace whose member `local/DEP` stands in for `github.com/other/dep`. The board loads it
+/// as `dep`, and it needs the released SimpleResistor.
+fn write_path_patched_workspace(sandbox: &mut Sandbox, repository: &str, dep: &str) {
+    seed_simple_resistor_repo(sandbox, "Add leaf", Some("SimpleResistor/v1.0.0"));
+    sandbox
+        .write(
+            "pcb.toml",
+            format!(
+                r#"[workspace]
 pcb-version = "0.4"
 {repository}
 [board]
 name = "Main"
 path = "board.zen"
 
-[dependencies]
-"github.com/other/dep" = "1.0.0"
-
 [patch]
 "github.com/other/dep" = {{ path = "local/DEP" }}
 "#
-                ),
-            )
-            .write(
-                "board.zen",
-                r#"
-Dep = Module("github.com/other/dep/DEP.zen")
-Dep(name = "D", P1 = Net("VCC"), P2 = Net("GND"))
-"#,
-            )
-            .write(
-                "local/DEP/pcb.toml",
-                r#"[dependencies]
+            ),
+        )
+        .write(
+            "board.zen",
+            format!(
+                "Dep = Module(\"{dep}\")\nDep(name = \"D\", P1 = Net(\"VCC\"), P2 = Net(\"GND\"))\n"
+            ),
+        )
+        .write(
+            "local/DEP/pcb.toml",
+            r#"[dependencies]
 "github.com/mycompany/components/SimpleResistor" = "1.0.0"
 "github.com/mycompany/components/Unused" = "1.0.0"
 "#,
-            )
-            .write(
-                "local/DEP/DEP.zen",
-                r#"
-Inner = Module("./Inner.zen")
-P1 = io(Net)
-P2 = io(Net)
-Inner(name = "I", P1 = P1, P2 = P2)
-"#,
-            )
-            .write(
-                "local/DEP/Inner.zen",
-                r#"
+        )
+        .write(
+            "local/DEP/DEP.zen",
+            r#"
 SimpleResistor = Module("github.com/mycompany/components/SimpleResistor/SimpleResistor.zen")
 P1 = io(Net)
 P2 = io(Net)
 SimpleResistor(name = "R1", value = "1kOhm", P1 = P1, P2 = P2)
 "#,
-            )
-            .sync();
+        );
+}
+
+/// Repositories whose URLs sort on either side of the patched one, and none.
+const PATCHING_REPOSITORIES: [&str; 3] = [
+    "",
+    "repository = \"github.com/aaa/board\"\n",
+    "repository = \"github.com/zzz/board\"\n",
+];
+
+#[test]
+fn test_sync_keeps_dependencies_of_path_patched_package() {
+    for repository in PATCHING_REPOSITORIES {
+        let mut sandbox = Sandbox::new();
+        write_path_patched_workspace(&mut sandbox, repository, "github.com/other/dep/DEP.zen");
+        sandbox.sync();
 
         assert_eq!(
             read_sandbox_file(&sandbox, "local/DEP/pcb.toml"),
@@ -1109,7 +1106,6 @@ SimpleResistor(name = "R1", value = "1kOhm", P1 = P1, P2 = P2)
                 .contains("\"github.com/mycompany/components/SimpleResistor@1\" = \"1.0.0\""),
             "expected the board to record the patched package's dependency:\n{root_manifest}"
         );
-
         let check = run_sync_check(&mut sandbox);
         assert!(
             check.status.success(),
@@ -1120,6 +1116,68 @@ SimpleResistor(name = "R1", value = "1kOhm", P1 = P1, P2 = P2)
         assert!(
             build.status.success(),
             "expected the board to build:\n{}",
+            command_output(&build)
+        );
+    }
+}
+
+#[test]
+fn test_relative_load_of_path_patched_package() {
+    for repository in PATCHING_REPOSITORIES {
+        let mut sandbox = Sandbox::new();
+        write_path_patched_workspace(&mut sandbox, repository, "./local/DEP/DEP.zen");
+
+        let build = run_pcbc_unchecked(&mut sandbox, ["build", "board.zen"]);
+        assert!(
+            !build.status.success()
+                && command_output(&build)
+                    .contains("No declared dependency matches 'github.com/other/dep'"),
+            "expected an undeclared relative load to fail with {repository:?}:\n{}",
+            command_output(&build)
+        );
+
+        let build = run_pcbc_unchecked(sandbox.sync(), ["build", "board.zen"]);
+        assert!(
+            build.status.success(),
+            "expected the board to build with {repository:?}:\n{}",
+            command_output(&build)
+        );
+    }
+}
+
+/// Released packages are stored without their neighbours, so `../` out of one names no file.
+#[test]
+fn test_relative_load_between_released_packages() {
+    for vendor in ["", "vendor = [\"github.com/other/**\"]\n"] {
+        let mut sandbox = Sandbox::new();
+        let mut released = sandbox.git_fixture("https://github.com/other/reg.git");
+        released
+            .write(
+                "A/pcb.toml",
+                "[dependencies]\n\"github.com/other/reg/B\" = \"1.0.0\"\n",
+            )
+            .write(
+                "A/A.zen",
+                "load(\"../B/B.zen\", \"Marker\")\nMarker2 = Marker\n",
+            )
+            .write("B/pcb.toml", "")
+            .write("B/B.zen", "Marker = \"ok\"\n")
+            .commit("release")
+            .tag("A/v1.0.0", false)
+            .tag("B/v1.0.0", false)
+            .push_mirror();
+        sandbox
+            .write(
+                "pcb.toml",
+                format!(
+                    "{PCB_TOML}{vendor}\n[board]\nname = \"Main\"\npath = \"board.zen\"\n\n[dependencies]\n\"github.com/other/reg/A\" = \"1.0.0\"\n"
+                ),
+            )
+            .write("board.zen", "load(\"github.com/other/reg/A/A.zen\", \"Marker2\")\ncheck(Marker2 == \"ok\", \"loaded\")\n");
+        let build = run_pcbc_unchecked(sandbox.sync(), ["build", "board.zen"]);
+        assert!(
+            build.status.success(),
+            "expected the board to build with {vendor:?}:\n{}",
             command_output(&build)
         );
     }

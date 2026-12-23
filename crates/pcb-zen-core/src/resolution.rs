@@ -697,6 +697,20 @@ impl ResolutionResult {
             .map(String::as_str)
     }
 
+    /// URL of an existing file, taken from the workspace package that contains it.
+    pub(crate) fn workspace_url_for_file(
+        &self,
+        file_provider: &dyn FileProvider,
+        file: &Path,
+    ) -> Option<String> {
+        let url = self.workspace_package_url_for_path(file_provider, file)?;
+        let dir = self.workspace_info.packages[url].dir(&self.workspace_info.root);
+        let rel = file.strip_prefix(canonical_or(file_provider, &dir)).ok()?;
+        file_provider
+            .exists(file)
+            .then(|| format!("{url}/{}", rel.to_string_lossy().replace('\\', "/")))
+    }
+
     pub fn package_roots(&self) -> BTreeMap<String, PathBuf> {
         self.indexes.workspace_package_roots.clone()
     }

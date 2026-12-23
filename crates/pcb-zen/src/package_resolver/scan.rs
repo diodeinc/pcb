@@ -26,11 +26,8 @@ pub(crate) fn scan_package_direct_deps(
 ) -> Result<ScannedDirectDeps> {
     let file_provider = DefaultFileProvider::new();
     let mut scanned = ScannedDirectDeps::default();
-    let canonical_dir = package_dir
-        .canonicalize()
-        .unwrap_or_else(|_| package_dir.to_path_buf());
 
-    for zen_path in package_index.zen_files(&canonical_dir) {
+    for zen_path in package_index.zen_files(package_dir, package_url) {
         let content = file_provider
             .read_file(&zen_path)
             .with_context(|| format!("Failed to read {}", zen_path.display()))?;
@@ -38,6 +35,7 @@ pub(crate) fn scan_package_direct_deps(
             .with_context(|| format!("Failed to parse {}", zen_path.display()))?;
 
         for url in extracted.urls {
+            workspace_info.ensure_url_not_patched(&url)?;
             if let Some(ws_url) = workspace_info.package_url_for_url(&url) {
                 anyhow::ensure!(
                     ws_url != package_url,
@@ -80,8 +78,8 @@ pub(crate) fn scan_package_direct_deps(
             else {
                 continue;
             };
-            if let Some((owner_dir, ws_url)) = package_index.owner_for_path(&resolved)
-                && owner_dir != canonical_dir
+            if let Some(ws_url) = package_index.owner_for_path(&resolved)
+                && ws_url != package_url
             {
                 scanned.workspace.insert(ws_url.to_string());
             }
@@ -90,9 +88,6 @@ pub(crate) fn scan_package_direct_deps(
     Ok(scanned)
 }
 
-/// Maps each package directory to a package URL. A path-patched package that is
-/// also a workspace member has two URLs for one directory and only one is kept
-/// here, so compare directories, not URLs, to tell whether a package owns a file.
 pub(crate) struct WorkspacePackageIndex {
     package_dirs: BTreeMap<PathBuf, String>,
 }
@@ -110,16 +105,16 @@ impl WorkspacePackageIndex {
         Self { package_dirs }
     }
 
-    fn owner_for_path(&self, path: &Path) -> Option<(&Path, &str)> {
+    fn owner_for_path(&self, path: &Path) -> Option<&str> {
         let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         self.package_dirs
             .range(..=path.clone())
             .rev()
             .find(|(dir, _)| path.starts_with(dir))
-            .map(|(dir, url)| (dir.as_path(), url.as_str()))
+            .map(|(_, url)| url.as_str())
     }
 
-    fn zen_files(&self, package_dir: &Path) -> Vec<PathBuf> {
+    fn zen_files(&self, package_dir: &Path, package_url: &str) -> Vec<PathBuf> {
         let mut files: Vec<_> = WalkBuilder::new(package_dir)
             .hidden(true)
             .git_ignore(true)
@@ -130,9 +125,7 @@ impl WorkspacePackageIndex {
             .filter(|p| {
                 p.is_file()
                     && p.extension() == Some(std::ffi::OsStr::new("zen"))
-                    && self
-                        .owner_for_path(p)
-                        .is_some_and(|(dir, _)| dir == package_dir)
+                    && self.owner_for_path(p) == Some(package_url)
             })
             .collect();
         files.sort();

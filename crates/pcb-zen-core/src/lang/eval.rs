@@ -658,6 +658,11 @@ impl EvalContextConfig {
             None => None,
         };
 
+        if !matches!(resolved, Some(PackageUrlResolution::Dependency { .. })) {
+            self.resolution
+                .workspace_info
+                .ensure_url_not_patched(&full_url)?;
+        }
         if let Some(target_pkg) = self
             .resolution
             .workspace_info
@@ -732,27 +737,38 @@ impl EvalContextConfig {
             crosses = cur_url != tgt_url;
         }
 
+        crate::validate_path_case_with_canonical(&path, &canonical_resolved)?;
         if crosses {
-            let current_url = self
+            let target_url = match self
                 .resolution
-                .package_url_for_file(
-                    &context.current_file,
-                    self.active_root_package.as_deref(),
-                    self.file_provider(),
-                )
-                .ok_or_else(|| {
-                    anyhow!(
-                        "Cannot determine package URL for '{}'",
-                        context.current_file.display()
-                    )
-                })?;
-            let dir_url = current_url
-                .rsplit_once('/')
-                .map_or(current_url.as_str(), |(d, _)| d);
-            let target_url = crate::normalize_url_path(&format!(
-                "{dir_url}/{}",
-                path.to_string_lossy().replace('\\', "/")
-            ))?;
+                .workspace_url_for_file(self.file_provider(), &canonical_resolved)
+            {
+                Some(url) => url,
+                // A released package is stored without its neighbours, so a path that
+                // leaves it names no file and is followed through its URL.
+                None => {
+                    let current_url = self
+                        .resolution
+                        .package_url_for_file(
+                            &context.current_file,
+                            self.active_root_package.as_deref(),
+                            self.file_provider(),
+                        )
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "Cannot determine package URL for '{}'",
+                                context.current_file.display()
+                            )
+                        })?;
+                    let dir_url = current_url
+                        .rsplit_once('/')
+                        .map_or(current_url.as_str(), |(d, _)| d);
+                    crate::normalize_url_path(&format!(
+                        "{dir_url}/{}",
+                        path.to_string_lossy().replace('\\', "/")
+                    ))?
+                }
+            };
             context.push_spec(LoadSpec::Package {
                 package: target_url,
                 path: PathBuf::new(),
@@ -760,7 +776,6 @@ impl EvalContextConfig {
             return self.resolve_url(context);
         }
 
-        crate::validate_path_case_with_canonical(&path, &canonical_resolved)?;
         Ok(canonical_resolved)
     }
 
