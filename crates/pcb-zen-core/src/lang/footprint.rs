@@ -1,8 +1,10 @@
 use std::{
     collections::{BTreeMap, HashMap},
     path::PathBuf,
+    sync::Arc,
 };
 
+use pcb_sexpr::kicad::footprint::{FootprintSummary, summarize};
 use starlark::{
     codemap::{CodeMap, Pos, ResolvedSpan, Span as StarlarkSpan},
     errors::EvalSeverity,
@@ -10,6 +12,7 @@ use starlark::{
 
 use crate::{Diagnostic, FileProvider, FileProviderError, resolution::ResolutionResult};
 
+use super::eval::EvalCaches;
 use super::module::ModulePath;
 use super::module::ModuleValue;
 
@@ -71,6 +74,27 @@ pub(super) fn resolve_file_backed_footprint(
         return Some(path);
     }
     source_path.parent().map(|parent| parent.join(path))
+}
+
+/// The summary of a footprint file, or `None` when it cannot be read. With
+/// `caches`, each file is read once.
+pub(super) fn footprint_summary(
+    path: &std::path::Path,
+    file_provider: &dyn FileProvider,
+    caches: Option<&EvalCaches>,
+) -> Option<Arc<FootprintSummary>> {
+    let read = || {
+        let text = file_provider.read_file(path).ok()?;
+        Some(Arc::new(summarize(&text)))
+    };
+    match caches {
+        Some(caches) => caches
+            .footprint_cache
+            .slot(path.to_path_buf())
+            .get_or_init(read)
+            .clone(),
+        None => read(),
+    }
 }
 
 fn validate_footprint_file(

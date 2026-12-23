@@ -87,24 +87,70 @@ pub fn validate_footprint_source(source: &str) -> Result<(), FootprintValidation
     }
 }
 
-/// Numbers of the pads of a footprint, empty for a pad without one. A
-/// non-plated hole has no copper whatever its number.
+/// What evaluation needs to know about a footprint file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FootprintSummary {
+    /// Numbers of the pads, empty for a pad without one. A non-plated hole has
+    /// no copper whatever its number.
+    pub pad_numbers: BTreeSet<String>,
+    /// Whether `(attr ...)` keeps the footprint out of the pick-and-place file.
+    pub excluded_from_pos_files: bool,
+}
+
+/// Reads a [`FootprintSummary`] from a footprint's source.
 ///
 /// Scans the text instead of parsing it: embedded 3D models make footprints
 /// megabytes of base64 around a handful of pads.
-pub fn pad_numbers(source: &str) -> BTreeSet<String> {
-    scan_pad_numbers(source, false)
+pub fn summarize(source: &str) -> FootprintSummary {
+    let mut out = FootprintSummary::default();
+    scan_children(source, |child| {
+        if let Some((number, kind)) = pad_number_and_kind(child) {
+            if kind != "np_thru_hole" && !out.pad_numbers.contains(number.as_ref()) {
+                out.pad_numbers.insert(number.into_owned());
+            }
+        } else if let Some(attr) = child
+            .strip_prefix("attr")
+            .filter(|rest| rest.starts_with(|c: char| c.is_ascii_whitespace()))
+        {
+            let mut tokens = attr.split(')').next().unwrap_or(attr).split_whitespace();
+            // KiCad 5 wrote `virtual` for parts in neither the BOM nor this file.
+            out.excluded_from_pos_files |=
+                tokens.any(|token| matches!(token, "exclude_from_pos_files" | "virtual"));
+        }
+    });
+    out
 }
 
 /// Numbers of every pad of a footprint, non-plated holes included, as a
 /// board lists the pads of a placed footprint.
 pub fn all_pad_numbers(source: &str) -> BTreeSet<String> {
-    scan_pad_numbers(source, true)
+    let mut out = BTreeSet::new();
+    scan_children(source, |child| {
+        if let Some((number, _)) = pad_number_and_kind(child)
+            && !out.contains(number.as_ref())
+        {
+            out.insert(number.into_owned());
+        }
+    });
+    out
 }
 
-fn scan_pad_numbers(source: &str, non_plated: bool) -> BTreeSet<String> {
+/// The number and kind of the pad that `child` is, if it is one.
+fn pad_number_and_kind(
+    child: &str,
+) -> Option<(std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>)> {
+    let pad = child
+        .strip_prefix("pad")?
+        .strip_prefix(|c: char| c.is_ascii_whitespace())?;
+    let (number, rest) = first_atom(pad)?;
+    let (kind, _) = first_atom(rest)?;
+    Some((number, kind))
+}
+
+/// Calls `visit` with the text after the `(` of each direct child list of the
+/// footprint.
+fn scan_children(source: &str, mut visit: impl FnMut(&str)) {
     let bytes = source.as_bytes();
-    let mut out = BTreeSet::new();
     let mut depth = 0usize;
     let mut pos = 0usize;
     while let Some(rel) = memchr::memchr3(b'(', b')', b'"', &bytes[pos..]) {
@@ -114,7 +160,7 @@ fn scan_pad_numbers(source: &str, non_plated: bool) -> BTreeSet<String> {
                 pos = at + 1;
                 loop {
                     let Some(r) = memchr::memchr2(b'"', b'\\', &bytes[pos..]) else {
-                        return out;
+                        return;
                     };
                     pos += r;
                     if bytes[pos] == b'"' {
@@ -123,7 +169,7 @@ fn scan_pad_numbers(source: &str, non_plated: bool) -> BTreeSet<String> {
                     }
                     pos += 2;
                     if pos >= bytes.len() {
-                        return out;
+                        return;
                     }
                 }
             }
@@ -134,20 +180,12 @@ fn scan_pad_numbers(source: &str, non_plated: bool) -> BTreeSet<String> {
             _ => {
                 depth += 1;
                 pos = at + 1;
-                if depth == 2
-                    && let Some(pad) = source[pos..].strip_prefix("pad")
-                    && let Some(pad) = pad.strip_prefix(|c: char| c.is_ascii_whitespace())
-                    && let Some((number, rest)) = first_atom(pad)
-                    && let Some((kind, _)) = first_atom(rest)
-                    && (non_plated || kind != "np_thru_hole")
-                    && !out.contains(number.as_ref())
-                {
-                    out.insert(number.into_owned());
+                if depth == 2 {
+                    visit(source[pos..].trim_start());
                 }
             }
         }
     }
-    out
 }
 
 /// The atom that `text` starts with, unquoted and unescaped, and what follows it.
@@ -413,7 +451,10 @@ mod tests {
             (group (pad "8" smd rect))
             (embedded_files (file (data |KLUv/SAAAQAA|))))"#;
         assert_eq!(
-            pad_numbers(source).into_iter().collect::<Vec<_>>(),
+            summarize(source)
+                .pad_numbers
+                .into_iter()
+                .collect::<Vec<_>>(),
             ["", "2", "A1"]
         );
         assert_eq!(
@@ -541,6 +582,31 @@ mod tests {
         );
         let err = validate_footprint_source(&footprint).unwrap_err();
         assert!(err.to_string().contains("with data is missing checksum"));
+    }
+
+    #[test]
+    fn excluded_from_pos_files_reads_only_the_footprint_attr() {
+        for (body, expected) in [
+            ("(attr smd\n\texclude_from_pos_files\n)", true),
+            ("(attr virtual)", true),
+            // The layout reader accepts these too.
+            ("( attr exclude_from_pos_files)", true),
+            ("(attr smd) (attr exclude_from_pos_files)", true),
+            ("(attr smd exclude_from_bom)", false),
+            ("(attr smd) (descr exclude_from_pos_files)", false),
+            (
+                r#"(descr "\"(attr virtual)") (model "m" (attr virtual)) (attr smd)"#,
+                false,
+            ),
+            ("", false),
+        ] {
+            let source = format!("(footprint \"Test\" {body})");
+            assert_eq!(
+                summarize(&source).excluded_from_pos_files,
+                expected,
+                "{body}"
+            );
+        }
     }
 
     #[test]

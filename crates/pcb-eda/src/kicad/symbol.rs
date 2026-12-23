@@ -19,6 +19,7 @@ pub struct KicadSymbol {
     pub(super) extends: Option<String>,
     pub(super) footprint: String,
     pub(super) in_bom: bool,
+    pub(super) in_pos_files: bool,
     pub(super) internal_connectivity: InternalConnectivity,
     pub(super) pins: Vec<KicadPin>,
     /// Unlike explicit jumper metadata, native stacks follow overridden pins.
@@ -123,6 +124,7 @@ impl From<KicadSymbol> for Symbol {
             footprint: symbol.footprint,
             reference: symbol.reference,
             in_bom: symbol.in_bom,
+            in_pos_files: symbol.in_pos_files,
             internal_connectivity: symbol.internal_connectivity,
             mpn: symbol.mpn,
             datasheet: symbol.datasheet_url,
@@ -201,7 +203,8 @@ pub(super) fn parse_symbol(node: std::sync::Arc<Sexpr>) -> Result<KicadSymbol> {
     let mut symbol = KicadSymbol {
         name,
         raw_sexp: Some(std::sync::Arc::clone(&node)),
-        in_bom: true, // KiCad default; overridden by explicit (in_bom no)
+        in_bom: true,       // KiCad default; overridden by explicit (in_bom no)
+        in_pos_files: true, // likewise
         ..Default::default()
     };
     let mut nested_pin_groups: BTreeMap<u32, Vec<NestedStylePins>> = BTreeMap::new();
@@ -219,6 +222,10 @@ pub(super) fn parse_symbol(node: std::sync::Arc<Sexpr>) -> Result<KicadSymbol> {
                     }
                 }
                 "in_bom" => parse_in_bom(&mut symbol, prop_list),
+                "in_pos_files" => {
+                    symbol.in_pos_files =
+                        prop_list.get(1).and_then(parse_bool_atom).unwrap_or(false);
+                }
                 "duplicate_pin_numbers_are_jumpers" => {
                     symbol.internal_connectivity.duplicate_numbers_are_jumpers =
                         prop_list.get(1).and_then(parse_bool_atom).unwrap_or(false);

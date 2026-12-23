@@ -393,6 +393,7 @@ fn extract_kicad_schematic_data(
                     at: at.clone(),
                     mirror: mirror.clone(),
                     in_bom: Some(symbol.in_bom),
+                    in_pos_files: Some(symbol.in_pos_files),
                     on_board: Some(symbol.on_board),
                     dnp: Some(symbol.dnp),
                     exclude_from_sim: Some(symbol.exclude_from_sim),
@@ -662,6 +663,7 @@ fn resolve_standalone_footprints(
     type ResolvedFootprint = (
         BTreeMap<KiCadPinNumber, ImportLayoutPad>,
         ImportFootprintGeometry,
+        Vec<String>,
     );
     let mut resolved_by_fpid: BTreeMap<String, Option<ResolvedFootprint>> = BTreeMap::new();
 
@@ -737,6 +739,13 @@ fn resolve_standalone_footprints(
                     .with_context(|| format!("Failed to read footprint {}", path.display()))?;
                 let pads = parse_standalone_footprint_pads(&footprint_text)
                     .with_context(|| format!("Failed to parse footprint {fpid}"))?;
+                let attrs = if pcb_sexpr::kicad::footprint::summarize(&footprint_text)
+                    .excluded_from_pos_files
+                {
+                    vec!["exclude_from_pos_files".to_string()]
+                } else {
+                    Vec::new()
+                };
                 let geometry = if copy_to_component {
                     ImportFootprintGeometry::LibraryFile(footprint_text)
                 } else {
@@ -744,7 +753,7 @@ fn resolve_standalone_footprints(
                 };
                 resolved_by_fpid
                     .entry(fpid.to_string())
-                    .or_insert(Some((pads, geometry)))
+                    .or_insert(Some((pads, geometry, attrs)))
                     .as_ref()
                     .expect("just inserted a resolved footprint")
             }
@@ -758,7 +767,7 @@ fn resolve_standalone_footprints(
             at: None,
             sheetname: None,
             sheetfile: None,
-            attrs: Vec::new(),
+            attrs: resolved.2.clone(),
             properties: BTreeMap::new(),
             pads: resolved.0.clone(),
             footprint_geometry: resolved.1.clone(),

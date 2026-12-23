@@ -74,6 +74,7 @@ struct SymbolData {
     raw_sexp_formatted: OnceLock<Option<String>>,
     properties: SmallMap<String, String>,
     in_bom: bool,
+    in_pos_files: bool,
     internal_connectivity: pcb_sch::InternalConnectivity,
 }
 
@@ -92,6 +93,7 @@ impl Default for SymbolData {
             raw_sexp_formatted: OnceLock::new(),
             properties: SmallMap::new(),
             in_bom: true,
+            in_pos_files: true,
             internal_connectivity: pcb_sch::InternalConnectivity::default(),
         }
     }
@@ -460,6 +462,9 @@ impl<'v> SymbolValue {
     pub fn in_bom(&self) -> bool {
         self.data.in_bom
     }
+    pub fn in_pos_files(&self) -> bool {
+        self.data.in_pos_files
+    }
     pub fn internal_connectivity(&self) -> &pcb_sch::InternalConnectivity {
         &self.data.internal_connectivity
     }
@@ -524,6 +529,7 @@ impl<'v> SymbolValue {
             raw_sexp_ast: symbol.raw_sexp,
             properties,
             in_bom: symbol.in_bom,
+            in_pos_files: symbol.in_pos_files,
             internal_connectivity: pcb_sch::InternalConnectivity::new(
                 symbol.internal_connectivity.duplicate_numbers_are_jumpers,
                 symbol.internal_connectivity.groups,

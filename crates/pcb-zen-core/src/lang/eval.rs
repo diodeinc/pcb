@@ -505,7 +505,8 @@ pub struct EvalCaches {
     prelude_modules: [OnceLock<FrozenModule>; 4],
     pub(crate) symbol_cache: SingleFlightCache<SymbolCacheKey, Result<SymbolValue, String>>,
     pub(crate) spice_cache: CacheMap<SpiceCacheKey, CachedSpiceModel>,
-    pub(crate) footprint_pads_cache: CacheMap<PathBuf, Option<std::collections::BTreeSet<String>>>,
+    pub(crate) footprint_cache:
+        SingleFlightCache<PathBuf, Option<Arc<pcb_sexpr::kicad::footprint::FootprintSummary>>>,
     pub(crate) symbol_check_cache: CacheMap<
         (PathBuf, String, Option<PathBuf>),
         Vec<pcb_eda::kicad::symbol_check::SymbolIssue>,

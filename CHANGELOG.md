@@ -37,6 +37,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 ### Fixed
 
 - `pcb build` no longer warns that schematic analysis failed when `pcb apply schematic` has not generated the KiCad project yet. It is advice in `--diagnostics` and still blocks `pcb publish`.
+- `pcb layout` keeps a part out of the pick-and-place file when its symbol has `(in_pos_files no)` or its footprint has `exclude_from_pos_files`, unless `skip_pos` says otherwise.
 - `pcb apply schematic` marks a generated sheet pin no-connect while its net stays inside the sheet, instead of adding a label that fails KiCad ERC.
 - `pcb apply schematic` leaves room for a new symbol's pins, so creating a schematic no longer fails when neighbouring unconnected pins would touch.
 - `pcb layout` accepts footprints that embed different 3D models under one filename, instead of failing: each keeps its own model, and the board holds the second as `<name>-<checksum>.step`.

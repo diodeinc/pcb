@@ -36,6 +36,7 @@ use crate::{
     },
 };
 
+use super::footprint::{footprint_summary, resolve_file_backed_footprint};
 use super::net::{ConnectionIntent, NetValue, generate_net_id};
 use super::part::PartValue;
 use super::path::normalize_path_to_package_uri;
@@ -841,6 +842,17 @@ fn resolve_component_footprint(
     )))
 }
 
+/// Whether the component's footprint file keeps it out of the pick-and-place
+/// file. One that cannot be read does not; footprint validation reports it.
+fn footprint_excluded_from_pos_files(footprint: &str, ctx: &crate::EvalContext) -> bool {
+    ctx.get_source_path()
+        .and_then(|source_path| {
+            resolve_file_backed_footprint(footprint, source_path, ctx.resolution())
+        })
+        .and_then(|path| footprint_summary(&path, ctx.file_provider(), Some(ctx.caches())))
+        .is_some_and(|summary| summary.excluded_from_pos_files)
+}
+
 fn validate_spice_model_value<'v>(value: Value<'v>) -> starlark::Result<()> {
     if value.downcast_ref::<SpiceModelValue>().is_none() {
         return Err(err(format!(
@@ -1159,7 +1171,9 @@ impl<'v> StarlarkType<'v> for ComponentView<'v> {
             &properties_map,
             &["Exclude_from_pos_files", "exclude_from_pos_files"],
         )
-        .unwrap_or(false);
+        .unwrap_or_else(|| {
+            !final_symbol.in_pos_files() || footprint_excluded_from_pos_files(&footprint, ctx)
+        });
         let final_prefix = prefix
             .or_else(|| final_symbol.properties().get("Reference").cloned())
             .unwrap_or_else(|| "U".to_owned());
