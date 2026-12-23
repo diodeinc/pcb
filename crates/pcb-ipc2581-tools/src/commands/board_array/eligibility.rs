@@ -137,10 +137,21 @@ pub(super) fn prepare(
         .and_then(|s| crate::step::board_section(imported, s))
         .map(|section| section.surface.1 - section.surface.0)
         .filter(|t| t.is_finite() && *t > 0.0);
-    let thickness_mm = stackup
-        .and_then(|s| s.overall_thickness_mm)
-        .filter(|t| t.is_finite() && *t > 0.0)
-        .or(span_mm);
+    // The solver models one plate. Use the weakest region: bending
+    // rigidity scales with thickness cubed, regardless of declaration order.
+    let mut thickness_mm: Option<f64> = None;
+    for region in &imported.stackups {
+        let nominal = region
+            .overall_thickness
+            .filter(|t| t.is_finite() && *t > 0.0);
+        if let Some(t) = nominal.or(span_mm) {
+            thickness_mm = Some(thickness_mm.map_or(t, |min| min.min(t)));
+        } else if imported.stackups.len() > 1 {
+            bail!(
+                "unsupported input: multiple stackups require a thickness for each region to assess tab stiffness"
+            );
+        }
+    }
     let models = super::relief::model_evidence(
         ipc,
         imported,

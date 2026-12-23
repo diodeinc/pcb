@@ -2288,19 +2288,24 @@ fn thick_stackup_relief_uses_the_span_between_copper_surfaces() {
 fn multiple_stackups_never_select_relief_by_declaration_order() {
     let thin = r#"<Stackup name="flex" overallThickness="0.4"/>"#;
     let thick = r#"<Stackup name="rigid" overallThickness="3.2"/>"#;
+    let analyze = |x, stackups: &str| {
+        let xml = board_with_bodies(&[(x, 3.0, x + 4.0, 7.0)])
+            .replace("<Location x=", r#"<NonstandardAttribute name="diode.model.0.offset_mm" type="STRING" value="0,0,-4.5"/><Location x="#)
+            .replace(SURFACE_LAYERS, &format!("{SURFACE_LAYERS}{stackups}"));
+        placement::analyze(&xml, &placement::PRESET, Resolution::default())
+    };
     for stackups in [format!("{thin}{thick}"), format!("{thick}{thin}")] {
         // Only the rigid region reaches this tongue, 2.94 mm below the face.
-        let analyze = |x| {
-            let xml = board_with_bodies(&[(x, 3.0, x + 4.0, 7.0)])
-                .replace("<Location x=", r#"<NonstandardAttribute name="diode.model.0.offset_mm" type="STRING" value="0,0,-4.5"/><Location x="#)
-                .replace(SURFACE_LAYERS, &format!("{SURFACE_LAYERS}{stackups}"));
-            placement::analyze(&xml, &placement::PRESET, Resolution::default())
-        };
-        let error = analyze(12.0).unwrap_err().to_string();
+        let error = analyze(12.0, &stackups).unwrap_err().to_string();
         assert!(error.contains("multiple stackups"), "{error}");
-        let interior = analyze(4.0).unwrap();
-        assert_eq!(interior["placement"]["thickness_source"], "default");
+        let interior = analyze(4.0, &stackups).unwrap();
+        assert_eq!(interior["placement"]["model"]["thickness_mm"], 0.4);
+        assert_eq!(interior["placement"]["thickness_source"], "stackup");
     }
+    let same = analyze(4.0, &format!("{thin}{}", thick.replace("3.2", "0.4"))).unwrap();
+    assert_eq!(same["placement"]["model"]["thickness_mm"], 0.4);
+    let missing = analyze(4.0, &format!(r#"{thin}<Stackup name="unknown"/>"#)).unwrap_err();
+    assert!(missing.to_string().contains("tab stiffness"));
 }
 
 #[test]
