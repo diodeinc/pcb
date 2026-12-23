@@ -25,11 +25,13 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use pcb_ir::geom::{Affine2, Mirror, Point};
 use rayon::prelude::*;
 use serde::Serialize;
 
-use crate::footprint::{self, FootprintData, FootprintKind, PadKind, PadShape};
+use crate::footprint::{self, FootprintData, FootprintKind};
 use crate::fs_util;
+use crate::geometry::Drill;
 use crate::pose::{
     EulerPose, KICAD_ROTATION_ORDER, KICAD_ROTATION_SIGNS, RotationMatch, candidate_poses,
     classify_rotation, matrix_key_for_pose,
@@ -707,7 +709,7 @@ fn effective_rotation_match(
     let Some(delta_z) = z_rotation_delta(predicted, repo) else {
         return rotation;
     };
-    if physical_drills_allow_z_rotation(fp, delta_z) {
+    if drills_allow_z_rotation(fp, delta_z) {
         rotation
     } else {
         RotationMatch::Mismatch
@@ -726,76 +728,32 @@ fn z_rotation_delta(predicted: EulerPose, repo: EulerPose) -> Option<i32> {
     None
 }
 
-fn physical_drills_allow_z_rotation(fp: &FootprintData, delta_z: i32) -> bool {
-    if fp.physical_drills.len() <= fp.connected_holes.len() {
-        return true;
-    }
-    drill_pattern_allows_z_rotation(&fp.physical_drills, delta_z)
+fn drills_allow_z_rotation(fp: &FootprintData, delta_z: i32) -> bool {
+    let drills: Vec<&Drill> = fp.drills().collect();
+    fp.mechanical_drills.is_empty() || drill_pattern_allows_z_rotation(&drills, delta_z)
 }
 
-fn drill_pattern_allows_z_rotation(drills: &[PadShape], delta_z: i32) -> bool {
-    const CENTER_TOL_MM: f64 = 0.05;
-    const SIZE_TOL_MM: f64 = 0.05;
+/// True when turning the holes about their common center puts each on another.
+fn drill_pattern_allows_z_rotation(drills: &[&Drill], delta_z: i32) -> bool {
+    const TOL_MM: f64 = 0.05;
 
-    if drills.len() <= 1 {
-        return true;
-    }
-    let count = drills.len() as f64;
-    let cx = drills.iter().map(|p| p.at[0]).sum::<f64>() / count;
-    let cy = drills.iter().map(|p| p.at[1]).sum::<f64>() / count;
-    let angle = (delta_z as f64).to_radians();
-    let (sin_a, cos_a) = angle.sin_cos();
-    let mut used = vec![false; drills.len()];
-
-    for drill in drills {
-        let x = drill.at[0] - cx;
-        let y = drill.at[1] - cy;
-        let rx = cx + cos_a * x - sin_a * y;
-        let ry = cy + sin_a * x + cos_a * y;
-
-        let mut matched = None;
-        for (idx, candidate) in drills.iter().enumerate() {
-            if used[idx] {
-                continue;
-            }
-            if !drill_shapes_match_under_z_rotation(drill, candidate, delta_z, SIZE_TOL_MM) {
-                continue;
-            }
-            let dist = (candidate.at[0] - rx)
-                .abs()
-                .max((candidate.at[1] - ry).abs());
-            if dist <= CENTER_TOL_MM {
-                matched = Some(idx);
-                break;
-            }
-        }
-        let Some(idx) = matched else {
-            return false;
+    let sum = drills
+        .iter()
+        .fold(Point::ZERO, |sum, drill| sum + drill.center());
+    let center = sum / drills.len() as f64;
+    let turn = Affine2::placement(center, delta_z.into(), Mirror::NONE, 1.0);
+    let mut unmatched = drills.to_vec();
+    drills.iter().all(|drill| {
+        let [a, b] = drill.ends.map(|end| turn.transform_point(end - center));
+        let is_match = |other: &&Drill| {
+            let [c, d] = other.ends;
+            let apart = |c, d| a.distance_to(c).max(b.distance_to(d));
+            (drill.diameter - other.diameter).abs() <= TOL_MM
+                && apart(c, d).min(apart(d, c)) <= TOL_MM
         };
-        used[idx] = true;
-    }
-    true
-}
-
-fn drill_shapes_match_under_z_rotation(
-    source: &PadShape,
-    candidate: &PadShape,
-    delta_z: i32,
-    tol_mm: f64,
-) -> bool {
-    if source.kind != candidate.kind {
-        return false;
-    }
-    let mut source_size = source.size;
-    if matches!(
-        source.kind,
-        PadKind::Rect | PadKind::RoundRect | PadKind::Trapezoid | PadKind::Oval
-    ) && delta_z.rem_euclid(180) != 0
-    {
-        source_size = [source.size[1], source.size[0]];
-    }
-    (source_size[0] - candidate.size[0]).abs() <= tol_mm
-        && (source_size[1] - candidate.size[1]).abs() <= tol_mm
+        let found = unmatched.iter().position(is_match);
+        found.map(|index| unmatched.swap_remove(index)).is_some()
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1045,36 +1003,35 @@ mod tests {
         assert!(errors.l_inf_mm > 10.0, "got {errors:?}");
     }
 
-    fn circular_drill(x: f64, y: f64) -> PadShape {
-        PadShape {
-            kind: PadKind::Circle,
-            at: [x, y],
-            size: [1.02, 1.02],
-            angle_deg: 0.0,
-        }
+    fn allows_half_turn(drills: &[[[f64; 2]; 2]]) -> bool {
+        let drills: Vec<Drill> = drills
+            .iter()
+            .map(|ends| Drill {
+                ends: ends.map(|[x, y]| Point::new(x, y)),
+                diameter: 1.02,
+            })
+            .collect();
+        drill_pattern_allows_z_rotation(&drills.iter().collect::<Vec<_>>(), 180)
     }
 
     #[test]
-    fn asymmetric_physical_drills_break_z_rotation_equivalence() {
-        let drills = [
-            circular_drill(0.0, 0.0),
-            circular_drill(0.0, -3.0),
-            circular_drill(-3.0, -3.94),
-            circular_drill(3.0, -3.94),
-        ];
-
-        assert!(!drill_pattern_allows_z_rotation(&drills, 180));
-    }
-
-    #[test]
-    fn symmetric_physical_drills_allow_z_rotation_equivalence() {
-        let drills = [
-            circular_drill(-1.0, -1.0),
-            circular_drill(1.0, -1.0),
-            circular_drill(-1.0, 1.0),
-            circular_drill(1.0, 1.0),
-        ];
-
-        assert!(drill_pattern_allows_z_rotation(&drills, 180));
+    fn only_a_symmetric_drill_pattern_allows_a_z_rotation() {
+        let round = |x: f64, y: f64| [[x, y]; 2];
+        assert!(!allows_half_turn(&[
+            round(0.0, 0.0),
+            round(0.0, -3.0),
+            round(-3.0, -3.94),
+            round(3.0, -3.94),
+        ]));
+        assert!(allows_half_turn(&[
+            round(-1.0, -1.0),
+            round(1.0, -1.0),
+            round(-1.0, 1.0),
+            round(1.0, 1.0),
+        ]));
+        // Two parallel slots, and two that lean toward each other.
+        let slot = [[-3.0, -0.5], [-2.0, 0.5]];
+        assert!(allows_half_turn(&[slot, [[2.0, -0.5], [3.0, 0.5]]]));
+        assert!(!allows_half_turn(&[slot, [[2.0, 0.5], [3.0, -0.5]]]));
     }
 }

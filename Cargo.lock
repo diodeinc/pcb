@@ -4553,6 +4553,7 @@ dependencies = [
  "glam 0.34.3",
  "indicatif",
  "ndarray",
+ "pcb-ir",
  "pcb-sexpr",
  "rayon",
  "regex",

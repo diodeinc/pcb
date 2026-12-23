@@ -60,7 +60,7 @@ would sit on the board:
   than the geometry together.
 
 Small plated holes inside an SMD land of the same number are thermal vias, not
-pin holes. Smaller pads inside a land of the same number are part of that land.
+pin holes. Overlapping pads of the same number are one land.
 
 The weights in `src/solver/evidence.rs` come from a softmax fit over the
 placements of about 1,200 footprints with a known transform: KiCad library parts

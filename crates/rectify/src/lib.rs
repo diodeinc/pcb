@@ -14,6 +14,7 @@ mod audit;
 mod bench;
 mod footprint;
 mod fs_util;
+mod geometry;
 mod mesh;
 mod patch;
 mod pose;

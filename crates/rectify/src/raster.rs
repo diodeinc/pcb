@@ -8,20 +8,16 @@
 use std::sync::Arc;
 
 use ndarray::Array2;
+use pcb_ir::geom::{ContourSet, Point};
 use rustfft::num_complex::Complex;
 use rustfft::{Fft, FftPlanner};
 
-use crate::footprint::{PadKind, PadShape};
+use crate::geometry;
 use crate::mesh::MeshData;
 use crate::pose::EulerPose;
 use crate::pose::{KICAD_IMPORT_BASIS, Mat3, apply_mat, rotation_matrix_kicad};
 
 pub const RESOLUTION_MM: f64 = 0.10;
-
-/// Small buffer in mm used when deciding whether a pixel center is inside a
-/// pad polygon. Matches `poly.buffer(resolution_mm * 0.02)` in the Python
-/// rasterizer.
-const POLY_EPS_FRAC: f64 = 0.02;
 
 #[derive(Debug, Clone)]
 pub struct MaskGrid {
@@ -118,18 +114,38 @@ impl LabelGrid {
     }
 }
 
-pub fn rasterize_labels(pads: &[PadShape], resolution_mm: f64) -> Option<LabelGrid> {
-    if pads.is_empty() {
-        return None;
-    }
-    let polys: Vec<Polygon> = pads.iter().map(pad_to_polygon).collect();
-    let bounds = union_bounds(&polys)?;
+/// Labels the pixels whose centers each region covers.
+pub fn rasterize_labels(regions: &[ContourSet], resolution_mm: f64) -> Option<LabelGrid> {
+    let bounds = regions.iter().map(geometry::bounds).reduce(union_bounds)?;
     let (width, height) = bounds_to_grid_size(bounds, resolution_mm);
     let mut labels = Array2::<u16>::zeros((height, width));
-    let eps = resolution_mm * POLY_EPS_FRAC;
-    for (idx, poly) in polys.iter().enumerate() {
-        let pad_id = (idx + 1) as u16;
-        rasterize_polygon_label_into(poly, bounds, resolution_mm, eps, &mut labels, pad_id);
+    for (region, label) in regions.iter().zip(1..) {
+        let [x0, y0, x1, y1] = geometry::bounds(region);
+        let cells = |from: f64, to: f64, origin: f64, count: usize| {
+            let first = ((from - origin) / resolution_mm).floor() as usize;
+            first..(((to - origin) / resolution_mm).ceil() as usize).min(count)
+        };
+        let columns = cells(x0, x1, bounds[0], width);
+        let pixels: Vec<(usize, usize)> = cells(y0, y1, bounds[1], height)
+            .flat_map(|row| columns.clone().map(move |column| (row, column)))
+            .collect();
+        let centers: Vec<Point> = pixels
+            .iter()
+            .map(|&(row, column)| {
+                Point::new(
+                    bounds[0] + (column as f64 + 0.5) * resolution_mm,
+                    bounds[1] + (row as f64 + 0.5) * resolution_mm,
+                )
+            })
+            .collect();
+        for (pixel, is_inside) in pixels
+            .into_iter()
+            .zip(region.contains_points_batch(&centers))
+        {
+            if is_inside && labels[pixel] == 0 {
+                labels[pixel] = label;
+            }
+        }
     }
     Some(LabelGrid {
         labels,
@@ -138,102 +154,12 @@ pub fn rasterize_labels(pads: &[PadShape], resolution_mm: f64) -> Option<LabelGr
     })
 }
 
-fn rasterize_polygon_label_into(
-    poly: &Polygon,
-    grid_bounds: [f64; 4],
-    resolution_mm: f64,
-    eps: f64,
-    labels: &mut Array2<u16>,
-    label: u16,
-) {
-    let (grid_h, grid_w) = labels.dim();
-    let [grid_min_x, grid_min_y, _, _] = grid_bounds;
-    let [pb_min_x, pb_min_y, pb_max_x, pb_max_y] = poly.bounds;
-    let row0 = (((pb_min_y - eps - grid_min_y) / resolution_mm).floor() as isize)
-        .max(0)
-        .min(grid_h as isize) as usize;
-    let row1 = (((pb_max_y + eps - grid_min_y) / resolution_mm).ceil() as isize)
-        .max(0)
-        .min(grid_h as isize) as usize;
-    let col0 = (((pb_min_x - eps - grid_min_x) / resolution_mm).floor() as isize)
-        .max(0)
-        .min(grid_w as isize) as usize;
-    let col1 = (((pb_max_x + eps - grid_min_x) / resolution_mm).ceil() as isize)
-        .max(0)
-        .min(grid_w as isize) as usize;
-    if row1 <= row0 || col1 <= col0 {
-        return;
-    }
-
-    let mut xs = Vec::new();
-    for r in row0..row1 {
-        let y = grid_min_y + ((r as f64) + 0.5) * resolution_mm;
-        for ring in &poly.rings {
-            scanline_intersections(ring, y, &mut xs);
-            for span in xs.as_chunks::<2>().0 {
-                let start = first_col_with_center_gt(span[0], grid_min_x, resolution_mm)
-                    .max(col0 as isize)
-                    .min(col1 as isize) as usize;
-                let end = first_col_with_center_ge(span[1], grid_min_x, resolution_mm)
-                    .max(col0 as isize)
-                    .min(col1 as isize) as usize;
-                if end <= start {
-                    continue;
-                }
-                for c in start..end {
-                    if labels[(r, c)] == 0 {
-                        labels[(r, c)] = label;
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn scanline_intersections(ring: &[[f64; 2]], y: f64, xs: &mut Vec<f64>) {
-    xs.clear();
-    let n = ring.len();
-    if n < 3 {
-        return;
-    }
-    let mut j = n - 1;
-    for i in 0..n {
-        let xi = ring[i][0];
-        let yi = ring[i][1];
-        let xj = ring[j][0];
-        let yj = ring[j][1];
-        if (yi > y) != (yj > y) {
-            xs.push((xj - xi) * (y - yi) / (yj - yi + f64::EPSILON) + xi);
-        }
-        j = i;
-    }
-    xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-}
-
-fn first_col_with_center_gt(x: f64, grid_min_x: f64, resolution_mm: f64) -> isize {
-    (((x - grid_min_x) / resolution_mm - 0.5).floor() as isize) + 1
-}
-
-fn first_col_with_center_ge(x: f64, grid_min_x: f64, resolution_mm: f64) -> isize {
-    ((x - grid_min_x) / resolution_mm - 0.5).ceil() as isize
-}
-
-/// Rasterize a union of pad shapes onto a fixed grid.
-pub fn rasterize_pad_union(pads: &[PadShape], resolution_mm: f64) -> Option<MaskGrid> {
-    let polys: Vec<Polygon> = pads.iter().map(pad_to_polygon).collect();
-    if polys.is_empty() {
-        return None;
-    }
-    let bounds = union_bounds(&polys)?;
-    let (width, height) = bounds_to_grid_size(bounds, resolution_mm);
-    let mut mask = Array2::from_elem((height, width), false);
-    let eps = resolution_mm * POLY_EPS_FRAC;
-    for poly in &polys {
-        rasterize_polygon_into(poly, bounds, resolution_mm, eps, &mut mask);
-    }
+/// The pixels whose centers any of the regions covers.
+pub fn rasterize_union(regions: &[ContourSet], resolution_mm: f64) -> Option<MaskGrid> {
+    let grid = rasterize_labels(regions, resolution_mm)?;
     Some(MaskGrid {
-        mask,
-        bounds,
+        mask: grid.labels.mapv(|label| label > 0),
+        bounds: grid.bounds,
         resolution_mm,
     })
 }
@@ -367,196 +293,20 @@ fn trim_mask(mask: &Array2<bool>, bounds: [f64; 4], resolution_mm: f64) -> Optio
     })
 }
 
-// ---------------------------------------------------------------------------
-// Polygon + rasterization helpers
-// ---------------------------------------------------------------------------
-
-/// 2D polygon, possibly as a union of convex rings (pads compose from one or
-/// more rings after rotation/translation).
-#[derive(Debug, Clone)]
-pub struct Polygon {
-    pub rings: Vec<Vec<[f64; 2]>>,
-    pub bounds: [f64; 4],
-}
-
-impl Polygon {
-    fn from_rings(rings: Vec<Vec<[f64; 2]>>) -> Self {
-        let mut min_x = f64::INFINITY;
-        let mut min_y = f64::INFINITY;
-        let mut max_x = f64::NEG_INFINITY;
-        let mut max_y = f64::NEG_INFINITY;
-        for ring in &rings {
-            for p in ring {
-                if p[0] < min_x {
-                    min_x = p[0];
-                }
-                if p[1] < min_y {
-                    min_y = p[1];
-                }
-                if p[0] > max_x {
-                    max_x = p[0];
-                }
-                if p[1] > max_y {
-                    max_y = p[1];
-                }
-            }
-        }
-        Self {
-            rings,
-            bounds: [min_x, min_y, max_x, max_y],
-        }
-    }
-}
-
-fn union_bounds(polys: &[Polygon]) -> Option<[f64; 4]> {
-    let mut min_x = f64::INFINITY;
-    let mut min_y = f64::INFINITY;
-    let mut max_x = f64::NEG_INFINITY;
-    let mut max_y = f64::NEG_INFINITY;
-    for p in polys {
-        min_x = min_x.min(p.bounds[0]);
-        min_y = min_y.min(p.bounds[1]);
-        max_x = max_x.max(p.bounds[2]);
-        max_y = max_y.max(p.bounds[3]);
-    }
-    if !min_x.is_finite() {
-        None
-    } else {
-        Some([min_x, min_y, max_x, max_y])
-    }
+/// The smallest bounds around both `a` and `b`.
+pub fn union_bounds(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    [
+        a[0].min(b[0]),
+        a[1].min(b[1]),
+        a[2].max(b[2]),
+        a[3].max(b[3]),
+    ]
 }
 
 fn bounds_to_grid_size(bounds: [f64; 4], resolution_mm: f64) -> (usize, usize) {
     let w = ((bounds[2] - bounds[0]) / resolution_mm).ceil().max(1.0) as usize;
     let h = ((bounds[3] - bounds[1]) / resolution_mm).ceil().max(1.0) as usize;
     (w, h)
-}
-
-pub fn pad_to_polygon(pad: &PadShape) -> Polygon {
-    let [cx, cy] = pad.at;
-    let [w, h] = pad.size;
-    let angle = pad.angle_deg.to_radians();
-    let (sa, ca) = angle.sin_cos();
-    let transform = |x: f64, y: f64| -> [f64; 2] { [cx + ca * x - sa * y, cy + sa * x + ca * y] };
-    let rings = match pad.kind {
-        PadKind::Rect | PadKind::RoundRect | PadKind::Trapezoid => {
-            vec![rect_ring(w, h, &transform)]
-        }
-        PadKind::Circle => vec![circle_ring(w * 0.5, cx, cy, 48)],
-        PadKind::Oval => vec![capsule_ring(w, h, &transform)],
-    };
-    Polygon::from_rings(rings)
-}
-
-fn rect_ring<F: Fn(f64, f64) -> [f64; 2]>(w: f64, h: f64, xf: &F) -> Vec<[f64; 2]> {
-    let hw = w * 0.5;
-    let hh = h * 0.5;
-    vec![xf(-hw, -hh), xf(hw, -hh), xf(hw, hh), xf(-hw, hh)]
-}
-
-fn circle_ring(r: f64, cx: f64, cy: f64, n: usize) -> Vec<[f64; 2]> {
-    let mut ring = Vec::with_capacity(n);
-    for i in 0..n {
-        let a = (i as f64) / (n as f64) * std::f64::consts::TAU;
-        ring.push([cx + r * a.cos(), cy + r * a.sin()]);
-    }
-    ring
-}
-
-fn capsule_ring<F: Fn(f64, f64) -> [f64; 2]>(w: f64, h: f64, xf: &F) -> Vec<[f64; 2]> {
-    // Approximate the oval as a high-segment polygon via explicit sampling.
-    let r = w.min(h) * 0.5;
-    let mut ring = Vec::with_capacity(48);
-    if w >= h {
-        let half = ((w * 0.5) - r).max(0.0);
-        // right semicircle
-        for i in 0..=24 {
-            let a = -std::f64::consts::FRAC_PI_2 + (i as f64) / 24.0 * std::f64::consts::PI;
-            ring.push(xf(half + r * a.cos(), r * a.sin()));
-        }
-        // left semicircle
-        for i in 0..=24 {
-            let a = std::f64::consts::FRAC_PI_2 + (i as f64) / 24.0 * std::f64::consts::PI;
-            ring.push(xf(-half + r * a.cos(), r * a.sin()));
-        }
-    } else {
-        let half = ((h * 0.5) - r).max(0.0);
-        for i in 0..=24 {
-            let a = (i as f64) / 24.0 * std::f64::consts::PI;
-            ring.push(xf(r * a.cos(), half + r * a.sin()));
-        }
-        for i in 0..=24 {
-            let a = std::f64::consts::PI + (i as f64) / 24.0 * std::f64::consts::PI;
-            ring.push(xf(r * a.cos(), -half + r * a.sin()));
-        }
-    }
-    ring
-}
-
-fn rasterize_polygon_into(
-    poly: &Polygon,
-    grid_bounds: [f64; 4],
-    resolution_mm: f64,
-    eps: f64,
-    mask: &mut Array2<bool>,
-) {
-    let (grid_h, grid_w) = mask.dim();
-    let [grid_min_x, grid_min_y, _, _] = grid_bounds;
-    let [pb_min_x, pb_min_y, pb_max_x, pb_max_y] = poly.bounds;
-    let col0 = (((pb_min_x - eps - grid_min_x) / resolution_mm).floor() as isize).max(0) as usize;
-    let col1 = (((pb_max_x + eps - grid_min_x) / resolution_mm).ceil() as isize)
-        .min(grid_w as isize)
-        .max(0) as usize;
-    let row0 = (((pb_min_y - eps - grid_min_y) / resolution_mm).floor() as isize).max(0) as usize;
-    let row1 = (((pb_max_y + eps - grid_min_y) / resolution_mm).ceil() as isize)
-        .min(grid_h as isize)
-        .max(0) as usize;
-    for r in row0..row1 {
-        let y = grid_min_y + ((r as f64) + 0.5) * resolution_mm;
-        for c in col0..col1 {
-            if mask[(r, c)] {
-                continue;
-            }
-            let x = grid_min_x + ((c as f64) + 0.5) * resolution_mm;
-            if point_inside_polygon(poly, x, y) {
-                mask[(r, c)] = true;
-            }
-        }
-    }
-}
-
-/// Point-in-polygon test. Even-odd rule
-/// across all rings (disjoint-ring sums approximate `unary_union`'s behaviour
-/// for the convex pad shapes we emit).
-pub fn point_inside_polygon(poly: &Polygon, x: f64, y: f64) -> bool {
-    for ring in &poly.rings {
-        if ring_contains(ring, x, y) {
-            return true;
-        }
-    }
-    false
-}
-
-fn ring_contains(ring: &[[f64; 2]], x: f64, y: f64) -> bool {
-    let mut inside = false;
-    let n = ring.len();
-    if n < 3 {
-        return false;
-    }
-    let mut j = n - 1;
-    for i in 0..n {
-        let xi = ring[i][0];
-        let yi = ring[i][1];
-        let xj = ring[j][0];
-        let yj = ring[j][1];
-        let crosses =
-            (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi + f64::EPSILON) + xi;
-        if crosses {
-            inside = !inside;
-        }
-        j = i;
-    }
-    inside
 }
 
 // ---------------------------------------------------------------------------
@@ -797,98 +547,4 @@ pub fn fft_translation_candidates(target: &MaskGrid, source: &MaskGrid) -> Vec<[
             ]
         })
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn brute_label(poly: &Polygon, bounds: [f64; 4], resolution_mm: f64) -> Array2<u16> {
-        let (width, height) = bounds_to_grid_size(bounds, resolution_mm);
-        let mut labels = Array2::<u16>::zeros((height, width));
-        let eps = resolution_mm * POLY_EPS_FRAC;
-        let [pb_min_x, pb_min_y, pb_max_x, pb_max_y] = poly.bounds;
-        let col0 =
-            (((pb_min_x - eps - bounds[0]) / resolution_mm).floor() as isize).max(0) as usize;
-        let col1 = (((pb_max_x + eps - bounds[0]) / resolution_mm).ceil() as isize)
-            .min(width as isize)
-            .max(0) as usize;
-        let row0 =
-            (((pb_min_y - eps - bounds[1]) / resolution_mm).floor() as isize).max(0) as usize;
-        let row1 = (((pb_max_y + eps - bounds[1]) / resolution_mm).ceil() as isize)
-            .min(height as isize)
-            .max(0) as usize;
-        for r in row0..row1 {
-            let y = bounds[1] + ((r as f64) + 0.5) * resolution_mm;
-            for c in col0..col1 {
-                let x = bounds[0] + ((c as f64) + 0.5) * resolution_mm;
-                if point_inside_polygon(poly, x, y) {
-                    labels[(r, c)] = 1;
-                }
-            }
-        }
-        labels
-    }
-
-    #[test]
-    fn scanline_pad_label_matches_point_in_polygon_for_pad_shapes() {
-        let pads = [
-            PadShape {
-                kind: PadKind::Rect,
-                at: [0.13, -0.07],
-                size: [1.7, 0.9],
-                angle_deg: 23.0,
-            },
-            PadShape {
-                kind: PadKind::Circle,
-                at: [0.11, 0.19],
-                size: [1.3, 1.3],
-                angle_deg: 0.0,
-            },
-            PadShape {
-                kind: PadKind::Oval,
-                at: [-0.21, 0.17],
-                size: [2.1, 0.8],
-                angle_deg: -31.0,
-            },
-        ];
-        let resolution_mm = 0.17;
-        for pad in pads {
-            let poly = pad_to_polygon(&pad);
-            let bounds = poly.bounds;
-            let (width, height) = bounds_to_grid_size(bounds, resolution_mm);
-            let mut labels = Array2::<u16>::zeros((height, width));
-            rasterize_polygon_label_into(
-                &poly,
-                bounds,
-                resolution_mm,
-                resolution_mm * POLY_EPS_FRAC,
-                &mut labels,
-                1,
-            );
-            let brute = brute_label(&poly, bounds, resolution_mm);
-            assert_eq!(labels, brute);
-        }
-    }
-
-    #[test]
-    fn pad_labels_keep_lowest_pad_id_for_overlaps() {
-        let pads = vec![
-            PadShape {
-                kind: PadKind::Rect,
-                at: [0.0, 0.0],
-                size: [1.0, 1.0],
-                angle_deg: 0.0,
-            },
-            PadShape {
-                kind: PadKind::Rect,
-                at: [0.0, 0.0],
-                size: [1.0, 1.0],
-                angle_deg: 0.0,
-            },
-        ];
-        let labels = rasterize_labels(&pads, 0.25).expect("labels");
-        assert!(labels.labels.iter().any(|&label| label == 1));
-        assert!(!labels.labels.iter().any(|&label| label == 2));
-    }
 }

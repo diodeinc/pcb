@@ -2,7 +2,11 @@
 //! sit there: pins in holes, leads on lands, body on the board and inside the
 //! drawn outline.
 
-use crate::footprint::{FootprintData, PadShape};
+use anyhow::Result;
+use pcb_ir::geom::ContourSet;
+
+use crate::footprint::FootprintData;
+use crate::geometry;
 use crate::raster::{self, LabelGrid, MaskGrid, RESOLUTION_MM};
 
 /// Model surface this close to the board plane counts as touching it.
@@ -32,10 +36,16 @@ struct Hit {
 }
 
 impl Targets {
-    fn new(shapes: &[PadShape]) -> Self {
+    fn new(shapes: &[ContourSet]) -> Self {
         Self {
             labels: raster::rasterize_labels(shapes, RESOLUTION_MM),
-            centers: shapes.iter().map(|shape| shape.at).collect(),
+            centers: shapes
+                .iter()
+                .map(|shape| {
+                    let center = geometry::centroid(shape);
+                    [center.x, center.y]
+                })
+                .collect(),
         }
     }
 
@@ -118,28 +128,20 @@ pub(super) struct Board {
 }
 
 impl Board {
-    pub(super) fn new(fp: &FootprintData) -> Self {
-        let mut drills: Vec<PadShape> = fp
-            .connected_holes
-            .iter()
-            .chain(&fp.mechanical_drills)
-            .cloned()
-            .collect();
-        let drill_mask = raster::rasterize_pad_union(&drills, RESOLUTION_MM);
-        let (land_numbers, lands): (Vec<String>, Vec<PadShape>) = fp.lands.iter().cloned().unzip();
-        let land_mask = raster::rasterize_pad_union(&lands, RESOLUTION_MM);
+    pub(super) fn new(fp: &FootprintData) -> Result<Self> {
+        let openings = |slack_mm: f64| -> Result<Vec<ContourSet>> {
+            fp.drills().map(|drill| drill.opening(slack_mm)).collect()
+        };
+        let holes = openings(0.0)?;
+        let pin_holes = &holes[..fp.connected_holes.len()];
+        let lands: Vec<ContourSet> = fp.lands.iter().map(|land| land.copper.clone()).collect();
+        let land_mask = raster::rasterize_union(&lands, RESOLUTION_MM);
+        let drill_mask = raster::rasterize_union(&holes, RESOLUTION_MM);
         let copper = [&land_mask, &drill_mask]
             .into_iter()
             .flatten()
             .map(|mask| mask.bounds)
-            .reduce(|a, b| {
-                [
-                    a[0].min(b[0]),
-                    a[1].min(b[1]),
-                    a[2].max(b[2]),
-                    a[3].max(b[3]),
-                ]
-            });
+            .reduce(raster::union_bounds);
         // Imported footprints often draw only a pin-1 mark on a layer.
         let is_outline = |b: &Bounds| {
             const MIN_SHARE: f64 = 0.35;
@@ -149,17 +151,14 @@ impl Board {
                     .all(|&i| b[i + 2] - b[i] >= MIN_SHARE * (c[i + 2] - c[i]))
             })
         };
-        for drill in &mut drills {
-            drill.size = drill.size.map(|size| size + 2.0 * DRILL_SLACK_MM);
-        }
         let fab = fp.fab.filter(is_outline);
-        Self {
+        Ok(Self {
             lands: Targets::new(&lands),
-            land_numbers,
-            drills: Targets::new(&drills),
+            land_numbers: fp.lands.iter().map(|land| land.number.clone()).collect(),
+            drills: Targets::new(&openings(DRILL_SLACK_MM)?),
             connected_drills: fp.connected_holes.len(),
             land_mask,
-            connected_drill_mask: raster::rasterize_pad_union(&fp.connected_holes, RESOLUTION_MM),
+            connected_drill_mask: raster::rasterize_union(pin_holes, RESOLUTION_MM),
             drill_mask,
             body: fab.or_else(|| fp.silk.filter(is_outline)),
             body_slack_mm: if fab.is_some() {
@@ -168,7 +167,7 @@ impl Board {
                 SILK_CLEARANCE_MM
             },
             courtyard: fp.courtyard.filter(is_outline),
-        }
+        })
     }
 }
 

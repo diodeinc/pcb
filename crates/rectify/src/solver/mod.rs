@@ -88,18 +88,18 @@ fn load_step_bytes(fp: &FootprintData) -> Result<Cow<'_, [u8]>> {
 
 fn rank_poses(fp: &FootprintData) -> Result<Vec<CandidateResult>> {
     let mesh = mesh::tessellate(&load_step_bytes(fp)?)?;
-    Ok(rank_mesh_poses(fp, &mesh))
+    rank_mesh_poses(fp, &mesh)
 }
 
 /// The best placement in each rotation, best first.
-fn rank_mesh_poses(fp: &FootprintData, mesh: &MeshData) -> Vec<CandidateResult> {
-    let board = evidence::Board::new(fp);
+fn rank_mesh_poses(fp: &FootprintData, mesh: &MeshData) -> Result<Vec<CandidateResult>> {
+    let board = evidence::Board::new(fp)?;
     let mut ranked: Vec<CandidateResult> = candidate_poses()
         .par_iter()
         .filter_map(|&pose| candidates::best_for_pose(&board, mesh, pose))
         .collect();
     ranked.sort_by(|a, b| b.score.total_cmp(&a.score));
-    ranked
+    Ok(ranked)
 }
 
 #[cfg(test)]
@@ -142,7 +142,7 @@ mod tests {
     /// puts the STEP origin at `offset`, in KiCad's `(offset (xyz ...))` frame.
     fn assert_placed(footprint: &str, mesh: &MeshData, offset: [f64; 3]) {
         let fp = footprint::parse_content(footprint, Path::new("test.kicad_mod")).unwrap();
-        let best = rank_mesh_poses(&fp, mesh).remove(0);
+        let best = rank_mesh_poses(&fp, mesh).unwrap().remove(0);
         let found = [best.translation[0], -best.translation[1], best.z_offset];
         assert_eq!(best.pose, EulerPose { x: 0, y: 0, z: 0 }, "{best:?}");
         for axis in 0..3 {
