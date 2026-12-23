@@ -56,7 +56,7 @@ pub(super) struct Evidence {
 }
 
 pub(super) struct Prepared {
-    /// Overall stackup thickness, when the source states one.
+    /// Nominal thickness for stiffness, or the copper span when omitted.
     pub thickness_mm: Option<f64>,
     pub substrate: ContourSet,
     pub evidence: Vec<Evidence>,
@@ -106,11 +106,6 @@ pub(super) fn prepare(
     footprint: OutlineFootprint,
     resolution: Resolution,
 ) -> Result<Prepared> {
-    let stackup = crate::accessors::IpcAccessor::new(ipc).stackup_details();
-    let thickness_mm = stackup
-        .as_ref()
-        .and_then(|stackup| stackup.overall_thickness_mm)
-        .filter(|t| t.is_finite() && *t > 0.0);
     // Keep small substrate cutouts and courtyard regions; accuracy remains the
     // caller's existing geometry budget (--accuracy-um in the CLI).
     let resolution = resolution.strict();
@@ -130,15 +125,28 @@ pub(super) fn prepare(
     }
     let substrate = board_substrate(imported, resolution)?;
     let (mut evidence, ignored_footprints) = courtyard_evidence(imported, resolution)?;
+    let stackup = if imported.stackups.len() == 1 {
+        crate::accessors::IpcAccessor::new(ipc).stackup_details()
+    } else {
+        None
+    };
     // Clip relative to the same mounting planes as STEP, even when the
     // nominal thickness used for stiffness includes the solder mask.
     let span_mm = stackup
         .as_ref()
         .and_then(|s| crate::step::board_section(imported, s))
         .map(|section| section.surface.1 - section.surface.0)
+        .filter(|t| t.is_finite() && *t > 0.0);
+    let thickness_mm = stackup
+        .and_then(|s| s.overall_thickness_mm)
         .filter(|t| t.is_finite() && *t > 0.0)
-        .unwrap_or(super::placement::PRESET.default_thickness_mm);
-    let models = super::relief::model_evidence(ipc, imported, &substrate, span_mm)?;
+        .or(span_mm);
+    let models = super::relief::model_evidence(
+        ipc,
+        imported,
+        &substrate,
+        span_mm.unwrap_or(super::placement::PRESET.default_thickness_mm),
+    )?;
     let bodies = ContourSet::union_all(resolution, models.iter().map(|m| m.region.clone()))?;
     evidence.extend(models);
     evidence.extend(edge_plating_evidence(

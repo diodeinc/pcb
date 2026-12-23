@@ -2277,6 +2277,30 @@ fn thick_stackup_relief_uses_the_span_between_copper_surfaces() {
     assert!(cuts(
         &xml.replace("<Stackup ", "<Stackup overallThickness=\"1.6\" ")
     ));
+    let report = placement::analyze(&xml, &placement::PRESET, Resolution::default()).unwrap();
+    let thickness = report["placement"]["model"]["thickness_mm"]
+        .as_f64()
+        .unwrap();
+    assert!((thickness - 3.2).abs() < 1e-6);
+}
+
+#[test]
+fn multiple_stackups_never_select_relief_by_declaration_order() {
+    let thin = r#"<Stackup name="flex" overallThickness="0.4"/>"#;
+    let thick = r#"<Stackup name="rigid" overallThickness="3.2"/>"#;
+    for stackups in [format!("{thin}{thick}"), format!("{thick}{thin}")] {
+        // Only the rigid region reaches this tongue, 2.94 mm below the face.
+        let analyze = |x| {
+            let xml = board_with_bodies(&[(x, 3.0, x + 4.0, 7.0)])
+                .replace("<Location x=", r#"<NonstandardAttribute name="diode.model.0.offset_mm" type="STRING" value="0,0,-4.5"/><Location x="#)
+                .replace(SURFACE_LAYERS, &format!("{SURFACE_LAYERS}{stackups}"));
+            placement::analyze(&xml, &placement::PRESET, Resolution::default())
+        };
+        let error = analyze(12.0).unwrap_err().to_string();
+        assert!(error.contains("multiple stackups"), "{error}");
+        let interior = analyze(4.0).unwrap();
+        assert_eq!(interior["placement"]["thickness_source"], "default");
+    }
 }
 
 #[test]

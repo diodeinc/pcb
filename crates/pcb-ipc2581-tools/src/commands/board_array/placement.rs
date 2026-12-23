@@ -101,7 +101,7 @@ pub(super) struct Placement {
 
 /// A board hole stays with the board. An island of frame enclosed by a
 /// relief pocket would come loose, so the router clears it too.
-fn filled_outline(region: &ContourSet) -> ContourSet {
+pub(super) fn filled_outline(region: &ContourSet) -> ContourSet {
     ContourSet::from_regularized(
         region
             .rings

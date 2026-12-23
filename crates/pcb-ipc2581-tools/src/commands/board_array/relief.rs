@@ -192,12 +192,20 @@ pub(super) fn model_evidence(
         placements.push((id, occurrence.root_from_component, indices));
     }
 
+    // Without a region assignment there is no known far face. Keep all
+    // depths for the overhang check, never for generating a pocket.
+    let outline = (design.stackups.len() > 1).then(|| super::placement::filled_outline(board));
+    let depth = if outline.is_some() {
+        f64::INFINITY
+    } else {
+        thickness_mm
+    };
     // Project once in footprint coordinates, regardless of array size.
     let projections = models
         .par_iter()
         .map(|(model, instances)| {
             let data = payloads.get(model.sha256.as_str())?;
-            project(model, data, board.resolution, thickness_mm, |bounds| {
+            project(model, data, board.resolution, depth, |bounds| {
                 instances.iter().all(|&at| inside(bounds.transformed(at)))
             })
             .inspect_err(|err| {
@@ -219,6 +227,12 @@ pub(super) fn model_evidence(
         }
         let region = ContourSet::union_all(board.resolution, parts)?;
         let name = design.resolve(id);
+        if let Some(outline) = &outline {
+            ensure!(
+                region.difference(outline)?.is_empty(),
+                "unsupported input: cannot determine {name}'s overhang clearance with multiple stackups; export a single-stackup board"
+            );
+        }
         evidence.push(Evidence {
             id: format!("model:{name}"),
             label: format!("{name}'s body"),
