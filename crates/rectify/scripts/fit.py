@@ -2,6 +2,8 @@
 # /// script
 # requires-python = ">=3.10"
 # dependencies = ["numpy>=2", "scipy>=1.14"]
+# [tool.ty.analysis]
+# allowed-unresolved-imports = ["numpy.**", "scipy.**"]
 # ///
 """Fit the weights of the rectify placement score.
 
