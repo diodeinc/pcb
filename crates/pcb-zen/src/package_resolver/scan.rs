@@ -35,6 +35,7 @@ pub(crate) fn scan_package_direct_deps(
             .with_context(|| format!("Failed to parse {}", zen_path.display()))?;
 
         for url in extracted.urls {
+            workspace_info.ensure_url_not_patched(&url)?;
             if let Some(ws_url) = workspace_info.package_url_for_url(&url) {
                 anyhow::ensure!(
                     ws_url != package_url,

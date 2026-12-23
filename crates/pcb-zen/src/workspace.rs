@@ -283,15 +283,39 @@ fn add_path_patched_forks<F: FileProvider>(file_provider: &F, info: &mut Workspa
         {
             continue;
         }
-        let config = match PcbToml::from_file(file_provider, &pcb_toml_path) {
-            Ok(config) => config,
-            Err(error) => {
-                info.errors.push(DiscoveryError {
-                    path: pcb_toml_path,
-                    error: format!("{error:#}"),
-                });
-                continue;
-            }
+        // One directory is one package, so a member already there takes the patched URL.
+        let dir = file_provider.canonicalize(&abs).unwrap_or(abs);
+        let member = info
+            .packages
+            .iter()
+            .find(|(_, pkg)| pkg.dir(&info.root) == dir)
+            .map(|(member_url, _)| member_url.clone());
+        if let Some(other) = member.as_ref().filter(|m| root_cfg.patch.contains_key(*m)) {
+            info.errors.push(DiscoveryError {
+                path: info.root.join("pcb.toml"),
+                error: format!("[patch] points both \"{other}\" and \"{url}\" at \"{rel_path}\""),
+            });
+            continue;
+        }
+        let package = match member.and_then(|m| info.packages.remove(&m)) {
+            Some(package) => package,
+            None => match PcbToml::from_file(file_provider, &pcb_toml_path) {
+                Ok(config) => WorkspacePackage {
+                    rel_path: dir
+                        .strip_prefix(&info.root)
+                        .unwrap_or(Path::new(rel_path))
+                        .to_path_buf(),
+                    config,
+                    ..Default::default()
+                },
+                Err(error) => {
+                    info.errors.push(DiscoveryError {
+                        path: pcb_toml_path,
+                        error: format!("{error:#}"),
+                    });
+                    continue;
+                }
+            },
         };
         let version = rel_path
             .starts_with("fork/")
@@ -303,19 +327,8 @@ fn add_path_patched_forks<F: FileProvider>(file_provider: &F, info: &mut Workspa
                     .map(|v| v.to_string())
             })
             .flatten();
-        info.packages.insert(
-            url.clone(),
-            WorkspacePackage {
-                rel_path: PathBuf::from(rel_path),
-                config,
-                version,
-                published_at: None,
-                preferred: false,
-                dirty: false,
-                entrypoints: Vec::new(),
-                symbol_files: Vec::new(),
-            },
-        );
+        info.packages
+            .insert(url.clone(), WorkspacePackage { version, ..package });
     }
 }
 

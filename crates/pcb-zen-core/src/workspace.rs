@@ -149,6 +149,25 @@ impl WorkspaceInfo {
             .map(String::as_str)
     }
 
+    /// Fail if `url` is the workspace's own URL for a directory that `[patch]` renames.
+    pub fn ensure_url_not_patched(&self, url: &str) -> anyhow::Result<()> {
+        let (Some(base), Some(config)) = (self.workspace_base_url(), &self.config) else {
+            return Ok(());
+        };
+        let owner_len = self.package_url_for_url(url).map_or(0, str::len);
+        for patched in config.patch.keys() {
+            let Some(pkg) = self.packages.get(patched) else {
+                continue;
+            };
+            let own = format!("{base}/{}", rel_path_string(&pkg.rel_path));
+            anyhow::ensure!(
+                owner_len >= own.len() || !package_url_covers(&own, url),
+                "'{url}' is in a directory that [patch] uses as '{patched}'; load it by that URL or by a relative path"
+            );
+        }
+        Ok(())
+    }
+
     pub fn package_url_for_path(
         &self,
         file_provider: &dyn FileProvider,

@@ -139,6 +139,42 @@ fn test_publish_check_reports_package_versions() {
 }
 
 #[test]
+fn test_publish_check_plans_path_patched_directory_once() {
+    let mut sb = Sandbox::new();
+    sb.write(
+        "pcb.toml",
+        r#"[workspace]
+pcb-version = "0.4"
+repository = "github.com/aaa/board"
+
+[patch]
+"github.com/other/dep" = { path = "local/DEP" }
+"#,
+    )
+    .write("local/DEP/pcb.toml", "")
+    .write("local/DEP/DEP.zen", "P1 = io(Net)\n")
+    .init_git()
+    .commit("feat: add DEP");
+    let planned_tags = |sb: &mut Sandbox| {
+        let output = sb
+            .run("pcbc", ["publish", "--check"])
+            .stdout_capture()
+            .stderr_null()
+            .run()
+            .unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let packages = report["packages"].as_array().unwrap();
+        packages
+            .iter()
+            .map(|p| p["tag"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(planned_tags(&mut sb), ["local/DEP/v0.1.0"]);
+    sb.tag("local/DEP/v0.1.0");
+    assert!(planned_tags(&mut sb).is_empty());
+}
+
+#[test]
 fn test_publish_check_netlist_dir() {
     let mut sb = Sandbox::new();
     sb.write(
