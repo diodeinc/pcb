@@ -2275,6 +2275,41 @@ fn model_relief_uses_the_placed_body_without_repacking() {
     assert_eq!(missing.rings, unpopulated.rings);
 }
 
+fn assert_stackup_thickness(xml: &str, expected: f64) {
+    let report = placement::analyze(xml, &placement::PRESET, Resolution::default()).unwrap();
+    let placement = &report["placement"];
+    assert_eq!(placement["thickness_source"], "stackup");
+    let thickness = placement["model"]["thickness_mm"].as_f64().unwrap();
+    assert!(
+        (thickness - expected).abs() < 1e-6,
+        "{thickness} != {expected}"
+    );
+}
+
+fn assert_incomplete_stackup(xml: &str) {
+    let err = placement::analyze(xml, &placement::PRESET, Resolution::default()).unwrap_err();
+    assert!(err.to_string().contains("tab stiffness"), "{err}");
+}
+
+#[test]
+fn single_sided_thickness_uses_foil_and_core_without_mask() {
+    let layers = r#"<Layer name="TOP" layerFunction="SIGNAL" side="TOP" polarity="POSITIVE"/>
+      <Layer name="MASK" layerFunction="SOLDERMASK" side="TOP" polarity="POSITIVE"/>
+      <Layer name="CORE" layerFunction="DIELCORE" side="INTERNAL" polarity="POSITIVE"/>
+      <Stackup name="single"><StackupGroup name="g">
+        <StackupLayer layerOrGroupRef="MASK" thickness="0.02"/>
+        <StackupLayer layerOrGroupRef="TOP" thickness="0.035"/>
+        <StackupLayer layerOrGroupRef="CORE" thickness="1.565"/>
+      </StackupGroup></Stackup>"#;
+    let xml = board_fixture(layers, "", &rectangle(0.0, 0.0, 13.0, 10.0), "");
+    let bottom = xml.replace("TOP", "BOTTOM").replace("1.565", "0.765");
+    assert_stackup_thickness(&xml, 1.6);
+    assert_stackup_thickness(&bottom, 0.8);
+    assert_incomplete_stackup(&xml.replace(" thickness=\"0.035\"", ""));
+    assert_incomplete_stackup(&xml.replace(" thickness=\"1.565\"", ""));
+    assert_incomplete_stackup(&xml.replace(TOP_LAYER.trim(), SURFACE_LAYERS));
+}
+
 #[test]
 fn thick_stackup_relief_uses_the_span_between_copper_surfaces() {
     // The tongue lies 2.57 to 2.95 mm below the top face, outside the
@@ -2313,23 +2348,13 @@ fn thick_stackup_relief_uses_the_span_between_copper_surfaces() {
     assert!(cuts(
         &xml.replace("<Stackup ", "<Stackup overallThickness=\"1.6\" ")
     ));
-    let report = placement::analyze(&xml, &placement::PRESET, Resolution::default()).unwrap();
-    let thickness = report["placement"]["model"]["thickness_mm"]
-        .as_f64()
-        .unwrap();
-    assert!((thickness - 3.2).abs() < 1e-6);
+    assert_stackup_thickness(&xml, 3.2);
 
     // Explicit zero prepreg is measured. Missing prepreg, zero foil and
     // no dielectric separation cannot establish a usable span.
-    for invalid in [
-        xml.replace(" thickness=\"0\"", ""),
-        xml.replacen("0.035", "0", 1),
-        xml.replace("3.13", "0"),
-    ] {
-        let err =
-            placement::analyze(&invalid, &placement::PRESET, Resolution::default()).unwrap_err();
-        assert!(err.to_string().contains("tab stiffness"), "{err}");
-    }
+    assert_incomplete_stackup(&xml.replace(" thickness=\"0\"", ""));
+    assert_incomplete_stackup(&xml.replacen("0.035", "0", 1));
+    assert_incomplete_stackup(&xml.replace("3.13", "0"));
 
     // A second region can omit the total while specifying every layer.
     let flex = xml.replace("3.13", "0.33").replace(
@@ -2337,16 +2362,9 @@ fn thick_stackup_relief_uses_the_span_between_copper_surfaces() {
         r#"<Stackup name="rigid" overallThickness="1.6"/><Stackup name="flex">"#,
     );
     let interior = flex.replace("<Location x=\"11\"", "<Location x=\"4\"");
-    let report = placement::analyze(&interior, &placement::PRESET, Resolution::default()).unwrap();
-    let thickness = report["placement"]["model"]["thickness_mm"]
-        .as_f64()
-        .unwrap();
-    assert!((thickness - 0.4).abs() < 1e-6);
+    assert_stackup_thickness(&interior, 0.4);
     // STEP can draw an unspecified foil, but it cannot certify its stiffness.
-    let incomplete = interior.replacen(" thickness=\"0.035\"", "", 1);
-    let err =
-        placement::analyze(&incomplete, &placement::PRESET, Resolution::default()).unwrap_err();
-    assert!(err.to_string().contains("tab stiffness"), "{err}");
+    assert_incomplete_stackup(&interior.replacen(" thickness=\"0.035\"", "", 1));
 }
 
 #[test]

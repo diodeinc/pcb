@@ -196,61 +196,54 @@ pub(crate) struct BoardSection {
     core: f64,
     /// Bottom and top mounting planes in the STEP scene, in mm.
     pub(crate) surface: (f64, f64),
-    /// Copper-to-copper span without any assumed foil thicknesses.
+    /// Structural span without any assumed foil thicknesses.
     pub(crate) measured_span_mm: Option<f64>,
 }
 
 pub(crate) fn board_section(design: &Design, stackup: &StackupDetails) -> Option<BoardSection> {
-    // Each side's outer copper and its thickness, which the stackup's outer
-    // conductors give when it lists them.
-    let conductors: Vec<_> = (stackup.layers.iter())
-        .filter(|layer| layer.layer_type == StackupLayerType::Conductor)
-        .collect();
     let copper =
         [Side::Top, Side::Bottom].map(|side| layers_of(design, LayerRole::Copper, side).next());
-    let foil = [conductors.first(), conductors.last()].map(|layer| {
-        layer
-            .and_then(|layer| layer.thickness_mm)
-            .unwrap_or(DEFAULT_COPPER_MM)
-    });
-    let foil = [0, 1].map(|i| copper[i].map_or(0.0, |_| foil[i]));
-    // The core is the dielectrics and inner copper between the outer foils,
-    // as pcb-step builds a KiCad board's, when the stackup gives each layer
-    // its thickness and puts a dielectric between every two foils; else the
-    // stated thickness less the foils, whatever it was measured over.
+    let layers = &stackup.layers;
     let conductor = |layer: &StackupLayerInfo| layer.layer_type == StackupLayerType::Conductor;
-    let mut measured_span_mm = None;
-    let inner = match (
-        stackup.layers.iter().position(conductor),
-        stackup.layers.iter().rposition(conductor),
-    ) {
-        (Some(first), Some(last)) if first < last => {
-            let between = &stackup.layers[first + 1..last];
+    let outer = [
+        layers.iter().position(conductor),
+        layers.iter().rposition(conductor),
+    ];
+    let thickness = |layer: &StackupLayerInfo| {
+        let mm = layer.thickness_mm?;
+        (mm.is_finite() && mm >= 0.0 && (mm > 0.0 || !conductor(layer))).then_some(mm)
+    };
+    let foil = outer.map(|index| thickness(&layers[index?]));
+    // A single exposed foil has dielectric backing instead of a second
+    // foil. Don't infer that backing from a truncated two-sided stackup.
+    let inner = match outer {
+        [Some(first), Some(last)] if first < last => {
+            let between = &layers[first + 1..last];
             let separated = between.split(conductor).all(|gap| {
-                gap.iter().any(|layer| {
-                    layer.layer_type.is_dielectric() && layer.thickness_mm.is_some_and(|t| t > 0.0)
-                })
+                gap.iter()
+                    .any(|l| l.layer_type.is_dielectric() && thickness(l).is_some_and(|t| t > 0.0))
             });
-            if separated {
-                measured_span_mm = stackup.layers[first..=last]
-                    .iter()
-                    .map(|layer| {
-                        let mm = layer.thickness_mm?;
-                        (mm.is_finite() && mm >= 0.0 && (mm > 0.0 || !conductor(layer)))
-                            .then_some(mm)
-                    })
-                    .sum();
-            }
-            (between.iter().map(|layer| layer.thickness_mm))
+            between
+                .iter()
+                .map(thickness)
                 .sum::<Option<f64>>()
                 .filter(|_| separated)
         }
+        [Some(_), Some(_)] if copper[0].is_some() != copper[1].is_some() => layers
+            .iter()
+            .filter(|l| l.layer_type.is_dielectric())
+            .map(thickness)
+            .sum::<Option<f64>>()
+            .filter(|t| *t > 0.0),
         _ => None,
     };
-    let core = match inner {
-        Some(core) => core,
-        None => stackup.overall_thickness_mm? - foil[0] - foil[1],
-    };
+    // STEP may draw default foils, but stiffness needs measured values.
+    let measured_span_mm = inner.and_then(|core| {
+        let bottom = if outer[0] == outer[1] { 0.0 } else { foil[1]? };
+        Some(core + foil[0]? + bottom)
+    });
+    let foil = [0, 1].map(|i| copper[i].map_or(0.0, |_| foil[i].unwrap_or(DEFAULT_COPPER_MM)));
+    let core = inner.or_else(|| stackup.overall_thickness_mm.map(|t| t - foil[0] - foil[1]))?;
     Some(BoardSection {
         copper,
         core,
