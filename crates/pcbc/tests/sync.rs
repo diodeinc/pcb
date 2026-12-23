@@ -937,6 +937,62 @@ fn test_sync_check_writes_nothing_on_drift() {
     );
 }
 
+#[test]
+fn sync_fix_and_publish_leave_a_package_patched_from_outside_alone() {
+    // Nothing imports modules/M, so syncing this manifest would drop the entry.
+    let outside_manifest = "[dependencies]\n\"github.com/acme/ws/modules/M\" = \"0.1.0\"\n";
+    // `pcb fix` would drop the redundant name.
+    let outside_source = "value = config(\"value\", str, default = \"10k\")\nA = io(Net)\n";
+    let mut sandbox = Sandbox::new();
+    sandbox
+        .write("dep/pcb.toml", outside_manifest)
+        .write("dep/DEP.zen", outside_source)
+        .write(
+            "ws/pcb.toml",
+            format!("{PCB_TOML}repository = \"github.com/acme/ws\"\n[patch]\n\"github.com/other/dep\" = {{ path = \"../dep\" }}\n"),
+        )
+        .write("ws/modules/M/pcb.toml", "")
+        .write("ws/modules/M/M.zen", "A = io(Net)\n")
+        .write("ws/boards/B/pcb.toml", "")
+        .write(
+            "ws/boards/B/B.zen",
+            "Dep = Module(\"github.com/other/dep/DEP.zen\")\nDep(name = \"D\", A = Net(\"N\"))\n",
+        )
+        .cwd("ws")
+        .init_git()
+        .commit("feat: add workspace");
+
+    let output = run_pcbc_unchecked(&mut sandbox, ["sync"]);
+    assert!(output.status.success(), "{}", command_output(&output));
+    assert_eq!(
+        read_sandbox_file(&sandbox, "../dep/pcb.toml"),
+        outside_manifest
+    );
+    assert!(
+        read_sandbox_file(&sandbox, "boards/B/pcb.toml").contains("\"github.com/other/dep\""),
+        "the board still records the patched dependency"
+    );
+
+    let output = run_pcbc_unchecked(&mut sandbox, ["fix"]);
+    assert!(output.status.success(), "{}", command_output(&output));
+    assert_eq!(
+        read_sandbox_file(&sandbox, "../dep/DEP.zen"),
+        outside_source
+    );
+
+    let output = run_pcbc_unchecked(&mut sandbox, ["publish", "--check", "--bump=minor"]);
+    assert!(output.status.success(), "{}", command_output(&output));
+    let plan: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let mut paths: Vec<_> = plan["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|package| package["path"].as_str().unwrap())
+        .collect();
+    paths.sort();
+    assert_eq!(paths, ["boards/B", "modules/M"]);
+}
+
 /// `pcb update` is disabled; use `pcb add -u` instead.
 #[test]
 fn test_update_rejected_on_hydrated_workspace() {

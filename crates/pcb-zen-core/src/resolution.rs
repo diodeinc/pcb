@@ -181,7 +181,7 @@ pub fn build_package_roots<'a>(
     )]);
 
     let mut has_root_package = false;
-    for (url, pkg) in &workspace_info.packages {
+    for (url, pkg) in workspace_info.all_packages() {
         has_root_package |= pkg.rel_path.as_os_str().is_empty();
         roots.insert(url.clone(), pkg.dir(&workspace_info.root));
     }
@@ -224,7 +224,7 @@ fn resolve_package_deps<R: PackagePathResolver>(
                 && let Some(path_str) = &d.path
             {
                 Some(base_dir.join(path_str))
-            } else if let Some(member) = workspace.packages.get(url) {
+            } else if let Some(member) = workspace.package(url) {
                 Some(member.dir(&workspace.root))
             } else {
                 match spec {
@@ -284,9 +284,8 @@ pub fn build_resolution_map<F: FileProvider, R: PackagePathResolver>(
     closure: &HashMap<ModuleLine, Version>,
 ) -> HashMap<PathBuf, BTreeMap<String, PathBuf>> {
     let mut results: HashMap<PathBuf, BTreeMap<String, PathBuf>> = workspace
-        .packages
-        .values()
-        .map(|pkg| {
+        .all_packages()
+        .map(|(_, pkg)| {
             let dir = pkg.dir(&workspace.root);
             let deps = resolve_package_deps(resolver, workspace, &dir, &pkg.config);
             (dir, deps)
@@ -406,7 +405,7 @@ pub fn selected_remote_from_hydrated_manifest(
     package_url: &str,
 ) -> Result<BTreeMap<FrozenDepId, Version>> {
     let default_config;
-    let config = if let Some(package) = workspace.packages.get(package_url) {
+    let config = if let Some(package) = workspace.package(package_url) {
         &package.config
     } else if workspace.packages.is_empty() && package_url == LOCAL_WORKSPACE_ROOT_URL {
         default_config = PcbToml::default();
@@ -419,10 +418,7 @@ pub fn selected_remote_from_hydrated_manifest(
     let ws_base = workspace.workspace_base_url();
     for (dep_url, spec) in &config.dependencies.direct {
         let is_remote = !is_stdlib_module_path(dep_url)
-            && !workspace
-                .packages
-                .keys()
-                .any(|pkg_url| package_url_covers(pkg_url, dep_url))
+            && workspace.package_url_for_url(dep_url).is_none()
             && ws_base.as_deref() != Some(dep_url.as_str())
             && !matches!(spec, DependencySpec::Detailed(d) if d.path.is_some());
         if is_remote {
@@ -442,7 +438,7 @@ pub fn selected_remote_from_hydrated_manifest(
             );
         }
         // Sibling packages recorded for outside consumers resolve locally here.
-        if workspace.packages.contains_key(&dep_id.path)
+        if workspace.package(&dep_id.path).is_some()
             || ws_base.as_deref() == Some(dep_id.path.as_str())
         {
             continue;
@@ -578,8 +574,7 @@ impl PackageIndexes {
         file_roots.extend(own_roots);
 
         let rel_dirs = workspace_info
-            .packages
-            .iter()
+            .all_packages()
             .map(|(url, pkg)| (pkg.rel_path.clone(), url.clone()))
             .collect();
 
@@ -624,6 +619,7 @@ impl ResolutionResult {
                 cache_dir: PathBuf::new(),
                 config: None,
                 packages: BTreeMap::new(),
+                outside_packages: BTreeMap::new(),
                 errors: vec![],
             },
             FrozenResolutionSet::new(),
@@ -689,9 +685,10 @@ impl ResolutionResult {
     ) -> Option<&str> {
         let canonical_root = canonical_or(file_provider, &self.workspace_info.root);
         let canonical_path = canonical_or(file_provider, path);
+        // `rel_path` is absolute for packages outside the workspace.
         canonical_path
             .strip_prefix(&canonical_root)
-            .ok()?
+            .unwrap_or(&canonical_path)
             .ancestors()
             .find_map(|dir| self.indexes.rel_dirs.get(dir))
             .map(String::as_str)
@@ -704,7 +701,10 @@ impl ResolutionResult {
         file: &Path,
     ) -> Option<String> {
         let url = self.workspace_package_url_for_path(file_provider, file)?;
-        let dir = self.workspace_info.packages[url].dir(&self.workspace_info.root);
+        let dir = self
+            .workspace_info
+            .package(url)?
+            .dir(&self.workspace_info.root);
         let rel = file.strip_prefix(canonical_or(file_provider, &dir)).ok()?;
         file_provider
             .exists(file)
@@ -843,6 +843,7 @@ mod tests {
                 cache_dir: PathBuf::new(),
                 config: None,
                 packages: BTreeMap::new(),
+                outside_packages: BTreeMap::new(),
                 errors: vec![],
             },
             BTreeMap::from([(
@@ -889,6 +890,7 @@ mod tests {
                 cache_dir: PathBuf::new(),
                 config: None,
                 packages: BTreeMap::from([(workspace_url.to_string(), package)]),
+                outside_packages: BTreeMap::new(),
                 errors: vec![],
             },
             BTreeMap::from([(
@@ -928,6 +930,7 @@ mod tests {
                     cache_dir: PathBuf::new(),
                     config: None,
                     packages: BTreeMap::new(),
+                    outside_packages: BTreeMap::new(),
                     errors: vec![],
                 },
                 BTreeMap::from([(
@@ -981,6 +984,7 @@ mod tests {
                 cache_dir: PathBuf::new(),
                 config: None,
                 packages: BTreeMap::new(),
+                outside_packages: BTreeMap::new(),
                 errors: vec![],
             },
             BTreeMap::from([(
@@ -1033,6 +1037,7 @@ mod tests {
                 cache_dir: PathBuf::new(),
                 config: None,
                 packages: BTreeMap::new(),
+                outside_packages: BTreeMap::new(),
                 errors: vec![],
             },
             BTreeMap::from([
@@ -1088,6 +1093,7 @@ mod tests {
                 cache_dir: PathBuf::new(),
                 config: None,
                 packages: BTreeMap::new(),
+                outside_packages: BTreeMap::new(),
                 errors: vec![],
             },
             BTreeMap::from([
@@ -1142,6 +1148,7 @@ mod tests {
                 cache_dir: PathBuf::new(),
                 config: None,
                 packages: BTreeMap::new(),
+                outside_packages: BTreeMap::new(),
                 errors: vec![],
             },
             BTreeMap::from([
@@ -1185,6 +1192,7 @@ mod tests {
             cache_dir: global_cache.clone(),
             config: None,
             packages: BTreeMap::new(),
+            outside_packages: BTreeMap::new(),
             errors: vec![],
         };
 
@@ -1208,6 +1216,7 @@ mod tests {
                 cache_dir: PathBuf::new(),
                 config: None,
                 packages: BTreeMap::new(),
+                outside_packages: BTreeMap::new(),
                 errors: vec![],
             },
             FrozenResolutionSet::new(),
@@ -1283,6 +1292,7 @@ mod tests {
                     symbol_files: Vec::new(),
                 },
             )]),
+            outside_packages: BTreeMap::new(),
             errors: vec![],
         };
         let stable_line = ModuleLine::new(dep_url.clone(), &stable_version);

@@ -56,6 +56,7 @@ gerberx2 = { workspace = true }
 odbpp = { workspace = true }
 pcb-ir = { workspace = true }
 similar = { workspace = true }
+path-slash = { workspace = true }
 pathdiff = { workspace = true }
 petgraph = { workspace = true }
 starlark = { workspace = true }

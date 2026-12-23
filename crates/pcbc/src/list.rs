@@ -150,7 +150,7 @@ fn build_list() -> Result<Vec<Module>> {
         version: Some(Version::parse(TOOLCHAIN_VERSION)?),
         dir: workspace.workspace_stdlib_dir(),
     };
-    let packages = workspace.packages.iter().map(|(url, package)| Module {
+    let packages = workspace.all_packages().map(|(url, package)| Module {
         path: url.clone(),
         version: None,
         dir: package.dir(&workspace.root),

@@ -1,10 +1,12 @@
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
+use path_slash::PathExt;
 use pcb_zen::{copy_dir_all, git};
 use pcb_zen_core::resolution::{FrozenPackageIdentity, FrozenResolutionMap, ResolutionResult};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use toml_edit::{DocumentMut, Item, Table, value};
 use tracing::{info_span, instrument};
 
 pub(crate) struct MetadataInput<'a> {
@@ -54,18 +56,18 @@ fn stage_frozen_source_bundle(
     let workspace_info = &plan.resolution.workspace_info;
     fs::create_dir_all(plan.staged_src)?;
 
-    let root_pcb_toml = workspace_info.root.join("pcb.toml");
-    if root_pcb_toml.exists() {
-        fs::copy(&root_pcb_toml, plan.staged_src.join("pcb.toml"))?;
-    }
-
     let excluded_roots = source_bundle_excluded_roots(workspace_info);
 
+    let config = workspace_info.config.as_ref();
+    let mut staged_patches = Table::new();
     for (root, package) in &frozen.packages {
         match &package.identity {
             FrozenPackageIdentity::Workspace(url) => {
                 let rel_path = workspace_package_rel_path(workspace_info, url)?;
-                copy_dir_all(root, &plan.staged_src.join(rel_path), &excluded_roots)?;
+                copy_dir_all(root, &plan.staged_src.join(&rel_path), &excluded_roots)?;
+                if config.is_some_and(|config| config.patch.contains_key(url)) {
+                    staged_patches[url]["path"] = value(rel_path.to_slash_lossy().as_ref());
+                }
             }
             FrozenPackageIdentity::Remote { dep_id, version } => {
                 let dst = plan
@@ -77,6 +79,17 @@ fn stage_frozen_source_bundle(
             }
             FrozenPackageIdentity::Stdlib => {}
         }
+    }
+
+    // A patch must point at a package in the archive. This comes last because staging the
+    // root package copies its original manifest.
+    let root_pcb_toml = workspace_info.root.join("pcb.toml");
+    if root_pcb_toml.exists() {
+        let mut manifest: DocumentMut = fs::read_to_string(&root_pcb_toml)?.parse()?;
+        if let Some(patches) = manifest.get_mut("patch") {
+            *patches = Item::Table(staged_patches);
+        }
+        fs::write(plan.staged_src.join("pcb.toml"), manifest.to_string())?;
     }
 
     Ok(())

@@ -662,7 +662,7 @@ impl EvalContextConfig {
         let workspace = &self.resolution.workspace_info;
         if scope
             .package_url()
-            .is_some_and(|url| workspace.packages.contains_key(url))
+            .is_some_and(|url| workspace.package(url).is_some())
         {
             workspace.ensure_url_not_patched(&full_url)?;
         }

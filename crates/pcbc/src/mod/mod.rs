@@ -287,7 +287,7 @@ fn validate_mod_add_target(workspace: &WorkspaceInfo, module_path: &str) -> Resu
     if is_stdlib_module_path(module_path) {
         bail!("does not support stdlib module paths: {}", module_path);
     }
-    if workspace.packages.contains_key(module_path)
+    if workspace.package(module_path).is_some()
         || workspace.workspace_base_url().as_deref() == Some(module_path)
     {
         bail!(
@@ -304,7 +304,7 @@ fn is_remote_dependency(
     spec: &DependencySpec,
 ) -> bool {
     !is_stdlib_module_path(module_path)
-        && !workspace.packages.contains_key(module_path)
+        && workspace.package(module_path).is_none()
         && workspace.workspace_base_url().as_deref() != Some(module_path)
         && !matches!(spec, DependencySpec::Detailed(detail) if detail.path.is_some())
 }

@@ -1,11 +1,11 @@
 //! Workspace introspection and package discovery.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use path_slash::PathExt;
-use pcb_zen_core::config::PcbToml;
+use pcb_zen_core::config::{PatchSpec, PcbToml};
 use pcb_zen_core::{DefaultFileProvider, FileProvider};
 use semver::Version;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::thread;
 use tracing::{info_span, instrument};
@@ -97,7 +97,11 @@ impl WorkspaceInfoExt for WorkspaceInfo {
         if provider.exists(&root_toml) {
             self.config = Some(PcbToml::from_file(&provider, &root_toml)?);
         }
-        for pkg in self.packages.values_mut() {
+        for pkg in self
+            .packages
+            .values_mut()
+            .chain(self.outside_packages.values_mut())
+        {
             pkg.config = PcbToml::from_file(&provider, &pkg.dir(&self.root).join("pcb.toml"))?;
         }
         Ok(())
@@ -188,8 +192,8 @@ pub fn get_workspace_info<F: FileProvider>(
         let _span = info_span!("discover_workspace_packages").entered();
         pcb_zen_core::workspace::get_workspace_info(file_provider, start_path)?
     };
-    let _span = info_span!("add_path_patched_forks").entered();
-    add_path_patched_forks(file_provider, &mut info);
+    let _span = info_span!("apply_path_patches").entered();
+    apply_path_patches(file_provider, &mut info);
     Ok(info)
 }
 
@@ -267,69 +271,92 @@ pub fn enrich_git_metadata(info: &mut WorkspaceInfo, tags: Vec<git::Tag>) -> Vec
     changed_paths
 }
 
-fn add_path_patched_forks<F: FileProvider>(file_provider: &F, info: &mut WorkspaceInfo) {
-    let Some(root_cfg) = info.config.as_ref() else {
-        return;
-    };
-    for (url, patch) in &root_cfg.patch {
-        let Some(rel_path) = patch.path.as_ref() else {
-            continue;
-        };
-        let abs = info.root.join(rel_path);
-        let pcb_toml_path = abs.join("pcb.toml");
-        if !abs.starts_with(&info.root)
-            || !file_provider.exists(&pcb_toml_path)
-            || info.packages.contains_key(url)
-        {
-            continue;
+fn apply_path_patches<F: FileProvider>(file_provider: &F, info: &mut WorkspaceInfo) {
+    let patches = info
+        .config
+        .as_ref()
+        .map(|config| config.patch.clone())
+        .unwrap_or_default();
+    for url in patches.keys() {
+        if let Err(error) = apply_path_patch(file_provider, info, &patches, url) {
+            info.errors
+                .push(error.downcast().unwrap_or_else(|error| DiscoveryError {
+                    path: info.root.join("pcb.toml"),
+                    error: format!("{error:#}"),
+                }));
         }
-        // One directory is one package, so a member already there takes the patched URL.
-        let dir = file_provider.canonicalize(&abs).unwrap_or(abs);
-        let member = info
-            .packages
-            .iter()
-            .find(|(_, pkg)| pkg.dir(&info.root) == dir)
-            .map(|(member_url, _)| member_url.clone());
-        if let Some(other) = member.as_ref().filter(|m| root_cfg.patch.contains_key(*m)) {
-            info.errors.push(DiscoveryError {
-                path: info.root.join("pcb.toml"),
-                error: format!("[patch] points both \"{other}\" and \"{url}\" at \"{rel_path}\""),
-            });
-            continue;
-        }
-        let package = match member.and_then(|m| info.packages.remove(&m)) {
-            Some(package) => package,
-            None => match PcbToml::from_file(file_provider, &pcb_toml_path) {
-                Ok(config) => WorkspacePackage {
-                    rel_path: dir
-                        .strip_prefix(&info.root)
-                        .unwrap_or(Path::new(rel_path))
-                        .to_path_buf(),
-                    config,
-                    ..Default::default()
-                },
-                Err(error) => {
-                    info.errors.push(DiscoveryError {
-                        path: pcb_toml_path,
-                        error: format!("{error:#}"),
-                    });
-                    continue;
-                }
-            },
-        };
-        let version = rel_path
-            .starts_with("fork/")
-            .then(|| {
-                Path::new(rel_path)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .and_then(|s| Version::parse(s).ok())
-                    .map(|v| v.to_string())
-            })
-            .flatten();
-        info.packages
-            .insert(url.clone(), WorkspacePackage { version, ..package });
     }
+}
+
+/// Make `url` name the package in the directory that its `[patch]` path points at.
+fn apply_path_patch<F: FileProvider>(
+    file_provider: &F,
+    info: &mut WorkspaceInfo,
+    patches: &BTreeMap<String, PatchSpec>,
+    url: &str,
+) -> Result<()> {
+    let not_applied = format!("[patch] for \"{url}\" cannot be applied");
+    let path = patches[url]
+        .path
+        .as_ref()
+        .with_context(|| format!("{not_applied}: only `path` patches are supported"))?;
+    // Evaluation compares canonical paths, so `..` and symlinks must not survive here.
+    let dir = file_provider
+        .canonicalize(&info.root.join(path))
+        .ok()
+        .filter(|dir| file_provider.exists(&dir.join("pcb.toml")))
+        .with_context(|| format!("{not_applied}: no pcb.toml found in \"{path}\""))?;
+    if let Some(member) = info.packages.get(url) {
+        let member_dir = member.dir(&info.root);
+        anyhow::ensure!(
+            member_dir == dir,
+            "{not_applied}: it is already a workspace package at {}",
+            member_dir.display()
+        );
+        return Ok(());
+    }
+
+    // One directory is one package, so a member already there takes the patched URL.
+    let owner = info
+        .all_packages()
+        .find(|(_, pkg)| pkg.dir(&info.root) == dir)
+        .map(|(owner, _)| owner.clone());
+    if let Some(other) = owner.as_ref().filter(|owner| patches.contains_key(*owner)) {
+        anyhow::bail!("[patch] points both \"{other}\" and \"{url}\" at \"{path}\"");
+    }
+    let mut package = match owner.and_then(|owner| info.packages.remove(&owner)) {
+        Some(member) => member,
+        None => {
+            let manifest = dir.join("pcb.toml");
+            let config =
+                PcbToml::from_file(file_provider, &manifest).map_err(|error| DiscoveryError {
+                    path: manifest,
+                    error: format!("{error:#}"),
+                })?;
+            WorkspacePackage {
+                config,
+                ..Default::default()
+            }
+        }
+    };
+    let packages = match dir.strip_prefix(&info.root) {
+        Ok(rel_path) => {
+            package.rel_path = rel_path.to_path_buf();
+            &mut info.packages
+        }
+        Err(_) => {
+            package.rel_path = dir;
+            &mut info.outside_packages
+        }
+    };
+    package.version = package
+        .rel_path
+        .strip_prefix("fork")
+        .ok()
+        .and_then(|path| Version::parse(path.file_name()?.to_str()?).ok())
+        .map(|version| version.to_string());
+    packages.insert(url.to_string(), package);
+    Ok(())
 }
 
 #[cfg(test)]

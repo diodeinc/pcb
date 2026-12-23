@@ -1335,3 +1335,110 @@ fn workspace_stdlib_directory_gets_the_prelude_and_binding_diagnostics() {
         "{build}"
     );
 }
+
+#[test]
+fn path_patches_apply_wherever_they_point_or_fail() {
+    let mut sandbox = Sandbox::new();
+    let root = sandbox.root_path().canonicalize().unwrap();
+    // The vendored release is what a dropped patch would silently build.
+    for (dir, name) in [
+        ("dep/DEP", "OUTSIDE"),
+        ("ws/fork/DEP", "INSIDE"),
+        ("ws/vendor/github.com/other/dep/1.0.0", "RELEASED"),
+    ] {
+        sandbox
+            .write(format!("{dir}/pcb.toml"), "")
+            .write(format!("{dir}/DEP.kicad_mod"), TEST_KICAD_MOD)
+            .write(
+                format!("{dir}/DEP.kicad_sym"),
+                r#"(kicad_symbol_lib (version 20211014) (generator test)
+  (symbol "DEP" (property "Reference" "U" (id 0) (at 0 0 0))
+    (symbol "DEP_1_1" (pin passive line (at 0 0 0) (length 1) (name "A") (number "1")))))"#,
+            )
+            .write(
+                format!("{dir}/DEP.zen"),
+                format!(
+                    r#"A = io(Net)
+print("built {name}")
+Component(name = "U", symbol = Symbol(library = "DEP.kicad_sym"), footprint = File("DEP.kicad_mod"), pins = {{"A": A}})
+"#
+                ),
+            );
+    }
+    std::os::unix::fs::symlink("../../dep/DEP", root.join("ws/fork/LINK")).unwrap();
+    sandbox
+        .write(
+            "ws/app/pcb.toml",
+            "[dependencies]\n\"github.com/other/dep\" = \"1.0.0\"\n",
+        )
+        .write(
+            "ws/app/app.zen",
+            "Dep = Module(\"github.com/other/dep/DEP.zen\")\nDep(name = \"D\", A = Net(\"N\"))\n",
+        )
+        .cwd("ws");
+
+    let absolute = format!("path = {:?}", root.join("dep/DEP"));
+    for (patch, expected) in [
+        (absolute.as_str(), Ok("built OUTSIDE")),
+        ("path = \"../dep/DEP\"", Ok("built OUTSIDE")),
+        ("path = \"fork/LINK\"", Ok("built OUTSIDE")),
+        ("path = \"app/../fork/DEP\"", Ok("built INSIDE")),
+        (
+            "path = \"../dep/TYPO\"",
+            Err("no pcb.toml found in \"../dep/TYPO\""),
+        ),
+        (
+            "branch = \"main\"",
+            Err("only `path` patches are supported"),
+        ),
+    ] {
+        sandbox.write(
+            "pcb.toml",
+            format!("[workspace]\npcb-version = \"0.4\"\n\n[patch]\n\"github.com/other/dep\" = {{ {patch} }}\n"),
+        );
+        let output = sandbox.snapshot_run("pcbc", ["build", "--offline", "app/app.zen"]);
+        let (code, text) = match expected {
+            Ok(text) => ("Exit Code: 0", text),
+            Err(text) => ("Exit Code: 1", text),
+        };
+        assert!(
+            output.contains(code) && output.contains(text),
+            "{patch}:\n{output}"
+        );
+    }
+
+    // A relative load of the same directory is a load of the patched package.
+    let output = sandbox
+        .write(
+            "pcb.toml",
+            format!("[workspace]\npcb-version = \"0.4\"\n\n[patch]\n\"github.com/other/dep\" = {{ {absolute} }}\n"),
+        )
+        .write(
+            "app/app.zen",
+            "Dep = Module(\"../../dep/DEP/DEP.zen\")\nDep(name = \"D\", A = Net(\"N\"))\n",
+        )
+        .snapshot_run("pcbc", ["build", "--offline", "app/app.zen"]);
+    assert!(
+        output.contains("Exit Code: 0") && output.contains("built OUTSIDE"),
+        "{output}"
+    );
+}
+
+#[test]
+fn unused_outside_patch_does_not_block_an_offline_root_build() {
+    let mut sandbox = Sandbox::new();
+    let output = sandbox
+        .write(
+            "dep/pcb.toml",
+            "[dependencies]\n\"github.com/other/uncached\" = \"1.0.0\"\n",
+        )
+        .write(
+            "ws/pcb.toml",
+            "[workspace]\npcb-version = \"0.4\"\n\n[patch]\n\"github.com/other/dep\" = { path = \"../dep\" }\n",
+        )
+        .write("ws/app/pcb.toml", "")
+        .write("ws/app/app.zen", "x = 1\n")
+        .cwd("ws")
+        .snapshot_run("pcbc", ["build", "--offline"]);
+    assert!(output.contains("Exit Code: 0"), "{output}");
+}
