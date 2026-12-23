@@ -50,10 +50,12 @@ For each footprint, the solver:
 All footprint types use the same score. It is a weighted sum of how a real part
 would sit on the board:
 
-- Every land has a lead on it, near its center, and no patch of contact joins
-  two lands.
+- Every land has a lead on it, near its center, and the lead stays on the land.
+  A lead is a patch of one material at the board plane. A patch that joins lands
+  of different numbers is the plastic body, not a lead.
 - Every connected drill has a pin through it and every mechanical drill a peg,
-  near the center. Nothing else goes through the board.
+  near the center. Nothing else goes through the board. A body that covers a
+  drill is not a pin.
 - The body rests on the board and matches the drawn outline.
 - `Z = 0` of the STEP file is the board plane, and the model's `+Z` or `+Y`
   axis points away from the board. These are conventions, so they count for less
@@ -67,9 +69,12 @@ with a known transform: KiCad library parts and parts from real boards. See
 "Fit the score weights" below.
 
 The solver cannot tell apart placements that fit equally well, such as a
-symmetric part turned by 180 degrees. Parts that hang below the board edge and
-bodies that stand off the board without a supporting surface often get the wrong
-height.
+symmetric part turned by 180 degrees. In a model of one color, it cannot tell
+flush terminals from the body, so a leadless part can end up upside down. The
+same can happen when faces of two materials overlap at the same height: the
+solver sees only the material with more triangles in the model. Parts that hang
+below the board edge and bodies that stand off the board without a supporting
+surface often get the wrong height.
 
 ## Developer commands
 

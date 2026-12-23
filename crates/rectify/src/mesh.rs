@@ -2,12 +2,16 @@
 
 use anyhow::{Result, anyhow};
 
-/// Tessellated STEP mesh: flat vertices (3*N f64) and triangle indices
-/// (3*M u32). Kept dense and flat for fast transform and rasterization.
+/// Tessellated STEP mesh: flat vertices (3*N f64), triangle indices (3*M u32)
+/// and triangle materials (M u16). Kept dense and flat for fast transform and
+/// rasterization.
 #[derive(Debug, Clone)]
 pub struct MeshData {
     pub vertices: Vec<f64>,
     pub faces: Vec<u32>,
+    /// Number of each triangle's color and surface finish, which tells metal
+    /// from plastic.
+    pub materials: Vec<u16>,
 }
 
 impl MeshData {
@@ -62,7 +66,8 @@ fn to_mesh_data(mesh: &triangulate::colored_mesh::TessellatedMesh) -> MeshData {
     // a single indexed triangle soup.
     let mut vertices: Vec<f64> = Vec::new();
     let mut faces: Vec<u32> = Vec::new();
-    for sm in &mesh.submeshes {
+    let mut materials: Vec<u16> = Vec::new();
+    for (sm, material) in mesh.submeshes.iter().zip(0..) {
         let base = (vertices.len() / 3) as u32;
         for p in &sm.positions {
             vertices.push(p[0] as f64);
@@ -72,6 +77,11 @@ fn to_mesh_data(mesh: &triangulate::colored_mesh::TessellatedMesh) -> MeshData {
         for &idx in &sm.indices {
             faces.push(idx + base);
         }
+        materials.resize(faces.len() / 3, material);
     }
-    MeshData { vertices, faces }
+    MeshData {
+        vertices,
+        faces,
+        materials,
+    }
 }

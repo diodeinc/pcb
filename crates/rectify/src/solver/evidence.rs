@@ -12,6 +12,9 @@ use crate::raster::{self, LabelGrid, MaskGrid, RESOLUTION_MM};
 
 /// Model surface this close to the board plane counts as touching it.
 pub(super) const CONTACT_MM: f64 = 0.15;
+/// Leads and terminals reach the board plane this closely. The plastic between
+/// them often ends just above it.
+pub(super) const LEAD_MM: f64 = 0.05;
 /// Slack around a drill for pins that sit against its wall.
 const DRILL_SLACK_MM: f64 = 0.10;
 /// Largest gap between body and courtyard outline in KiCad's courtyard rules.
@@ -54,19 +57,6 @@ impl Targets {
         self.labels.as_ref()?.index_at(x, y)
     }
 
-    /// Distance from each target that was hit to the center of its hits.
-    fn offsets<'a>(&'a self, hits: &'a [Hit]) -> impl Iterator<Item = [f64; 2]> + 'a {
-        hits.iter()
-            .zip(&self.centers)
-            .filter(|(hit, _)| hit.count > 0.0)
-            .map(|(hit, center)| {
-                [
-                    center[0] - hit.sum[0] / hit.count,
-                    center[1] - hit.sum[1] / hit.count,
-                ]
-            })
-    }
-
     /// Shifts `translation` until the surface points that fall on targets are
     /// centered on them, each target counting once.
     pub(super) fn center(&self, points: &[[f64; 3]], translation: [f64; 2]) -> [f64; 2] {
@@ -80,7 +70,11 @@ impl Targets {
                     hits[i].add(x, y);
                 }
             }
-            let offsets: Vec<[f64; 2]> = self.offsets(&hits).collect();
+            let offsets: Vec<[f64; 2]> = hits
+                .iter()
+                .zip(&self.centers)
+                .filter_map(|(hit, center)| hit.offset(center))
+                .collect();
             let count = offsets.len().max(1) as f64;
             for (axis, value) in t.iter_mut().enumerate() {
                 *value += offsets.iter().map(|o| o[axis]).sum::<f64>() / count;
@@ -89,16 +83,16 @@ impl Targets {
         t
     }
 
-    /// Mean distance between targets and their hits, as a share of `limit_mm`.
-    fn mean_offset(&self, hits: &[Hit], limit_mm: f64) -> f64 {
-        if self.centers.is_empty() {
-            return 0.0;
-        }
-        let (sum, count) = self
-            .offsets(hits)
-            .map(|[x, y]| (x.abs().max(y.abs()) / limit_mm).min(1.0))
-            .fold((0.0, 0.0), |(sum, count), d| (sum + d, count + 1.0));
-        if count > 0.0 { sum / count } else { 1.0 }
+    /// How far each target is from being filled at its center, as a share of
+    /// `limit_mm`. A target without hits counts as 1.
+    fn misses(&self, hits: &[Hit], limit_mm: f64) -> Vec<f64> {
+        hits.iter()
+            .zip(&self.centers)
+            .map(|(hit, center)| {
+                hit.offset(center)
+                    .map_or(1.0, |[x, y]| (x.abs().max(y.abs()) / limit_mm).min(1.0))
+            })
+            .collect()
     }
 }
 
@@ -107,6 +101,11 @@ impl Hit {
         self.sum[0] += x;
         self.sum[1] += y;
         self.count += 1.0;
+    }
+
+    /// Distance from the center of the hits to `center`, if there are any.
+    fn offset(&self, center: &[f64; 2]) -> Option<[f64; 2]> {
+        (self.count > 0.0).then(|| [0, 1].map(|axis| center[axis] - self.sum[axis] / self.count))
     }
 }
 
@@ -177,8 +176,10 @@ pub(super) struct Seat<'a> {
     pub(super) z: f64,
     /// Lowest model surface over each raster pixel, sorted by height.
     pub(super) surface: &'a [[f64; 3]],
-    /// Connected patches of surface touching the board.
-    pub(super) contact_patches: LabelGrid,
+    /// Connected patches of one material at the board plane.
+    pub(super) lead_patches: LabelGrid,
+    /// Connected patches of surface below the board plane.
+    pub(super) below_patches: LabelGrid,
     /// Extent of the model above the board.
     pub(super) full: Bounds,
     /// Extent of the upper half, which leaves out most gull-wing leads.
@@ -208,19 +209,20 @@ impl<'a> Seat<'a> {
 /// How well one placement fits, each value in `0..=1`.
 #[derive(Debug, Default, Serialize)]
 pub struct Evidence {
-    /// Every land has a lead or terminal on it.
-    pub(super) lands_touched: f64,
-    /// Share of lands joined to a land of another number by one patch of
-    /// contact. The metal of a real part never does this, though a flat plastic
-    /// underside can.
-    pub(super) bridged_lands: f64,
-    /// How far leads sit from the centers of their lands.
-    pub(super) land_offset: f64,
-    /// Share of connected drills with a pin through them.
+    /// How far leads sit from the centers of their lands. A land without a lead
+    /// counts as 1. A patch that joins lands of different numbers is no lead:
+    /// the metal of a real part never does this, but its plastic does.
+    pub(super) lead_offset: f64,
+    /// How much of the leads stays on their lands, on average over the lands. A
+    /// land without a lead counts as 0.
+    pub(super) leads_on_lands: f64,
+    /// Share of connected drills with a pin through them. Pins stay inside their
+    /// drills, so a body that covers a drill gets no credit.
     pub(super) pins_in_drills: f64,
     /// Share of mechanical drills with a peg through them.
     pub(super) pegs_in_drills: f64,
-    /// How far pins sit from the centers of their drills.
+    /// How far pins and pegs sit from the centers of their drills. An empty
+    /// drill counts as 1.
     pub(super) drill_offset: f64,
     /// Share of the geometry below the board that misses every drill.
     pub(super) through_board: f64,
@@ -241,7 +243,7 @@ pub struct Evidence {
 
 impl Evidence {
     pub(super) fn gather(board: &Board, seat: &Seat, translation: [f64; 2]) -> Self {
-        const LAND_OFFSET_LIMIT_MM: f64 = 0.5;
+        const LEAD_OFFSET_LIMIT_MM: f64 = 0.5;
         const DRILL_OFFSET_LIMIT_MM: f64 = 0.3;
         const HOVER_LIMIT_MM: f64 = 2.0;
         const SHIFT_LIMIT_MM: f64 = 20.0;
@@ -251,29 +253,45 @@ impl Evidence {
         const SEATED_MM: f64 = 0.20;
 
         let [tx, ty] = translation;
-        let mut lands = vec![Hit::default(); board.lands.centers.len()];
-        let mut drills = vec![Hit::default(); board.drills.centers.len()];
-
         let below = seat.below_board();
+        let mut drills = vec![Hit::default(); board.drills.centers.len()];
         let mut through_board = 0usize;
-        for &[x, y, _] in below {
-            let (x, y) = (x + tx, y + ty);
-            match board.drills.index_at(x, y) {
+        let mut below_contacts = Vec::new();
+        for &[model_x, model_y, _] in below {
+            let (x, y) = (model_x + tx, model_y + ty);
+            let drill = board.drills.index_at(x, y);
+            match drill {
                 Some(i) => drills[i].add(x, y),
                 None => through_board += 1,
             }
+            if let Some(patch) = seat.below_patches.index_at(model_x, model_y) {
+                below_contacts.push((patch, drill, [x, y]));
+            }
         }
+        let mut filled = shares_inside(&by_patch(below_contacts), drills.len());
+        // A screw or a peg may be wider than its hole on the far side.
+        for (filled, hit) in filled.iter_mut().zip(&drills).skip(board.connected_drills) {
+            *filled = f64::from(u8::from(hit.count > 0.0));
+        }
+
         let mut touches_board = through_board > 0;
-        let mut patches = Vec::new();
+        let mut contacts = Vec::new();
         for &[model_x, model_y, _] in seat.touching_board() {
             let (x, y) = (model_x + tx, model_y + ty);
             if board.drills.index_at(x, y).is_some() {
                 continue;
             }
             touches_board = true;
-            if let Some(i) = board.lands.index_at(x, y) {
-                patches.push((seat.contact_patches.index_at(model_x, model_y), i));
-                lands[i].add(x, y);
+            if let Some(patch) = seat.lead_patches.index_at(model_x, model_y) {
+                contacts.push((patch, board.lands.index_at(x, y), [x, y]));
+            }
+        }
+        let leads = leads(&by_patch(contacts), &board.land_numbers);
+        let lead_shares = shares_inside(&leads, board.land_numbers.len());
+        let mut lands = vec![Hit::default(); board.lands.centers.len()];
+        for &(_, land, [x, y]) in &leads {
+            if let Some(land) = land {
+                lands[land].add(x, y);
             }
         }
         let hover_mm = if touches_board {
@@ -286,21 +304,26 @@ impl Evidence {
                 .map_or(HOVER_LIMIT_MM, |p| (p[2] - seat.z).min(HOVER_LIMIT_MM))
         };
 
-        let hit_share = |hits: &[Hit]| match hits.len() {
-            0 => 1.0,
-            n => hits.iter().filter(|hit| hit.count > 0.0).count() as f64 / n as f64,
+        let mean = |values: &[f64], if_empty: f64| match values.len() {
+            0 => if_empty,
+            n => values.iter().sum::<f64>() / n as f64,
         };
-        let (pins, pegs) = drills.split_at(board.connected_drills);
+        let drill_offsets: Vec<f64> = board
+            .drills
+            .misses(&drills, DRILL_OFFSET_LIMIT_MM)
+            .iter()
+            .zip(&filled)
+            .map(|(miss, filled)| 1.0 - filled * (1.0 - miss))
+            .collect();
+        let (pins, pegs) = filled.split_at(board.connected_drills);
         let outline = outline_error(board, seat, translation);
         let flag = |on: bool| f64::from(u8::from(on));
         Self {
-            lands_touched: flag(lands.iter().all(|hit| hit.count > 0.0)),
-            bridged_lands: bridged_lands(patches, &board.land_numbers)
-                / board.lands.centers.len().max(1) as f64,
-            land_offset: board.lands.mean_offset(&lands, LAND_OFFSET_LIMIT_MM),
-            pins_in_drills: hit_share(pins),
-            pegs_in_drills: hit_share(pegs),
-            drill_offset: board.drills.mean_offset(&drills, DRILL_OFFSET_LIMIT_MM),
+            lead_offset: mean(&board.lands.misses(&lands, LEAD_OFFSET_LIMIT_MM), 0.0),
+            leads_on_lands: mean(&lead_shares, 1.0),
+            pins_in_drills: mean(pins, 1.0),
+            pegs_in_drills: mean(pegs, 1.0),
+            drill_offset: mean(&drill_offsets, 0.0),
             through_board: through_board as f64 / (below.len() + 1) as f64,
             hover: hover_mm / HOVER_LIMIT_MM,
             outline_close: (-outline.mm / 0.15).exp(),
@@ -320,10 +343,9 @@ impl Evidence {
     /// library models share the footprint's origin, so a fit would learn to answer
     /// zero instead of reading the geometry.
     pub(super) fn score(&self) -> f64 {
-        3.12 * self.lands_touched - 1.67 * self.bridged_lands - 1.51 * self.land_offset
-            + 2.70 * self.pins_in_drills
-            + 2.04 * self.pegs_in_drills
-            - 5.02 * self.drill_offset
+        2.88 * self.pins_in_drills + 1.55 * self.pegs_in_drills + 4.33 * self.leads_on_lands
+            - 3.34 * self.lead_offset
+            - 4.84 * self.drill_offset
             - 5.32 * self.through_board
             - 1.32 * self.hover
             + 2.68 * self.outline_close
@@ -336,20 +358,45 @@ impl Evidence {
     }
 }
 
-/// Counts lands that share a contact patch with a land of another number, given
-/// `(patch, land)` pairs.
-fn bridged_lands(mut patches: Vec<(Option<usize>, usize)>, numbers: &[String]) -> f64 {
-    patches.sort_unstable();
-    patches.dedup();
-    let mut lands: Vec<usize> = patches
+/// A point of a patch of model surface, and the land or drill it is on.
+type Contact = (usize, Option<usize>, [f64; 2]);
+
+fn by_patch(mut contacts: Vec<Contact>) -> Vec<Contact> {
+    contacts.sort_by_key(|contact| contact.0);
+    contacts
+}
+
+/// The contacts that belong to leads, given contacts sorted by patch. Leaves out
+/// patches that join lands of different numbers.
+fn leads(contacts: &[Contact], numbers: &[String]) -> Vec<Contact> {
+    contacts
         .chunk_by(|a, b| a.0 == b.0)
-        .filter(|patch| patch.iter().any(|p| numbers[p.1] != numbers[patch[0].1]))
+        .filter(|patch| {
+            let mut touched = patch
+                .iter()
+                .filter_map(|&(_, land, _)| Some(&numbers[land?]));
+            touched
+                .next()
+                .is_some_and(|first| touched.all(|number| number == first))
+        })
         .flatten()
-        .map(|&(_, land)| land)
-        .collect();
-    lands.sort_unstable();
-    lands.dedup();
-    lands.len() as f64
+        .copied()
+        .collect()
+}
+
+/// For each target, how much of the patch on it lies on targets, given contacts
+/// sorted by patch. A pin stays in its drill and a lead on its land, so they get
+/// 1. A body that covers the target gets close to 0.
+fn shares_inside(contacts: &[Contact], targets: usize) -> Vec<f64> {
+    let mut shares = vec![0.0_f64; targets];
+    for patch in contacts.chunk_by(|a, b| a.0 == b.0) {
+        let inside = || patch.iter().filter_map(|point| point.1);
+        let share = inside().count() as f64 / patch.len() as f64;
+        for target in inside() {
+            shares[target] = shares[target].max(share);
+        }
+    }
+    shares
 }
 
 struct OutlineError {
@@ -406,14 +453,23 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_lands_with_different_numbers_can_be_bridged() {
+    fn a_patch_that_joins_lands_of_different_numbers_is_no_lead() {
         let numbers = ["1", "9", "9", "2"].map(String::from);
-        let bridged = |pairs: &[(usize, usize)]| {
-            bridged_lands(pairs.iter().map(|&(p, l)| (Some(p), l)).collect(), &numbers)
+        let touched = |pairs: &[(usize, usize)]| {
+            let contacts: Vec<Contact> =
+                pairs.iter().map(|&(p, l)| (p, Some(l), [0.0; 2])).collect();
+            let leads = leads(&contacts, &numbers);
+            [0, 1, 2, 3].map(|land| leads.iter().any(|lead| lead.1 == Some(land)))
         };
         // One lead across both parts of land 9, and separate leads on 1 and 2.
-        assert_eq!(bridged(&[(0, 0), (1, 1), (1, 2), (1, 1), (2, 3)]), 0.0);
+        assert_eq!(
+            touched(&[(0, 0), (1, 1), (1, 2), (1, 1), (2, 3)]),
+            [true; 4]
+        );
         // The same patch also reaches land 2.
-        assert_eq!(bridged(&[(0, 0), (1, 1), (1, 2), (1, 3)]), 3.0);
+        assert_eq!(
+            touched(&[(0, 0), (1, 1), (1, 2), (1, 3)]),
+            [true, false, false, false]
+        );
     }
 }

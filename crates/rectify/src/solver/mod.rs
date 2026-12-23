@@ -135,8 +135,11 @@ mod tests {
     /// Minimum and maximum corner, in the STEP frame (Y up, Z away from the board).
     type Block = [[f64; 3]; 2];
 
+    const PLASTIC: u16 = 0;
+    const METAL: u16 = 1;
+
     /// A model made of blocks, with its STEP origin moved to `origin`.
-    fn model(blocks: &[Block], origin: [f64; 3]) -> MeshData {
+    fn model(blocks: &[(u16, Block)], origin: [f64; 3]) -> MeshData {
         const FACES: [[u32; 4]; 6] = [
             [0, 1, 3, 2],
             [4, 5, 7, 6],
@@ -148,8 +151,9 @@ mod tests {
         let mut mesh = MeshData {
             vertices: Vec::new(),
             faces: Vec::new(),
+            materials: Vec::new(),
         };
-        for block in blocks {
+        for (material, block) in blocks {
             let base = mesh.num_vertices() as u32;
             for corner in 0..8 {
                 for axis in 0..3 {
@@ -159,6 +163,7 @@ mod tests {
             }
             for [a, b, c, d] in FACES {
                 mesh.faces.extend([a, b, c, a, c, d].map(|i| base + i));
+                mesh.materials.extend([*material; 2]);
             }
         }
         mesh
@@ -202,15 +207,12 @@ mod tests {
 )"#
         );
         let mut part = vec![
-            [[-4.625, -5.0, 0.1], [4.625, 5.0, 4.4]],
-            [[-2.4, -4.5, 0.0], [5.625, 4.5, 1.27]],
+            (PLASTIC, [[-4.625, -5.0, 0.1], [4.625, 5.0, 4.4]]),
+            (METAL, [[-2.4, -4.5, 0.0], [5.625, 4.5, 1.27]]),
         ];
         for y in rows {
-            part.push([[-9.325, y - 0.3, 0.0], [-7.0, y + 0.3, 0.5]]);
-            part.push([[-7.5, y - 0.3, 0.0], [-4.5, y + 0.3, 2.6]].map(|mut p| {
-                p[2] += 0.4;
-                p
-            }));
+            part.push((METAL, [[-9.325, y - 0.3, 0.0], [-7.0, y + 0.3, 0.5]]));
+            part.push((METAL, [[-7.5, y - 0.3, 0.4], [-4.5, y + 0.3, 3.0]]));
         }
         assert_placed(&footprint, &model(&part, [0.0; 3]), [0.0; 3]);
     }
@@ -225,14 +227,82 @@ mod tests {
   (pad "2" thru_hole circle (at 2.5 0) (size 1.7 1.7) (drill 1) (layers "*.Cu"))
   (pad "3" thru_hole circle (at 5 0) (size 1.7 1.7) (drill 1) (layers "*.Cu"))
 )"#;
-        let pin = |x: f64| [[x - 0.32, -0.32, -3.0], [x + 0.32, 0.32, 1.0]];
+        let pin = |x: f64| (METAL, [[x - 0.32, -0.32, -3.0], [x + 0.32, 0.32, 1.0]]);
         let part = [
-            [[-1.5, -3.0, 0.0], [6.5, 2.0, 8.0]],
+            (PLASTIC, [[-1.5, -3.0, 0.0], [6.5, 2.0, 8.0]]),
             pin(0.0),
             pin(2.5),
             pin(5.0),
         ];
         let origin = [1.3, -0.7, -0.9];
         assert_placed(footprint, &model(&part, origin), origin);
+    }
+
+    /// The part turned over, as if its model were drawn upside down.
+    fn upside_down(part: &[(u16, Block)]) -> Vec<(u16, Block)> {
+        let turn = |[x, y, z]: [f64; 3]| [x, -y, -z];
+        part.iter()
+            .map(|&(material, [min, max])| {
+                let ([x0, y1, z1], [x1, y0, z0]) = (turn(min), turn(max));
+                (material, [[x0, y0, z0], [x1, y1, z1]])
+            })
+            .collect()
+    }
+
+    /// Asserts that the best placement turns a model back over that is drawn
+    /// upside down, with its Z axis pointing into the board.
+    fn assert_turned_over(footprint: &str, part: &[(u16, Block)]) {
+        let fp = footprint::parse_content(footprint, Path::new("test.kicad_mod")).unwrap();
+        let best = rank_mesh_poses(&fp, &model(&upside_down(part), [0.0; 3]))
+            .unwrap()
+            .remove(0);
+        let up = crate::raster::board_frame_matrix(best.pose).z_axis;
+        assert!(up.z < -0.5, "{best:?}");
+    }
+
+    /// The top and the bottom of a leadless package are equally flat and fit the
+    /// outline equally well. Only the metal tells which side is soldered.
+    #[test]
+    fn leadless_package_puts_its_terminals_on_the_lands() {
+        let rows = [-0.8, -0.4, 0.0, 0.4, 0.8];
+        let mut lands = String::new();
+        let mut part = vec![(PLASTIC, [[-0.9, -1.0, 0.02], [0.9, 1.0, 0.55]])];
+        for (i, y) in rows.iter().enumerate() {
+            for (side, x) in [-0.75, 0.75].into_iter().enumerate() {
+                let number = i + rows.len() * side;
+                lands += &format!(
+                    r#"(pad "{number}" smd rect (at {x} {y}) (size 0.5 0.2) (layers "F.Cu"))"#
+                );
+                part.push((METAL, [[x - 0.15, y - 0.1, 0.0], [x + 0.15, y + 0.1, 0.15]]));
+            }
+        }
+        let footprint = format!(
+            r#"(footprint "test"
+  (fp_rect (start -0.9 -1) (end 0.9 1) (layer "F.Fab"))
+  {lands}
+)"#
+        );
+        assert_turned_over(&footprint, &part);
+    }
+
+    /// Turned over, the body goes through the board and covers every drill.
+    #[test]
+    fn body_through_the_board_does_not_count_as_pins() {
+        let footprint = r#"(footprint "test"
+  (fp_rect (start -3 -2) (end 8 9) (layer "F.Fab"))
+  (pad "1" thru_hole circle (at 0 0) (size 1.7 1.7) (drill 1) (layers "*.Cu"))
+  (pad "2" thru_hole circle (at 2.5 0) (size 1.7 1.7) (drill 1) (layers "*.Cu"))
+  (pad "3" thru_hole circle (at 5 0) (size 1.7 1.7) (drill 1) (layers "*.Cu"))
+)"#;
+        let pin = |x: f64| (METAL, [[x - 0.32, -0.32, -3.0], [x + 0.32, 0.32, 1.0]]);
+        // The housing overhangs the drawn outline, so the outline says little.
+        let part = [
+            (PLASTIC, [[-3.0, -9.0, 0.0], [8.0, 2.0, 6.0]]),
+            (PLASTIC, [[-3.0, -12.0, 1.0], [8.0, -9.0, 5.0]]),
+            pin(0.0),
+            pin(2.5),
+            pin(5.0),
+        ];
+        assert_turned_over(footprint, &part);
     }
 }

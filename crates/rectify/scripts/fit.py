@@ -34,7 +34,7 @@ from scipy.optimize import minimize
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 REWARDS = [
-    "lands_touched",
+    "leads_on_lands",
     "pins_in_drills",
     "pegs_in_drills",
     "outline_close",
@@ -44,8 +44,7 @@ REWARDS = [
     "y_up",
 ]
 PENALTIES = [
-    "bridged_lands",
-    "land_offset",
+    "lead_offset",
     "drill_offset",
     "through_board",
     "hover",
