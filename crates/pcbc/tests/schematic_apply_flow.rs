@@ -1090,6 +1090,47 @@ fn reads_symbols_with_the_meaning_of_their_library_format() {
 }
 
 #[test]
+fn refuses_symbols_kicad_cannot_load_before_writing() {
+    let workspace = tempfile::tempdir().unwrap();
+    let project_dir = workspace.path().join("hardware");
+    let valid = linked_fixture(&project_dir);
+    let mut malformed = valid.clone();
+    for component in malformed.instances.values_mut() {
+        if component.kind != pcb_sch::InstanceKind::Component {
+            continue;
+        }
+        for (key, value) in [
+            ("symbol_path", "package://parts/Bad.kicad_sym"),
+            // Apply rewrites properties, but must not repair this one unasked.
+            (
+                "__symbol_value",
+                r#"(symbol "Bad" (property "Value" "Bad" (at 0 0)) (symbol "Bad_1_1"
+                    (pin passive line (at 0 3.81 270) (length 2.54) (name "A") (number "1"))
+                    (pin passive line (at 0 -3.81 90) (length 2.54) (name "B") (number "2"))))"#,
+            ),
+        ] {
+            component
+                .attributes
+                .insert(key.to_string(), AttributeValue::String(value.to_string()));
+        }
+    }
+    let refuse = || format!("{:#}", apply_linked_schematic(&malformed).unwrap_err());
+
+    let error = refuse();
+    assert!(
+        error.contains("component 'R1.R' from package://parts/Bad.kicad_sym")
+            && error.contains("Bad: `at` is missing a number"),
+        "{error}"
+    );
+    assert!(!project_dir.exists());
+
+    let created = apply_linked_schematic(&valid).unwrap().unwrap();
+    let before = fs::read(&created.schematic_files[0]).unwrap();
+    assert_eq!(refuse(), error);
+    assert_eq!(fs::read(&created.schematic_files[0]).unwrap(), before);
+}
+
+#[test]
 fn preserves_user_symbol_and_equivalent_label_geometry() {
     let workspace = tempfile::tempdir().unwrap();
     let project_dir = workspace.path().join("hardware");

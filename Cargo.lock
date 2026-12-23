@@ -3766,6 +3766,7 @@ dependencies = [
  "anyhow",
  "insta",
  "natord",
+ "pcb-eda",
  "pcb-sch",
  "pcb-sexpr",
  "pcb-zen-core",

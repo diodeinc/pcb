@@ -15,6 +15,7 @@ path = "tests/integration.rs"
 [dependencies]
 anyhow = { workspace = true }
 natord = { workspace = true }
+pcb-eda = { workspace = true }
 pcb-sch = { path = "../pcb-sch", default-features = false }
 pcb-sexpr = { workspace = true, features = ["serde"] }
 petgraph = { workspace = true }

@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
+use pcb_eda::kicad::symbol_check::check_definition_blocking;
 use pcb_sexpr::{
     PatchSet, Sexpr, SexprKind, Span,
     formatter::{FormatMode, format_tree},
@@ -46,26 +47,28 @@ impl SymbolDefinition {
     /// Parse a KiCad library symbol definition from either a raw `(symbol ...)`
     /// S-expression or a wrapper containing one.
     pub fn from_kicad_symbol_sexpr(content: &str) -> Result<Self> {
-        Self::from_symbol_library(content, KICAD_10_SYMBOL_LIB_VERSION)
+        let root = parse(content).map_err(|err| anyhow!("failed to parse KiCad symbol: {err}"))?;
+        Self::from_sexpr(&root)
     }
 
-    /// Like [`Self::from_kicad_symbol_sexpr`], for a definition from a symbol
-    /// library of format `version`, with the meaning KiCad 10 gives that format.
+    /// Read a raw `(symbol ...)` from a symbol library of format `version`, with
+    /// the meaning KiCad 10 gives that format. Fails if KiCad cannot load it.
     pub(crate) fn from_symbol_library(content: &str, version: i32) -> Result<Self> {
         let mut root =
             parse(content).map_err(|err| anyhow!("failed to parse KiCad symbol: {err}"))?;
+        // Normalizing would hide some malformed properties.
+        if let Some(issue) = check_definition_blocking(&root).first() {
+            bail!("KiCad cannot load symbol {}", issue.message);
+        }
         if version < LITERAL_TILDE_VERSION {
             normalize_library_text(&mut root, i64::from(version) < OVERBAR_VERSION);
         }
-        let definition = symbol_definition_from_sexpr(&root)
-            .ok_or_else(|| anyhow!("expected KiCad symbol definition"))?;
-        validate_symbol_graphics_for_kicad_10(&definition.sexpr).with_context(|| {
-            format!(
-                "symbol '{}' is not compatible with KiCad 10",
-                definition.lib_id
-            )
-        })?;
-        Ok(definition)
+        Self::from_sexpr(&root)
+    }
+
+    fn from_sexpr(root: &Sexpr) -> Result<Self> {
+        symbol_definition_from_sexpr(root)
+            .ok_or_else(|| anyhow!("expected KiCad symbol definition"))
     }
 
     /// Rename the library/cache key and unit-section prefixes, preserving all content.
@@ -2215,36 +2218,6 @@ fn symbol_property_name(property: &Sexpr) -> &str {
     property.as_list().and_then(property_name).unwrap_or("")
 }
 
-fn validate_symbol_graphics_for_kicad_10(sexpr: &Sexpr) -> Result<()> {
-    let Some(items) = sexpr.as_list() else {
-        return Ok(());
-    };
-
-    if list_tag(items) == Some("fill") {
-        for item in &items[1..] {
-            let Some(type_items) = item.as_list() else {
-                continue;
-            };
-            if list_tag(type_items) != Some("type") {
-                continue;
-            }
-            match type_items.get(1).context("fill type is missing")?.as_sym() {
-                Some(
-                    "none" | "outline" | "hatch" | "reverse_hatch" | "cross_hatch" | "color"
-                    | "background",
-                ) => {}
-                Some(value) => bail!("unsupported KiCad 10 fill type '{value}'"),
-                None => bail!("fill type must be an unquoted symbol"),
-            }
-        }
-    }
-
-    for item in items {
-        validate_symbol_graphics_for_kicad_10(item)?;
-    }
-    Ok(())
-}
-
 fn property_name(items: &[Sexpr]) -> Option<&str> {
     items.get(1 + private_offset(items))?.as_atom()
 }
@@ -3155,24 +3128,6 @@ mod tests {
                 "embedded_fonts"
             ]
         );
-    }
-
-    #[test]
-    fn rejects_non_kicad_10_symbol_fill_types() {
-        let error = SymbolDefinition::from_kicad_symbol_sexpr(
-            r#"(symbol "Device:D"
-              (polyline
-                (stroke (width 0.254) (type solid))
-                (fill (type solid))))"#,
-        )
-        .unwrap_err();
-        assert!(format!("{error:#}").contains("unsupported KiCad 10 fill type 'solid'"));
-
-        let error = SymbolDefinition::from_kicad_symbol_sexpr(
-            r#"(symbol "Device:D" (polyline (fill (type invented))))"#,
-        )
-        .unwrap_err();
-        assert!(format!("{error:#}").contains("unsupported KiCad 10 fill type 'invented'"));
     }
 
     #[test]
