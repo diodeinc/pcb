@@ -213,16 +213,7 @@ impl PackageResolver {
         package_url: &str,
         direct_overrides: Option<&BTreeMap<String, DependencySpec>>,
     ) -> Result<PackageResolution> {
-        let (package_dir, current_config) = self.package_manifest_source(package_url)?;
-        let mut scanned = scan_package_direct_deps(
-            &self.workspace,
-            &self.package_index,
-            package_url,
-            &package_dir,
-            &current_config,
-            &self.cache_index,
-        )
-        .with_context(|| format!("while scanning package {package_url}"))?;
+        let (current_config, mut scanned) = self.scan_package(package_url)?;
         if let Some(overrides) = direct_overrides {
             scanned
                 .remote
@@ -238,6 +229,73 @@ impl PackageResolver {
             workspace_floors,
         )
         .with_context(|| format!("while resolving remote dependency closure for {package_url}"))
+    }
+
+    fn scan_package(&self, package_url: &str) -> Result<(PcbToml, ScannedDirectDeps)> {
+        let (package_dir, config) = self.package_manifest_source(package_url)?;
+        let scanned = scan_package_direct_deps(
+            &self.workspace,
+            &self.package_index,
+            package_url,
+            &package_dir,
+            &config,
+            &self.cache_index,
+        )
+        .with_context(|| format!("while scanning package {package_url}"))?;
+        Ok((config, scanned))
+    }
+
+    /// The remote packages that `dep_id` needs at `version`.
+    ///
+    /// A path-patched package builds from its local copy, so what that source imports is added,
+    /// directly or through workspace packages. The released requirements stay, because the local
+    /// manifest can still list one of them after its source drops it. This scans instead of
+    /// calling `resolve_package`, because the local copy may import a package that led here.
+    fn remote_requirements(
+        &mut self,
+        dep_id: &ResolvedDepId,
+        version: &Version,
+    ) -> Result<Vec<(ResolvedDepId, Version)>> {
+        let loaded = self
+            .manifest_loader
+            .load(&self.workspace, &dep_id.path, version)
+            .with_context(|| format!("Failed to load {}@{version}", dep_id.path))?;
+        let mut direct: Vec<_> = loaded.direct.into_iter().collect();
+
+        let path_patched = self.workspace.packages.contains_key(&dep_id.path)
+            && self
+                .workspace
+                .config
+                .as_ref()
+                .and_then(|config| config.patch.get(&dep_id.path))
+                .is_some_and(|patch| patch.path.is_some());
+        let mut local = if path_patched {
+            vec![dep_id.path.clone()]
+        } else {
+            Vec::new()
+        };
+        let mut seen = BTreeSet::new();
+        while let Some(url) = local.pop() {
+            if seen.insert(url.clone()) {
+                let (_, scanned) = self.scan_package(&url)?;
+                direct.extend(scanned.remote);
+                local.extend(scanned.workspace);
+            }
+        }
+
+        let mut requirements = Vec::new();
+        for (path, spec) in direct {
+            if is_stdlib_module_path(&path) {
+                continue;
+            }
+            let version = self
+                .spec_resolver
+                .resolve_spec(&path, &spec)
+                .with_context(|| format!("Failed to resolve transitive dependency {path}"))?;
+            requirements.push((ResolvedDepId::for_version(path, &version), version));
+        }
+        requirements.extend(loaded.indirect);
+        Ok(requirements)
     }
 
     fn populate_package_graph(
@@ -293,29 +351,7 @@ impl PackageResolver {
             dep_id: dep_id.clone(),
             version: version.clone(),
         };
-        let loaded = self
-            .manifest_loader
-            .load(&self.workspace, &dep_id.path, version)
-            .with_context(|| format!("Failed to load {}@{version}", dep_id.path))?;
-
-        for (child_path, child_spec) in loaded.direct {
-            if is_stdlib_module_path(&child_path) {
-                continue;
-            }
-            let child_version = self
-                .spec_resolver
-                .resolve_spec(&child_path, &child_spec)
-                .with_context(|| format!("Failed to resolve graph dependency {child_path}"))?;
-            let child_dep_id = ResolvedDepId::for_version(child_path, &child_version);
-            self.add_remote_graph_edge(
-                from.clone(),
-                child_dep_id,
-                selected_remote,
-                graph,
-                seen_remote,
-            )?;
-        }
-        for (child_dep_id, _) in loaded.indirect {
+        for (child_dep_id, _) in self.remote_requirements(dep_id, version)? {
             self.add_remote_graph_edge(
                 from.clone(),
                 child_dep_id,
@@ -440,29 +476,8 @@ impl PackageResolver {
                 let Some(version) = selected.get(&dep_id).cloned() else {
                     continue;
                 };
-                let loaded = self
-                    .manifest_loader
-                    .load(&self.workspace, &dep_id.path, &version)
-                    .with_context(|| format!("Failed to load {}@{version}", dep_id.path))?;
-                for (dep_path, dep_spec) in loaded.direct {
-                    if is_stdlib_module_path(&dep_path) {
-                        continue;
-                    }
-                    let dep_version = self
-                        .spec_resolver
-                        .resolve_spec(&dep_path, &dep_spec)
-                        .with_context(|| {
-                            format!("Failed to resolve transitive dependency {dep_path}")
-                        })?;
-                    enqueue_floor_version(
-                        &mut selected,
-                        ResolvedDepId::for_version(dep_path, &dep_version),
-                        dep_version,
-                        &mut queue,
-                    );
-                }
-                for (transitive_id, dep_version) in loaded.indirect {
-                    enqueue_floor_version(&mut selected, transitive_id, dep_version, &mut queue);
+                for (child_id, child_version) in self.remote_requirements(&dep_id, &version)? {
+                    enqueue_floor_version(&mut selected, child_id, child_version, &mut queue);
                 }
             }
         }
