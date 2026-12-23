@@ -1036,6 +1036,7 @@ fn adds_an_uninitialized_linked_module_to_an_existing_project() {
 #[test]
 fn reads_symbols_with_the_meaning_of_their_library_format() {
     // `~` was an empty name before 20250318, and `~X~` an overbar before 20210606.
+    // Pin numbers keep their spelling, or the netlist's pads would match no pin.
     for (version, names) in [
         (20210201, ["\"\"", "\"~{RESET}\""]),
         (20211014, ["\"\"", "\"~RESET~\""]),
@@ -1044,6 +1045,18 @@ fn reads_symbols_with_the_meaning_of_their_library_format() {
     ] {
         let workspace = tempfile::tempdir().unwrap();
         let mut netlist = linked_fixture(&workspace.path().join("hardware"));
+        for instance in netlist.instances.values_mut() {
+            if let Some(AttributeValue::Array(pads)) = instance.attributes.get_mut("pads") {
+                for pad in pads {
+                    *pad = match pad {
+                        AttributeValue::String(number) if number == "1" => {
+                            AttributeValue::String("~".to_string())
+                        }
+                        _ => AttributeValue::String("2~~".to_string()),
+                    };
+                }
+            }
+        }
         for component in netlist.instances.values_mut() {
             if component.kind != pcb_sch::InstanceKind::Component {
                 continue;
@@ -1052,8 +1065,8 @@ fn reads_symbols_with_the_meaning_of_their_library_format() {
                 "__symbol_value".to_string(),
                 AttributeValue::String(
                     r#"(symbol "Old" (symbol "Old_1_1"
-                        (pin passive line (at 0 3.81 270) (length 2.54) (name "~") (number "1"))
-                        (pin passive line (at 0 -3.81 90) (length 2.54) (name "~RESET~") (number "2"))))"#
+                        (pin passive line (at 0 3.81 270) (length 2.54) (name "~") (number "~"))
+                        (pin passive line (at 0 -3.81 90) (length 2.54) (name "~RESET~") (number "2~~"))))"#
                         .to_string(),
                 ),
             );

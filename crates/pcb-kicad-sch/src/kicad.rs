@@ -55,10 +55,7 @@ impl SymbolDefinition {
         let mut root =
             parse(content).map_err(|err| anyhow!("failed to parse KiCad symbol: {err}"))?;
         if version < LITERAL_TILDE_VERSION {
-            normalize_empty_values(&mut root, "");
-        }
-        if i64::from(version) < OVERBAR_VERSION {
-            normalize_overbars(&mut root);
+            normalize_library_text(&mut root, i64::from(version) < OVERBAR_VERSION);
         }
         let definition = symbol_definition_from_sexpr(&root)
             .ok_or_else(|| anyhow!("expected KiCad symbol definition"))?;
@@ -137,7 +134,7 @@ pub fn parse_kicad_sch_page(file_name: Option<&str>, content: &str) -> Result<Sc
         })
         .context("kicad_sch missing version")?;
     match version {
-        20250114 => normalize_empty_values(&mut root, ""),
+        20250114 => normalize_kicad_9(&mut root, ""),
         KICAD_SCH_VERSION => {}
         // KiCad 6 keeps units and references in root `symbol_instances`, which `sch upgrade` drops.
         ..20230121 => bail!(
@@ -219,7 +216,7 @@ fn make_ids_unique(root: &mut Sexpr) -> Vec<(Span, String)> {
 /// KiCad changed exact `~` field values and library pin names/numbers from
 /// empty to literal text in format 20250318. Normalize only those legacy
 /// symbol/property contexts, not schematic text or labels.
-fn normalize_empty_values(node: &mut Sexpr, parent: &str) {
+fn normalize_kicad_9(node: &mut Sexpr, parent: &str) {
     let SexprKind::List(items) = &mut node.kind else {
         return;
     };
@@ -236,28 +233,43 @@ fn normalize_empty_values(node: &mut Sexpr, parent: &str) {
         value.kind = SexprKind::String(String::new());
     }
     for child in items {
-        normalize_empty_values(child, &tag);
+        normalize_kicad_9(child, &tag);
     }
 }
 
-/// Rewrite the `~...~` overbars of a library symbol from before KiCad 6.
-fn normalize_overbars(node: &mut Sexpr) {
+/// Give the text of a library symbol from before [`LITERAL_TILDE_VERSION`] its
+/// current spelling: a lone `~` is empty and, with `old_overbars`, `~X~` is
+/// `~{X}`. Pin numbers stay as written, because the netlist and the footprint's
+/// pads use that spelling.
+fn normalize_library_text(node: &mut Sexpr, old_overbars: bool) {
     let SexprKind::List(items) = &mut node.kind else {
         return;
     };
-    let value_index = match list_tag(items) {
-        Some("property") if items.get(1).and_then(Sexpr::as_atom) == Some("Value") => 2,
-        Some("name" | "number" | "text") => 1,
-        _ => 0,
+    let tag = list_tag(items);
+    let (index, has_overbars) = match tag {
+        // KiCad converts no overbar in other properties, such as a URL.
+        Some("property") => (
+            2 + private_offset(items),
+            items.get(1).and_then(Sexpr::as_atom) == Some("Value"),
+        ),
+        Some("name" | "text") => (1, true),
+        _ => (0, false),
     };
-    if value_index > 0
-        && let Some(value) = items.get_mut(value_index)
-        && let Some(new) = value.as_atom().map(overbar)
-        && value.as_atom() != Some(&new)
+    if index > 0
+        && let Some(old) = items.get(index).and_then(Sexpr::as_atom)
     {
-        value.kind = SexprKind::String(new);
+        let new = match old {
+            "~" if tag != Some("text") => String::new(),
+            _ if old_overbars && has_overbars => overbar(old),
+            _ => old.to_owned(),
+        };
+        if new != old {
+            items[index].kind = SexprKind::String(new);
+        }
     }
-    items.iter_mut().for_each(normalize_overbars);
+    for child in items {
+        normalize_library_text(child, old_overbars);
+    }
 }
 
 /// Parse a `kicad_sch` root list whose tag the caller has checked.
