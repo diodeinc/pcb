@@ -279,7 +279,7 @@ fn merge_symbol_sexprs(parent_sexp: &Sexpr, child_sexp: &Sexpr) -> Sexpr {
     // Child items keyed for override lookup but kept in source order: a hash
     // map here reorders the flattened symbol on every run, which downstream
     // writers see as a real change to the schematic.
-    let mut child_props: Vec<(String, Sexpr)> = Vec::new();
+    let mut child_props: Vec<(ItemKey, Sexpr)> = Vec::new();
     let mut child_symbols: Vec<Sexpr> = Vec::new();
 
     for item in child_list.iter().skip(2) {
@@ -289,13 +289,6 @@ fn merge_symbol_sexprs(parent_sexp: &Sexpr, child_sexp: &Sexpr) -> Sexpr {
         {
             match prop_type.as_str() {
                 "extends" => continue, // Skip extends in merged output
-                "property" => {
-                    if let Some(key) =
-                        property_name_value(prop_items).and_then(|(k, _)| k.as_atom())
-                    {
-                        push_child_item(&mut child_props, key.to_string(), item.clone());
-                    }
-                }
                 // KiCad's LIB_SYMBOL::Flatten() never transfers a derived
                 // symbol's own jumpers.
                 "duplicate_pin_numbers_are_jumpers" | "jumper_pin_groups" => {}
@@ -303,8 +296,9 @@ fn merge_symbol_sexprs(parent_sexp: &Sexpr, child_sexp: &Sexpr) -> Sexpr {
                     child_symbols.push(item.clone());
                 }
                 _ => {
-                    // Other properties
-                    push_child_item(&mut child_props, prop_type.clone(), item.clone());
+                    if let Some(key) = item_key(prop_items) {
+                        push_child_item(&mut child_props, key, item.clone());
+                    }
                 }
             }
         }
@@ -314,10 +308,10 @@ fn merge_symbol_sexprs(parent_sexp: &Sexpr, child_sexp: &Sexpr) -> Sexpr {
     // KiCad writes every one of them on save, set or not. An empty custom
     // field is a real value and overrides.
     let parent_properties = symbol_properties(parent_list);
-    child_props.retain(|(key, item)| {
+    child_props.retain(|((_, name), item)| {
         let value = item.as_list().and_then(property_name_value);
-        !(is_primary_property(key)
-            && parent_properties.contains_key(key)
+        !(is_primary_property(name)
+            && parent_properties.contains_key(*name)
             && value.is_some_and(|(_, value)| value.as_atom() == Some("")))
     });
 
@@ -328,19 +322,13 @@ fn merge_symbol_sexprs(parent_sexp: &Sexpr, child_sexp: &Sexpr) -> Sexpr {
             && let SexprKind::Symbol(prop_type) = &first.kind
         {
             match prop_type.as_str() {
-                "property" => {
-                    if let Some(key) =
-                        property_name_value(prop_items).and_then(|(k, _)| k.as_atom())
-                        && !child_props.iter().any(|(existing, _)| existing == key)
-                    {
-                        merged_items.push(item.clone());
-                    }
-                }
                 s if is_drawing(s) => {
                     // Skip the parent's drawing if child has its own
                     if child_symbols.is_empty() {
                         // Rename parent sub-symbol to match child symbol name
-                        if let SexprKind::List(symbol_items) = &item.kind {
+                        if prop_type != "pin"
+                            && let SexprKind::List(symbol_items) = &item.kind
+                        {
                             let mut symbol_items = symbol_items.clone();
                             if let Some(symbol_name_expr) = symbol_items.get_mut(1) {
                                 match &symbol_name_expr.kind {
@@ -370,9 +358,8 @@ fn merge_symbol_sexprs(parent_sexp: &Sexpr, child_sexp: &Sexpr) -> Sexpr {
                     }
                 }
                 _ => {
-                    if !child_props
-                        .iter()
-                        .any(|(existing, _)| existing == prop_type)
+                    if let Some(key) = item_key(prop_items)
+                        && !child_props.iter().any(|(existing, _)| *existing == key)
                     {
                         merged_items.push(item.clone());
                     }
@@ -400,9 +387,20 @@ fn is_drawing(tag: &str) -> bool {
     tag.starts_with("symbol") || tag == "pin"
 }
 
+/// What a child item must share with a parent item to override it: the tag and,
+/// for a property, its name. A custom field may be named like a tag.
+type ItemKey<'a> = (&'a str, &'a str);
+
+fn item_key(items: &[Sexpr]) -> Option<ItemKey<'_>> {
+    match items.first()?.as_sym()? {
+        "property" => Some(("property", property_name_value(items)?.0.as_atom()?)),
+        tag => Some((tag, "")),
+    }
+}
+
 /// Record a child item under its key, replacing an earlier item with the same
 /// key in place so the child's first mention decides the position.
-fn push_child_item(items: &mut Vec<(String, Sexpr)>, key: String, item: Sexpr) {
+fn push_child_item<'a>(items: &mut Vec<(ItemKey<'a>, Sexpr)>, key: ItemKey<'a>, item: Sexpr) {
     match items.iter_mut().find(|(existing, _)| *existing == key) {
         Some(entry) => entry.1 = item,
         None => items.push((key, item)),
@@ -785,6 +783,27 @@ mod tests {
         let reference = child.raw_sexp().unwrap().find_list("property").unwrap();
         assert_eq!(reference[1].as_atom(), Some("Reference"));
         assert_eq!(reference[3].as_list().unwrap()[3].as_int(), Some(90));
+    }
+
+    #[test]
+    fn extends_inherits_flags_and_bare_pins_whatever_the_names() {
+        // The field is named like a flag, and the parent like a pin type.
+        let content = r#"(kicad_symbol_lib
+            (symbol "power"
+                (in_bom no)
+                (pin power_in line (at 0 0 0) (length 2.54) (name "VIN") (number "1"))
+            )
+            (symbol "Regulator"
+                (extends "power")
+                (property "in_bom" "note" (at 0 0 0))
+            )
+        )"#;
+
+        let lib = KicadSymbolLibrary::from_string(content).unwrap();
+        let child = lib.get_symbol_lazy("Regulator").unwrap().unwrap();
+        assert!(!child.in_bom);
+        assert_eq!(child.properties["in_bom"], "note");
+        assert_eq!(child.pins[0].electrical_type.as_deref(), Some("power_in"));
     }
 
     #[test]
