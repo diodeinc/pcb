@@ -5,7 +5,10 @@ use pcb_sch::InstanceRef;
 
 use crate::{
     SchDocument, SchItem, SchPage, SymbolInstance, SymbolSlotKey,
-    connectivity::kicad::{PagesByFile, page_instances},
+    connectivity::{
+        kicad::{PagesByFile, page_instances},
+        points_connect,
+    },
     deterministic_uuid,
     kicad::find_child,
     model::SheetInstance,
@@ -214,7 +217,8 @@ pub(crate) fn sheet_id(module_path: &str) -> String {
 
 /// Remove obsolete generated pages, without imposing generated organization on
 /// live content. Both the filename and UUID must still identify a module page;
-/// renamed/user-created pages and references remain authoritative.
+/// renamed/user-created pages and references remain authoritative. Markers on a
+/// removed sheet's pins go with it; labels there may still name a port or bus.
 pub(crate) fn prune_obsolete_pages(
     document: &mut SchDocument,
     modules: &[LinkedModule],
@@ -296,9 +300,19 @@ pub(crate) fn prune_obsolete_pages(
     }
     for (parent, child, sheet_id) in relationships {
         if !retained.contains(&child) {
-            document.pages[parent]
-                .items
-                .retain(|item| !matches!(item, SchItem::Sheet(sheet) if sheet.id == sheet_id));
+            let items = &mut document.pages[parent].items;
+            let mut removed_pins = Vec::new();
+            items.retain(|item| match item {
+                SchItem::Sheet(sheet) if sheet.id == sheet_id => {
+                    removed_pins.extend(sheet.pins.iter().map(|pin| pin.at));
+                    false
+                }
+                _ => true,
+            });
+            items.retain(|item| {
+                !matches!(item, SchItem::NoConnect(marker)
+                    if removed_pins.iter().any(|at| points_connect(*at, marker.at)))
+            });
         }
     }
     let mut index = 0;

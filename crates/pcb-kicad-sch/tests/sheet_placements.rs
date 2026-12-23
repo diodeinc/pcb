@@ -2,10 +2,10 @@ use crate::common;
 
 use common::kicad_builder::KicadBuilder;
 use pcb_kicad_sch::{
-    SchDocument, SchItem, Sheet,
+    Label, LabelKind, LabelShape, NoConnect, Point, SchDocument, SchItem, SchPage, Sheet,
     analysis::{SchematicIssue, inspect_schematic},
-    parse_kicad_sch_page, patch_page_source,
-    reconcile::plan_reconciliation,
+    load_project, parse_kicad_sch_page, patch_page_source,
+    reconcile::{plan_reconciliation, plan_repairs},
     restore_sheet_placements, sync_sheet_placements,
 };
 use serde_json::json;
@@ -329,7 +329,16 @@ fn generated_sheet_pins_follow_the_module_interface() {
             .iter()
             .filter(|item| matches!(item, SchItem::Label(label) if label.at == pin.at))
             .count();
-        assert_eq!(labels, 1, "{}", pin.name);
+        let no_connects = parent
+            .items
+            .iter()
+            .filter(|item| matches!(item, SchItem::NoConnect(marker) if marker.at == pin.at))
+            .count();
+        if pin.name == "INPUT" {
+            assert_eq!((labels, no_connects), (0, 1), "{}", pin.name);
+        } else {
+            assert_eq!((labels, no_connects), (1, 0), "{}", pin.name);
+        }
     }
     assert!(
         !repaired
@@ -601,4 +610,391 @@ fn interface_ports_on_an_alias_bus_sheet_pin_get_no_scalar_pins() {
             .analysis
             .is_equivalent()
     );
+}
+
+fn root_page(doc: &SchDocument) -> &SchPage {
+    doc.pages
+        .iter()
+        .find(|page| page.file_name.as_deref() == Some("root.kicad_sch"))
+        .expect("fixture has root.kicad_sch")
+}
+
+fn reconcile(existing: Option<&SchDocument>, netlist: &pcb_sch::Schematic) -> SchDocument {
+    let applied = plan_reconciliation(existing, netlist, "root.kicad_sch")
+        .unwrap()
+        .apply(existing)
+        .unwrap();
+    reopen(&applied)
+}
+
+/// The document as loaded back from its saved schematic files.
+fn reopen(doc: &SchDocument) -> SchDocument {
+    load_project("root.kicad_pro", |path| {
+        Ok(doc
+            .pages
+            .iter()
+            .find(|page| page.file_name.as_deref() == Some(path))
+            .map(SchPage::to_kicad_sch))
+    })
+    .unwrap()
+    .document
+}
+
+fn root_page_mut(doc: &mut SchDocument) -> &mut SchPage {
+    doc.pages
+        .iter_mut()
+        .find(|page| page.file_name.as_deref() == Some("root.kicad_sch"))
+        .expect("fixture has root.kicad_sch")
+}
+
+fn child_sheet_id() -> String {
+    pcb_kicad_sch::deterministic_uuid("zener:module-sheet:CHILD")
+}
+
+/// Position, labels and `no_connect` count of a pin on the CHILD sheet.
+fn pin_attachments<'a>(doc: &'a SchDocument, pin_name: &str) -> (Point, Vec<&'a Label>, usize) {
+    let at = sheets(doc)
+        .find(|sheet| sheet.id == child_sheet_id())
+        .unwrap()
+        .pins
+        .iter()
+        .find(|pin| pin.name == pin_name)
+        .unwrap()
+        .at;
+    let items = &root_page(doc).items;
+    let labels = items
+        .iter()
+        .filter_map(|item| match item {
+            SchItem::Label(label) if label.at == at => Some(label),
+            _ => None,
+        })
+        .collect();
+    let ncs = items
+        .iter()
+        .filter(|item| matches!(item, SchItem::NoConnect(nc) if nc.at == at))
+        .count();
+    (at, labels, ncs)
+}
+
+fn assert_pin_no_connect(doc: &SchDocument, pin_name: &str) -> Point {
+    let (at, labels, ncs) = pin_attachments(doc, pin_name);
+    assert!(labels.is_empty(), "{pin_name} should have no root label");
+    assert_eq!(ncs, 1, "{pin_name} should have one no_connect marker");
+    at
+}
+
+fn assert_pin_local_label(doc: &SchDocument, pin_name: &str, text: &str) {
+    let (_, labels, ncs) = pin_attachments(doc, pin_name);
+    assert_eq!(ncs, 0, "{pin_name} must not have a no_connect marker");
+    assert_eq!(labels.len(), 1, "{pin_name} should have one root label");
+    assert_eq!(labels[0].kind, LabelKind::Local);
+    assert_eq!(labels[0].text, text);
+}
+
+/// The saved document matches the netlist and a further apply changes nothing.
+fn assert_settled(doc: &SchDocument, netlist: &pcb_sch::Schematic) {
+    let doc = reopen(doc);
+    let inspection = inspect_schematic(&doc, netlist).unwrap();
+    assert!(
+        inspection.analysis.is_equivalent(),
+        "{:#?}",
+        inspection.analysis.issues()
+    );
+    let plan = plan_reconciliation(Some(&doc), netlist, "root.kicad_sch").unwrap();
+    assert!(plan.is_empty(), "{:#?}", plan.edits());
+}
+
+/// Swap a sheet pin's label for a marker, as a designer would.
+fn mark_pin_no_connect(doc: &mut SchDocument, pin_name: &str) {
+    let (at, _, _) = pin_attachments(doc, pin_name);
+    let items = &mut root_page_mut(doc).items;
+    items.retain(|item| !matches!(item, SchItem::Label(label) if label.at == at));
+    items.push(SchItem::NoConnect(NoConnect {
+        id: "user-intentional-sheet-pin-nc".into(),
+        at,
+        unsupported: Vec::new(),
+    }));
+}
+
+#[test]
+fn internal_only_sheet_pins_get_no_connect_markers_instead_of_dangling_labels() {
+    let internal = common::compile_fixture("hierarchy", "root_with_internal_net.zen");
+    let connected = common::compile_fixture("hierarchy", "root_with_internal_net_connected.zen");
+
+    let fresh = reconcile(None, &internal);
+    assert_pin_no_connect(&fresh, "INTERNAL");
+    assert_pin_local_label(&fresh, "EXTERNAL", "EXT_SIG");
+    assert_settled(&fresh, &internal);
+
+    let fresh_connected = reconcile(None, &connected);
+    assert_pin_local_label(&fresh_connected, "INTERNAL", "CHILD_INT");
+    assert_pin_local_label(&fresh_connected, "EXTERNAL", "EXT_SIG");
+}
+
+#[test]
+fn reconnecting_internal_only_sheet_pin_clears_no_connect_and_bridges_locally() {
+    let internal = common::compile_fixture("hierarchy", "root_with_internal_net.zen");
+    let connected = common::compile_fixture("hierarchy", "root_with_internal_net_connected.zen");
+
+    let fresh = reconcile(None, &internal);
+    let reconnected = reconcile(Some(&fresh), &connected);
+    assert_pin_local_label(&reconnected, "INTERNAL", "CHILD_INT");
+    assert!(!reconnected.pages.iter().flat_map(|page| &page.items).any(
+        |item| matches!(item, SchItem::Label(l) if matches!(l.kind, LabelKind::Global { .. }))
+    ));
+    assert_settled(&reconnected, &connected);
+
+    // Also works when the user renamed the sheet pin + child hierarchical label.
+    let mut renamed = fresh;
+    for item in renamed.pages.iter_mut().flat_map(|page| &mut page.items) {
+        match item {
+            SchItem::Sheet(sheet) if sheet.id == child_sheet_id() => {
+                sheet
+                    .pins
+                    .iter_mut()
+                    .find(|pin| pin.name == "INTERNAL")
+                    .unwrap()
+                    .name = "MY_INTERNAL".into();
+            }
+            SchItem::Label(label)
+                if matches!(label.kind, LabelKind::Hierarchical { .. })
+                    && label.text == "INTERNAL" =>
+            {
+                label.text = "MY_INTERNAL".into();
+            }
+            _ => {}
+        }
+    }
+    let renamed_reconnected = reconcile(Some(&renamed), &connected);
+    assert_pin_local_label(&renamed_reconnected, "MY_INTERNAL", "CHILD_INT");
+    assert_settled(&renamed_reconnected, &connected);
+}
+
+#[test]
+fn equivalent_global_wiring_preserves_intentional_sheet_pin_no_connect() {
+    let connected = common::compile_fixture("hierarchy", "root_with_internal_net_connected.zen");
+    let mut doc = reconcile(None, &connected);
+
+    // Replace the sheet-pin local label with an intentional no_connect and
+    // connect child <-> root via global labels instead.
+    mark_pin_no_connect(&mut doc, "INTERNAL");
+    for item in &mut root_page_mut(&mut doc).items {
+        if let SchItem::Label(label) = item
+            && label.text == "CHILD_INT"
+        {
+            label.kind = LabelKind::Global {
+                shape: LabelShape::Bidirectional,
+            };
+        }
+    }
+    let child = doc
+        .pages
+        .iter_mut()
+        .find(|p| p.file_name.as_deref() == Some("CHILD.kicad_sch"))
+        .unwrap();
+    let child_at = child
+        .items
+        .iter()
+        .find_map(|item| match item {
+            SchItem::Label(l)
+                if matches!(l.kind, LabelKind::Hierarchical { .. }) && l.text == "INTERNAL" =>
+            {
+                Some(l.at)
+            }
+            _ => None,
+        })
+        .unwrap();
+    let mut global = Label::new("user-child-global-internal", "CHILD_INT", child_at);
+    global.kind = LabelKind::Global {
+        shape: LabelShape::Bidirectional,
+    };
+    child.items.push(SchItem::Label(global));
+
+    assert_settled(&doc, &connected);
+}
+
+#[test]
+fn sheet_pin_no_connect_survives_when_another_pin_carries_the_net() {
+    let netlist = common::compile_fixture("hierarchy", "root_with_shared_child_net.zen");
+    let mut doc = reconcile(None, &netlist);
+    mark_pin_no_connect(&mut doc, "INTERNAL");
+    assert_settled(&doc, &netlist);
+}
+
+#[test]
+fn scoped_repair_reconnects_a_net_whose_sheet_pin_is_marked_no_connect() {
+    let internal = common::compile_fixture("hierarchy", "root_with_internal_net.zen");
+    let connected = common::compile_fixture("hierarchy", "root_with_internal_net_connected.zen");
+    let doc = reconcile(None, &internal);
+
+    let inspection = inspect_schematic(&doc, &connected).unwrap();
+    let selected = inspection
+        .issues
+        .iter()
+        .map(|issue| issue.key.clone())
+        .collect();
+    let repaired = plan_repairs(&doc, &connected, &inspection, selected)
+        .unwrap()
+        .apply(Some(&doc))
+        .unwrap();
+    assert_settled(&repaired, &connected);
+}
+
+fn remove_child_module(netlist: &mut pcb_sch::Schematic) {
+    let removed: Vec<_> = netlist
+        .instances
+        .keys()
+        .filter(|r| r.instance_path.first().map(String::as_str) == Some("CHILD"))
+        .cloned()
+        .collect();
+    netlist.instances.retain(|r, _| !removed.contains(r));
+    for inst in netlist.instances.values_mut() {
+        inst.children.retain(|_, r| !removed.contains(r));
+    }
+    for net in netlist.nets.values_mut() {
+        net.ports.retain(|r| !removed.contains(r));
+    }
+}
+
+#[test]
+fn removing_a_module_keeps_labels_at_its_sheet_pins() {
+    let mut netlist = common::compile_fixture("hierarchy", "root_port_through_child.zen");
+    let mut doc = reconcile(None, &netlist);
+
+    // A labeled bus ends where the unused pin was marked.
+    let internal_at = assert_pin_no_connect(&doc, "INTERNAL");
+    let root = root_page_mut(&mut doc);
+    root.items
+        .retain(|item| !matches!(item, SchItem::NoConnect(marker) if marker.at == internal_at));
+    root.items.push(SchItem::Label(Label::new(
+        "bus-label",
+        "DATA[0..1]",
+        internal_at,
+    )));
+    root.items.push(SchItem::Unsupported(
+        pcb_sexpr::parse(&format!(
+            "(bus (pts (xy {x} {y}) (xy {end} {y})) (uuid \"user-bus\"))",
+            x = internal_at.x,
+            y = internal_at.y,
+            end = internal_at.x - 25.4,
+        ))
+        .unwrap(),
+    ));
+
+    remove_child_module(&mut netlist);
+    let pruned = reconcile(Some(&doc), &netlist);
+    assert!(sheets(&pruned).next().is_none());
+    // The root port keeps its label even with no component left on its net.
+    for text in ["PORT", "DATA[0..1]"] {
+        assert!(
+            root_page(&pruned)
+                .items
+                .iter()
+                .any(|item| matches!(item, SchItem::Label(label) if label.text == text)),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn removing_sheet_pins_or_modules_prunes_dangling_no_connects() {
+    let mut netlist = common::compile_fixture("hierarchy", "root_with_internal_net.zen");
+    let fresh = reconcile(None, &netlist);
+
+    // 1. Obsolete pin removal prunes its dangling no_connect and adds the current pin's marker.
+    let mut obsolete_pin = fresh.clone();
+    let mut stale_at = None;
+    for item in obsolete_pin.pages.iter_mut().flat_map(|p| &mut p.items) {
+        if let SchItem::Sheet(sheet) = item
+            && sheet.id == child_sheet_id()
+        {
+            let pin = sheet
+                .pins
+                .iter_mut()
+                .find(|p| p.name == "INTERNAL")
+                .unwrap();
+            stale_at = Some(pin.at);
+            pin.name = "STALE".into();
+            pin.id = pcb_kicad_sch::deterministic_uuid("zener:module-sheet-pin:CHILD:STALE");
+        }
+    }
+    let repaired = reconcile(Some(&obsolete_pin), &netlist);
+    assert!(
+        !root_page(&repaired)
+            .items
+            .iter()
+            .any(|item| matches!(item, SchItem::NoConnect(nc) if nc.at == stale_at.unwrap()))
+    );
+    assert_pin_no_connect(&repaired, "INTERNAL");
+
+    // 2. Deleting the entire module prunes the parent sheet pin's no_connect marker.
+    let internal_at = assert_pin_no_connect(&fresh, "INTERNAL");
+    remove_child_module(&mut netlist);
+    let pruned = reconcile(Some(&fresh), &netlist);
+    assert!(sheets(&pruned).next().is_none());
+    assert!(
+        !root_page(&pruned)
+            .items
+            .iter()
+            .any(|item| matches!(item, SchItem::NoConnect(nc) if nc.at == internal_at))
+    );
+    assert_settled(&pruned, &netlist);
+}
+
+#[test]
+#[ignore = "requires KiCad 10 CLI"]
+fn internal_only_sheet_pins_pass_kicad_10_erc_without_dangling_labels() {
+    let internal = common::compile_fixture("hierarchy", "root_with_internal_net.zen");
+    let connected = common::compile_fixture("hierarchy", "root_with_internal_net_connected.zen");
+    let fresh = reconcile(None, &internal);
+    let reconnected = reconcile(Some(&fresh), &connected);
+
+    for (label, doc) in [("fresh", &fresh), ("reconnected", &reconnected)] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("root.kicad_pro"), "{}\n").unwrap();
+        for page in &doc.pages {
+            std::fs::write(
+                dir.path().join(page.file_name.as_deref().unwrap()),
+                page.to_kicad_sch(),
+            )
+            .unwrap();
+        }
+        let report = dir.path().join("erc.json");
+        let output = std::process::Command::new("kicad-cli")
+            .args(["sch", "erc", "--severity-all", "--format", "json", "-o"])
+            .arg(&report)
+            .arg(dir.path().join("root.kicad_sch"))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{label}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+        let forbidden: Vec<_> = json["sheets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|sheet| sheet["violations"].as_array().unwrap())
+            .filter(|v| {
+                matches!(
+                    v["type"].as_str(),
+                    Some(
+                        "label_dangling"
+                            | "pin_not_connected"
+                            | "no_connect_connected"
+                            | "no_connect_dangling"
+                            | "hier_label_mismatch"
+                            | "unconnected_wire_endpoint"
+                    )
+                )
+            })
+            .collect();
+        assert!(
+            forbidden.is_empty(),
+            "{label}: unexpected ERC violations: {forbidden:#?}"
+        );
+    }
 }

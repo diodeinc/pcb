@@ -1,0 +1,11 @@
+"""A root port that only a child module uses."""
+
+Project(name="RootPortThroughChild", path="kicad", layout=False)
+
+Child = Module("internal_net_child.zen")
+Resistor = Module("@stdlib/generics/Resistor.zen")
+
+PORT = io("PORT", Net)
+
+Child(name="CHILD", EXTERNAL=PORT)
+Resistor(name="R_ROOT", value="10kohms", package="0402", P1=Net("A"), P2=Net("B"))

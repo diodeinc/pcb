@@ -1,0 +1,11 @@
+"""Linked child whose exposed port is already wired between two internal parts."""
+
+Project(name="InternalNetChild", path="kicad", layout=False)
+
+Resistor = Module("@stdlib/generics/Resistor.zen")
+
+INTERNAL = io("INTERNAL", Net("INTERNAL"), optional=True)
+EXTERNAL = io("EXTERNAL", Net)
+
+Resistor(name="R1", value="1kohms", package="0402", P1=INTERNAL, P2=EXTERNAL)
+Resistor(name="R2", value="2kohms", package="0402", P1=INTERNAL, P2=EXTERNAL)
