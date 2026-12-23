@@ -2127,8 +2127,8 @@ fn generate_imported_components(
         let footprint = render_component_footprint(component)
             .with_context(|| format!("Failed to render footprint for {}", out_dir.display()))?;
 
-        // Component() reads sourcing, the designator prefix, and the BOM default from the
-        // symbol, so give it the placed instances' values rather than the library's defaults.
+        // Component() reads sourcing, the designator prefix, and the BOM and placement defaults
+        // from the symbol, so give it the placed instances' values rather than the library's.
         // File-backed and board-instance geometry uses a colocated footprint stem;
         // bundled stdlib geometry keeps its resolvable KiCad `<lib>:<footprint>` ID.
         let fields = [
@@ -2137,8 +2137,13 @@ fn generate_imported_components(
             ("Manufacturer_Part_Number", part_key.mpn.as_deref()),
             ("Manufacturer_Name", part_key.manufacturer.as_deref()),
         ];
-        symbol.library_text = patch_symbol(&symbol.library_text, &fields, !flags.all_skip_bom)
-            .with_context(|| format!("Failed to patch symbol for {}", out_dir.display()))?;
+        symbol.library_text = patch_symbol(
+            &symbol.library_text,
+            &fields,
+            !flags.all_skip_bom,
+            !flags.all_skip_pos,
+        )
+        .with_context(|| format!("Failed to patch symbol for {}", out_dir.display()))?;
 
         let pin_plan = build_physical_pin_plan(
             &symbol.symbol,
@@ -2560,6 +2565,7 @@ fn patch_symbol(
     library_text: &str,
     fields: &[(&str, Option<&str>)],
     in_bom: bool,
+    in_pos_files: bool,
 ) -> Result<String> {
     let mut parsed = pcb_sexpr::parse(library_text).map_err(|e| anyhow::anyhow!(e))?;
     let root = kicad_symbol_lib_items_mut(&mut parsed).context("Not a KiCad symbol library")?;
@@ -2587,6 +2593,16 @@ fn patch_symbol(
     {
         Some(item) => *item = in_bom,
         None => symbol_items.insert(2, in_bom),
+    }
+    // Missing means `yes`, and a part that needs `no` also gets an explicit `skip_pos`.
+    if let Some(item) = symbol_items
+        .iter_mut()
+        .find(|item| item.as_list().and_then(|l| l.first()?.as_sym()) == Some("in_pos_files"))
+    {
+        *item = Sexpr::list(vec![
+            Sexpr::symbol("in_pos_files"),
+            Sexpr::symbol(if in_pos_files { "yes" } else { "no" }),
+        ]);
     }
     Ok(format_tree(&parsed, FormatMode::Normal))
 }
@@ -3163,7 +3179,7 @@ fn derive_import_instance_flags(component: &ImportComponentData) -> (bool, bool,
         for unit in schematic.units.values() {
             dnp |= unit.dnp.unwrap_or(false);
             skip_bom |= unit.in_bom == Some(false);
-            skip_pos |= unit.on_board == Some(false);
+            skip_pos |= unit.on_board == Some(false) || unit.in_pos_files == Some(false);
         }
     }
 
@@ -3389,6 +3405,7 @@ mod tests {
             at: None,
             mirror: None,
             in_bom: None,
+            in_pos_files: None,
             on_board: None,
             dnp: None,
             exclude_from_sim: None,

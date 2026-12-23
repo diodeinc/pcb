@@ -1088,15 +1088,15 @@ fn missing_footprint_assignment_preserves_unset_marker_and_still_imports() {
     assert!(generated_component.contains("footprint=\"~\""));
 }
 
-/// Sourcing fields, designators, and BOM membership live on the placed instances. The library
-/// symbol's generic `U` prefix and `(in_bom no)` default must not replace them.
+/// Sourcing fields, designators, and BOM and placement membership live on the placed instances. The
+/// library symbol's generic `U` prefix and `(in_bom no) (in_pos_files no)` must not replace them.
 #[test]
 fn import_keeps_instance_sourcing_designators_and_bom_membership() {
     let mut sandbox = sandbox();
     let hidden = "(at 0 0 0) (effects (font (size 1.27 1.27)) (hide yes))";
     let schematic = STANDALONE_FIXTURE
         .replace("(in_bom no)", "(in_bom yes)")
-        .replacen("(in_bom yes)", "(in_bom no)", 1)
+        .replacen("(in_bom yes)", "(in_bom no) (in_pos_files no)", 1)
         .replace("\"Reference\" \"R\"\n", "\"Reference\" \"U\"\n")
         .replace(
             "\n\t\t(property \"Datasheet\"",
@@ -1164,6 +1164,43 @@ fn import_keeps_instance_sourcing_designators_and_bom_membership() {
         BTreeSet::from(["R1", "R2", "R3"].map(|r| (r, "ERJ-2RKF1003X", "Panasonic"))),
         "{bom:#}"
     );
+
+    // The library definition comes first, then the placed instances.
+    let excluded_instance = {
+        let at = schematic.rfind("(in_bom yes)").unwrap();
+        format!("{}(in_pos_files no) {}", &schematic[..at], &schematic[at..])
+    };
+    for (source, expected) in [(&schematic, 0), (&excluded_instance, 1)] {
+        sandbox.write("layout.kicad_sch", source);
+        for args in [
+            &["import", "layout.kicad_sch", "out", "--force"][..],
+            &["build", "out/layout.zen", "--offline", "--netlist"],
+        ] {
+            let output = sandbox
+                .run("pcbc", args)
+                .stdout_capture()
+                .stderr_capture()
+                .unchecked()
+                .run()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            if args[0] == "build" {
+                let netlist: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+                let excluded = netlist["instances"]
+                    .as_object()
+                    .unwrap()
+                    .values()
+                    .filter(|instance| instance["attributes"]["skip_pos"]["Boolean"] == true)
+                    .count();
+                assert_eq!(excluded, expected);
+            }
+        }
+    }
 }
 
 #[test]

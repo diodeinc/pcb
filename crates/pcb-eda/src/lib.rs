@@ -18,6 +18,7 @@ pub struct Symbol {
     pub footprint: String,
     pub reference: String,
     pub in_bom: bool,
+    pub in_pos_files: bool,
     #[serde(default, skip_serializing_if = "InternalConnectivity::is_empty")]
     pub internal_connectivity: InternalConnectivity,
     pub pins: Vec<Pin>,

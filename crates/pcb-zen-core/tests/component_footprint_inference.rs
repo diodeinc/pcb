@@ -148,3 +148,73 @@ Component(
             .join("\n")
     );
 }
+
+#[test]
+fn component_inherits_exclusions_from_symbol_or_footprint() {
+    let (none, bom, pos) = ((false, false), (true, false), (false, true));
+    for (case, (symbol_flags, attr, args, expected)) in [
+        ("(in_bom yes) (in_pos_files yes)", "smd", "", none),
+        ("(in_bom no)", "smd", "", bom),
+        ("(in_pos_files no)", "smd", "", pos),
+        // The symbol's `yes` is KiCad's default, not a claim against the footprint.
+        ("(in_bom yes)", "smd exclude_from_bom", "", bom),
+        ("(in_pos_files yes)", "smd exclude_from_pos_files", "", pos),
+        // Each argument decides only its own flag.
+        (
+            "(in_bom no) (in_pos_files no)",
+            "exclude_from_pos_files exclude_from_bom",
+            "skip_pos = False,",
+            bom,
+        ),
+        (
+            "(in_bom no) (in_pos_files no)",
+            "exclude_from_pos_files exclude_from_bom",
+            "skip_bom = False,",
+            pos,
+        ),
+        (
+            "",
+            "exclude_from_pos_files",
+            "properties = {\"exclude_from_pos_files\": \"false\"},",
+            none,
+        ),
+        ("", "exclude_from_pos_files", "skip_pos = None,", pos),
+        ("(in_bom yes)", "smd", "skip_bom = True,", bom),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // Symbol libraries are cached by path for the whole process.
+        let library = format!("Exclusions{case}.kicad_sym");
+        let files = HashMap::from([
+            (
+                library.clone(),
+                single_pin_symbol("Part").replace("(in_bom yes)", symbol_flags),
+            ),
+            (
+                "Part.kicad_mod".to_string(),
+                format!("(footprint \"Part\" (attr {attr}))"),
+            ),
+            (
+                "test.zen".to_string(),
+                component_zen_without_footprint()
+                    .replace("Part.kicad_sym", &library)
+                    .replace("    pins =", &format!("    {args}\n    pins =")),
+            ),
+        ]);
+        let output = eval_with_files(files, "test.zen").output.unwrap();
+        let modules = output.module_tree();
+        let component = modules
+            .values()
+            .next()
+            .unwrap()
+            .components()
+            .next()
+            .unwrap();
+        assert_eq!(
+            (component.skip_bom(), component.skip_pos()),
+            expected,
+            "symbol {symbol_flags:?}, attr {attr:?}, args {args:?}"
+        );
+    }
+}

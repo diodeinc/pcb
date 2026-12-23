@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, fmt};
+use std::{collections::BTreeSet, fmt, ops::ControlFlow};
 
 use sha2::{Digest, Sha256};
 
@@ -103,8 +103,53 @@ pub fn all_pad_numbers(source: &str) -> BTreeSet<String> {
 }
 
 fn scan_pad_numbers(source: &str, non_plated: bool) -> BTreeSet<String> {
-    let bytes = source.as_bytes();
     let mut out = BTreeSet::new();
+    scan_children(source, |child| {
+        if let Some(pad) = child.strip_prefix("pad")
+            && let Some(pad) = pad.strip_prefix(|c: char| c.is_ascii_whitespace())
+            && let Some((number, rest)) = first_atom(pad)
+            && let Some((kind, _)) = first_atom(rest)
+            && (non_plated || kind != "np_thru_hole")
+            && !out.contains(number.as_ref())
+        {
+            out.insert(number.into_owned());
+        }
+        ControlFlow::Continue(())
+    });
+    out
+}
+
+/// The outputs a footprint's `(attr ...)` keeps it out of.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FootprintExclusions {
+    pub bom: bool,
+    pub pos: bool,
+}
+
+/// Reads [`FootprintExclusions`] by scanning the text, as [`pad_numbers`] does.
+pub fn exclusions(source: &str) -> FootprintExclusions {
+    let mut out = FootprintExclusions::default();
+    scan_children(source, |child| {
+        let Some(attr) = child
+            .strip_prefix("attr")
+            .filter(|rest| rest.starts_with(|c: char| c.is_ascii_whitespace()))
+        else {
+            return ControlFlow::Continue(());
+        };
+        for token in attr.split(')').next().unwrap_or(attr).split_whitespace() {
+            // KiCad 5 wrote `virtual` for both.
+            out.bom |= matches!(token, "exclude_from_bom" | "virtual");
+            out.pos |= matches!(token, "exclude_from_pos_files" | "virtual");
+        }
+        ControlFlow::Break(())
+    });
+    out
+}
+
+/// Calls `visit` with the text after the `(` of each direct child list of the
+/// footprint, until it breaks.
+fn scan_children(source: &str, mut visit: impl FnMut(&str) -> ControlFlow<()>) {
+    let bytes = source.as_bytes();
     let mut depth = 0usize;
     let mut pos = 0usize;
     while let Some(rel) = memchr::memchr3(b'(', b')', b'"', &bytes[pos..]) {
@@ -114,7 +159,7 @@ fn scan_pad_numbers(source: &str, non_plated: bool) -> BTreeSet<String> {
                 pos = at + 1;
                 loop {
                     let Some(r) = memchr::memchr2(b'"', b'\\', &bytes[pos..]) else {
-                        return out;
+                        return;
                     };
                     pos += r;
                     if bytes[pos] == b'"' {
@@ -123,7 +168,7 @@ fn scan_pad_numbers(source: &str, non_plated: bool) -> BTreeSet<String> {
                     }
                     pos += 2;
                     if pos >= bytes.len() {
-                        return out;
+                        return;
                     }
                 }
             }
@@ -134,20 +179,12 @@ fn scan_pad_numbers(source: &str, non_plated: bool) -> BTreeSet<String> {
             _ => {
                 depth += 1;
                 pos = at + 1;
-                if depth == 2
-                    && let Some(pad) = source[pos..].strip_prefix("pad")
-                    && let Some(pad) = pad.strip_prefix(|c: char| c.is_ascii_whitespace())
-                    && let Some((number, rest)) = first_atom(pad)
-                    && let Some((kind, _)) = first_atom(rest)
-                    && (non_plated || kind != "np_thru_hole")
-                    && !out.contains(number.as_ref())
-                {
-                    out.insert(number.into_owned());
+                if depth == 2 && visit(&source[pos..]).is_break() {
+                    return;
                 }
             }
         }
     }
-    out
 }
 
 /// The atom that `text` starts with, unquoted and unescaped, and what follows it.
@@ -541,6 +578,25 @@ mod tests {
         );
         let err = validate_footprint_source(&footprint).unwrap_err();
         assert!(err.to_string().contains("with data is missing checksum"));
+    }
+
+    #[test]
+    fn exclusions_read_only_the_footprint_attr() {
+        let read = |body: &str| {
+            let found = exclusions(&format!("(footprint \"Test\" {body})"));
+            (found.bom, found.pos)
+        };
+        assert_eq!(read("(attr smd exclude_from_pos_files)"), (false, true));
+        assert_eq!(read("(attr smd\n\texclude_from_bom\n)"), (true, false));
+        assert_eq!(read("(attr virtual)"), (true, true));
+        assert_eq!(read("(attr smd) (descr exclude_from_bom)"), (false, false));
+        assert_eq!(
+            read(
+                r#"(descr "\"(attr virtual)") (model "m" (attr virtual)) (attr exclude_from_bom)"#
+            ),
+            (true, false)
+        );
+        assert_eq!(read(""), (false, false));
     }
 
     #[test]

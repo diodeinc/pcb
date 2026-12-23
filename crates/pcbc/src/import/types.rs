@@ -545,6 +545,7 @@ pub(super) struct ImportSchematicUnit {
     pub(super) at: Option<ImportSchematicAt>,
     pub(super) mirror: Option<String>,
     pub(super) in_bom: Option<bool>,
+    pub(super) in_pos_files: Option<bool>,
     pub(super) on_board: Option<bool>,
     pub(super) dnp: Option<bool>,
     pub(super) exclude_from_sim: Option<bool>,

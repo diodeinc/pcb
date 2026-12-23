@@ -393,6 +393,7 @@ fn extract_kicad_schematic_data(
                     at: at.clone(),
                     mirror: mirror.clone(),
                     in_bom: Some(symbol.in_bom),
+                    in_pos_files: Some(symbol.in_pos_files),
                     on_board: Some(symbol.on_board),
                     dnp: Some(symbol.dnp),
                     exclude_from_sim: Some(symbol.exclude_from_sim),
