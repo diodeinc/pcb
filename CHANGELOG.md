@@ -42,6 +42,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 - `pcb apply schematic` leaves room for a new symbol's pins, so creating a schematic no longer fails when neighbouring unconnected pins would touch.
 - `pcb layout` accepts footprints that embed different 3D models under one filename, instead of failing: each keeps its own model, and the board holds the second as `<name>-<checksum>.step`.
 - `pcb apply schematic` no longer reports `schematic updated` for unchanged symbols from most KiCad 6 to 8 libraries after KiCad saves the schematic. Symbols with some arcs still differ.
+- `pcb sync` keeps the dependencies of a package overridden with a `[patch]` path inside the workspace, and the board's indirect entries for them.
 - `pcb apply schematic` keeps a symbol's undeclared De Morgan drawing when KiCad 10 saves the schematic.
 - `pcb sim` simulates a 0 ohm stdlib resistor as 1 milliohm, so it no longer hangs a transient or aborts it with "Timestep too small".
 - `pcb apply schematic` run twice no longer renames an embedded symbol alias the second time.

@@ -1036,3 +1036,91 @@ path = "board.zen"
 
     assert_eq!(read_root_manifest(&sandbox), manifest);
 }
+
+/// A path patch inside the workspace is both a workspace member and the patched
+/// package, so its directory has two package URLs. Which one sorts first
+/// depends on the workspace repository.
+#[test]
+fn test_sync_keeps_dependencies_of_path_patched_package() {
+    for repository in ["", "repository = \"github.com/aaa/board\"\n"] {
+        let mut sandbox = Sandbox::new();
+        seed_simple_resistor_repo(&mut sandbox, "Add leaf", Some("SimpleResistor/v1.0.0"));
+        sandbox
+            .write(
+                "pcb.toml",
+                format!(
+                    r#"[workspace]
+pcb-version = "0.4"
+{repository}
+[board]
+name = "Main"
+path = "board.zen"
+
+[dependencies]
+"github.com/other/dep" = "1.0.0"
+
+[patch]
+"github.com/other/dep" = {{ path = "local/DEP" }}
+"#
+                ),
+            )
+            .write(
+                "board.zen",
+                r#"
+Dep = Module("github.com/other/dep/DEP.zen")
+Dep(name = "D", P1 = Net("VCC"), P2 = Net("GND"))
+"#,
+            )
+            .write(
+                "local/DEP/pcb.toml",
+                r#"[dependencies]
+"github.com/mycompany/components/SimpleResistor" = "1.0.0"
+"github.com/mycompany/components/Unused" = "1.0.0"
+"#,
+            )
+            .write(
+                "local/DEP/DEP.zen",
+                r#"
+Inner = Module("./Inner.zen")
+P1 = io(Net)
+P2 = io(Net)
+Inner(name = "I", P1 = P1, P2 = P2)
+"#,
+            )
+            .write(
+                "local/DEP/Inner.zen",
+                r#"
+SimpleResistor = Module("github.com/mycompany/components/SimpleResistor/SimpleResistor.zen")
+P1 = io(Net)
+P2 = io(Net)
+SimpleResistor(name = "R1", value = "1kOhm", P1 = P1, P2 = P2)
+"#,
+            )
+            .sync();
+
+        assert_eq!(
+            read_sandbox_file(&sandbox, "local/DEP/pcb.toml"),
+            "[dependencies]\n\"github.com/mycompany/components/SimpleResistor\" = \"1.0.0\"\n",
+            "patched manifest with workspace {repository:?}"
+        );
+        let root_manifest = read_root_manifest(&sandbox);
+        assert!(
+            root_manifest
+                .contains("\"github.com/mycompany/components/SimpleResistor@1\" = \"1.0.0\""),
+            "expected the board to record the patched package's dependency:\n{root_manifest}"
+        );
+
+        let check = run_sync_check(&mut sandbox);
+        assert!(
+            check.status.success(),
+            "expected a second sync to change nothing:\n{}",
+            command_output(&check)
+        );
+        let build = run_pcbc_unchecked(&mut sandbox, ["build", "board.zen"]);
+        assert!(
+            build.status.success(),
+            "expected the board to build:\n{}",
+            command_output(&build)
+        );
+    }
+}
