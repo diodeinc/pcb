@@ -42,7 +42,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 - `pcb apply`, `pcb apply schematic` and `pcb layout` no longer fail when they wrote the files but KiCad cannot open; they warn instead. On Linux with neither `DISPLAY` nor `WAYLAND_DISPLAY` set, they do not try to open it.
 - `pcb apply schematic` leaves room for a new symbol's pins, so creating a schematic no longer fails when neighbouring unconnected pins would touch.
 - `pcb layout` accepts footprints that embed different 3D models under one filename, instead of failing: each keeps its own model, and the board holds the second as `<name>-<checksum>.step`.
-- `pcb apply schematic` no longer reports `schematic updated` for unchanged symbols from most KiCad 6 to 8 libraries after KiCad saves the schematic. Symbols with some arcs still differ.
+- `pcb apply schematic` no longer rewrites unchanged symbols or reports `schematic updated` after KiCad saves the schematic.
 - A workspace directory that a `[patch]` path points at is one package, named by the patched URL. `pcb sync` keeps its dependencies, a relative load of it builds, and `pcb publish` plans it once. Loading it by its own workspace URL now fails while the patch is active, and so do two `[patch]` entries for one directory.
 - A board in a workspace without a `repository` can load a workspace package by relative path.
 - `pcb apply schematic` keeps a symbol's undeclared De Morgan drawing when KiCad 10 saves the schematic.
