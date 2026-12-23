@@ -555,7 +555,7 @@ impl Donor {
                 "transformed relationship without transformation",
             ))?;
             let (a, b) = self
-                .item_defined_transformation(transformation)
+                .item_defined_transformation(transformation, first, second)
                 .ok_or(Error::Step("unsupported representation transformation"))?;
             // The child is whichever side belongs to the occurrence's child
             // product; without an occurrence, the first side by convention.
@@ -614,15 +614,28 @@ impl Donor {
         roots
     }
 
-    fn item_defined_transformation(&self, id: u32) -> Option<(Transform, Transform)> {
+    /// The placements of `first` and `second` that a transformation relates.
+    ///
+    /// Its items should be written in the order of the relationship's
+    /// representations, but some writers swap them. Like OCCT, trust the
+    /// representations' item lists when both say the items are swapped.
+    fn item_defined_transformation(
+        &self,
+        id: u32,
+        first: u32,
+        second: u32,
+    ) -> Option<(Transform, Transform)> {
         if self.kind(id) != Kind::ItemDefinedTransformation {
             return None;
         }
         let refs = self.refs(id);
-        Some((
-            self.axis2_placement(*refs.first()?)?,
-            self.axis2_placement(*refs.get(1)?)?,
-        ))
+        let (mut a, mut b) = (*refs.first()?, *refs.get(1)?);
+        let (first, second) = (self.refs(first), self.refs(second));
+        let in_order = first.contains(&a) && second.contains(&b);
+        if !in_order && first.contains(&b) && second.contains(&a) {
+            std::mem::swap(&mut a, &mut b);
+        }
+        Some((self.axis2_placement(a)?, self.axis2_placement(b)?))
     }
 
     fn axis2_placement(&self, id: u32) -> Option<Transform> {

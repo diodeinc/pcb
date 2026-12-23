@@ -1167,8 +1167,10 @@ fn donor_assemblies_follow_product_structure() {
     // A root product with two occurrences of one child product, whose
     // shape is a geometric set. The relationships are written child-first
     // and parent-first respectively, so only the occurrences can say
-    // which side is the child.
-    let step = br#"ISO-10303-21;
+    // which side is the child. Some writers swap the two items of a
+    // transformation, so only the representations' item lists can say which
+    // side each placement is on.
+    let step = r#"ISO-10303-21;
 HEADER;
 FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));
 ENDSEC;
@@ -1181,7 +1183,7 @@ DATA;
 #12 = PRODUCT_DEFINITION('','',#11,#3);
 #13 = PRODUCT_DEFINITION_SHAPE('','',#12);
 #14 = SHAPE_DEFINITION_REPRESENTATION(#13,#15);
-#15 = SHAPE_REPRESENTATION('',(#16),#90);
+#15 = SHAPE_REPRESENTATION('',(#16,#35,#45),#90);
 #16 = AXIS2_PLACEMENT_3D('',#17,#18,#19);
 #17 = CARTESIAN_POINT('',(0.,0.,0.));
 #18 = DIRECTION('',(0.,0.,1.));
@@ -1191,21 +1193,22 @@ DATA;
 #22 = PRODUCT_DEFINITION('','',#21,#3);
 #23 = PRODUCT_DEFINITION_SHAPE('','',#22);
 #24 = SHAPE_DEFINITION_REPRESENTATION(#23,#25);
-#25 = ADVANCED_BREP_SHAPE_REPRESENTATION('',(#16,#26),#90);
+#25 = ADVANCED_BREP_SHAPE_REPRESENTATION('',(#37,#26),#90);
 #26 = GEOMETRIC_CURVE_SET('',(#27));
 #27 = VERTEX_POINT('',#17);
 #30 = NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','a','',#12,#22,$);
 #31 = PRODUCT_DEFINITION_SHAPE('','',#30);
 #32 = CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#33,#31);
 #33 = ( REPRESENTATION_RELATIONSHIP('','',#25,#15) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#34) SHAPE_REPRESENTATION_RELATIONSHIP() );
-#34 = ITEM_DEFINED_TRANSFORMATION('','',#16,#35);
+#34 = ITEM_DEFINED_TRANSFORMATION('','',#37,#35);
 #35 = AXIS2_PLACEMENT_3D('',#36,#18,#19);
 #36 = CARTESIAN_POINT('',(10.,0.,0.));
+#37 = AXIS2_PLACEMENT_3D('',#17,#18,#19);
 #40 = NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','b','',#12,#22,$);
 #41 = PRODUCT_DEFINITION_SHAPE('','',#40);
 #42 = CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#43,#41);
 #43 = ( REPRESENTATION_RELATIONSHIP('','',#15,#25) REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#44) SHAPE_REPRESENTATION_RELATIONSHIP() );
-#44 = ITEM_DEFINED_TRANSFORMATION('','',#45,#16);
+#44 = ITEM_DEFINED_TRANSFORMATION('','',#45,#37);
 #45 = AXIS2_PLACEMENT_3D('',#46,#18,#19);
 #46 = CARTESIAN_POINT('',(0.,20.,0.));
 #90 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#91)) GLOBAL_UNIT_ASSIGNED_CONTEXT((#92)) REPRESENTATION_CONTEXT('','') );
@@ -1214,27 +1217,32 @@ DATA;
 ENDSEC;
 END-ISO-10303-21;
 "#;
-    let donor = Donor::parse(step.to_vec()).unwrap();
-    let analysis = donor.analyze().unwrap();
-    let root = crate::step::Root::reserve(&mut crate::step::Writer::new(1));
-    let emitted = analysis.emit(&donor, 100, &root, "model", 1.0).unwrap();
-    let shape = emitted.part;
-    let text = String::from_utf8(emitted.text.concat()).unwrap();
-    // The child geometry is copied once and instanced twice, at the two
-    // occurrence placements, under the root representation.
-    assert_eq!(count(&text, "GEOMETRIC_CURVE_SET"), 1);
-    assert_eq!(count(&text, "MAPPED_ITEM"), 0);
-    assert_eq!(count(&text, "NEXT_ASSEMBLY_USAGE_OCCURRENCE"), 2);
-    assert_eq!(count(&text, "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION"), 2);
-    assert!(text.contains("CARTESIAN_POINT('',(10.0,0.0,0.0))"));
-    assert!(text.contains("CARTESIAN_POINT('',(0.0,20.0,0.0))"));
-    // The donor's 100 µm accuracy is carried into its own context.
-    assert!(text.contains("LENGTH_MEASURE(0.0001)"));
-    let representation = text
-        .lines()
-        .find(|l| l.starts_with(&format!("#{} = SHAPE_REPRESENTATION", shape.representation)))
-        .unwrap();
-    assert_eq!(representation.matches('#').count(), 1 + 1 + 2 + 1);
+    let swapped = step
+        .replace("'',#37,#35)", "'',#35,#37)")
+        .replace("'',#45,#37)", "'',#37,#45)");
+    for step in [step.to_owned(), swapped] {
+        let donor = Donor::parse(step.into_bytes()).unwrap();
+        let analysis = donor.analyze().unwrap();
+        let root = crate::step::Root::reserve(&mut crate::step::Writer::new(1));
+        let emitted = analysis.emit(&donor, 100, &root, "model", 1.0).unwrap();
+        let shape = emitted.part;
+        let text = String::from_utf8(emitted.text.concat()).unwrap();
+        // The child geometry is copied once and instanced twice, at the two
+        // occurrence placements, under the root representation.
+        assert_eq!(count(&text, "GEOMETRIC_CURVE_SET"), 1);
+        assert_eq!(count(&text, "MAPPED_ITEM"), 0);
+        assert_eq!(count(&text, "NEXT_ASSEMBLY_USAGE_OCCURRENCE"), 2);
+        assert_eq!(count(&text, "CONTEXT_DEPENDENT_SHAPE_REPRESENTATION"), 2);
+        assert!(text.contains("CARTESIAN_POINT('',(10.0,0.0,0.0))"));
+        assert!(text.contains("CARTESIAN_POINT('',(0.0,20.0,0.0))"));
+        // The donor's 100 µm accuracy is carried into its own context.
+        assert!(text.contains("LENGTH_MEASURE(0.0001)"));
+        let representation = text
+            .lines()
+            .find(|l| l.starts_with(&format!("#{} = SHAPE_REPRESENTATION", shape.representation)))
+            .unwrap();
+        assert_eq!(representation.matches('#').count(), 1 + 1 + 2 + 1);
+    }
 }
 
 #[test]
