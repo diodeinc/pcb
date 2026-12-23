@@ -4,6 +4,7 @@
 
 use anyhow::Result;
 use pcb_ir::geom::ContourSet;
+use serde::Serialize;
 
 use crate::footprint::FootprintData;
 use crate::geometry;
@@ -205,8 +206,8 @@ impl<'a> Seat<'a> {
 }
 
 /// How well one placement fits, each value in `0..=1`.
-#[derive(Debug, Default)]
-pub(super) struct Evidence {
+#[derive(Debug, Default, Serialize)]
+pub struct Evidence {
     /// Every land has a lead or terminal on it.
     pub(super) lands_touched: f64,
     /// Share of lands joined to a land of another number by one patch of
@@ -314,10 +315,10 @@ impl Evidence {
 
     /// Log-odds that this placement is right against the others for the part.
     ///
-    /// The weights are a softmax fit over the candidates of footprints whose
-    /// stored transform is known; see "Solver model" in the README. `shift` is
-    /// set by hand: library models share the footprint's origin, so a fit would
-    /// learn to answer zero instead of reading the geometry.
+    /// `scripts/fit.py` fits the weights to footprints whose stored transform is
+    /// known; see "Fit the score weights" in the README. `shift` is set by hand:
+    /// library models share the footprint's origin, so a fit would learn to answer
+    /// zero instead of reading the geometry.
     pub(super) fn score(&self) -> f64 {
         3.12 * self.lands_touched - 1.67 * self.bridged_lands - 1.51 * self.land_offset
             + 2.70 * self.pins_in_drills

@@ -16,19 +16,16 @@ pub(super) fn best_for_pose(
 ) -> Option<CandidateResult> {
     placements(board, mesh, pose)
         .into_iter()
-        .map(|(z, translation, source, evidence)| CandidateResult {
-            pose,
-            translation,
-            z_offset: 0.0 - z,
-            score: evidence.score(),
-            translation_source: source.into(),
-        })
+        .map(|(candidate, _)| candidate)
         .max_by(|a, b| a.score.total_cmp(&b.score))
 }
 
-type Placement = (f64, [f64; 2], &'static str, Evidence);
-
-fn placements(board: &Board, mesh: &MeshData, pose: EulerPose) -> Vec<Placement> {
+/// Every placement of the model in one rotation that is worth scoring.
+pub(super) fn placements(
+    board: &Board,
+    mesh: &MeshData,
+    pose: EulerPose,
+) -> Vec<(CandidateResult, Evidence)> {
     let Some(raster) = raster::rasterize_mesh_bottom(mesh, pose, RESOLUTION_MM) else {
         return Vec::new();
     };
@@ -53,7 +50,14 @@ fn placements(board: &Board, mesh: &MeshData, pose: EulerPose) -> Vec<Placement>
         };
         for (translation, source) in translations(board, &raster, &seat) {
             let evidence = Evidence::gather(board, &seat, translation);
-            out.push((z, translation, source, evidence));
+            let candidate = CandidateResult {
+                pose,
+                translation,
+                z_offset: 0.0 - z,
+                score: evidence.score(),
+                translation_source: source.into(),
+            };
+            out.push((candidate, evidence));
         }
     }
     out

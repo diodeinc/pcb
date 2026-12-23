@@ -17,6 +17,8 @@ use crate::pose::{EulerPose, candidate_poses};
 mod candidates;
 mod evidence;
 
+pub use evidence::Evidence;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CandidateResult {
     pub pose: EulerPose,
@@ -24,6 +26,13 @@ pub struct CandidateResult {
     pub z_offset: f64,
     pub score: f64,
     pub translation_source: String,
+}
+
+impl CandidateResult {
+    /// The placement as KiCad's `(offset (xyz ...))`, whose Y points up the board.
+    pub fn offset(&self) -> [f64; 3] {
+        [self.translation[0], -self.translation[1], self.z_offset]
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -86,6 +95,23 @@ fn load_step_bytes(fp: &FootprintData) -> Result<Cow<'_, [u8]>> {
     Ok(Cow::Owned(bytes))
 }
 
+/// Every placement the solver scores for a footprint, after `origin` becomes the
+/// STEP file's origin.
+pub fn placements(
+    fp: &FootprintData,
+    origin: [f64; 3],
+) -> Result<Vec<(CandidateResult, Evidence)>> {
+    let mut mesh = mesh::tessellate(&load_step_bytes(fp)?)?;
+    for (value, shift) in mesh.vertices.iter_mut().zip(origin.into_iter().cycle()) {
+        *value -= shift;
+    }
+    let board = evidence::Board::new(fp)?;
+    Ok(candidate_poses()
+        .par_iter()
+        .flat_map_iter(|&pose| candidates::placements(&board, &mesh, pose))
+        .collect())
+}
+
 fn rank_poses(fp: &FootprintData) -> Result<Vec<CandidateResult>> {
     let mesh = mesh::tessellate(&load_step_bytes(fp)?)?;
     rank_mesh_poses(fp, &mesh)
@@ -143,7 +169,7 @@ mod tests {
     fn assert_placed(footprint: &str, mesh: &MeshData, offset: [f64; 3]) {
         let fp = footprint::parse_content(footprint, Path::new("test.kicad_mod")).unwrap();
         let best = rank_mesh_poses(&fp, mesh).unwrap().remove(0);
-        let found = [best.translation[0], -best.translation[1], best.z_offset];
+        let found = best.offset();
         assert_eq!(best.pose, EulerPose { x: 0, y: 0, z: 0 }, "{best:?}");
         for axis in 0..3 {
             assert!(

@@ -33,11 +33,12 @@ use crate::footprint::{self, FootprintData, FootprintKind};
 use crate::fs_util;
 use crate::geometry::Drill;
 use crate::pose::{
-    EulerPose, KICAD_ROTATION_ORDER, KICAD_ROTATION_SIGNS, RotationMatch, candidate_poses,
-    classify_rotation, matrix_key_for_pose,
+    EulerPose, KICAD_ROTATION_ORDER, KICAD_ROTATION_SIGNS, RotationMatch, apply_mat,
+    candidate_poses, classify_rotation, matrix_key_for_pose,
 };
 use crate::progress::batch_bar;
-use crate::solver;
+use crate::raster::board_frame_matrix;
+use crate::solver::{self, CandidateResult};
 
 /// Offset tolerance for `--mode loose` (default).
 const LOOSE_TOLERANCE_MM: f64 = 0.20;
@@ -642,29 +643,12 @@ fn try_evaluate(
         }
     };
     let predicted = best.pose;
-    let predicted_offset = [best.translation[0], -best.translation[1], best.z_offset];
-    let raw_rotation = classify_rotation(predicted, repo_rotate);
-    let rotation = effective_rotation_match(&fp, predicted, repo_rotate, raw_rotation);
-
-    // L∞ across all three axes, uniform tolerance. In loose mode, Z-rotation
-    // equivalent poses are accepted, so compare the offset in the best
-    // equivalent Z frame rather than penalizing a valid 90/180/270-degree
-    // in-plane representation.
-    let offset_errors = offset_errors(predicted_offset, repo_offset, rotation, mode);
+    let predicted_offset = best.offset();
+    let (rotation, offset_errors, passes) = compare(&fp, &best, repo_rotate, repo_offset, mode);
     let l_inf = offset_errors.l_inf_mm;
     let xy_l_inf = offset_errors.xy_l_inf_mm;
     let z_diff = offset_errors.z_diff_mm;
-    let rotation_ok = if mode.allows_z_rotation() {
-        rotation.is_equivalent()
-    } else {
-        rotation == RotationMatch::Exact
-    };
-    let offset_ok = mode.accepts_offset_error(l_inf);
-    let status = if rotation_ok && offset_ok {
-        "pass"
-    } else {
-        "fail"
-    };
+    let status = if passes { "pass" } else { "fail" };
     let reward = reward_score(rotation, l_inf, mode.tolerance_mm());
 
     EvalRecord {
@@ -695,6 +679,80 @@ fn try_evaluate(
         reward_score: Some(reward),
         error: None,
     }
+}
+
+/// Compares a placement with a stored transform. The flag tells whether it passes.
+///
+/// L∞ across all three axes, uniform tolerance. In loose mode, Z-rotation
+/// equivalent poses are accepted, so compare the offset in the best equivalent Z
+/// frame rather than penalizing a valid 90/180/270-degree in-plane representation.
+fn compare(
+    fp: &FootprintData,
+    predicted: &CandidateResult,
+    repo_rotate: EulerPose,
+    repo_offset: [f64; 3],
+    mode: BenchMode,
+) -> (RotationMatch, OffsetErrors, bool) {
+    let raw_rotation = classify_rotation(predicted.pose, repo_rotate);
+    let rotation = effective_rotation_match(fp, predicted.pose, repo_rotate, raw_rotation);
+    let errors = offset_errors(predicted.offset(), repo_offset, rotation, mode);
+    let rotation_ok = if mode.allows_z_rotation() {
+        rotation.is_equivalent()
+    } else {
+        rotation == RotationMatch::Exact
+    };
+    let passes = rotation_ok && mode.accepts_offset_error(errors.l_inf_mm);
+    (rotation, errors, passes)
+}
+
+/// Prints one JSON record per footprint with every placement the solver scores,
+/// as input for `scripts/fit.py`. Each row of `placements` holds whether the
+/// placement passes in loose mode, its score, and the values named by `features`.
+///
+/// `move_origin` gives each STEP file an arbitrary origin.
+pub fn print_evidence(paths: &[PathBuf], move_origin: bool) -> Result<()> {
+    let mut footprints: Vec<PathBuf> = Vec::new();
+    for root in paths {
+        fs_util::collect_footprints(root, &mut footprints)
+            .with_context(|| format!("scanning {}", root.display()))?;
+    }
+    footprints.sort();
+    footprints.dedup();
+    footprints.par_iter().for_each(|path| {
+        let record = evidence_record(path, move_origin)
+            .unwrap_or_else(|err| serde_json::json!({ "error": format!("{err:#}") }));
+        println!("{}", serde_json::json!({ "path": path, "record": record }));
+    });
+    Ok(())
+}
+
+fn evidence_record(path: &Path, move_origin: bool) -> Result<serde_json::Value> {
+    let fp = footprint::parse(path)?;
+    let model = fp.require_model()?;
+    let mut origin = [0.0; 3];
+    let mut offset = model.offset;
+    if move_origin {
+        let seed = DEFAULT_INITIAL_TRANSFORM_SEED;
+        let zero = EulerPose::new(0, 0, 0);
+        origin = randomized_initial_transform_for_key(&fp.name, zero, origin, seed).offset;
+        let [x, y, z] = apply_mat(&board_frame_matrix(model.rotate), origin);
+        offset = [offset[0] + x, offset[1] - y, offset[2] + z];
+    }
+    let mut features = Vec::new();
+    let mut placements = Vec::new();
+    for (candidate, evidence) in solver::placements(&fp, origin)? {
+        let (_, _, passes) = compare(&fp, &candidate, model.rotate, offset, BenchMode::Loose);
+        let serde_json::Value::Object(values) = serde_json::to_value(evidence)? else {
+            bail!("evidence is not a set of named values");
+        };
+        if features.is_empty() {
+            features = values.keys().cloned().collect();
+        }
+        let mut row = vec![f64::from(u8::from(passes)), candidate.score];
+        row.extend(values.values().filter_map(|value| value.as_f64()));
+        placements.push(row);
+    }
+    Ok(serde_json::json!({ "features": features, "placements": placements }))
 }
 
 fn effective_rotation_match(
