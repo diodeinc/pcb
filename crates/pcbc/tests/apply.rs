@@ -1,6 +1,11 @@
 #![cfg(not(target_os = "windows"))]
 
-use std::{fs, os::unix::fs::PermissionsExt};
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    thread,
+    time::{Duration, Instant},
+};
 
 use pcb_kicad_sch::SchItem;
 use pcb_test_utils::sandbox::Sandbox;
@@ -78,9 +83,12 @@ fn apply_schematic_opens_the_created_output_with_kicad() {
     let mut sandbox = Sandbox::new().with_workspace();
     sandbox.write("board.zen", BOARD_ZEN);
     let editor = sandbox.root_path().join("eeschema");
-    fs::write(&editor, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::write(&editor, "#!/bin/sh\n: > \"$0.opened\"\n").unwrap();
     fs::set_permissions(&editor, fs::Permissions::from_mode(0o755)).unwrap();
-    sandbox.env("KICAD_EESCHEMA", editor.to_string_lossy());
+    sandbox
+        .env("KICAD_EESCHEMA", editor.to_string_lossy())
+        .env("DISPLAY", "")
+        .env("WAYLAND_DISPLAY", "wayland-0");
     // No generic desktop opener is available. Applying must launch the KiCad
     // schematic editor directly rather than misreporting the output as absent.
     let empty_path = sandbox.root_path().to_string_lossy().into_owned();
@@ -93,6 +101,11 @@ fn apply_schematic_opens_the_created_output_with_kicad() {
 
     let output = sandbox.root_path().join("hardware/ApplyTest.kicad_sch");
     assert!(output.is_file());
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !editor.with_extension("opened").exists() {
+        assert!(Instant::now() < deadline, "the editor did not start");
+        thread::sleep(Duration::from_millis(10));
+    }
     let reopened = sandbox
         .run("pcbc", ["apply", "schematic", "board.zen"])
         .stdout_capture()
@@ -103,6 +116,77 @@ fn apply_schematic_opens_the_created_output_with_kicad() {
             .unwrap()
             .contains("schematic unchanged")
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn commands_succeed_with_a_warning_when_kicad_does_not_open() {
+    let mut sandbox = Sandbox::new().with_workspace();
+    sandbox.write(
+        "board.zen",
+        BOARD_ZEN.replace("layout=False", "layout=True"),
+    );
+    let root = sandbox.root_path().to_owned();
+    let installed = root.join("installed");
+    fs::create_dir(&installed).unwrap();
+    // The desktop launcher and both editors record that they started.
+    for name in ["xdg-open", "eeschema", "pcbnew"] {
+        let program = installed.join(name);
+        fs::write(&program, "#!/bin/sh\n: > \"$0.opened\"\n").unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    for (display, programs, reasons) in [
+        ("", &installed, ["no display"; 3]),
+        (
+            ":0",
+            &root.join("not-installed"),
+            [
+                "editor not found",
+                "editor not found",
+                "desktop launcher failed",
+            ],
+        ),
+    ] {
+        sandbox
+            .env("DISPLAY", display)
+            .env("WAYLAND_DISPLAY", "")
+            .env("PATH", programs.to_string_lossy())
+            .env(
+                "KICAD_EESCHEMA",
+                programs.join("eeschema").to_string_lossy(),
+            )
+            .env("KICAD_PCBNEW", programs.join("pcbnew").to_string_lossy());
+        let commands = [
+            (&["layout"][..], "ApplyTest.kicad_pcb"),
+            (&["apply", "schematic"], "ApplyTest.kicad_sch"),
+            (&["apply"], "ApplyTest.kicad_pro"),
+        ];
+        for ((args, unopened), reason) in commands.into_iter().zip(reasons) {
+            let output = sandbox
+                .run("pcbc", args.iter().chain(&["-f", "json", "board.zen"]))
+                .stdout_capture()
+                .stderr_capture()
+                .unchecked()
+                .run()
+                .unwrap();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(output.status.success(), "{args:?}: {stderr}");
+            assert!(
+                stderr.contains("KiCad did not open")
+                    && stderr.contains(unopened)
+                    && stderr.contains(reason),
+                "{args:?}: {stderr}"
+            );
+            serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap();
+        }
+    }
+    for name in ["xdg-open", "eeschema", "pcbnew"] {
+        assert!(
+            !installed.join(name).with_extension("opened").exists(),
+            "{name} started without a display"
+        );
+    }
 }
 
 #[test]

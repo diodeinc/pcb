@@ -113,7 +113,7 @@ pub fn execute(args: ApplyArgs) -> Result<()> {
             if !args.shared.no_open
                 && let Some(result) = &result
             {
-                pcb_kicad::open_eeschema(&result.root_schematic)?;
+                layout::open_output(&result.root_schematic, pcb_kicad::open_eeschema);
             }
             Ok(())
         }
@@ -143,7 +143,9 @@ pub fn execute(args: ApplyArgs) -> Result<()> {
             )?;
             layout::run_drc_check(&layout_args, &layout)?;
             if let Some(project_file) = project_to_open {
-                open_path(&project_file, "project")?;
+                layout::open_output(&project_file, |path| {
+                    open::that(path).context("The desktop launcher failed")
+                });
             }
             Ok(())
         }
@@ -220,8 +222,4 @@ fn complete_project_file(
         (Some(project), _) | (_, Some(project)) => Ok(Some(project)),
         (None, None) => Ok(None),
     }
-}
-
-fn open_path(path: &Path, kind: &str) -> Result<()> {
-    open::that(path).with_context(|| format!("Failed to open KiCad {kind} {}", path.display()))
 }
