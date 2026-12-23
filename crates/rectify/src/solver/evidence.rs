@@ -213,7 +213,8 @@ pub struct Evidence {
     /// counts as 1. A patch that joins lands of different numbers is no lead:
     /// the metal of a real part never does this, but its plastic does.
     pub(super) lead_offset: f64,
-    /// How much of the leads stays on their lands, on average over the lands.
+    /// How much of the leads stays on their lands, on average over the lands. A
+    /// land without a lead counts as 0.
     pub(super) leads_on_lands: f64,
     /// Share of connected drills with a pin through them. Pins stay inside their
     /// drills, so a body that covers a drill gets no credit.
@@ -285,9 +286,14 @@ impl Evidence {
                 contacts.push((patch, board.lands.index_at(x, y), [x, y]));
             }
         }
-        let contacts = by_patch(contacts);
-        let leads = lead_hits(&contacts, &board.land_numbers);
-        let lead_shares = shares_inside(&contacts, board.land_numbers.len());
+        let leads = leads(&by_patch(contacts), &board.land_numbers);
+        let lead_shares = shares_inside(&leads, board.land_numbers.len());
+        let mut lands = vec![Hit::default(); board.lands.centers.len()];
+        for &(_, land, [x, y]) in &leads {
+            if let Some(land) = land {
+                lands[land].add(x, y);
+            }
+        }
         let hover_mm = if touches_board {
             0.0
         } else {
@@ -313,7 +319,7 @@ impl Evidence {
         let outline = outline_error(board, seat, translation);
         let flag = |on: bool| f64::from(u8::from(on));
         Self {
-            lead_offset: mean(&board.lands.misses(&leads, LEAD_OFFSET_LIMIT_MM), 0.0),
+            lead_offset: mean(&board.lands.misses(&lands, LEAD_OFFSET_LIMIT_MM), 0.0),
             leads_on_lands: mean(&lead_shares, 1.0),
             pins_in_drills: mean(pins, 1.0),
             pegs_in_drills: mean(pegs, 1.0),
@@ -337,8 +343,8 @@ impl Evidence {
     /// library models share the footprint's origin, so a fit would learn to answer
     /// zero instead of reading the geometry.
     pub(super) fn score(&self) -> f64 {
-        2.88 * self.pins_in_drills + 1.55 * self.pegs_in_drills + 4.30 * self.leads_on_lands
-            - 3.66 * self.lead_offset
+        2.88 * self.pins_in_drills + 1.55 * self.pegs_in_drills + 4.33 * self.leads_on_lands
+            - 3.34 * self.lead_offset
             - 4.84 * self.drill_offset
             - 5.32 * self.through_board
             - 1.32 * self.hover
@@ -360,27 +366,22 @@ fn by_patch(mut contacts: Vec<Contact>) -> Vec<Contact> {
     contacts
 }
 
-/// The points of leads on each land, given contacts sorted by patch. Leaves out
+/// The contacts that belong to leads, given contacts sorted by patch. Leaves out
 /// patches that join lands of different numbers.
-fn lead_hits(contacts: &[Contact], numbers: &[String]) -> Vec<Hit> {
-    let mut hits = vec![Hit::default(); numbers.len()];
-    for patch in contacts.chunk_by(|a, b| a.0 == b.0) {
-        let on_lands = || {
-            patch
+fn leads(contacts: &[Contact], numbers: &[String]) -> Vec<Contact> {
+    contacts
+        .chunk_by(|a, b| a.0 == b.0)
+        .filter(|patch| {
+            let mut touched = patch
                 .iter()
-                .filter_map(|&(_, land, point)| Some((land?, point)))
-        };
-        let mut touched = on_lands().map(|(land, _)| &numbers[land]);
-        if touched
-            .next()
-            .is_some_and(|first| touched.all(|number| number == first))
-        {
-            for (land, [x, y]) in on_lands() {
-                hits[land].add(x, y);
-            }
-        }
-    }
-    hits
+                .filter_map(|&(_, land, _)| Some(&numbers[land?]));
+            touched
+                .next()
+                .is_some_and(|first| touched.all(|number| number == first))
+        })
+        .flatten()
+        .copied()
+        .collect()
 }
 
 /// For each target, how much of the patch on it lies on targets, given contacts
@@ -457,10 +458,8 @@ mod tests {
         let touched = |pairs: &[(usize, usize)]| {
             let contacts: Vec<Contact> =
                 pairs.iter().map(|&(p, l)| (p, Some(l), [0.0; 2])).collect();
-            lead_hits(&contacts, &numbers)
-                .iter()
-                .map(|hit| hit.count > 0.0)
-                .collect::<Vec<_>>()
+            let leads = leads(&contacts, &numbers);
+            [0, 1, 2, 3].map(|land| leads.iter().any(|lead| lead.1 == Some(land)))
         };
         // One lead across both parts of land 9, and separate leads on 1 and 2.
         assert_eq!(

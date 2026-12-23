@@ -70,9 +70,11 @@ with a known transform: KiCad library parts and parts from real boards. See
 
 The solver cannot tell apart placements that fit equally well, such as a
 symmetric part turned by 180 degrees. In a model of one color, it cannot tell
-flush terminals from the body, so a leadless part can end up upside down. Parts
-that hang below the board edge and bodies that stand off the board without a
-supporting surface often get the wrong height.
+flush terminals from the body, so a leadless part can end up upside down. The
+same can happen when faces of two materials overlap at the same height: the
+solver sees only the material with more triangles in the model. Parts that hang
+below the board edge and bodies that stand off the board without a supporting
+surface often get the wrong height.
 
 ## Developer commands
 
