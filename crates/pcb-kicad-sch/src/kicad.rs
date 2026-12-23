@@ -1810,8 +1810,7 @@ fn iu_to_sexpr(iu: i64) -> Sexpr {
 }
 
 /// Children of library draw items and properties, and of the lists inside them,
-/// in the order KiCad writes them. KiCad keeps the last of a repeated child,
-/// except for pin alternates.
+/// in the order KiCad writes them. Only pin alternates can repeat.
 const LIBRARY_ITEM_TAGS: [&str; 31] = [
     "exclude_from_sim",
     "start",
@@ -1852,19 +1851,9 @@ fn normalize_library_item(sexpr: &mut Sexpr) {
     let SexprKind::List(items) = &mut sexpr.kind else {
         return;
     };
-    let tag = list_tag(items).unwrap_or_default().to_owned();
-    if tag == "alternate" {
+    let Some(tag) = list_tag(items).map(str::to_owned) else {
         return;
-    }
-    for item in &mut items[1..] {
-        match &item.kind {
-            SexprKind::F64(value) => *item = iu_to_sexpr(mm_to_iu(*value)),
-            SexprKind::Symbol(sym) if matches!(sym.as_str(), "hide" | "bold" | "italic") => {
-                *item = bool_property_to_sexpr(sym, true);
-            }
-            _ => normalize_library_item(item),
-        }
-    }
+    };
     let list = |tag, children: Vec<Sexpr>| {
         Sexpr::list(
             std::iter::once(Sexpr::symbol(tag))
@@ -1872,34 +1861,32 @@ fn normalize_library_item(sexpr: &mut Sexpr) {
                 .collect(),
         )
     };
-    let stroke = || {
-        vec![
-            list("width", vec![Sexpr::int(0)]),
-            list("type", vec![Sexpr::symbol("default")]),
-        ]
-    };
+    // Defaults come first, so that what the library writes overrides them.
     let defaults = match tag.as_str() {
+        "alternate" => return,
         "arc" | "bezier" | "circle" | "polyline" | "rectangle" | "text_box" => vec![
-            list("stroke", stroke()),
+            list(
+                "stroke",
+                vec![
+                    list("width", vec![Sexpr::int(0)]),
+                    list("type", vec![Sexpr::symbol("default")]),
+                ],
+            ),
             list("fill", vec![list("type", vec![Sexpr::symbol("none")])]),
         ],
-        "stroke" => stroke(),
         "name" | "number" => vec![text_effects_to_sexpr(&TextEffects::default(), None)],
         _ => Vec::new(),
     };
-    // Defaults come first, so that a child the library writes replaces them.
     items.splice(1..1, defaults);
-    if tag == "arc" {
-        make_arc_clockwise(items);
+    for item in &mut items[1..] {
+        match &item.kind {
+            SexprKind::F64(value) => *item = iu_to_sexpr(mm_to_iu(*value)),
+            SexprKind::Symbol(sym) if matches!(sym.as_str(), "hide" | "bold" | "italic") => {
+                *item = bool_property_to_sexpr(sym, true);
+            }
+            _ => {}
+        }
     }
-
-    items.retain(|item| {
-        !item.as_list().is_some_and(|list| {
-            list_tag(list) == Some("color")
-                && list.len() == 5
-                && list[1..].iter().all(|value| atom_f64(value) == Some(0.0))
-        })
-    });
 
     const ALTERNATE: usize = LIBRARY_ITEM_TAGS.len();
     // Atoms, then known children in order, then the rest.
@@ -1912,10 +1899,25 @@ fn normalize_library_item(sexpr: &mut Sexpr) {
     let mut children: Vec<Sexpr> = Vec::with_capacity(items.len());
     for item in items.drain(..) {
         let place = rank(&item);
-        if (1..ALTERNATE).contains(&place) {
-            children.retain(|other| rank(other) != place);
+        let earlier = (1..ALTERNATE)
+            .contains(&place)
+            .then(|| children.iter_mut().find(|other| rank(other) == place))
+            .flatten();
+        match earlier {
+            Some(earlier) => repeat_child(earlier, item),
+            None => children.push(item),
         }
-        children.push(item);
+    }
+    children.iter_mut().for_each(normalize_library_item);
+    children.retain(|item| {
+        !item.as_list().is_some_and(|list| {
+            list_tag(list) == Some("color")
+                && list.len() == 5
+                && list[1..].iter().all(|value| atom_f64(value) == Some(0.0))
+        })
+    });
+    if tag == "arc" {
+        make_arc_clockwise(&mut children);
     }
     children.sort_by(|a, b| {
         rank(a).cmp(&rank(b)).then_with(|| match rank(a) {
@@ -1924,6 +1926,21 @@ fn normalize_library_item(sexpr: &mut Sexpr) {
         })
     });
     *items = children;
+}
+
+/// Read a repeated child as KiCad does: some add to the earlier one, and the
+/// others replace it.
+fn repeat_child(earlier: &mut Sexpr, mut next: Sexpr) {
+    if let (Some(items), Some(added)) = (earlier.as_list_mut(), next.as_list_mut())
+        && let Some(tag @ ("pts" | "stroke" | "effects" | "font" | "justify")) = list_tag(added)
+    {
+        if tag == "effects" {
+            items.retain(|item| item.as_list().and_then(list_tag) != Some("justify"));
+        }
+        items.extend(added.drain(1..));
+    } else {
+        *earlier = next;
+    }
 }
 
 /// KiCad writes every library arc clockwise.
@@ -3286,9 +3303,18 @@ mod tests {
                 r#"(arc (start 2.54 2.54) (end 2.54 0) (mid 3.81 1.27) (stroke (width 0.1))) (arc (start 2.54 0) (mid 3.81 1.27) (end 2.54 2.54))"#,
                 r#"(symbol "J_1_1" (arc (start 2.54 2.54) (mid 3.81 1.27) (end 2.54 0) (stroke (width 0) (type default)) (fill (type none))) (arc (start 2.54 2.54) (mid 3.81 1.27) (end 2.54 0) (stroke (width 0.1) (type default)) (fill (type none))))"#,
             ),
+            // KiCad adds to some repeated children and replaces the others.
             (
-                r#"(text "T" (at 0 0 0) (effects (font (size 1.27 1.27))) (effects (font (size 1.778 1.778) (bold yes))))"#,
-                r#"(symbol "J_1_1" (text "T" (at 0 0 0) (effects (font (size 1.778 1.778) (bold yes)))))"#,
+                r#"(text "T" (at 0 0 0) (effects (font (size 2 2) bold) (justify left)) (effects (font italic)))"#,
+                r#"(symbol "J_1_1" (text "T" (at 0 0 0) (effects (font (size 2 2) (bold yes) (italic yes)))))"#,
+            ),
+            (
+                r#"(polyline (pts (xy 0 0) (xy 1 0)) (pts (xy 1 1) (xy 0 1)) (stroke (width 0.3) (type dash)) (stroke (type dot)))"#,
+                r#"(symbol "J_1_1" (polyline (pts (xy 0 0) (xy 1 0) (xy 1 1) (xy 0 1)) (stroke (width 0.3) (type dot)) (fill (type none))))"#,
+            ),
+            (
+                r#"(arc (start 0 0) (start 0 2) (mid 1 1) (end 0 1))"#,
+                r#"(symbol "J_1_1" (arc (start 0 2) (mid 1 1) (end 0 1) (stroke (width 0) (type default)) (fill (type none))))"#,
             ),
             (
                 r#"(property "Reference" "J" (at -2.54383 5.080000000000001 0))"#,
@@ -3324,6 +3350,7 @@ mod tests {
         // Empty lists, repeated nodes, and a derived symbol's description survive.
         for (input, kept) in [
             ("(future ())", "future"),
+            ("(circle (center 0 0) (radius 1) ())", "()"),
             (
                 r#"(jumper_pin_groups ("1" "2")) (jumper_pin_groups ("3" "4"))"#,
                 "\"1\" \"2\"",
