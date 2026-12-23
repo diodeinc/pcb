@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use clap::{Args, Subcommand};
 use colored::Colorize;
+use pcb_kicad::KiCadDocument;
 use pcbc::kicad_schematic::{SchematicApplyResult, apply_linked_schematic};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -113,7 +114,7 @@ pub fn execute(args: ApplyArgs) -> Result<()> {
             if !args.shared.no_open
                 && let Some(result) = &result
             {
-                pcb_kicad::open_eeschema(&result.root_schematic)?;
+                layout::open_output(KiCadDocument::Schematic, &result.root_schematic);
             }
             Ok(())
         }
@@ -142,8 +143,11 @@ pub fn execute(args: ApplyArgs) -> Result<()> {
                 &layout,
             )?;
             layout::run_drc_check(&layout_args, &layout)?;
-            if let Some(project_file) = project_to_open {
-                open_path(&project_file, "project")?;
+            if let Some(project_file) = project_to_open
+                && let Err(error) = open::that(&project_file)
+            {
+                let error = anyhow::Error::from(error).context("The desktop launcher failed");
+                layout::warn_not_opened(&project_file, &error);
             }
             Ok(())
         }
@@ -220,8 +224,4 @@ fn complete_project_file(
         (Some(project), _) | (_, Some(project)) => Ok(Some(project)),
         (None, None) => Ok(None),
     }
-}
-
-fn open_path(path: &Path, kind: &str) -> Result<()> {
-    open::that(path).with_context(|| format!("Failed to open KiCad {kind} {}", path.display()))
 }

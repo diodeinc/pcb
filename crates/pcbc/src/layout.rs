@@ -1,5 +1,6 @@
 use anyhow::{Result, bail};
 use clap::Args;
+use pcb_kicad::{KiCadDocument, KiCadSession};
 use pcb_layout::{LayoutOptions, process_layout, utils as layout_utils};
 use pcb_sch::Schematic;
 use pcb_ui::prelude::*;
@@ -131,9 +132,28 @@ pub fn execute(mut args: LayoutArgs) -> Result<()> {
     if !args.no_open
         && let Some(pcb_file) = &result.pcb_file
     {
-        pcb_kicad::open_pcbnew(pcb_file)?;
+        open_output(KiCadDocument::Board, pcb_file);
     }
     Ok(())
+}
+
+/// Open the output of a finished command. The command did its work, so failing
+/// to open an editor is a warning, not a failure.
+pub(crate) fn open_output(document: KiCadDocument, file: &Path) {
+    let opened = document
+        .open(file, false)
+        .and_then(KiCadSession::ensure_display);
+    if let Err(error) = opened {
+        warn_not_opened(file, &error);
+    }
+}
+
+pub(crate) fn warn_not_opened(file: &Path, error: &anyhow::Error) {
+    eprintln!(
+        "{} The command succeeded, but KiCad did not open {}: {error:#}\n  Use --no-open to skip opening KiCad.",
+        pcb_ui::icons::warning(),
+        file.display()
+    );
 }
 
 /// Render diagnostics honoring suppressions and fail with `message` when any

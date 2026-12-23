@@ -105,6 +105,52 @@ fn apply_schematic_opens_the_created_output_with_kicad() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn commands_succeed_with_a_warning_when_kicad_cannot_open() {
+    let mut sandbox = Sandbox::new().with_workspace();
+    sandbox.write(
+        "board.zen",
+        BOARD_ZEN.replace("layout=False", "layout=True"),
+    );
+    let root = sandbox.root_path().to_owned();
+    // Like KiCad without a display: it launches, then exits unsuccessfully.
+    let no_display = root.join("no-display");
+    fs::write(&no_display, "#!/bin/sh\nexit 255\n").unwrap();
+    fs::set_permissions(&no_display, fs::Permissions::from_mode(0o755)).unwrap();
+    // PATH has no desktop opener for the complete project either.
+    sandbox
+        .env("PATH", root.to_string_lossy())
+        .env("DISPLAY", "")
+        .env("WAYLAND_DISPLAY", "");
+
+    for editor in [no_display, root.join("not-installed")] {
+        sandbox
+            .env("KICAD_EESCHEMA", editor.to_string_lossy())
+            .env("KICAD_PCBNEW", editor.to_string_lossy());
+        for (args, unopened) in [
+            (&["apply"][..], "ApplyTest.kicad_pro"),
+            (&["apply", "schematic"], "ApplyTest.kicad_sch"),
+            (&["layout"], "ApplyTest.kicad_pcb"),
+        ] {
+            let output = sandbox
+                .run("pcbc", args.iter().chain(&["-f", "json", "board.zen"]))
+                .stdout_capture()
+                .stderr_capture()
+                .unchecked()
+                .run()
+                .unwrap();
+            let stderr = String::from_utf8(output.stderr).unwrap();
+            assert!(output.status.success(), "{args:?}: {stderr}");
+            assert!(
+                stderr.contains("KiCad did not open") && stderr.contains(unopened),
+                "{args:?}: {stderr}"
+            );
+            serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap();
+        }
+    }
+}
+
 #[test]
 fn complete_apply_reports_schematic_and_layout_artifacts_consistently() {
     let mut sandbox = Sandbox::new().with_workspace();
