@@ -9,7 +9,6 @@ use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
 use tempfile::{NamedTempFile, TempDir};
 
 fn expand_home(path: &str) -> String {
@@ -261,33 +260,6 @@ impl KiCadSession {
             .try_wait()
             .context("Failed while checking KiCad editor status")
     }
-
-    /// Fail if the editor exits because it has no display. Launching it succeeds even then, so
-    /// wait for its exit status. With a display, return at once.
-    pub fn ensure_display(mut self) -> Result<()> {
-        // Cold editor starts took over two seconds to report a missing display.
-        const TIMEOUT: Duration = Duration::from_secs(10);
-
-        let has_display = !cfg!(target_os = "linux")
-            || ["DISPLAY", "WAYLAND_DISPLAY"]
-                .iter()
-                .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
-        if has_display {
-            return Ok(());
-        }
-        let deadline = Instant::now() + TIMEOUT;
-        while Instant::now() < deadline {
-            if let Some(status) = self.try_wait()? {
-                anyhow::ensure!(
-                    status.success(),
-                    "No display is available (the editor exited with {status})"
-                );
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        Ok(())
-    }
 }
 
 /// Open a KiCad board in a process that can be waited on.
@@ -329,6 +301,13 @@ impl KiCadDocument {
         };
         spawn_editor(file, &editor, waitable).map(|child| KiCadSession { child })
     }
+}
+
+/// Open a KiCad schematic in the editor that matches this toolchain's discovered install.
+pub fn open_eeschema(schematic_path: impl AsRef<Path>) -> Result<()> {
+    KiCadDocument::Schematic
+        .open(schematic_path.as_ref(), false)
+        .map(|_| ())
 }
 
 /// Open the exact schematic in a dedicated, waitable editor session.

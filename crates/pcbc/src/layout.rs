@@ -1,6 +1,5 @@
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use clap::Args;
-use pcb_kicad::{KiCadDocument, KiCadSession};
 use pcb_layout::{LayoutOptions, process_layout, utils as layout_utils};
 use pcb_sch::Schematic;
 use pcb_ui::prelude::*;
@@ -132,28 +131,33 @@ pub fn execute(mut args: LayoutArgs) -> Result<()> {
     if !args.no_open
         && let Some(pcb_file) = &result.pcb_file
     {
-        open_output(KiCadDocument::Board, pcb_file);
+        open_output(pcb_file, pcb_kicad::open_pcbnew);
     }
     Ok(())
 }
 
-/// Open the output of a finished command. The command did its work, so failing
-/// to open an editor is a warning, not a failure.
-pub(crate) fn open_output(document: KiCadDocument, file: &Path) {
-    let opened = document
-        .open(file, false)
-        .and_then(KiCadSession::ensure_display);
+/// Open the output of a finished command. The command did its work, so not
+/// opening an editor is a warning, not a failure.
+pub(crate) fn open_output<'a>(file: &'a Path, open: impl FnOnce(&'a Path) -> Result<()>) {
+    // KiCad launches without a display, then exits unnoticed.
+    let no_display = cfg!(target_os = "linux")
+        && ["DISPLAY", "WAYLAND_DISPLAY"]
+            .iter()
+            .all(|name| std::env::var_os(name).is_none_or(|value| value.is_empty()));
+    let opened = if no_display {
+        Err(anyhow!(
+            "no display (DISPLAY and WAYLAND_DISPLAY are not set)"
+        ))
+    } else {
+        open(file)
+    };
     if let Err(error) = opened {
-        warn_not_opened(file, &error);
+        eprintln!(
+            "{} The command succeeded, but KiCad did not open {}: {error:#}\n  Use --no-open to skip opening KiCad.",
+            pcb_ui::icons::warning(),
+            file.display()
+        );
     }
-}
-
-pub(crate) fn warn_not_opened(file: &Path, error: &anyhow::Error) {
-    eprintln!(
-        "{} The command succeeded, but KiCad did not open {}: {error:#}\n  Use --no-open to skip opening KiCad.",
-        pcb_ui::icons::warning(),
-        file.display()
-    );
 }
 
 /// Render diagnostics honoring suppressions and fail with `message` when any

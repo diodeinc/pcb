@@ -498,7 +498,7 @@ fn write_script(path: &Path, script: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
-fn wait_for(description: &str, ready: impl Fn() -> bool) {
+pub(crate) fn wait_for(description: &str, ready: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(15);
     while !ready() {
         assert!(
