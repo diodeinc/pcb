@@ -189,7 +189,11 @@ impl DiagnosticsPass for PromoteMissingPartInfo {
 
 /// Build passes for a release or package publish.
 pub(crate) fn release_build_passes(suppress: &[String]) -> Vec<Box<dyn DiagnosticsPass>> {
-    let mut passes: Vec<Box<dyn DiagnosticsPass>> = vec![Box::new(PromoteMissingPartInfo)];
+    let mut passes: Vec<Box<dyn DiagnosticsPass>> = vec![
+        Box::new(PromoteMissingPartInfo),
+        // A schematic not generated yet is build advice, but blocks a release.
+        Box::new(pcb_zen_core::PromotePass::new(vec!["sch.project".into()])),
+    ];
     passes.extend(crate::build::create_diagnostics_processing_passes(
         suppress,
         &[],

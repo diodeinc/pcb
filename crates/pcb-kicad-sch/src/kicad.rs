@@ -6,7 +6,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use pcb_sexpr::{
     PatchSet, Sexpr, SexprKind, Span,
     formatter::{FormatMode, format_tree},
-    kicad::symbol::private_offset,
+    kicad::{OVERBAR_VERSION, overbar, symbol::private_offset},
     parse,
 };
 
@@ -19,6 +19,9 @@ use crate::model::{
 };
 
 pub const KICAD_SCH_VERSION: i64 = 20260306;
+pub(crate) const KICAD_10_SYMBOL_LIB_VERSION: i32 = 20251024;
+/// The format from which a lone `~` is text; it meant an empty value before.
+const LITERAL_TILDE_VERSION: i32 = 20250318;
 pub(crate) const GENERATOR: &str = "diode";
 pub(crate) const GENERATOR_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -43,7 +46,17 @@ impl SymbolDefinition {
     /// Parse a KiCad library symbol definition from either a raw `(symbol ...)`
     /// S-expression or a wrapper containing one.
     pub fn from_kicad_symbol_sexpr(content: &str) -> Result<Self> {
-        let root = parse(content).map_err(|err| anyhow!("failed to parse KiCad symbol: {err}"))?;
+        Self::from_symbol_library(content, KICAD_10_SYMBOL_LIB_VERSION)
+    }
+
+    /// Like [`Self::from_kicad_symbol_sexpr`], for a definition from a symbol
+    /// library of format `version`, with the meaning KiCad 10 gives that format.
+    pub(crate) fn from_symbol_library(content: &str, version: i32) -> Result<Self> {
+        let mut root =
+            parse(content).map_err(|err| anyhow!("failed to parse KiCad symbol: {err}"))?;
+        if version < LITERAL_TILDE_VERSION {
+            normalize_library_text(&mut root, i64::from(version) < OVERBAR_VERSION);
+        }
         let definition = symbol_definition_from_sexpr(&root)
             .ok_or_else(|| anyhow!("expected KiCad symbol definition"))?;
         validate_symbol_graphics_for_kicad_10(&definition.sexpr).with_context(|| {
@@ -221,6 +234,41 @@ fn normalize_kicad_9(node: &mut Sexpr, parent: &str) {
     }
     for child in items {
         normalize_kicad_9(child, &tag);
+    }
+}
+
+/// Give the text of a library symbol from before [`LITERAL_TILDE_VERSION`] its
+/// current spelling: a lone `~` is empty and, with `old_overbars`, `~X~` is
+/// `~{X}`. Pin numbers stay as written, because the netlist and the footprint's
+/// pads use that spelling.
+fn normalize_library_text(node: &mut Sexpr, old_overbars: bool) {
+    let SexprKind::List(items) = &mut node.kind else {
+        return;
+    };
+    let tag = list_tag(items);
+    let (index, has_overbars) = match tag {
+        // KiCad converts no overbar in other properties, such as a URL.
+        Some("property") => (
+            2 + private_offset(items),
+            items.get(1).and_then(Sexpr::as_atom) == Some("Value"),
+        ),
+        Some("name" | "text") => (1, true),
+        _ => (0, false),
+    };
+    if index > 0
+        && let Some(old) = items.get(index).and_then(Sexpr::as_atom)
+    {
+        let new = match old {
+            "~" if tag != Some("text") => String::new(),
+            _ if old_overbars && has_overbars => overbar(old),
+            _ => old.to_owned(),
+        };
+        if new != old {
+            items[index].kind = SexprKind::String(new);
+        }
+    }
+    for child in items {
+        normalize_library_text(child, old_overbars);
     }
 }
 
