@@ -979,9 +979,7 @@ struct UnsettledSheetPin {
     child_page: usize,
     module_path: String,
     net_name: String,
-    name: String,
-    at: Point,
-    spin: LabelSpin,
+    pin: SheetPin,
     added: bool,
 }
 
@@ -1130,57 +1128,50 @@ fn sync_generated_sheet_pins(
             {
                 continue;
             }
-            if let Some(pin) = sheet
+            let existing = sheet
                 .pins
                 .iter()
-                .find(|pin| &pin.name == port_name || pin.id == id)
-            {
-                if no_connects.iter().any(|at| points_connect(*at, pin.at)) {
-                    unsettled.push(UnsettledSheetPin {
-                        parent_page,
-                        child_page,
-                        module_path: module.path.clone(),
-                        net_name: net_name.clone(),
-                        name: pin.name.clone(),
-                        at: pin.at,
-                        spin: sheet_pin_label_spin(pin),
-                        added: false,
-                    });
+                .find(|pin| &pin.name == port_name || pin.id == id);
+            let added = existing.is_none();
+            let pin = match existing {
+                Some(pin) if no_connects.iter().any(|at| points_connect(*at, pin.at)) => {
+                    pin.clone()
                 }
-                continue;
-            }
-            // The first free slot on the left edge, below the generated header.
-            let pin_at = (2..)
-                .map(|slot| Point::new(at.x, at.y + slot as f64 * SHEET_PIN_SPACING_MM))
-                .find(|point| {
-                    !sheet
-                        .pins
-                        .iter()
-                        .map(|pin| pin.at)
-                        .chain(freed.iter().copied())
-                        .any(|at| points_coincide(at, *point))
-                })
-                .expect("an unbounded range has a free slot");
-            let pin = SheetPin {
-                id,
-                name: port_name.clone(),
-                at: pin_at,
-                rotation: Rotation::Deg180,
-                shape: LabelShape::Bidirectional,
-                effects: crate::TextEffects::default(),
-                unsupported: Vec::new(),
+                Some(_) => continue,
+                None => {
+                    // The first free slot on the left edge, below the generated header.
+                    let pin_at = (2..)
+                        .map(|slot| Point::new(at.x, at.y + slot as f64 * SHEET_PIN_SPACING_MM))
+                        .find(|point| {
+                            !sheet
+                                .pins
+                                .iter()
+                                .map(|pin| pin.at)
+                                .chain(freed.iter().copied())
+                                .any(|at| points_coincide(at, *point))
+                        })
+                        .expect("an unbounded range has a free slot");
+                    let pin = SheetPin {
+                        id,
+                        name: port_name.clone(),
+                        at: pin_at,
+                        rotation: Rotation::Deg180,
+                        shape: LabelShape::Bidirectional,
+                        effects: crate::TextEffects::default(),
+                        unsupported: Vec::new(),
+                    };
+                    sheet.pins.push(pin.clone());
+                    pin
+                }
             };
             unsettled.push(UnsettledSheetPin {
                 parent_page,
                 child_page,
                 module_path: module.path.clone(),
                 net_name: net_name.clone(),
-                name: port_name.clone(),
-                at: pin_at,
-                spin: sheet_pin_label_spin(&pin),
-                added: true,
+                pin,
+                added,
             });
-            sheet.pins.push(pin);
         }
         // Generated sheets keep one pin spacing below their last pin.
         let bottom = sheet
@@ -2694,7 +2685,7 @@ fn add_hierarchy_connectivity(
     placed: &BTreeMap<SymbolSlotKey, PlacedSymbol>,
     net_symbol_specs: &BTreeMap<String, net_symbols::NetSymbolSpec>,
     plan: &hierarchy::HierarchyPlan,
-    unsettled_sheet_pins: Vec<UnsettledSheetPin>,
+    mut unsettled_sheet_pins: Vec<UnsettledSheetPin>,
 ) -> Result<()> {
     if plan.sheets.is_empty() && unsettled_sheet_pins.is_empty() {
         return Ok(());
@@ -2705,20 +2696,49 @@ fn add_hierarchy_connectivity(
     let targets = connectivity_targets(netlist, placed, &all_nets)?;
     let page_contexts = page_driver_contexts(document, netlist, plan.root_page())?;
     let page_by_file = crate::connectivity::kicad::PagesByFile::new(&document.pages);
+    let subtrees = plan
+        .sheets
+        .iter()
+        .map(|sheet| sheet.child_page)
+        .chain(unsettled_sheet_pins.iter().map(|pin| pin.child_page))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|page| (page, subtree_pages(document, &page_by_file, page)))
+        .collect::<BTreeMap<_, _>>();
     // A net that stays on one side of a sheet leaves nothing for its pin to
     // join, and KiCad's ERC rejects a local label naming such a pin.
-    let leaves_sheet = |document: &SchDocument, net_name: &str, parent_page, child_page| {
-        let below = subtree_pages(document, &page_by_file, child_page);
-        let (inside, outside): (Vec<_>, Vec<_>) = targets
-            .get(net_name)
-            .into_iter()
-            .flatten()
-            .partition(|target| below.contains(&target.page_index));
+    let leaves_sheet = |net_name: &str, parent_page: usize, child_page: usize| {
+        let is_inside = |target: &PinTarget| subtrees[&child_page].contains(&target.page_index);
         net_symbol_specs.contains_key(net_name)
             || page_contexts
                 .get(&parent_page)
                 .is_some_and(|context| context.contains_key(net_name))
-            || (!inside.is_empty() && !outside.is_empty())
+            || targets.get(net_name).is_some_and(|targets| {
+                targets.iter().any(is_inside) && !targets.iter().all(is_inside)
+            })
+    };
+    let settle_parent = |document: &mut SchDocument,
+                         (parent_page, child_page): (usize, usize),
+                         net_name: &str,
+                         (at, spin): (Point, LabelSpin),
+                         key: &str| {
+        if !leaves_sheet(net_name, parent_page, child_page) {
+            let key = format!("zener:module-parent-no-connect:{key}");
+            ensure_no_connect(document, parent_page, at, &key);
+            return Ok(());
+        }
+        document.pages[parent_page].items.retain(
+            |item| !matches!(item, SchItem::NoConnect(marker) if points_connect(marker.at, at)),
+        );
+        upsert_contextual_driver(
+            document,
+            net_symbol_specs,
+            &page_contexts,
+            parent_page,
+            net_name,
+            (at, spin),
+            &format!("zener:module-parent-driver:{key}:{net_name}"),
+        )
     };
 
     for sheet_plan in &plan.sheets {
@@ -2739,29 +2759,13 @@ fn add_hierarchy_connectivity(
 
         for ((net_name, port_name), parent_pin) in ports.into_iter().zip(parent_anchors) {
             let key = format!("{}:{port_name}", sheet_plan.module_path);
-            if leaves_sheet(
+            settle_parent(
                 document,
+                (sheet_plan.parent_page, sheet_plan.child_page),
                 &net_name,
-                sheet_plan.parent_page,
-                sheet_plan.child_page,
-            ) {
-                upsert_contextual_driver(
-                    document,
-                    net_symbol_specs,
-                    &page_contexts,
-                    sheet_plan.parent_page,
-                    &net_name,
-                    (parent_pin, LabelSpin::Left),
-                    &format!("zener:module-parent-driver:{key}:{net_name}"),
-                )?;
-            } else {
-                ensure_no_connect(
-                    document,
-                    sheet_plan.parent_page,
-                    parent_pin,
-                    &format!("zener:module-parent-no-connect:{key}"),
-                );
-            }
+                (parent_pin, LabelSpin::Left),
+                &key,
+            )?;
 
             let child_anchor = canonical_target(&targets, &net_name, sheet_plan.child_page)
                 .map(|target| (target.point, target.spin))
@@ -2780,11 +2784,21 @@ fn add_hierarchy_connectivity(
             )?;
         }
     }
-    // A marker on a net that is already whole is the designer's choice.
-    let broken_nets = if unsettled_sheet_pins.iter().all(|pin| pin.added) {
-        BTreeSet::new()
-    } else {
-        crate::analysis::inspect_schematic(document, netlist)?
+    // An existing marker is stale only if its net leaves the sheet and is
+    // broken. On a net that is already whole it is the designer's choice.
+    unsettled_sheet_pins.retain(|unsettled| {
+        unsettled.added
+            || leaves_sheet(
+                &unsettled.net_name,
+                unsettled.parent_page,
+                unsettled.child_page,
+            )
+    });
+    if unsettled_sheet_pins
+        .iter()
+        .any(|unsettled| !unsettled.added)
+    {
+        let broken_nets = crate::analysis::inspect_schematic(document, netlist)?
             .issues
             .into_iter()
             .filter_map(|context| match context.issue {
@@ -2792,59 +2806,50 @@ fn add_hierarchy_connectivity(
                 | SchematicIssue::MissingPort { net_name, .. } => Some(net_name),
                 _ => None,
             })
-            .collect()
-    };
-    for pin in unsettled_sheet_pins {
-        if !pin.added && !broken_nets.contains(&pin.net_name) {
-            continue;
-        }
-        let key = format!("{}:{}", pin.module_path, pin.name);
-        if leaves_sheet(document, &pin.net_name, pin.parent_page, pin.child_page) {
-            document.pages[pin.parent_page].items.retain(|item| {
-                !matches!(item, SchItem::NoConnect(marker) if points_connect(marker.at, pin.at))
-            });
-            upsert_contextual_driver(
-                document,
-                net_symbol_specs,
-                &page_contexts,
-                pin.parent_page,
-                &pin.net_name,
-                (pin.at, pin.spin),
-                &format!("zener:module-parent-driver:{key}:{}", pin.net_name),
-            )?;
-        } else if pin.added {
-            ensure_no_connect(
-                document,
-                pin.parent_page,
-                pin.at,
-                &format!("zener:module-parent-no-connect:{key}"),
-            );
-        } else {
-            continue;
-        }
-        if page_has_hierarchical_label(document, pin.child_page, &pin.name) {
+            .collect::<BTreeSet<_>>();
+        unsettled_sheet_pins
+            .retain(|unsettled| unsettled.added || broken_nets.contains(&unsettled.net_name));
+    }
+    for unsettled in unsettled_sheet_pins {
+        let UnsettledSheetPin {
+            parent_page,
+            child_page,
+            module_path,
+            net_name,
+            pin,
+            ..
+        } = unsettled;
+        let key = format!("{module_path}:{}", pin.name);
+        settle_parent(
+            document,
+            (parent_page, child_page),
+            &net_name,
+            (pin.at, sheet_pin_label_spin(&pin)),
+            &key,
+        )?;
+        if page_has_hierarchical_label(document, child_page, &pin.name) {
             continue;
         }
         // The pin needs a child label with its exact name, even when the net
         // already reaches the page under another port's name. Anchor it at a
         // pin of the net, else at a nested sheet pin forwarding it.
         let forwarded_names = page_contexts
-            .get(&pin.child_page)
-            .and_then(|context| context.get(&pin.net_name))
+            .get(&child_page)
+            .and_then(|context| context.get(&net_name))
             .cloned()
             .unwrap_or_else(|| BTreeSet::from([pin.name.clone()]));
-        let (at, spin) = match canonical_target(&targets, &pin.net_name, pin.child_page)
+        let (at, spin) = match canonical_target(&targets, &net_name, child_page)
             .map(|target| (target.point, target.spin))
-            .or_else(|| sheet_pin_anchor(document, pin.child_page, &forwarded_names))
+            .or_else(|| sheet_pin_anchor(document, child_page, &forwarded_names))
         {
             Some(anchor) => anchor,
             None => (
-                place_context_label(document, pin.child_page, &pin.name)?,
+                place_context_label(document, child_page, &pin.name)?,
                 LabelSpin::Right,
             ),
         };
         let mut label = Label::new(
-            deterministic_uuid(format!("zener:module-child-driver:{key}:{}", pin.net_name)),
+            deterministic_uuid(format!("zener:module-child-driver:{key}:{net_name}")),
             &pin.name,
             at,
         );
@@ -2852,7 +2857,7 @@ fn add_hierarchy_connectivity(
             shape: LabelShape::Bidirectional,
         };
         label.spin = spin;
-        upsert_label(document, pin.child_page, label)?;
+        upsert_label(document, child_page, label)?;
     }
     Ok(())
 }
