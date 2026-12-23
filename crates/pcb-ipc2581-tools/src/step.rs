@@ -234,7 +234,11 @@ pub(crate) fn board_section(design: &Design, stackup: &StackupDetails) -> Option
             if separated {
                 measured_span_mm = stackup.layers[first..=last]
                     .iter()
-                    .map(|layer| layer.thickness_mm.filter(|mm| mm.is_finite() && *mm > 0.0))
+                    .map(|layer| {
+                        let mm = layer.thickness_mm?;
+                        (mm.is_finite() && mm >= 0.0 && (mm > 0.0 || !conductor(layer)))
+                            .then_some(mm)
+                    })
                     .sum();
             }
             (between.iter().map(|layer| layer.thickness_mm))

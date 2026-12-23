@@ -34,12 +34,19 @@ pub(super) fn pockets(
     if overhang.is_empty() {
         return Ok(overhang.clone());
     }
-    // Only inside a notch can the slot oppose a pocket. Closing against
-    // the straight edge at its mouth would round away tab landings.
+    // A detached lip can oppose even a straight edge. At an attached
+    // pocket's mouth, closing against that edge would eat tab landings.
     let radius = web_mm / 2.0;
-    let in_notch = clearance
-        .intersection(&convex_hull(board)?)?
-        .difference(nominal)?;
+    let hull = convex_hull(board)?;
+    let mut opposing = Vec::new();
+    for pocket in clearance.connected_components() {
+        opposing.push(if pocket.intersection(nominal)?.is_empty() {
+            pocket
+        } else {
+            pocket.intersection(&hull)?.difference(nominal)?
+        });
+    }
+    let opposing = ContourSet::union_all(board.resolution, opposing)?;
     let expanded = overhang.disk_dilate(CLEARANCE_MM + radius)?;
     let expanded = ContourSet::union_all(
         board.resolution,
@@ -49,14 +56,14 @@ pub(super) fn pockets(
             .map(|pocket| smooth_pocket(pocket, radius))
             .collect::<Result<Vec<_>>>()?,
     )?;
-    if in_notch.is_empty() {
+    if opposing.is_empty() {
         return Ok(expanded.disk_erode(radius)?);
     }
     // Include the opposing wall through the full web width, plus
     // the erosion radius, without closing unrelated outline slots.
     let nearby = nominal
         .disk_dilate(radius)?
-        .intersection(&in_notch.disk_dilate(web_mm + radius)?)?;
+        .intersection(&opposing.disk_dilate(web_mm + radius)?)?;
     Ok(expanded.union(&nearby)?.disk_erode(radius)?)
 }
 
@@ -175,6 +182,18 @@ pub(super) fn model_evidence(
             );
             Vec::new()
         });
+        // Match the STEP scene: IPC mirroring sets the local X axis,
+        // but the mounting face determines the model's handedness.
+        let side = design
+            .layer_definitions
+            .iter()
+            .find(|layer| layer.name == component.source.layer_ref)
+            .and_then(|layer| layer.side);
+        let mut at = occurrence.root_from_component;
+        if (at.determinant() < 0.0) != (crate::layers::ir_side(side) == Side::Bottom) {
+            at.m01 = -at.m01;
+            at.m11 = -at.m11;
+        }
         let indices = refs
             .into_iter()
             .map(|model| {
@@ -185,11 +204,11 @@ pub(super) fn model_evidence(
                         models.push((model, Vec::new()));
                         models.len() - 1
                     });
-                models[index].1.push(occurrence.root_from_component);
+                models[index].1.push(at);
                 index
             })
             .collect::<Vec<_>>();
-        placements.push((id, occurrence.root_from_component, indices));
+        placements.push((id, at, indices));
     }
 
     // Without a region assignment there is no known far face. Keep all

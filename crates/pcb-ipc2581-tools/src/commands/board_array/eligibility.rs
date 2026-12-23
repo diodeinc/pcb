@@ -146,7 +146,10 @@ pub(super) fn prepare(
         }
         if let Some(t) = nominal.or_else(|| section.as_ref()?.measured_span_mm) {
             thickness_mm = Some(thickness_mm.map_or(t, |min| min.min(t)));
-        } else if imported.stackups.len() > 1 || section.is_some() {
+        } else if imported.stackups.len() > 1
+            || region.overall_thickness.is_some()
+            || region.layers.iter().any(|layer| layer.thickness.is_some())
+        {
             bail!(
                 "unsupported input: tab stiffness requires an overall thickness or complete layer thicknesses for stackup {}",
                 imported.resolve(region.name)

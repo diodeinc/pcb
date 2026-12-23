@@ -2149,6 +2149,40 @@ fn board_with_bodies(rects: &[(f64, f64, f64, f64)]) -> String {
 }
 
 #[test]
+fn relief_follows_the_mounting_face_independently_of_ipc_mirroring() {
+    let xml = board_with_bodies(&[(5.0, 7.8, 7.0, 9.8)]);
+    let cuts = |layer, mirror, rotation, location: &str, probe| {
+        let xml = xml
+            .replace("layerRef=\"TOP\"", &format!("layerRef=\"{layer}\""))
+            .replace(
+                r#"<Location x="5" y="9.8"/>"#,
+                &format!(
+                    r#"<Xform mirror="{mirror}" rotation="{rotation}"/><Location {location}/>"#
+                ),
+            );
+        let ipc = Ipc2581::parse(&xml).unwrap();
+        placement::place(&ipc, &placement::PRESET, None, Resolution::default())
+            .unwrap()
+            .slot
+            .contains_point(probe)
+    };
+    let at = r#"x="5" y="9.8""#;
+    let probe = Point::new(6.0, 11.7);
+    assert!(!cuts("TOP", false, 0, at, probe));
+    assert!(cuts("BOTTOM", false, 0, at, probe));
+    // IPC mirror reflects X after rotation, so 180° + mirror flips Y.
+    assert!(cuts("BOTTOM", true, 180, at, probe));
+    assert!(cuts("TOP", true, 0, r#"x="7" y="9.8""#, probe));
+    assert!(cuts(
+        "BOTTOM",
+        false,
+        90,
+        r#"x="0.2" y="4""#,
+        Point::new(-1.7, 5.0)
+    ));
+}
+
+#[test]
 fn model_relief_uses_the_placed_body_without_repacking() {
     let (sha, data) = step_block();
     let xml = board_fixture_with_courtyard_mm(-3.0, 1.0, 2.0, 9.0)
@@ -2256,11 +2290,13 @@ fn thick_stackup_relief_uses_the_span_between_copper_surfaces() {
             &format!(
                 r#"{SURFACE_LAYERS}
   <Layer name="CORE" layerFunction="DIELCORE" side="INTERNAL" polarity="POSITIVE"/>
+  <Layer name="PP" layerFunction="DIELPREG" side="INTERNAL" polarity="POSITIVE"/>
   <Stackup name="Primary">
     <StackupGroup name="g">
       <StackupLayer layerOrGroupRef="TOP" thickness="0.035" sequence="1"/>
       <StackupLayer layerOrGroupRef="CORE" thickness="3.13" sequence="2"/>
-      <StackupLayer layerOrGroupRef="BOTTOM" thickness="0.035" sequence="3"/>
+      <StackupLayer layerOrGroupRef="PP" thickness="0" sequence="3"/>
+      <StackupLayer layerOrGroupRef="BOTTOM" thickness="0.035" sequence="4"/>
     </StackupGroup>
   </Stackup>"#
             ),
@@ -2282,6 +2318,18 @@ fn thick_stackup_relief_uses_the_span_between_copper_surfaces() {
         .as_f64()
         .unwrap();
     assert!((thickness - 3.2).abs() < 1e-6);
+
+    // Explicit zero prepreg is measured. Missing prepreg, zero foil and
+    // no dielectric separation cannot establish a usable span.
+    for invalid in [
+        xml.replace(" thickness=\"0\"", ""),
+        xml.replacen("0.035", "0", 1),
+        xml.replace("3.13", "0"),
+    ] {
+        let err =
+            placement::analyze(&invalid, &placement::PRESET, Resolution::default()).unwrap_err();
+        assert!(err.to_string().contains("tab stiffness"), "{err}");
+    }
 
     // A second region can omit the total while specifying every layer.
     let flex = xml.replace("3.13", "0.33").replace(
@@ -2428,6 +2476,32 @@ fn mouse_bite_relief_clears_only_the_frame_under_overhangs() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn detached_pockets_only_bridge_thin_webs_to_the_outline() {
+    let layout = options(1, 1, BoardMarginMm::all(10.0), BoardMarginMm::all(5.0));
+    for (gap, keep) in [(0.2, false), (2.5, true)] {
+        // The slot ends at 14.4 and the pocket starts 0.5 before the lip.
+        let x = 14.4 + gap + 0.5;
+        let xml = board_with_bodies(&[(x, 3.0, x + 1.2, 7.0)]);
+        let ipc = Ipc2581::parse(&xml).unwrap();
+        let placed = placement::place(
+            &ipc,
+            &placement::PRESET,
+            Some(&layout),
+            Resolution::default(),
+        )
+        .unwrap();
+        assert!(placed.slot.contains_point(Point::new(x + 0.6, 5.0)));
+        assert_eq!(
+            placed
+                .sites
+                .frame
+                .contains_point(Point::new(14.4 + gap / 2.0, 5.0)),
+            keep
+        );
     }
 }
 
