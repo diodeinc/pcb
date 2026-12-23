@@ -1,6 +1,6 @@
 use crate::Symbol;
 use anyhow::{Result, anyhow};
-use pcb_sexpr::kicad::symbol::property_name_value;
+use pcb_sexpr::kicad::symbol::{property_name_value, symbol_properties};
 use pcb_sexpr::{Sexpr, SexprKind, parse};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -9,7 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
 use tracing::{instrument, warn};
 
-use super::symbol::{KicadSymbol, description_from_properties, parse_symbol};
+use super::metadata::is_primary_property;
+use super::symbol::{KicadSymbol, parse_symbol};
 use super::symbol_check::SymbolIssue;
 
 /// Location of a symbol in the source file
@@ -201,7 +202,7 @@ impl KicadSymbolLibrary {
             None => None,
         };
         let resolved = Arc::new(match parent {
-            Some(parent) => merge_symbols(&parent, &base_symbol),
+            Some(parent) => merge_symbols(&parent, &base_symbol)?,
             None => base_symbol,
         });
 
@@ -280,7 +281,6 @@ fn merge_symbol_sexprs(parent_sexp: &Sexpr, child_sexp: &Sexpr) -> Sexpr {
     // writers see as a real change to the schematic.
     let mut child_props: Vec<(String, Sexpr)> = Vec::new();
     let mut child_symbols: Vec<Sexpr> = Vec::new();
-    let mut has_child_in_bom = false;
 
     for item in child_list.iter().skip(2) {
         if let SexprKind::List(prop_items) = &item.kind
@@ -296,12 +296,10 @@ fn merge_symbol_sexprs(parent_sexp: &Sexpr, child_sexp: &Sexpr) -> Sexpr {
                         push_child_item(&mut child_props, key.to_string(), item.clone());
                     }
                 }
-                "in_bom" => {
-                    has_child_in_bom = true;
-                    push_child_item(&mut child_props, "in_bom".to_string(), item.clone());
-                }
-                s if s.starts_with("symbol") => {
-                    // This is a symbol section (like "symbol_0_1")
+                // KiCad's LIB_SYMBOL::Flatten() never transfers a derived
+                // symbol's own jumpers.
+                "duplicate_pin_numbers_are_jumpers" | "jumper_pin_groups" => {}
+                s if is_drawing(s) => {
                     child_symbols.push(item.clone());
                 }
                 _ => {
@@ -311,6 +309,17 @@ fn merge_symbol_sexprs(parent_sexp: &Sexpr, child_sexp: &Sexpr) -> Sexpr {
             }
         }
     }
+
+    // Like Flatten(), an empty built-in field on the child keeps the parent's:
+    // KiCad writes every one of them on save, set or not. An empty custom
+    // field is a real value and overrides.
+    let parent_properties = symbol_properties(parent_list);
+    child_props.retain(|(key, item)| {
+        let value = item.as_list().and_then(property_name_value);
+        !(is_primary_property(key)
+            && parent_properties.contains_key(key)
+            && value.is_some_and(|(_, value)| value.as_atom() == Some("")))
+    });
 
     // Add parent properties that aren't overridden by child
     for item in parent_list.iter().skip(2) {
@@ -327,13 +336,8 @@ fn merge_symbol_sexprs(parent_sexp: &Sexpr, child_sexp: &Sexpr) -> Sexpr {
                         merged_items.push(item.clone());
                     }
                 }
-                "in_bom" => {
-                    if !has_child_in_bom {
-                        merged_items.push(item.clone());
-                    }
-                }
-                s if s.starts_with("symbol") => {
-                    // Skip parent symbol sections if child has any
+                s if is_drawing(s) => {
+                    // Skip the parent's drawing if child has its own
                     if child_symbols.is_empty() {
                         // Rename parent sub-symbol to match child symbol name
                         if let SexprKind::List(symbol_items) = &item.kind {
@@ -388,6 +392,12 @@ fn merge_symbol_sexprs(parent_sexp: &Sexpr, child_sexp: &Sexpr) -> Sexpr {
     }
 
     Sexpr::list(merged_items)
+}
+
+/// Whether an item draws the symbol: a section such as `(symbol "R_0_1" …)`, or
+/// a pin outside any section.
+fn is_drawing(tag: &str) -> bool {
+    tag.starts_with("symbol") || tag == "pin"
 }
 
 /// Record a child item under its key, replacing an earlier item with the same
@@ -462,77 +472,15 @@ fn scan_symbol_locations(
     Ok(locations)
 }
 
-/// Merge parent and child symbols (child overrides parent)
-fn merge_symbols(parent: &KicadSymbol, child: &KicadSymbol) -> KicadSymbol {
-    let mut merged = parent.clone();
-
-    // Override with child's values
-    merged.name = child.name.clone();
+/// Flatten `child` onto the `parent` it extends. Only the source is merged;
+/// every field is read back from the result.
+fn merge_symbols(parent: &KicadSymbol, child: &KicadSymbol) -> Result<KicadSymbol> {
+    let (Some(parent_sexp), Some(child_sexp)) = (parent.raw_sexp(), child.raw_sexp()) else {
+        return Err(anyhow!("Symbol {:?} has no source to merge", child.name));
+    };
+    let mut merged = parse_symbol(Arc::new(merge_symbol_sexprs(parent_sexp, child_sexp)))?;
     merged.extends = child.extends.clone();
-
-    // Jumper metadata always comes from the parent: KiCad's LIB_SYMBOL::Flatten()
-    // never transfers a derived symbol's own jumper fields, so any declared on a
-    // derived symbol are ignored.
-
-    // Override properties that are explicitly set in child
-    if !child.footprint.is_empty() {
-        merged.footprint = child.footprint.clone();
-    }
-
-    if !child.pins.is_empty() {
-        merged.pins = child.pins.clone();
-        merged.native_stack_groups = child.native_stack_groups.clone();
-    }
-
-    if child.mpn.is_some() {
-        merged.mpn = child.mpn.clone();
-    }
-
-    if child.manufacturer.is_some() {
-        merged.manufacturer = child.manufacturer.clone();
-    }
-
-    if child.datasheet_url.is_some() {
-        merged.datasheet_url = child.datasheet_url.clone();
-    }
-
-    // Merge properties - child properties override parent
-    for (key, value) in &child.properties {
-        merged.properties.insert(key.clone(), value.clone());
-    }
-    merged.description = description_from_properties(&merged.properties);
-
-    // Merge distributors
-    for (dist, part) in &child.distributors {
-        if let Some(parent_part) = merged.distributors.get_mut(dist) {
-            if !part.part_number.is_empty() {
-                parent_part.part_number = part.part_number.clone();
-            }
-            if !part.url.is_empty() {
-                parent_part.url = part.url.clone();
-            }
-        } else {
-            merged.distributors.insert(dist.clone(), part.clone());
-        }
-    }
-
-    // Presence, not the defaulted boolean value, decides whether to override.
-    if child
-        .raw_sexp
-        .as_ref()
-        .is_some_and(|sexp| sexp.find_list("in_bom").is_some())
-    {
-        merged.in_bom = child.in_bom;
-    }
-
-    // Merge raw S-expressions if both have them
-    if let (Some(parent_sexp), Some(child_sexp)) = (&parent.raw_sexp, &child.raw_sexp) {
-        merged.raw_sexp = Some(Arc::new(merge_symbol_sexprs(parent_sexp, child_sexp)));
-    } else if child.raw_sexp.is_some() {
-        merged.raw_sexp = child.raw_sexp.clone();
-    }
-
-    merged
+    Ok(merged)
 }
 
 #[cfg(test)]
@@ -775,6 +723,71 @@ mod tests {
     }
 
     #[test]
+    fn extends_inherits_empty_built_in_fields_but_not_empty_custom_fields() {
+        let content = r#"(kicad_symbol_lib
+            (symbol "Base"
+                (property "Reference" "L" (at -1.27 0 90))
+                (property "Value" "Base" (at 0 0 0))
+                (property "Footprint" "Lib:BaseFootprint" (at 0 0 0))
+                (property "Datasheet" "base.pdf" (at 0 0 0))
+                (property "Description" "Base description" (at 0 0 0))
+                (property "Tolerance" "5%" (at 0 0 0))
+            )
+            (symbol "Child"
+                (extends "Base")
+                (property "Reference" "" (at 0 0 0))
+                (property "Value" "Child" (at 0 0 0))
+                (property "Footprint" "" (at 0 0 0))
+                (property "Datasheet" "" (at 0 0 0))
+                (property "Description" "" (at 0 0 0))
+                (property "Tolerance" "" (at 0 0 0))
+            )
+            (symbol "Grandchild"
+                (extends "Child")
+                (property "Reference" "FB" (at 0 0 0))
+                (property "Value" "Grandchild" (at 0 0 0))
+                (property "Footprint" "" (at 0 0 0))
+                (property "Datasheet" "grandchild.pdf" (at 0 0 0))
+                (property "Description" "" (at 0 0 0))
+            )
+        )"#;
+
+        let lib = KicadSymbolLibrary::from_string(content).unwrap();
+        for (name, reference, datasheet) in [
+            ("Child", "L", "base.pdf"),
+            ("Grandchild", "FB", "grandchild.pdf"),
+        ] {
+            let symbol = lib.get_symbol_lazy_as_eda(name).unwrap().unwrap();
+            assert_eq!(symbol.reference, reference);
+            assert_eq!(symbol.footprint, "BaseFootprint");
+            assert_eq!(symbol.datasheet.as_deref(), Some(datasheet));
+            assert_eq!(symbol.description.as_deref(), Some("Base description"));
+
+            let expected = [
+                ("Reference", reference),
+                ("Value", name),
+                ("Footprint", "Lib:BaseFootprint"),
+                ("Datasheet", datasheet),
+                ("Description", "Base description"),
+                ("Tolerance", ""),
+            ]
+            .map(|(key, value)| (key.to_string(), value.to_string()));
+            assert_eq!(symbol.properties, HashMap::from(expected.clone()));
+            let raw = symbol.raw_sexp.as_ref().unwrap();
+            assert_eq!(
+                symbol_properties(raw.as_list().unwrap()),
+                BTreeMap::from(expected)
+            );
+        }
+
+        // The inherited field keeps the parent's placement too.
+        let child = lib.get_symbol_lazy("Child").unwrap().unwrap();
+        let reference = child.raw_sexp().unwrap().find_list("property").unwrap();
+        assert_eq!(reference[1].as_atom(), Some("Reference"));
+        assert_eq!(reference[3].as_list().unwrap()[3].as_int(), Some(90));
+    }
+
+    #[test]
     fn test_extends_merge_keeps_child_items_in_source_order() {
         let content = r#"(kicad_symbol_lib
             (symbol "Base"
@@ -987,15 +1000,17 @@ mod tests {
 
     #[test]
     fn native_stack_groups_follow_effective_pins_through_extends() {
-        for (child_pins, stack) in [
-            ("", vec!["1", "2"]),
+        for (child_pins, pins, stack) in [
+            ("", ["1", "2"], vec!["1", "2"]),
             (
                 r#"(pin passive line (name "A") (number "1"))
-                (pin passive line (name "B") (number "2"))"#,
+                (pin passive line (name "B") (number "9"))"#,
+                ["1", "9"],
                 vec![],
             ),
             (
                 r#"(pin passive line (name "C") (number "[5,6]"))"#,
+                ["5", "6"],
                 vec!["5", "6"],
             ),
         ] {
@@ -1010,6 +1025,8 @@ mod tests {
             );
             let library = KicadSymbolLibrary::from_string(&content).unwrap();
             let child = library.get_symbol_lazy_as_eda("Child").unwrap().unwrap();
+            let numbers: Vec<_> = child.pins.iter().map(|pin| pin.number.as_str()).collect();
+            assert_eq!(numbers, pins, "{child_pins}");
             let mut expected = vec![["3", "4"].into_iter().map(String::from).collect()];
             if !stack.is_empty() {
                 expected.push(stack.into_iter().map(String::from).collect());
