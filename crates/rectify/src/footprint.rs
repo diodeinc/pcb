@@ -196,7 +196,7 @@ pub fn parse_content(content: &str, path: &Path) -> Result<FootprintData> {
         .collect();
     for (pad, drill, pad_name, pad_type, layers) in parsed_pads {
         let is_connected_tht = pad_type == "thru_hole" && !pad_name.trim().is_empty();
-        if is_connected_tht && is_thermal_via(&pad, drill.as_ref(), &pad_name, &lands) {
+        if is_connected_tht && is_thermal_via(drill.as_ref(), &pad_name, &lands) {
             continue;
         }
         let has_literal_f_cu = layers.iter().any(|l| l == "F.Cu");
@@ -263,30 +263,36 @@ pub fn parse_content(content: &str, path: &Path) -> Result<FootprintData> {
 
 /// True for a via that stitches a copper land, such as an exposed pad, to
 /// other layers. No model pin goes through it.
-fn is_thermal_via(
-    pad: &PadShape,
-    drill: Option<&PadShape>,
-    name: &str,
-    lands: &[(String, PadShape)],
-) -> bool {
+fn is_thermal_via(drill: Option<&PadShape>, name: &str, lands: &[(String, PadShape)]) -> bool {
     const MAX_VIA_DRILL_MM: f64 = 0.5;
-    drill.is_some_and(|d| d.size[0].max(d.size[1]) <= MAX_VIA_DRILL_MM)
-        && lands.iter().any(|(land_name, land)| {
-            land_name == name && point_inside_polygon(&pad_to_polygon(land), pad.at[0], pad.at[1])
-        })
+    drill.is_some_and(|d| {
+        d.size[0].max(d.size[1]) <= MAX_VIA_DRILL_MM
+            && lands.iter().any(|(land_name, land)| {
+                land_name == name && point_inside_polygon(&pad_to_polygon(land), d.at[0], d.at[1])
+            })
+    })
 }
 
 /// One shape per land. Large lands are often drawn as one pad with smaller
 /// pads of the same number inside it, for solder paste openings.
 fn merge_nested_lands(lands: &[(String, PadShape)]) -> Vec<PadShape> {
+    /// Nested pads often share an edge with the land around them.
+    const EDGE_SLACK_MM: f64 = 0.02;
     let area = |land: &PadShape| land.size[0] * land.size[1];
+    let is_inside = |land: &PadShape, other: &PadShape| {
+        let mut inner = land.clone();
+        inner.size = inner.size.map(|size| (size - 2.0 * EDGE_SLACK_MM).max(0.0));
+        let outer = pad_to_polygon(other);
+        let [x0, y0, x1, y1] = pad_to_polygon(&inner).bounds;
+        [[x0, y0], [x1, y0], [x0, y1], [x1, y1]]
+            .iter()
+            .all(|&[x, y]| point_inside_polygon(&outer, x, y))
+    };
     lands
         .iter()
         .filter(|(name, land)| {
             !lands.iter().any(|(other_name, other)| {
-                other_name == name
-                    && area(other) > area(land)
-                    && point_inside_polygon(&pad_to_polygon(other), land.at[0], land.at[1])
+                other_name == name && area(other) > area(land) && is_inside(land, other)
             })
         })
         .map(|(_, land)| land.clone())
@@ -424,15 +430,40 @@ fn parse_graphic(head: &str, list: &[Sexpr]) -> Graphic {
                 [x, y]
             })
             .collect(),
-        _ => ["start", "mid", "end"]
-            .into_iter()
-            .filter_map(point)
-            .collect(),
+        _ => match (point("start"), point("mid"), point("end")) {
+            (Some(start), Some(mid), Some(end)) => arc_extremes(start, mid, end),
+            (start, _, end) => start.into_iter().chain(end).collect(),
+        },
     };
     Graphic {
         points,
         is_circle: head == "fp_circle",
     }
+}
+
+/// The ends of an arc and its leftmost, rightmost, highest and lowest points.
+fn arc_extremes(start: [f64; 2], mid: [f64; 2], end: [f64; 2]) -> Vec<[f64; 2]> {
+    let mut points = vec![start, mid, end];
+    let [bx, by] = [mid[0] - start[0], mid[1] - start[1]];
+    let [cx, cy] = [end[0] - start[0], end[1] - start[1]];
+    let d = 2.0 * (bx * cy - by * cx);
+    if d.abs() < 1e-9 {
+        return points;
+    }
+    let (b2, c2) = (bx * bx + by * by, cx * cx + cy * cy);
+    let (ux, uy) = ((cy * b2 - by * c2) / d, (bx * c2 - cx * b2) / d);
+    let radius = ux.hypot(uy);
+    let center = [start[0] + ux, start[1] + uy];
+    // A point of the circle is on the arc when it is on the same side of the
+    // chord as `mid`.
+    let side = |p: [f64; 2]| cx * (p[1] - start[1]) - cy * (p[0] - start[0]);
+    points.extend(
+        [[radius, 0.0], [-radius, 0.0], [0.0, radius], [0.0, -radius]]
+            .map(|[x, y]| [center[0] + x, center[1] + y])
+            .into_iter()
+            .filter(|&p| side(p) * side(mid) > 0.0),
+    );
+    points
 }
 
 /// Bounds of a component outline. A circle much smaller than the rest of the
@@ -689,16 +720,19 @@ mod tests {
   (pad "9" thru_hole circle (at 1 1) (size 0.5 0.5) (drill 0.2) (layers "*.Cu"))
   (pad "2" thru_hole circle (at 1 -1) (size 0.5 0.5) (drill 0.2) (layers "*.Cu"))
   (pad "9" thru_hole circle (at 4 0) (size 0.5 0.5) (drill 0.2) (layers "*.Cu"))
+  (pad "9" smd rect (at 1.4 0) (size 1 1) (layers "F.Cu"))
+  (pad "9" thru_hole oval (at 2.2 0) (size 2 0.5) (drill 0.4 (offset -0.9 0)) (layers "*.Cu"))
 )"#,
             Path::new("test.kicad_mod"),
         )
         .unwrap();
 
         let lands: Vec<_> = fp.lands.iter().map(|land| land.at).collect();
-        assert_eq!(lands, [[-3.0, 0.0], [0.0, 0.0]]);
-        // Another net's hole and a hole outside the land stay pins.
+        // A pad that reaches past the land adds copper, so it stays.
+        assert_eq!(lands, [[-3.0, 0.0], [0.0, 0.0], [1.4, 0.0]]);
+        // Another net's hole and holes outside the land stay pins.
         let holes: Vec<_> = fp.connected_holes.iter().map(|hole| hole.at).collect();
-        assert_eq!(holes, [[1.0, -1.0], [4.0, 0.0]]);
+        assert_eq!(holes, [[1.0, -1.0], [4.0, 0.0], [2.2, 0.0]]);
     }
 
     #[test]
@@ -734,6 +768,14 @@ mod tests {
             ),
             Some([-2.0, -1.5, 3.0, 1.0])
         );
+        // Three quarters of a circle: its left edge is none of the three points.
+        let arc = outline(
+            r#"(fp_arc (start 5 0) (mid -3.5355339 3.5355339) (end 0 -5) (layer "F.Fab"))"#,
+        )
+        .unwrap();
+        for (found, expected) in arc.iter().zip([-5.0, -5.0, 5.0, 5.0]) {
+            assert!((found - expected).abs() < 1e-6, "{arc:?}");
+        }
         assert_eq!(
             outline(
                 r#"(fp_circle (center 0 0) (end 4 0) (layer "F.Fab"))

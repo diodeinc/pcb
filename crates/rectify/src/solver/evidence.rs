@@ -241,7 +241,9 @@ impl Evidence {
         const HOVER_LIMIT_MM: f64 = 2.0;
         const SHIFT_LIMIT_MM: f64 = 20.0;
         const DATUM_MM: f64 = 0.03;
-        const SEATED_MM: f64 = 0.25;
+        // No more than the loose tolerance, so that a gap the check would flag
+        // never earns the datum credit.
+        const SEATED_MM: f64 = 0.20;
 
         let [tx, ty] = translation;
         let mut lands = vec![Hit::default(); board.lands.centers.len()];
