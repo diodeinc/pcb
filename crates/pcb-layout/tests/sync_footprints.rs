@@ -4,6 +4,7 @@ use assert_fs::prelude::*;
 use base64::Engine;
 use pcb_kicad::footprint::embed_step_in_footprint;
 use pcb_layout::{LayoutOptions, process_layout};
+use pcb_sexpr::kicad::decode_embedded_payload;
 use pcb_sexpr::kicad::footprint::embedded_file_checksum;
 use pcb_zen_core::{DefaultFileProvider, Diagnostics};
 
@@ -361,12 +362,59 @@ fn fpid_change_takes_new_embedded_model_without_flag() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn fpid_change_refuses_model_shared_with_kept_footprint() -> Result<()> {
-    let (temp, resolution) = prepare_simple_workspace()?;
+/// The name and contents of the file the model of footprint `reference` shows, which the
+/// footprint lists and the board holds.
+fn shown_model(board: &str, reference: &str) -> Result<(String, Vec<u8>)> {
+    use pcb_sexpr::{Sexpr, find_all_child_lists, find_child_list};
+    fn file<'a>(items: &'a [Sexpr], name: &str) -> Option<&'a [Sexpr]> {
+        let files = find_child_list(items, "embedded_files")?;
+        find_all_child_lists(files, "file")
+            .into_iter()
+            .find(|file| find_child_list(file, "name").and_then(|n| n[1].as_atom()) == Some(name))
+    }
+    let root = pcb_sexpr::parse(board)?;
+    let top = root.as_list().context("board is not a list")?;
+    let placed = find_all_child_lists(top, "footprint")
+        .into_iter()
+        .find(|items| {
+            find_all_child_lists(items, "property")
+                .iter()
+                .any(|p| p[1].as_atom() == Some("Reference") && p[2].as_atom() == Some(reference))
+        })
+        .with_context(|| format!("{reference} not found"))?;
+    let name = find_child_list(placed, "model")
+        .and_then(|model| model[1].as_atom()?.strip_prefix("kicad-embed://"))
+        .with_context(|| format!("{reference} shows no embedded model"))?;
+    file(placed, name).with_context(|| format!("{reference} does not list {name}"))?;
+    let held = file(top, name).with_context(|| format!("the board does not hold {name}"))?;
+    let data = find_child_list(held, "data").context("file has no data")?;
+    let payload: String = data[1..].iter().filter_map(Sexpr::as_atom).collect();
+    let bytes = decode_embedded_payload(payload.trim_matches('|').as_bytes());
+    Ok((name.to_string(), bytes.map_err(anyhow::Error::msg)?))
+}
+
+/// Syncing `board` again changes nothing, whether or not it replaces footprints.
+fn assert_in_sync(schematic: &pcb_sch::Schematic, pcb_file: &std::path::Path) -> Result<()> {
+    let board = std::fs::read_to_string(pcb_file)?;
+    for sync_footprints in [false, true] {
+        let options = LayoutOptions {
+            sync_footprints,
+            ..Default::default()
+        };
+        let mut diagnostics = Diagnostics::default();
+        process_layout(schematic, options, &mut diagnostics)?;
+        assert!(diagnostics.diagnostics.is_empty(), "{diagnostics:?}");
+        assert!(
+            std::fs::read_to_string(pcb_file)? == board,
+            "sync_footprints={sync_footprints} changed a board in sync"
+        );
+    }
+    Ok(())
+}
+
+/// Put a second sensor on the board, in its own module so it can change footprint alone.
+fn add_second_sensor(temp: &TempDir) -> Result<()> {
     let zen_file = temp.path().join("MyBoard.zen");
-    write_footprint_versions(&temp)?;
-    // A second sensor on the same footprint, in its own module so it can change version alone.
     std::fs::copy(
         temp.path().join("BMI270.zen"),
         temp.path().join("BMI270B.zen"),
@@ -376,25 +424,94 @@ fn fpid_change_refuses_model_shared_with_kept_footprint() -> Result<()> {
         "BMI270B = Module(\"BMI270B.zen\")\n\nBMI270B(\n    name=\"BMI270B\",\n    POWER=power,\n    GND=gnd,\n    I2C=i2c,\n)\n\nLayout(",
     );
     std::fs::write(&zen_file, board_source)?;
+    Ok(())
+}
+
+#[test]
+fn footprints_with_different_models_of_one_name_each_keep_their_own() -> Result<()> {
+    let (temp, resolution) = prepare_simple_workspace()?;
+    let zen_file = temp.path().join("MyBoard.zen");
+    write_footprint_versions(&temp)?;
+    let one = std::fs::read_to_string(&zen_file)?;
+    add_second_sensor(&temp)?;
+    let both = std::fs::read_to_string(&zen_file)?;
+    // The footprint that sorts last is on the board first, and keeps the name.
+    use_new_footprint_version(&temp.path().join("BMI270.zen"))?;
+    std::fs::write(&zen_file, one)?;
+    let schematic = evaluate_board(&zen_file, resolution.clone())?;
+    let mut diagnostics = Diagnostics::default();
+    let layout = process_layout(&schematic, LayoutOptions::default(), &mut diagnostics)?
+        .context("layout was not generated")?;
+    let first = shown_model(&std::fs::read_to_string(&layout.pcb_file)?, "IC1")?;
+    assert_eq!(first, ("BMI270.step".to_string(), NEW_STEP.to_vec()));
+
+    std::fs::write(&zen_file, both)?;
+    let schematic = evaluate_board(&zen_file, resolution.clone())?;
+    process_layout(&schematic, LayoutOptions::default(), &mut diagnostics)?;
+    let board = std::fs::read_to_string(&layout.pcb_file)?;
+    assert_eq!(shown_model(&board, "IC1")?, first);
+    let (name, model) = shown_model(&board, "IC2")?;
+    assert_ne!(name, "BMI270.step");
+    assert_eq!(model, OLD_STEP);
+    assert_in_sync(&schematic, &layout.pcb_file)?;
+
+    // The same board made in one sync.
+    std::fs::remove_file(&layout.pcb_file)?;
+    process_layout(&schematic, LayoutOptions::default(), &mut diagnostics)?;
+    let board = std::fs::read_to_string(&layout.pcb_file)?;
+    assert_eq!(shown_model(&board, "IC1")?.1, NEW_STEP);
+    assert_eq!(shown_model(&board, "IC2")?.1, OLD_STEP);
+    assert_in_sync(&schematic, &layout.pcb_file)
+}
+
+#[test]
+fn fpid_change_leaves_model_of_kept_footprint() -> Result<()> {
+    let (temp, resolution) = prepare_simple_workspace()?;
+    let zen_file = temp.path().join("MyBoard.zen");
+    write_footprint_versions(&temp)?;
+    add_second_sensor(&temp)?;
 
     let schematic = evaluate_board(&zen_file, resolution.clone())?;
     let mut diagnostics = Diagnostics::default();
-    let initial = process_layout(&schematic, LayoutOptions::default(), &mut diagnostics)?
+    let layout = process_layout(&schematic, LayoutOptions::default(), &mut diagnostics)?
         .context("initial layout was not generated")?;
-    let before = std::fs::read_to_string(&initial.pcb_file)?;
+    let before = std::fs::read_to_string(&layout.pcb_file)?;
+    let old = shown_model(&before, "IC1")?;
+    assert_eq!(shown_model(&before, "IC2")?, old, "one model is held once");
 
     use_new_footprint_version(&temp.path().join("BMI270B.zen"))?;
     let schematic = evaluate_board(&zen_file, resolution)?;
+    process_layout(&schematic, LayoutOptions::default(), &mut diagnostics)?;
+    let board = std::fs::read_to_string(&layout.pcb_file)?;
+    assert_eq!(shown_model(&board, "IC1")?, old);
+    assert_eq!(shown_model(&board, "IC2")?.1, NEW_STEP);
+    assert_in_sync(&schematic, &layout.pcb_file)?;
+
+    // A model held under another name is still compared with the library's.
+    let footprint_file = temp.path().join("eda/BMI270_v2.kicad_mod");
+    let source = std::fs::read_to_string(&footprint_file)?;
+    let newer = NEW_STEP.to_ascii_uppercase();
+    std::fs::write(
+        &footprint_file,
+        embed_step_in_footprint(&source, &newer, "BMI270.step")?,
+    )?;
     let mut diagnostics = Diagnostics::default();
-    let error = process_layout(&schematic, LayoutOptions::default(), &mut diagnostics)
-        .expect_err("layout sync should refuse the shared model change")
-        .to_string();
-    assert!(error.contains("Embedded model conflict"), "{error}");
-    assert!(error.contains("BMI270.step"), "{error}");
-    assert!(error.contains("IC1") && error.contains("IC2"), "{error}");
-    assert!(error.contains("different STEP filename"), "{error}");
-    assert_eq!(std::fs::read_to_string(&initial.pcb_file)?, before);
-    Ok(())
+    process_layout(&schematic, LayoutOptions::default(), &mut diagnostics)?;
+    let stale: Vec<_> = diagnostics.diagnostics.iter().map(|d| &d.body).collect();
+    assert_eq!(stale.len(), 1, "{stale:?}");
+    assert!(
+        stale[0].starts_with("IC2 keeps its board copy"),
+        "{stale:?}"
+    );
+    let options = LayoutOptions {
+        sync_footprints: true,
+        ..Default::default()
+    };
+    process_layout(&schematic, options, &mut diagnostics)?;
+    let board = std::fs::read_to_string(&layout.pcb_file)?;
+    assert_eq!(shown_model(&board, "IC1")?, old);
+    assert_eq!(shown_model(&board, "IC2")?.1, newer);
+    assert_in_sync(&schematic, &layout.pcb_file)
 }
 
 /// Add J1, a copy of IC1 that sync does not manage. Without its Path property and KIID path it
@@ -451,7 +568,7 @@ fn add_unmanaged_copy_of_ic1(
 }
 
 #[test]
-fn fpid_change_checks_models_of_unmanaged_footprints_that_stay() -> Result<()> {
+fn fpid_change_leaves_models_of_unmanaged_footprints_that_stay() -> Result<()> {
     for keep_path_property in [false, true] {
         let (temp, resolution) = prepare_simple_workspace()?;
         let zen_file = temp.path().join("MyBoard.zen");
@@ -466,20 +583,15 @@ fn fpid_change_checks_models_of_unmanaged_footprints_that_stay() -> Result<()> {
         use_new_footprint_version(&temp.path().join("BMI270.zen"))?;
         let schematic = evaluate_board(&zen_file, resolution)?;
         let mut diagnostics = Diagnostics::default();
-        let result = process_layout(&schematic, LayoutOptions::default(), &mut diagnostics);
+        process_layout(&schematic, LayoutOptions::default(), &mut diagnostics)?;
+        let synced = std::fs::read_to_string(&initial.pcb_file)?;
+        assert_eq!(shown_model(&synced, "IC1")?.1, NEW_STEP);
         if keep_path_property {
             // Sync deletes the copy, so nothing keeps the old model.
-            result?;
-            let synced = std::fs::read_to_string(&initial.pcb_file)?;
             assert!(!synced.contains("\"J1\""));
-            assert!(synced.contains(&embedded_file_checksum(NEW_STEP)));
+            assert!(!synced.contains(&embedded_file_checksum(OLD_STEP)));
         } else {
-            let error = result
-                .expect_err("layout sync should refuse the shared model change")
-                .to_string();
-            assert!(error.contains("Embedded model conflict"), "{error}");
-            assert!(error.contains("IC1") && error.contains("J1"), "{error}");
-            assert_eq!(std::fs::read_to_string(&initial.pcb_file)?, board);
+            assert_eq!(shown_model(&synced, "J1")?, shown_model(&board, "J1")?);
         }
     }
     Ok(())

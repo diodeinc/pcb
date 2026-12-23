@@ -35,6 +35,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ### Fixed
 
+- `pcb layout` accepts footprints that embed different 3D models under one filename, instead of failing: each keeps its own model, and the board holds the second as `<name>-<checksum>.step`.
 - `pcb apply schematic` marks a generated sheet pin no-connect while its net stays inside the sheet, instead of adding a label that fails KiCad ERC.
 - `pcb apply schematic` leaves room for a new symbol's pins, so creating a schematic no longer fails when neighbouring unconnected pins would touch.
 - `pcb apply schematic` no longer reports `schematic updated` for unchanged symbols from most KiCad 6 to 8 libraries after KiCad saves the schematic. Symbols with some arcs still differ.

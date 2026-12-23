@@ -86,7 +86,7 @@ pub fn sync(
         fragments.extend(text.map(|text| (dir.to_path_buf(), text)));
     }
 
-    let plan = plan::plan(&view, src, &board, &library, &models, &fragments, options)?;
+    let plan = plan::plan(&view, src, &board, library, &models, &fragments, options)?;
     let text = if plan.ops.is_empty() {
         src.to_string()
     } else {
