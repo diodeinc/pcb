@@ -6,7 +6,7 @@ use crate::pose::{EulerPose, apply_mat};
 use crate::raster::{self, MaskGrid, PoseRaster, RESOLUTION_MM};
 
 use super::CandidateResult;
-use super::evidence::{Board, Bounds, CONTACT_MM, Evidence, Seat};
+use super::evidence::{Board, Bounds, CONTACT_MM, Evidence, LEAD_MM, Seat};
 
 /// The best placement of the model in one rotation.
 pub(super) fn best_for_pose(
@@ -42,7 +42,9 @@ pub(super) fn placements(
         let seat = Seat {
             z,
             surface: &surface,
-            contact_patches: raster.label_patches(|h| (h - z).abs() <= CONTACT_MM),
+            lead_patches: raster
+                .label_patches(|h, material| ((h - z).abs() <= LEAD_MM).then_some(material)),
+            below_patches: raster.label_patches(|h, _| (h < z - CONTACT_MM).then_some(0)),
             full: bounds_above(&vertices, z - 1e-3),
             upper: bounds_above(&vertices, 0.5 * (z + top)),
             z_up: points_up([0.0, 0.0, 1.0]),

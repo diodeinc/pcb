@@ -32,6 +32,8 @@ pub struct PoseRaster {
     /// Per-pixel bottom-Z in mm (in the rotated audit frame). `f64::INFINITY`
     /// where no triangle was rasterized.
     pub bottom_z: Array2<f64>,
+    /// Material of that lowest surface.
+    pub bottom_material: Array2<u16>,
     pub bounds: [f64; 4],
     pub resolution_mm: f64,
 }
@@ -62,18 +64,21 @@ impl PoseRaster {
         trim_mask(&mask, self.bounds, self.resolution_mm)
     }
 
-    /// Labels each edge-connected patch of pixels whose lowest surface is at a
-    /// height that `keep` accepts.
-    pub fn label_patches(&self, keep: impl Fn(f64) -> bool) -> LabelGrid {
+    /// Labels each edge-connected patch of pixels for which `kind` returns the
+    /// same value. It gets the height and material of the pixel's lowest surface
+    /// and returns `None` to leave the pixel out.
+    pub fn label_patches(&self, kind: impl Fn(f64, u16) -> Option<u16>) -> LabelGrid {
         let (h, w) = self.bottom_z.dim();
         let mut labels = Array2::<u16>::zeros((h, w));
         let mut count = 0u16;
         let mut open = Vec::new();
         for start in ndarray::indices((h, w)) {
             open.push(start);
+            let kind_at = |pixel| kind(self.bottom_z[pixel], self.bottom_material[pixel]);
+            let patch = kind_at(start);
             let mut is_new = true;
             while let Some((r, c)) = open.pop() {
-                if labels[(r, c)] != 0 || !keep(self.bottom_z[(r, c)]) {
+                if labels[(r, c)] != 0 || patch.is_none() || kind_at((r, c)) != patch {
                     continue;
                 }
                 count = count.saturating_add(u16::from(std::mem::take(&mut is_new)));
@@ -192,7 +197,7 @@ pub fn rasterize_mesh_bottom(
 /// Build a `PoseRaster` from a triangle soup already expressed in the
 /// rasterization frame. Exposed so the harness can feed synthetic inputs.
 pub fn build_pose_raster_from_triangles(
-    triangles: &[[[f64; 3]; 3]],
+    triangles: &[Triangle],
     resolution_mm: f64,
 ) -> Option<PoseRaster> {
     let mut min_x = f64::INFINITY;
@@ -200,7 +205,7 @@ pub fn build_pose_raster_from_triangles(
     let mut max_x = f64::NEG_INFINITY;
     let mut max_y = f64::NEG_INFINITY;
     for tri in triangles {
-        for p in tri {
+        for p in tri.corners {
             if p[0] < min_x {
                 min_x = p[0];
             }
@@ -221,18 +226,21 @@ pub fn build_pose_raster_from_triangles(
     let bounds = [min_x, min_y, max_x, max_y];
     let (width, height) = bounds_to_grid_size(bounds, resolution_mm);
     let mut bottom_z = Array2::from_elem((height, width), f64::INFINITY);
+    let mut bottom_material = Array2::zeros((height, width));
 
     let mut target = RasterTarget {
         bottom_z: &mut bottom_z,
+        bottom_material: &mut bottom_material,
         bounds,
         resolution_mm,
     };
-    for &[v0, v1, v2] in triangles {
-        rasterize_triangle(v0, v1, v2, &mut target);
+    for triangle in triangles {
+        rasterize_triangle(triangle, &mut target);
     }
 
     Some(PoseRaster {
         bottom_z,
+        bottom_material,
         bounds: [
             min_x,
             min_y,
@@ -313,7 +321,12 @@ fn bounds_to_grid_size(bounds: [f64; 4], resolution_mm: f64) -> (usize, usize) {
 // Triangle rasterization
 // ---------------------------------------------------------------------------
 
-fn rotate_triangles(mesh: &MeshData, m: &Mat3) -> Vec<[[f64; 3]; 3]> {
+pub struct Triangle {
+    corners: [[f64; 3]; 3],
+    material: u16,
+}
+
+fn rotate_triangles(mesh: &MeshData, m: &Mat3) -> Vec<Triangle> {
     let num_v = mesh.num_vertices();
     let mut rotated = Vec::with_capacity(num_v);
     for i in 0..num_v {
@@ -328,19 +341,24 @@ fn rotate_triangles(mesh: &MeshData, m: &Mat3) -> Vec<[[f64; 3]; 3]> {
         if a >= num_v || b >= num_v || c >= num_v {
             continue;
         }
-        tris.push([rotated[a], rotated[b], rotated[c]]);
+        tris.push(Triangle {
+            corners: [rotated[a], rotated[b], rotated[c]],
+            material: mesh.materials[f],
+        });
     }
     tris
 }
 
 struct RasterTarget<'a> {
     bottom_z: &'a mut Array2<f64>,
+    bottom_material: &'a mut Array2<u16>,
     bounds: [f64; 4],
     resolution_mm: f64,
 }
 
 /// Rasterize a single triangle, taking the minimum Z per covered pixel.
-fn rasterize_triangle(v0: [f64; 3], v1: [f64; 3], v2: [f64; 3], target: &mut RasterTarget<'_>) {
+fn rasterize_triangle(triangle: &Triangle, target: &mut RasterTarget<'_>) {
+    let [v0, v1, v2] = triangle.corners;
     let (grid_h, grid_w) = target.bottom_z.dim();
     let min_x = target.bounds[0];
     let min_y = target.bounds[1];
@@ -382,6 +400,7 @@ fn rasterize_triangle(v0: [f64; 3], v1: [f64; 3], v2: [f64; 3], target: &mut Ras
             let z = a * v0[2] + b * v1[2] + c * v2[2];
             if z < target.bottom_z[(iy, ix)] {
                 target.bottom_z[(iy, ix)] = z;
+                target.bottom_material[(iy, ix)] = triangle.material;
             }
         }
     }
