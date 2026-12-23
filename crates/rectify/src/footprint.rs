@@ -327,10 +327,11 @@ type ParsedPad = (PadShape, Option<PadShape>, String, String, Vec<String>);
 
 fn parse_pad(list: &[Sexpr]) -> Result<Option<ParsedPad>> {
     // (pad "<num>" <type> <shape> (at x y [angle]) (size w h) (layers ...))
+    // KiCad 5 and older write the number without quotes.
     let pad_name = list
         .get(1)
-        .and_then(|s| s.as_str().or_else(|| s.as_sym()))
-        .unwrap_or("")
+        .and_then(Sexpr::atom_text)
+        .unwrap_or_default()
         .to_string();
     let pad_type = list
         .get(2)
@@ -709,6 +710,25 @@ mod tests {
         assert_eq!(fp.mechanical_drills[0].size, [1.4, 1.4]);
         assert_eq!(fp.mechanical_drills[1].size, [1.2, 1.2]);
         assert_eq!(fp.footprint_kind(), FootprintKind::ThtOnly);
+    }
+
+    #[test]
+    fn reads_pad_numbers_without_quotes() {
+        let fp = parse_content(
+            r#"(module test (layer F.Cu)
+  (pad 1 thru_hole circle (at 0 0) (size 2 2) (drill 1) (layers *.Cu))
+  (pad "" np_thru_hole circle (at 5 0) (size 1 1) (drill 1) (layers *.Cu))
+  (pad 2 smd rect (at 2 0) (size 1 1) (layers F.Cu))
+  (pad A3 smd rect (at 4 0) (size 1 1) (layers F.Cu))
+)"#,
+            Path::new("test.kicad_mod"),
+        )
+        .unwrap();
+
+        let numbers: Vec<_> = fp.lands.iter().map(|(number, _)| number).collect();
+        assert_eq!(numbers, ["2", "A3"]);
+        assert_eq!(fp.connected_holes.len(), 1);
+        assert_eq!(fp.mechanical_drills.len(), 1);
     }
 
     #[test]
