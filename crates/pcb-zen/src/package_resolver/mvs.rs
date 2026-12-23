@@ -262,7 +262,7 @@ impl PackageResolver {
             .with_context(|| format!("Failed to load {}@{version}", dep_id.path))?;
         let mut direct: Vec<_> = loaded.direct.into_iter().collect();
 
-        let path_patched = self.workspace.packages.contains_key(&dep_id.path)
+        let path_patched = self.workspace.package(&dep_id.path).is_some()
             && self
                 .workspace
                 .config
@@ -394,7 +394,7 @@ impl PackageResolver {
     }
 
     fn workspace_package_dep<'a>(&'a self, dep_path: &'a str) -> Option<&'a str> {
-        (self.workspace.packages.contains_key(dep_path)
+        (self.workspace.package(dep_path).is_some()
             || self.workspace.workspace_base_url().as_deref() == Some(dep_path))
         .then_some(dep_path)
     }
@@ -425,7 +425,7 @@ impl PackageResolver {
     }
 
     fn package_manifest_source(&self, package_url: &str) -> Result<(PathBuf, PcbToml)> {
-        if let Some(pkg) = self.workspace.packages.get(package_url) {
+        if let Some(pkg) = self.workspace.package(package_url) {
             return Ok((pkg.dir(&self.workspace.root), pkg.config.clone()));
         }
         let root_url = self
@@ -526,7 +526,7 @@ fn fold_direct_dependencies(
         );
     }
     for module_path in &scanned.workspace {
-        let pkg = workspace.packages.get(module_path).with_context(|| {
+        let pkg = workspace.package(module_path).with_context(|| {
             format!("Workspace dependency {module_path} is not a workspace package")
         })?;
         let mut version = pkg

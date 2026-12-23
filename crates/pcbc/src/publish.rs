@@ -696,6 +696,14 @@ fn workspace_name_from_repository(repository: &str) -> Option<String> {
 }
 
 fn ensure_board_publish_has_no_workspace_overrides(workspace: &WorkspaceInfo) -> Result<()> {
+    // A release archive mirrors the workspace tree, so it has no place for these, even in CI.
+    if let Some((url, package)) = workspace.outside_packages.first_key_value() {
+        bail!(
+            "Cannot publish a board while [patch] points {url} outside the workspace, at {}.\n\
+             Copy the package into the workspace or remove the patch.",
+            package.rel_path.display()
+        );
+    }
     if env::var("CI").is_ok() {
         return Ok(());
     }
@@ -1692,6 +1700,7 @@ P1 = io(Net)
                 ..PcbToml::default()
             }),
             packages: BTreeMap::new(),
+            outside_packages: BTreeMap::new(),
             errors: Vec::new(),
         }
     }

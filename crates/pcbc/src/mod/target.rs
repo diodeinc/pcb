@@ -138,6 +138,7 @@ mod tests {
                     package("modules/Lib"),
                 ),
             ]),
+            outside_packages: BTreeMap::new(),
             errors: vec![],
         }
     }

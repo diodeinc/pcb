@@ -19,8 +19,7 @@ name = "test_workspace"
 
 [patch]
 "github.com/example/components/Foo" = { path = "forks/Foo" }
-"github.com/example/components/Bar" = { rev = "abc1234" }
-"github.com/example/components/Baz" = { branch = "main" }
+"github.com/example/components/Bar" = { path = "forks/Bar" }
 "#;
 
 const BOARD_TB0001_PCB_TOML: &str = r#"
@@ -66,6 +65,8 @@ fn test_publish_board_with_patches() {
     let mut sb = Sandbox::new();
     let output = sb
         .write("pcb.toml", PCB_TOML_WITH_PATCH)
+        .write("forks/Foo/pcb.toml", "")
+        .write("forks/Bar/pcb.toml", "")
         .write("boards/Test/pcb.toml", BOARD_TB0001_PCB_TOML)
         .write("boards/Test/TB0001.zen", SIMPLE_BOARD_ZEN)
         .snapshot_run(

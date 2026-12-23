@@ -37,6 +37,7 @@ fn build_workspace_base_url(repository: Option<&str>, path: Option<&str>) -> Opt
 /// A discovered package in the workspace.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WorkspacePackage {
+    /// Relative to the workspace root; absolute in `WorkspaceInfo::outside_packages`.
     pub rel_path: PathBuf,
     #[serde(default, skip_serializing_if = "is_default")]
     pub config: PcbToml,
@@ -97,7 +98,12 @@ pub struct WorkspaceInfo {
     pub cache_dir: PathBuf,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config: Option<PcbToml>,
+    /// Packages this workspace owns: commands build, edit and publish these.
     pub packages: BTreeMap<String, WorkspacePackage>,
+    /// Packages that a `[patch]` path points at outside the workspace. Loads resolve to them,
+    /// but they belong to another checkout, so they are only read.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub outside_packages: BTreeMap<String, WorkspacePackage>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub errors: Vec<DiscoveryError>,
 }
@@ -122,7 +128,7 @@ impl WorkspaceInfo {
     pub fn manifests(&self) -> impl Iterator<Item = &PcbToml> {
         self.config
             .iter()
-            .chain(self.packages.values().map(|pkg| &pkg.config))
+            .chain(self.all_packages().map(|(_, pkg)| &pkg.config))
     }
 
     pub fn repository(&self) -> Option<&str> {
@@ -142,8 +148,8 @@ impl WorkspaceInfo {
     }
 
     pub fn package_url_for_url(&self, url: &str) -> Option<&str> {
-        self.packages
-            .keys()
+        self.all_packages()
+            .map(|(package_url, _)| package_url)
             .filter(|package_url| package_url_covers(package_url, url))
             .max_by_key(|package_url| package_url.len())
             .map(String::as_str)
@@ -187,8 +193,16 @@ impl WorkspaceInfo {
             .map(|(url, _)| url.as_str())
     }
 
-    pub fn all_packages(&self) -> Vec<&WorkspacePackage> {
-        self.packages.values().collect()
+    /// Every package that loads resolve to locally, inside the workspace or not.
+    pub fn all_packages(&self) -> impl Iterator<Item = (&String, &WorkspacePackage)> {
+        self.packages.iter().chain(&self.outside_packages)
+    }
+
+    /// Look up a package among `all_packages`.
+    pub fn package(&self, url: &str) -> Option<&WorkspacePackage> {
+        self.packages
+            .get(url)
+            .or_else(|| self.outside_packages.get(url))
     }
 
     pub fn package_count(&self) -> usize {
@@ -463,6 +477,7 @@ pub fn get_workspace_info<F: FileProvider>(
         cache_dir: file_provider.cache_dir(),
         config,
         packages,
+        outside_packages: BTreeMap::new(),
         errors,
     })
 }

@@ -1,10 +1,10 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
+use crate::WorkspaceInfo;
 use crate::cache_index::ensure_workspace_cache_symlink;
 use crate::resolve::ensure_package_manifest_in_cache;
 use crate::workspace::WorkspaceInfoExt;
-use crate::{WorkspaceInfo, WorkspacePackage};
 use anyhow::{Context, Result, bail};
 use ignore::WalkBuilder;
 use pcb_zen_core::config::{DependencySpec, PcbToml};
@@ -49,7 +49,7 @@ pub fn target_package_urls_for_path(workspace: &WorkspaceInfo, path: &Path) -> R
     if let Some(url) = workspace
         .packages
         .iter()
-        .find(|(url, pkg)| workspace_package_dir(workspace, url, pkg) == path)
+        .find(|(_, pkg)| pkg.dir(&workspace.root) == path)
         .map(|(url, _)| url.clone())
     {
         return Ok(vec![url]);
@@ -319,11 +319,8 @@ impl<'a> FrozenResolutionBuilder<'a> {
                 self.workspace.config.clone().unwrap_or_default(),
             ));
         }
-        if let Some(pkg) = self.workspace.packages.get(package_url) {
-            return Ok((
-                workspace_package_dir(self.workspace, package_url, pkg),
-                pkg.config.clone(),
-            ));
+        if let Some(pkg) = self.workspace.package(package_url) {
+            return Ok((pkg.dir(&self.workspace.root), pkg.config.clone()));
         }
         if self.workspace.workspace_base_url().as_deref() == Some(package_url)
             && let Some(config) = self.workspace.config.clone()
@@ -334,8 +331,8 @@ impl<'a> FrozenResolutionBuilder<'a> {
     }
 
     fn workspace_dep_root(&self, dep_url: &str) -> Option<PathBuf> {
-        if let Some(pkg) = self.workspace.packages.get(dep_url) {
-            return Some(workspace_package_dir(self.workspace, dep_url, pkg));
+        if let Some(pkg) = self.workspace.package(dep_url) {
+            return Some(pkg.dir(&self.workspace.root));
         }
         (self.workspace.workspace_base_url().as_deref() == Some(dep_url))
             .then(|| self.workspace.root.clone())
@@ -379,19 +376,10 @@ fn package_url_for_zen(workspace: &WorkspaceInfo, path: &Path) -> Result<String>
         .with_context(|| format!("No workspace package contains {}", path.display()))
 }
 
-fn workspace_package_dir(workspace: &WorkspaceInfo, url: &str, pkg: &WorkspacePackage) -> PathBuf {
-    let dir = pkg.dir(&workspace.root);
-    let patched_in = workspace
-        .config
-        .as_ref()
-        .and_then(|c| c.patch.get(url))
-        .is_some_and(|p| p.path.is_some());
-    if patched_in { canonicalize(&dir) } else { dir }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::WorkspacePackage;
 
     fn workspace_with_package(root: &Path) -> WorkspaceInfo {
         WorkspaceInfo {
@@ -411,6 +399,7 @@ mod tests {
                     symbol_files: Vec::new(),
                 },
             )]),
+            outside_packages: BTreeMap::new(),
             errors: Vec::new(),
         }
     }

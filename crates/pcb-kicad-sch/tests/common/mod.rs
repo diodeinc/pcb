@@ -304,6 +304,7 @@ fn test_resolution(workspace: &Path) -> ResolutionResult {
                 symbol_files: Vec::new(),
             },
         )]),
+        outside_packages: BTreeMap::new(),
         errors: Vec::new(),
     };
     ResolutionResult::frozen(

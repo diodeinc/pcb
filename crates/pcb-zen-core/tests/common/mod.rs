@@ -169,6 +169,7 @@ pub fn test_resolution_at(workspace_root: &Path) -> pcb_zen_core::resolution::Re
         cache_dir: PathBuf::new(),
         config: None,
         packages,
+        outside_packages: BTreeMap::new(),
         errors: Vec::new(),
     };
     pcb_zen_core::resolution::ResolutionResult::frozen(

@@ -109,6 +109,7 @@ check(LedValue == "hello from Led", "should load from Led")
         cache_dir: PathBuf::new(),
         config: None,
         packages,
+        outside_packages: BTreeMap::new(),
         errors: vec![],
     };
 
