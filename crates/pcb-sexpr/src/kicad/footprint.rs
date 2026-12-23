@@ -87,29 +87,46 @@ pub fn validate_footprint_source(source: &str) -> Result<(), FootprintValidation
     }
 }
 
-/// Numbers of the pads of a footprint, empty for a pad without one. A
-/// non-plated hole has no copper whatever its number.
+/// What evaluation needs to know about a footprint file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FootprintSummary {
+    /// Numbers of the pads, empty for a pad without one. A non-plated hole has
+    /// no copper whatever its number.
+    pub pad_numbers: BTreeSet<String>,
+    /// Whether `(attr ...)` keeps the footprint out of the pick-and-place file.
+    pub excluded_from_pos_files: bool,
+}
+
+/// Reads a [`FootprintSummary`] from a footprint's source.
 ///
 /// Scans the text instead of parsing it: embedded 3D models make footprints
 /// megabytes of base64 around a handful of pads.
-pub fn pad_numbers(source: &str) -> BTreeSet<String> {
-    scan_pad_numbers(source, false)
+pub fn summarize(source: &str) -> FootprintSummary {
+    let mut out = FootprintSummary::default();
+    scan_children(source, |child| {
+        if let Some((number, kind)) = pad_number_and_kind(child) {
+            if kind != "np_thru_hole" && !out.pad_numbers.contains(number.as_ref()) {
+                out.pad_numbers.insert(number.into_owned());
+            }
+        } else if let Some(attr) = child
+            .strip_prefix("attr")
+            .filter(|rest| rest.starts_with(|c: char| c.is_ascii_whitespace()))
+        {
+            let mut tokens = attr.split(')').next().unwrap_or(attr).split_whitespace();
+            // KiCad 5 wrote `virtual` for parts in neither the BOM nor this file.
+            out.excluded_from_pos_files |=
+                tokens.any(|token| matches!(token, "exclude_from_pos_files" | "virtual"));
+        }
+    });
+    out
 }
 
 /// Numbers of every pad of a footprint, non-plated holes included, as a
 /// board lists the pads of a placed footprint.
 pub fn all_pad_numbers(source: &str) -> BTreeSet<String> {
-    scan_pad_numbers(source, true)
-}
-
-fn scan_pad_numbers(source: &str, non_plated: bool) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     scan_children(source, |child| {
-        if let Some(pad) = child.strip_prefix("pad")
-            && let Some(pad) = pad.strip_prefix(|c: char| c.is_ascii_whitespace())
-            && let Some((number, rest)) = first_atom(pad)
-            && let Some((kind, _)) = first_atom(rest)
-            && (non_plated || kind != "np_thru_hole")
+        if let Some((number, _)) = pad_number_and_kind(child)
             && !out.contains(number.as_ref())
         {
             out.insert(number.into_owned());
@@ -118,22 +135,16 @@ fn scan_pad_numbers(source: &str, non_plated: bool) -> BTreeSet<String> {
     out
 }
 
-/// Whether a footprint's `(attr ...)` keeps it out of the pick-and-place file.
-/// Scans the text, as [`pad_numbers`] does.
-pub fn excluded_from_pos_files(source: &str) -> bool {
-    let mut excluded = false;
-    scan_children(source, |child| {
-        let Some(attr) = child
-            .strip_prefix("attr")
-            .filter(|rest| rest.starts_with(|c: char| c.is_ascii_whitespace()))
-        else {
-            return;
-        };
-        let mut tokens = attr.split(')').next().unwrap_or(attr).split_whitespace();
-        // KiCad 5 wrote `virtual` for parts in neither the BOM nor this file.
-        excluded |= tokens.any(|token| matches!(token, "exclude_from_pos_files" | "virtual"));
-    });
-    excluded
+/// The number and kind of the pad that `child` is, if it is one.
+fn pad_number_and_kind(
+    child: &str,
+) -> Option<(std::borrow::Cow<'_, str>, std::borrow::Cow<'_, str>)> {
+    let pad = child
+        .strip_prefix("pad")?
+        .strip_prefix(|c: char| c.is_ascii_whitespace())?;
+    let (number, rest) = first_atom(pad)?;
+    let (kind, _) = first_atom(rest)?;
+    Some((number, kind))
 }
 
 /// Calls `visit` with the text after the `(` of each direct child list of the
@@ -440,7 +451,10 @@ mod tests {
             (group (pad "8" smd rect))
             (embedded_files (file (data |KLUv/SAAAQAA|))))"#;
         assert_eq!(
-            pad_numbers(source).into_iter().collect::<Vec<_>>(),
+            summarize(source)
+                .pad_numbers
+                .into_iter()
+                .collect::<Vec<_>>(),
             ["", "2", "A1"]
         );
         assert_eq!(
@@ -587,7 +601,11 @@ mod tests {
             ("", false),
         ] {
             let source = format!("(footprint \"Test\" {body})");
-            assert_eq!(excluded_from_pos_files(&source), expected, "{body}");
+            assert_eq!(
+                summarize(&source).excluded_from_pos_files,
+                expected,
+                "{body}"
+            );
         }
     }
 

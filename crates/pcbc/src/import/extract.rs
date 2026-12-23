@@ -739,7 +739,8 @@ fn resolve_standalone_footprints(
                     .with_context(|| format!("Failed to read footprint {}", path.display()))?;
                 let pads = parse_standalone_footprint_pads(&footprint_text)
                     .with_context(|| format!("Failed to parse footprint {fpid}"))?;
-                let attrs = if pcb_sexpr::kicad::footprint::excluded_from_pos_files(&footprint_text)
+                let attrs = if pcb_sexpr::kicad::footprint::summarize(&footprint_text)
+                    .excluded_from_pos_files
                 {
                     vec!["exclude_from_pos_files".to_string()]
                 } else {

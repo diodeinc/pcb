@@ -1,5 +1,5 @@
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -17,7 +17,7 @@ use crate::{
 };
 
 use super::component::FrozenComponentValue;
-use super::footprint::{resolve_file_backed_footprint, resolved_span};
+use super::footprint::{footprint_summary, resolve_file_backed_footprint, resolved_span};
 use super::module::{ModulePath, ModuleValue};
 use super::symbol::{SymbolValue, loaded_symbol_library};
 
@@ -181,24 +181,14 @@ pub(crate) fn check_symbols<'v>(
             .collect();
         (path, diags, faults.is_empty().then_some(library))
     };
-    let parse_fp = |fp_path: PathBuf| {
-        if let Some(cached) = caches.and_then(|c| c.footprint_pads_cache.get(&fp_path)) {
-            return (fp_path, cached);
-        }
-        let numbers = file_provider
-            .read_file(&fp_path)
-            .ok()
-            .map(|text| pcb_sexpr::kicad::footprint::pad_numbers(&text));
-        if let Some(c) = caches {
-            c.footprint_pads_cache
-                .insert(fp_path.clone(), numbers.clone());
-        }
-        (fp_path, numbers)
+    let read_fp = |fp_path: PathBuf| {
+        let summary = footprint_summary(&fp_path, file_provider, caches);
+        (fp_path, summary)
     };
 
     let (lib_results, fp_results) = rayon::join(
         || par_into_map(unique_libs, check_lib),
-        || par_into_map(unique_footprints, parse_fp),
+        || par_into_map(unique_footprints, read_fp),
     );
 
     let mut diagnostics = Vec::new();
@@ -207,7 +197,7 @@ pub(crate) fn check_symbols<'v>(
         diagnostics.extend(diags);
         libraries.insert(path, usable);
     }
-    let pads: HashMap<PathBuf, Option<BTreeSet<String>>> = fp_results.into_iter().collect();
+    let summaries: HashMap<PathBuf, _> = fp_results.into_iter().collect();
 
     let mut unique_sym_checks = Vec::new();
     let mut sym_check_idx = HashMap::new();
@@ -238,7 +228,7 @@ pub(crate) fn check_symbols<'v>(
         let footprint_pads = fp.and_then(|footprint| {
             Some(FootprintPads {
                 name: footprint.file_name()?.to_str()?,
-                numbers: pads.get(footprint)?.as_ref()?,
+                numbers: &summaries.get(footprint)?.as_ref()?.pad_numbers,
             })
         });
         let issues = check_symbol(&library.library, name, footprint_pads);
