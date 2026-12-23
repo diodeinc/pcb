@@ -2,7 +2,7 @@
 //!
 //! Only the subset of the sexpr that the pose solver needs is extracted:
 //! pads (with SMD/THT classification and F.Cu filter), holes, silk/fab/
-//! courtyard line polygons, and the `(model ...)` block's path/rotate/offset
+//! courtyard outline bounds, and the `(model ...)` block's path/rotate/offset
 //! plus any embedded STEP bytes.
 
 use std::path::{Path, PathBuf};
@@ -12,29 +12,28 @@ use base64::Engine;
 use pcb_sexpr::{Sexpr, SexprKind};
 
 use crate::pose::EulerPose;
+use crate::raster::{pad_to_polygon, point_inside_polygon};
 
 /// Everything the pose solver needs from a `.kicad_mod` file.
 #[derive(Debug)]
 pub struct FootprintData {
     pub path: PathBuf,
     pub name: String,
-    /// Copper-layer pad shapes, in footprint-local coordinates.
-    pub pads: Vec<PadShape>,
-    /// Physical through-hole pad shapes (pads with type `thru_hole` /
-    /// `np_thru_hole`). These preserve the legacy mixed-footprint behavior.
-    pub holes: Vec<PadShape>,
+    /// SMD pads with F.Cu copper and their pad numbers, in footprint-local
+    /// coordinates.
+    pub lands: Vec<(String, PadShape)>,
     /// Actual drilled board holes from through-hole pads. These use `(drill ...)`
     /// geometry, not copper pad size, and include mechanical / non-plated holes.
     pub physical_drills: Vec<PadShape>,
     /// Connected through-hole drill shapes. Mechanical / non-plated holes are
     /// excluded because they are not pins the model needs to fit through.
     pub connected_holes: Vec<PadShape>,
-    /// Mechanical / non-connected drill shapes. These are useful for THT
-    /// alignment-pin tie breakers but should not drive conductive pin matching.
+    /// Mechanical / non-connected drill shapes, such as alignment-peg holes.
     pub mechanical_drills: Vec<PadShape>,
-    pub silk: Option<Vec<Segment>>,
-    pub fab: Option<Vec<Segment>>,
-    pub courtyard: Option<Vec<Segment>>,
+    /// Bounds `[min_x, min_y, max_x, max_y]` of the outline on each layer.
+    pub silk: Option<[f64; 4]>,
+    pub fab: Option<[f64; 4]>,
+    pub courtyard: Option<[f64; 4]>,
     /// The selected model block, if a usable one was found. `None` when all
     /// model blocks reference unusable formats (e.g. `.wrl` only) or the
     /// footprint has no `(model ...)` block at all.
@@ -44,10 +43,6 @@ pub struct FootprintData {
 }
 
 impl FootprintData {
-    pub fn has_holes(&self) -> bool {
-        !self.holes.is_empty()
-    }
-
     pub fn footprint_kind(&self) -> FootprintKind {
         match (self.smd_pad_count > 0, self.thru_hole_pad_count > 0) {
             (true, true) => FootprintKind::Mixed,
@@ -104,10 +99,10 @@ pub enum PadKind {
     Oval,
 }
 
-#[derive(Debug, Clone)]
-pub struct Segment {
-    pub a: [f64; 2],
-    pub b: [f64; 2],
+/// Extreme points of one graphic item on an outline layer.
+struct Graphic {
+    points: Vec<[f64; 2]>,
+    is_circle: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -141,22 +136,17 @@ pub fn parse_content(content: &str, path: &Path) -> Result<FootprintData> {
         .unwrap_or_else(|| path.file_stem().and_then(|s| s.to_str()).unwrap_or(""))
         .to_string();
 
-    let mut pads: Vec<PadShape> = Vec::new();
-    let mut holes: Vec<PadShape> = Vec::new();
+    let mut parsed_pads: Vec<ParsedPad> = Vec::new();
     let mut physical_drills: Vec<PadShape> = Vec::new();
     let mut connected_holes: Vec<PadShape> = Vec::new();
     let mut mechanical_drills: Vec<PadShape> = Vec::new();
-    // Wildcard-copper THT pads (`*.Cu` / `F&B.Cu`). Folded into `pads`
-    // below only when the footprint has no literal-F.Cu pad — that covers
-    // all-THT connectors (Molex CONN_SD) without polluting the pad grid on
-    // mixed SMD+THT footprints (Samtec LSHM/ERF8, PMSA003I).
-    let mut wildcard_tht_pads: Vec<PadShape> = Vec::new();
+    let mut has_f_cu = false;
     let mut smd_pad_count = 0;
     let mut thru_hole_pad_count = 0;
 
-    let mut silk: Vec<Segment> = Vec::new();
-    let mut fab: Vec<Segment> = Vec::new();
-    let mut courtyard: Vec<Segment> = Vec::new();
+    let mut silk: Vec<Graphic> = Vec::new();
+    let mut fab: Vec<Graphic> = Vec::new();
+    let mut courtyard: Vec<Graphic> = Vec::new();
 
     let mut models: Vec<ModelSpec> = Vec::new();
     let mut embedded_files: Vec<(String, Vec<u8>)> = Vec::new();
@@ -166,44 +156,19 @@ pub fn parse_content(content: &str, path: &Path) -> Result<FootprintData> {
         let head = list.first().and_then(Sexpr::as_sym).unwrap_or("");
         match head {
             "pad" => {
-                if let Some((pad, drill, pad_name, pad_type, layers)) = parse_pad(list)? {
-                    let is_connected_tht =
-                        pad_type.as_str() == "thru_hole" && !pad_name.trim().is_empty();
-                    match pad_type.as_str() {
-                        "smd" => smd_pad_count += 1,
-                        "thru_hole" | "np_thru_hole" => thru_hole_pad_count += 1,
-                        _ => {}
-                    }
-                    let has_literal_f_cu = layers.iter().any(|l| l == "F.Cu");
-                    let has_wildcard_cu = layers.iter().any(|l| l == "*.Cu" || l == "F&B.Cu");
-                    let is_tht = matches!(pad_type.as_str(), "thru_hole" | "np_thru_hole");
-                    if has_literal_f_cu {
-                        pads.push(pad.clone());
-                    } else if has_wildcard_cu && pad_type.as_str() == "thru_hole" {
-                        wildcard_tht_pads.push(pad.clone());
-                    }
-                    if is_tht {
-                        holes.push(pad.clone());
-                        let drill_shape = drill.clone().unwrap_or_else(|| pad.clone());
-                        physical_drills.push(drill_shape.clone());
-                        if !is_connected_tht {
-                            mechanical_drills.push(drill_shape);
-                        }
-                    }
-                    if is_connected_tht {
-                        connected_holes.push(drill.unwrap_or(pad));
-                    }
-                }
+                parsed_pads.extend(parse_pad(list)?);
             }
-            "fp_line" => {
-                if let Some((seg, layer)) = parse_fp_line(list)? {
-                    match layer.as_str() {
-                        "F.SilkS" => silk.push(seg),
-                        "F.Fab" => fab.push(seg),
-                        "F.CrtYd" => courtyard.push(seg),
-                        _ => {}
-                    }
-                }
+            "fp_line" | "fp_rect" | "fp_poly" | "fp_arc" | "fp_circle" => {
+                let layer = find_list(list, "layer")
+                    .and_then(|l| l.get(1))
+                    .and_then(|s| s.as_str().or_else(|| s.as_sym()));
+                let target = match layer {
+                    Some("F.SilkS") => &mut silk,
+                    Some("F.Fab") => &mut fab,
+                    Some("F.CrtYd") => &mut courtyard,
+                    _ => continue,
+                };
+                target.push(parse_graphic(head, list));
             }
             "model" => {
                 models.push(parse_model_block(list)?);
@@ -219,6 +184,40 @@ pub fn parse_content(content: &str, path: &Path) -> Result<FootprintData> {
                 }
             }
             _ => {}
+        }
+    }
+
+    // Copper SMD lands, by pad number, for telling thermal vias from pins.
+    let lands: Vec<(String, PadShape)> = parsed_pads
+        .iter()
+        .filter(|(_, _, _, pad_type, layers)| {
+            pad_type == "smd" && layers.iter().any(|l| l == "F.Cu")
+        })
+        .map(|(pad, _, name, _, _)| (name.clone(), pad.clone()))
+        .collect();
+    for (pad, drill, pad_name, pad_type, layers) in parsed_pads {
+        let is_connected_tht = pad_type == "thru_hole" && !pad_name.trim().is_empty();
+        if is_connected_tht && is_thermal_via(drill.as_ref(), &pad_name, &lands) {
+            continue;
+        }
+        let has_literal_f_cu = layers.iter().any(|l| l == "F.Cu");
+        let has_wildcard_cu = layers.iter().any(|l| l == "*.Cu" || l == "F&B.Cu");
+        let is_tht = matches!(pad_type.as_str(), "thru_hole" | "np_thru_hole");
+        match pad_type.as_str() {
+            "smd" if has_literal_f_cu => smd_pad_count += 1,
+            "thru_hole" | "np_thru_hole" => thru_hole_pad_count += 1,
+            _ => {}
+        }
+        has_f_cu |= has_literal_f_cu || (has_wildcard_cu && pad_type == "thru_hole");
+        if is_tht {
+            let drill_shape = drill.clone().unwrap_or_else(|| pad.clone());
+            physical_drills.push(drill_shape.clone());
+            if !is_connected_tht {
+                mechanical_drills.push(drill_shape);
+            }
+        }
+        if is_connected_tht {
+            connected_holes.push(drill.unwrap_or(pad));
         }
     }
 
@@ -243,29 +242,62 @@ pub fn parse_content(content: &str, path: &Path) -> Result<FootprintData> {
         });
     }
 
-    if pads.is_empty() && !wildcard_tht_pads.is_empty() {
-        pads = wildcard_tht_pads;
-    }
-
-    if pads.is_empty() {
+    if !has_f_cu {
         bail!("footprint has no F.Cu pads");
     }
 
     Ok(FootprintData {
         path: path.to_path_buf(),
         name,
-        pads,
-        holes,
+        lands: merge_nested_lands(&lands),
         physical_drills,
         connected_holes,
         mechanical_drills,
-        silk: (!silk.is_empty()).then_some(silk),
-        fab: (!fab.is_empty()).then_some(fab),
-        courtyard: (!courtyard.is_empty()).then_some(courtyard),
+        silk: outline_bounds(&silk),
+        fab: outline_bounds(&fab),
+        courtyard: outline_bounds(&courtyard),
         model,
         smd_pad_count,
         thru_hole_pad_count,
     })
+}
+
+/// True for a via that stitches a copper land, such as an exposed pad, to
+/// other layers. No model pin goes through it.
+fn is_thermal_via(drill: Option<&PadShape>, name: &str, lands: &[(String, PadShape)]) -> bool {
+    const MAX_VIA_DRILL_MM: f64 = 0.5;
+    drill.is_some_and(|d| {
+        d.size[0].max(d.size[1]) <= MAX_VIA_DRILL_MM
+            && lands.iter().any(|(land_name, land)| {
+                land_name == name && point_inside_polygon(&pad_to_polygon(land), d.at[0], d.at[1])
+            })
+    })
+}
+
+/// One shape per land. Large lands are often drawn as one pad with smaller
+/// pads of the same number inside it, for solder paste openings.
+fn merge_nested_lands(lands: &[(String, PadShape)]) -> Vec<(String, PadShape)> {
+    /// Nested pads often share an edge with the land around them.
+    const EDGE_SLACK_MM: f64 = 0.02;
+    let area = |land: &PadShape| land.size[0] * land.size[1];
+    let is_inside = |land: &PadShape, other: &PadShape| {
+        let mut inner = land.clone();
+        inner.size = inner.size.map(|size| (size - 2.0 * EDGE_SLACK_MM).max(0.0));
+        let outer = pad_to_polygon(other);
+        let [x0, y0, x1, y1] = pad_to_polygon(&inner).bounds;
+        [[x0, y0], [x1, y0], [x0, y1], [x1, y1]]
+            .iter()
+            .all(|&[x, y]| point_inside_polygon(&outer, x, y))
+    };
+    lands
+        .iter()
+        .filter(|(name, land)| {
+            !lands.iter().any(|(other_name, other)| {
+                other_name == name && area(other) > area(land) && is_inside(land, other)
+            })
+        })
+        .cloned()
+        .collect()
 }
 
 /// Select the best `(model ...)` block from a list of candidates.
@@ -295,10 +327,11 @@ type ParsedPad = (PadShape, Option<PadShape>, String, String, Vec<String>);
 
 fn parse_pad(list: &[Sexpr]) -> Result<Option<ParsedPad>> {
     // (pad "<num>" <type> <shape> (at x y [angle]) (size w h) (layers ...))
+    // KiCad 5 and older write the number without quotes.
     let pad_name = list
         .get(1)
-        .and_then(|s| s.as_str().or_else(|| s.as_sym()))
-        .unwrap_or("")
+        .and_then(Sexpr::atom_text)
+        .unwrap_or_default()
         .to_string();
     let pad_type = list
         .get(2)
@@ -337,9 +370,15 @@ fn parse_pad(list: &[Sexpr]) -> Result<Option<ParsedPad>> {
         "oval" => PadKind::Oval,
         _ => return Ok(None),
     };
+    // `(drill ... (offset x y))` moves the copper; the hole stays at `(at ...)`.
+    let (ox, oy) = find_list(list, "drill")
+        .and_then(|drill| find_list(drill, "offset"))
+        .map(read_xy)
+        .unwrap_or((0.0, 0.0));
+    let (sin, cos) = angle.to_radians().sin_cos();
     let pad = PadShape {
         kind,
-        at: [x, y],
+        at: [x + ox * cos + oy * sin, y - ox * sin + oy * cos],
         size: [w, h],
         angle_deg: angle,
     };
@@ -360,39 +399,101 @@ fn parse_drill_shape(list: &[Sexpr], at: [f64; 2], angle_deg: f64) -> Option<Pad
             (PadKind::Circle, [diameter, diameter])
         }
     };
-    let (ox, oy) = find_list(drill, "offset")
-        .map(read_xy)
-        .unwrap_or((0.0, 0.0));
     Some(PadShape {
         kind,
-        at: [at[0] + ox, at[1] + oy],
+        at,
         size,
         angle_deg,
     })
 }
 
-fn parse_fp_line(list: &[Sexpr]) -> Result<Option<(Segment, String)>> {
-    let (Some(start), Some(end), Some(layer)) = (
-        find_list(list, "start"),
-        find_list(list, "end"),
-        find_list(list, "layer"),
-    ) else {
-        return Ok(None);
+fn parse_graphic(head: &str, list: &[Sexpr]) -> Graphic {
+    let point = |key: &str| {
+        find_list(list, key).map(|l| {
+            let (x, y) = read_xy(l);
+            [x, y]
+        })
     };
-    let (ax, ay) = read_xy(start);
-    let (bx, by) = read_xy(end);
-    let layer_name = layer
-        .get(1)
-        .and_then(|s| s.as_str().or_else(|| s.as_sym()))
-        .unwrap_or("")
-        .to_string();
-    Ok(Some((
-        Segment {
-            a: [ax, ay],
-            b: [bx, by],
+    let points = match head {
+        "fp_circle" => match (point("center"), point("end")) {
+            (Some([cx, cy]), Some([ex, ey])) => {
+                let r = (ex - cx).hypot(ey - cy);
+                vec![[cx - r, cy - r], [cx + r, cy + r]]
+            }
+            _ => Vec::new(),
         },
-        layer_name,
-    )))
+        "fp_poly" => find_list(list, "pts")
+            .unwrap_or_default()
+            .iter()
+            .filter_map(Sexpr::as_list)
+            .filter(|l| l.first().and_then(Sexpr::as_sym) == Some("xy"))
+            .map(|l| {
+                let (x, y) = read_xy(l);
+                [x, y]
+            })
+            .collect(),
+        _ => match (point("start"), point("mid"), point("end")) {
+            (Some(start), Some(mid), Some(end)) => arc_extremes(start, mid, end),
+            (start, _, end) => start.into_iter().chain(end).collect(),
+        },
+    };
+    Graphic {
+        points,
+        is_circle: head == "fp_circle",
+    }
+}
+
+/// The ends of an arc and its leftmost, rightmost, highest and lowest points.
+fn arc_extremes(start: [f64; 2], mid: [f64; 2], end: [f64; 2]) -> Vec<[f64; 2]> {
+    let mut points = vec![start, mid, end];
+    let [bx, by] = [mid[0] - start[0], mid[1] - start[1]];
+    let [cx, cy] = [end[0] - start[0], end[1] - start[1]];
+    let d = 2.0 * (bx * cy - by * cx);
+    if d.abs() < 1e-9 {
+        return points;
+    }
+    let (b2, c2) = (bx * bx + by * by, cx * cx + cy * cy);
+    let (ux, uy) = ((cy * b2 - by * c2) / d, (bx * c2 - cx * b2) / d);
+    let radius = ux.hypot(uy);
+    let center = [start[0] + ux, start[1] + uy];
+    // A point of the circle is on the arc when it is on the same side of the
+    // chord as `mid`.
+    let side = |p: [f64; 2]| cx * (p[1] - start[1]) - cy * (p[0] - start[0]);
+    points.extend(
+        [[radius, 0.0], [-radius, 0.0], [0.0, radius], [0.0, -radius]]
+            .map(|[x, y]| [center[0] + x, center[1] + y])
+            .into_iter()
+            .filter(|&p| side(p) * side(mid) > 0.0),
+    );
+    points
+}
+
+/// Bounds of a component outline. A circle much smaller than the rest of the
+/// layer is a pin-1 dot, which often sits outside the body, so it is left out.
+fn outline_bounds(graphics: &[Graphic]) -> Option<[f64; 4]> {
+    let bounds = |circles: bool| {
+        graphics
+            .iter()
+            .filter(|g| circles || !g.is_circle)
+            .flat_map(|g| &g.points)
+            .fold(None, |b: Option<[f64; 4]>, &[x, y]| {
+                let [x0, y0, x1, y1] = b.unwrap_or([x, y, x, y]);
+                Some([x0.min(x), y0.min(y), x1.max(x), y1.max(y)])
+            })
+    };
+    let extent = |b: [f64; 4]| (b[2] - b[0]).max(b[3] - b[1]);
+    let Some(lines) = bounds(false) else {
+        return bounds(true);
+    };
+    let has_round_body = graphics
+        .iter()
+        .filter(|g| g.is_circle && !g.points.is_empty())
+        .any(|g| g.points[1][0] - g.points[0][0] >= 0.5 * extent(lines));
+    if has_round_body {
+        bounds(true)
+    } else {
+        Some(lines)
+    }
 }
 
 fn parse_model_block(list: &[Sexpr]) -> Result<ModelSpec> {
@@ -599,7 +700,6 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(fp.holes.len(), 3);
         assert_eq!(fp.physical_drills.len(), 3);
         assert_eq!(fp.connected_holes.len(), 1);
         assert_eq!(fp.mechanical_drills.len(), 2);
@@ -610,6 +710,100 @@ mod tests {
         assert_eq!(fp.mechanical_drills[0].size, [1.4, 1.4]);
         assert_eq!(fp.mechanical_drills[1].size, [1.2, 1.2]);
         assert_eq!(fp.footprint_kind(), FootprintKind::ThtOnly);
+    }
+
+    #[test]
+    fn reads_pad_numbers_without_quotes() {
+        let fp = parse_content(
+            r#"(module test (layer F.Cu)
+  (pad 1 thru_hole circle (at 0 0) (size 2 2) (drill 1) (layers *.Cu))
+  (pad "" np_thru_hole circle (at 5 0) (size 1 1) (drill 1) (layers *.Cu))
+  (pad 2 smd rect (at 2 0) (size 1 1) (layers F.Cu))
+  (pad A3 smd rect (at 4 0) (size 1 1) (layers F.Cu))
+)"#,
+            Path::new("test.kicad_mod"),
+        )
+        .unwrap();
+
+        let numbers: Vec<_> = fp.lands.iter().map(|(number, _)| number).collect();
+        assert_eq!(numbers, ["2", "A3"]);
+        assert_eq!(fp.connected_holes.len(), 1);
+        assert_eq!(fp.mechanical_drills.len(), 1);
+    }
+
+    #[test]
+    fn thermal_vias_and_paste_pads_belong_to_their_land() {
+        let fp = parse_content(
+            r#"(footprint "test"
+  (pad "1" smd rect (at -3 0) (size 1 0.5) (layers "F.Cu"))
+  (pad "9" smd rect (at 0 0) (size 3 3) (layers "F.Cu"))
+  (pad "9" smd rect (at 0.75 0.75) (size 1.2 1.2) (layers "F.Cu" "F.Paste"))
+  (pad "9" thru_hole circle (at 1 1) (size 0.5 0.5) (drill 0.2) (layers "*.Cu"))
+  (pad "2" thru_hole circle (at 1 -1) (size 0.5 0.5) (drill 0.2) (layers "*.Cu"))
+  (pad "9" thru_hole circle (at 4 0) (size 0.5 0.5) (drill 0.2) (layers "*.Cu"))
+  (pad "9" smd rect (at 1.4 0) (size 1 1) (layers "F.Cu"))
+  (pad "9" thru_hole oval (at 2.2 0) (size 2 0.5) (drill 0.4 (offset -0.9 0)) (layers "*.Cu"))
+)"#,
+            Path::new("test.kicad_mod"),
+        )
+        .unwrap();
+
+        let lands: Vec<_> = fp.lands.iter().map(|(_, land)| land.at).collect();
+        // A pad that reaches past the land adds copper, so it stays.
+        assert_eq!(lands, [[-3.0, 0.0], [0.0, 0.0], [1.4, 0.0]]);
+        // Another net's hole and holes outside the land stay pins.
+        let holes: Vec<_> = fp.connected_holes.iter().map(|hole| hole.at).collect();
+        assert_eq!(holes, [[1.0, -1.0], [4.0, 0.0], [2.2, 0.0]]);
+    }
+
+    #[test]
+    fn drill_offset_moves_the_copper_and_not_the_hole() {
+        let fp = parse_content(
+            r#"(footprint "test"
+  (pad "1" thru_hole rect (at 2 3 90) (size 1 2) (drill 0.8 (offset 0.5 0)) (layers "*.Cu"))
+  (pad "2" smd rect (at 6 3 90) (size 1 2) (drill (offset 0.5 0)) (layers "F.Cu"))
+)"#,
+            Path::new("test.kicad_mod"),
+        )
+        .unwrap();
+
+        assert_eq!(fp.connected_holes[0].at, [2.0, 3.0]);
+        // At 90 degrees the pad's own +X points up the board, toward -Y.
+        let [x, y] = fp.lands[0].1.at;
+        assert!((x - 6.0).abs() < 1e-9 && (y - 2.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn outline_covers_every_shape_but_not_the_pin_1_dot() {
+        let outline = |graphics: &str| {
+            parse_content(&make_footprint(graphics), Path::new("test.kicad_mod"))
+                .unwrap()
+                .fab
+        };
+        assert_eq!(
+            outline(
+                r#"(fp_rect (start -2 -1) (end 2 1) (layer "F.Fab"))
+  (fp_poly (pts (xy 2 0) (xy 3 1) (xy 2 1)) (layer "F.Fab"))
+  (fp_arc (start -2 -1) (mid 0 -1.5) (end 2 -1) (layer "F.Fab"))
+  (fp_circle (center -4 -2) (end -3.8 -2) (layer "F.Fab"))"#
+            ),
+            Some([-2.0, -1.5, 3.0, 1.0])
+        );
+        // Three quarters of a circle: its left edge is none of the three points.
+        let arc = outline(
+            r#"(fp_arc (start 5 0) (mid -3.5355339 3.5355339) (end 0 -5) (layer "F.Fab"))"#,
+        )
+        .unwrap();
+        for (found, expected) in arc.iter().zip([-5.0, -5.0, 5.0, 5.0]) {
+            assert!((found - expected).abs() < 1e-6, "{arc:?}");
+        }
+        assert_eq!(
+            outline(
+                r#"(fp_circle (center 0 0) (end 4 0) (layer "F.Fab"))
+  (fp_line (start -1 0) (end 1 0) (layer "F.Fab"))"#
+            ),
+            Some([-4.0, -4.0, 4.0, 4.0])
+        );
     }
 
     #[test]

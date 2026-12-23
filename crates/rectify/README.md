@@ -2,7 +2,7 @@
 
 `rectify` checks and corrects the rotation and offset of STEP models referenced
 by KiCad footprints. It infers the transform from model geometry and the
-footprint's copper pads and drilled holes.
+footprint's copper pads, drilled holes and drawn outlines.
 
 ## Check and fix footprints
 
@@ -36,26 +36,43 @@ and reduces the offset limit to 0.10 mm.
 
 For each footprint, the solver:
 
-1. Reads its pads, holes, and referenced or embedded STEP model.
+1. Reads its lands, drills, Fab, courtyard and silkscreen outlines, and its
+   referenced or embedded STEP model.
 2. Tessellates the STEP model into triangles.
-3. Evaluates the 24 axis-aligned rotations supported by KiCad.
-4. Rasterizes each rotation into a 0.10 mm bottom-height image.
-5. Extracts candidate contact or pin features.
-6. Aligns those features with the footprint and selects the highest-scoring
-   rotation and translation.
+3. Rasterizes each of the 24 axis-aligned rotations supported by KiCad into a
+   0.10 mm image of the model's lowest surface.
+4. Proposes heights for the board plane: the model's lowest point, its flat
+   undersides, and the STEP file's own `Z = 0`.
+5. Proposes XY translations that line the model up with the outlines, the
+   drills, or the lands.
+6. Scores every combination and keeps the best.
 
-The feature extraction depends on the footprint type:
+All footprint types use the same score. It is a weighted sum of how a real part
+would sit on the board:
 
-- **SMD** footprints use low model surfaces as contact features and align them
-  with copper pads.
-- **Through-hole** footprints extract connected pin islands from low model
-  cross-sections and align them with connected drill holes. Mechanical holes
-  affect tie-breaking but do not control the initial alignment.
-- **Mixed** footprints use hole alignment as the primary signal and pad contact
-  as an additional score.
+- Every land has a lead on it, near its center, and no patch of contact joins
+  two lands.
+- Every connected drill has a pin through it and every mechanical drill a peg,
+  near the center. Nothing else goes through the board.
+- The body rests on the board and matches the drawn outline.
+- `Z = 0` of the STEP file is the board plane, and the model's `+Z` or `+Y`
+  axis points away from the board. These are conventions, so they count for less
+  than the geometry together.
 
-The solver rejects or penalizes poses with missing pad or hole coverage,
-contacts outside their expected targets, or an implausible support plane.
+Small plated holes inside an SMD land of the same number are thermal vias, not
+pin holes. Smaller pads inside a land of the same number are part of that land.
+
+The weights in `src/solver/evidence.rs` come from a softmax fit over the
+placements of about 1,200 footprints with a known transform: KiCad library parts
+and parts from real boards. The KiCad parts were also fitted with the STEP origin
+moved, because library models share their footprint's origin and vendor models
+often do not. Measure any change to the score with `bench` on footprints that
+were not used to choose it.
+
+The solver cannot tell apart placements that fit equally well, such as a
+symmetric part turned by 180 degrees. Parts that hang below the board edge and
+bodies that stand off the board without a supporting surface often get the wrong
+height.
 
 ## Developer commands
 

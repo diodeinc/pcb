@@ -55,6 +55,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 - A `[patch]` entry that cannot be applied is an error instead of being ignored: a path without a `pcb.toml`, a `branch` or `rev` patch, or a patch of another workspace package.
 - `pcb ipc interposer` puts USB pairs in the USB net class.
 - `pcb rectify`, `pcb gltf export` and `pcb step export` place the parts of STEP assemblies correctly when the file lists a part's two placements in swapped order, as HOOPS Exchange writes them. `pcb rectify` could report a correctly placed model as misplaced.
+- `pcb rectify` flags far fewer correctly placed models and rarely suggests standing a part on edge. It weighs the drawn outline along with pads and drills, ignores thermal vias, and accepts an offset equal to the tolerance. `audit` and `bench` JSON records no longer carry `pipeline` and `predicted_threshold_mm`.
 - `pcb ipc interposer --route` keeps traces off GND pad escapes, fiducials, alignment keep-outs and the board edge, sets GND vias on the land rim, and repairs GND islands, retrying up to 3 times.
 - `pcb rectify check` and `pcb rectify fix` on several footprints list each one that could not be evaluated with the reason, in text and `--jsonl` output, instead of only counting them.
 
