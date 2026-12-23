@@ -60,14 +60,11 @@ would sit on the board:
   than the geometry together.
 
 Small plated holes inside an SMD land of the same number are thermal vias, not
-pin holes. Smaller pads inside a land of the same number are part of that land.
+pin holes. Overlapping pads of the same number are one land.
 
-The weights in `src/solver/evidence.rs` come from a softmax fit over the
-placements of about 1,200 footprints with a known transform: KiCad library parts
-and parts from real boards. The KiCad parts were also fitted with the STEP origin
-moved, because library models share their footprint's origin and vendor models
-often do not. Measure any change to the score with `bench` on footprints that
-were not used to choose it.
+The weights in `src/solver/evidence.rs` were fitted to about 1,200 footprints
+with a known transform: KiCad library parts and parts from real boards. See
+"Fit the score weights" below.
 
 The solver cannot tell apart placements that fit equally well, such as a
 symmetric part turned by 180 degrees. Parts that hang below the board edge and
@@ -99,6 +96,31 @@ pcb rectify bench path/to/components --jsonl
 Use `--use-stored-initial-transform` only when comparing against the older
 benchmark behavior. The benchmark reports pass rate, reward score, exact
 rotation rate, high-percentile offset error, and per-footprint-type results.
+
+### Fit the score weights
+
+`scripts/fit.py` refits the weights to your own footprints. It needs
+[uv](https://docs.astral.sh/uv/) and directories of footprints whose stored
+transforms are correct:
+
+```bash
+crates/rectify/scripts/fit.py --library path/to/kicad-parts/ --board path/to/board-parts/
+```
+
+The script builds `pcbc`, reads every placement the solver scores, and prints
+the new weights next to the number of footprints that pass with the current and
+the new ones. Copy the weights into `Evidence::score` by hand. If you add or
+remove a feature, add it to or remove it from the lists at the top of the script.
+
+Pass library parts that share their footprint's origin as `--library`. The
+script fits them a second time with the STEP origin moved, because vendor models
+often have another origin. Pass all other parts as `--board`.
+
+Judge a change by the `cross-validated` counts, not by the `fitted` ones. When
+every choice is made, run once more with `--holdout` and footprints you have not
+looked at. The script reports holdout footprints that resemble a fitted one
+separately, because they say little about new parts. Change the weights only if
+the new ones are clearly better there.
 
 Run the crate tests with:
 

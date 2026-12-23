@@ -14,6 +14,7 @@ mod audit;
 mod bench;
 mod footprint;
 mod fs_util;
+mod geometry;
 mod mesh;
 mod patch;
 mod pose;
@@ -203,6 +204,18 @@ enum Command {
         #[arg(long, default_value_t = bench::DEFAULT_INITIAL_TRANSFORM_SEED)]
         initial_transform_seed: u64,
     },
+    /// Print the evidence for every placement the solver scores, as JSON lines
+    /// for `scripts/fit.py`.
+    #[command(hide = true)]
+    Evidence {
+        /// Footprint files and/or directories. Directories are searched
+        /// recursively for `.kicad_mod` files.
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        /// Move the origin of every STEP model by a repeatable random amount.
+        #[arg(long)]
+        move_origin: bool,
+    },
 }
 
 pub fn execute(args: RectifyArgs) -> Result<()> {
@@ -247,6 +260,7 @@ pub fn execute(args: RectifyArgs) -> Result<()> {
             randomize_initial_transform: !use_stored_initial_transform,
             initial_transform_seed,
         }),
+        Command::Evidence { paths, move_origin } => bench::print_evidence(&paths, move_origin),
         Command::Audit {
             paths,
             kind,

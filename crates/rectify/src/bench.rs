@@ -25,17 +25,20 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use pcb_ir::geom::{Affine2, Mirror, Point};
 use rayon::prelude::*;
 use serde::Serialize;
 
-use crate::footprint::{self, FootprintData, FootprintKind, PadKind, PadShape};
+use crate::footprint::{self, FootprintData, FootprintKind};
 use crate::fs_util;
+use crate::geometry::Drill;
 use crate::pose::{
-    EulerPose, KICAD_ROTATION_ORDER, KICAD_ROTATION_SIGNS, RotationMatch, candidate_poses,
-    classify_rotation, matrix_key_for_pose,
+    EulerPose, KICAD_ROTATION_ORDER, KICAD_ROTATION_SIGNS, RotationMatch, apply_mat,
+    candidate_poses, classify_rotation, matrix_key_for_pose,
 };
 use crate::progress::batch_bar;
-use crate::solver;
+use crate::raster::board_frame_matrix;
+use crate::solver::{self, CandidateResult};
 
 /// Offset tolerance for `--mode loose` (default).
 const LOOSE_TOLERANCE_MM: f64 = 0.20;
@@ -640,29 +643,12 @@ fn try_evaluate(
         }
     };
     let predicted = best.pose;
-    let predicted_offset = [best.translation[0], -best.translation[1], best.z_offset];
-    let raw_rotation = classify_rotation(predicted, repo_rotate);
-    let rotation = effective_rotation_match(&fp, predicted, repo_rotate, raw_rotation);
-
-    // L∞ across all three axes, uniform tolerance. In loose mode, Z-rotation
-    // equivalent poses are accepted, so compare the offset in the best
-    // equivalent Z frame rather than penalizing a valid 90/180/270-degree
-    // in-plane representation.
-    let offset_errors = offset_errors(predicted_offset, repo_offset, rotation, mode);
+    let predicted_offset = best.offset();
+    let (rotation, offset_errors, passes) = compare(&fp, &best, repo_rotate, repo_offset, mode);
     let l_inf = offset_errors.l_inf_mm;
     let xy_l_inf = offset_errors.xy_l_inf_mm;
     let z_diff = offset_errors.z_diff_mm;
-    let rotation_ok = if mode.allows_z_rotation() {
-        rotation.is_equivalent()
-    } else {
-        rotation == RotationMatch::Exact
-    };
-    let offset_ok = mode.accepts_offset_error(l_inf);
-    let status = if rotation_ok && offset_ok {
-        "pass"
-    } else {
-        "fail"
-    };
+    let status = if passes { "pass" } else { "fail" };
     let reward = reward_score(rotation, l_inf, mode.tolerance_mm());
 
     EvalRecord {
@@ -695,6 +681,80 @@ fn try_evaluate(
     }
 }
 
+/// Compares a placement with a stored transform. The flag tells whether it passes.
+///
+/// L∞ across all three axes, uniform tolerance. In loose mode, Z-rotation
+/// equivalent poses are accepted, so compare the offset in the best equivalent Z
+/// frame rather than penalizing a valid 90/180/270-degree in-plane representation.
+fn compare(
+    fp: &FootprintData,
+    predicted: &CandidateResult,
+    repo_rotate: EulerPose,
+    repo_offset: [f64; 3],
+    mode: BenchMode,
+) -> (RotationMatch, OffsetErrors, bool) {
+    let raw_rotation = classify_rotation(predicted.pose, repo_rotate);
+    let rotation = effective_rotation_match(fp, predicted.pose, repo_rotate, raw_rotation);
+    let errors = offset_errors(predicted.offset(), repo_offset, rotation, mode);
+    let rotation_ok = if mode.allows_z_rotation() {
+        rotation.is_equivalent()
+    } else {
+        rotation == RotationMatch::Exact
+    };
+    let passes = rotation_ok && mode.accepts_offset_error(errors.l_inf_mm);
+    (rotation, errors, passes)
+}
+
+/// Prints one JSON record per footprint with every placement the solver scores,
+/// as input for `scripts/fit.py`. Each row of `placements` holds whether the
+/// placement passes in loose mode, its score, and the values named by `features`.
+///
+/// `move_origin` gives each STEP file an arbitrary origin.
+pub fn print_evidence(paths: &[PathBuf], move_origin: bool) -> Result<()> {
+    let mut footprints: Vec<PathBuf> = Vec::new();
+    for root in paths {
+        fs_util::collect_footprints(root, &mut footprints)
+            .with_context(|| format!("scanning {}", root.display()))?;
+    }
+    footprints.sort();
+    footprints.dedup();
+    footprints.par_iter().for_each(|path| {
+        let record = evidence_record(path, move_origin)
+            .unwrap_or_else(|err| serde_json::json!({ "error": format!("{err:#}") }));
+        println!("{}", serde_json::json!({ "path": path, "record": record }));
+    });
+    Ok(())
+}
+
+fn evidence_record(path: &Path, move_origin: bool) -> Result<serde_json::Value> {
+    let fp = footprint::parse(path)?;
+    let model = fp.require_model()?;
+    let mut origin = [0.0; 3];
+    let mut offset = model.offset;
+    if move_origin {
+        let seed = DEFAULT_INITIAL_TRANSFORM_SEED;
+        let zero = EulerPose::new(0, 0, 0);
+        origin = randomized_initial_transform_for_key(&fp.name, zero, origin, seed).offset;
+        let [x, y, z] = apply_mat(&board_frame_matrix(model.rotate), origin);
+        offset = [offset[0] + x, offset[1] - y, offset[2] + z];
+    }
+    let mut features = Vec::new();
+    let mut placements = Vec::new();
+    for (candidate, evidence) in solver::placements(&fp, origin)? {
+        let (_, _, passes) = compare(&fp, &candidate, model.rotate, offset, BenchMode::Loose);
+        let serde_json::Value::Object(values) = serde_json::to_value(evidence)? else {
+            bail!("evidence is not a set of named values");
+        };
+        if features.is_empty() {
+            features = values.keys().cloned().collect();
+        }
+        let mut row = vec![f64::from(u8::from(passes)), candidate.score];
+        row.extend(values.values().filter_map(|value| value.as_f64()));
+        placements.push(row);
+    }
+    Ok(serde_json::json!({ "features": features, "placements": placements }))
+}
+
 fn effective_rotation_match(
     fp: &FootprintData,
     predicted: EulerPose,
@@ -707,7 +767,7 @@ fn effective_rotation_match(
     let Some(delta_z) = z_rotation_delta(predicted, repo) else {
         return rotation;
     };
-    if physical_drills_allow_z_rotation(fp, delta_z) {
+    if drills_allow_z_rotation(fp, delta_z) {
         rotation
     } else {
         RotationMatch::Mismatch
@@ -726,76 +786,32 @@ fn z_rotation_delta(predicted: EulerPose, repo: EulerPose) -> Option<i32> {
     None
 }
 
-fn physical_drills_allow_z_rotation(fp: &FootprintData, delta_z: i32) -> bool {
-    if fp.physical_drills.len() <= fp.connected_holes.len() {
-        return true;
-    }
-    drill_pattern_allows_z_rotation(&fp.physical_drills, delta_z)
+fn drills_allow_z_rotation(fp: &FootprintData, delta_z: i32) -> bool {
+    let drills: Vec<&Drill> = fp.drills().collect();
+    fp.mechanical_drills.is_empty() || drill_pattern_allows_z_rotation(&drills, delta_z)
 }
 
-fn drill_pattern_allows_z_rotation(drills: &[PadShape], delta_z: i32) -> bool {
-    const CENTER_TOL_MM: f64 = 0.05;
-    const SIZE_TOL_MM: f64 = 0.05;
+/// True when turning the holes about their common center puts each on another.
+fn drill_pattern_allows_z_rotation(drills: &[&Drill], delta_z: i32) -> bool {
+    const TOL_MM: f64 = 0.05;
 
-    if drills.len() <= 1 {
-        return true;
-    }
-    let count = drills.len() as f64;
-    let cx = drills.iter().map(|p| p.at[0]).sum::<f64>() / count;
-    let cy = drills.iter().map(|p| p.at[1]).sum::<f64>() / count;
-    let angle = (delta_z as f64).to_radians();
-    let (sin_a, cos_a) = angle.sin_cos();
-    let mut used = vec![false; drills.len()];
-
-    for drill in drills {
-        let x = drill.at[0] - cx;
-        let y = drill.at[1] - cy;
-        let rx = cx + cos_a * x - sin_a * y;
-        let ry = cy + sin_a * x + cos_a * y;
-
-        let mut matched = None;
-        for (idx, candidate) in drills.iter().enumerate() {
-            if used[idx] {
-                continue;
-            }
-            if !drill_shapes_match_under_z_rotation(drill, candidate, delta_z, SIZE_TOL_MM) {
-                continue;
-            }
-            let dist = (candidate.at[0] - rx)
-                .abs()
-                .max((candidate.at[1] - ry).abs());
-            if dist <= CENTER_TOL_MM {
-                matched = Some(idx);
-                break;
-            }
-        }
-        let Some(idx) = matched else {
-            return false;
+    let sum = drills
+        .iter()
+        .fold(Point::ZERO, |sum, drill| sum + drill.center());
+    let center = sum / drills.len() as f64;
+    let turn = Affine2::placement(center, delta_z.into(), Mirror::NONE, 1.0);
+    let mut unmatched = drills.to_vec();
+    drills.iter().all(|drill| {
+        let [a, b] = drill.ends.map(|end| turn.transform_point(end - center));
+        let is_match = |other: &&Drill| {
+            let [c, d] = other.ends;
+            let apart = |c, d| a.distance_to(c).max(b.distance_to(d));
+            (drill.diameter - other.diameter).abs() <= TOL_MM
+                && apart(c, d).min(apart(d, c)) <= TOL_MM
         };
-        used[idx] = true;
-    }
-    true
-}
-
-fn drill_shapes_match_under_z_rotation(
-    source: &PadShape,
-    candidate: &PadShape,
-    delta_z: i32,
-    tol_mm: f64,
-) -> bool {
-    if source.kind != candidate.kind {
-        return false;
-    }
-    let mut source_size = source.size;
-    if matches!(
-        source.kind,
-        PadKind::Rect | PadKind::RoundRect | PadKind::Trapezoid | PadKind::Oval
-    ) && delta_z.rem_euclid(180) != 0
-    {
-        source_size = [source.size[1], source.size[0]];
-    }
-    (source_size[0] - candidate.size[0]).abs() <= tol_mm
-        && (source_size[1] - candidate.size[1]).abs() <= tol_mm
+        let found = unmatched.iter().position(is_match);
+        found.map(|index| unmatched.swap_remove(index)).is_some()
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1045,36 +1061,35 @@ mod tests {
         assert!(errors.l_inf_mm > 10.0, "got {errors:?}");
     }
 
-    fn circular_drill(x: f64, y: f64) -> PadShape {
-        PadShape {
-            kind: PadKind::Circle,
-            at: [x, y],
-            size: [1.02, 1.02],
-            angle_deg: 0.0,
-        }
+    fn allows_half_turn(drills: &[[[f64; 2]; 2]]) -> bool {
+        let drills: Vec<Drill> = drills
+            .iter()
+            .map(|ends| Drill {
+                ends: ends.map(|[x, y]| Point::new(x, y)),
+                diameter: 1.02,
+            })
+            .collect();
+        drill_pattern_allows_z_rotation(&drills.iter().collect::<Vec<_>>(), 180)
     }
 
     #[test]
-    fn asymmetric_physical_drills_break_z_rotation_equivalence() {
-        let drills = [
-            circular_drill(0.0, 0.0),
-            circular_drill(0.0, -3.0),
-            circular_drill(-3.0, -3.94),
-            circular_drill(3.0, -3.94),
-        ];
-
-        assert!(!drill_pattern_allows_z_rotation(&drills, 180));
-    }
-
-    #[test]
-    fn symmetric_physical_drills_allow_z_rotation_equivalence() {
-        let drills = [
-            circular_drill(-1.0, -1.0),
-            circular_drill(1.0, -1.0),
-            circular_drill(-1.0, 1.0),
-            circular_drill(1.0, 1.0),
-        ];
-
-        assert!(drill_pattern_allows_z_rotation(&drills, 180));
+    fn only_a_symmetric_drill_pattern_allows_a_z_rotation() {
+        let round = |x: f64, y: f64| [[x, y]; 2];
+        assert!(!allows_half_turn(&[
+            round(0.0, 0.0),
+            round(0.0, -3.0),
+            round(-3.0, -3.94),
+            round(3.0, -3.94),
+        ]));
+        assert!(allows_half_turn(&[
+            round(-1.0, -1.0),
+            round(1.0, -1.0),
+            round(-1.0, 1.0),
+            round(1.0, 1.0),
+        ]));
+        // Two parallel slots, and two that lean toward each other.
+        let slot = [[-3.0, -0.5], [-2.0, 0.5]];
+        assert!(allows_half_turn(&[slot, [[2.0, -0.5], [3.0, 0.5]]]));
+        assert!(!allows_half_turn(&[slot, [[2.0, 0.5], [3.0, -0.5]]]));
     }
 }

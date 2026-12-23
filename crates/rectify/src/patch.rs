@@ -44,7 +44,7 @@ fn patch_one(path: &Path, args: &Args) -> Result<String> {
     let model = fp.require_model()?;
     let model_path = model.path.clone();
     let best = solver::solve_best(&fp)?;
-    let predicted_offset = [best.translation[0], -best.translation[1], best.z_offset];
+    let predicted_offset = best.offset();
     let content =
         std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     let patched = patch_model_transform(&content, &model_path, best.pose, predicted_offset)?;
