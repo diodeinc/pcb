@@ -3,9 +3,9 @@
 //! slot, and their break holes. The array spec turns the removal into profile
 //! cutouts and the holes into non-plated drills.
 //!
-//! Every board margin holds its slot and the frame its tabs land on, so one
-//! board cell is all a tab ever meets: the geometry is built once, in the
-//! board's own coordinates, and repeated with the cell. Each tab comes from
+//! The routing window includes only material available to every copy, so
+//! geometry is built once in board coordinates and repeated with the cell.
+//! Each tab comes from
 //! the single-tab builder in pcb-ir, given the board, the cell's frame and a
 //! local window of both; the holes and break rows are the builder's, and the
 //! removal is the builder's own routed void of the slot around every neck, so
@@ -54,7 +54,7 @@ pub(super) fn generate(
     preset: &Preset,
     resolution: Resolution,
 ) -> Result<Tabs> {
-    let cell = Cell::new(&placement.prepared.substrate, cell, preset, resolution)?;
+    let cell = Cell::new(placement, cell, resolution)?;
     let mut candidates = &placement.sites.candidates;
     // Corners placement has not already joined to the candidates.
     let mut corners = Some(&placement.sites.corners).filter(|c| !c.is_empty());
@@ -64,7 +64,9 @@ pub(super) fn generate(
     let mut kept: Vec<usize> = (0..candidates.len()).collect();
     let mut dropped = Vec::new();
     let mut selection = placement.selection.clone();
-    let (tabs, inside) = loop {
+    let strict = resolution.strict();
+    let slot = placement.slot.difference(cell.board)?;
+    let (tabs, inside, voids) = loop {
         // No straight-edge tab could be built: hold the board at its corners.
         if selection.chosen.is_empty()
             && let Some(corners) = corners.take()
@@ -73,7 +75,12 @@ pub(super) fn generate(
             cache = candidates.iter().map(|_| OnceCell::new()).collect();
             kept = (0..candidates.len()).collect();
             let sites: Vec<_> = candidates.iter().map(|c| c.site).collect();
-            selection = select::select(&sites, &placement.loads, &placement.model);
+            selection = select::select_with_recovery(
+                &sites,
+                &placement.loads,
+                &placement.model,
+                preset.component_relief,
+            );
             continue;
         }
         ensure!(
@@ -90,11 +97,26 @@ pub(super) fn generate(
                 cache[c]
                     .get_or_init(|| cell.tab(candidates[c].site, preset, resolution))
                     .as_ref()
-                    .map_err(|error| (c, error))
+                    .map_err(|error| (c, format!("{error:#}")))
             })
             .collect::<Result<Vec<_>, _>>();
         let (c, error) = match built {
-            Ok(tabs) => break (tabs, candidates[kept[selection.chosen[0]]].site),
+            Ok(tabs) => {
+                let necks = ContourSet::union_all(strict, tabs.iter().map(|tab| tab.neck.clone()))?;
+                let routed = routed_void(&slot, &necks)?;
+                let voids = if preset.component_relief {
+                    routable_components(&routed)
+                } else {
+                    routed.connected_components()
+                };
+                let Some(i) = blocked_clearance(&placement.clearance, &voids, &tabs)? else {
+                    break (tabs, candidates[kept[selection.chosen[0]]].site, voids);
+                };
+                (
+                    kept[selection.chosen[i]],
+                    "tab shoulder enters component clearance".to_owned(),
+                )
+            }
             Err(rejected) => rejected,
         };
         let site = candidates[c].site;
@@ -104,7 +126,12 @@ pub(super) fn generate(
         ));
         kept.retain(|&k| k != c);
         let sites: Vec<_> = kept.iter().map(|&i| candidates[i].site).collect();
-        selection = select::select(&sites, &placement.loads, &placement.model);
+        selection = select::select_with_recovery(
+            &sites,
+            &placement.loads,
+            &placement.model,
+            preset.component_relief,
+        );
     };
     let warning = (!selection.satisfied()).then(|| {
         format!(
@@ -118,10 +145,6 @@ pub(super) fn generate(
             dropped_note(&dropped)
         )
     });
-    // The router clears the slot except where necks bridge it.
-    let strict = resolution.strict();
-    let necks = ContourSet::union_all(strict, tabs.iter().map(|tab| tab.neck.clone()))?;
-    let voids = routed_void(&cell.slot.difference(&cell.board)?, &necks)?.connected_components();
     let perforations =
         ContourSet::union_all(strict, tabs.iter().map(|tab| tab.perforations.clone()))?;
 
@@ -171,6 +194,34 @@ pub(super) fn generate(
         per_board: tabs.len(),
         warning,
     })
+}
+
+/// Check the actual cutouts once per cell, including all cutter fillets.
+/// Only a neck within the cutter diameter can affect `routed_void` here.
+fn blocked_clearance(
+    clearance: &ContourSet,
+    voids: &[ContourSet],
+    tabs: &[&TabGeometry],
+) -> Result<Option<usize>> {
+    if clearance.is_empty() {
+        return Ok(None);
+    }
+    let mut remaining = clearance.clone();
+    for cut in voids {
+        remaining = remaining.difference(cut)?;
+    }
+    // Coincident pocket and model offsets can differ by their polygonization error.
+    let conflict = remaining.disk_erode(remaining.uncertainty_mm)?;
+    if conflict.is_empty() {
+        return Ok(None);
+    }
+    let nearby = conflict.disk_dilate(2.0 * SparkFunShallow::CUTTER_RADIUS_MM)?;
+    for (i, tab) in tabs.iter().enumerate() {
+        if !nearby.intersection(&tab.neck)?.is_empty() {
+            return Ok(Some(i));
+        }
+    }
+    bail!("routed slot leaves frame material inside component clearance")
 }
 
 /// What keeps tabs off the outline: how much of it each obstacle covers.
@@ -229,44 +280,25 @@ const LOCAL_MM: f64 = 10.0;
 
 /// One board in its cell, in the board's own coordinates: everything a tab of
 /// that board is built against.
-struct Cell {
+struct Cell<'a> {
     /// The board's outer boundary, filled: slots follow it, and a board's own
     /// holes stay the board's.
-    board: ContourSet,
-    /// The board grown by the routing gap.
-    slot: ContourSet,
+    board: &'a ContourSet,
     /// Cell material beyond the slot, continuous with the rails around it.
     frame: ContourSet,
     region: ContourSet,
 }
 
-impl Cell {
-    fn new(
-        substrate: &ContourSet,
-        cell: BBox,
-        preset: &Preset,
-        resolution: Resolution,
-    ) -> Result<Self> {
-        let board = ContourSet::from_regularized(
-            substrate
-                .rings
-                .iter()
-                .filter(|ring| ring_signed_area(ring) > 0.0)
-                .cloned()
-                .collect(),
-            substrate.resolution,
-            substrate.uncertainty_mm,
-        );
-        let slot = board.disk_dilate(preset.routing_gap_mm)?;
+impl<'a> Cell<'a> {
+    fn new(placement: &'a Placement, cell: BBox, resolution: Resolution) -> Result<Self> {
         let region = ContourSet::rectangle(cell, resolution.strict());
-        let frame = region.difference(&slot)?;
+        let frame = region.difference(&placement.slot)?;
         ensure!(
-            routable_components(&frame, resolution) == 1,
+            routable_components(&frame).len() == 1,
             "the routed slot cuts frame material loose from the rails around the board"
         );
         Ok(Self {
-            board,
-            slot,
+            board: &placement.board,
             frame,
             region,
         })
@@ -337,17 +369,15 @@ fn rail_witness(stock: &ContourSet) -> Result<Point> {
 
 /// Connected pieces of `region` at the cutter's own significance: an island
 /// smaller than the cutter radius squared is residue of booleans along
-/// coincident edges, not something a router leaves.
-fn routable_components(region: &ContourSet, resolution: Resolution) -> usize {
-    let routable = resolution.with_tolerance(SparkFunShallow::CUTTER_RADIUS_MM);
+/// coincident edges, not something a router can cut or leave behind.
+fn routable_components(region: &ContourSet) -> Vec<ContourSet> {
     region
         .connected_components()
         .into_iter()
         .filter(|piece| {
-            !ContourSet::from_regularized(piece.rings.clone(), routable, piece.uncertainty_mm)
-                .is_empty()
+            ring_signed_area(&piece.rings[0]) > SparkFunShallow::CUTTER_RADIUS_MM.powi(2)
         })
-        .count()
+        .collect()
 }
 
 /// Every board must connect to the frame through its tabs, and cutting every

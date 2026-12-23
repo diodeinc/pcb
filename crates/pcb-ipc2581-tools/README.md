@@ -85,6 +85,10 @@ report as JSON.
 
 `board-array create` uses routed slots and perforated tabs by default;
 `--v-score` selects V-scores. `--mouse-bite-placement` only analyzes placement and writes JSON.
+Add `--component-relief` to creation or placement analysis to clear overhanging
+embedded STEP models from the frame. This does not change packing. If the
+available stock is insufficient, creation fails rather than moving boards.
+Without the flag, routing follows the board outline and skips STEP analysis.
 The tab perforations are declared mouse bites, which [DFM](docs/dfm.md#rule-semantics)
 holds to their own diameter limit and does not measure to the board edge. The
 drill file tags their tool `MechanicalDrill,Breakout`.

@@ -49,12 +49,29 @@ pub fn find(
     preset: &Preset,
     resolution: Resolution,
 ) -> Result<Sites> {
+    let slot = substrate.disk_dilate(preset.routing_gap_mm)?;
+    find_with_slot(substrate, &slot, &slot, intervals, preset, resolution)
+}
+
+pub(super) fn find_with_slot(
+    substrate: &ContourSet,
+    nominal: &ContourSet,
+    slot: &ContourSet,
+    intervals: &[OutlineInterval],
+    preset: &Preset,
+    resolution: Resolution,
+) -> Result<Sites> {
     let boundary = BoundaryQuery::new(substrate, TOLERANCE)?;
     let reach = preset.routing_gap_mm + preset.frame_landing_mm;
-    let frame = ContourSet::rectangle(substrate.bbox().expand(reach + 1.0), resolution)
-        .difference(&substrate.disk_dilate(preset.routing_gap_mm)?)?;
+    let bounds = if preset.component_relief {
+        slot.bbox().expand(reach)
+    } else {
+        substrate.bbox().expand(reach + 1.0)
+    };
+    let frame = ContourSet::rectangle(bounds, resolution).difference(slot)?;
     let checker = Checker {
         substrate,
+        nominal,
         frame: &frame,
         preset,
         resolution,
@@ -166,6 +183,7 @@ fn corners(
 
 struct Checker<'a> {
     substrate: &'a ContourSet,
+    nominal: &'a ContourSet,
     frame: &'a ContourSet,
     preset: &'a Preset,
     /// Strips share edges with the board and the slot, so what a boolean
@@ -186,26 +204,32 @@ impl Checker<'_> {
         if let Some(reason) = too_tight(turns, perimeter, site.station_mm, p) {
             return Ok(Some(reason));
         }
-        let across = self.strip(site, 0.0, p.routing_gap_mm)?;
+        let across = self.strip(site, p.tab_width_mm, 0.0, p.routing_gap_mm)?;
         if across.intersection(self.substrate)?.area() > 0.0 {
             return Ok(Some("tab crosses back into the board".into()));
         }
-        let landing = self.strip(
-            site,
-            p.routing_gap_mm,
-            p.routing_gap_mm + p.frame_landing_mm,
-        )?;
-        if !landing.difference(self.frame)?.is_empty() {
+        // Keep both shoulders clear of nearby board edges. A relief
+        // pocket may take a shoulder, but must leave the entire neck.
+        let end = p.routing_gap_mm + p.frame_landing_mm;
+        let shoulders = self.strip(site, p.tab_width_mm, p.routing_gap_mm, end)?;
+        let supported = if p.component_relief {
+            let landing = self.strip(site, p.physics.neck_width_mm, p.routing_gap_mm, end)?;
+            shoulders.intersection(self.nominal)?.is_empty()
+                && landing.difference(self.frame)?.is_empty()
+        } else {
+            shoulders.difference(self.frame)?.is_empty()
+        };
+        if !supported {
             return Ok(Some("no frame material beyond the slot".into()));
         }
         Ok(None)
     }
 
-    /// Rectangle of the tab width across the tangent, spanning `lo..hi`
+    /// Rectangle across the tangent, spanning `lo..hi`
     /// outward along the normal.
-    fn strip(&self, site: &BoundarySite, lo: f64, hi: f64) -> Result<ContourSet> {
+    fn strip(&self, site: &BoundarySite, width: f64, lo: f64, hi: f64) -> Result<ContourSet> {
         let (p, t, n) = (site.point, site.tangent, site.outward_normal);
-        let half = t * (self.preset.tab_width_mm / 2.0);
+        let half = t * (width / 2.0);
         let corners = [
             p - half + n * lo,
             p + half + n * lo,

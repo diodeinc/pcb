@@ -518,6 +518,9 @@ enum BoardArrayCommands {
         /// Use mouse-bite tabs (default).
         #[arg(long, conflicts_with_all = ["mouse_bite_placement", "v_score"])]
         mouse_bite: bool,
+        /// Route mouse-bite frame pockets for overhanging embedded STEP models without changing packing.
+        #[arg(long, conflicts_with = "v_score")]
+        component_relief: bool,
         /// Use V-scores instead of tabs.
         #[arg(long, conflicts_with = "mouse_bite_placement")]
         v_score: bool,
@@ -1041,6 +1044,7 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
             BoardArrayCommands::Create {
                 input,
                 mouse_bite: _,
+                component_relief,
                 v_score,
                 mouse_bite_placement,
                 auto,
@@ -1057,14 +1061,17 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
                 no_board_serial,
                 output,
             } => {
-                if mouse_bite_placement {
-                    return commands::board_array::placement::execute(&input, &output, resolution);
-                }
+                use commands::board_array::{Separation, placement};
                 let separation = if v_score {
-                    commands::board_array::Separation::VScore
+                    Separation::VScore
+                } else if component_relief {
+                    Separation::MouseBiteWithRelief
                 } else {
-                    commands::board_array::Separation::MouseBite
+                    Separation::MouseBite
                 };
+                if mouse_bite_placement {
+                    return placement::execute(&input, &output, component_relief, resolution);
+                }
                 let board_serial = if no_board_serial {
                     commands::board_array::BoardSerial::Skip
                 } else {
@@ -1565,6 +1572,9 @@ mod tests {
         ];
         for args in [
             vec!["--mouse-bite", "--auto"],
+            vec!["--component-relief", "--auto"],
+            vec!["--component-relief", "--mouse-bite-placement"],
+            vec!["--component-relief", "--mouse-bite", "--columns", "2"],
             vec!["--mouse-bite", "--columns", "2"],
             vec!["--auto", "--no-board-serial"],
             vec!["--v-score", "--no-board-serial"],
@@ -1573,6 +1583,7 @@ mod tests {
         }
         for args in [
             vec!["--mouse-bite-placement", "--auto"],
+            vec!["--component-relief", "--v-score"],
             vec!["--mouse-bite-placement", "--mouse-bite"],
             vec!["--mouse-bite-placement", "--no-copper-balance"],
             vec!["--mouse-bite-placement", "--no-board-serial"],

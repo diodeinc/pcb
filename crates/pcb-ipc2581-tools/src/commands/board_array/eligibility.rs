@@ -56,10 +56,11 @@ pub(super) struct Evidence {
 }
 
 pub(super) struct Prepared {
-    /// Overall stackup thickness, when the source states one.
+    /// Nominal thickness for stiffness, or the copper span when omitted.
     pub thickness_mm: Option<f64>,
     pub substrate: ContourSet,
     pub evidence: Vec<Evidence>,
+    pub bodies: ContourSet,
     pub intervals: Vec<pcb_ir::geom::attachment::outline::OutlineInterval>,
     /// What the analysis report states beside the geometry.
     footprint: OutlineFootprint,
@@ -88,25 +89,27 @@ enum Courtyard {
 /// selected here. Unresolved courtyard references are unsupported.
 pub fn analyze(xml: &str, footprint: OutlineFootprint, resolution: Resolution) -> Result<Value> {
     let ipc = Ipc2581::parse(xml).context("Failed to parse IPC-2581 input")?;
-    let mut report = prepare(&ipc, footprint, resolution)?.report();
+    let imported = import_board(&ipc, resolution)?;
+    let mut report = prepare(&ipc, &imported, footprint, false, resolution)?.report();
     report["source_xml_sha256"] = json!(hex::encode(Sha256::digest(xml.as_bytes())));
     Ok(report)
 }
 
+pub(super) fn import_board(ipc: &Ipc2581, resolution: Resolution) -> Result<Design> {
+    validate_courtyard_references(ipc)?;
+    import_design(ipc, resolution.strict())
+}
+
 pub(super) fn prepare(
     ipc: &Ipc2581,
+    imported: &Design,
     footprint: OutlineFootprint,
+    component_relief: bool,
     resolution: Resolution,
 ) -> Result<Prepared> {
-    validate_courtyard_references(ipc)?;
-    let thickness_mm = crate::accessors::IpcAccessor::new(ipc)
-        .stackup_details()
-        .and_then(|stackup| stackup.overall_thickness_mm)
-        .filter(|t| t.is_finite() && *t > 0.0);
     // Keep small substrate cutouts and courtyard regions; accuracy remains the
     // caller's existing geometry budget (--accuracy-um in the CLI).
     let resolution = resolution.strict();
-    let imported = import_design(ipc, resolution)?;
     let doc = &imported.geometry;
     if !root_step(doc).is_some_and(|(_, step)| step.kind == LayoutStepKind::Board)
         && layout_steps_by_kind(doc, LayoutStepKind::Board).count() != 1
@@ -121,10 +124,22 @@ pub(super) fn prepare(
              outline and export again"
         );
     }
-    let substrate = board_substrate(&imported, resolution)?;
-    let (mut evidence, ignored_footprints) = courtyard_evidence(&imported, resolution)?;
+    let substrate = board_substrate(imported, resolution)?;
+    let (mut evidence, ignored_footprints) = courtyard_evidence(imported, resolution)?;
+    let (thickness_mm, models) = if component_relief {
+        relief_evidence(ipc, imported, &substrate)?
+    } else {
+        let nominal = imported
+            .stackups
+            .first()
+            .and_then(|s| s.overall_thickness)
+            .filter(|t| t.is_finite() && *t > 0.0);
+        (nominal, Vec::new())
+    };
+    let bodies = ContourSet::union_all(resolution, models.iter().map(|m| m.region.clone()))?;
+    evidence.extend(models);
     evidence.extend(edge_plating_evidence(
-        &imported,
+        imported,
         &substrate,
         footprint.inward_mm,
         resolution,
@@ -146,6 +161,7 @@ pub(super) fn prepare(
         thickness_mm,
         substrate,
         evidence,
+        bodies,
         intervals,
         footprint,
         resolution,
@@ -156,6 +172,51 @@ pub(super) fn prepare(
             .map(|d| (format!("{:?}", d.severity), d.message.clone()))
             .collect(),
     })
+}
+
+fn relief_evidence(
+    ipc: &Ipc2581,
+    imported: &Design,
+    substrate: &ContourSet,
+) -> Result<(Option<f64>, Vec<Evidence>)> {
+    let accessor = crate::accessors::IpcAccessor::new(ipc);
+    // The solver models one plate. Use the weakest region: bending
+    // rigidity scales with thickness cubed, regardless of declaration order.
+    let mut thickness_mm: Option<f64> = None;
+    let mut span_mm = None;
+    for (index, region) in imported.stackups.iter().enumerate() {
+        let nominal = region
+            .overall_thickness
+            .filter(|t| t.is_finite() && *t > 0.0);
+        // Only a single region gives an unambiguous pair of mounting planes.
+        let section = accessor
+            .stackup_details_at(index)
+            .and_then(|s| crate::step::board_section(imported, &s));
+        if imported.stackups.len() == 1 {
+            span_mm = section
+                .as_ref()
+                .map(|s| s.surface.1 - s.surface.0)
+                .filter(|mm| mm.is_finite() && *mm > 0.0);
+        }
+        if let Some(t) = nominal.or_else(|| section.as_ref()?.measured_span_mm) {
+            thickness_mm = Some(thickness_mm.map_or(t, |min| min.min(t)));
+        } else if imported.stackups.len() > 1
+            || region.overall_thickness.is_some()
+            || region.layers.iter().any(|layer| layer.thickness.is_some())
+        {
+            bail!(
+                "unsupported input: tab stiffness requires an overall thickness or complete layer thicknesses for stackup {}",
+                imported.resolve(region.name)
+            );
+        }
+    }
+    let models = super::relief::model_evidence(
+        ipc,
+        imported,
+        substrate,
+        span_mm.unwrap_or(super::placement::PRESET.default_thickness_mm),
+    )?;
+    Ok((thickness_mm, models))
 }
 
 const TOLERANCE: QueryTolerance = QueryTolerance {
@@ -180,7 +241,7 @@ impl Prepared {
             "units": "mm",
             "ignored_footprints": self.ignored_footprints,
             "policy": {
-                "missing_courtyard": "ignore-footprint",
+                "missing_courtyard": "use-embedded-model-if-available",
                 "unclosed_courtyard": "bound-strokes",
                 "width_mm": footprint.width_mm, "inward_mm": footprint.inward_mm,
                 "outward_mm": footprint.outward_mm,
@@ -189,9 +250,9 @@ impl Prepared {
                 "boundary_mm": TOLERANCE.boundary_mm, "numerical_mm": TOLERANCE.numerical_mm,
             },
             "limitations": [
-                "Eligible means clear only of courtyards and of plating the outline cuts through, on the prepared polygon model; interval endpoints carry no guarantee.",
+                "Eligibility checks courtyards, projected edge models and plating the outline cuts through. Interval endpoints carry no guarantee.",
                 "Closed courtyard contours are filled conservatively, regardless of outline ink styling. Both board sides are included without additional mirroring.",
-                "Footprints without courtyard evidence contribute no obstruction and are listed in ignored_footprints. Clearance is conditional on supplied courtyards being complete; ignored physical components may overhang. A courtyard that does not close blocks the box around its strokes instead.",
+                "ignored_footprints lists missing courtyard evidence. An embedded model can still block a tab. An open courtyard blocks the box around its strokes. Only usable embedded STEP models generate component relief cuts.",
                 "General keep-out export coverage is not established. Copper inside the outline, stackup and 3D collisions are not checked.",
                 "No tabs, perforations, frame connections, router access, mechanics or panel export are generated."
             ],
@@ -1135,7 +1196,10 @@ mod tests {
             report["ignored_footprints"],
             json!(["NO_COURTYARD:component-1"])
         );
-        assert_eq!(report["policy"]["missing_courtyard"], "ignore-footprint");
+        assert_eq!(
+            report["policy"]["missing_courtyard"],
+            "use-embedded-model-if-available"
+        );
         assert!(
             report["intervals"]
                 .as_array()

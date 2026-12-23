@@ -6,7 +6,7 @@ use ipc2581::Ipc2581;
 use pcb_ir::geom::Resolution;
 use serde::Serialize;
 
-use super::{BoardMarginMm, auto_board_margin, eligibility, import_design, primary_board_layout};
+use super::{BoardMarginMm, auto_board_margin, eligibility, primary_board_layout};
 use crate::commands::board_array_auto::{Order, SheetOrder, auto_board_array_plans};
 
 #[derive(Debug, Clone, Serialize)]
@@ -48,10 +48,9 @@ pub struct SheetRow {
 
 pub fn plan(xml: &str, order: Option<Order>, resolution: Resolution) -> Result<PlanReport> {
     let ipc = Ipc2581::parse(xml).context("Failed to parse IPC-2581 input")?;
-    let board = primary_board_layout(&ipc)?;
-    let imported = import_design(&ipc, resolution)?;
-    let margin = auto_board_margin(&ipc, &imported, board.bbox)?;
-    let outline_area = eligibility::board_substrate(&imported, resolution)?.area();
+    let board = primary_board_layout(&ipc, resolution)?;
+    let margin = auto_board_margin(&ipc, &board.design, board.bbox)?;
+    let outline_area = eligibility::board_substrate(&board.design, resolution)?.area();
     let (width, height) = (board.bbox.width(), board.bbox.height());
 
     let plans = auto_board_array_plans(width, height, margin);

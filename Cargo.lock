@@ -3712,6 +3712,7 @@ dependencies = [
  "subsetter",
  "tempfile",
  "toml",
+ "triangulate",
  "ttf-parser",
  "uppsala",
  "uuid",

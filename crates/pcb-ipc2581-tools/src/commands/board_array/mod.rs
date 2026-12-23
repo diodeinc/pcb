@@ -7,12 +7,14 @@ pub mod eligibility;
 pub mod mouse_bite;
 pub mod placement;
 pub mod plan;
+mod relief;
 
 use super::PanelCreation;
 use super::board_array_auto::{
     AutoSheetSize, TargetSizeMm, auto_board_array_plan, auto_board_array_plan_for_sheet,
 };
 use crate::generated::GeneratedLayerFeature;
+#[cfg(test)]
 use crate::geometry;
 use crate::ipc2581::Ipc2581;
 #[cfg(feature = "cli")]
@@ -103,12 +105,33 @@ pub struct BoardArrayCreateOptions {
     pub edge_rail_mm: BoardMarginMm,
 }
 
+impl BoardArrayCreateOptions {
+    /// A common routing window for every copy. A repeated axis is bounded
+    /// by the next cell; an exposed side can use the rail up to the outer
+    /// tooling band. Neither the pitch nor the board datum moves.
+    fn routing_margin(&self) -> BoardMarginMm {
+        let mut margin = self.board_margin_mm;
+        let rail = self.edge_rail_mm;
+        if self.columns == 1 {
+            margin.left += rail.left - MIN_EDGE_RAIL_WIDTH_MM;
+            margin.right += rail.right - MIN_EDGE_RAIL_WIDTH_MM;
+        }
+        if self.rows == 1 {
+            margin.top += rail.top - MIN_EDGE_RAIL_WIDTH_MM;
+            margin.bottom += rail.bottom - MIN_EDGE_RAIL_WIDTH_MM;
+        }
+        margin
+    }
+}
+
 /// How boards separate from the array: scored lines, or routed slots bridged
 /// by perforated tabs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Separation {
     VScore,
     MouseBite,
+    /// Clear overhanging STEP bodies from the mouse-bite frame.
+    MouseBiteWithRelief,
 }
 
 /// Whether each board gets an area for its own serial, marked after
@@ -347,7 +370,7 @@ pub fn create_board_array(
     let ipc = Ipc2581::parse(xml).context("Failed to parse IPC-2581 input")?;
     let spec = build_board_array_spec(
         &ipc,
-        primary_board_layout(&ipc)?,
+        primary_board_layout(&ipc, resolution)?,
         options,
         Panelization::Manual,
         separation,
@@ -371,8 +394,8 @@ pub fn create_auto_board_array(
     resolution: Resolution,
 ) -> Result<PanelCreation> {
     let ipc = Ipc2581::parse(xml).context("Failed to parse IPC-2581 input")?;
-    let board = primary_board_layout(&ipc)?;
-    let (options, panelization) = auto_board_array_options(&ipc, board, sheet, resolution)?;
+    let board = primary_board_layout(&ipc, resolution)?;
+    let (options, panelization) = auto_board_array_options(&ipc, &board.design, board.bbox, sheet)?;
     let mut spec = build_board_array_spec(
         &ipc,
         board,
@@ -384,7 +407,7 @@ pub fn create_auto_board_array(
     )?;
     if let Some(labels) = rail_art {
         ensure!(
-            separation == Separation::MouseBite,
+            separation != Separation::VScore,
             "rail artwork is drawn on mouse-bite arrays only"
         );
         rail_art::add_rail_art(&mut spec, &ipc, xml, labels, resolution)
@@ -395,14 +418,13 @@ pub fn create_auto_board_array(
 
 fn auto_board_array_options(
     ipc: &Ipc2581,
-    board: PrimaryBoardLayout,
+    design: &Design,
+    bbox: BBox,
     sheet: Option<AutoSheetSize>,
-    resolution: Resolution,
 ) -> Result<(BoardArrayCreateOptions, Panelization)> {
-    let imported = import_design(ipc, resolution)?;
-    let board_margin = auto_board_margin(ipc, &imported, board.bbox)?;
-    let board_width = board.bbox.width();
-    let board_height = board.bbox.height();
+    let board_margin = auto_board_margin(ipc, design, bbox)?;
+    let board_width = bbox.width();
+    let board_height = bbox.height();
 
     let plan = match sheet {
         Some(sheet) => Some(auto_board_array_plan_for_sheet(
@@ -429,44 +451,31 @@ fn auto_board_array_options(
             },
         ),
         None => (
-            minimum_auto_options(1, 1, board_margin),
+            BoardArrayCreateOptions {
+                columns: 1,
+                rows: 1,
+                board_margin_mm: board_margin,
+                edge_rail_mm: BoardMarginMm::all(MIN_EDGE_RAIL_WIDTH_MM),
+            },
             Panelization::AutoMinimumPanel,
         ),
     })
 }
 
-/// The tightest array automatic panelization produces around boards with
-/// `board_margin_mm`: the narrowest edge rails.
-fn minimum_auto_options(
-    columns: u32,
-    rows: u32,
-    board_margin_mm: BoardMarginMm,
-) -> BoardArrayCreateOptions {
-    BoardArrayCreateOptions {
-        columns,
-        rows,
-        board_margin_mm,
-        edge_rail_mm: BoardMarginMm::all(MIN_EDGE_RAIL_WIDTH_MM),
-    }
-}
-
-/// The narrowest rail a tab of this array lands on once a slot of
-/// `routing_gap_mm` is routed around every board: the strip between two
-/// boards, or between an outer board and the array edge.
-fn narrowest_rail_mm(options: &BoardArrayCreateOptions, routing_gap_mm: f64) -> f64 {
+/// Bound the rail width by the deepest pocket on each side, including
+/// both cuts into the shared rail between adjacent boards.
+fn narrowest_rail_mm(options: &BoardArrayCreateOptions, gap: BoardMarginMm) -> f64 {
     let (margin, rail) = (options.board_margin_mm, options.edge_rail_mm);
     let outer = [
-        rail.top + margin.top,
-        rail.right + margin.right,
-        rail.bottom + margin.bottom,
-        rail.left + margin.left,
-    ]
-    .map(|width| width - routing_gap_mm);
+        rail.top + margin.top - gap.top,
+        rail.right + margin.right - gap.right,
+        rail.bottom + margin.bottom - gap.bottom,
+        rail.left + margin.left - gap.left,
+    ];
     let between = [
-        (options.columns > 1).then(|| margin.horizontal_sum()),
-        (options.rows > 1).then(|| margin.vertical_sum()),
-    ]
-    .map(|gap| gap.map(|gap| gap - 2.0 * routing_gap_mm));
+        (options.columns > 1).then(|| margin.horizontal_sum() - gap.horizontal_sum()),
+        (options.rows > 1).then(|| margin.vertical_sum() - gap.vertical_sum()),
+    ];
     outer
         .into_iter()
         .chain(between.into_iter().flatten())
@@ -595,15 +604,16 @@ fn write_board_array_creation(
     })
 }
 
-#[derive(Debug, Clone, Copy)]
 struct PrimaryBoardLayout {
+    design: Design,
     source_step_ref: ipc2581::Symbol,
     bbox: pcb_ir::geom::BBox,
 }
 
-fn primary_board_layout(ipc: &Ipc2581) -> Result<PrimaryBoardLayout> {
-    let layout = geometry::extract_layout(ipc)?;
-    let (_, root) = root_step(&layout).context("IPC-2581 board step has no layout root")?;
+fn primary_board_layout(ipc: &Ipc2581, resolution: Resolution) -> Result<PrimaryBoardLayout> {
+    let design = import_design(ipc, resolution)?;
+    let (_, root) =
+        root_step(&design.geometry).context("IPC-2581 board step has no layout root")?;
     match root.kind {
         LayoutStepKind::Board => {}
         LayoutStepKind::Panel => bail!(
@@ -629,6 +639,7 @@ fn primary_board_layout(ipc: &Ipc2581) -> Result<PrimaryBoardLayout> {
     Ok(PrimaryBoardLayout {
         source_step_ref: root.source_step_ref,
         bbox: root.bbox,
+        design,
     })
 }
 
@@ -710,7 +721,7 @@ fn build_board_array_spec(
         reserve_unique_name(&mut used_layer_names, TOOLING_HOLE_LAYER_BASE_NAME);
     let separation = match separation {
         Separation::VScore => {
-            let edges = crate::accessors::castellations(&import_design(ipc, resolution)?)?;
+            let edges = crate::accessors::castellations(&root.design)?;
             ensure!(
                 !edges.castellated,
                 "the board has castellated edges, which V-scoring would cut through; use mouse-bite separation (--mouse-bite)"
@@ -730,14 +741,9 @@ fn build_board_array_spec(
             );
             SeparationPlan::VScore { spec_name }
         }
-        Separation::MouseBite => {
-            let preset = &placement::PRESET;
-            let placement = placement::place(
-                ipc,
-                preset,
-                narrowest_rail_mm(options, preset.routing_gap_mm),
-                resolution,
-            )?;
+        Separation::MouseBite | Separation::MouseBiteWithRelief => {
+            let preset = &placement::Preset::new(separation == Separation::MouseBiteWithRelief);
+            let placement = placement::place(ipc, preset, Some(options), resolution)?;
             let stock = array_stock(array_width, array_height, resolution)?;
             let offsets = (0..rows)
                 .flat_map(|row| {
@@ -749,9 +755,29 @@ fn build_board_array_spec(
                     })
                 })
                 .collect::<Vec<_>>();
+            if !placement.clearance.is_empty()
+                && let Some(points) = tooling::board_cell_fiducials(&grid, board_margin)
+            {
+                let slot = placement.slot.prepare_query();
+                for (x, y) in points {
+                    let center = Point::new(x - board_offset_x, y - board_offset_y);
+                    ensure!(
+                        slot.signed_distance(center)
+                            .is_some_and(|d| d.mm >= FIDUCIAL_MASK_OPENING_DIAMETER_MM / 2.0),
+                        "increase board margin: component relief reaches a board-cell fiducial at ({:.3}, {:.3})",
+                        center.x,
+                        center.y
+                    );
+                }
+            }
+            let routing = if preset.component_relief {
+                options.routing_margin()
+            } else {
+                board_margin
+            };
             let cell = BBox::new(
-                root.bbox.min - Point::new(board_margin.left, board_margin.bottom),
-                root.bbox.max + Point::new(board_margin.right, board_margin.top),
+                root.bbox.min - Point::new(routing.left, routing.bottom),
+                root.bbox.max + Point::new(routing.right, routing.top),
             );
             let tabs =
                 mouse_bite::generate(&placement, cell, &stock, &offsets, preset, resolution)?;
@@ -800,6 +826,7 @@ fn build_board_array_spec(
             &mut generated_geometry,
             &mut used_layer_names,
             ipc,
+            &root.design,
             Point::new(board_offset_x, board_offset_y),
             resolution,
         )
@@ -909,10 +936,9 @@ fn validate_options(
                 );
             }
         }
-        // The slot and the frame a tab lands on are cut from the board's own
-        // margin, so a routed board never reaches a neighbour's material or
-        // the tooling in the edge rails.
-        Separation::MouseBite => {
+        // The nominal slot and landing must fit the margin. Placement checks
+        // deeper component pockets against the shared routing window.
+        Separation::MouseBite | Separation::MouseBiteWithRelief => {
             let (slot, landing) = (
                 placement::PRESET.routing_gap_mm,
                 placement::PRESET.frame_landing_mm,

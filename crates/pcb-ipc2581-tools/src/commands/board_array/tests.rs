@@ -108,7 +108,7 @@ fn manual_spec(
 ) -> BoardArraySpec {
     build_board_array_spec(
         ipc,
-        primary_board_layout(ipc).unwrap(),
+        primary_board_layout(ipc, Resolution::default()).unwrap(),
         options,
         Panelization::Manual,
         separation,
@@ -732,9 +732,8 @@ fn auto_create_derives_board_margin_from_courtyard_overhang() {
         ),
     ] {
         let ipc = Ipc2581::parse(&courtyard).unwrap();
-        let board = primary_board_layout(&ipc).unwrap();
-        let imported = import_design(&ipc, Resolution::default()).unwrap();
-        let margin = auto_board_margin(&ipc, &imported, board.bbox).unwrap();
+        let board = primary_board_layout(&ipc, Resolution::default()).unwrap();
+        let margin = auto_board_margin(&ipc, &board.design, board.bbox).unwrap();
         assert_eq!(margin, expected);
 
         let xml = create_auto_board_array_xml(&courtyard, None).unwrap();
@@ -2111,6 +2110,590 @@ fn board_fixture_with_top_line_mm() -> String {
     )
 }
 
+fn step_block() -> (String, String) {
+    use base64::Engine as _;
+    use sha2::{Digest, Sha256};
+
+    // 2 x 2 mm block, local x=0..2, y=-2..0.
+    let step = include_bytes!("../../../../pcb-gltf/tests/fixtures/authored-materials.step");
+    let sha = hex::encode(Sha256::digest(step));
+    let data =
+        base64::engine::general_purpose::STANDARD.encode(zstd::encode_all(&step[..], 3).unwrap());
+    (sha, data)
+}
+
+fn board_with_bodies(rects: &[(f64, f64, f64, f64)]) -> String {
+    let (sha, data) = step_block();
+    let mut components = String::new();
+    for (i, &(x, y, right, top)) in rects.iter().enumerate() {
+        let (sx, sy) = ((right - x) / 2.0, (top - y) / 2.0);
+        components.push_str(&format!(
+            r#"<Component refDes="J{i}" part="jack" layerRef="TOP" mountType="SMT">
+          <NonstandardAttribute name="diode.model.0.sha256" type="STRING" value="{sha}"/>
+          <NonstandardAttribute name="diode.model.0.scale" type="STRING" value="{sx},{sy},1"/>
+          <Location x="{x}" y="{top}"/></Component>"#
+        ));
+    }
+    board_fixture(
+        SURFACE_LAYERS,
+        "",
+        &rectangle(0.0, 0.0, 13.0, 10.0),
+        &components,
+    )
+    .replace(
+        "<Datum",
+        &format!(
+            r#"<NonstandardAttribute name="diode.model.{sha}" type="STRING" value="{data}"/><Datum"#
+        ),
+    )
+}
+
+const RELIEF: placement::Preset = placement::Preset::new(true);
+
+#[test]
+fn relief_follows_the_mounting_face_independently_of_ipc_mirroring() {
+    let xml = board_with_bodies(&[(5.0, 7.8, 7.0, 9.8)]);
+    let cuts = |layer, mirror, rotation, location: &str, probe| {
+        let xml = xml
+            .replace("layerRef=\"TOP\"", &format!("layerRef=\"{layer}\""))
+            .replace(
+                r#"<Location x="5" y="9.8"/>"#,
+                &format!(
+                    r#"<Xform mirror="{mirror}" rotation="{rotation}"/><Location {location}/>"#
+                ),
+            );
+        let ipc = Ipc2581::parse(&xml).unwrap();
+        placement::place(&ipc, &RELIEF, None, Resolution::default())
+            .unwrap()
+            .slot
+            .contains_point(probe)
+    };
+    let at = r#"x="5" y="9.8""#;
+    let probe = Point::new(6.0, 11.7);
+    assert!(!cuts("TOP", false, 0, at, probe));
+    assert!(cuts("BOTTOM", false, 0, at, probe));
+    // IPC mirror reflects X after rotation, so 180° + mirror flips Y.
+    assert!(cuts("BOTTOM", true, 180, at, probe));
+    assert!(cuts("TOP", true, 0, r#"x="7" y="9.8""#, probe));
+    assert!(cuts(
+        "BOTTOM",
+        false,
+        90,
+        r#"x="0.2" y="4""#,
+        Point::new(-1.7, 5.0)
+    ));
+}
+
+#[test]
+fn model_relief_uses_the_placed_body_without_repacking() {
+    let (sha, data) = step_block();
+    let xml = board_fixture_with_courtyard_mm(-3.0, 1.0, 2.0, 9.0)
+        .replace("<Datum", &format!(r#"<NonstandardAttribute name="diode.model.{sha}" type="STRING" value="{data}"/><Datum"#))
+        .replace("<LayerFeature", &format!(r#"<Component refDes="J1" part="jack" layerRef="BOTTOM" mountType="SMT">
+          <NonstandardAttribute name="diode.model.0.sha256" type="STRING" value="{sha}"/>
+          <NonstandardAttribute name="diode.model.0.scale" type="STRING" value="2,1,1"/>
+          <NonstandardAttribute name="diode.model.0.offset_mm" type="STRING" value="1,0,0"/>
+          <Xform mirror="true"/><Location x="1" y="6"/></Component><LayerFeature"#))
+        .replace("<Set polarity", "<Set componentRef=\"J1\" polarity");
+    let res = Resolution::default();
+    let route = |xml: &str| {
+        let ipc = Ipc2581::parse(xml).unwrap();
+        let layout = primary_board_layout(&ipc, res).unwrap();
+        let (options, _) =
+            auto_board_array_options(&ipc, &layout.design, layout.bbox, None).unwrap();
+        let placed = placement::place(&ipc, &RELIEF, Some(&options), res).unwrap();
+        (options.board_margin_mm, placed.slot)
+    };
+    let (margin, slot) = route(&xml);
+    // The 4.5 mm relief plus landing fits the automatic 8 mm left margin.
+    // The shared rail is 8 + 5 - 4.5 - 1.4 mm wide.
+    let report = placement::analyze(&xml, &RELIEF, res).unwrap();
+    let width = report["placement"]["model"]["rail_width_mm"]
+        .as_f64()
+        .unwrap();
+    assert!((width - 7.1).abs() < 0.01, "{width}");
+    assert!(slot.contains_point(Point::new(-4.4, 5.0)));
+    assert!(!slot.contains_point(Point::new(-4.6, 5.0)));
+    assert!(!slot.contains_point(Point::new(-2.0, 2.0)));
+
+    // The mirrored body starts 0.05 mm off the mounting face. Only the
+    // nearer of these placements enters the half-millimetre clearance.
+    for (z, cuts) in [(0.44, true), (0.46, false), (-8.0, false)] {
+        let (same_margin, shifted) = route(&xml.replace("1,0,0\"/>", &format!("1,0,{z}\"/>")));
+        assert_eq!(margin, same_margin);
+        assert_eq!(shifted.contains_point(Point::new(-3.0, 5.0)), cuts);
+    }
+    // Both end faces lie outside the slab. The vertical walls still
+    // enclose solid material all the way through the board.
+    let spanning = xml
+        .replace("2,1,1", "2,1,6")
+        .replace("1,0,0\"/>", "1,0,-3\"/>");
+    assert!(route(&spanning).1.contains_point(Point::new(-3.0, 5.0)));
+
+    // Even a body ending inside the 1.4 mm slot needs its full clearance.
+    let (_, shallow) = route(&xml.replace("2,1,1", "0.6,1,1"));
+    assert!(shallow.contains_point(Point::new(-1.6, 5.0)));
+    assert!(!shallow.contains_point(Point::new(-1.8, 5.0)));
+
+    // A connector barrel can extend beyond a wholly interior courtyard.
+    let interior = xml.replace(
+        &rectangle(-3.0, 1.0, 2.0, 9.0),
+        &rectangle(0.1, 1.0, 2.0, 9.0),
+    );
+    let (fixed, barrel) = route(&interior.replace("2,1,1", "1.5,1,1"));
+    assert_eq!(fixed, BoardMarginMm::all(5.0));
+    assert!(barrel.contains_point(Point::new(-3.4, 5.0)));
+    assert!(!barrel.contains_point(Point::new(-3.6, 5.0)));
+    assert!(
+        create_auto_board_array(
+            &interior,
+            None,
+            false,
+            Separation::MouseBiteWithRelief,
+            BoardSerial::Skip,
+            None,
+            res
+        )
+        .err()
+        .unwrap()
+        .to_string()
+        .contains("margin left")
+    );
+
+    let dnp = xml.replace(
+        "<Ecad",
+        r#"<Bom name="assembly">
+      <BomHeader revision="1" assembly="board"/>
+      <BomItem OEMDesignNumberRef="jack" quantity="1" pinCount="2" category="ELECTRICAL">
+        <RefDes name="J1" packageRef="jack" populate="false" layerRef="BOTTOM"/>
+      </BomItem></Bom><Ecad"#,
+    );
+    let (dnp_margin, unpopulated) = route(&dnp);
+    assert_eq!(margin, dnp_margin);
+    assert!(!unpopulated.contains_point(Point::new(-2.0, 5.0)));
+
+    let (missing_margin, missing) = route(&xml.replace(&data, "missing"));
+    assert_eq!(margin, missing_margin);
+    assert_eq!(missing.rings, unpopulated.rings);
+}
+
+fn assert_stackup_thickness(xml: &str, expected: f64) {
+    let report = placement::analyze(xml, &RELIEF, Resolution::default()).unwrap();
+    let placement = &report["placement"];
+    assert_eq!(placement["thickness_source"], "stackup");
+    let thickness = placement["model"]["thickness_mm"].as_f64().unwrap();
+    assert!(
+        (thickness - expected).abs() < 1e-6,
+        "{thickness} != {expected}"
+    );
+}
+
+fn assert_incomplete_stackup(xml: &str) {
+    let err = placement::analyze(xml, &RELIEF, Resolution::default()).unwrap_err();
+    assert!(err.to_string().contains("tab stiffness"), "{err}");
+}
+
+#[test]
+fn single_sided_thickness_uses_foil_and_core_without_mask() {
+    let layers = r#"<Layer name="TOP" layerFunction="SIGNAL" side="TOP" polarity="POSITIVE"/>
+      <Layer name="MASK" layerFunction="SOLDERMASK" side="TOP" polarity="POSITIVE"/>
+      <Layer name="CORE" layerFunction="DIELCORE" side="INTERNAL" polarity="POSITIVE"/>
+      <Stackup name="single"><StackupGroup name="g">
+        <StackupLayer layerOrGroupRef="MASK" thickness="0.02"/>
+        <StackupLayer layerOrGroupRef="TOP" thickness="0.035"/>
+        <StackupLayer layerOrGroupRef="CORE" thickness="1.565"/>
+      </StackupGroup></Stackup>"#;
+    let xml = board_fixture(layers, "", &rectangle(0.0, 0.0, 13.0, 10.0), "");
+    let bottom = xml.replace("TOP", "BOTTOM").replace("1.565", "0.765");
+    assert_stackup_thickness(&xml, 1.6);
+    assert_stackup_thickness(&bottom, 0.8);
+    assert_incomplete_stackup(&xml.replace(" thickness=\"0.035\"", ""));
+    assert_incomplete_stackup(&xml.replace(" thickness=\"1.565\"", ""));
+    assert_incomplete_stackup(&xml.replace(TOP_LAYER.trim(), SURFACE_LAYERS));
+    let internal = xml.replace("<Stackup name=", r#"<Layer name="IN1" layerFunction="SIGNAL" side="INTERNAL" polarity="POSITIVE"/><Stackup name="#)
+        .replace(r#"layerOrGroupRef="TOP""#, r#"layerOrGroupRef="IN1""#);
+    assert_incomplete_stackup(&internal);
+}
+
+#[test]
+fn thick_stackup_relief_uses_the_span_between_copper_surfaces() {
+    // The tongue lies 2.57 to 2.95 mm below the top face, outside the
+    // clearance band of a 1.6 mm board but inside a 3.2 mm board.
+    let xml = board_with_bodies(&[(11.0, 3.0, 16.0, 7.0)])
+        .replace(
+            "2.5,2,1\"/>",
+            r#"2.5,2,0.25"/>
+          <NonstandardAttribute name="diode.model.0.offset_mm" type="STRING" value="0,0,-3"/>"#,
+        )
+        .replace(
+            SURFACE_LAYERS,
+            &format!(
+                r#"{SURFACE_LAYERS}
+  <Layer name="CORE" layerFunction="DIELCORE" side="INTERNAL" polarity="POSITIVE"/>
+  <Layer name="PP" layerFunction="DIELPREG" side="INTERNAL" polarity="POSITIVE"/>
+  <Stackup name="Primary">
+    <StackupGroup name="g">
+      <StackupLayer layerOrGroupRef="TOP" thickness="0.035" sequence="1"/>
+      <StackupLayer layerOrGroupRef="CORE" thickness="3.13" sequence="2"/>
+      <StackupLayer layerOrGroupRef="PP" thickness="0" sequence="3"/>
+      <StackupLayer layerOrGroupRef="BOTTOM" thickness="0.035" sequence="4"/>
+    </StackupGroup>
+  </Stackup>"#
+            ),
+        );
+    let cuts = |xml: &str| {
+        let ipc = Ipc2581::parse(xml).unwrap();
+        placement::place(&ipc, &RELIEF, None, Resolution::default())
+            .unwrap()
+            .slot
+            .contains_point(Point::new(15.5, 5.0))
+    };
+    assert!(!cuts(&xml.replace("3.13", "1.53")));
+    assert!(cuts(&xml));
+    assert!(cuts(
+        &xml.replace("<Stackup ", "<Stackup overallThickness=\"1.6\" ")
+    ));
+    assert_stackup_thickness(&xml, 3.2);
+
+    // Explicit zero prepreg is measured. Missing prepreg, zero foil and
+    // no dielectric separation cannot establish a usable span.
+    assert_incomplete_stackup(&xml.replace(" thickness=\"0\"", ""));
+    assert_incomplete_stackup(&xml.replacen("0.035", "0", 1));
+    assert_incomplete_stackup(&xml.replace("3.13", "0"));
+
+    // Flex uses its own bottom foil, not the first one declared, and has no total.
+    let flex = xml
+        .replace("3.13", "0.33")
+        .replace(
+            "<Stackup name=\"Primary\">",
+            r#"<Layer name="FLEX_BOT" layerFunction="SIGNAL" side="BOTTOM" polarity="POSITIVE"/>
+        <Stackup name="rigid" overallThickness="1.6"/><Stackup name="flex">"#,
+        )
+        .replace(
+            r#"layerOrGroupRef="BOTTOM""#,
+            r#"layerOrGroupRef="FLEX_BOT""#,
+        );
+    let interior = flex.replace("<Location x=\"11\"", "<Location x=\"4\"");
+    assert_stackup_thickness(&interior, 0.4);
+    // STEP can draw an unspecified foil, but it cannot certify its stiffness.
+    assert_incomplete_stackup(&interior.replacen(" thickness=\"0.035\"", "", 1));
+}
+
+#[test]
+fn multiple_stackups_never_select_relief_by_declaration_order() {
+    let thin = r#"<Stackup name="flex" overallThickness="0.4"/>"#;
+    let thick = r#"<Stackup name="rigid" overallThickness="3.2"/>"#;
+    let analyze = |x, stackups: &str| {
+        let xml = board_with_bodies(&[(x, 3.0, x + 4.0, 7.0)])
+            .replace("<Location x=", r#"<NonstandardAttribute name="diode.model.0.offset_mm" type="STRING" value="0,0,-4.5"/><Location x="#)
+            .replace(SURFACE_LAYERS, &format!("{SURFACE_LAYERS}{stackups}"));
+        placement::analyze(&xml, &RELIEF, Resolution::default())
+    };
+    for stackups in [format!("{thin}{thick}"), format!("{thick}{thin}")] {
+        // Only the rigid region reaches this tongue, 2.94 mm below the face.
+        let error = analyze(12.0, &stackups).unwrap_err().to_string();
+        assert!(error.contains("multiple stackups"), "{error}");
+        let interior = analyze(4.0, &stackups).unwrap();
+        assert_eq!(interior["placement"]["model"]["thickness_mm"], 0.4);
+        assert_eq!(interior["placement"]["thickness_source"], "stackup");
+    }
+    let same = analyze(4.0, &format!("{thin}{}", thick.replace("3.2", "0.4"))).unwrap();
+    assert_eq!(same["placement"]["model"]["thickness_mm"], 0.4);
+    let missing = analyze(4.0, &format!(r#"{thin}<Stackup name="unknown"/>"#)).unwrap_err();
+    assert!(missing.to_string().contains("tab stiffness"));
+}
+
+#[test]
+fn courtyard_without_a_model_only_reserves_space() {
+    let xml = board_fixture_with_courtyard_mm(7.0, -5.0, 27.0, 15.0);
+    let ipc = Ipc2581::parse(&xml).unwrap();
+    let layout = primary_board_layout(&ipc, Resolution::default()).unwrap();
+    let (options, _) = auto_board_array_options(&ipc, &layout.design, layout.bbox, None).unwrap();
+    assert_eq!(options.board_margin_mm.right, 19.0);
+    let preset = &RELIEF;
+    let placed = placement::place(&ipc, preset, Some(&options), Resolution::default()).unwrap();
+    let nominal = placed.board.disk_dilate(preset.routing_gap_mm).unwrap();
+    assert!(placed.slot.difference(&nominal).unwrap().is_empty());
+}
+
+#[test]
+fn relieved_rail_analysis_uses_the_remaining_shared_width() {
+    let analyze = |end| {
+        placement::analyze(
+            &board_with_bodies(&[(11.0, 3.0, end, 7.0)]),
+            &RELIEF,
+            Resolution::default(),
+        )
+    };
+    let report = analyze(16.0).unwrap();
+    let width = report["placement"]["model"]["rail_width_mm"]
+        .as_f64()
+        .unwrap();
+    assert!((width - 5.1).abs() < 0.01, "{width}");
+    assert!(
+        analyze(17.0)
+            .unwrap_err()
+            .to_string()
+            .contains("margin right")
+    );
+}
+
+#[test]
+fn relieved_tab_shoulder_keeps_the_component_clear() {
+    let res = Resolution::default();
+    let preset = &RELIEF;
+    let ipc = Ipc2581::parse(&board_with_bodies(&[(11.0, 5.51, 14.0, 8.0)])).unwrap();
+    let mut placed = placement::place(&ipc, preset, None, res).unwrap();
+    // Force a first choice that clears the nominal footprint by 0.01 mm.
+    placed.sites.candidates[0].site.point = Point::new(13.0, 4.0);
+    placed.sites.candidates[0].site.outward_normal = Point::new(1.0, 0.0);
+    placed.selection.chosen = vec![0];
+    let cell = placed.board.bbox().expand(5.0);
+    let stock = ContourSet::rectangle(cell.expand(5.0), res);
+    let tabs = mouse_bite::generate(&placed, cell, &stock, &[Point::ZERO], preset, res).unwrap();
+    assert!(
+        tabs.cutouts
+            .iter()
+            .any(|cut| cut.contains_point(Point::new(13.04, 5.12)))
+    );
+}
+
+#[test]
+fn mouse_bite_relief_clears_only_the_frame_under_overhangs() {
+    use pcb_ir::dialects::ipc::{ProfileSet, profile_occurrences_for};
+
+    let resolution = Resolution::default();
+    let options = options(2, 2, BoardMarginMm::all(8.0), BoardMarginMm::all(20.0));
+    for (end, separation) in [
+        (16.0, Separation::MouseBite),
+        (16.0, Separation::MouseBiteWithRelief),
+        (13.8, Separation::MouseBiteWithRelief),
+    ] {
+        let xml = board_with_bodies(&[(11.0, 3.0, end, 7.0)]);
+        let panel = create_board_array(
+            &xml,
+            &options,
+            false,
+            separation,
+            BoardSerial::Skip,
+            resolution,
+        )
+        .unwrap();
+        let imported = design(&Ipc2581::parse(&panel.xml).unwrap());
+        let doc = &imported.geometry;
+        let root = profile_occurrences_for(doc, ProfileSet::RootOnly)[0];
+        let cuts = root
+            .profile
+            .cutouts
+            .slice(&doc.profile_cutouts)
+            .iter()
+            .map(|cut| {
+                ContourSet::from_contours(
+                    &doc.transformed_path_contours(cut.path, root.transform),
+                    FillRule::EvenOdd,
+                    resolution,
+                )
+                .unwrap()
+            });
+        let void = ContourSet::union_all(resolution, cuts).unwrap();
+        for x in [28.0, 57.0] {
+            for y in [28.0, 54.0] {
+                let cut = |u, v| void.contains_point(Point::new(x + u, y + v));
+                assert!(!cut(12.99, 5.0)); // finished board
+                assert!(cut(13.1, 5.0));
+                assert_eq!(
+                    cut(16.4, 5.0),
+                    end == 16.0 && separation == Separation::MouseBiteWithRelief
+                );
+                assert!(!cut(16.6, 5.0));
+                assert!(!cut(15.0, 1.0)); // adjacent frame
+                assert!(!cut(14.5, 2.3)); // tab landing beside the pocket mouth
+                if end < 14.4 {
+                    assert!(!cut(14.5, 5.0)); // already clear in the 1.4 mm slot
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn detached_pockets_only_bridge_thin_webs_to_the_outline() {
+    let layout = options(1, 1, BoardMarginMm::all(10.0), BoardMarginMm::all(5.0));
+    for (gap, keep) in [(0.2, false), (2.5, true)] {
+        // The slot ends at 14.4 and the pocket starts 0.5 before the lip.
+        let x = 14.4 + gap + 0.5;
+        let xml = board_with_bodies(&[(x, 3.0, x + 1.2, 7.0)]);
+        let ipc = Ipc2581::parse(&xml).unwrap();
+        let placed = placement::place(&ipc, &RELIEF, Some(&layout), Resolution::default()).unwrap();
+        assert!(placed.slot.contains_point(Point::new(x + 0.6, 5.0)));
+        assert_eq!(
+            placed
+                .sites
+                .frame
+                .contains_point(Point::new(14.4 + gap / 2.0, 5.0)),
+            keep
+        );
+    }
+}
+
+#[test]
+fn adjacent_pockets_clear_thin_frame_fingers_but_keep_wide_ones() {
+    for (gap, keep) in [(2.3, false), (3.7, true)] {
+        // Each facing wall takes another cutter radius from the gap.
+        let xml = board_with_bodies(&[(11.0, 1.0, 35.0, 3.0), (11.0, 3.0 + gap, 35.0, 9.0)]);
+        let ipc = Ipc2581::parse(&xml).unwrap();
+        let layout_options = options(1, 1, BoardMarginMm::all(25.0), BoardMarginMm::all(5.0));
+        let layout =
+            placement::place(&ipc, &RELIEF, Some(&layout_options), Resolution::default()).unwrap();
+        // 35.4 is near the outer wall: even there the merged pocket
+        // should run straight across instead of tracking the scallop.
+        for x in [14.6, 25.0, 34.0, 35.4] {
+            assert_eq!(
+                layout
+                    .sites
+                    .frame
+                    .contains_point(Point::new(x, 3.0 + gap / 2.0)),
+                keep
+            );
+        }
+        assert!(layout.sites.frame.contains_point(Point::new(36.0, 5.0)));
+    }
+}
+
+#[test]
+fn mouse_bite_relief_reaches_inside_a_notch_without_changing_the_board() {
+    // The body lies inside the bounding box, across the base of a
+    // 10 mm wide notch opening onto the top edge.
+    let notched = |body| {
+        board_with_bodies(&[body]).replace(
+            &rectangle(0.0, 0.0, 13.0, 10.0),
+            r#"<PolyBegin x="0" y="0"/>
+        <PolyStepSegment x="20" y="0"/>
+        <PolyStepSegment x="20" y="10"/>
+        <PolyStepSegment x="15" y="10"/>
+        <PolyStepSegment x="15" y="4"/>
+        <PolyStepSegment x="5" y="4"/>
+        <PolyStepSegment x="5" y="10"/>
+        <PolyStepSegment x="0" y="10"/>
+        <PolyStepSegment x="0" y="0"/>"#,
+        )
+    };
+    let xml = notched((9.0, 3.0, 11.0, 8.0));
+    let ipc = Ipc2581::parse(&xml).unwrap();
+    let placement = placement::place(&ipc, &RELIEF, None, Resolution::default()).unwrap();
+    assert!(placement.board.contains_point(Point::new(10.0, 3.9)));
+    assert!(!placement.board.contains_point(Point::new(10.0, 4.1)));
+    assert!(!placement.sites.frame.contains_point(Point::new(10.0, 8.0)));
+    assert!(placement.sites.frame.contains_point(Point::new(10.0, 9.0)));
+
+    // Only the clearance extends past the slot, leaving a 1.7 mm finger.
+    let shallow = notched((4.0, 5.0, 6.3, 9.0)).replace("x=\"15\"", "x=\"9.9\"");
+    let ipc = Ipc2581::parse(&shallow).unwrap();
+    let placed = placement::place(&ipc, &RELIEF, None, Resolution::default()).unwrap();
+    assert!(!placed.sites.frame.contains_point(Point::new(7.6, 7.5)));
+
+    // A pocket leaves a thin peninsula against the opposite wall's slot.
+    // The wall starts at 15 - 1.4; the pocket ends at end + 0.5.
+    for (end, keep) in [(11.75, false), (10.5, true)] {
+        let variant = notched((6.0, 3.0, end, 11.0));
+        let ipc = Ipc2581::parse(&variant).unwrap();
+        let placed = placement::place(&ipc, &RELIEF, None, Resolution::default()).unwrap();
+        assert_eq!(
+            placed.sites.frame.contains_point(Point::new(13.0, 7.5)),
+            keep
+        );
+        assert!(placed.board.contains_point(Point::new(15.1, 7.5)));
+    }
+}
+
+#[test]
+fn mouse_bite_relief_checks_the_actual_fiducial_openings() {
+    let options = options(2, 2, BoardMarginMm::all(5.0), BoardMarginMm::all(20.0));
+    let panel = |x| {
+        let xml = board_with_bodies(&[(x, 9.0, x + 2.0, 12.5)]).replace(
+            &rectangle(0.0, 0.0, 13.0, 10.0),
+            &rectangle(0.0, 0.0, 20.0, 10.0),
+        );
+        create_board_array(
+            &xml,
+            &options,
+            false,
+            Separation::MouseBiteWithRelief,
+            BoardSerial::Skip,
+            Resolution::default(),
+        )
+    };
+    assert!(
+        panel(2.0)
+            .unwrap_err()
+            .to_string()
+            .contains("board-cell fiducial")
+    );
+    panel(9.0).unwrap();
+}
+
+#[test]
+fn mouse_bite_relief_uses_only_rails_available_to_every_copy() {
+    // Automatic analysis must use the actual single-column sheet, not a
+    // hypothetical neighbour that would block this 7 mm overhang.
+    let single = board_with_bodies(&[(298.0, 3.0, 307.0, 7.0)]).replace(
+        &rectangle(0.0, 0.0, 13.0, 10.0),
+        &rectangle(0.0, 0.0, 300.0, 190.0),
+    );
+    placement::analyze(&single, &RELIEF, Resolution::default()).unwrap();
+
+    let right = board_with_bodies(&[(30.0, 3.0, 39.0, 7.0)]).replace(
+        &rectangle(0.0, 0.0, 13.0, 10.0),
+        &rectangle(0.0, 0.0, 32.0, 10.0),
+    );
+    let bottom = board_with_bodies(&[(4.0, -7.0, 9.0, 2.0)]);
+    let panel = |xml: &str, columns, rows, rails| {
+        create_board_array(
+            xml,
+            &options(columns, rows, BoardMarginMm::all(5.0), rails),
+            false,
+            Separation::MouseBiteWithRelief,
+            BoardSerial::Skip,
+            Resolution::default(),
+        )
+    };
+    let rails = BoardMarginMm::all(25.0);
+    panel(&right, 1, 2, rails).unwrap();
+    panel(&bottom, 2, 1, rails).unwrap();
+    for (xml, cols, rows, side) in [(&right, 2, 1, "right"), (&bottom, 1, 2, "bottom")] {
+        let err = panel(xml, cols, rows, rails).unwrap_err();
+        assert!(err.to_string().contains(&format!("margin {side}")), "{err}");
+    }
+    // A wide opposite rail cannot compensate for a protected tooling band.
+    let narrow = BoardMarginMm {
+        right: 5.0,
+        ..rails
+    };
+    assert!(
+        panel(&right, 1, 2, narrow)
+            .unwrap_err()
+            .to_string()
+            .contains("margin right")
+    );
+}
+
+#[test]
+fn mouse_bite_relief_cannot_consume_the_next_cell() {
+    let error = create_board_array(
+        &board_with_bodies(&[(11.0, 3.0, 17.0, 7.0)]),
+        &options(2, 2, BoardMarginMm::all(4.0), BoardMarginMm::all(20.0)),
+        false,
+        Separation::MouseBiteWithRelief,
+        BoardSerial::Skip,
+        Resolution::default(),
+    )
+    .unwrap_err();
+    assert!(
+        error.to_string().contains("increase board margin right"),
+        "{error}"
+    );
+}
+
 #[test]
 fn mouse_bite_array_routes_slots_bridged_by_perforated_tabs() {
     let resolution = Resolution::default();
@@ -2375,7 +2958,7 @@ fn generated_drill_layer_spans_the_outer_copper_layers() {
 
 #[test]
 fn tabs_land_on_the_narrowest_rail_the_array_leaves() {
-    let gap = placement::PRESET.routing_gap_mm;
+    let gap = BoardMarginMm::all(placement::PRESET.routing_gap_mm);
     let options = |columns, rows, margin, rail| BoardArrayCreateOptions {
         columns,
         rows,
@@ -2386,6 +2969,11 @@ fn tabs_land_on_the_narrowest_rail_the_array_leaves() {
     assert!(close(narrowest_rail_mm(&options(1, 1, 5.0, 5.0), gap), 8.6));
     // Between boards a slot is routed on both sides of the shared strip.
     assert!(close(narrowest_rail_mm(&options(2, 1, 5.0, 5.0), gap), 7.2));
+    let pocket = BoardMarginMm { right: 3.5, ..gap };
+    assert!(close(
+        narrowest_rail_mm(&options(2, 1, 5.0, 5.0), pocket),
+        5.1
+    ));
     assert!(close(
         narrowest_rail_mm(&options(1, 2, 2.4, 20.0), gap),
         2.0
@@ -2542,9 +3130,9 @@ fn order_labels() -> ArrayLabels {
 fn rail_art_spec(xml: &str, sheet: AutoSheetSize, labels: &ArrayLabels) -> (BoardArraySpec, usize) {
     let resolution = Resolution::default();
     let ipc = Ipc2581::parse(xml).unwrap();
-    let root = primary_board_layout(&ipc).unwrap();
+    let root = primary_board_layout(&ipc, resolution).unwrap();
     let (options, panelization) =
-        auto_board_array_options(&ipc, root, Some(sheet), resolution).unwrap();
+        auto_board_array_options(&ipc, &root.design, root.bbox, Some(sheet)).unwrap();
     let mut spec = build_board_array_spec(
         &ipc,
         root,

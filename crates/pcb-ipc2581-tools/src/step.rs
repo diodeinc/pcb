@@ -33,7 +33,7 @@ use pcb_step::{
 };
 
 use crate::BoardSide;
-use crate::accessors::{IpcAccessor, StackupLayerInfo, StackupLayerType};
+use crate::accessors::{IpcAccessor, StackupDetails, StackupLayerInfo, StackupLayerType};
 use crate::geometry::composite::{design_style, outer_copper};
 use crate::layers::{ir_side, layer_role};
 use crate::models::{component_model_refs, extract_step_models};
@@ -180,6 +180,84 @@ fn empty_scene() -> Scene {
     }
 }
 
+fn layers_of(design: &Design, role: LayerRole, side: Side) -> impl Iterator<Item = LayerId> + '_ {
+    design
+        .layer_definitions
+        .iter()
+        .enumerate()
+        .filter(move |(_, layer)| {
+            layer_role(layer.layer_function) == role && ir_side(layer.side) == side
+        })
+        .map(|(index, _)| LayerId(index as u32))
+}
+
+pub(crate) struct BoardSection {
+    copper: [Option<LayerId>; 2],
+    core: f64,
+    /// Bottom and top mounting planes in the STEP scene, in mm.
+    pub(crate) surface: (f64, f64),
+    /// Structural span without any assumed foil thicknesses.
+    pub(crate) measured_span_mm: Option<f64>,
+}
+
+pub(crate) fn board_section(design: &Design, stackup: &StackupDetails) -> Option<BoardSection> {
+    let layers = &stackup.layers;
+    let conductor = |layer: &StackupLayerInfo| layer.layer_type == StackupLayerType::Conductor;
+    let outer = [
+        layers.iter().position(conductor),
+        layers.iter().rposition(conductor),
+    ];
+    let thickness = |layer: &StackupLayerInfo| {
+        let mm = layer.thickness_mm?;
+        (mm.is_finite() && mm >= 0.0 && (mm > 0.0 || !conductor(layer))).then_some(mm)
+    };
+    // Prefer this region's foil. A declaration alone lets STEP draw a
+    // default foil, but only a matching stackup end supplies a measurement.
+    let ends = outer.map(|i| design.layer_id(&layers[i?].name));
+    let copper = [Side::Top, Side::Bottom].map(|side| {
+        layers_of(design, LayerRole::Copper, side).min_by_key(|id| !ends.contains(&Some(*id)))
+    });
+    let faces = copper.map(|id| outer[ends.iter().position(|end| *end == id)?]);
+    let inner = match faces {
+        [Some(a), Some(b)] => {
+            let (first, last) = (a.min(b), a.max(b));
+            let between = &layers[first + 1..last];
+            let separated = between.split(conductor).all(|gap| {
+                gap.iter()
+                    .any(|l| l.layer_type.is_dielectric() && thickness(l).is_some_and(|t| t > 0.0))
+            });
+            between
+                .iter()
+                .map(thickness)
+                .sum::<Option<f64>>()
+                .filter(|_| separated)
+        }
+        [Some(_), None] | [None, Some(_)] if outer[0] == outer[1] && copper.contains(&None) => {
+            layers
+                .iter()
+                .filter(|l| l.layer_type.is_dielectric())
+                .map(thickness)
+                .sum::<Option<f64>>()
+                .filter(|t| *t > 0.0)
+        }
+        _ => None,
+    };
+    // STEP may draw default foils, but stiffness needs measured values.
+    let foil = [0, 1].map(|i| match copper[i] {
+        None => Some(0.0),
+        Some(_) => thickness(&layers[faces[i]?]),
+    });
+    let measured_span_mm = inner.and_then(|core| Some(core + foil[0]? + foil[1]?));
+    let foil = foil.map(|mm| mm.unwrap_or(DEFAULT_COPPER_MM));
+    let core = inner.or_else(|| stackup.overall_thickness_mm.map(|t| t - foil[0] - foil[1]))?;
+    Some(BoardSection {
+        copper,
+        core,
+        surface: (-foil[1], core + foil[0]),
+        measured_span_mm,
+    })
+}
+
 /// The body, outer copper, legend and mask, and the board's surfaces
 /// `(bottom, top)`.
 fn layers(
@@ -195,59 +273,13 @@ fn layers(
     let stackup = accessor
         .stackup_details()
         .context("IPC-2581 design has no stackup")?;
+    let BoardSection {
+        copper,
+        core,
+        surface,
+        ..
+    } = board_section(design, &stackup).context("IPC-2581 stackup has no thickness")?;
     let sides = [Side::Top, Side::Bottom];
-    let layers_of = |role: LayerRole, side: Side| {
-        (design.layer_definitions.iter().enumerate())
-            .filter(move |(_, layer)| {
-                layer_role(layer.layer_function) == role && ir_side(layer.side) == side
-            })
-            .map(|(index, _)| LayerId(index as u32))
-    };
-    // Each side's outer copper and its thickness, which the stackup's outer
-    // conductors give when it lists them.
-    let conductors: Vec<_> = (stackup.layers.iter())
-        .filter(|layer| layer.layer_type == StackupLayerType::Conductor)
-        .collect();
-    let copper = sides.map(|side| layers_of(LayerRole::Copper, side).next());
-    let foil = [conductors.first(), conductors.last()].map(|layer| {
-        layer
-            .and_then(|layer| layer.thickness_mm)
-            .unwrap_or(DEFAULT_COPPER_MM)
-    });
-    let foil = [0, 1].map(|i| copper[i].map_or(0.0, |_| foil[i]));
-    // The core is the dielectrics and inner copper between the outer foils,
-    // as pcb-step builds a KiCad board's, when the stackup gives each layer
-    // its thickness and puts a dielectric between every two foils; else the
-    // stated thickness less the foils, whatever it was measured over.
-    let conductor = |layer: &StackupLayerInfo| layer.layer_type == StackupLayerType::Conductor;
-    let inner = match (
-        stackup.layers.iter().position(conductor),
-        stackup.layers.iter().rposition(conductor),
-    ) {
-        (Some(first), Some(last)) if first < last => {
-            let between = &stackup.layers[first + 1..last];
-            let separated = between.split(conductor).all(|gap| {
-                gap.iter().any(|layer| {
-                    layer.layer_type.is_dielectric() && layer.thickness_mm.is_some_and(|t| t > 0.0)
-                })
-            });
-            (between.iter().map(|layer| layer.thickness_mm))
-                .sum::<Option<f64>>()
-                .filter(|_| separated)
-        }
-        _ => None,
-    };
-    let core = match inner {
-        Some(core) => core,
-        None => {
-            stackup
-                .overall_thickness_mm
-                .context("IPC-2581 stackup has no thickness")?
-                - foil[0]
-                - foil[1]
-        }
-    };
-    let surface = (-foil[1], core + foil[0]);
 
     let profile =
         ContourSet::from_contours(&profile_contours(design), FillRule::EvenOdd, resolution)?;
@@ -284,8 +316,8 @@ fn layers(
             .intersection(&profile)?
             .difference(&drills[index])?;
         let (z0, z1) = match side {
-            Side::Top => (core, core + foil[0]),
-            _ => (-foil[1], 0.0),
+            Side::Top => (core, surface.1),
+            _ => (surface.0, 0.0),
         };
         layers.push(Layer {
             kind: LayerKind::Copper {
@@ -309,7 +341,7 @@ fn layers(
         faces: Face::of_region(region),
     };
     let image = |role: LayerRole, side: Side| {
-        let images = layers_of(role, side)
+        let images = layers_of(design, role, side)
             .map(|layer| design.composed_layer_image(layer, ArtworkScope::Board, resolution))
             .collect::<Result<Vec<_>>>()?;
         Ok::<_, anyhow::Error>(ContourSet::union_all(resolution, images)?)
@@ -330,7 +362,10 @@ fn layers(
         }
     }
     for (index, side) in sides.into_iter().enumerate() {
-        if layers_of(LayerRole::Soldermask, side).next().is_none() {
+        if layers_of(design, LayerRole::Soldermask, side)
+            .next()
+            .is_none()
+        {
             continue;
         }
         // The mask image is where the mask is open.
@@ -631,6 +666,8 @@ mod tests {
         // A stackup with no dielectric between two foils says too little:
         // the stated thickness is the better guess.
         assert_eq!(core(&[top, ("D1", 0.5), inner, bottom]), 1.13);
+        // Internal copper cannot stand in for a missing bottom foil.
+        assert_eq!(core(&[top, ("D1", 0.5), inner]), 1.13);
     }
 
     #[test]

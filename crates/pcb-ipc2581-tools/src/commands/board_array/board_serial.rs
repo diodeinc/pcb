@@ -52,11 +52,11 @@ pub(super) fn add_board_serial_area(
     geometry: &mut BoardArrayGeneratedGeometry,
     used_layer_names: &mut HashSet<String>,
     ipc: &Ipc2581,
+    design: &Design,
     board_to_cell: Point,
     resolution: Resolution,
 ) -> Result<()> {
-    let design = import_design(ipc, resolution)?;
-    let Some(area) = find(ipc, &design, resolution)? else {
+    let Some(area) = find(ipc, design, resolution)? else {
         return Ok(());
     };
     let side = if area.face == Face::Bottom {

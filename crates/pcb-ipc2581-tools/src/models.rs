@@ -99,36 +99,38 @@ fn extract_step(doc: &Doc<'_>, board_step: Node) -> Result<ExtractedModels> {
 
     let decoded: Vec<(String, Vec<u8>)> = raw_models
         .par_iter()
-        .map(|&(sha256, b64)| -> Result<(String, Vec<u8>)> {
-            let zstd_bytes = base64::engine::general_purpose::STANDARD
-                .decode(b64)
-                .with_context(|| format!("Invalid base64 for embedded model {sha256}"))?;
-            let mut decoder = zstd::stream::Decoder::new(zstd_bytes.as_slice())
-                .with_context(|| format!("Invalid zstd stream for embedded model {sha256}"))?;
-            let mut step_bytes = Vec::new();
-            decoder
-                .by_ref()
-                .take(MAX_MODEL_BYTES + 1)
-                .read_to_end(&mut step_bytes)
-                .with_context(|| format!("Invalid zstd stream for embedded model {sha256}"))?;
-            if step_bytes.len() as u64 > MAX_MODEL_BYTES {
-                bail!(
-                    "Embedded model {sha256} exceeds {} byte decompressed size limit",
-                    MAX_MODEL_BYTES
-                );
-            }
-            let actual = hex::encode(Sha256::digest(&step_bytes));
-            if actual != sha256 {
-                bail!("Embedded model SHA-256 mismatch: expected {sha256}, got {actual}");
-            }
-            Ok((sha256.to_string(), step_bytes))
-        })
+        .map(|&(sha256, b64)| Ok((sha256.to_string(), decode_model(sha256, b64)?)))
         .collect::<Result<Vec<_>>>()?;
 
     Ok(ExtractedModels {
         models: decoded.into_iter().collect(),
         components,
     })
+}
+
+pub(crate) fn decode_model(sha256: &str, b64: &str) -> Result<Vec<u8>> {
+    let zstd_bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .with_context(|| format!("Invalid base64 for embedded model {sha256}"))?;
+    let mut decoder = zstd::stream::Decoder::new(zstd_bytes.as_slice())
+        .with_context(|| format!("Invalid zstd stream for embedded model {sha256}"))?;
+    let mut step_bytes = Vec::new();
+    decoder
+        .by_ref()
+        .take(MAX_MODEL_BYTES + 1)
+        .read_to_end(&mut step_bytes)
+        .with_context(|| format!("Invalid zstd stream for embedded model {sha256}"))?;
+    if step_bytes.len() as u64 > MAX_MODEL_BYTES {
+        bail!(
+            "Embedded model {sha256} exceeds {} byte decompressed size limit",
+            MAX_MODEL_BYTES
+        );
+    }
+    let actual = hex::encode(Sha256::digest(&step_bytes));
+    if actual != sha256 {
+        bail!("Embedded model SHA-256 mismatch: expected {sha256}, got {actual}");
+    }
+    Ok(step_bytes)
 }
 
 fn parse_component_model_refs(doc: &Doc<'_>, comp_node: Node) -> Result<Vec<ComponentModelRef>> {
