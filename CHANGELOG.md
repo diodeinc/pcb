@@ -35,6 +35,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ### Fixed
 
+- `pcb sim` simulates a 0 ohm stdlib resistor as 1 milliohm, so it no longer hangs a transient or aborts it with "Timestep too small".
 - `pcb apply schematic` marks a generated sheet pin no-connect while its net stays inside the sheet, instead of adding a label that fails KiCad ERC.
 - `pcb apply schematic` leaves room for a new symbol's pins, so creating a schematic no longer fails when neighbouring unconnected pins would touch.
 - `pcb apply schematic` no longer reports `schematic updated` for unchanged symbols from most KiCad 6 to 8 libraries after KiCad saves the schematic. Symbols with some arcs still differ.
