@@ -1145,6 +1145,63 @@ fn test_relative_load_of_path_patched_package() {
     }
 }
 
+/// The build must not fall back to a release that the board's manifest still pins.
+#[test]
+fn test_own_url_of_path_patched_package_is_rejected() {
+    let mut sandbox = Sandbox::new();
+    let mut released = sandbox.git_fixture("https://github.com/example/demo.git");
+    released
+        .write("local/DEP/pcb.toml", "")
+        .write("local/DEP/DEP.zen", "Marker = \"released\"\n")
+        .commit("release")
+        .tag("local/DEP/v1.0.0", false)
+        .push_mirror();
+    sandbox
+        .write(
+            "pcb.toml",
+            format!("{PCB_TOML}repository = \"github.com/example/demo\"\n\n[patch]\n\"github.com/other/dep\" = {{ path = \"local/DEP\" }}\n"),
+        )
+        .write("local/DEP/pcb.toml", "")
+        .write("local/DEP/DEP.zen", "Marker = \"local\"\n")
+        .write(
+            "boards/Main/pcb.toml",
+            "[dependencies]\n\"github.com/example/demo/local/DEP\" = \"1.0.0\"\n",
+        )
+        .write(
+            "boards/Main/Main.zen",
+            "load(\"github.com/example/demo/local/DEP/DEP.zen\", \"Marker\")\n",
+        );
+    for args in [vec!["sync"], vec!["build", "boards/Main/Main.zen"]] {
+        let result = run_pcbc_unchecked(&mut sandbox, &args);
+        let output = command_output(&result);
+        assert!(
+            !result.status.success() && output.contains("[patch] uses as 'github.com/other/dep'"),
+            "expected {args:?} to name the patched URL:\n{output}"
+        );
+    }
+}
+
+#[test]
+fn test_two_patches_on_one_directory_are_rejected() {
+    let mut sandbox = Sandbox::new();
+    let manifest = "[dependencies]\n\"github.com/other/leaf\" = \"1.0.0\"\n";
+    sandbox
+        .write(
+            "pcb.toml",
+            format!("{PCB_TOML}\n[patch]\n\"github.com/other/a\" = {{ path = \"boards/../fork/DEP\" }}\n\"github.com/other/z\" = {{ path = \"fork/DEP\" }}\n"),
+        )
+        .write("boards/README.md", "")
+        .write("fork/DEP/pcb.toml", manifest)
+        .write("fork/DEP/DEP.zen", "load(\"github.com/other/leaf/LEAF.zen\", \"X\")\n");
+    let result = run_pcbc_unchecked(&mut sandbox, ["sync"]);
+    let output = command_output(&result);
+    assert!(
+        !result.status.success() && output.contains("[patch] points both"),
+        "expected sync to reject the second patch:\n{output}"
+    );
+    assert_eq!(read_sandbox_file(&sandbox, "fork/DEP/pcb.toml"), manifest);
+}
+
 /// Released packages are stored without their neighbours, so `../` out of one names no file.
 #[test]
 fn test_relative_load_between_released_packages() {

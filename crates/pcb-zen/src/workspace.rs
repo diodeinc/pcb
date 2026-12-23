@@ -301,7 +301,10 @@ fn add_path_patched_forks<F: FileProvider>(file_provider: &F, info: &mut Workspa
             Some(package) => package,
             None => match PcbToml::from_file(file_provider, &pcb_toml_path) {
                 Ok(config) => WorkspacePackage {
-                    rel_path: PathBuf::from(rel_path),
+                    rel_path: dir
+                        .strip_prefix(&info.root)
+                        .unwrap_or(Path::new(rel_path))
+                        .to_path_buf(),
                     config,
                     ..Default::default()
                 },

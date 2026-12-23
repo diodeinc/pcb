@@ -658,10 +658,13 @@ impl EvalContextConfig {
             None => None,
         };
 
-        if !matches!(resolved, Some(PackageUrlResolution::Dependency { .. })) {
-            self.resolution
-                .workspace_info
-                .ensure_url_not_patched(&full_url)?;
+        // A released package may still need the released copy of the patched directory.
+        let workspace = &self.resolution.workspace_info;
+        if scope
+            .package_url()
+            .is_some_and(|url| workspace.packages.contains_key(url))
+        {
+            workspace.ensure_url_not_patched(&full_url)?;
         }
         if let Some(target_pkg) = self
             .resolution
