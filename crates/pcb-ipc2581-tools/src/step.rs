@@ -213,11 +213,13 @@ pub(crate) fn board_section(design: &Design, stackup: &StackupDetails) -> Option
         let mm = layer.thickness_mm?;
         (mm.is_finite() && mm >= 0.0 && (mm > 0.0 || !conductor(layer))).then_some(mm)
     };
-    let foil = outer.map(|index| thickness(&layers[index?]));
-    // A single exposed foil has dielectric backing instead of a second
-    // foil. Don't infer that backing from a truncated two-sided stackup.
-    let inner = match outer {
-        [Some(first), Some(last)] if first < last => {
+    // Match the stackup ends to the actual faces, in either stack order.
+    // An internal conductor is not a substitute for a missing surface foil.
+    let ends = outer.map(|i| design.layer_id(&layers[i?].name));
+    let faces = copper.map(|id| outer[ends.iter().position(|end| *end == id)?]);
+    let inner = match faces {
+        [Some(a), Some(b)] => {
+            let (first, last) = (a.min(b), a.max(b));
             let between = &layers[first + 1..last];
             let separated = between.split(conductor).all(|gap| {
                 gap.iter()
@@ -229,20 +231,23 @@ pub(crate) fn board_section(design: &Design, stackup: &StackupDetails) -> Option
                 .sum::<Option<f64>>()
                 .filter(|_| separated)
         }
-        [Some(_), Some(_)] if copper[0].is_some() != copper[1].is_some() => layers
-            .iter()
-            .filter(|l| l.layer_type.is_dielectric())
-            .map(thickness)
-            .sum::<Option<f64>>()
-            .filter(|t| *t > 0.0),
+        [Some(_), None] | [None, Some(_)] if outer[0] == outer[1] && copper.contains(&None) => {
+            layers
+                .iter()
+                .filter(|l| l.layer_type.is_dielectric())
+                .map(thickness)
+                .sum::<Option<f64>>()
+                .filter(|t| *t > 0.0)
+        }
         _ => None,
     };
     // STEP may draw default foils, but stiffness needs measured values.
-    let measured_span_mm = inner.and_then(|core| {
-        let bottom = if outer[0] == outer[1] { 0.0 } else { foil[1]? };
-        Some(core + foil[0]? + bottom)
+    let foil = [0, 1].map(|i| match copper[i] {
+        None => Some(0.0),
+        Some(_) => thickness(&layers[faces[i]?]),
     });
-    let foil = [0, 1].map(|i| copper[i].map_or(0.0, |_| foil[i].unwrap_or(DEFAULT_COPPER_MM)));
+    let measured_span_mm = inner.and_then(|core| Some(core + foil[0]? + foil[1]?));
+    let foil = foil.map(|mm| mm.unwrap_or(DEFAULT_COPPER_MM));
     let core = inner.or_else(|| stackup.overall_thickness_mm.map(|t| t - foil[0] - foil[1]))?;
     Some(BoardSection {
         copper,
@@ -660,6 +665,8 @@ mod tests {
         // A stackup with no dielectric between two foils says too little:
         // the stated thickness is the better guess.
         assert_eq!(core(&[top, ("D1", 0.5), inner, bottom]), 1.13);
+        // Internal copper cannot stand in for a missing bottom foil.
+        assert_eq!(core(&[top, ("D1", 0.5), inner]), 1.13);
     }
 
     #[test]

@@ -134,7 +134,7 @@ pub(super) fn place(
         }
     };
     drop(imported);
-    let islands = substrate.connected_components().len();
+    let islands = substrate.component_count();
     ensure!(
         islands == 1,
         "placement models one connected board; this substrate has {islands} separate islands"

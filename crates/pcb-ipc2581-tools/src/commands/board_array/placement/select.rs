@@ -407,23 +407,24 @@ impl<'a> Evaluator<'a> {
     fn best_neighbor(&self, from: &Selection, kind: Move) -> Option<Selection> {
         let n = self.sites.len();
         let k = from.chosen.len();
-        let neighbors: Vec<Vec<usize>> = match kind {
-            Move::Add => (0..n)
-                .filter(|&i| self.clear(i, &from.chosen))
-                .map(|i| with(&from.chosen, k, i))
-                .collect(),
-            Move::Drop => (0..k).map(|slot| without(&from.chosen, slot)).collect(),
-            Move::Swap => (0..k)
-                .flat_map(|slot| {
-                    let kept = without(&from.chosen, slot);
-                    (0..n)
-                        .filter(|&i| self.clear(i, &kept))
-                        .map(|i| with(&kept, slot, i))
-                        .collect::<Vec<_>>()
-                })
-                .collect(),
+        let start = from.worst_point.unwrap_or(0);
+        let add = |kept: Vec<usize>| {
+            (0..n).filter_map(move |i| {
+                if !self.clear(i, &kept) {
+                    return None;
+                }
+                let mut next = Vec::with_capacity(kept.len() + 1);
+                next.extend_from_slice(&kept);
+                next.insert(kept.partition_point(|&j| j < i), i);
+                Some(next)
+            })
         };
-        self.best_separated(neighbors, from.worst_point.unwrap_or(0))
+        let drops = (0..k).map(|slot| without(&from.chosen, slot));
+        match kind {
+            Move::Add => self.best_separated(add(from.chosen.clone()), start),
+            Move::Drop => self.best_separated(drops, start),
+            Move::Swap => self.best_separated(drops.flat_map(add), start),
+        }
     }
 
     /// Both seed pairs and neighbors are already separated. Stop scanning
@@ -592,14 +593,6 @@ fn bit_words(flags: impl ExactSizeIterator<Item = bool>) -> Vec<u64> {
         words[j / 64] |= 1 << (j % 64);
     }
     words
-}
-
-/// `chosen` with `site` inserted at `slot`.
-fn with(chosen: &[usize], slot: usize, site: usize) -> Vec<usize> {
-    let mut next = chosen.to_vec();
-    next.insert(slot, site);
-    next.sort_unstable();
-    next
 }
 
 /// `chosen` without the entry at `slot`.

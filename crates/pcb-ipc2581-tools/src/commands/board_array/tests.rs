@@ -2308,6 +2308,9 @@ fn single_sided_thickness_uses_foil_and_core_without_mask() {
     assert_incomplete_stackup(&xml.replace(" thickness=\"0.035\"", ""));
     assert_incomplete_stackup(&xml.replace(" thickness=\"1.565\"", ""));
     assert_incomplete_stackup(&xml.replace(TOP_LAYER.trim(), SURFACE_LAYERS));
+    let internal = xml.replace("<Stackup name=", r#"<Layer name="IN1" layerFunction="SIGNAL" side="INTERNAL" polarity="POSITIVE"/><Stackup name="#)
+        .replace(r#"layerOrGroupRef="TOP""#, r#"layerOrGroupRef="IN1""#);
+    assert_incomplete_stackup(&internal);
 }
 
 #[test]

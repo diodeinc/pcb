@@ -37,13 +37,13 @@ pub(super) fn pockets(
     // A detached lip can oppose even a straight edge. At an attached
     // pocket's mouth, closing against that edge would eat tab landings.
     let radius = web_mm / 2.0;
-    let hull = convex_hull(board)?;
+    let notches = convex_hull(board)?.difference(nominal)?;
     let mut opposing = Vec::new();
     for pocket in clearance.connected_components() {
         opposing.push(if pocket.intersection(nominal)?.is_empty() {
             pocket
         } else {
-            pocket.intersection(&hull)?.difference(nominal)?
+            pocket.intersection(&notches)?
         });
     }
     let opposing = ContourSet::union_all(board.resolution, opposing)?;
@@ -103,16 +103,18 @@ fn convex_hull(region: &ContourSet) -> Result<ContourSet> {
 /// Bridge shallow scallops (e.g. successive antenna turns). Check each
 /// concavity independently so deeper recesses retain their material.
 fn smooth_pocket(pocket: ContourSet, radius: f64) -> Result<ContourSet> {
-    let hull = convex_hull(&pocket)?;
+    let bays = convex_hull(&pocket)?.difference(&pocket)?;
+    if bays.is_empty() {
+        return Ok(pocket);
+    }
     let limit = pocket.disk_dilate(radius)?;
-    let mut filled = Vec::new();
-    for bay in hull.difference(&pocket)?.connected_components() {
+    let mut filled = vec![pocket];
+    for bay in bays.connected_components() {
         if bay.difference(&limit)?.is_empty() {
             filled.push(bay);
         }
     }
-    filled.push(pocket);
-    Ok(ContourSet::union_all(hull.resolution, filled)?)
+    Ok(ContourSet::union_all(bays.resolution, filled)?)
 }
 
 /// A placement courtyard need not enclose the model (e.g. an SMA barrel).
@@ -182,6 +184,9 @@ pub(super) fn model_evidence(
             );
             Vec::new()
         });
+        if refs.is_empty() {
+            continue;
+        }
         // Match the STEP scene: IPC mirroring sets the local X axis,
         // but the mounting face determines the model's handedness.
         let side = design
@@ -291,6 +296,7 @@ fn project(
         model.rotate_deg.into(),
         (0.0, 0.0),
     );
+    let scale = DVec3::from_array(model.scale);
     let mut bounds = BBox::empty();
     let parts = mesh
         .submeshes
@@ -300,9 +306,7 @@ fn project(
                 .positions
                 .iter()
                 .map(|&v| {
-                    let p = transform.transform_point3(
-                        DVec3::from_array(v.map(f64::from)) * DVec3::from_array(model.scale),
-                    );
+                    let p = transform.transform_point3(DVec3::from_array(v.map(f64::from)) * scale);
                     bounds.include_point(Point::new(p.x, p.y));
                     p
                 })
@@ -314,6 +318,7 @@ fn project(
     if interior(bounds) {
         return Ok(ContourSet::empty(resolution));
     }
+    let center = bounds.center();
     let bottom = -thickness_mm - CLEARANCE_MM;
     let mut faces = Vec::new();
     let mut cap = Vec::new();
@@ -334,7 +339,7 @@ fn project(
                 for (&a, &b) in clipped.iter().zip(clipped.iter().cycle().skip(1)) {
                     if a.z == bottom && b.z == bottom && a != b {
                         cap.push(vec![
-                            [bounds.center().x, bounds.center().y],
+                            [center.x, center.y],
                             a.truncate().to_array(),
                             b.truncate().to_array(),
                         ]);
