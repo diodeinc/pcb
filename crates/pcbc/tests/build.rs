@@ -1267,6 +1267,52 @@ fn invalid_schematic_links_are_diagnosed_even_when_preload_cannot_start() {
 }
 
 #[test]
+fn only_a_schematic_project_not_generated_yet_passes_denied_warnings() {
+    // (files in the project directory, expected `sch.project` severity)
+    for (files, severity) in [
+        (&[][..], "advice"),
+        (&["datasheet.pdf"], "advice"),
+        (&["one.kicad_pro", "two.kicad_pro"], "warning"),
+        (&["NEW.kicad_pro"], "warning"),
+        (&["NEW.kicad_sch"], "warning"),
+        (&["NEW.kicad_pcb"], "warning"),
+    ] {
+        let mut sandbox = Sandbox::new().with_workspace();
+        sandbox.write("NEW.zen", "Project(name=\"NEW\", path=\"eda\")\n");
+        for file in files {
+            sandbox.write(format!("eda/{file}"), "{");
+        }
+        let output = sandbox
+            .run(
+                "pcbc",
+                [
+                    "build",
+                    "--offline",
+                    "-D",
+                    "warnings",
+                    "--diagnostics",
+                    "-",
+                    "NEW.zen",
+                ],
+            )
+            .stdout_capture()
+            .stderr_capture()
+            .unchecked()
+            .run()
+            .unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let diagnostics = report["NEW.zen"].as_array().unwrap();
+        assert_eq!(diagnostics.len(), 1, "{files:?}: {report}");
+        assert_eq!(diagnostics[0]["kind"], "sch.project", "{files:?}");
+        assert_eq!(diagnostics[0]["severity"], severity, "{files:?}");
+        let passes = severity == "advice";
+        assert_eq!(output.status.success(), passes, "{files:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stderr.contains("KiCad"), !passes, "{files:?}: {stderr}");
+    }
+}
+
+#[test]
 fn workspace_stdlib_directory_gets_the_prelude_and_binding_diagnostics() {
     let build = Sandbox::new()
         .with_workspace()

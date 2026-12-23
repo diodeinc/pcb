@@ -1,6 +1,6 @@
 //! Linked-schematic analysis surfaced as suppressible build diagnostics.
 
-use std::path::Path;
+use std::{fs, io, path::Path};
 
 use pcb_kicad_sch::analysis::inspect_schematic;
 use pcb_sch::Schematic;
@@ -10,7 +10,8 @@ use starlark::errors::EvalSeverity;
 use super::{KicadProject, schematic_project_path};
 
 /// Analyze the design's linked KiCad project, if any, and report every
-/// discrepancy as a `sch.*` warning attributed to the source file.
+/// discrepancy as a `sch.*` warning attributed to the source file. A project
+/// that `pcb apply` has not generated yet is only advice.
 pub fn linked_schematic_diagnostics(
     schematic: &Schematic,
     source_path: &Path,
@@ -32,6 +33,19 @@ pub fn linked_schematic_diagnostics(
         Ok(Some(analysis)) => analysis,
         Ok(None) => return Vec::new(),
         Err(error) => {
+            if let Ok(Some(directory)) = schematic_project_path(schematic)
+                && is_not_generated(&directory)
+            {
+                return vec![Diagnostic::categorized(
+                    &source_path.to_string_lossy(),
+                    &format!(
+                        "No KiCad schematic project in {} yet; run `pcb apply schematic` to generate it",
+                        directory.display()
+                    ),
+                    "sch.project",
+                    EvalSeverity::Advice,
+                )];
+            }
             return vec![warning(
                 source_path,
                 "sch.project",
@@ -50,6 +64,22 @@ pub fn linked_schematic_diagnostics(
             )
         })
         .collect()
+}
+
+/// Whether `directory` is missing or holds no KiCad project, schematic or board.
+/// A schematic or board without its project file is a broken project instead.
+fn is_not_generated(directory: &Path) -> bool {
+    match fs::read_dir(directory) {
+        Ok(mut entries) => entries.all(|entry| {
+            entry.is_ok_and(|entry| {
+                !matches!(
+                    entry.path().extension().and_then(|ext| ext.to_str()),
+                    Some("kicad_pro" | "kicad_sch" | "kicad_pcb")
+                )
+            })
+        }),
+        Err(error) => error.kind() == io::ErrorKind::NotFound,
+    }
 }
 
 fn warning(source_path: &Path, kind: &str, message: String) -> Diagnostic {

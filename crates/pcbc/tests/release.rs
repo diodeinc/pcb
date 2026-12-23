@@ -179,12 +179,19 @@ fn test_release_check_does_not_publish_or_modify_authored_sources() {
         .cmd("git", ["rev-parse", "--short", "HEAD"])
         .read()
         .unwrap();
-    for (source, severity) in [
+    for (source, expected) in [
         ("# Unsaved to Git\n", None),
-        ("fail(\"release-check diagnostic\")\n", Some("error")),
+        (
+            "fail(\"release-check diagnostic\")\n",
+            Some(("error", "release-check diagnostic")),
+        ),
+        (
+            "Project(name=\"TestBoard\", path=\"eda\")\n",
+            Some(("warning", "run `pcb apply schematic`")),
+        ),
         (
             "warn(\"release-check diagnostic\", kind=\"sch.mismatch\")\n",
-            Some("warning"),
+            Some(("warning", "release-check diagnostic")),
         ),
     ] {
         sb.write("boards/TestBoard.zen", source);
@@ -196,11 +203,11 @@ fn test_release_check_does_not_publish_or_modify_authored_sources() {
             .unchecked()
             .run()
             .unwrap();
-        assert_eq!(output.status.success(), severity.is_none());
+        assert_eq!(output.status.success(), expected.is_none());
         let report: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(report["schemaVersion"], 1);
         assert_eq!(report["version"], short_head);
-        let build = if severity.is_none() {
+        let build = if expected.is_none() {
             "passed"
         } else {
             "failed"
@@ -209,15 +216,10 @@ fn test_release_check_does_not_publish_or_modify_authored_sources() {
             report["stages"],
             serde_json::json!({ "build": build, "layout": "skipped" })
         );
-        if let Some(severity) = severity {
+        if let Some((severity, body)) = expected {
             let diagnostic = &report["diagnostics"][0];
             assert_eq!(diagnostic["severity"], severity);
-            assert!(
-                diagnostic["body"]
-                    .as_str()
-                    .unwrap()
-                    .contains("release-check diagnostic")
-            );
+            assert!(diagnostic["body"].as_str().unwrap().contains(body));
         }
         assert!(!sb.root_path().join("src/.pcb/releases").exists());
         assert_eq!(std::fs::read_dir(&temporary).unwrap().count(), 0);

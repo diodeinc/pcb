@@ -1034,31 +1034,59 @@ fn adds_an_uninitialized_linked_module_to_an_existing_project() {
 }
 
 #[test]
-fn rejects_pre_kicad_10_symbol_libraries() {
-    let workspace = tempfile::tempdir().unwrap();
-    let project_dir = workspace.path().join("hardware");
-    let mut netlist = linked_fixture(&project_dir);
-    let component = netlist
-        .instances
-        .values_mut()
-        .find(|instance| instance.kind == pcb_sch::InstanceKind::Component)
-        .expect("component");
-    assert!(matches!(
-        component.attributes.get("__symbol_value"),
-        Some(AttributeValue::String(_))
-    ));
-    component.attributes.remove("symbol_path");
-    component.attributes.insert(
-        ATTR_SYMBOL_FORMAT_VERSION.to_string(),
-        AttributeValue::Number(20211014.0),
-    );
+fn reads_symbols_with_the_meaning_of_their_library_format() {
+    // `~` was an empty name before 20250318, and `~X~` an overbar before 20210606.
+    // Pin numbers keep their spelling, or the netlist's pads would match no pin.
+    for (version, names) in [
+        (20210201, ["\"\"", "\"~{RESET}\""]),
+        (20211014, ["\"\"", "\"~RESET~\""]),
+        (20241209, ["\"\"", "\"~RESET~\""]),
+        (20251024, ["\"~\"", "\"~RESET~\""]),
+    ] {
+        let workspace = tempfile::tempdir().unwrap();
+        let mut netlist = linked_fixture(&workspace.path().join("hardware"));
+        for instance in netlist.instances.values_mut() {
+            if let Some(AttributeValue::Array(pads)) = instance.attributes.get_mut("pads") {
+                for pad in pads {
+                    *pad = match pad {
+                        AttributeValue::String(number) if number == "1" => {
+                            AttributeValue::String("~".to_string())
+                        }
+                        _ => AttributeValue::String("2~~".to_string()),
+                    };
+                }
+            }
+        }
+        for component in netlist.instances.values_mut() {
+            if component.kind != pcb_sch::InstanceKind::Component {
+                continue;
+            }
+            component.attributes.insert(
+                "__symbol_value".to_string(),
+                AttributeValue::String(
+                    r#"(symbol "Old" (symbol "Old_1_1"
+                        (pin passive line (at 0 3.81 270) (length 2.54) (name "~") (number "~"))
+                        (pin passive line (at 0 -3.81 90) (length 2.54) (name "~RESET~") (number "2~~"))))"#
+                        .to_string(),
+                ),
+            );
+            component.attributes.insert(
+                ATTR_SYMBOL_FORMAT_VERSION.to_string(),
+                AttributeValue::Number(version.into()),
+            );
+        }
 
-    let error = apply_linked_schematic(&netlist).unwrap_err();
+        let created = apply_linked_schematic(&netlist).unwrap().unwrap();
 
-    assert!(format!("{error:#}").contains(
-        "KiCad symbol-library format version 20211014; pcb apply supports KiCad 10+ symbols"
-    ));
-    assert!(!project_dir.exists());
+        let source = fs::read_to_string(&created.schematic_files[0]).unwrap();
+        for name in names {
+            assert!(
+                source.contains(&format!("(name {name}\n")),
+                "format {version} must write the pin name {name}:\n{source}"
+            );
+        }
+        assert!(!apply_linked_schematic(&netlist).unwrap().unwrap().changed);
+    }
 }
 
 #[test]
