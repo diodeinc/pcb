@@ -833,6 +833,54 @@ Resistor(name = "foo", P1 = Net("VCC_3V3"), P2 = Net("GND"))
     );
 }
 
+#[test]
+fn publish_board_stages_only_the_patches_it_uses() {
+    let mut sb = Sandbox::new();
+    sb.cwd("src")
+        .env("CI", "true")
+        .write(
+            "pcb.toml",
+            r#"[workspace]
+pcb-version = "0.4"
+
+[patch]
+"github.com/other/unused" = { path = "fork/unused" }
+"github.com/other/overridden" = { path = "fork/overridden" }
+"github.com/other/used" = { path = "fork/current" }
+"#,
+        )
+        .write("fork/unused/pcb.toml", "")
+        .write("fork/overridden/pcb.toml", "")
+        .write("boards/local/local.zen", "y = 1\n")
+        .write("fork/used/pcb.toml", "")
+        .write("fork/used/Used.zen", "A = io(Net)\n")
+        .write(
+            "boards/pcb.toml",
+            "[board]\nname = \"TestBoard\"\n\n[dependencies]\n\"github.com/other/used\" = \"1.0.0\"\n\"github.com/other/overridden\" = { path = \"local\" }\n",
+        )
+        .write(
+            "boards/TestBoard.zen",
+            "Used = Module(\"github.com/other/used/Used.zen\")\nUsed(name = \"U\", A = Net(\"N\"))\nload(\"github.com/other/overridden/local.zen\", \"y\")\n",
+        );
+    std::os::unix::fs::symlink("used", sb.default_cwd().join("fork/current")).unwrap();
+    sb.init_git().commit("Initial commit");
+
+    // Publishing validates the staged sources, so it fails if a staged patch is dangling.
+    sb.run("pcbc", source_only_args("boards/TestBoard.zen"))
+        .run()
+        .expect("publish should succeed");
+
+    let staged = sb
+        .default_cwd()
+        .join(find_staging_dir(&sb, "TestBoard"))
+        .join("src");
+    let manifest = std::fs::read_to_string(staged.join("pcb.toml")).unwrap();
+    assert!(!manifest.contains("other/unused"), "{manifest}");
+    assert!(!manifest.contains("other/overridden"), "{manifest}");
+    assert!(manifest.contains("path = \"fork/used\""), "{manifest}");
+    assert!(staged.join("fork/used/Used.zen").exists());
+}
+
 /// Test that `pcb publish` works when run from the board directory with a relative .zen path.
 /// Regression test: previously, `pcb publish DM0002.zen` from `boards/DM0002/` would fail
 /// because workspace discovery broke on the empty parent path.

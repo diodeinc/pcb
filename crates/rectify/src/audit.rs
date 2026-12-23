@@ -110,8 +110,6 @@ struct AuditRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     footprint_kind: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pipeline: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     model_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     predicted_rotate: Option<[i32; 3]>,
@@ -119,8 +117,6 @@ struct AuditRecord {
     predicted_offset: Option<[f64; 3]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     predicted_score: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    predicted_threshold_mm: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     translation_source: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -625,12 +621,10 @@ fn bench_record_to_audit_record(record: bench::EvalRecord, mode: BenchMode) -> A
         path: record.path,
         verdict,
         footprint_kind: record.footprint_kind,
-        pipeline: record.pipeline,
         model_path: record.model_path,
         predicted_rotate: record.predicted_rotate,
         predicted_offset: record.predicted_offset,
         predicted_score: record.predicted_score,
-        predicted_threshold_mm: record.predicted_threshold_mm,
         translation_source: record.translation_source,
         initial_rotate: record.initial_rotate,
         initial_offset: record.initial_offset,
@@ -663,12 +657,10 @@ mod tests {
             path: "foo.kicad_mod".into(),
             verdict: "offset_mismatch",
             footprint_kind: Some("smd_only"),
-            pipeline: Some("smd_contact"),
             model_path: Some("pkg/foo.step".into()),
             predicted_rotate: Some([90, 0, 0]),
             predicted_offset: Some([1.0, 2.0, 3.0]),
             predicted_score: Some(0.9),
-            predicted_threshold_mm: Some(0.1),
             translation_source: Some("fft".into()),
             initial_rotate: Some([180, 0, 0]),
             initial_offset: Some([4.0, 5.0, 6.0]),
@@ -691,12 +683,10 @@ mod tests {
             path: "foo.kicad_mod".into(),
             status,
             footprint_kind: Some("smd_only"),
-            pipeline: Some("smd_contact"),
             model_path: Some("pkg/foo.step".into()),
             predicted_rotate: Some([0, 0, 90]),
             predicted_offset: Some([1.0, 2.0, 3.0]),
             predicted_score: Some(0.9),
-            predicted_threshold_mm: Some(0.1),
             translation_source: Some("fft".into()),
             initial_rotate: Some([180, 0, 0]),
             initial_offset: Some([4.0, 5.0, 6.0]),

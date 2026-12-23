@@ -4057,6 +4057,7 @@ dependencies = [
  "notify",
  "odbpp",
  "open",
+ "path-slash",
  "pathdiff",
  "pcb-command-runner",
  "pcb-component-gen",

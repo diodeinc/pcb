@@ -48,11 +48,15 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 - `pcb apply schematic` keeps a symbol's undeclared De Morgan drawing when KiCad 10 saves the schematic.
 - `pcb sim` simulates a 0 ohm stdlib resistor as 1 milliohm, so it no longer hangs a transient or aborts it with "Timestep too small".
 - `pcb apply schematic` run twice no longer renames an embedded symbol alias the second time.
+- `pcb sync` records the dependencies of a package patched to a local path when the board reaches it only through a released package, so the board builds. `pcb mod why` and `pcb mod graph` show them too.
 - `pcb apply schematic` no longer fails after a placed symbol's `Path` is changed to another component to reuse its placement.
 - A symbol that `extends` another keeps the parent's Reference, Footprint, Datasheet and other built-in fields that KiCad saved empty on it, as after `kicad-cli sym upgrade`. An empty custom field still overrides the parent's, as in KiCad.
+- `[patch]` paths outside the workspace work, absolute or relative, and so do relative loads of the patched directory. `pcb sync`, `pcb migrate` and `pcb publish` leave the patched package alone, and publishing a board with such a patch fails.
+- A `[patch]` entry that cannot be applied is an error instead of being ignored: a path without a `pcb.toml`, a `branch` or `rev` patch, or a patch of another workspace package.
 - `pcb ipc interposer` puts USB pairs in the USB net class.
 - `pcb rectify`, `pcb gltf export` and `pcb step export` place the parts of STEP assemblies correctly when the file lists a part's two placements in swapped order, as HOOPS Exchange writes them. `pcb rectify` could report a correctly placed model as misplaced.
 - `pcb gltf export` and `pcb rectify` read STEP models with a zero-length arc on a circle, such as the Amphenol 10102166A812A microSD socket. `pcb gltf export` left such a model out.
+- `pcb rectify` flags far fewer correctly placed models and rarely suggests standing a part on edge. It weighs the drawn outline along with pads and drills, ignores thermal vias, and accepts an offset equal to the tolerance. `audit` and `bench` JSON records no longer carry `pipeline` and `predicted_threshold_mm`.
 - `pcb ipc interposer --route` keeps traces off GND pad escapes, fiducials, alignment keep-outs and the board edge, sets GND vias on the land rim, and repairs GND islands, retrying up to 3 times.
 - `pcb rectify check` and `pcb rectify fix` on several footprints list each one that could not be evaluated with the reason, in text and `--jsonl` output, instead of only counting them.
 

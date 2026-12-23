@@ -175,8 +175,7 @@ fn info_json(start_path: &Path) -> InfoJson {
     populate_package_file_discovery(&mut ws);
     errors.append(&mut ws.errors);
     let packages = ws
-        .packages
-        .iter()
+        .all_packages()
         .map(|(module_path, pkg)| {
             (
                 module_path.clone(),
@@ -213,10 +212,10 @@ fn metadata_for_workspace_package(
             .as_ref()
             .and_then(|board| board.path.as_ref())
             .and_then(|path| pathdiff::diff_paths(pkg.dir(&ws.root).join(path), &ws.root)),
-        tag_prefix: Some(pcb_zen::tags::compute_tag_prefix(
-            Some(&pkg.rel_path),
-            ws.path(),
-        )),
+        tag_prefix: ws
+            .packages
+            .contains_key(module_path)
+            .then(|| pcb_zen::tags::compute_tag_prefix(Some(&pkg.rel_path), ws.path())),
         config: pkg.config.clone(),
         published_at: pkg.published_at.clone(),
         preferred: pkg.preferred,
@@ -303,7 +302,7 @@ fn external_package_coord<'a>(
     let (module_path, version) = coord.rsplit_once('@')?;
     if module_path.is_empty()
         || version.is_empty()
-        || ws.packages.contains_key(module_path)
+        || ws.package(module_path).is_some()
         || pcb_zen_core::is_stdlib_module_path(module_path)
         || root.file_name().is_none_or(|name| name != version)
     {
@@ -345,6 +344,7 @@ fn populate_package_file_discovery(ws: &mut WorkspaceInfo) {
     let errors: Vec<_> = pcb_zen_core::workspace::with_readers(|| {
         ws.packages
             .par_iter_mut()
+            .chain(ws.outside_packages.par_iter_mut())
             .map(|(_, pkg)| {
                 let mut errors = Vec::new();
                 (pkg.entrypoints, pkg.symbol_files) =
@@ -448,9 +448,9 @@ fn print_human_readable(
     writeln!(writer)?;
 
     // Separate boards from other packages
-    let all_packages = ws.all_packages();
-    let (mut boards, mut other_packages): (Vec<_>, Vec<_>) = all_packages
-        .into_iter()
+    let (mut boards, mut other_packages): (Vec<_>, Vec<_>) = ws
+        .all_packages()
+        .map(|(_, pkg)| pkg)
         .partition(|p| p.config.board.is_some());
 
     // Sort by relative path

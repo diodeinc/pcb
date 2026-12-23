@@ -937,6 +937,62 @@ fn test_sync_check_writes_nothing_on_drift() {
     );
 }
 
+#[test]
+fn sync_fix_and_publish_leave_a_package_patched_from_outside_alone() {
+    // Nothing imports modules/M, so syncing this manifest would drop the entry.
+    let outside_manifest = "[dependencies]\n\"github.com/acme/ws/modules/M\" = \"0.1.0\"\n";
+    // `pcb fix` would drop the redundant name.
+    let outside_source = "value = config(\"value\", str, default = \"10k\")\nA = io(Net)\n";
+    let mut sandbox = Sandbox::new();
+    sandbox
+        .write("dep/pcb.toml", outside_manifest)
+        .write("dep/DEP.zen", outside_source)
+        .write(
+            "ws/pcb.toml",
+            format!("{PCB_TOML}repository = \"github.com/acme/ws\"\n[patch]\n\"github.com/other/dep\" = {{ path = \"../dep\" }}\n"),
+        )
+        .write("ws/modules/M/pcb.toml", "")
+        .write("ws/modules/M/M.zen", "A = io(Net)\n")
+        .write("ws/boards/B/pcb.toml", "")
+        .write(
+            "ws/boards/B/B.zen",
+            "Dep = Module(\"github.com/other/dep/DEP.zen\")\nDep(name = \"D\", A = Net(\"N\"))\n",
+        )
+        .cwd("ws")
+        .init_git()
+        .commit("feat: add workspace");
+
+    let output = run_pcbc_unchecked(&mut sandbox, ["sync"]);
+    assert!(output.status.success(), "{}", command_output(&output));
+    assert_eq!(
+        read_sandbox_file(&sandbox, "../dep/pcb.toml"),
+        outside_manifest
+    );
+    assert!(
+        read_sandbox_file(&sandbox, "boards/B/pcb.toml").contains("\"github.com/other/dep\""),
+        "the board still records the patched dependency"
+    );
+
+    let output = run_pcbc_unchecked(&mut sandbox, ["fix"]);
+    assert!(output.status.success(), "{}", command_output(&output));
+    assert_eq!(
+        read_sandbox_file(&sandbox, "../dep/DEP.zen"),
+        outside_source
+    );
+
+    let output = run_pcbc_unchecked(&mut sandbox, ["publish", "--check", "--bump=minor"]);
+    assert!(output.status.success(), "{}", command_output(&output));
+    let plan: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let mut paths: Vec<_> = plan["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|package| package["path"].as_str().unwrap())
+        .collect();
+    paths.sort();
+    assert_eq!(paths, ["boards/B", "modules/M"]);
+}
+
 /// `pcb update` is disabled; use `pcb add -u` instead.
 #[test]
 fn test_update_rejected_on_hydrated_workspace() {
@@ -1237,5 +1293,134 @@ fn test_relative_load_between_released_packages() {
             "expected the board to build with {vendor:?}:\n{}",
             command_output(&build)
         );
+    }
+}
+
+/// The board reaches the patched package B only through released A. The local B adds a
+/// dependency on C, on D through a workspace package, and on A itself. Its
+/// manifest still lists E, which its source dropped, and syncing only the board keeps that.
+#[test]
+fn test_sync_follows_patched_package_behind_released_package() {
+    const LEAF_ZEN: &str = "P = io(Net)\n";
+    for patch_dir in ["fork/B", "local/B", "../B"] {
+        let mut sandbox = Sandbox::new();
+        let mut released = sandbox.git_fixture("https://github.com/acme/reg.git");
+        for leaf in ["C", "D", "E"] {
+            released
+                .write(format!("{leaf}/pcb.toml"), "")
+                .write(format!("{leaf}/{leaf}.zen"), LEAF_ZEN);
+        }
+        released
+            .write(
+                "A/pcb.toml",
+                "[dependencies]\n\"github.com/acme/reg/B\" = \"1.0.0\"\n",
+            )
+            .write("A/Leaf.zen", LEAF_ZEN)
+            .write(
+                "A/A.zen",
+                "B = Module(\"github.com/acme/reg/B/B.zen\")\nP = io(Net)\nB(name = \"B\", P = P)\n",
+            )
+            .write(
+                "B/pcb.toml",
+                "[dependencies]\n\"github.com/acme/reg/E\" = \"1.0.0\"\n",
+            )
+            .write(
+                "B/B.zen",
+                "E = Module(\"github.com/acme/reg/E/E.zen\")\nP = io(Net)\nE(name = \"E\", P = P)\n",
+            )
+            .commit("release");
+        for package in ["A", "B", "C", "D", "E"] {
+            released.tag(format!("{package}/v1.0.0"), false);
+        }
+        released.push_mirror();
+
+        sandbox
+            .cwd("ws")
+            .write(
+                "pcb.toml",
+                format!(
+                    "{PCB_TOML}repository = \"github.com/example/demo\"\n\n[patch]\n\"github.com/acme/reg/B\" = {{ path = \"{patch_dir}\" }}\n"
+                ),
+            )
+            .write(
+                format!("{patch_dir}/pcb.toml"),
+                r#"[dependencies]
+"github.com/acme/reg/A" = "1.0.0"
+"github.com/acme/reg/C" = "1.0.0"
+"github.com/acme/reg/E" = "1.0.0"
+"github.com/example/demo/modules/M" = "0.1.0"
+"#,
+            )
+            .write(
+                format!("{patch_dir}/B.zen"),
+                r#"
+C = Module("github.com/acme/reg/C/C.zen")
+M = Module("github.com/example/demo/modules/M/M.zen")
+Leaf = Module("github.com/acme/reg/A/Leaf.zen")
+P = io(Net)
+C(name = "C", P = P)
+M(name = "M", P = P)
+Leaf(name = "L", P = P)
+"#,
+            )
+            .write(
+                "modules/M/pcb.toml",
+                "[dependencies]\n\"github.com/acme/reg/D\" = \"1.0.0\"\n",
+            )
+            .write(
+                "modules/M/M.zen",
+                "D = Module(\"github.com/acme/reg/D/D.zen\")\nP = io(Net)\nD(name = \"D\", P = P)\n",
+            )
+            .write("board/pcb.toml", "")
+            .write(
+                "board/board.zen",
+                "A = Module(\"github.com/acme/reg/A/A.zen\")\nA(name = \"A\", P = Net(\"N\"))\n",
+            );
+
+        sandbox.cwd("ws/board").sync();
+        let build = run_pcbc_unchecked(&mut sandbox, ["build", "--offline", "board.zen"]);
+        assert!(
+            build.status.success(),
+            "build after syncing only the board, with B patched to {patch_dir}:\n{}",
+            command_output(&build)
+        );
+
+        sandbox.cwd("ws").sync();
+        assert_eq!(
+            read_sandbox_file(&sandbox, "board/pcb.toml"),
+            r#"[dependencies]
+"github.com/acme/reg/A" = "1.0.0"
+
+[dependencies.indirect]
+"github.com/acme/reg/B@1" = "1.0.0"
+"github.com/acme/reg/C@1" = "1.0.0"
+"github.com/acme/reg/D@1" = "1.0.0"
+"github.com/acme/reg/E@1" = "1.0.0"
+"#,
+            "board manifest with B patched to {patch_dir}"
+        );
+        for args in [
+            vec!["sync", "--check"],
+            vec!["build", "--offline", "board/board.zen"],
+        ] {
+            let output = run_pcbc_unchecked(&mut sandbox, args.clone());
+            assert!(
+                output.status.success(),
+                "{args:?} with B patched to {patch_dir}:\n{}",
+                command_output(&output)
+            );
+        }
+
+        sandbox.cwd("ws/board");
+        for dependency in ["C", "D", "E"] {
+            let dependency = format!("github.com/acme/reg/{dependency}");
+            let why = run_pcbc_unchecked(&mut sandbox, ["mod", "why", &dependency]);
+            let path = format!("\ngithub.com/acme/reg/B@1.0.0\n{dependency}@1.0.0\n");
+            assert!(
+                command_output(&why).contains(&path),
+                "{}",
+                command_output(&why)
+            );
+        }
     }
 }

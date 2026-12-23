@@ -399,6 +399,7 @@ mod tests {
             cache_dir: PathBuf::new(),
             config: Some(config),
             packages,
+            outside_packages: BTreeMap::new(),
             errors: vec![],
         }
     }

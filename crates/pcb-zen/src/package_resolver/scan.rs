@@ -95,8 +95,7 @@ pub(crate) struct WorkspacePackageIndex {
 impl WorkspacePackageIndex {
     pub(crate) fn new(workspace_info: &crate::WorkspaceInfo) -> Self {
         let package_dirs = workspace_info
-            .packages
-            .iter()
+            .all_packages()
             .map(|(url, pkg)| {
                 let dir = pkg.dir(&workspace_info.root);
                 (dir.canonicalize().unwrap_or(dir), url.clone())
