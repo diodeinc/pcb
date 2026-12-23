@@ -2156,14 +2156,15 @@ fn model_relief_uses_the_placed_body_without_repacking() {
         .replace("<LayerFeature", &format!(r#"<Component refDes="J1" part="jack" layerRef="BOTTOM" mountType="SMT">
           <NonstandardAttribute name="diode.model.0.sha256" type="STRING" value="{sha}"/>
           <NonstandardAttribute name="diode.model.0.scale" type="STRING" value="2,1,1"/>
-          <NonstandardAttribute name="diode.model.0.offset_mm" type="STRING" value="1,0,8"/>
+          <NonstandardAttribute name="diode.model.0.offset_mm" type="STRING" value="1,0,0"/>
           <Xform mirror="true"/><Location x="1" y="6"/></Component><LayerFeature"#))
         .replace("<Set polarity", "<Set componentRef=\"J1\" polarity");
     let res = Resolution::default();
     let route = |xml: &str| {
         let ipc = Ipc2581::parse(xml).unwrap();
         let layout = primary_board_layout(&ipc, res).unwrap();
-        let (options, _) = auto_board_array_options(&ipc, &layout, None).unwrap();
+        let (options, _) =
+            auto_board_array_options(&ipc, &layout.design, layout.bbox, None).unwrap();
         let placed = placement::place(&ipc, &placement::PRESET, Some(&options), res).unwrap();
         (options.board_margin_mm, placed.slot)
     };
@@ -2178,6 +2179,20 @@ fn model_relief_uses_the_placed_body_without_repacking() {
     assert!(slot.contains_point(Point::new(-4.4, 5.0)));
     assert!(!slot.contains_point(Point::new(-4.6, 5.0)));
     assert!(!slot.contains_point(Point::new(-2.0, 2.0)));
+
+    // The mirrored body starts 0.05 mm off the mounting face. Only the
+    // nearer of these placements enters the half-millimetre clearance.
+    for (z, cuts) in [(0.44, true), (0.46, false), (-8.0, false)] {
+        let (same_margin, shifted) = route(&xml.replace("1,0,0\"/>", &format!("1,0,{z}\"/>")));
+        assert_eq!(margin, same_margin);
+        assert_eq!(shifted.contains_point(Point::new(-3.0, 5.0)), cuts);
+    }
+    // Both end faces lie outside the slab. The vertical walls still
+    // enclose solid material all the way through the board.
+    let spanning = xml
+        .replace("2,1,1", "2,1,6")
+        .replace("1,0,0\"/>", "1,0,-3\"/>");
+    assert!(route(&spanning).1.contains_point(Point::new(-3.0, 5.0)));
 
     // Even a body ending inside the 1.4 mm slot needs its full clearance.
     let (_, shallow) = route(&xml.replace("2,1,1", "0.6,1,1"));
@@ -2231,7 +2246,7 @@ fn courtyard_without_a_model_only_reserves_space() {
     let xml = board_fixture_with_courtyard_mm(7.0, -5.0, 27.0, 15.0);
     let ipc = Ipc2581::parse(&xml).unwrap();
     let layout = primary_board_layout(&ipc, Resolution::default()).unwrap();
-    let (options, _) = auto_board_array_options(&ipc, &layout, None).unwrap();
+    let (options, _) = auto_board_array_options(&ipc, &layout.design, layout.bbox, None).unwrap();
     assert_eq!(options.board_margin_mm.right, 19.0);
     let preset = &placement::PRESET;
     let placed = placement::place(&ipc, preset, Some(&options), Resolution::default()).unwrap();
@@ -2433,6 +2448,51 @@ fn mouse_bite_relief_checks_the_actual_fiducial_openings() {
             .contains("board-cell fiducial")
     );
     panel(9.0).unwrap();
+}
+
+#[test]
+fn mouse_bite_relief_uses_only_rails_available_to_every_copy() {
+    // Automatic analysis must use the actual single-column sheet, not a
+    // hypothetical neighbour that would block this 7 mm overhang.
+    let single = board_with_bodies(&[(298.0, 3.0, 307.0, 7.0)]).replace(
+        &rectangle(0.0, 0.0, 13.0, 10.0),
+        &rectangle(0.0, 0.0, 300.0, 190.0),
+    );
+    placement::analyze(&single, &placement::PRESET, Resolution::default()).unwrap();
+
+    let right = board_with_bodies(&[(30.0, 3.0, 39.0, 7.0)]).replace(
+        &rectangle(0.0, 0.0, 13.0, 10.0),
+        &rectangle(0.0, 0.0, 32.0, 10.0),
+    );
+    let bottom = board_with_bodies(&[(4.0, -7.0, 9.0, 2.0)]);
+    let panel = |xml: &str, columns, rows, rails| {
+        create_board_array(
+            xml,
+            &options(columns, rows, BoardMarginMm::all(5.0), rails),
+            false,
+            Separation::MouseBite,
+            BoardSerial::Skip,
+            Resolution::default(),
+        )
+    };
+    let rails = BoardMarginMm::all(25.0);
+    panel(&right, 1, 2, rails).unwrap();
+    panel(&bottom, 2, 1, rails).unwrap();
+    for (xml, cols, rows, side) in [(&right, 2, 1, "right"), (&bottom, 1, 2, "bottom")] {
+        let err = panel(xml, cols, rows, rails).unwrap_err();
+        assert!(err.to_string().contains(&format!("margin {side}")), "{err}");
+    }
+    // A wide opposite rail cannot compensate for a protected tooling band.
+    let narrow = BoardMarginMm {
+        right: 5.0,
+        ..rails
+    };
+    assert!(
+        panel(&right, 1, 2, narrow)
+            .unwrap_err()
+            .to_string()
+            .contains("margin right")
+    );
 }
 
 #[test]
@@ -2889,7 +2949,8 @@ fn rail_art_spec(xml: &str, sheet: AutoSheetSize, labels: &ArrayLabels) -> (Boar
     let resolution = Resolution::default();
     let ipc = Ipc2581::parse(xml).unwrap();
     let root = primary_board_layout(&ipc, resolution).unwrap();
-    let (options, panelization) = auto_board_array_options(&ipc, &root, Some(sheet)).unwrap();
+    let (options, panelization) =
+        auto_board_array_options(&ipc, &root.design, root.bbox, Some(sheet)).unwrap();
     let mut spec = build_board_array_spec(
         &ipc,
         root,

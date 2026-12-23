@@ -105,6 +105,25 @@ pub struct BoardArrayCreateOptions {
     pub edge_rail_mm: BoardMarginMm,
 }
 
+impl BoardArrayCreateOptions {
+    /// A common routing window for every copy. A repeated axis is bounded
+    /// by the next cell; an exposed side can use the rail up to the outer
+    /// tooling band. Neither the pitch nor the board datum moves.
+    fn routing_margin(&self) -> BoardMarginMm {
+        let mut margin = self.board_margin_mm;
+        let rail = self.edge_rail_mm;
+        if self.columns == 1 {
+            margin.left += rail.left - MIN_EDGE_RAIL_WIDTH_MM;
+            margin.right += rail.right - MIN_EDGE_RAIL_WIDTH_MM;
+        }
+        if self.rows == 1 {
+            margin.top += rail.top - MIN_EDGE_RAIL_WIDTH_MM;
+            margin.bottom += rail.bottom - MIN_EDGE_RAIL_WIDTH_MM;
+        }
+        margin
+    }
+}
+
 /// How boards separate from the array: scored lines, or routed slots bridged
 /// by perforated tabs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -374,7 +393,7 @@ pub fn create_auto_board_array(
 ) -> Result<PanelCreation> {
     let ipc = Ipc2581::parse(xml).context("Failed to parse IPC-2581 input")?;
     let board = primary_board_layout(&ipc, resolution)?;
-    let (options, panelization) = auto_board_array_options(&ipc, &board, sheet)?;
+    let (options, panelization) = auto_board_array_options(&ipc, &board.design, board.bbox, sheet)?;
     let mut spec = build_board_array_spec(
         &ipc,
         board,
@@ -397,12 +416,13 @@ pub fn create_auto_board_array(
 
 fn auto_board_array_options(
     ipc: &Ipc2581,
-    board: &PrimaryBoardLayout,
+    design: &Design,
+    bbox: BBox,
     sheet: Option<AutoSheetSize>,
 ) -> Result<(BoardArrayCreateOptions, Panelization)> {
-    let board_margin = auto_board_margin(ipc, &board.design, board.bbox)?;
-    let board_width = board.bbox.width();
-    let board_height = board.bbox.height();
+    let board_margin = auto_board_margin(ipc, design, bbox)?;
+    let board_width = bbox.width();
+    let board_height = bbox.height();
 
     let plan = match sheet {
         Some(sheet) => Some(auto_board_array_plan_for_sheet(
@@ -429,25 +449,15 @@ fn auto_board_array_options(
             },
         ),
         None => (
-            minimum_auto_options(1, 1, board_margin),
+            BoardArrayCreateOptions {
+                columns: 1,
+                rows: 1,
+                board_margin_mm: board_margin,
+                edge_rail_mm: BoardMarginMm::all(MIN_EDGE_RAIL_WIDTH_MM),
+            },
             Panelization::AutoMinimumPanel,
         ),
     })
-}
-
-/// The tightest array automatic panelization produces around boards with
-/// `board_margin_mm`: the narrowest edge rails.
-fn minimum_auto_options(
-    columns: u32,
-    rows: u32,
-    board_margin_mm: BoardMarginMm,
-) -> BoardArrayCreateOptions {
-    BoardArrayCreateOptions {
-        columns,
-        rows,
-        board_margin_mm,
-        edge_rail_mm: BoardMarginMm::all(MIN_EDGE_RAIL_WIDTH_MM),
-    }
 }
 
 /// Bound the rail width by the deepest pocket on each side, including
@@ -743,14 +753,10 @@ fn build_board_array_spec(
                     })
                 })
                 .collect::<Vec<_>>();
-            let cell = BBox::new(
-                root.bbox.min - Point::new(board_margin.left, board_margin.bottom),
-                root.bbox.max + Point::new(board_margin.right, board_margin.top),
-            );
             if let Some(points) = tooling::board_cell_fiducials(&grid, board_margin) {
                 let slot = placement.slot.prepare_query();
                 for (x, y) in points {
-                    let center = cell.min + Point::new(x, y);
+                    let center = Point::new(x - board_offset_x, y - board_offset_y);
                     ensure!(
                         slot.signed_distance(center)
                             .is_some_and(|d| d.mm >= FIDUCIAL_MASK_OPENING_DIAMETER_MM / 2.0),
@@ -760,6 +766,11 @@ fn build_board_array_spec(
                     );
                 }
             }
+            let routing = options.routing_margin();
+            let cell = BBox::new(
+                root.bbox.min - Point::new(routing.left, routing.bottom),
+                root.bbox.max + Point::new(routing.right, routing.top),
+            );
             let tabs =
                 mouse_bite::generate(&placement, cell, &stock, &offsets, preset, resolution)?;
             // Declared, so DFM does not hold them to the limits of a board NPTH.
@@ -917,9 +928,8 @@ fn validate_options(
                 );
             }
         }
-        // The slot and the frame a tab lands on are cut from the board's own
-        // margin, so a routed board never reaches a neighbour's material or
-        // the tooling in the edge rails.
+        // The nominal slot and landing must fit the margin. Placement checks
+        // deeper component pockets against the shared routing window.
         Separation::MouseBite => {
             let (slot, landing) = (
                 placement::PRESET.routing_gap_mm,

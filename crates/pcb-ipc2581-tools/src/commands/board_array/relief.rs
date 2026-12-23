@@ -114,6 +114,7 @@ pub(super) fn model_evidence(
     ipc: &Ipc2581,
     design: &Design,
     board: &ContourSet,
+    thickness_mm: f64,
 ) -> Result<Vec<Evidence>> {
     let (_, step) = board_step(&design.geometry).context("missing board step")?;
     let source = ipc
@@ -196,7 +197,7 @@ pub(super) fn model_evidence(
         .par_iter()
         .map(|(model, instances)| {
             let data = payloads.get(model.sha256.as_str())?;
-            project(model, data, board.resolution, |bounds| {
+            project(model, data, board.resolution, thickness_mm, |bounds| {
                 instances.iter().all(|&at| inside(bounds.transformed(at)))
             })
             .inspect_err(|err| {
@@ -228,12 +229,13 @@ pub(super) fn model_evidence(
     Ok(evidence)
 }
 
-/// Project the real STEP faces along Z. Giving every triangle the same
-/// winding makes a nonzero fill their union, even on overlapping shells.
+/// Model-local Z points out of the mounting face on either board side.
+/// Clip before projecting so tall housings and mated parts clear the frame.
 fn project(
     model: &ComponentModelRef,
     data: &str,
     resolution: Resolution,
+    thickness_mm: f64,
     interior: impl FnOnce(BBox) -> bool,
 ) -> Result<ContourSet> {
     ensure!(
@@ -269,7 +271,7 @@ fn project(
                         DVec3::from_array(v.map(f64::from)) * DVec3::from_array(model.scale),
                     );
                     bounds.include_point(Point::new(p.x, p.y));
-                    [p.x, p.y]
+                    p
                 })
                 .collect();
             (points, part.indices)
@@ -279,26 +281,66 @@ fn project(
     if interior(bounds) {
         return Ok(ContourSet::empty(resolution));
     }
-    let mut triangles = Vec::new();
+    let bottom = -thickness_mm - CLEARANCE_MM;
+    let mut faces = Vec::new();
+    let mut cap = Vec::new();
+    let mut clipped = Vec::with_capacity(5);
+    let mut slab = Vec::with_capacity(5);
     for (points, indices) in parts {
         for indices in indices.as_chunks::<3>().0 {
-            let mut ring = indices.map(|i| points[i as usize]).to_vec();
+            let triangle = indices.map(|i| points[i as usize]);
+            if triangle.iter().all(|p| p.z > CLEARANCE_MM) || triangle.iter().all(|p| p.z < bottom)
+            {
+                continue;
+            }
+            clip_z(&triangle, bottom, true, &mut clipped);
+            // A solid spanning both planes can have only vertical walls in
+            // the slab. Close its lower section with oriented edge fans:
+            // radial edges cancel under nonzero fill, preserving holes.
+            if triangle.iter().any(|p| p.z <= bottom) {
+                for (&a, &b) in clipped.iter().zip(clipped.iter().cycle().skip(1)) {
+                    if a.z == bottom && b.z == bottom && a != b {
+                        cap.push(vec![
+                            [bounds.center().x, bounds.center().y],
+                            a.truncate().to_array(),
+                            b.truncate().to_array(),
+                        ]);
+                    }
+                }
+            }
+            clip_z(&clipped, CLEARANCE_MM, false, &mut slab);
+            let mut ring: Vec<_> = slab.iter().map(|p| p.truncate().to_array()).collect();
             let area = ring_signed_area(&ring);
             if area < 0.0 {
                 ring.reverse();
             }
             if area != 0.0 {
-                triangles.push(ring);
+                faces.push(ring);
             }
         }
     }
     // Collapse adjacent faces in batches before overlaying complex parts.
-    let batches = triangles
+    let mut batches = faces
         .into_par_iter()
         .chunks(2048)
         .map(|rings| ContourSet::from_rings(rings, FillRule::NonZero, resolution))
         .collect::<Result<Vec<_>, _>>()?;
-    let projection = ContourSet::union_all(resolution, batches)?;
-    ensure!(!projection.is_empty(), "empty STEP projection");
-    Ok(projection)
+    batches.push(ContourSet::from_rings(cap, FillRule::NonZero, resolution)?);
+    Ok(ContourSet::union_all(resolution, batches)?)
+}
+
+fn clip_z(input: &[DVec3], z: f64, above: bool, output: &mut Vec<DVec3>) {
+    output.clear();
+    let inside = |p: DVec3| if above { p.z >= z } else { p.z <= z };
+    for (&a, &b) in input.iter().zip(input.iter().cycle().skip(1)) {
+        if inside(a) {
+            output.push(a);
+        }
+        if inside(a) != inside(b) {
+            let (lo, hi) = if a.z < b.z { (a, b) } else { (b, a) };
+            let mut crossing = lo.lerp(hi, (z - lo.z) / (hi.z - lo.z));
+            crossing.z = z;
+            output.push(crossing);
+        }
+    }
 }

@@ -125,13 +125,12 @@ pub(super) fn place(
     let prepared = eligibility::prepare(ipc, &imported, preset.footprint(), resolution)?;
     let substrate = &prepared.substrate;
     let bbox = substrate.bbox();
-    let tightest;
+    let automatic;
     let options = match options {
         Some(options) => options,
         None => {
-            let margin = super::auto_board_margin(ipc, &imported, bbox)?;
-            tightest = super::minimum_auto_options(2, 2, margin);
-            &tightest
+            automatic = super::auto_board_array_options(ipc, &imported, bbox, None)?.0;
+            &automatic
         }
     };
     drop(imported);
@@ -170,7 +169,10 @@ pub(super) fn place(
         left: bbox.min.x - bounds.min.x,
         right: bounds.max.x - bbox.max.x,
     };
-    for ((side, depth), (_, margin)) in gap.sides().into_iter().zip(options.board_margin_mm.sides())
+    for ((side, depth), (_, margin)) in gap
+        .sides()
+        .into_iter()
+        .zip(options.routing_margin().sides())
     {
         let required = depth + preset.frame_landing_mm;
         ensure!(

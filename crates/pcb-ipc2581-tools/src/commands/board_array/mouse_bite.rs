@@ -3,9 +3,9 @@
 //! slot, and their break holes. The array spec turns the removal into profile
 //! cutouts and the holes into non-plated drills.
 //!
-//! Every board margin holds its slot and the frame its tabs land on, so one
-//! board cell is all a tab ever meets: the geometry is built once, in the
-//! board's own coordinates, and repeated with the cell. Each tab comes from
+//! The routing window includes only material available to every copy, so
+//! geometry is built once in board coordinates and repeated with the cell.
+//! Each tab comes from
 //! the single-tab builder in pcb-ir, given the board, the cell's frame and a
 //! local window of both; the holes and break rows are the builder's, and the
 //! removal is the builder's own routed void of the slot around every neck, so

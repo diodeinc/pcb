@@ -129,7 +129,12 @@ pub(super) fn prepare(
     }
     let substrate = board_substrate(imported, resolution)?;
     let (mut evidence, ignored_footprints) = courtyard_evidence(imported, resolution)?;
-    let models = super::relief::model_evidence(ipc, imported, &substrate)?;
+    let models = super::relief::model_evidence(
+        ipc,
+        imported,
+        &substrate,
+        thickness_mm.unwrap_or(super::placement::PRESET.default_thickness_mm),
+    )?;
     let bodies = ContourSet::union_all(resolution, models.iter().map(|m| m.region.clone()))?;
     evidence.extend(models);
     evidence.extend(edge_plating_evidence(
