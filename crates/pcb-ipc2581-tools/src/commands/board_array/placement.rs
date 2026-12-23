@@ -23,6 +23,9 @@ use select::{Model, Physics};
 /// Opinionated placement preset, in millimeters and newtons. Not user knobs.
 #[derive(Debug, Clone, Copy, serde::Serialize)]
 pub struct Preset {
+    /// Include embedded STEP bodies in tab exclusion and frame routing.
+    #[serde(skip)]
+    pub component_relief: bool,
     /// Tab width along the outline: neck plus router shoulders.
     pub tab_width_mm: f64,
     /// How far the perforations reach into the board.
@@ -51,6 +54,7 @@ pub struct Preset {
 }
 
 pub const PRESET: Preset = Preset {
+    component_relief: false,
     tab_width_mm: SparkFunShallow::NECK_WIDTH_MM + 2.0 * SparkFunShallow::CUTTER_RADIUS_MM,
     inward_mm: 0.2,
     routing_gap_mm: 1.4,
@@ -76,6 +80,13 @@ pub const PRESET: Preset = Preset {
 };
 
 impl Preset {
+    pub const fn new(component_relief: bool) -> Self {
+        Self {
+            component_relief,
+            ..PRESET
+        }
+    }
+
     /// The band checked for obstacles: the tab from its perforations to its
     /// frame landing.
     pub fn footprint(&self) -> OutlineFootprint {
@@ -122,12 +133,24 @@ pub(super) fn place(
     resolution: Resolution,
 ) -> Result<Placement> {
     let imported = eligibility::import_board(ipc, resolution)?;
-    let prepared = eligibility::prepare(ipc, &imported, preset.footprint(), resolution)?;
+    let prepared = eligibility::prepare(
+        ipc,
+        &imported,
+        preset.footprint(),
+        preset.component_relief,
+        resolution,
+    )?;
     let substrate = &prepared.substrate;
     let bbox = substrate.bbox();
     let automatic;
     let options = match options {
         Some(options) => options,
+        None if !preset.component_relief => &super::BoardArrayCreateOptions {
+            columns: 2,
+            rows: 2,
+            board_margin_mm: BoardMarginMm::all(super::MIN_BOARD_CELL_FIDUCIAL_MARGIN_MM),
+            edge_rail_mm: BoardMarginMm::all(super::MIN_EDGE_RAIL_WIDTH_MM),
+        },
         None => {
             automatic = super::auto_board_array_options(ipc, &imported, bbox, None)?.0;
             &automatic
@@ -141,45 +164,56 @@ pub(super) fn place(
     );
     let board = filled_outline(substrate);
     let nominal = board.disk_dilate(preset.routing_gap_mm)?;
-    let overhang = prepared.bodies.difference(&board)?;
-    let clearance = overhang
-        .disk_dilate(super::relief::CLEARANCE_MM)?
-        .difference(&board)?;
-    let pockets = super::relief::pockets(
-        &overhang,
-        &clearance,
-        &board,
-        &nominal,
-        preset.physics.neck_width_mm,
-    )?;
-    let slot = filled_outline(&nominal.union(&pockets)?);
-    let mut sites = candidates::find_with_slot(
-        substrate,
-        &nominal,
-        &slot,
-        &prepared.intervals,
-        preset,
-        resolution,
-    )?;
-    let loads = candidates::load_points(substrate, preset.load_point_spacing_mm);
-    let bounds = slot.bbox();
-    let gap = BoardMarginMm {
-        top: bounds.max.y - bbox.max.y,
-        bottom: bbox.min.y - bounds.min.y,
-        left: bbox.min.x - bounds.min.x,
-        right: bounds.max.x - bbox.max.x,
+    let (slot, clearance, gap, mut sites) = if preset.component_relief {
+        let overhang = prepared.bodies.difference(&board)?;
+        let clearance = overhang
+            .disk_dilate(super::relief::CLEARANCE_MM)?
+            .difference(&board)?;
+        let pockets = super::relief::pockets(
+            &overhang,
+            &clearance,
+            &board,
+            &nominal,
+            preset.physics.neck_width_mm,
+        )?;
+        let slot = filled_outline(&nominal.union(&pockets)?);
+        let bounds = slot.bbox();
+        let gap = BoardMarginMm {
+            top: bounds.max.y - bbox.max.y,
+            bottom: bbox.min.y - bounds.min.y,
+            left: bbox.min.x - bounds.min.x,
+            right: bounds.max.x - bbox.max.x,
+        };
+        for ((side, depth), (_, margin)) in gap
+            .sides()
+            .into_iter()
+            .zip(options.routing_margin().sides())
+        {
+            let required = depth + preset.frame_landing_mm;
+            ensure!(
+                margin + super::EPSILON >= required,
+                "increase board margin {side} to at least {required:.3} mm for component relief and frame landing"
+            );
+        }
+        let sites = candidates::find_with_slot(
+            substrate,
+            &nominal,
+            &slot,
+            &prepared.intervals,
+            preset,
+            resolution,
+        )?;
+        (slot, clearance, gap, sites)
+    } else {
+        let sites = candidates::find(substrate, &prepared.intervals, preset, resolution)?;
+        (
+            nominal,
+            ContourSet::empty(resolution),
+            BoardMarginMm::all(preset.routing_gap_mm),
+            sites,
+        )
     };
-    for ((side, depth), (_, margin)) in gap
-        .sides()
-        .into_iter()
-        .zip(options.routing_margin().sides())
-    {
-        let required = depth + preset.frame_landing_mm;
-        ensure!(
-            margin + super::EPSILON >= required,
-            "increase board margin {side} to at least {required:.3} mm for component relief and frame landing"
-        );
-    }
+    let loads = candidates::load_points(substrate, preset.load_point_spacing_mm);
     let rail_width_mm = super::narrowest_rail_mm(options, gap);
     // Cross rails sit one board span apart, so the rail a tab lands on is
     // held that far apart at worst.
@@ -192,10 +226,11 @@ pub(super) fn place(
         preset.min_separation_mm,
     );
     let choose = |sites: &candidates::Sites| {
-        select::select(
+        select::select_with_recovery(
             &sites.candidates.iter().map(|c| c.site).collect::<Vec<_>>(),
             &loads,
             &model,
+            preset.component_relief,
         )
     };
     let mut selection = choose(&sites);
@@ -274,10 +309,11 @@ pub fn analyze(xml: &str, preset: &Preset, resolution: Resolution) -> Result<Val
 pub fn execute(
     input: &std::path::Path,
     output: &std::path::Path,
+    component_relief: bool,
     resolution: Resolution,
 ) -> Result<()> {
     let xml = crate::utils::file::load_ipc_file(input)?;
-    let report = analyze(&xml, &PRESET, resolution)?;
+    let report = analyze(&xml, &Preset::new(component_relief), resolution)?;
     let mut json = serde_json::to_vec_pretty(&report)?;
     json.push(b'\n');
     if output.as_os_str() == "-" {

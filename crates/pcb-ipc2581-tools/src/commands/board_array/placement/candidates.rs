@@ -63,7 +63,12 @@ pub(super) fn find_with_slot(
 ) -> Result<Sites> {
     let boundary = BoundaryQuery::new(substrate, TOLERANCE)?;
     let reach = preset.routing_gap_mm + preset.frame_landing_mm;
-    let frame = ContourSet::rectangle(slot.bbox().expand(reach), resolution).difference(slot)?;
+    let bounds = if preset.component_relief {
+        slot.bbox().expand(reach)
+    } else {
+        substrate.bbox().expand(reach + 1.0)
+    };
+    let frame = ContourSet::rectangle(bounds, resolution).difference(slot)?;
     let checker = Checker {
         substrate,
         nominal,
@@ -207,10 +212,14 @@ impl Checker<'_> {
         // pocket may take a shoulder, but must leave the entire neck.
         let end = p.routing_gap_mm + p.frame_landing_mm;
         let shoulders = self.strip(site, p.tab_width_mm, p.routing_gap_mm, end)?;
-        let landing = self.strip(site, p.physics.neck_width_mm, p.routing_gap_mm, end)?;
-        if !shoulders.intersection(self.nominal)?.is_empty()
-            || !landing.difference(self.frame)?.is_empty()
-        {
+        let supported = if p.component_relief {
+            let landing = self.strip(site, p.physics.neck_width_mm, p.routing_gap_mm, end)?;
+            shoulders.intersection(self.nominal)?.is_empty()
+                && landing.difference(self.frame)?.is_empty()
+        } else {
+            shoulders.difference(self.frame)?.is_empty()
+        };
+        if !supported {
             return Ok(Some("no frame material beyond the slot".into()));
         }
         Ok(None)

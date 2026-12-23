@@ -2148,6 +2148,8 @@ fn board_with_bodies(rects: &[(f64, f64, f64, f64)]) -> String {
     )
 }
 
+const RELIEF: placement::Preset = placement::Preset::new(true);
+
 #[test]
 fn relief_follows_the_mounting_face_independently_of_ipc_mirroring() {
     let xml = board_with_bodies(&[(5.0, 7.8, 7.0, 9.8)]);
@@ -2161,7 +2163,7 @@ fn relief_follows_the_mounting_face_independently_of_ipc_mirroring() {
                 ),
             );
         let ipc = Ipc2581::parse(&xml).unwrap();
-        placement::place(&ipc, &placement::PRESET, None, Resolution::default())
+        placement::place(&ipc, &RELIEF, None, Resolution::default())
             .unwrap()
             .slot
             .contains_point(probe)
@@ -2199,13 +2201,13 @@ fn model_relief_uses_the_placed_body_without_repacking() {
         let layout = primary_board_layout(&ipc, res).unwrap();
         let (options, _) =
             auto_board_array_options(&ipc, &layout.design, layout.bbox, None).unwrap();
-        let placed = placement::place(&ipc, &placement::PRESET, Some(&options), res).unwrap();
+        let placed = placement::place(&ipc, &RELIEF, Some(&options), res).unwrap();
         (options.board_margin_mm, placed.slot)
     };
     let (margin, slot) = route(&xml);
     // The 4.5 mm relief plus landing fits the automatic 8 mm left margin.
     // The shared rail is 8 + 5 - 4.5 - 1.4 mm wide.
-    let report = placement::analyze(&xml, &placement::PRESET, res).unwrap();
+    let report = placement::analyze(&xml, &RELIEF, res).unwrap();
     let width = report["placement"]["model"]["rail_width_mm"]
         .as_f64()
         .unwrap();
@@ -2247,7 +2249,7 @@ fn model_relief_uses_the_placed_body_without_repacking() {
             &interior,
             None,
             false,
-            Separation::MouseBite,
+            Separation::MouseBiteWithRelief,
             BoardSerial::Skip,
             None,
             res
@@ -2276,7 +2278,7 @@ fn model_relief_uses_the_placed_body_without_repacking() {
 }
 
 fn assert_stackup_thickness(xml: &str, expected: f64) {
-    let report = placement::analyze(xml, &placement::PRESET, Resolution::default()).unwrap();
+    let report = placement::analyze(xml, &RELIEF, Resolution::default()).unwrap();
     let placement = &report["placement"];
     assert_eq!(placement["thickness_source"], "stackup");
     let thickness = placement["model"]["thickness_mm"].as_f64().unwrap();
@@ -2287,7 +2289,7 @@ fn assert_stackup_thickness(xml: &str, expected: f64) {
 }
 
 fn assert_incomplete_stackup(xml: &str) {
-    let err = placement::analyze(xml, &placement::PRESET, Resolution::default()).unwrap_err();
+    let err = placement::analyze(xml, &RELIEF, Resolution::default()).unwrap_err();
     assert!(err.to_string().contains("tab stiffness"), "{err}");
 }
 
@@ -2341,7 +2343,7 @@ fn thick_stackup_relief_uses_the_span_between_copper_surfaces() {
         );
     let cuts = |xml: &str| {
         let ipc = Ipc2581::parse(xml).unwrap();
-        placement::place(&ipc, &placement::PRESET, None, Resolution::default())
+        placement::place(&ipc, &RELIEF, None, Resolution::default())
             .unwrap()
             .slot
             .contains_point(Point::new(15.5, 5.0))
@@ -2385,7 +2387,7 @@ fn multiple_stackups_never_select_relief_by_declaration_order() {
         let xml = board_with_bodies(&[(x, 3.0, x + 4.0, 7.0)])
             .replace("<Location x=", r#"<NonstandardAttribute name="diode.model.0.offset_mm" type="STRING" value="0,0,-4.5"/><Location x="#)
             .replace(SURFACE_LAYERS, &format!("{SURFACE_LAYERS}{stackups}"));
-        placement::analyze(&xml, &placement::PRESET, Resolution::default())
+        placement::analyze(&xml, &RELIEF, Resolution::default())
     };
     for stackups in [format!("{thin}{thick}"), format!("{thick}{thin}")] {
         // Only the rigid region reaches this tongue, 2.94 mm below the face.
@@ -2408,7 +2410,7 @@ fn courtyard_without_a_model_only_reserves_space() {
     let layout = primary_board_layout(&ipc, Resolution::default()).unwrap();
     let (options, _) = auto_board_array_options(&ipc, &layout.design, layout.bbox, None).unwrap();
     assert_eq!(options.board_margin_mm.right, 19.0);
-    let preset = &placement::PRESET;
+    let preset = &RELIEF;
     let placed = placement::place(&ipc, preset, Some(&options), Resolution::default()).unwrap();
     let nominal = placed.board.disk_dilate(preset.routing_gap_mm).unwrap();
     assert!(placed.slot.difference(&nominal).unwrap().is_empty());
@@ -2419,7 +2421,7 @@ fn relieved_rail_analysis_uses_the_remaining_shared_width() {
     let analyze = |end| {
         placement::analyze(
             &board_with_bodies(&[(11.0, 3.0, end, 7.0)]),
-            &placement::PRESET,
+            &RELIEF,
             Resolution::default(),
         )
     };
@@ -2439,7 +2441,7 @@ fn relieved_rail_analysis_uses_the_remaining_shared_width() {
 #[test]
 fn relieved_tab_shoulder_keeps_the_component_clear() {
     let res = Resolution::default();
-    let preset = &placement::PRESET;
+    let preset = &RELIEF;
     let ipc = Ipc2581::parse(&board_with_bodies(&[(11.0, 5.51, 14.0, 8.0)])).unwrap();
     let mut placed = placement::place(&ipc, preset, None, res).unwrap();
     // Force a first choice that clears the nominal footprint by 0.01 mm.
@@ -2462,13 +2464,17 @@ fn mouse_bite_relief_clears_only_the_frame_under_overhangs() {
 
     let resolution = Resolution::default();
     let options = options(2, 2, BoardMarginMm::all(8.0), BoardMarginMm::all(20.0));
-    for end in [16.0, 13.8] {
+    for (end, separation) in [
+        (16.0, Separation::MouseBite),
+        (16.0, Separation::MouseBiteWithRelief),
+        (13.8, Separation::MouseBiteWithRelief),
+    ] {
         let xml = board_with_bodies(&[(11.0, 3.0, end, 7.0)]);
         let panel = create_board_array(
             &xml,
             &options,
             false,
-            Separation::MouseBite,
+            separation,
             BoardSerial::Skip,
             resolution,
         )
@@ -2495,7 +2501,10 @@ fn mouse_bite_relief_clears_only_the_frame_under_overhangs() {
                 let cut = |u, v| void.contains_point(Point::new(x + u, y + v));
                 assert!(!cut(12.99, 5.0)); // finished board
                 assert!(cut(13.1, 5.0));
-                assert_eq!(cut(16.4, 5.0), end == 16.0);
+                assert_eq!(
+                    cut(16.4, 5.0),
+                    end == 16.0 && separation == Separation::MouseBiteWithRelief
+                );
                 assert!(!cut(16.6, 5.0));
                 assert!(!cut(15.0, 1.0)); // adjacent frame
                 assert!(!cut(14.5, 2.3)); // tab landing beside the pocket mouth
@@ -2515,13 +2524,7 @@ fn detached_pockets_only_bridge_thin_webs_to_the_outline() {
         let x = 14.4 + gap + 0.5;
         let xml = board_with_bodies(&[(x, 3.0, x + 1.2, 7.0)]);
         let ipc = Ipc2581::parse(&xml).unwrap();
-        let placed = placement::place(
-            &ipc,
-            &placement::PRESET,
-            Some(&layout),
-            Resolution::default(),
-        )
-        .unwrap();
+        let placed = placement::place(&ipc, &RELIEF, Some(&layout), Resolution::default()).unwrap();
         assert!(placed.slot.contains_point(Point::new(x + 0.6, 5.0)));
         assert_eq!(
             placed
@@ -2540,13 +2543,8 @@ fn adjacent_pockets_clear_thin_frame_fingers_but_keep_wide_ones() {
         let xml = board_with_bodies(&[(11.0, 1.0, 35.0, 3.0), (11.0, 3.0 + gap, 35.0, 9.0)]);
         let ipc = Ipc2581::parse(&xml).unwrap();
         let layout_options = options(1, 1, BoardMarginMm::all(25.0), BoardMarginMm::all(5.0));
-        let layout = placement::place(
-            &ipc,
-            &placement::PRESET,
-            Some(&layout_options),
-            Resolution::default(),
-        )
-        .unwrap();
+        let layout =
+            placement::place(&ipc, &RELIEF, Some(&layout_options), Resolution::default()).unwrap();
         // 35.4 is near the outer wall: even there the merged pocket
         // should run straight across instead of tracking the scallop.
         for x in [14.6, 25.0, 34.0, 35.4] {
@@ -2582,8 +2580,7 @@ fn mouse_bite_relief_reaches_inside_a_notch_without_changing_the_board() {
     };
     let xml = notched((9.0, 3.0, 11.0, 8.0));
     let ipc = Ipc2581::parse(&xml).unwrap();
-    let placement =
-        placement::place(&ipc, &placement::PRESET, None, Resolution::default()).unwrap();
+    let placement = placement::place(&ipc, &RELIEF, None, Resolution::default()).unwrap();
     assert!(placement.board.contains_point(Point::new(10.0, 3.9)));
     assert!(!placement.board.contains_point(Point::new(10.0, 4.1)));
     assert!(!placement.sites.frame.contains_point(Point::new(10.0, 8.0)));
@@ -2592,7 +2589,7 @@ fn mouse_bite_relief_reaches_inside_a_notch_without_changing_the_board() {
     // Only the clearance extends past the slot, leaving a 1.7 mm finger.
     let shallow = notched((4.0, 5.0, 6.3, 9.0)).replace("x=\"15\"", "x=\"9.9\"");
     let ipc = Ipc2581::parse(&shallow).unwrap();
-    let placed = placement::place(&ipc, &placement::PRESET, None, Resolution::default()).unwrap();
+    let placed = placement::place(&ipc, &RELIEF, None, Resolution::default()).unwrap();
     assert!(!placed.sites.frame.contains_point(Point::new(7.6, 7.5)));
 
     // A pocket leaves a thin peninsula against the opposite wall's slot.
@@ -2600,8 +2597,7 @@ fn mouse_bite_relief_reaches_inside_a_notch_without_changing_the_board() {
     for (end, keep) in [(11.75, false), (10.5, true)] {
         let variant = notched((6.0, 3.0, end, 11.0));
         let ipc = Ipc2581::parse(&variant).unwrap();
-        let placed =
-            placement::place(&ipc, &placement::PRESET, None, Resolution::default()).unwrap();
+        let placed = placement::place(&ipc, &RELIEF, None, Resolution::default()).unwrap();
         assert_eq!(
             placed.sites.frame.contains_point(Point::new(13.0, 7.5)),
             keep
@@ -2622,7 +2618,7 @@ fn mouse_bite_relief_checks_the_actual_fiducial_openings() {
             &xml,
             &options,
             false,
-            Separation::MouseBite,
+            Separation::MouseBiteWithRelief,
             BoardSerial::Skip,
             Resolution::default(),
         )
@@ -2644,7 +2640,7 @@ fn mouse_bite_relief_uses_only_rails_available_to_every_copy() {
         &rectangle(0.0, 0.0, 13.0, 10.0),
         &rectangle(0.0, 0.0, 300.0, 190.0),
     );
-    placement::analyze(&single, &placement::PRESET, Resolution::default()).unwrap();
+    placement::analyze(&single, &RELIEF, Resolution::default()).unwrap();
 
     let right = board_with_bodies(&[(30.0, 3.0, 39.0, 7.0)]).replace(
         &rectangle(0.0, 0.0, 13.0, 10.0),
@@ -2656,7 +2652,7 @@ fn mouse_bite_relief_uses_only_rails_available_to_every_copy() {
             xml,
             &options(columns, rows, BoardMarginMm::all(5.0), rails),
             false,
-            Separation::MouseBite,
+            Separation::MouseBiteWithRelief,
             BoardSerial::Skip,
             Resolution::default(),
         )
@@ -2687,7 +2683,7 @@ fn mouse_bite_relief_cannot_consume_the_next_cell() {
         &board_with_bodies(&[(11.0, 3.0, 17.0, 7.0)]),
         &options(2, 2, BoardMarginMm::all(4.0), BoardMarginMm::all(20.0)),
         false,
-        Separation::MouseBite,
+        Separation::MouseBiteWithRelief,
         BoardSerial::Skip,
         Resolution::default(),
     )

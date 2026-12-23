@@ -130,6 +130,8 @@ impl BoardArrayCreateOptions {
 pub enum Separation {
     VScore,
     MouseBite,
+    /// Clear overhanging STEP bodies from the mouse-bite frame.
+    MouseBiteWithRelief,
 }
 
 /// Whether each board gets an area for its own serial, marked after
@@ -405,7 +407,7 @@ pub fn create_auto_board_array(
     )?;
     if let Some(labels) = rail_art {
         ensure!(
-            separation == Separation::MouseBite,
+            separation != Separation::VScore,
             "rail artwork is drawn on mouse-bite arrays only"
         );
         rail_art::add_rail_art(&mut spec, &ipc, xml, labels, resolution)
@@ -739,8 +741,8 @@ fn build_board_array_spec(
             );
             SeparationPlan::VScore { spec_name }
         }
-        Separation::MouseBite => {
-            let preset = &placement::PRESET;
+        Separation::MouseBite | Separation::MouseBiteWithRelief => {
+            let preset = &placement::Preset::new(separation == Separation::MouseBiteWithRelief);
             let placement = placement::place(ipc, preset, Some(options), resolution)?;
             let stock = array_stock(array_width, array_height, resolution)?;
             let offsets = (0..rows)
@@ -753,7 +755,9 @@ fn build_board_array_spec(
                     })
                 })
                 .collect::<Vec<_>>();
-            if let Some(points) = tooling::board_cell_fiducials(&grid, board_margin) {
+            if !placement.clearance.is_empty()
+                && let Some(points) = tooling::board_cell_fiducials(&grid, board_margin)
+            {
                 let slot = placement.slot.prepare_query();
                 for (x, y) in points {
                     let center = Point::new(x - board_offset_x, y - board_offset_y);
@@ -766,7 +770,11 @@ fn build_board_array_spec(
                     );
                 }
             }
-            let routing = options.routing_margin();
+            let routing = if preset.component_relief {
+                options.routing_margin()
+            } else {
+                board_margin
+            };
             let cell = BBox::new(
                 root.bbox.min - Point::new(routing.left, routing.bottom),
                 root.bbox.max + Point::new(routing.right, routing.top),
@@ -930,7 +938,7 @@ fn validate_options(
         }
         // The nominal slot and landing must fit the margin. Placement checks
         // deeper component pockets against the shared routing window.
-        Separation::MouseBite => {
+        Separation::MouseBite | Separation::MouseBiteWithRelief => {
             let (slot, landing) = (
                 placement::PRESET.routing_gap_mm,
                 placement::PRESET.frame_landing_mm,

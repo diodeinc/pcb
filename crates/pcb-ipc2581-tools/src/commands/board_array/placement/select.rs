@@ -210,8 +210,17 @@ const EXHAUSTIVE_BUDGET: f64 = 3.0e7;
 /// returns a set; check `violations`, which also name the outline no tab set
 /// holds.
 pub fn select(sites: &[Site], loads: &[Point], model: &Model) -> Selection {
+    select_with_recovery(sites, loads, model, false)
+}
+
+pub(in crate::commands::board_array) fn select_with_recovery(
+    sites: &[Site],
+    loads: &[Point],
+    model: &Model,
+    swap_blocked: bool,
+) -> Selection {
     let evaluator = Evaluator::new(sites, loads, model);
-    let mut selection = evaluator.fewest();
+    let mut selection = evaluator.fewest(swap_blocked);
     if let Some(unholdable) = evaluator.unholdable() {
         selection.violations.push(unholdable);
         selection.proven = false;
@@ -304,9 +313,9 @@ impl<'a> Evaluator<'a> {
     }
 
     /// The fewest tabs, as `select` describes.
-    fn fewest(&self) -> Selection {
+    fn fewest(&self, swap_blocked: bool) -> Selection {
         let n = self.sites.len();
-        let mut greedy = self.greedy();
+        let mut greedy = self.greedy(swap_blocked);
         let largest = if greedy.satisfied() {
             greedy.chosen.len()
         } else {
@@ -351,7 +360,7 @@ impl<'a> Evaluator<'a> {
     /// helps, then drop and swap tabs while that keeps the limit and lowers
     /// the deflection. Moves only ever offer sites clear of the tabs kept, so
     /// a separation violation never has to be repaired.
-    fn greedy(&self) -> Selection {
+    fn greedy(&self, swap_blocked: bool) -> Selection {
         let n = self.sites.len();
         let seeds = (0..n)
             .map(|a| vec![a])
@@ -364,12 +373,13 @@ impl<'a> Evaluator<'a> {
             // An earlier tab may exclude every site that can reach the
             // worst load. More distant tabs can stiffen the rigid plane
             // indefinitely without ever fixing that local bending.
-            let blocked = incumbent.worst_point.is_some_and(|j| {
-                !(0..n).any(|i| {
-                    self.within_reach[i][j / 64] & (1 << (j % 64)) != 0
-                        && (incumbent.chosen.contains(&i) || self.clear(i, &incumbent.chosen))
-                })
-            });
+            let blocked = swap_blocked
+                && incumbent.worst_point.is_some_and(|j| {
+                    !(0..n).any(|i| {
+                        self.within_reach[i][j / 64] & (1 << (j % 64)) != 0
+                            && (incumbent.chosen.contains(&i) || self.clear(i, &incumbent.chosen))
+                    })
+                });
             let kind = if blocked { Move::Swap } else { Move::Add };
             match self.best_neighbor(&incumbent, kind) {
                 Some(better) if better.better_than(&incumbent) => incumbent = better,
@@ -712,7 +722,7 @@ mod tests {
         let (outline, mut sites) = rectangle(60.0, 30.0, 5.0);
         // A connector occupies the first 25 mm of the bottom edge.
         sites.retain(|s| s.point.y != 0.0 || s.point.x >= 25.0);
-        let selection = select(&sites, &outline, &model(0.7));
+        let selection = select_with_recovery(&sites, &outline, &model(0.7), true);
         assert!(selection.satisfied(), "{selection:?}");
     }
 

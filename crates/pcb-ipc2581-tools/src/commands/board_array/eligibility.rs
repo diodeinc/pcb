@@ -90,7 +90,7 @@ enum Courtyard {
 pub fn analyze(xml: &str, footprint: OutlineFootprint, resolution: Resolution) -> Result<Value> {
     let ipc = Ipc2581::parse(xml).context("Failed to parse IPC-2581 input")?;
     let imported = import_board(&ipc, resolution)?;
-    let mut report = prepare(&ipc, &imported, footprint, resolution)?.report();
+    let mut report = prepare(&ipc, &imported, footprint, false, resolution)?.report();
     report["source_xml_sha256"] = json!(hex::encode(Sha256::digest(xml.as_bytes())));
     Ok(report)
 }
@@ -104,6 +104,7 @@ pub(super) fn prepare(
     ipc: &Ipc2581,
     imported: &Design,
     footprint: OutlineFootprint,
+    component_relief: bool,
     resolution: Resolution,
 ) -> Result<Prepared> {
     // Keep small substrate cutouts and courtyard regions; accuracy remains the
@@ -125,43 +126,16 @@ pub(super) fn prepare(
     }
     let substrate = board_substrate(imported, resolution)?;
     let (mut evidence, ignored_footprints) = courtyard_evidence(imported, resolution)?;
-    let accessor = crate::accessors::IpcAccessor::new(ipc);
-    // The solver models one plate. Use the weakest region: bending
-    // rigidity scales with thickness cubed, regardless of declaration order.
-    let mut thickness_mm: Option<f64> = None;
-    let mut span_mm = None;
-    for (index, region) in imported.stackups.iter().enumerate() {
-        let nominal = region
-            .overall_thickness
+    let (thickness_mm, models) = if component_relief {
+        relief_evidence(ipc, imported, &substrate)?
+    } else {
+        let nominal = imported
+            .stackups
+            .first()
+            .and_then(|s| s.overall_thickness)
             .filter(|t| t.is_finite() && *t > 0.0);
-        // Only a single region gives an unambiguous pair of mounting planes.
-        let section = accessor
-            .stackup_details_at(index)
-            .and_then(|s| crate::step::board_section(imported, &s));
-        if imported.stackups.len() == 1 {
-            span_mm = section
-                .as_ref()
-                .map(|s| s.surface.1 - s.surface.0)
-                .filter(|mm| mm.is_finite() && *mm > 0.0);
-        }
-        if let Some(t) = nominal.or_else(|| section.as_ref()?.measured_span_mm) {
-            thickness_mm = Some(thickness_mm.map_or(t, |min| min.min(t)));
-        } else if imported.stackups.len() > 1
-            || region.overall_thickness.is_some()
-            || region.layers.iter().any(|layer| layer.thickness.is_some())
-        {
-            bail!(
-                "unsupported input: tab stiffness requires an overall thickness or complete layer thicknesses for stackup {}",
-                imported.resolve(region.name)
-            );
-        }
-    }
-    let models = super::relief::model_evidence(
-        ipc,
-        imported,
-        &substrate,
-        span_mm.unwrap_or(super::placement::PRESET.default_thickness_mm),
-    )?;
+        (nominal, Vec::new())
+    };
     let bodies = ContourSet::union_all(resolution, models.iter().map(|m| m.region.clone()))?;
     evidence.extend(models);
     evidence.extend(edge_plating_evidence(
@@ -198,6 +172,51 @@ pub(super) fn prepare(
             .map(|d| (format!("{:?}", d.severity), d.message.clone()))
             .collect(),
     })
+}
+
+fn relief_evidence(
+    ipc: &Ipc2581,
+    imported: &Design,
+    substrate: &ContourSet,
+) -> Result<(Option<f64>, Vec<Evidence>)> {
+    let accessor = crate::accessors::IpcAccessor::new(ipc);
+    // The solver models one plate. Use the weakest region: bending
+    // rigidity scales with thickness cubed, regardless of declaration order.
+    let mut thickness_mm: Option<f64> = None;
+    let mut span_mm = None;
+    for (index, region) in imported.stackups.iter().enumerate() {
+        let nominal = region
+            .overall_thickness
+            .filter(|t| t.is_finite() && *t > 0.0);
+        // Only a single region gives an unambiguous pair of mounting planes.
+        let section = accessor
+            .stackup_details_at(index)
+            .and_then(|s| crate::step::board_section(imported, &s));
+        if imported.stackups.len() == 1 {
+            span_mm = section
+                .as_ref()
+                .map(|s| s.surface.1 - s.surface.0)
+                .filter(|mm| mm.is_finite() && *mm > 0.0);
+        }
+        if let Some(t) = nominal.or_else(|| section.as_ref()?.measured_span_mm) {
+            thickness_mm = Some(thickness_mm.map_or(t, |min| min.min(t)));
+        } else if imported.stackups.len() > 1
+            || region.overall_thickness.is_some()
+            || region.layers.iter().any(|layer| layer.thickness.is_some())
+        {
+            bail!(
+                "unsupported input: tab stiffness requires an overall thickness or complete layer thicknesses for stackup {}",
+                imported.resolve(region.name)
+            );
+        }
+    }
+    let models = super::relief::model_evidence(
+        ipc,
+        imported,
+        substrate,
+        span_mm.unwrap_or(super::placement::PRESET.default_thickness_mm),
+    )?;
+    Ok((thickness_mm, models))
 }
 
 const TOLERANCE: QueryTolerance = QueryTolerance {

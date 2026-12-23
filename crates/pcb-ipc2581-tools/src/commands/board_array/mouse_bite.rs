@@ -75,7 +75,12 @@ pub(super) fn generate(
             cache = candidates.iter().map(|_| OnceCell::new()).collect();
             kept = (0..candidates.len()).collect();
             let sites: Vec<_> = candidates.iter().map(|c| c.site).collect();
-            selection = select::select(&sites, &placement.loads, &placement.model);
+            selection = select::select_with_recovery(
+                &sites,
+                &placement.loads,
+                &placement.model,
+                preset.component_relief,
+            );
             continue;
         }
         ensure!(
@@ -98,7 +103,12 @@ pub(super) fn generate(
         let (c, error) = match built {
             Ok(tabs) => {
                 let necks = ContourSet::union_all(strict, tabs.iter().map(|tab| tab.neck.clone()))?;
-                let voids = routable_components(&routed_void(&slot, &necks)?);
+                let routed = routed_void(&slot, &necks)?;
+                let voids = if preset.component_relief {
+                    routable_components(&routed)
+                } else {
+                    routed.connected_components()
+                };
                 let Some(i) = blocked_clearance(&placement.clearance, &voids, &tabs)? else {
                     break (tabs, candidates[kept[selection.chosen[0]]].site, voids);
                 };
@@ -116,7 +126,12 @@ pub(super) fn generate(
         ));
         kept.retain(|&k| k != c);
         let sites: Vec<_> = kept.iter().map(|&i| candidates[i].site).collect();
-        selection = select::select(&sites, &placement.loads, &placement.model);
+        selection = select::select_with_recovery(
+            &sites,
+            &placement.loads,
+            &placement.model,
+            preset.component_relief,
+        );
     };
     let warning = (!selection.satisfied()).then(|| {
         format!(
