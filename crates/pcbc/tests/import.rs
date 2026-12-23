@@ -1170,7 +1170,16 @@ fn import_keeps_instance_sourcing_designators_and_bom_membership() {
         let at = schematic.rfind("(in_bom yes)").unwrap();
         format!("{}(in_pos_files no) {}", &schematic[..at], &schematic[at..])
     };
-    for (source, expected) in [(&schematic, 0), (&excluded_instance, 1)] {
+    // A footprint that excludes itself does so for every instance, whatever their symbols say.
+    let excluded_footprint = excluded_instance.replace(
+        "Resistor_SMD:R_0402_1005Metric",
+        "NetTie:NetTie-2_SMD_Pad0.5mm",
+    );
+    for (source, expected) in [
+        (&schematic, 0),
+        (&excluded_instance, 1),
+        (&excluded_footprint, 3),
+    ] {
         sandbox.write("layout.kicad_sch", source);
         for args in [
             &["import", "layout.kicad_sch", "out", "--force"][..],

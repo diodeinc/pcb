@@ -663,6 +663,7 @@ fn resolve_standalone_footprints(
     type ResolvedFootprint = (
         BTreeMap<KiCadPinNumber, ImportLayoutPad>,
         ImportFootprintGeometry,
+        Vec<String>,
     );
     let mut resolved_by_fpid: BTreeMap<String, Option<ResolvedFootprint>> = BTreeMap::new();
 
@@ -738,6 +739,16 @@ fn resolve_standalone_footprints(
                     .with_context(|| format!("Failed to read footprint {}", path.display()))?;
                 let pads = parse_standalone_footprint_pads(&footprint_text)
                     .with_context(|| format!("Failed to parse footprint {fpid}"))?;
+                let excluded = pcb_sexpr::kicad::footprint::exclusions(&footprint_text);
+                let attrs = [
+                    (excluded.bom, "exclude_from_bom"),
+                    (excluded.pos, "exclude_from_pos_files"),
+                ];
+                let attrs: Vec<String> = attrs
+                    .into_iter()
+                    .filter(|(set, _)| *set)
+                    .map(|(_, name)| name.to_string())
+                    .collect();
                 let geometry = if copy_to_component {
                     ImportFootprintGeometry::LibraryFile(footprint_text)
                 } else {
@@ -745,7 +756,7 @@ fn resolve_standalone_footprints(
                 };
                 resolved_by_fpid
                     .entry(fpid.to_string())
-                    .or_insert(Some((pads, geometry)))
+                    .or_insert(Some((pads, geometry, attrs)))
                     .as_ref()
                     .expect("just inserted a resolved footprint")
             }
@@ -759,7 +770,7 @@ fn resolve_standalone_footprints(
             at: None,
             sheetname: None,
             sheetfile: None,
-            attrs: Vec::new(),
+            attrs: resolved.2.clone(),
             properties: BTreeMap::new(),
             pads: resolved.0.clone(),
             footprint_geometry: resolved.1.clone(),

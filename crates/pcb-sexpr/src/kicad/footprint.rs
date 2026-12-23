@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, fmt, ops::ControlFlow};
+use std::{collections::BTreeSet, fmt};
 
 use sha2::{Digest, Sha256};
 
@@ -114,7 +114,6 @@ fn scan_pad_numbers(source: &str, non_plated: bool) -> BTreeSet<String> {
         {
             out.insert(number.into_owned());
         }
-        ControlFlow::Continue(())
     });
     out
 }
@@ -134,21 +133,20 @@ pub fn exclusions(source: &str) -> FootprintExclusions {
             .strip_prefix("attr")
             .filter(|rest| rest.starts_with(|c: char| c.is_ascii_whitespace()))
         else {
-            return ControlFlow::Continue(());
+            return;
         };
         for token in attr.split(')').next().unwrap_or(attr).split_whitespace() {
             // KiCad 5 wrote `virtual` for both.
             out.bom |= matches!(token, "exclude_from_bom" | "virtual");
             out.pos |= matches!(token, "exclude_from_pos_files" | "virtual");
         }
-        ControlFlow::Break(())
     });
     out
 }
 
 /// Calls `visit` with the text after the `(` of each direct child list of the
-/// footprint, until it breaks.
-fn scan_children(source: &str, mut visit: impl FnMut(&str) -> ControlFlow<()>) {
+/// footprint.
+fn scan_children(source: &str, mut visit: impl FnMut(&str)) {
     let bytes = source.as_bytes();
     let mut depth = 0usize;
     let mut pos = 0usize;
@@ -179,8 +177,8 @@ fn scan_children(source: &str, mut visit: impl FnMut(&str) -> ControlFlow<()>) {
             _ => {
                 depth += 1;
                 pos = at + 1;
-                if depth == 2 && visit(&source[pos..]).is_break() {
-                    return;
+                if depth == 2 {
+                    visit(source[pos..].trim_start());
                 }
             }
         }
@@ -595,6 +593,12 @@ mod tests {
                 r#"(descr "\"(attr virtual)") (model "m" (attr virtual)) (attr exclude_from_bom)"#
             ),
             (true, false)
+        );
+        // The layout reader accepts these too.
+        assert_eq!(read("( attr exclude_from_bom)"), (true, false));
+        assert_eq!(
+            read("(attr smd) (attr exclude_from_pos_files)"),
+            (false, true)
         );
         assert_eq!(read(""), (false, false));
     }
