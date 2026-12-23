@@ -76,8 +76,10 @@ A footprint with an unchanged footprint ID keeps its board copy. Run
 differs from its library definition.
 
 A board stores one embedded file, such as a 3D model, per file name. New and
-replaced footprints bring their library's files. Sync refuses a replacement that
-would change a file another footprint on the board keeps using.
+replaced footprints bring their library's files. When footprints have different
+models with one name, the model the board already has keeps the name, and the board
+holds each other one under a name with the start of its checksum, such as
+`part-1a2b3c4d.step`, which its footprint refers to.
 
 New UUIDs are derived from hierarchical paths, so they do not depend on when or
 where the sync runs.

@@ -16,8 +16,8 @@ use std::path::Path;
 use super::board::{Alignment, Board, Footprint, Group, align, child_list, child_text, extract};
 use super::footprint::{
     Donor, EmbeddedFile, Frame, LibFootprint, Library, Models, Pose, Spot, attr_flags, bbox,
-    embedded_file, embedded_names, footprint_uuid, group_uuid, instantiate, outline_bbox,
-    same_file, uuids,
+    board_names, embedded_file, embedded_names, footprint_uuid, group_uuid, instantiate,
+    outline_bbox, same_file, uuids,
 };
 use super::fragment::{self, Copy, Fragments};
 use super::hierplace::{self, Rect, merge};
@@ -476,11 +476,67 @@ fn same_text(a: &str, b: &str) -> bool {
     prettify(a, FormatMode::Normal) == prettify(b, FormatMode::Normal)
 }
 
+/// Give each file of the `library` footprints the name the board holds it by.
+///
+/// A board holds one file per name for all its footprints, so of different
+/// files with one name only one has that name on the board: the one the board
+/// has, while a footprint uses it, or else the first. The others are named by
+/// their content, which gives a file the same name on every sync: see
+/// [`board_names`]. Only models are renamed, as the netlist can link to other
+/// files. `kept` are the names used by the board's footprints that stay as
+/// they are.
+fn name_files(
+    library: &mut Library,
+    board_files: &BTreeMap<String, EmbeddedFile>,
+    kept: BTreeSet<&str>,
+) -> Result<()> {
+    let mut held: BTreeMap<String, String> = BTreeMap::new();
+    let files = library.values().flat_map(|footprint| &footprint.files);
+    let used = files.filter_map(|(name, file)| {
+        let on_board = board_files.get(name)?;
+        same_file(&on_board.payload, &file.payload).then_some(name.as_str())
+    });
+    for name in used.chain(kept) {
+        if let Some(file) = board_files.get(name) {
+            held.insert(name.to_string(), file.payload.clone());
+        }
+    }
+    for (fpid, footprint) in library {
+        let mut renamed = BTreeMap::new();
+        for (name, file) in &footprint.files {
+            let mut free = |name: &str| {
+                let held = held
+                    .entry(name.to_string())
+                    .or_insert_with(|| file.payload.clone());
+                same_file(held, &file.payload)
+            };
+            if free(name) {
+                continue;
+            }
+            if !file.model {
+                bail!(
+                    "Cannot embed file `{name}` of footprint {fpid}: another footprint on the \
+                     board has a different file under that name"
+                );
+            }
+            let other = board_names(name, &file.payload).find(|name| free(name));
+            let other = other.context("some name is free")?;
+            renamed.insert(name.clone(), other);
+        }
+        if !renamed.is_empty() {
+            *footprint = footprint
+                .with_models_renamed(&renamed)
+                .with_context(|| format!("footprint {fpid}"))?;
+        }
+    }
+    Ok(())
+}
+
 pub fn plan(
     view: &View,
     src: &str,
     board: &Board<'_>,
-    library: &Library,
+    mut library: Library,
     models: &Models,
     fragments: &Fragments,
     options: PlanOptions,
@@ -565,6 +621,30 @@ pub fn plan(
     let left = alignment.duplicates.iter();
     let left = left.filter(|(_, path)| !view.footprints.contains_key(path));
     removals.extend(left.map(|(index, path)| (*index, path.as_str(), Removal::NotInNetlist)));
+
+    // The files of the library footprints, by names that leave the files of
+    // the footprints that stay as they are.
+    let board_files = child_list(board.items, "embedded_files");
+    let board_files: BTreeMap<String, EmbeddedFile> = board_files
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|file| embedded_file(src, file))
+        .collect();
+    let managed: BTreeMap<usize, &str> = alignment
+        .managed
+        .iter()
+        .map(|(path, index)| (*index, path.as_str()))
+        .collect();
+    let stays = |index: usize| match managed.get(&index) {
+        Some(path) => view.footprints.get(*path).is_some_and(|wanted| {
+            wanted.fpid == board.footprints[index].fpid && !options.sync_footprints
+        }),
+        None => !removals.iter().any(|(removed, ..)| *removed == index),
+    };
+    let kept = (0..board.footprints.len()).filter(|index| stays(*index));
+    let kept = kept.flat_map(|index| embedded_names(board.footprints[index].items));
+    name_files(&mut library, &board_files, kept.collect())?;
+
     // Paths of replaced footprints, with their index on the board.
     let mut replaced: BTreeMap<&str, usize> = BTreeMap::new();
     let mut replacements = Vec::new();
@@ -649,7 +729,7 @@ pub fn plan(
     let mut placement = place(
         view,
         occupied,
-        library,
+        &library,
         fragments,
         &added,
         &added_groups,
@@ -688,83 +768,53 @@ pub fn plan(
     ops.append(&mut placement.copies);
     diagnostics.append(&mut placement.diagnostics);
 
-    // The board holds one file per name for all its footprints. New and
-    // replaced footprints bring the library's files; the others keep the
-    // board's.
-    let mut brought: BTreeMap<&str, (&EmbeddedFile, &str)> = BTreeMap::new();
-    for path in added.iter().chain(replaced.keys()) {
-        for (name, file) in &library[&view.footprints[*path].fpid].files {
-            let (first, other) = *brought.entry(name).or_insert((file, path));
-            if !same_file(&first.payload, &file.payload) {
-                bail!(
-                    "Cannot synchronize embedded file `{name}`: the library footprints of \
-                     {other} and {path} carry different files under that name"
-                );
-            }
-        }
-    }
-    let board_files = child_list(board.items, "embedded_files");
-    let board_files: BTreeMap<String, EmbeddedFile> = board_files
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|file| embedded_file(src, file))
-        .collect();
-    let changes = |name: &str| {
-        let (file, path) = brought.get(name)?;
-        let differs = board_files
-            .get(name)
-            .is_none_or(|held| !same_file(&held.payload, &file.payload));
-        differs.then_some((*file, *path))
-    };
-    let managed: BTreeMap<usize, &str> = alignment
-        .managed
-        .iter()
-        .map(|(path, index)| (*index, path.as_str()))
-        .collect();
     for (index, placed) in board.footprints.iter().enumerate() {
         if gone.contains(&index) {
             continue;
-        }
-        let names = embedded_names(placed.items);
-        let label = reference(placed);
-        for name in names.iter().filter(|name| board_files.contains_key(**name)) {
-            if let Some((_, path)) = changes(name) {
-                bail!(
-                    "Embedded model conflict: {} takes its new footprint definition from the \
-                     library, which changes embedded model `{name}`, but {label} keeps its board \
-                     copy and uses the same model file. KiCad stores one model per filename, so \
-                     {label} would end up with the new model on its old footprint. Move both \
-                     footprints to one footprint version, or use a different STEP filename in \
-                     the new version.",
-                    view.footprints[path].reference
-                );
-            }
         }
         // The library's file against the board's copy of it.
         let library = managed
             .get(&index)
             .and_then(|path| models.get(&view.footprints[*path].fpid));
-        let stale = names.iter().find(|name| {
-            let library = library.and_then(|files| files.get(**name));
-            let held = board_files.get(**name).map(|held| &held.payload);
-            matches!((library, held), (Some(library), Some(held)) if !same_file(library, held))
+        let names = embedded_names(placed.items);
+        let stale = library.into_iter().flatten().find(|(name, library)| {
+            let held = |on_board: &str| Some(&board_files.get(on_board)?.payload);
+            let renamed = |on_board: &&&str| {
+                held(on_board).is_some_and(|held| {
+                    board_names(name, held)
+                        .take_while(|name| name.len() <= on_board.len())
+                        .any(|name| name == **on_board)
+                })
+            };
+            let on_board = names
+                .get(name.as_str())
+                .or_else(|| names.iter().find(renamed));
+            on_board
+                .and_then(|on_board| held(on_board))
+                .is_some_and(|held| !same_file(library, held))
         });
-        if let Some(name) = stale {
+        if let Some((name, _)) = stale {
             diagnostics.push(Diagnostic {
                 kind: "layout.sync.stale_footprint",
                 message: format!(
-                    "{label} keeps its board copy; the library model `{name}` changed (use \
-                     --sync-footprints to replace)"
+                    "{} keeps its board copy; the library model `{name}` changed (use \
+                     --sync-footprints to replace)",
+                    reference(placed)
                 ),
             });
         }
     }
-    for name in brought.keys() {
-        if let Some((file, _)) = changes(name) {
+    let brought: BTreeMap<&String, &EmbeddedFile> = library
+        .values()
+        .flat_map(|footprint| &footprint.files)
+        .collect();
+    for (name, file) in brought {
+        let held = board_files.get(name);
+        if held.is_none_or(|held| !same_file(&held.payload, &file.payload)) {
             ops.push(Op::EmbedFile {
-                name: name.to_string(),
+                name: name.clone(),
                 text: file.text.clone(),
-                replaces: board_files.contains_key(*name),
+                replaces: held.is_some(),
             });
         }
     }
