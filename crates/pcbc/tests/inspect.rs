@@ -62,12 +62,12 @@ fn inspect_metadata_is_resolved_deterministic_and_read_only() {
             "symbols": [
                 {"name": "AChild", "metadata": {
                     "primary": {"value": "Child value", "description": "Child description",
-                        "keywords": ["power", "buck", "converter"], "footprint": "", "datasheet": "../docs/part.pdf"},
+                        "keywords": ["power", "buck", "converter"], "footprint": "../footprints/part.kicad_mod", "datasheet": "../docs/part.pdf"},
                     "custom_properties": {"Manufacturer_Name": "Acme", "Manufacturer_Part_Number": "CHILD-17"}
                 }},
                 {"name": "BGrandchild", "metadata": {
                     "primary": {"value": "Child value", "description": "Child description",
-                        "keywords": [], "footprint": "", "datasheet": ""},
+                        "keywords": ["power", "buck", "converter"], "footprint": "../footprints/part.kicad_mod", "datasheet": "../docs/part.pdf"},
                     "custom_properties": {"Manufacturer_Name": "Acme", "Manufacturer_Part_Number": "CHILD-17"}
                 }},
                 {"name": "Empty", "metadata": {"primary": {}, "custom_properties": {}}},

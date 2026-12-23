@@ -41,6 +41,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 - `pcb apply schematic` keeps a symbol's undeclared De Morgan drawing when KiCad 10 saves the schematic.
 - `pcb apply schematic` run twice no longer renames an embedded symbol alias the second time.
 - `pcb apply schematic` no longer fails after a placed symbol's `Path` is changed to another component to reuse its placement.
+- A symbol that `extends` another keeps the parent's Reference, Footprint, Datasheet and other built-in fields that KiCad saved empty on it, as after `kicad-cli sym upgrade`. An empty custom field still overrides the parent's, as in KiCad.
 - `pcb ipc interposer` puts USB pairs in the USB net class.
 - `pcb ipc interposer --route` keeps traces off GND pad escapes, fiducials, alignment keep-outs and the board edge, sets GND vias on the land rim, and repairs GND islands, retrying up to 3 times.
 
