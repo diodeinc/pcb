@@ -484,9 +484,25 @@ pub fn check_symbol_blocking(library: &KicadSymbolLibrary, name: &str) -> Vec<Sy
             return vec![def.issue(&EXTENDS, target.span, message)];
         }
     }
+    definition_blocking(&def)
+}
+
+/// Issues over which KiCad refuses to load one definition by itself, as when it
+/// is copied into a schematic. KiCad resolves no `extends` there.
+pub fn check_definition_blocking(node: &Sexpr) -> Vec<SymbolIssue> {
+    let name = node.as_list().and_then(|items| items.get(1)?.as_atom());
+    definition_blocking(&Def {
+        source: 0,
+        offset: 0,
+        name: name.unwrap_or_default().to_string(),
+        node: std::sync::Arc::new(node.clone()),
+    })
+}
+
+fn definition_blocking(def: &Def) -> Vec<SymbolIssue> {
     let mut issues = Vec::new();
-    check_forms(&def, true, &mut issues);
-    check_unit_names(&def, &mut issues);
+    check_forms(def, true, &mut issues);
+    check_unit_names(def, &mut issues);
     issues
 }
 

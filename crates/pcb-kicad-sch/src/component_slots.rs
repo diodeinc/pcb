@@ -69,41 +69,47 @@ type ComponentRawSlots = Vec<(String, Option<usize>)>;
 
 fn parse_unique_raws<T: Send>(
     netlist: &Schematic,
-    parse: impl Fn(RawSymbol) -> Result<T> + Sync,
+    convert: impl Fn(SymbolDefinition) -> Result<T> + Sync,
 ) -> Result<(ComponentRawSlots, Vec<T>)> {
     use rayon::prelude::*;
 
     let mut items = Vec::new();
     let mut unique = HashMap::<RawSymbol, usize>::new();
     let mut raws = Vec::new();
-    for (instance_ref, instance) in &netlist.instances {
-        if instance.kind != InstanceKind::Component {
-            continue;
-        }
-        let path = canonical_component_path(&instance_ref.instance_path)
-            .context("component instance has no canonical path")?;
+    // In path order, so that an error names the same component on every run.
+    for (path, instance) in component_instances(netlist)? {
         let idx = raw_symbol_definition(netlist, "component", &instance.attributes)?.map(|raw| {
             *unique.entry(raw).or_insert_with(|| {
                 let idx = raws.len();
-                raws.push(raw);
+                raws.push((path.clone(), &instance.attributes, raw));
                 idx
             })
         });
         items.push((path, idx));
     }
-    let parsed = if raws.len() > 1 {
-        raws.par_iter()
-            .map(|&r| parse(r))
-            .collect::<Result<Vec<_>>>()?
-    } else {
-        raws.iter().map(|&r| parse(r)).collect::<Result<Vec<_>>>()?
+    let parse = |(path, attributes, raw): &(String, &HashMap<_, _>, RawSymbol)| {
+        let owner = format!("component '{path}'");
+        convert(parse_definition(&owner, attributes, *raw)?)
     };
-    Ok((items, parsed))
+    let parsed: Vec<Result<T>> = if raws.len() > 1 {
+        raws.par_iter().map(parse).collect()
+    } else {
+        raws.iter().map(parse).collect()
+    };
+    Ok((items, parsed.into_iter().collect::<Result<_>>()?))
 }
 
-fn parse_symbol_and_units((raw, version): RawSymbol) -> Result<(SymbolDefinition, Vec<u32>)> {
-    let def = SymbolDefinition::from_symbol_library(raw, version)
-        .context("failed to parse component symbol definition")?;
+fn parse_definition(
+    owner: &str,
+    attributes: &HashMap<String, AttributeValue>,
+    (raw, version): RawSymbol,
+) -> Result<SymbolDefinition> {
+    let file = string_attribute(owner, attributes, SYMBOL_PATH_ATTR)?.unwrap_or("the netlist");
+    SymbolDefinition::from_symbol_library(raw, version)
+        .with_context(|| format!("failed to read the symbol of {owner} from {file}"))
+}
+
+fn symbol_and_units(def: SymbolDefinition) -> Result<(SymbolDefinition, Vec<u32>)> {
     let units = symbol::ParsedSymbolDefinition::parse(&def)?
         .unit_indices()
         .to_vec();
@@ -111,7 +117,7 @@ fn parse_symbol_and_units((raw, version): RawSymbol) -> Result<(SymbolDefinition
 }
 
 pub(crate) fn component_slot_keys(netlist: &Schematic) -> Result<Vec<SymbolSlotKey>> {
-    let (items, parsed) = parse_unique_raws(netlist, |raw| Ok(parse_symbol_and_units(raw)?.1))?;
+    let (items, parsed) = parse_unique_raws(netlist, |def| Ok(symbol_and_units(def)?.1))?;
     let mut slots = Vec::with_capacity(items.len());
     for (path, idx) in items {
         for &unit in idx.map_or(&[1][..], |i| &parsed[i]) {
@@ -128,7 +134,7 @@ pub(crate) fn component_slot_keys(netlist: &Schematic) -> Result<Vec<SymbolSlotK
 pub(crate) fn component_symbols(
     netlist: &Schematic,
 ) -> Result<Vec<(SymbolSlotKey, Option<SymbolDefinition>)>> {
-    let (items, parsed) = parse_unique_raws(netlist, parse_symbol_and_units)?;
+    let (items, parsed) = parse_unique_raws(netlist, symbol_and_units)?;
     let mut slots = Vec::with_capacity(items.len());
     for (path, idx) in items {
         let (def, units) = idx.map_or((None, &[1][..]), |i| (Some(&parsed[i].0), &parsed[i].1));
@@ -206,10 +212,7 @@ pub(crate) fn symbol_definition(
     attributes: &HashMap<String, AttributeValue>,
 ) -> Result<Option<SymbolDefinition>> {
     raw_symbol_definition(netlist, owner, attributes)?
-        .map(|(raw, version)| {
-            SymbolDefinition::from_symbol_library(raw, version)
-                .with_context(|| format!("failed to parse {owner} symbol definition"))
-        })
+        .map(|raw| parse_definition(owner, attributes, raw))
         .transpose()
 }
 

@@ -60,6 +60,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 - `pcb ipc interposer --route` keeps traces off GND pad escapes, fiducials, alignment keep-outs and the board edge, sets GND vias on the land rim, and repairs GND islands, retrying up to 3 times.
 - `pcb rectify check` and `pcb rectify fix` on several footprints list each one that could not be evaluated with the reason, in text and `--jsonl` output, instead of only counting them.
 - `pcb rectify` reads every pad as the copper KiCad draws: custom-shape pads with all their primitives, and pads and slots at any angle. It used to ignore custom pads, and turned pads at angles such as 45° the wrong way.
+- `pcb apply schematic` fails before writing when KiCad cannot load a placed symbol, naming the component, the symbol file and the problem, instead of writing a schematic KiCad cannot open.
 
 ## [0.4.119] - 2026-12-18
 
