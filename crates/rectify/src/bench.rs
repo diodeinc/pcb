@@ -63,6 +63,13 @@ impl BenchMode {
         }
     }
 
+    /// An error equal to the tolerance passes. The slack covers the rounding of
+    /// STEP coordinates to `f32`, about 1e-5 mm at 100 mm from the origin.
+    fn accepts_offset_error(self, l_inf_mm: f64) -> bool {
+        const ROUNDING_MM: f64 = 1e-4;
+        l_inf_mm <= self.tolerance_mm() + ROUNDING_MM
+    }
+
     /// Strict mode requires exact rotation (no Z-rotation equivalence),
     /// so that future improvements to pin-1 / marking detection can be
     /// measured. Loose mode allows Z-rotation equivalence since the
@@ -125,8 +132,6 @@ pub(crate) struct EvalRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) footprint_kind: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) pipeline: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) model_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) predicted_rotate: Option<[i32; 3]>,
@@ -134,8 +139,6 @@ pub(crate) struct EvalRecord {
     pub(crate) predicted_offset: Option<[f64; 3]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) predicted_score: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) predicted_threshold_mm: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) translation_source: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -162,27 +165,17 @@ pub(crate) struct EvalRecord {
 
 #[derive(Default, Serialize)]
 struct ChoiceStats {
-    pipeline: BTreeMap<String, usize>,
     translation_source: BTreeMap<String, usize>,
-    threshold_mm: BTreeMap<String, usize>,
     rotation_match: BTreeMap<String, usize>,
-    status_by_pipeline: BTreeMap<String, BTreeMap<String, usize>>,
     status_by_translation_source: BTreeMap<String, BTreeMap<String, usize>>,
 }
 
 impl ChoiceStats {
     fn add(&mut self, record: &EvalRecord) {
         let status = record.status.to_string();
-        if let Some(pipeline) = record.pipeline {
-            inc(&mut self.pipeline, pipeline);
-            inc_nested(&mut self.status_by_pipeline, pipeline, &status);
-        }
         if let Some(source) = record.translation_source.as_deref() {
             inc(&mut self.translation_source, source);
             inc_nested(&mut self.status_by_translation_source, source, &status);
-        }
-        if let Some(threshold) = record.predicted_threshold_mm {
-            inc(&mut self.threshold_mm, &format!("{threshold:.2}"));
         }
         if let Some(rotation) = record.rotation_match {
             inc(&mut self.rotation_match, rotation);
@@ -460,9 +453,7 @@ pub fn run(args: Args) -> Result<()> {
             stats.reward_score(),
         );
     }
-    log_choice_counts("pipeline", &choices.pipeline);
     log_choice_counts("translation_source", &choices.translation_source);
-    log_choice_counts("threshold_mm", &choices.threshold_mm);
     log_choice_counts("rotation_match", &choices.rotation_match);
     log_nested_choice_counts(
         "translation_source_status",
@@ -578,12 +569,10 @@ fn empty_record(status: &'static str) -> EvalRecord {
         path: String::new(),
         status,
         footprint_kind: None,
-        pipeline: None,
         model_path: None,
         predicted_rotate: None,
         predicted_offset: None,
         predicted_score: None,
-        predicted_threshold_mm: None,
         translation_source: None,
         initial_rotate: None,
         initial_offset: None,
@@ -615,13 +604,11 @@ fn try_evaluate(
     };
     let footprint_kind = fp.footprint_kind();
     let footprint_kind_label = footprint_kind.label();
-    let pipeline = pipeline_label(footprint_kind, None);
     let model_spec = match fp.require_model() {
         Ok(m) => m.clone(),
         Err(_) => {
             return EvalRecord {
                 footprint_kind: Some(footprint_kind_label),
-                pipeline: Some(pipeline),
                 ..empty_record("skip")
             };
         }
@@ -646,7 +633,6 @@ fn try_evaluate(
         Err(err) => {
             return EvalRecord {
                 footprint_kind: Some(footprint_kind_label),
-                pipeline: Some(pipeline),
                 model_path: Some(model_path.clone()),
                 error: Some(format!("{err:#}")),
                 ..empty_record("error")
@@ -654,7 +640,6 @@ fn try_evaluate(
         }
     };
     let predicted = best.pose;
-    let pipeline = pipeline_label(footprint_kind, Some(best.translation_source.as_str()));
     let predicted_offset = [best.translation[0], -best.translation[1], best.z_offset];
     let raw_rotation = classify_rotation(predicted, repo_rotate);
     let rotation = effective_rotation_match(&fp, predicted, repo_rotate, raw_rotation);
@@ -672,7 +657,7 @@ fn try_evaluate(
     } else {
         rotation == RotationMatch::Exact
     };
-    let offset_ok = l_inf <= mode.tolerance_mm();
+    let offset_ok = mode.accepts_offset_error(l_inf);
     let status = if rotation_ok && offset_ok {
         "pass"
     } else {
@@ -684,12 +669,10 @@ fn try_evaluate(
         path: String::new(),
         status,
         footprint_kind: Some(footprint_kind_label),
-        pipeline: Some(pipeline),
         model_path: Some(model_path),
         predicted_rotate: Some([predicted.x, predicted.y, predicted.z]),
         predicted_offset: Some(predicted_offset),
         predicted_score: Some(best.score),
-        predicted_threshold_mm: Some(best.threshold_mm),
         translation_source: Some(best.translation_source),
         initial_rotate: Some([
             initial_transform.rotate.x,
@@ -917,21 +900,6 @@ fn signed_delta(state: &mut u64, min_abs: f64, max_abs: f64) -> f64 {
     sign * (min_abs + unit_f64(state) * (max_abs - min_abs))
 }
 
-fn pipeline_label(footprint_kind: FootprintKind, translation_source: Option<&str>) -> &'static str {
-    match footprint_kind {
-        FootprintKind::SmdOnly => "smd_contact",
-        FootprintKind::Mixed => "mixed_hole_align",
-        FootprintKind::ThtOnly => {
-            if translation_source == Some("tht_pin_island_fft") {
-                "tht_pin_island"
-            } else {
-                "tht_hole_fallback"
-            }
-        }
-        FootprintKind::Other => "other",
-    }
-}
-
 fn l_infinity(a: [f64; 3], b: [f64; 3]) -> f64 {
     let dx = (a[0] - b[0]).abs();
     let dy = (a[1] - b[1]).abs();
@@ -1009,6 +977,14 @@ mod tests {
     }
 
     #[test]
+    fn offset_error_equal_to_the_tolerance_passes() {
+        let rounded = f64::from(0.2_f32);
+        assert!(rounded > LOOSE_TOLERANCE_MM);
+        assert!(BenchMode::Loose.accepts_offset_error(rounded));
+        assert!(!BenchMode::Loose.accepts_offset_error(0.201));
+    }
+
+    #[test]
     fn quantile_nearest_rank_uses_sorted_offsets() {
         let values = [0.4, 0.1, 0.2, 0.3];
         assert_eq!(quantile_nearest_rank(&values, 0.50), 0.2);
@@ -1043,26 +1019,6 @@ mod tests {
             randomized_initial_transform_for_key("same-footprint", repo_rotate, repo_offset, 8);
 
         assert_ne!(first, second);
-    }
-
-    #[test]
-    fn pipeline_label_distinguishes_footprint_family_paths() {
-        assert_eq!(
-            pipeline_label(FootprintKind::SmdOnly, Some("fft_pad")),
-            "smd_contact"
-        );
-        assert_eq!(
-            pipeline_label(FootprintKind::Mixed, Some("hole_align")),
-            "mixed_hole_align"
-        );
-        assert_eq!(
-            pipeline_label(FootprintKind::ThtOnly, Some("tht_pin_island_fft")),
-            "tht_pin_island"
-        );
-        assert_eq!(
-            pipeline_label(FootprintKind::ThtOnly, Some("hole_align")),
-            "tht_hole_fallback"
-        );
     }
 
     #[test]

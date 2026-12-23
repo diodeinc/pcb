@@ -18,11 +18,6 @@ use crate::pose::{KICAD_IMPORT_BASIS, Mat3, apply_mat, rotation_matrix_kicad};
 
 pub const RESOLUTION_MM: f64 = 0.10;
 
-/// Contact-slab thresholds swept during SMD pose evaluation. Mirrors the
-/// Python solver's `CONTACT_THRESHOLDS_MM`.
-pub const CONTACT_THRESHOLDS_MM_DEFAULT: &[f64] =
-    &[0.01, 0.02, 0.04, 0.06, 0.08, 0.12, 0.16, 0.30, 0.50];
-
 /// Small buffer in mm used when deciding whether a pixel center is inside a
 /// pad polygon. Matches `poly.buffer(resolution_mm * 0.02)` in the Python
 /// rasterizer.
@@ -36,12 +31,6 @@ pub struct MaskGrid {
     pub resolution_mm: f64,
 }
 
-impl MaskGrid {
-    pub fn pixel_count(&self) -> usize {
-        self.mask.iter().filter(|&&b| b).count()
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct PoseRaster {
     /// Per-pixel bottom-Z in mm (in the rotated audit frame). `f64::INFINITY`
@@ -49,168 +38,87 @@ pub struct PoseRaster {
     pub bottom_z: Array2<f64>,
     pub bounds: [f64; 4],
     pub resolution_mm: f64,
-    pub z_min: f64,
 }
 
-/// Label grid flagging which pad (1-indexed) owns each pixel. `0` means no pad.
-/// Pixels covered by overlapping pads receive the lowest pad index that
-/// contains them (deterministic, matches the Python solver's `argmax` over a
-/// first-touched rasterization).
-#[derive(Debug, Clone)]
-pub struct PadLabelGrid {
-    pub labels: Array2<u16>,
-    pub areas_px: Vec<u32>,
-    pub bounds: [f64; 4],
-    pub resolution_mm: f64,
-}
-
-impl PadLabelGrid {
-    pub fn dim(&self) -> (usize, usize) {
-        self.labels.dim()
+impl PoseRaster {
+    /// The lowest surface point `[x, y, z]` in each covered pixel, by height.
+    pub fn surface_by_height(&self) -> Vec<[f64; 3]> {
+        let mut surface: Vec<[f64; 3]> = self
+            .bottom_z
+            .indexed_iter()
+            .filter(|(_, z)| z.is_finite())
+            .map(|((row, col), &z)| {
+                [
+                    self.bounds[0] + (col as f64 + 0.5) * self.resolution_mm,
+                    self.bounds[1] + (row as f64 + 0.5) * self.resolution_mm,
+                    z,
+                ]
+            })
+            .collect();
+        surface.sort_by(|a, b| a[2].total_cmp(&b[2]));
+        surface
     }
-}
 
-/// Label grid identifying hole ownership (1-indexed). Same layout as
-/// `PadLabelGrid`. Mirrors Python's `_build_hole_label_grid`.
-#[derive(Debug, Clone)]
-pub struct HoleLabelGrid {
-    pub labels: Array2<u16>,
-    pub bounds: [f64; 4],
-    pub resolution_mm: f64,
-    pub num_holes: usize,
-}
-
-impl HoleLabelGrid {
-    pub fn dim(&self) -> (usize, usize) {
-        self.labels.dim()
+    /// The covered pixels whose lowest surface is at a height that `keep`
+    /// accepts, trimmed to their bounds. `None` when there are none.
+    pub fn mask_where(&self, keep: impl Fn(f64) -> bool) -> Option<MaskGrid> {
+        let mask = self.bottom_z.mapv(|z| z.is_finite() && keep(z));
+        trim_mask(&mask, self.bounds, self.resolution_mm)
     }
-}
 
-pub fn rasterize_hole_labels(holes: &[PadShape], resolution_mm: f64) -> Option<HoleLabelGrid> {
-    if holes.is_empty() {
-        return None;
-    }
-    let polys: Vec<Polygon> = holes.iter().map(pad_to_polygon).collect();
-    let bounds = union_bounds(&polys)?;
-    let (width, height) = bounds_to_grid_size(bounds, resolution_mm);
-    let mut labels = Array2::<u16>::zeros((height, width));
-    let eps = resolution_mm * POLY_EPS_FRAC;
-    for (idx, poly) in polys.iter().enumerate() {
-        let hole_id = (idx + 1) as u16;
-        let [pb_min_x, pb_min_y, pb_max_x, pb_max_y] = poly.bounds;
-        let col0 =
-            (((pb_min_x - eps - bounds[0]) / resolution_mm).floor() as isize).max(0) as usize;
-        let col1 = (((pb_max_x + eps - bounds[0]) / resolution_mm).ceil() as isize)
-            .min(width as isize)
-            .max(0) as usize;
-        let row0 =
-            (((pb_min_y - eps - bounds[1]) / resolution_mm).floor() as isize).max(0) as usize;
-        let row1 = (((pb_max_y + eps - bounds[1]) / resolution_mm).ceil() as isize)
-            .min(height as isize)
-            .max(0) as usize;
-        for r in row0..row1 {
-            let y = bounds[1] + ((r as f64) + 0.5) * resolution_mm;
-            for c in col0..col1 {
-                let x = bounds[0] + ((c as f64) + 0.5) * resolution_mm;
-                if point_inside_polygon(poly, x, y) && labels[(r, c)] == 0 {
-                    labels[(r, c)] = hole_id;
+    /// Labels each edge-connected patch of pixels whose lowest surface is at a
+    /// height that `keep` accepts.
+    pub fn label_patches(&self, keep: impl Fn(f64) -> bool) -> LabelGrid {
+        let (h, w) = self.bottom_z.dim();
+        let mut labels = Array2::<u16>::zeros((h, w));
+        let mut count = 0u16;
+        let mut open = Vec::new();
+        for start in ndarray::indices((h, w)) {
+            open.push(start);
+            let mut is_new = true;
+            while let Some((r, c)) = open.pop() {
+                if labels[(r, c)] != 0 || !keep(self.bottom_z[(r, c)]) {
+                    continue;
                 }
+                count = count.saturating_add(u16::from(std::mem::take(&mut is_new)));
+                labels[(r, c)] = count;
+                open.extend((r > 0).then(|| (r - 1, c)));
+                open.extend((c > 0).then(|| (r, c - 1)));
+                open.extend((r + 1 < h).then_some((r + 1, c)));
+                open.extend((c + 1 < w).then_some((r, c + 1)));
             }
         }
-    }
-    Some(HoleLabelGrid {
-        labels,
-        bounds,
-        resolution_mm,
-        num_holes: holes.len(),
-    })
-}
-
-/// Extended hole-reward diagnostics.
-pub struct HoleRewardDetail {
-    /// Total overlap area in mm².
-    pub overlap_area: f64,
-    /// Number of distinct holes that have at least one pin pixel.
-    pub touched_holes: usize,
-    /// Per-hole fill ratio: pin pixels inside hole / hole area pixels.
-    /// Indexed by hole id (0-based). 0.0 if the hole wasn't touched.
-    pub per_hole_fill: Vec<f64>,
-}
-
-/// Detailed hole-reward computation with per-hole fill ratios.
-pub fn raster_hole_reward_detail(
-    pin_grid: &MaskGrid,
-    translation: (f64, f64),
-    hole_label_grid: &HoleLabelGrid,
-) -> HoleRewardDetail {
-    let resolution_mm = hole_label_grid.resolution_mm;
-    let (hh, hw) = hole_label_grid.dim();
-    let (ph, pw) = pin_grid.mask.dim();
-    let (tx, ty) = translation;
-    let pin_x0 = pin_grid.bounds[0] + tx;
-    let pin_y0 = pin_grid.bounds[1] + ty;
-    let col_off = ((pin_x0 - hole_label_grid.bounds[0]) / resolution_mm).round() as i32;
-    let row_off = ((pin_y0 - hole_label_grid.bounds[1]) / resolution_mm).round() as i32;
-    let r0 = row_off.max(0) as usize;
-    let c0 = col_off.max(0) as usize;
-    let r1 = ((row_off + ph as i32).max(0) as usize).min(hh);
-    let c1 = ((col_off + pw as i32).max(0) as usize).min(hw);
-    let num_holes = hole_label_grid.num_holes;
-    if r1 <= r0 || c1 <= c0 {
-        return HoleRewardDetail {
-            overlap_area: 0.0,
-            touched_holes: 0,
-            per_hole_fill: vec![0.0; num_holes],
-        };
-    }
-    let sr0 = (r0 as i32 - row_off) as usize;
-    let sc0 = (c0 as i32 - col_off) as usize;
-    let mut overlap_per_hole = vec![0u32; num_holes];
-    let mut hole_area_px = vec![0u32; num_holes];
-    // Count hole area pixels in the overlapping region.
-    for dr in 0..(r1 - r0) {
-        for dc in 0..(c1 - c0) {
-            let h = hole_label_grid.labels[(r0 + dr, c0 + dc)];
-            if h == 0 {
-                continue;
-            }
-            hole_area_px[(h - 1) as usize] += 1;
-            if pin_grid.mask[(sr0 + dr, sc0 + dc)] {
-                overlap_per_hole[(h - 1) as usize] += 1;
-            }
+        LabelGrid {
+            labels,
+            bounds: self.bounds,
+            resolution_mm: self.resolution_mm,
         }
-    }
-    // Also count hole pixels outside the overlap region for accurate area.
-    // Walk the full hole label grid for holes not fully covered above.
-    let mut full_hole_area = vec![0u32; num_holes];
-    for r in 0..hh {
-        for c in 0..hw {
-            let h = hole_label_grid.labels[(r, c)];
-            if h > 0 {
-                full_hole_area[(h - 1) as usize] += 1;
-            }
-        }
-    }
-    let overlap_total: u32 = overlap_per_hole.iter().sum();
-    let overlap_area = (overlap_total as f64) * resolution_mm * resolution_mm;
-    let mut touched_holes = 0usize;
-    let mut per_hole_fill = vec![0.0f64; num_holes];
-    for i in 0..num_holes {
-        let area = full_hole_area[i].max(1);
-        let fill = (overlap_per_hole[i] as f64) / (area as f64);
-        per_hole_fill[i] = fill;
-        if overlap_per_hole[i] > 0 {
-            touched_holes += 1;
-        }
-    }
-    HoleRewardDetail {
-        overlap_area,
-        touched_holes,
-        per_hole_fill,
     }
 }
 
-pub fn rasterize_pad_labels(pads: &[PadShape], resolution_mm: f64) -> Option<PadLabelGrid> {
+/// Label grid flagging which shape (1-indexed) owns each pixel. `0` means none.
+/// Pixels covered by overlapping shapes keep the lowest index.
+#[derive(Debug, Clone)]
+pub struct LabelGrid {
+    pub labels: Array2<u16>,
+    pub bounds: [f64; 4],
+    pub resolution_mm: f64,
+}
+
+impl LabelGrid {
+    /// Index of the shape that covers a point.
+    pub fn index_at(&self, x: f64, y: f64) -> Option<usize> {
+        let col = ((x - self.bounds[0]) / self.resolution_mm).floor();
+        let row = ((y - self.bounds[1]) / self.resolution_mm).floor();
+        if col < 0.0 || row < 0.0 {
+            return None;
+        }
+        let label = *self.labels.get((row as usize, col as usize))?;
+        (label > 0).then(|| label as usize - 1)
+    }
+}
+
+pub fn rasterize_labels(pads: &[PadShape], resolution_mm: f64) -> Option<LabelGrid> {
     if pads.is_empty() {
         return None;
     }
@@ -218,23 +126,13 @@ pub fn rasterize_pad_labels(pads: &[PadShape], resolution_mm: f64) -> Option<Pad
     let bounds = union_bounds(&polys)?;
     let (width, height) = bounds_to_grid_size(bounds, resolution_mm);
     let mut labels = Array2::<u16>::zeros((height, width));
-    let mut areas = vec![0u32; pads.len()];
     let eps = resolution_mm * POLY_EPS_FRAC;
     for (idx, poly) in polys.iter().enumerate() {
         let pad_id = (idx + 1) as u16;
-        rasterize_polygon_label_into(
-            poly,
-            bounds,
-            resolution_mm,
-            eps,
-            &mut labels,
-            pad_id,
-            &mut areas[idx],
-        );
+        rasterize_polygon_label_into(poly, bounds, resolution_mm, eps, &mut labels, pad_id);
     }
-    Some(PadLabelGrid {
+    Some(LabelGrid {
         labels,
-        areas_px: areas,
         bounds,
         resolution_mm,
     })
@@ -247,7 +145,6 @@ fn rasterize_polygon_label_into(
     eps: f64,
     labels: &mut Array2<u16>,
     label: u16,
-    area_px: &mut u32,
 ) {
     let (grid_h, grid_w) = labels.dim();
     let [grid_min_x, grid_min_y, _, _] = grid_bounds;
@@ -286,7 +183,6 @@ fn rasterize_polygon_label_into(
                 for c in start..end {
                     if labels[(r, c)] == 0 {
                         labels[(r, c)] = label;
-                        *area_px += 1;
                     }
                 }
             }
@@ -342,6 +238,14 @@ pub fn rasterize_pad_union(pads: &[PadShape], resolution_mm: f64) -> Option<Mask
     })
 }
 
+/// Maps STEP coordinates to the footprint's frame for a stored rotation: X and
+/// Y lie on the board with Y down, as in KiCad files, and Z points up. The
+/// frame is mirrored, so triangle winding is reversed.
+pub fn board_frame_matrix(pose: EulerPose) -> Mat3 {
+    let swap_yz = Mat3::from_cols_array(&[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0]);
+    swap_yz * rotation_matrix_kicad(pose) * KICAD_IMPORT_BASIS
+}
+
 /// Rasterize a rotated mesh into a bottom-Z height field on a grid.
 ///
 /// The mesh is first mapped into KiCad's import basis (`mesh_to_kicad_import_basis`
@@ -352,13 +256,7 @@ pub fn rasterize_mesh_bottom(
     pose: EulerPose,
     resolution_mm: f64,
 ) -> Option<PoseRaster> {
-    let rot = rotation_matrix_kicad(pose);
-    let m = rot * KICAD_IMPORT_BASIS;
-    // The Python `infer_footprint_pose` pipeline uses `audit_frame=True`, which
-    // swaps Y/Z of the rotated vertices so the board plane sits on X/Y.
-    let audit: Mat3 = Mat3::from_cols_array(&[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0]);
-    let m = audit * m;
-    let triangles = rotate_triangles(mesh, &m);
+    let triangles = rotate_triangles(mesh, &board_frame_matrix(pose));
     if triangles.is_empty() {
         return None;
     }
@@ -375,7 +273,6 @@ pub fn build_pose_raster_from_triangles(
     let mut min_y = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
     let mut max_y = f64::NEG_INFINITY;
-    let mut z_floor = f64::INFINITY;
     for tri in triangles {
         for p in tri {
             if p[0] < min_x {
@@ -390,9 +287,6 @@ pub fn build_pose_raster_from_triangles(
             if p[1] > max_y {
                 max_y = p[1];
             }
-            if p[2] < z_floor {
-                z_floor = p[2];
-            }
         }
     }
     if !min_x.is_finite() || !min_y.is_finite() {
@@ -402,40 +296,15 @@ pub fn build_pose_raster_from_triangles(
     let (width, height) = bounds_to_grid_size(bounds, resolution_mm);
     let mut bottom_z = Array2::from_elem((height, width), f64::INFINITY);
 
-    // Cull up-facing triangles that sit far above the contact zone. Mirrors
-    // the `faces_up & far_from_bottom` cull in the Python rasterizer.
-    const Z_CULL_MARGIN: f64 = 0.50;
-
     let mut target = RasterTarget {
         bottom_z: &mut bottom_z,
         bounds,
         resolution_mm,
     };
-    for tri in triangles {
-        let v0 = tri[0];
-        let v1 = tri[1];
-        let v2 = tri[2];
-        let tri_min_z = v0[2].min(v1[2]).min(v2[2]);
-        let normal_z = (v1[0] - v0[0]) * (v2[1] - v0[1]) - (v1[1] - v0[1]) * (v2[0] - v0[0]);
-        let faces_up = normal_z > 1e-8;
-        let far_from_bottom = tri_min_z > (z_floor + Z_CULL_MARGIN);
-        let z_contributing = !(faces_up && far_from_bottom);
-        rasterize_triangle(v0, v1, v2, &mut target, z_contributing);
+    for &[v0, v1, v2] in triangles {
+        rasterize_triangle(v0, v1, v2, &mut target);
     }
 
-    let mut z_min = f64::INFINITY;
-    let mut any_finite = false;
-    for &z in bottom_z.iter() {
-        if z.is_finite() {
-            any_finite = true;
-            if z < z_min {
-                z_min = z;
-            }
-        }
-    }
-    if !any_finite {
-        return None;
-    }
     Some(PoseRaster {
         bottom_z,
         bounds: [
@@ -445,185 +314,12 @@ pub fn build_pose_raster_from_triangles(
             min_y + (height as f64) * resolution_mm,
         ],
         resolution_mm,
-        z_min,
     })
-}
-
-/// Build the contact slab mask: all pixels whose bottom-Z lies within
-/// `threshold_mm` of `raster.z_min`. Trimmed to its bounding box (matching
-/// `trim_mask_grid` in the Python solver).
-pub fn build_contact_grid(raster: &PoseRaster, threshold_mm: f64) -> Option<MaskGrid> {
-    let (h, w) = raster.bottom_z.dim();
-    let mut mask = Array2::from_elem((h, w), false);
-    let cutoff = raster.z_min + threshold_mm + 1e-6;
-    for r in 0..h {
-        for c in 0..w {
-            let z = raster.bottom_z[(r, c)];
-            if z.is_finite() && z <= cutoff {
-                mask[(r, c)] = true;
-            }
-        }
-    }
-    trim_mask(&mask, raster.bounds, raster.resolution_mm)
-}
-
-/// Build a pin mask: pixels with `bottom_z < body_z - 0.05` where `body_z` is
-/// the 25th percentile of finite bottom-Z values. Returns `(pin_grid, body_z)`.
-/// Mirrors Python's `build_pin_mask`.
-pub fn build_pin_mask(raster: &PoseRaster) -> Option<(MaskGrid, f64)> {
-    let (h, w) = raster.bottom_z.dim();
-    let mut vals: Vec<f64> = Vec::new();
-    for r in 0..h {
-        for c in 0..w {
-            let z = raster.bottom_z[(r, c)];
-            if z.is_finite() {
-                vals.push(z);
-            }
-        }
-    }
-    if vals.is_empty() {
-        return None;
-    }
-    let z_min = vals.iter().copied().fold(f64::INFINITY, f64::min);
-    let body_z = percentile_25(&mut vals);
-    if body_z - z_min < 0.15 {
-        return None;
-    }
-    let cutoff = body_z - 0.05;
-    let mut mask = Array2::from_elem((h, w), false);
-    let mut any = false;
-    for r in 0..h {
-        for c in 0..w {
-            let z = raster.bottom_z[(r, c)];
-            if z.is_finite() && z < cutoff {
-                mask[(r, c)] = true;
-                any = true;
-            }
-        }
-    }
-    if !any {
-        return None;
-    }
-    let grid = trim_mask(&mask, raster.bounds, raster.resolution_mm)?;
-    Some((grid, body_z))
-}
-
-fn percentile_25(vals: &mut [f64]) -> f64 {
-    // Matches `np.percentile(z_vals, 25)` (linear interpolation).
-    if vals.is_empty() {
-        return 0.0;
-    }
-    vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let n = vals.len();
-    if n == 1 {
-        return vals[0];
-    }
-    let pos = 0.25 * ((n - 1) as f64);
-    let lo = pos.floor() as usize;
-    let hi = (lo + 1).min(n - 1);
-    let frac = pos - (lo as f64);
-    vals[lo] * (1.0 - frac) + vals[hi] * frac
-}
-
-/// Build a secondary contact slab that skips the pixels already covered by a
-/// primary slab. Finds the next minimum Z among unmasked pixels and returns
-/// pixels within `threshold_mm` of that minimum. Mirrors Python's
-/// `build_secondary_contact_grid`.
-pub fn build_secondary_contact_grid(
-    raster: &PoseRaster,
-    primary: &MaskGrid,
-    threshold_mm: f64,
-) -> Option<(MaskGrid, f64)> {
-    let (h, w) = raster.bottom_z.dim();
-    // Map `primary` pixels back into `raster` pixel space.
-    let dx_px = ((primary.bounds[0] - raster.bounds[0]) / raster.resolution_mm).round() as i32;
-    let dy_px = ((primary.bounds[1] - raster.bounds[1]) / raster.resolution_mm).round() as i32;
-    let (sh, sw) = primary.mask.dim();
-    let y0 = dy_px.max(0) as usize;
-    let x0 = dx_px.max(0) as usize;
-    let y1 = ((dy_px + sh as i32).max(0) as usize).min(h);
-    let x1 = ((dx_px + sw as i32).max(0) as usize).min(w);
-    let mut excluded = Array2::<bool>::from_elem((h, w), false);
-    if y1 > y0 && x1 > x0 {
-        let src_y0 = (y0 as i32 - dy_px) as usize;
-        let src_x0 = (x0 as i32 - dx_px) as usize;
-        for dr in 0..(y1 - y0) {
-            for dc in 0..(x1 - x0) {
-                if primary.mask[(src_y0 + dr, src_x0 + dc)] {
-                    excluded[(y0 + dr, x0 + dc)] = true;
-                }
-            }
-        }
-    }
-    let mut next_min = f64::INFINITY;
-    for r in 0..h {
-        for c in 0..w {
-            if excluded[(r, c)] {
-                continue;
-            }
-            let z = raster.bottom_z[(r, c)];
-            if z.is_finite() && z < next_min {
-                next_min = z;
-            }
-        }
-    }
-    if !next_min.is_finite() {
-        return None;
-    }
-    let cutoff = next_min + threshold_mm + 1e-6;
-    let mut mask = Array2::<bool>::from_elem((h, w), false);
-    let mut any = false;
-    for r in 0..h {
-        for c in 0..w {
-            if excluded[(r, c)] {
-                continue;
-            }
-            let z = raster.bottom_z[(r, c)];
-            if z.is_finite() && z <= cutoff {
-                mask[(r, c)] = true;
-                any = true;
-            }
-        }
-    }
-    if !any {
-        return None;
-    }
-    let grid = trim_mask(&mask, raster.bounds, raster.resolution_mm)?;
-    Some((grid, next_min))
-}
-
-/// Build a body-contact slab around `body_z`: pixels with `bottom_z >=
-/// body_z - 0.05` within `threshold_mm` of `body_z`. Mirrors the Python call
-/// `build_contact_grid(PoseRaster(..., z_min=body_z, ...), max(CONTACT_THRESHOLDS_MM))`
-/// where pixels below `body_z - 0.05` have been masked out.
-pub fn build_body_contact_grid(
-    raster: &PoseRaster,
-    body_z: f64,
-    threshold_mm: f64,
-) -> Option<MaskGrid> {
-    let (h, w) = raster.bottom_z.dim();
-    let mut mask = Array2::<bool>::from_elem((h, w), false);
-    let cutoff = body_z + threshold_mm + 1e-6;
-    let floor = body_z - 0.05;
-    let mut any = false;
-    for r in 0..h {
-        for c in 0..w {
-            let z = raster.bottom_z[(r, c)];
-            if z.is_finite() && z >= floor && z <= cutoff {
-                mask[(r, c)] = true;
-                any = true;
-            }
-        }
-    }
-    if !any {
-        return None;
-    }
-    trim_mask(&mask, raster.bounds, raster.resolution_mm)
 }
 
 /// Crop a `mask` to its bounding box, rebasing the `bounds` accordingly.
 /// Returns `None` when the mask is empty.
-pub fn trim_mask(mask: &Array2<bool>, bounds: [f64; 4], resolution_mm: f64) -> Option<MaskGrid> {
+fn trim_mask(mask: &Array2<bool>, bounds: [f64; 4], resolution_mm: f64) -> Option<MaskGrid> {
     let (h, w) = mask.dim();
     let mut r_min = usize::MAX;
     let mut r_max = 0usize;
@@ -894,13 +590,7 @@ struct RasterTarget<'a> {
 }
 
 /// Rasterize a single triangle, taking the minimum Z per covered pixel.
-fn rasterize_triangle(
-    v0: [f64; 3],
-    v1: [f64; 3],
-    v2: [f64; 3],
-    target: &mut RasterTarget<'_>,
-    z_contributing: bool,
-) {
+fn rasterize_triangle(v0: [f64; 3], v1: [f64; 3], v2: [f64; 3], target: &mut RasterTarget<'_>) {
     let (grid_h, grid_w) = target.bottom_z.dim();
     let min_x = target.bounds[0];
     let min_y = target.bounds[1];
@@ -940,72 +630,16 @@ fn rasterize_triangle(
                 continue;
             }
             let z = a * v0[2] + b * v1[2] + c * v2[2];
-            if z_contributing && z < target.bottom_z[(iy, ix)] {
+            if z < target.bottom_z[(iy, ix)] {
                 target.bottom_z[(iy, ix)] = z;
             }
         }
     }
 }
 
-// ---------------------------------------------------------------------------
-// Overlap helpers used by the Phase A scorer
-// ---------------------------------------------------------------------------
-
-/// Count overlap between a target grid and a source grid shifted by
-/// `(dx_px, dy_px)` (target coord = source coord + shift). Returns the
-/// (overlap_pixels, source_total_pixels) pair used by `score_candidate`.
-pub fn overlay_counts(
-    target: &MaskGrid,
-    source: &MaskGrid,
-    pixel_shift: (i32, i32),
-) -> (usize, usize) {
-    let (t_h, t_w) = target.mask.dim();
-    let (s_h, s_w) = source.mask.dim();
-    let (dx_px, dy_px) = pixel_shift;
-    let target_y0 = dy_px.max(0) as usize;
-    let target_x0 = dx_px.max(0) as usize;
-    let source_y0 = (-dy_px).max(0) as usize;
-    let source_x0 = (-dx_px).max(0) as usize;
-    let height = (t_h as i32 - target_y0 as i32).min(s_h as i32 - source_y0 as i32);
-    let width = (t_w as i32 - target_x0 as i32).min(s_w as i32 - source_x0 as i32);
-    let source_total = source.pixel_count();
-    if height <= 0 || width <= 0 {
-        return (0, source_total);
-    }
-    let mut overlap = 0usize;
-    for r in 0..height as usize {
-        for c in 0..width as usize {
-            if target.mask[(target_y0 + r, target_x0 + c)]
-                && source.mask[(source_y0 + r, source_x0 + c)]
-            {
-                overlap += 1;
-            }
-        }
-    }
-    (overlap, source_total)
-}
-
-/// Convert a world-frame translation into the integer pixel shift used by
-/// `overlay_counts`. `(dx_px, dy_px)` is rounded to the nearest grid step.
-pub fn translation_to_shift(
-    target: &MaskGrid,
-    source: &MaskGrid,
-    translation: (f64, f64),
-) -> (i32, i32) {
-    let (tx, ty) = translation;
-    let dx = (source.bounds[0] + tx - target.bounds[0]) / target.resolution_mm;
-    let dy = (source.bounds[1] + ty - target.bounds[1]) / target.resolution_mm;
-    (dx.round() as i32, dy.round() as i32)
-}
-
-/// Bounds-centroid translation: align the centroids of two axis-aligned
-/// bounding boxes. Used as the default coarse translation proposal.
-pub fn centroid_translation(target_bounds: [f64; 4], source_bounds: [f64; 4]) -> (f64, f64) {
-    let tcx = 0.5 * (target_bounds[0] + target_bounds[2]);
-    let tcy = 0.5 * (target_bounds[1] + target_bounds[3]);
-    let scx = 0.5 * (source_bounds[0] + source_bounds[2]);
-    let scy = 0.5 * (source_bounds[1] + source_bounds[3]);
-    (tcx - scx, tcy - scy)
+/// Translation that puts the center of `source` on the center of `target`.
+pub fn centroid_translation(target: [f64; 4], source: [f64; 4]) -> [f64; 2] {
+    [0, 1].map(|i| 0.5 * (target[i] + target[i + 2] - source[i] - source[i + 2]))
 }
 
 // ---------------------------------------------------------------------------
@@ -1127,257 +761,42 @@ pub fn mask_correlation(target: &MaskGrid, source: &MaskGrid) -> Array2<f64> {
     out
 }
 
-/// Convert a pixel shift in the correlation grid to a world-space translation
-/// matching `_translation_from_pixel_shift` in the Python solver.
-pub fn translation_from_pixel_shift(
-    target: &MaskGrid,
-    source: &MaskGrid,
-    dx_px: i32,
-    dy_px: i32,
-) -> (f64, f64) {
-    let tx = target.bounds[0] - source.bounds[0] + (dx_px as f64) * target.resolution_mm;
-    let ty = target.bounds[1] - source.bounds[1] + (dy_px as f64) * target.resolution_mm;
-    (tx, ty)
-}
-
-#[derive(Debug, Clone)]
-pub struct FftTranslation {
-    pub translation: (f64, f64),
-    pub mask_overlap: f64,
-}
-
-/// Single-argmax FFT translation. Mirrors Python's `solve_translation_masks`.
-pub fn fft_translation_best(target: &MaskGrid, source: &MaskGrid) -> FftTranslation {
-    let corr = mask_correlation(target, source);
-    let (h, w) = corr.dim();
-    let (s_h, s_w) = source.mask.dim();
-    let px_area = target.resolution_mm * target.resolution_mm;
-    let mut best_val = f64::NEG_INFINITY;
-    let (mut best_r, mut best_c) = (0usize, 0usize);
-    for r in 0..h {
-        for c in 0..w {
-            let v = corr[(r, c)];
-            if v > best_val {
-                best_val = v;
-                best_r = r;
-                best_c = c;
-            }
-        }
-    }
-    let dx_px = best_c as i32 - (s_w as i32 - 1);
-    let dy_px = best_r as i32 - (s_h as i32 - 1);
-    FftTranslation {
-        translation: translation_from_pixel_shift(target, source, dx_px, dy_px),
-        mask_overlap: best_val.max(0.0) * px_area,
-    }
-}
-
-/// Port of `solve_translation_masks_candidates`: keep the argmax + a bounded
-/// set of strong local maxima in a 3x3 neighborhood.
-pub fn fft_translation_candidates(target: &MaskGrid, source: &MaskGrid) -> Vec<FftTranslation> {
-    const MAX_PEAKS: usize = 2;
+/// Translations at the strongest peaks of the overlap between two masks,
+/// strongest first.
+pub fn fft_translation_candidates(target: &MaskGrid, source: &MaskGrid) -> Vec<[f64; 2]> {
+    const MAX_PEAKS: usize = 4;
     const MIN_PEAK_RATIO: f64 = 0.60;
-    const NEIGHBORHOOD: &[(i32, i32)] = &[(0, 0), (-1, 0), (1, 0)];
 
-    let corr = mask_correlation(target, source);
-    let (h, w) = corr.dim();
-    let (s_h, s_w) = source.mask.dim();
-    let px_area = target.resolution_mm * target.resolution_mm;
+    let overlap = mask_correlation(target, source);
+    let (h, w) = overlap.dim();
+    let threshold = MIN_PEAK_RATIO * overlap.iter().copied().fold(0.0, f64::max);
+    let mut peaks: Vec<(f64, usize, usize)> = overlap
+        .indexed_iter()
+        .filter(|&(_, &v)| v > 0.5 && v >= threshold)
+        .filter(|&((r, c), &v)| {
+            let rows = r.saturating_sub(1)..=(r + 1).min(h - 1);
+            rows.into_iter().all(|rr| {
+                (c.saturating_sub(1)..=(c + 1).min(w - 1)).all(|cc| overlap[(rr, cc)] <= v)
+            })
+        })
+        .map(|((r, c), &v)| (v, r, c))
+        .collect();
+    peaks.sort_by(|a, b| b.0.total_cmp(&a.0));
 
-    let mut out: Vec<FftTranslation> = Vec::new();
-    let mut seen: std::collections::HashSet<(i32, i32)> = std::collections::HashSet::new();
-
-    let add = |ix: i32,
-               iy: i32,
-               out: &mut Vec<FftTranslation>,
-               seen: &mut std::collections::HashSet<(i32, i32)>| {
-        if ix < 0 || iy < 0 || ix >= w as i32 || iy >= h as i32 {
-            return;
-        }
-        let dx_px = ix - (s_w as i32 - 1);
-        let dy_px = iy - (s_h as i32 - 1);
-        let key = (dx_px, dy_px);
-        if !seen.insert(key) {
-            return;
-        }
-        let t = translation_from_pixel_shift(target, source, dx_px, dy_px);
-        let mask_overlap = corr[(iy as usize, ix as usize)] * px_area;
-        out.push(FftTranslation {
-            translation: t,
-            mask_overlap,
-        });
+    let (source_h, source_w) = source.mask.dim();
+    let shift = |target_min: f64, source_min: f64, peak: usize, size: usize| {
+        target_min - source_min + (peak as f64 - (size as f64 - 1.0)) * target.resolution_mm
     };
-
-    // Global argmax.
-    let mut best_val = f64::NEG_INFINITY;
-    let (mut best_r, mut best_c) = (0usize, 0usize);
-    for r in 0..h {
-        for c in 0..w {
-            let v = corr[(r, c)];
-            if v > best_val {
-                best_val = v;
-                best_r = r;
-                best_c = c;
-            }
-        }
-    }
-    add(best_c as i32, best_r as i32, &mut out, &mut seen);
-    if best_val <= 0.0 {
-        return out;
-    }
-
-    // Local maxima in a 3x3 window at or above `best_val * MIN_PEAK_RATIO`.
-    let threshold = best_val * MIN_PEAK_RATIO;
-    let mut peaks: Vec<(f64, usize, usize)> = Vec::new();
-    for r in 0..h {
-        for c in 0..w {
-            let v = corr[(r, c)];
-            if v < threshold {
-                continue;
-            }
-            let mut is_local_max = true;
-            let r0 = r.saturating_sub(1);
-            let r1 = (r + 1).min(h - 1);
-            let c0 = c.saturating_sub(1);
-            let c1 = (c + 1).min(w - 1);
-            'outer: for rr in r0..=r1 {
-                for cc in c0..=c1 {
-                    if rr == r && cc == c {
-                        continue;
-                    }
-                    if corr[(rr, cc)] > v {
-                        is_local_max = false;
-                        break 'outer;
-                    }
-                }
-            }
-            if is_local_max {
-                peaks.push((v, r, c));
-            }
-        }
-    }
-    peaks.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-
-    let mut selected = 0usize;
-    for (_v, pr, pc) in peaks {
-        let offsets: &[(i32, i32)] = if selected == 0 {
-            &[(0, 0)]
-        } else {
-            NEIGHBORHOOD
-        };
-        for (dx, dy) in offsets {
-            add(pc as i32 + dx, pr as i32 + dy, &mut out, &mut seen);
-        }
-        selected += 1;
-        if selected >= MAX_PEAKS {
-            break;
-        }
-    }
-    out
-}
-
-// ---------------------------------------------------------------------------
-// Connected components (4/8-connected; matches ndimage.label with a 3x3 ones
-// structuring element used by the Python solver).
-// ---------------------------------------------------------------------------
-
-/// Label pixels into connected components using 8-connectivity. Returns
-/// `(labels, count)` where background pixels are 0 and foreground labels run
-/// from 1..=count. Mirrors `ndimage.label(mask, structure=ones((3,3)))`.
-pub fn label_components(mask: &Array2<bool>) -> (Array2<u32>, u32) {
-    let (h, w) = mask.dim();
-    let mut labels = Array2::<u32>::zeros((h, w));
-    let mut parent: Vec<u32> = vec![0];
-    fn find(parent: &mut [u32], mut x: u32) -> u32 {
-        while parent[x as usize] != x {
-            let p = parent[x as usize];
-            parent[x as usize] = parent[p as usize];
-            x = parent[x as usize];
-        }
-        x
-    }
-    fn union(parent: &mut [u32], a: u32, b: u32) -> u32 {
-        let ra = find(parent, a);
-        let rb = find(parent, b);
-        if ra == rb {
-            return ra;
-        }
-        let (lo, hi) = if ra < rb { (ra, rb) } else { (rb, ra) };
-        parent[hi as usize] = lo;
-        lo
-    }
-    let mut next_label: u32 = 1;
-    for r in 0..h {
-        for c in 0..w {
-            if !mask[(r, c)] {
-                continue;
-            }
-            let mut nbs: [u32; 4] = [0; 4];
-            let mut n = 0;
-            // 8-connectivity: up-left, up, up-right, left.
-            if r > 0 {
-                if c > 0 && labels[(r - 1, c - 1)] != 0 {
-                    nbs[n] = labels[(r - 1, c - 1)];
-                    n += 1;
-                }
-                if labels[(r - 1, c)] != 0 {
-                    nbs[n] = labels[(r - 1, c)];
-                    n += 1;
-                }
-                if c + 1 < w && labels[(r - 1, c + 1)] != 0 {
-                    nbs[n] = labels[(r - 1, c + 1)];
-                    n += 1;
-                }
-            }
-            if c > 0 && labels[(r, c - 1)] != 0 {
-                nbs[n] = labels[(r, c - 1)];
-                n += 1;
-            }
-            if n == 0 {
-                labels[(r, c)] = next_label;
-                parent.push(next_label);
-                next_label += 1;
-            } else {
-                let mut m = nbs[0];
-                for &nb in &nbs[1..n] {
-                    m = union(&mut parent, m, nb);
-                }
-                labels[(r, c)] = m;
-            }
-        }
-    }
-    // Second pass: compact labels.
-    let mut remap: Vec<u32> = vec![0; parent.len()];
-    let mut count: u32 = 0;
-    for r in 0..h {
-        for c in 0..w {
-            let l = labels[(r, c)];
-            if l == 0 {
-                continue;
-            }
-            let root = find(&mut parent, l);
-            let mut rm = remap[root as usize];
-            if rm == 0 {
-                count += 1;
-                rm = count;
-                remap[root as usize] = rm;
-            }
-            labels[(r, c)] = rm;
-        }
-    }
-    (labels, count)
-}
-
-/// Per-component pixel counts for a labelled grid (labels 1..=count).
-pub fn component_pixel_counts(labels: &Array2<u32>, count: u32) -> Vec<u32> {
-    let mut counts = vec![0u32; count as usize];
-    for &l in labels.iter() {
-        if l == 0 {
-            continue;
-        }
-        counts[(l - 1) as usize] += 1;
-    }
-    counts
+    peaks
+        .into_iter()
+        .take(MAX_PEAKS)
+        .map(|(_, r, c)| {
+            [
+                shift(target.bounds[0], source.bounds[0], c, source_w),
+                shift(target.bounds[1], source.bounds[1], r, source_h),
+            ]
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1439,7 +858,6 @@ mod tests {
             let bounds = poly.bounds;
             let (width, height) = bounds_to_grid_size(bounds, resolution_mm);
             let mut labels = Array2::<u16>::zeros((height, width));
-            let mut area = 0;
             rasterize_polygon_label_into(
                 &poly,
                 bounds,
@@ -1447,14 +865,9 @@ mod tests {
                 resolution_mm * POLY_EPS_FRAC,
                 &mut labels,
                 1,
-                &mut area,
             );
             let brute = brute_label(&poly, bounds, resolution_mm);
             assert_eq!(labels, brute);
-            assert_eq!(
-                area,
-                brute.iter().filter(|&&label| label == 1).count() as u32
-            );
         }
     }
 
@@ -1474,9 +887,8 @@ mod tests {
                 angle_deg: 0.0,
             },
         ];
-        let labels = rasterize_pad_labels(&pads, 0.25).expect("labels");
+        let labels = rasterize_labels(&pads, 0.25).expect("labels");
         assert!(labels.labels.iter().any(|&label| label == 1));
         assert!(!labels.labels.iter().any(|&label| label == 2));
-        assert_eq!(labels.areas_px[1], 0);
     }
 }

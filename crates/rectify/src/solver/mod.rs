@@ -1,9 +1,7 @@
-//! The pose search driver. Ports `infer_best_pose` + `evaluate_pose_*` from
-//! `research/pose3d/solver.py`.
+//! Finds the placement of a STEP model that fits its footprint best.
 //!
-//! The solver keeps one shared orchestration path: load the STEP mesh, build a
-//! footprint context, evaluate every axis-aligned pose through the appropriate
-//! footprint-family pipeline, then apply the final translation/Z post-process.
+//! Every axis-aligned rotation proposes seating heights and XY translations
+//! ([`candidates`]), and one score ranks them all ([`evidence`]).
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
@@ -13,17 +11,11 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::footprint::{self, FootprintData};
-use crate::mesh;
+use crate::mesh::{self, MeshData};
 use crate::pose::{EulerPose, candidate_poses};
-use crate::raster::RESOLUTION_MM;
 
-mod context;
-mod pipelines;
-mod scoring;
-mod support;
-mod translation;
-
-pub(crate) const EPS: f64 = 1e-9;
+mod candidates;
+mod evidence;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CandidateResult {
@@ -31,7 +23,6 @@ pub struct CandidateResult {
     pub translation: [f64; 2],
     pub z_offset: f64,
     pub score: f64,
-    pub threshold_mm: f64,
     pub translation_source: String,
 }
 
@@ -47,12 +38,7 @@ pub struct SolveReport {
 }
 
 pub fn solve_best(fp: &FootprintData) -> Result<CandidateResult> {
-    let step_bytes = load_step_bytes(fp)?;
-    let mesh = mesh::tessellate(&step_bytes)?;
-    let mut ranked = evaluate_all_poses(fp, &mesh, RESOLUTION_MM);
-    translation::refine_best_translation(fp, &mesh, &mut ranked, RESOLUTION_MM);
-    support::clamp_z_offset(&mut ranked, fp.footprint_kind());
-    ranked
+    rank_poses(fp)?
         .into_iter()
         .next()
         .ok_or_else(|| anyhow::anyhow!("solver produced no candidates"))
@@ -60,12 +46,7 @@ pub fn solve_best(fp: &FootprintData) -> Result<CandidateResult> {
 
 pub fn solve_json(path: &Path, include_ranked: bool) -> Result<SolveReport> {
     let fp = footprint::parse(path)?;
-    let step_bytes = load_step_bytes(&fp)?;
-    let mesh = mesh::tessellate(&step_bytes)?;
-    let mut ranked = evaluate_all_poses(&fp, &mesh, RESOLUTION_MM);
-    translation::refine_best_translation(&fp, &mesh, &mut ranked, RESOLUTION_MM);
-    support::clamp_z_offset(&mut ranked, fp.footprint_kind());
-
+    let mut ranked = rank_poses(&fp)?;
     let best = ranked.first().cloned();
     if !include_ranked {
         ranked.clear();
@@ -105,152 +86,124 @@ fn load_step_bytes(fp: &FootprintData) -> Result<Cow<'_, [u8]>> {
     Ok(Cow::Owned(bytes))
 }
 
-fn evaluate_all_poses(
-    fp: &FootprintData,
-    mesh: &crate::mesh::MeshData,
-    resolution_mm: f64,
-) -> Vec<CandidateResult> {
-    let ctx = match context::build_context(fp, resolution_mm) {
-        Some(c) => c,
-        None => return Vec::new(),
-    };
-    let poses = candidate_poses();
+fn rank_poses(fp: &FootprintData) -> Result<Vec<CandidateResult>> {
+    let mesh = mesh::tessellate(&load_step_bytes(fp)?)?;
+    Ok(rank_mesh_poses(fp, &mesh))
+}
 
-    // All 24 axis-aligned poses are evaluated without pruning. The Python
-    // solver's projection-plausibility filter is removed: in Rust the full
-    // evaluation is fast enough, and the filter can incorrectly discard
-    // correct poses for components with overhangs or asymmetric leads.
-    let mut results: Vec<CandidateResult> = poses
+/// The best placement in each rotation, best first.
+fn rank_mesh_poses(fp: &FootprintData, mesh: &MeshData) -> Vec<CandidateResult> {
+    let board = evidence::Board::new(fp);
+    let mut ranked: Vec<CandidateResult> = candidate_poses()
         .par_iter()
-        .filter_map(|&pose| pipelines::evaluate_pose(mesh, pose, &ctx, resolution_mm))
+        .filter_map(|&pose| candidates::best_for_pose(&board, mesh, pose))
         .collect();
-    results.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    results
+    ranked.sort_by(|a, b| b.score.total_cmp(&a.score));
+    ranked
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::footprint::{self, FootprintData, FootprintKind, PadShape, Segment};
-    use crate::pose::EulerPose;
-    use crate::raster::{MaskGrid, PoseRaster};
-    use ndarray::Array2;
 
-    fn candidate_with_z(z_offset: f64) -> CandidateResult {
-        CandidateResult {
-            pose: EulerPose::new(0, 0, 0),
-            translation: [0.0, 0.0],
-            z_offset,
-            score: 0.0,
-            threshold_mm: 0.0,
-            translation_source: "test".into(),
-        }
-    }
+    /// Minimum and maximum corner, in the STEP frame (Y up, Z away from the board).
+    type Block = [[f64; 3]; 2];
 
-    #[test]
-    fn smd_z_clamp_is_asymmetric() {
-        let mut ranked = vec![candidate_with_z(-0.60)];
-        support::clamp_z_offset(&mut ranked, FootprintKind::SmdOnly);
-        assert_eq!(ranked[0].z_offset, 0.0);
-
-        let mut ranked = vec![candidate_with_z(0.30)];
-        support::clamp_z_offset(&mut ranked, FootprintKind::SmdOnly);
-        assert_eq!(ranked[0].z_offset, 0.30);
-    }
-
-    #[test]
-    fn mixed_z_clamp_stays_conservative() {
-        let mut ranked = vec![candidate_with_z(-0.60)];
-        support::clamp_z_offset(&mut ranked, FootprintKind::Mixed);
-        assert_eq!(ranked[0].z_offset, -0.60);
-
-        let mut ranked = vec![candidate_with_z(0.10)];
-        support::clamp_z_offset(&mut ranked, FootprintKind::Mixed);
-        assert_eq!(ranked[0].z_offset, 0.0);
-    }
-
-    #[test]
-    fn tht_only_z_clamp_preserves_support_solve() {
-        let mut ranked = vec![candidate_with_z(-0.60)];
-        support::clamp_z_offset(&mut ranked, FootprintKind::ThtOnly);
-        assert_eq!(ranked[0].z_offset, -0.60);
-
-        let mut ranked = vec![candidate_with_z(4.0)];
-        support::clamp_z_offset(&mut ranked, FootprintKind::ThtOnly);
-        assert_eq!(ranked[0].z_offset, 4.0);
-    }
-
-    #[test]
-    fn alignment_bounds_fall_back_to_silk_when_fab_and_courtyard_are_missing() {
-        let pad_bounds = [-1.0, -1.0, 1.0, 1.0];
-        let fp = FootprintData {
-            path: PathBuf::from("test.kicad_mod"),
-            name: "test".into(),
-            pads: vec![PadShape {
-                kind: footprint::PadKind::Circle,
-                at: [0.0, 0.0],
-                size: [2.0, 2.0],
-                angle_deg: 0.0,
-            }],
-            holes: Vec::new(),
-            physical_drills: Vec::new(),
-            connected_holes: Vec::new(),
-            mechanical_drills: Vec::new(),
-            silk: Some(vec![
-                Segment {
-                    a: [-5.0, -8.0],
-                    b: [5.0, -8.0],
-                },
-                Segment {
-                    a: [5.0, -8.0],
-                    b: [5.0, 1.0],
-                },
-            ]),
-            fab: None,
-            courtyard: None,
-            model: None,
-            smd_pad_count: 0,
-            thru_hole_pad_count: 1,
+    /// A model made of blocks, with its STEP origin moved to `origin`.
+    fn model(blocks: &[Block], origin: [f64; 3]) -> MeshData {
+        const FACES: [[u32; 4]; 6] = [
+            [0, 1, 3, 2],
+            [4, 5, 7, 6],
+            [0, 1, 5, 4],
+            [2, 3, 7, 6],
+            [0, 2, 6, 4],
+            [1, 3, 7, 5],
+        ];
+        let mut mesh = MeshData {
+            vertices: Vec::new(),
+            faces: Vec::new(),
         };
-
-        assert_eq!(
-            context::footprint_alignment_bounds(&fp, pad_bounds),
-            [-5.0, -8.0, 5.0, 1.0]
-        );
-    }
-
-    #[test]
-    fn drill_masked_support_ignores_hole_penetration_for_z() {
-        let resolution_mm = 0.10;
-        let mut bottom_z = Array2::<f64>::from_elem((20, 20), 0.0);
-        let drill_grid = MaskGrid {
-            mask: Array2::<bool>::from_elem((4, 4), true),
-            bounds: [-0.2, -0.2, 0.2, 0.2],
-            resolution_mm,
-        };
-        for r in 0..20 {
-            let y = -1.0 + ((r as f64) + 0.5) * resolution_mm;
-            for c in 0..20 {
-                let x = -1.0 + ((c as f64) + 0.5) * resolution_mm;
-                if support::mask_contains_world(&drill_grid, x, y, 0) {
-                    bottom_z[(r, c)] = -1.0;
+        for block in blocks {
+            let base = mesh.num_vertices() as u32;
+            for corner in 0..8 {
+                for axis in 0..3 {
+                    mesh.vertices
+                        .push(block[(corner >> axis) & 1][axis] - origin[axis]);
                 }
             }
+            for [a, b, c, d] in FACES {
+                mesh.faces.extend([a, b, c, a, c, d].map(|i| base + i));
+            }
         }
-        let raster = PoseRaster {
-            bottom_z,
-            bounds: [-1.0, -1.0, 1.0, 1.0],
-            resolution_mm,
-            z_min: -1.0,
-        };
+        mesh
+    }
 
-        let support = support::drill_masked_support_z(&raster, &drill_grid, (0.0, 0.0)).unwrap();
-        assert_eq!(support.support_z, 0.0);
-        assert!(support.below_inside_area_mm2 > 0.0);
-        assert_eq!(support.below_outside_area_mm2, 0.0);
+    /// Asserts that the best placement keeps the part upright and unrotated and
+    /// puts the STEP origin at `offset`, in KiCad's `(offset (xyz ...))` frame.
+    fn assert_placed(footprint: &str, mesh: &MeshData, offset: [f64; 3]) {
+        let fp = footprint::parse_content(footprint, Path::new("test.kicad_mod")).unwrap();
+        let best = rank_mesh_poses(&fp, mesh).remove(0);
+        let found = [best.translation[0], -best.translation[1], best.z_offset];
+        assert_eq!(best.pose, EulerPose { x: 0, y: 0, z: 0 }, "{best:?}");
+        for axis in 0..3 {
+            assert!(
+                (found[axis] - offset[axis]).abs() <= 0.1,
+                "expected {offset:?}, found {best:?}"
+            );
+        }
+    }
+
+    /// TO-263 shape: the lands reach past the leads and the tab by different
+    /// amounts, and the tab land is drawn as nested pads. Turned by 180 degrees
+    /// the part fits its outline as well, but its tab shorts the lead lands.
+    #[test]
+    fn power_package_keeps_its_tab_off_the_lead_lands() {
+        let rows = [-3.81, -2.54, -1.27, 1.27, 2.54, 3.81];
+        let leads: String = rows
+            .iter()
+            .map(|y| format!(r#"(pad "1" smd rect (at -7.65 {y}) (size 4.6 0.8) (layers "F.Cu"))"#))
+            .collect();
+        let footprint = format!(
+            r#"(footprint "test"
+  (fp_rect (start -9.325 -5) (end 5.625 5) (layer "F.Fab"))
+  {leads}
+  (pad "4" smd rect (at -0.925 -2.775) (size 4.55 5.25) (layers "F.Cu"))
+  (pad "4" smd rect (at 1.5 0) (size 9.4 10.8) (layers "F.Cu"))
+  (pad "4" smd rect (at 3.925 2.775) (size 4.55 5.25) (layers "F.Cu"))
+)"#
+        );
+        let mut part = vec![
+            [[-4.625, -5.0, 0.1], [4.625, 5.0, 4.4]],
+            [[-2.4, -4.5, 0.0], [5.625, 4.5, 1.27]],
+        ];
+        for y in rows {
+            part.push([[-9.325, y - 0.3, 0.0], [-7.0, y + 0.3, 0.5]]);
+            part.push([[-7.5, y - 0.3, 0.0], [-4.5, y + 0.3, 2.6]].map(|mut p| {
+                p[2] += 0.4;
+                p
+            }));
+        }
+        assert_placed(&footprint, &model(&part, [0.0; 3]), [0.0; 3]);
+    }
+
+    /// The STEP origin sits inside the pins, so Z = 0 would hold the body above
+    /// the board.
+    #[test]
+    fn through_hole_body_rests_on_the_board_when_the_step_origin_is_arbitrary() {
+        let footprint = r#"(footprint "test"
+  (fp_rect (start -1.5 -2) (end 6.5 3) (layer "F.Fab"))
+  (pad "1" thru_hole circle (at 0 0) (size 1.7 1.7) (drill 1) (layers "*.Cu"))
+  (pad "2" thru_hole circle (at 2.5 0) (size 1.7 1.7) (drill 1) (layers "*.Cu"))
+  (pad "3" thru_hole circle (at 5 0) (size 1.7 1.7) (drill 1) (layers "*.Cu"))
+)"#;
+        let pin = |x: f64| [[x - 0.32, -0.32, -3.0], [x + 0.32, 0.32, 1.0]];
+        let part = [
+            [[-1.5, -3.0, 0.0], [6.5, 2.0, 8.0]],
+            pin(0.0),
+            pin(2.5),
+            pin(5.0),
+        ];
+        let origin = [1.3, -0.7, -0.9];
+        assert_placed(footprint, &model(&part, origin), origin);
     }
 }
