@@ -189,9 +189,12 @@ pub fn graphic_path(item: &[Sexpr]) -> Option<ContourBuf> {
             PathCmd::line_to(point("end")?),
         ]),
         "arc" => {
-            let [start, mid, end] = match find_list(item, "angle") {
+            let [start, mid, end] = match point("mid") {
+                // KiCad ignores an `angle` next to the three points.
+                Some(mid) => [point("start")?, mid, point("end")?],
                 // KiCad 5: `start` is the center, `end` the start of the arc.
-                Some(angle) => {
+                None => {
+                    let angle = find_list(item, "angle")?;
                     let center = point("start")?;
                     let from = point("end")?;
                     let sweep = angle.get(1).and_then(read_number)?;
@@ -201,7 +204,6 @@ pub fn graphic_path(item: &[Sexpr]) -> Option<ContourBuf> {
                     };
                     [from, turned(sweep * 0.5), turned(sweep)]
                 }
-                None => [point("start")?, point("mid")?, point("end")?],
             };
             path.extend([PathCmd::move_to(start), arc_through(start, mid, end)]);
         }

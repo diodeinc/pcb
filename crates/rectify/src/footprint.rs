@@ -703,7 +703,7 @@ mod tests {
         );
         // Three quarters of a circle: its left edge is none of the three points.
         let arc = outline(
-            r#"(fp_arc (start 5 0) (mid -3.5355339 3.5355339) (end 0 -5) (layer "F.Fab"))"#,
+            r#"(fp_arc (start 5 0) (mid -3.5355339 3.5355339) (end 0 -5) (angle 90) (layer "F.Fab"))"#,
         )
         .unwrap();
         for (found, expected) in arc.iter().zip([-5.0, -5.0, 5.0, 5.0]) {
