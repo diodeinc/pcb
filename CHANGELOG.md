@@ -48,7 +48,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 - `pcb apply schematic` keeps a symbol's undeclared De Morgan drawing when KiCad 10 saves the schematic.
 - `pcb sim` simulates a 0 ohm stdlib resistor as 1 milliohm, so it no longer hangs a transient or aborts it with "Timestep too small".
 - `pcb apply schematic` run twice no longer renames an embedded symbol alias the second time.
-- `pcb sync` records the dependencies of a package patched to a local path when the board reaches it only through a released package, so the board builds. `pcb mod why` and `pcb mod graph` show them too.
+- `pcb sync` records the dependencies of a workspace package, or one patched to a local path, when the board reaches it only through a released package, so the board builds. `pcb mod why` and `pcb mod graph` show them too.
 - `pcb apply schematic` no longer fails after a placed symbol's `Path` is changed to another component to reuse its placement.
 - A symbol that `extends` another keeps the parent's Reference, Footprint, Datasheet and other built-in fields that KiCad saved empty on it, as after `kicad-cli sym upgrade`. An empty custom field still overrides the parent's, as in KiCad.
 - `[patch]` paths outside the workspace work, absolute or relative, and so do relative loads of the patched directory. `pcb sync`, `pcb migrate` and `pcb publish` leave the patched package alone, and publishing a board with such a patch fails.
