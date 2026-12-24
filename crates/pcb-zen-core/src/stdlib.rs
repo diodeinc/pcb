@@ -1,29 +1,6 @@
-use globset::{Glob, GlobSet, GlobSetBuilder};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
-
-static EXCLUDED_PATHS: LazyLock<GlobSet> = LazyLock::new(|| {
-    let mut builder = GlobSetBuilder::new();
-    for pattern in [
-        ".gitignore",
-        "**/.gitignore",
-        "**/*.log",
-        "**/*.layout.json",
-        "**/test",
-        "**/test/**",
-    ] {
-        builder.add(Glob::new(pattern).expect("valid stdlib exclude glob"));
-    }
-    builder
-        .build()
-        .expect("valid stdlib exclude globset configuration")
-});
-
-pub fn include_path(path: &Path) -> bool {
-    !EXCLUDED_PATHS.is_match(path)
-}
 
 /// Return all repository stdlib `.zen` files as a map from relative path to contents.
 ///

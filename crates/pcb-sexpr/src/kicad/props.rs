@@ -27,20 +27,6 @@ pub fn sym_prop(list: &[Sexpr], tag: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-/// Find a boolean property that is represented as `(tag yes)` or `(tag no)`.
-pub fn yes_no_prop(list: &[Sexpr], tag: &str) -> Option<bool> {
-    match sym_prop(list, tag)?.as_str() {
-        "yes" => Some(true),
-        "no" => Some(false),
-        _ => None,
-    }
-}
-
-/// Find an integer property `(tag 123)` within `list`.
-pub fn int_prop(list: &[Sexpr], tag: &str) -> Option<i64> {
-    child_list(list, tag)?.get(1)?.as_int()
-}
-
 /// Find a list-of-strings property `(tag "A" "B" ...)` within `list`.
 pub fn string_list_prop(list: &[Sexpr], tag: &str) -> Option<Vec<String>> {
     let items = child_list(list, tag)?;
