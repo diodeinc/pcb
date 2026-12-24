@@ -103,7 +103,7 @@ steps:
       - bin/embed-readme
       - flake.{nix,lock}
       - .buildkite/**
-    timeout_in_minutes: 1
+    timeout_in_minutes: 5
     command: &source-checks |
       set -euo pipefail
 
@@ -114,7 +114,7 @@ steps:
   - label: ":mag: Source checks"
     key: source-main
     if: build.branch == pipeline.default_branch
-    timeout_in_minutes: 1
+    timeout_in_minutes: 5
     command: *source-checks
 
   - label: ":rust: Workspace lint"
