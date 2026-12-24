@@ -16,7 +16,7 @@ use std::path::Path;
 use super::board::{Alignment, Board, Footprint, Group, align, child_list, child_text, extract};
 use super::footprint::{
     Donor, EmbeddedFile, Frame, LibFootprint, Library, Models, Pose, Spot, attr_flags, bbox,
-    board_names, embedded_file, embedded_names, footprint_uuid, group_uuid, instantiate,
+    board_names, embedded_file, embedded_names, footprint_uuid, group_uuid, instantiate, mismarked,
     outline_bbox, same_file, uuids,
 };
 use super::fragment::{self, Copy, Fragments};
@@ -76,6 +76,18 @@ pub enum Op {
         field: String,
         old: Option<String>,
         new: String,
+    },
+    /// Mark fields the netlist sets as its own: on a board from before sync
+    /// marked them, or that someone added first.
+    MarkFields {
+        path: String,
+        fields: Vec<String>,
+    },
+    /// Remove a field the netlist set and no longer does.
+    RemoveField {
+        path: String,
+        field: String,
+        old: String,
     },
     SetFlags {
         path: String,
@@ -848,6 +860,18 @@ pub fn plan(
                 });
             }
         }
+        let (unmarked, dropped) = mismarked(placed, wanted);
+        if !unmarked.is_empty() {
+            ops.push(Op::MarkFields {
+                path: path.clone(),
+                fields: unmarked.iter().map(|field| field.name.into()).collect(),
+            });
+        }
+        ops.extend(dropped.into_iter().map(|field| Op::RemoveField {
+            path: path.clone(),
+            field: field.name.to_string(),
+            old: field.value.as_atom().unwrap_or_default().to_string(),
+        }));
         let old = attr_flags(placed.attr);
         if old != wanted.flags {
             ops.push(Op::SetFlags {
@@ -1163,6 +1187,12 @@ impl fmt::Display for Op {
                 "FP_SET path={path} field={field:?} old={:?} new={new:?}",
                 show(old)
             ),
+            Op::MarkFields { path, fields } => {
+                write!(f, "FP_MARK path={path} fields={}", fields.join(","))
+            }
+            Op::RemoveField { path, field, old } => {
+                write!(f, "FP_UNSET path={path} field={field:?} old={old:?}")
+            }
             Op::SetFlags { path, old, new } => {
                 write!(
                     f,

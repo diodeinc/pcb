@@ -48,6 +48,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 - `pcb sync` records the dependencies of a workspace or patched package that the board reaches only through a released package.
 - A board in a workspace without a `repository` can load a workspace package by relative path.
 - `pcb layout` keeps a part out of the pick-and-place file when its symbol has `(in_pos_files no)` or its footprint has `exclude_from_pos_files`, unless `skip_pos` says otherwise.
+- `pcb layout` removes a footprint field, such as `Mpn` or `Power`, once the design no longer sets it. Fields added in KiCad stay. The first sync of an existing board changes the UUIDs of the design's fields once; fields that were already left over have to be deleted in KiCad.
 - `pcb layout` accepts footprints that embed different 3D models under one filename.
 - `pcb build` no longer warns that schematic analysis failed when the KiCad project has not been generated yet.
 - `pcb sim` simulates a 0 ohm stdlib resistor as 1 milliohm, so transients no longer hang or abort.

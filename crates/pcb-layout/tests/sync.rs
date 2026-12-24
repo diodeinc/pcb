@@ -317,6 +317,74 @@ fn sync_clears_the_net_of_a_pad_the_netlist_dropped() -> Result<()> {
     Ok(())
 }
 
+/// What a sync leaves of the netlist before it is nothing: a part that gets a
+/// part number and loses it again is the part it was, with the field someone
+/// added in KiCad. On a board from before sync marked the netlist's fields,
+/// one it cannot tell from a person's stays, until a netlist that has it
+/// marks it.
+#[test]
+fn sync_leaves_no_field_of_an_earlier_netlist() -> Result<()> {
+    let temp = fixture("simple")?;
+    let pcb = layout(temp.path(), "MyBoard")?.pcb_file;
+    let dir = pcb.parent().unwrap();
+    let source = fs::read_to_string(temp.path().join("MyBoard.zen"))?;
+    let with_resistor = |part: &str| {
+        let resistor = format!(
+            r#"Module("@stdlib/generics/Resistor.zen")(name="R17", package="0402", P1=Net("A"), P2=Net("B"), {part})"#
+        );
+        schematic_of(temp.path(), &format!("{source}\n{resistor}\n"))
+    };
+    let generic = with_resistor(r#"value="3kohm""#)?;
+    let exact = with_resistor(
+        r#"value="562ohm", power="130mW", mpn="TNPW0402562RBEED", manufacturer="Vishay""#,
+    )?;
+    let has = |board: &str, field: &str| board.contains(&format!("(property \"{field}\""));
+
+    let (_, board) = plan(&generic, &fs::read_to_string(&pcb)?, dir)?;
+    let path = r#"(property "Path" "R17.R""#;
+    let note = r#"(property "Bench Note" "keep" (at 0 0 0) (layer "F.SilkS") (hide yes)
+        (uuid "11111111-2222-3333-4444-555555555555")
+        (effects (font (size 1.27 1.27) (thickness 0.15))))"#;
+    assert!(board.contains(path));
+    fs::write(&pcb, board.replacen(path, &format!("{note} {path}"), 1))?;
+    let board = saved_by_kicad(&pcb)?;
+    assert_eq!(plan(&generic, &board, dir)?.0, "");
+
+    let (_, chosen) = plan(&exact, &board, dir)?;
+    assert!(has(&chosen, "Power") && chosen.contains("TNPW0402562RBEED"));
+    fs::write(&pcb, &chosen)?;
+    assert_same_board(&chosen, &saved_by_kicad(&pcb)?, "with a part number");
+    for sync_footprints in [false, true] {
+        let options = PlanOptions { sync_footprints };
+        let again = sync(&generic, &chosen, dir, options)?.text;
+        assert_same_board(&again, &board, "generic again");
+    }
+
+    // Every field with another UUID, as syncs before the marks left them.
+    let mut nth = 0;
+    let id = regex::Regex::new(r#"(?m)^(\t\t\(property (?:.*\n){1,4}?\t\t\t\(uuid ")[^"]+"#)?;
+    let unmarked = id.replace_all(&chosen, |found: &regex::Captures<'_>| {
+        nth += 1;
+        format!("{}00000000-0000-4000-8000-{nth:012}", &found[1])
+    });
+    assert!(
+        plan(&generic, &unmarked, dir)?
+            .1
+            .contains("TNPW0402562RBEED")
+    );
+    let (oplog, marked) = plan(&exact, &unmarked, dir)?;
+    assert!(
+        oplog.lines().all(|op| op.starts_with("FP_MARK ")),
+        "{oplog}"
+    );
+    assert_eq!(oplog.lines().count(), footprints(&board).len(), "{oplog}");
+    assert_eq!(plan(&exact, &marked, dir)?.0, "");
+    let (_, again) = plan(&generic, &marked, dir)?;
+    assert!(!again.contains("TNPW0402562RBEED") && !has(&again, "Power"));
+    assert!(has(&again, "Bench Note"));
+    Ok(())
+}
+
 /// When the netlist drops one component and gains another, the board loses
 /// one footprint and gains the other beside what is already placed.
 #[test]

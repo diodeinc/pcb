@@ -17,12 +17,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use super::board::{
-    FORMAT_VERSION, Footprint, child, child_list, child_numbers, child_text, format_version,
-    number, tag,
+    FORMAT_VERSION, Footprint, Property, child, child_list, child_numbers, child_text,
+    format_version, number, tag,
 };
 use super::geometry::{heading, resized, rotate};
 use super::hierplace::{Rect, merge};
-use super::saved::{FOOTPRINT_ORDER, PAD_ORDER, as_saved, before, double_text};
+use super::saved::{FOOTPRINT_ORDER, MANDATORY, PAD_ORDER, as_saved, before, double_text};
 use super::view::{Flags, FootprintView};
 
 /// A library footprint in the KiCad 10 format.
@@ -522,6 +522,34 @@ pub fn child_uuid(footprint_uuid: &str, kind: &str, key: &str) -> String {
     uuid_for_path(&format!("{footprint_uuid}/{kind}/{key}"))
 }
 
+/// The UUID of a field the netlist sets, which marks it as the netlist's.
+///
+/// A field on a board is from the netlist, the library or a person, and only
+/// the board can say which once the netlist no longer has it. KiCad keeps the
+/// UUID when it saves, and gives a field someone adds a random one.
+pub fn field_uuid(footprint_uuid: &str, name: &str) -> String {
+    child_uuid(footprint_uuid, "field", name)
+}
+
+/// The fields of `footprint` whose mark is not what `view` says: those the
+/// netlist sets that are not marked, and those marked that it no longer sets.
+/// KiCad's four fields are on every footprint and need no mark.
+pub fn mismarked<'a>(
+    footprint: &'a Footprint<'a>,
+    view: &FootprintView,
+) -> (Vec<&'a Property<'a>>, Vec<&'a Property<'a>>) {
+    let fields = footprint.properties.iter();
+    let fields = fields.filter(|field| !MANDATORY.contains(&field.name));
+    let marked = |field: &Property<'_>| {
+        let uuid = child_text(field.node.as_list().unwrap_or_default(), "uuid");
+        uuid == Some(field_uuid(footprint.uuid, field.name).as_str())
+    };
+    let set = |field: &Property<'_>| view.fields.iter().any(|(name, _)| name == field.name);
+    fields
+        .filter(|field| marked(field) != set(field))
+        .partition(|field| set(field))
+}
+
 /// The field sync adds to a footprint that has none of that name: hidden, on
 /// the silkscreen of the footprint's side, in KiCad's default text size.
 pub fn new_field(name: &str, value: &str, back: bool, footprint_uuid: &str) -> String {
@@ -531,7 +559,7 @@ pub fn new_field(name: &str, value: &str, back: bool, footprint_uuid: &str) -> S
         quote_string(name),
         quote_string(value),
         if back { "B" } else { "F" },
-        child_uuid(footprint_uuid, "property", name),
+        field_uuid(footprint_uuid, name),
     )
 }
 
@@ -809,7 +837,9 @@ pub fn instantiate(
     let id = |kind: &str, key: &str| format!("(uuid \"{}\")", child_uuid(uuid, kind, key));
 
     // Fields: KiCad's four first, then the library's, then the replaced
-    // footprint's, then the netlist's.
+    // footprint's but for those the netlist dropped, then the netlist's.
+    let dropped = donor.map(|donor| mismarked(donor.footprint, view).1);
+    let dropped: Vec<&str> = dropped.iter().flatten().map(|field| field.name).collect();
     let mut fields: Vec<(String, String)> = Vec::new();
     let library_field = |name: &str| -> Result<Option<String>> {
         let Some(node) = items.iter().find(|item| property_name(item) == Some(name)) else {
@@ -820,7 +850,7 @@ pub fn instantiate(
         Ok(Some(with_child(&text, &id("property", name), hide)?))
     };
     let donor_field = |name: &str| {
-        let donor = donor?;
+        let donor = donor.filter(|_| !dropped.contains(&name))?;
         let node = donor.footprint.property(name)?.node;
         Some(donor.src[node.span().start..node.span().end].to_string())
     };
@@ -862,7 +892,13 @@ pub fn instantiate(
         );
     for (name, value) in values {
         match fields.iter_mut().find(|(existing, _)| existing == name) {
-            Some((_, text)) => *text = with_value(text, value)?,
+            Some((_, text)) => {
+                *text = with_value(text, value)?;
+                if !MANDATORY.contains(&name) {
+                    let mark = quoted("uuid", &field_uuid(uuid, name));
+                    *text = with_child(text, &mark, false)?;
+                }
+            }
             None => fields.push((name.to_string(), new_field(name, value, pose.back, uuid))),
         }
     }

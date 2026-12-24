@@ -34,7 +34,8 @@ The board file holds two kinds of data:
   BOM flags, and pad nets. `sync::view::get` derives it from the schematic.
 - The **complement** is everything else, which belongs to the designer:
   placement, orientation, side, locks, text presentation, routing, zones, and
-  graphics. It stays in the file and is never rewritten.
+  graphics, and fields added in KiCad. It stays in the file and is never
+  rewritten.
 
 ```text
 schematic --get--> View --+
@@ -53,6 +54,9 @@ passes through byte for byte. This gives the invariants:
 4. The same inputs produce the same bytes, on every machine.
 5. A sync that cannot finish fails while planning, before the board is written.
 6. KiCad saves a synced board back unchanged.
+7. A sync leaves no field that only an earlier netlist set. What the designer
+   owns cannot be worked out as what the netlist lacks: a field it dropped would
+   count as the designer's.
 
 `generate_layout_in` reads the board once, applies `moved()` renames, implicit
 net renames, the sync, and the board configuration (title block, stackup, design
@@ -70,6 +74,12 @@ A footprint whose footprint ID changes is replaced in place. The new footprint
 takes the placement, lock, fields, and UUID of the old one, and its pads take
 the UUIDs of the old pads with the same number, nearest first, so KiCad DRC
 exclusions keep referring to the same items.
+
+A field comes from the netlist, the footprint library, or a person. Its UUID
+says which: sync gives a field the netlist sets a UUID derived from the
+footprint's and the field's name, which KiCad keeps. When the netlist drops a
+field with that mark, sync removes it. A field without it stays, and gets the
+mark if the netlist sets it, as on a board from before there were marks.
 
 A footprint with an unchanged footprint ID keeps its board copy. Run
 `pcb layout <FILE> --sync-footprints` to replace every managed footprint that
@@ -97,6 +107,8 @@ where the sync runs.
 | `FILE_EMBED` | An embedded file added to or replaced on the board |
 | `GR_ADD`, `GR_MEMBERS` | A new group, or a change of membership |
 | `FP_SET`, `FP_FLAGS` | A field or flag of a footprint that stays |
+| `FP_MARK` | Fields marked as the netlist's |
+| `FP_UNSET` | A field the netlist no longer sets |
 | `PAD_NET`, `PAD_PINTYPE` | The net or pin type of a pad |
 
 ## Module layouts
