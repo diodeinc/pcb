@@ -347,7 +347,7 @@ fn map_page_connectables<T: Send>(
     pin_visibility: PinVisibility,
     f: impl Fn(String, Vec<ComponentNode>, Vec<Connectable>) -> T + Sync,
 ) -> Result<Vec<T>> {
-    use rayon::prelude::*;
+    use crate::rayon::prelude::*;
 
     let instances = page_instances(document)?;
     let buses = bus::collect(&instances, &document.bus_aliases)?;

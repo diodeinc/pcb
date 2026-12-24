@@ -309,14 +309,14 @@ pub fn inspect_schematic(
     document: &SchDocument,
     netlist: &Schematic,
 ) -> anyhow::Result<ConnectivityInspection> {
-    let (expected_res, (visible_res, hidden_res)) = rayon::join(
+    let (expected_res, (visible_res, hidden_res)) = crate::rayon::join(
         || {
             let mut expected = expected_reconcilable_connectivity(document, netlist)?;
             apply_symbol_or_label_endpoint_requirements(document, netlist, &mut expected)?;
             Ok::<_, anyhow::Error>(expected)
         },
         || {
-            rayon::join(
+            crate::rayon::join(
                 || reduce_with_provenance(document, PinVisibility::VisibleOnly),
                 || reduce_with_provenance_and_pins(document, PinVisibility::IncludeHidden),
             )
@@ -880,7 +880,7 @@ pub(crate) fn expected_reconcilable_connectivity(
 fn managed_terminals_by_visibility(
     document: &SchDocument,
 ) -> anyhow::Result<(Vec<Terminal>, Vec<Terminal>)> {
-    use rayon::prelude::*;
+    use crate::rayon::prelude::*;
 
     let page_work = |page: &crate::SchPage| -> anyhow::Result<(Vec<Terminal>, Vec<Terminal>)> {
         let mut visible = Vec::new();
@@ -927,7 +927,7 @@ fn managed_terminals_by_visibility(
     };
 
     let per_page: anyhow::Result<Vec<_>> = if document.pages.len() > 1 {
-        document.pages.par_iter().map(page_work).collect()
+        (&document.pages).into_par_iter().map(page_work).collect()
     } else {
         document.pages.iter().map(page_work).collect()
     };
