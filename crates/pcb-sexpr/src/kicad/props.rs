@@ -19,14 +19,6 @@ pub fn string_prop(list: &[Sexpr], tag: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
-/// Find a symbol atom property `(tag VALUE)` within `list`.
-pub fn sym_prop(list: &[Sexpr], tag: &str) -> Option<String> {
-    child_list(list, tag)?
-        .get(1)?
-        .as_sym()
-        .map(|s| s.to_string())
-}
-
 /// Find a list-of-strings property `(tag "A" "B" ...)` within `list`.
 pub fn string_list_prop(list: &[Sexpr], tag: &str) -> Option<Vec<String>> {
     let items = child_list(list, tag)?;

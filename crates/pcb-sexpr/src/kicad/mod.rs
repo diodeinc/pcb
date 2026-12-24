@@ -22,6 +22,6 @@ pub mod text_variables;
 pub use embedded::decode_embedded_payload;
 pub use netlist::sheetpath;
 pub use overbar::{OVERBAR_VERSION, overbar};
-pub use props::{child_list, string_list_prop, string_prop, sym_prop};
+pub use props::{child_list, string_list_prop, string_prop};
 pub use schematic::schematic_properties;
 pub use text_variables::substitute_text_variables;
