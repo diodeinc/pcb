@@ -1,4 +1,3 @@
-// Test basic file resolution
 snapshot_eval!(file_resolves_relative_path, {
     "subdir/data.txt" => "test data",
     "test.zen" => r#"
@@ -11,7 +10,6 @@ snapshot_eval!(file_resolves_relative_path, {
     "#
 });
 
-// Test that File() fails for non-existent files
 snapshot_eval!(file_fails_for_nonexistent, {
     "test.zen" => r#"
         # This should fail because the file doesn't exist
@@ -19,7 +17,6 @@ snapshot_eval!(file_fails_for_nonexistent, {
     "#
 });
 
-// Test that File() works for directories
 snapshot_eval!(file_works_for_directory, {
     "subdir/file.txt" => "content",
     "test.zen" => r#"
@@ -29,7 +26,6 @@ snapshot_eval!(file_works_for_directory, {
     "#
 });
 
-// Test file resolution from a subdirectory
 snapshot_eval!(file_resolves_from_subdirectory, {
     "data.txt" => "root data",
     "subdir/data.txt" => "subdir data",
@@ -44,7 +40,6 @@ snapshot_eval!(file_resolves_from_subdirectory, {
     "#
 });
 
-// Test File() with load() to ensure they use the same resolver
 snapshot_eval!(file_consistent_with_load, {
     "lib/helper.zen" => r#"
         def get_path():

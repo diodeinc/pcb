@@ -145,19 +145,16 @@ mod tests {
 
         let provider = InMemoryFileProvider::new(files);
 
-        // Test basic canonicalization with absolute path
         assert_eq!(
             provider.canonicalize(Path::new("/foo/bar.txt")).unwrap(),
             PathBuf::from("/foo/bar.txt")
         );
 
-        // Test with current directory in absolute path
         assert_eq!(
             provider.canonicalize(Path::new("/./foo/bar.txt")).unwrap(),
             PathBuf::from("/foo/bar.txt")
         );
 
-        // Test with parent directory in absolute path
         assert_eq!(
             provider.canonicalize(Path::new("/foo/../baz.txt")).unwrap(),
             PathBuf::from("/baz.txt")
@@ -173,7 +170,6 @@ mod tests {
 
         let provider = InMemoryFileProvider::new(files);
 
-        // Test listing root directory
         let mut root_entries = provider.list_directory(Path::new("/")).unwrap();
         root_entries.sort();
         assert_eq!(
@@ -181,7 +177,6 @@ mod tests {
             vec![PathBuf::from("/dir1"), PathBuf::from("/file1.txt"),]
         );
 
-        // Test listing subdirectory
         let mut dir1_entries = provider.list_directory(Path::new("/dir1")).unwrap();
         dir1_entries.sort();
         assert_eq!(

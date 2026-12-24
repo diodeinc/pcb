@@ -168,7 +168,6 @@ impl KicadSymbolLibrary {
         name: &str,
         chain: &mut std::collections::HashSet<String>,
     ) -> Result<Option<Arc<KicadSymbol>>> {
-        // Check cache first (read lock)
         {
             let cache = self
                 .resolved_cache
@@ -179,19 +178,16 @@ impl KicadSymbolLibrary {
             }
         }
 
-        // Parse just this symbol's substring
         let Some((_, _, definition)) = self.definition(name)? else {
             return Ok(None);
         };
         let base_symbol = parse_symbol(definition)?;
 
-        // Check for circular extends
         if chain.contains(name) {
-            // Break cycle by returning symbol without parent resolution
+            // Break circular extends by returning the symbol without parent resolution.
             return Ok(Some(Arc::new(base_symbol)));
         }
 
-        // Add to chain before resolving extends
         chain.insert(name.to_string());
 
         // Merge into the parent, itself resolved through its own extends
@@ -206,7 +202,6 @@ impl KicadSymbolLibrary {
             None => base_symbol,
         });
 
-        // Cache and return (write lock)
         {
             let mut cache = self
                 .resolved_cache
@@ -239,7 +234,6 @@ impl KicadSymbolLibrary {
 
 /// Merge two symbol S-expressions, with child overriding parent
 fn merge_symbol_sexprs(parent_sexp: &Sexpr, child_sexp: &Sexpr) -> Sexpr {
-    // Both should be lists starting with "symbol"
     let parent_list = match &parent_sexp.kind {
         SexprKind::List(items) => items,
         _ => return child_sexp.clone(),
@@ -250,7 +244,6 @@ fn merge_symbol_sexprs(parent_sexp: &Sexpr, child_sexp: &Sexpr) -> Sexpr {
         _ => return child_sexp.clone(),
     };
 
-    // Get the parent and child symbol names
     let parent_name = match parent_list.get(1) {
         Some(s) => match &s.kind {
             SexprKind::Symbol(name) | SexprKind::String(name) => name.clone(),
@@ -267,7 +260,6 @@ fn merge_symbol_sexprs(parent_sexp: &Sexpr, child_sexp: &Sexpr) -> Sexpr {
         _ => "Unknown".to_string(),
     };
 
-    // Start with parent items, but skip the "symbol" and name
     let mut merged_items = vec![
         Sexpr::symbol("symbol"),
         child_list

@@ -10,7 +10,6 @@ use crate::bom::{AvailabilitySummary, Bom, BomMatchStatus, PartCollection, Sourc
 const NO_MATCH_LABEL: &str = "No match (unknown part)";
 const NO_MATCH_DATA_LABEL: &str = "No match data";
 
-/// Create a cell with quantity and percentage (percentage in grey)
 fn qty_with_percentage_cell(qty: usize, percentage: f64) -> Cell {
     Cell::new(format!(
         "{:>4} {}",
@@ -19,19 +18,16 @@ fn qty_with_percentage_cell(qty: usize, percentage: f64) -> Cell {
     ))
 }
 
-/// Configure a summary table with standard layout
 fn configure_summary_table(table: &mut Table) {
     table.load_style(comfy_table::presets::UTF8_FULL_CONDENSED);
     table.set_content_arrangement(comfy_table::ContentArrangement::Disabled);
     table.set_header(vec!["", "Category", "Unique Parts", "Total Qty"]);
 
-    // Column 0: icon (content width)
     table
         .column_mut(0)
         .unwrap()
         .set_constraint(comfy_table::ColumnConstraint::ContentWidth);
 
-    // Column 1: category (fixed 40 chars)
     table
         .column_mut(1)
         .unwrap()
@@ -39,7 +35,6 @@ fn configure_summary_table(table: &mut Table) {
             comfy_table::Width::Fixed(40),
         ));
 
-    // Columns 2-3: right-aligned numeric columns (fixed 18 chars)
     for col_idx in 2..=3 {
         let col = table.column_mut(col_idx).unwrap();
         col.set_constraint(comfy_table::ColumnConstraint::LowerBoundary(
@@ -57,7 +52,6 @@ fn percentage(part: usize, total: usize) -> f64 {
     }
 }
 
-/// Create a summary row with icon, label, and two qty+percentage cells
 fn summary_row(
     icon_color: Color,
     label: &str,
@@ -82,7 +76,6 @@ fn collection_color(collection: Option<PartCollection>) -> Option<Color> {
     }
 }
 
-/// Apply styling to a cell based on component flags.
 fn styled_cell(content: impl ToString, is_dnp: bool, collection: Option<PartCollection>) -> Cell {
     let cell = Cell::new(content);
     if is_dnp {
@@ -94,7 +87,6 @@ fn styled_cell(content: impl ToString, is_dnp: bool, collection: Option<PartColl
     }
 }
 
-/// Map the selected planner result to its presentation color.
 fn color_for_status(
     is_dnp: bool,
     no_match: Option<bool>,
@@ -115,7 +107,6 @@ fn color_for_status(
     }
 }
 
-/// Apply styling to response-state cells.
 fn styled_status_cell(
     content: impl ToString,
     is_dnp: bool,
@@ -145,7 +136,6 @@ fn line_sourceability(
     }
 }
 
-/// Computed display data for a region's availability
 #[derive(Default)]
 struct RegionDisplayData {
     stock: i32,
@@ -214,12 +204,10 @@ impl RegionDisplayData {
     }
 }
 
-/// Round up to nearest cent
 fn ceil_cents(value: f64) -> f64 {
     (value * 100.0).ceil() / 100.0
 }
 
-/// Create a hyperlink if the terminal supports it, otherwise return plain text
 fn hyperlink(url: &str, text: &str) -> String {
     if supports_hyperlinks::on(supports_hyperlinks::Stream::Stdout) {
         format!("\x1b]8;;{url}\x1b\\{text}\x1b]8;;\x1b\\")
@@ -232,7 +220,6 @@ impl Bom {
     /// Show one-board prices alongside prices for the requested build.
     pub fn write_table<W: Write>(&self, mut writer: W, board_quantity: i32) -> io::Result<()> {
         let has_availability = !self.availability.is_empty();
-        // Print legend in a compact table with 2 columns
         writeln!(writer, "Legend:")?;
         let mut legend_table = Table::new();
         legend_table.load_style(comfy_table::presets::NOTHING);
@@ -290,7 +277,6 @@ impl Bom {
 
         writeln!(writer, "{legend_table}")?;
 
-        // Track summary stats (only used when has_availability)
         let mut matched_count = 0;
         let mut matched_qty = 0;
         let mut no_match_count = 0;
@@ -369,7 +355,6 @@ impl Bom {
             let line_sourceability =
                 line_sourceability(us_data.sourceability, global_data.sourceability);
 
-            // Track summary stats
             if has_availability {
                 if is_dnp {
                     dnp_count += 1;
@@ -401,7 +386,6 @@ impl Bom {
                 }
             }
 
-            // Create qty and designators cells
             let qty_cell = styled_cell(format!("{:>4}", qty), is_dnp, None);
             let designators_cell = (if has_availability {
                 styled_status_cell(designators.as_str(), is_dnp, no_match, line_sourceability)
@@ -428,7 +412,6 @@ impl Bom {
                 styled_cell(entry.package.as_deref().unwrap_or_default(), is_dnp, None);
             let description_cell = styled_cell(description, is_dnp, None);
 
-            // Build row
             let mut row = vec![qty_cell];
 
             // The selected source follows the planner's US-first, then Global choice.
@@ -455,7 +438,6 @@ impl Bom {
                 ));
             }
 
-            // Add standard columns
             row.extend(vec![
                 designators_cell,
                 mpn_cell,
@@ -463,7 +445,7 @@ impl Bom {
                 package_cell,
             ]);
 
-            // Add LCSC column (from global data only, as LCSC is a global distributor)
+            // LCSC is a global distributor, so IDs come from global availability only.
             if has_availability {
                 let lcsc_display = global_data
                     .lcsc_ids
@@ -479,7 +461,6 @@ impl Bom {
                 row.push(lcsc_cell);
             }
 
-            // Add price columns (US and Global)
             if has_availability {
                 row.push(styled_cell(us_data.format_price(), is_dnp, None));
                 row.push(styled_cell(global_data.format_price(), is_dnp, None));
@@ -489,7 +470,6 @@ impl Bom {
             table.add_row(row);
         }
 
-        // Set headers
         let mut headers = vec!["Qty"];
 
         if has_availability {
@@ -517,7 +497,6 @@ impl Bom {
 
         writeln!(writer, "{table}")?;
 
-        // Print the sum of the displayed grouped row prices.
         if has_availability {
             writeln!(
                 writer,
@@ -526,7 +505,6 @@ impl Bom {
             )?;
         }
 
-        // Print summary tables if availability data is present
         if has_availability {
             writeln!(writer)?;
             writeln!(writer, "Availability Summary:")?;

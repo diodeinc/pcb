@@ -228,11 +228,9 @@ pub fn detect_implicit_renames(
 ) -> Result<ImplicitRenameResult> {
     let mut result = ImplicitRenameResult::default();
 
-    // Build port→net mappings
     let netlist_port_to_net = build_netlist_port_to_net(schematic)?;
     let layout_port_to_net = build_layout_port_to_net(board);
 
-    // Compute common ports
     let netlist_ports: HashSet<Port> = netlist_port_to_net.keys().cloned().collect();
     let layout_ports: HashSet<Port> = layout_port_to_net.keys().cloned().collect();
     let common_ports: HashSet<Port> = netlist_ports.intersection(&layout_ports).cloned().collect();
@@ -244,41 +242,33 @@ pub fn detect_implicit_renames(
         common_ports.len()
     );
 
-    // Build signatures
     let netlist_sigs = build_signatures(&netlist_port_to_net, &common_ports);
     let layout_sigs = build_signatures(&layout_port_to_net, &common_ports);
-
-    // Build unique signature indexes
     let netlist_sig_to_net = build_unique_signature_index(&netlist_sigs);
     let layout_sig_to_net = build_unique_signature_index(&layout_sigs);
 
-    // Net name sets for presence checks
     let netlist_nets: HashSet<&str> = schematic.nets.keys().map(|s| s.as_str()).collect();
     let layout_nets = extract_layout_net_names(board);
 
-    // Find renames: signatures that exist uniquely on both sides with different names
     for (sig, netlist_net) in &netlist_sig_to_net {
         let Some(layout_net) = layout_sig_to_net.get(sig) else {
             continue;
         };
 
-        // Same name: no rename needed
         if layout_net == netlist_net {
             continue;
         }
 
         // Skip unconnected nets - they're handled specially by the sync
-        // and should not be auto-renamed to regular nets
+        // and should not be auto-renamed to regular nets.
         if layout_net.starts_with("unconnected-") {
             continue;
         }
 
-        // Check: old name (layout) not in netlist
         if netlist_nets.contains(layout_net.as_str()) {
             continue;
         }
 
-        // Check: new name (netlist) not already in layout
         if layout_nets.contains(netlist_net) {
             continue;
         }
@@ -295,10 +285,9 @@ pub fn detect_implicit_renames(
             .insert(layout_net.clone(), netlist_net.clone());
     }
 
-    // Identify orphaned layout-only nets
     for layout_net in &layout_nets {
         // Skip unconnected nets - they're handled specially by the sync
-        // and are intentionally not in the netlist
+        // and are intentionally not in the netlist.
         if layout_net.starts_with("unconnected-") {
             continue;
         }
