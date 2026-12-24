@@ -85,16 +85,14 @@ pub fn test(
 ) -> (Vec<pcb_zen_core::lang::error::BenchTestResult>, bool) {
     let file_name = zen_path.file_name().unwrap().to_string_lossy();
 
-    // Show spinner while testing
     debug!("Testing Zener file: {}", zen_path.display());
     let spinner = Spinner::builder(format!("{file_name}: Testing")).start();
 
-    // Evaluate the design (use eval() not run() to get EvalOutput and collect TestBenches)
+    // Use eval() rather than run() so EvalOutput and deferred TestBenches are retained.
     let eval_result = pcb_zen::eval(zen_path, resolution_result, config_inputs);
 
     let mut diagnostics = eval_result.diagnostics;
 
-    // Execute deferred TestBench checks if evaluation succeeded
     if let Some(eval_output) = eval_result.output {
         let testbenches = eval_output.collect_testbenches();
 
@@ -104,7 +102,6 @@ pub fn test(
                 testbenches.len()
             );
 
-            // Execute checks for each TestBench
             for index in 0..testbenches.len() {
                 let check_diagnostics = execute_testbench_checks(&eval_output, index);
                 diagnostics.diagnostics.extend(check_diagnostics);
@@ -112,10 +109,8 @@ pub fn test(
         }
     }
 
-    // Finish spinner before printing diagnostics
     spinner.finish();
 
-    // Collect structured test results before applying passes
     let test_results: Vec<pcb_zen_core::lang::error::BenchTestResult> = diagnostics
         .diagnostics
         .iter()
@@ -123,10 +118,8 @@ pub fn test(
         .cloned()
         .collect();
 
-    // Apply all passes including rendering
     diagnostics.apply_passes(&passes);
 
-    // Determine if there were any diagnostics errors (non-test failures)
     let had_errors = diagnostics.has_errors();
 
     (test_results, had_errors)
@@ -153,7 +146,6 @@ fn execute_testbench_checks(
     );
 
     Module::with_temp_heap(|module| {
-        // Create a ContextValue and attach it to the module
         let heap = module.heap();
         let testbench = eval_output.collect_testbenches_at(heap)[index];
         let ctx_value = pcb_zen_core::lang::context::ContextValue::from_context(&eval_ctx);
@@ -164,7 +156,6 @@ fn execute_testbench_checks(
 
         let module_tree = eval_output.module_tree_at(heap);
         for deferred_case in testbench.deferred_cases().iter() {
-            // Look up evaluated module from tree by full path
             let module_path = ModulePath::from(deferred_case.case_final_name.clone());
             let Some(module_value) = module_tree.get(&module_path).cloned() else {
                 all_diagnostics.push(pcb_zen_core::Diagnostic {
@@ -196,7 +187,6 @@ fn execute_testbench_checks(
                 continue;
             };
 
-            // Reconstruct inputs dict from deferred case params
             let inputs_dict = heap
                 .alloc(AllocDict(
                     deferred_case
@@ -207,7 +197,6 @@ fn execute_testbench_checks(
                 ))
                 .to_value();
 
-            // Execute each check
             let ctx = pcb_zen_core::lang::test_bench::CheckContext {
                 test_bench_name: testbench.name(),
                 case_name: &deferred_case.case_name,
@@ -217,8 +206,6 @@ fn execute_testbench_checks(
 
             for check in &deferred_case.checks {
                 total_checks += 1;
-                // module_value is ModuleValue (ModuleValueGen<FrozenValue>)
-                // Allocate it to heap to get a Value
                 let module_as_value = heap.alloc((*module_value).clone()).to_value();
                 let (passed, mut diagnostics) =
                     execute_deferred_check(&mut eval, check, module_as_value, inputs_dict, &ctx);
@@ -231,7 +218,6 @@ fn execute_testbench_checks(
             }
         }
 
-        // Print summary for successful test benches
         if total_checks > 0 && passed_checks == total_checks {
             let case_word = if testbench.case_count() == 1 {
                 "case"
@@ -269,10 +255,7 @@ pub fn execute(args: TestArgs) -> Result<()> {
 
     let config_inputs = parse_config_overrides(&args.config)?;
 
-    // Resolve dependencies before finding .zen files
     let resolution_result = crate::resolve::resolve(args.path.as_deref(), args.offline)?;
-
-    // Process .zen files using shared walker - always recursive for directories
     let zen_paths = file_walker::collect_workspace_zen_files(
         args.path.as_deref(),
         &resolution_result.workspace_info,
@@ -281,7 +264,6 @@ pub fn execute(args: TestArgs) -> Result<()> {
     let mut all_test_results: Vec<pcb_zen_core::lang::error::BenchTestResult> = Vec::new();
     let mut has_errors = false;
 
-    // Process each .zen file
     for zen_path in zen_paths {
         let (results, had_errors_file) = test(
             &zen_path,
@@ -295,7 +277,6 @@ pub fn execute(args: TestArgs) -> Result<()> {
         }
     }
 
-    // Convert to output format
     let all_results: Vec<TestResult> = all_test_results
         .iter()
         .map(|result| TestResult {
@@ -307,14 +288,12 @@ pub fn execute(args: TestArgs) -> Result<()> {
         })
         .collect();
 
-    // Output structured results to stdout
     match args.format {
         OutputFormat::Tap => output_tap(&all_results),
         OutputFormat::Json => output_json(&all_results)?,
         OutputFormat::Table => output_table(&all_results),
     }
 
-    // Exit with error if there were failures
     let has_failures = all_test_results.iter().any(|r| !r.passed);
     if has_failures || has_errors {
         anyhow::bail!("Test run failed");
@@ -356,7 +335,6 @@ fn output_table(results: &[TestResult]) {
     let mut table = Table::new();
     table.load_style(UTF8_FULL_CONDENSED);
 
-    // Set header
     table.set_header(vec![
         Cell::new("Status")
             .fg(Color::Blue)
@@ -372,7 +350,6 @@ fn output_table(results: &[TestResult]) {
             .add_attribute(comfy_table::Attribute::Bold),
     ]);
 
-    // Add rows for each result
     for result in results {
         let status_cell = if result.status == "pass" {
             Cell::new("✓ PASS")
@@ -396,7 +373,6 @@ fn output_table(results: &[TestResult]) {
 
     println!("{table}");
 
-    // Print summary
     let passed = results.iter().filter(|r| r.status == "pass").count();
     let failed = results.iter().filter(|r| r.status == "fail").count();
 

@@ -234,9 +234,7 @@ fn format_kicad_sexpr_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Write a .zen file and create an empty pcb.toml in the component directory
 fn write_component_files(component_file: &Path, component_dir: &Path, content: &str) -> Result<()> {
-    // Format the content before writing
     let formatter = pcb_fmt::RuffFormatter::default();
     let formatted_content = formatter
         .format_source(content)
@@ -278,7 +276,6 @@ struct DiscoveredFiles {
     steps: Vec<PathBuf>,
 }
 
-/// Check if a path ends with .orig.kicad_sym
 fn is_orig_symbol(path: &Path) -> bool {
     path.to_str()
         .map(|s| s.ends_with(".orig.kicad_sym"))
@@ -358,7 +355,6 @@ fn select_symbol(symbols: Vec<PathBuf>) -> Result<PathBuf> {
         .prompt()
         .context("Failed to get symbol selection")?;
 
-    // Find the matching path
     symbols
         .into_iter()
         .find(|p| {
@@ -370,7 +366,6 @@ fn select_symbol(symbols: Vec<PathBuf>) -> Result<PathBuf> {
         .ok_or_else(|| anyhow::anyhow!("Selected symbol not found"))
 }
 
-/// Helper to get filename as &str from a path
 fn path_filename(path: &Path) -> &str {
     path.file_name()
         .and_then(|n| n.to_str())
@@ -429,7 +424,6 @@ fn execute_from_dir(dir: &Path, workspace_root: &Path) -> Result<()> {
         anyhow::bail!("No .kicad_sym files found in directory or subdirectories");
     }
 
-    // Show discovered files
     eprintln!(
         "  Found {} symbol(s), {} footprint(s), {} 3D model(s), {} datasheet(s)",
         files.symbols.len(),
@@ -438,7 +432,6 @@ fn execute_from_dir(dir: &Path, workspace_root: &Path) -> Result<()> {
         files.pdfs.len()
     );
 
-    // Select symbol (prompts if multiple)
     let selected_symbol = select_symbol(files.symbols)?;
     eprintln!(
         "  {} Symbol: {}",
@@ -446,12 +439,10 @@ fn execute_from_dir(dir: &Path, workspace_root: &Path) -> Result<()> {
         selected_symbol.display().to_string().cyan()
     );
 
-    // Parse symbol to extract MPN and manufacturer
     let symbol_lib = pcb_eda::SymbolLibrary::from_file(&selected_symbol)
         .context("Failed to parse symbol file")?;
     let symbol = only_symbol_in_library(&symbol_lib, &selected_symbol)?;
 
-    // Best-effort defaults from symbol, fall back to directory structure
     let default_mpn = if !symbol.name.is_empty() {
         symbol.name.clone()
     } else {
@@ -461,8 +452,8 @@ fn execute_from_dir(dir: &Path, workspace_root: &Path) -> Result<()> {
             .to_string()
     };
     let default_mfr = symbol.manufacturer.clone().unwrap_or_else(|| {
-        // Fall back to parent directory name (e.g., .../components/SHOUHAN/TYPE-C24PQT -> SHOUHAN)
-        // but not if parent is "components"
+        // Fall back to parent directory name (e.g., .../components/SHOUHAN/TYPE-C24PQT -> SHOUHAN),
+        // skipping a literal "components" parent.
         dir.parent()
             .and_then(|p| p.file_name())
             .and_then(|n| n.to_str())
@@ -471,7 +462,6 @@ fn execute_from_dir(dir: &Path, workspace_root: &Path) -> Result<()> {
             .to_string()
     });
 
-    // Prompt user to confirm/edit MPN and manufacturer
     let mpn = Text::new("MPN:")
         .with_default(&default_mpn)
         .prompt()
@@ -491,7 +481,6 @@ fn execute_from_dir(dir: &Path, workspace_root: &Path) -> Result<()> {
     let component_dir = &component_files.dir;
     let zen_file = &component_files.zen_path;
 
-    // Check if component already exists
     if zen_file.exists() {
         let display_path = zen_file.strip_prefix(workspace_root).unwrap_or(zen_file);
         println!(
@@ -509,30 +498,25 @@ fn execute_from_dir(dir: &Path, workspace_root: &Path) -> Result<()> {
         "→".blue().bold()
     );
 
-    // Copy the selected symbol with standardized name
     let sym_filename = format!("{}.kicad_sym", component_files.sanitized_mpn);
     install_component_asset(&selected_symbol, component_dir, &sym_filename, "Symbol")?;
 
-    // Copy backup symbol files (*.orig.kicad_sym)
     for orig_sym in &files.orig_symbols {
         let orig_filename = format!("{}.orig.kicad_sym", component_files.sanitized_mpn);
         install_component_asset(orig_sym, component_dir, &orig_filename, "Backup")?;
     }
 
-    // Copy first footprint if available
     let has_footprint = !files.footprints.is_empty();
     if let Some(fp) = files.footprints.first() {
         let fp_filename = format!("{}.kicad_mod", component_files.sanitized_mpn);
         install_component_asset(fp, component_dir, &fp_filename, "Footprint")?;
     }
 
-    // Copy first STEP file if available
     if let Some(sp) = files.steps.first() {
         let step_filename = format!("{}.step", component_files.sanitized_mpn);
         install_component_asset(sp, component_dir, &step_filename, "3D Model")?;
     }
 
-    // Copy first PDF with standardized name
     let mut datasheet_ref = None;
     if let Some(pdf) = files.pdfs.first() {
         let pdf_filename = format!("{}.pdf", component_files.sanitized_mpn);
@@ -547,7 +531,6 @@ fn execute_from_dir(dir: &Path, workspace_root: &Path) -> Result<()> {
         datasheet_ref = Some(docs_ref);
     }
 
-    // Upgrade files
     println!("{} Upgrading files...", "→".blue().bold());
     if let Err(e) = upgrade_symbol(&component_files.symbol_path) {
         println!("  {} Symbol upgrade skipped: {}", "!".yellow(), e);
@@ -556,7 +539,6 @@ fn execute_from_dir(dir: &Path, workspace_root: &Path) -> Result<()> {
         println!("  {} Footprint upgrade skipped: {}", "!".yellow(), e);
     }
 
-    // Finalize: embed STEP, generate .zen file
     println!("{} Generating .zen file...", "→".blue().bold());
     finalize_component(
         &component_files,
@@ -565,7 +547,6 @@ fn execute_from_dir(dir: &Path, workspace_root: &Path) -> Result<()> {
         datasheet_ref.as_deref(),
     )?;
 
-    // Show result
     let display_path = zen_file.strip_prefix(workspace_root).unwrap_or(zen_file);
     println!(
         "\n{} Added {} to {}",

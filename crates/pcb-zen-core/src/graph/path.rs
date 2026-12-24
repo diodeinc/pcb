@@ -11,22 +11,17 @@ impl CircuitGraph {
         label: Value<'v>,
         _heap: Heap<'v>,
     ) -> starlark::Result<PortId> {
-        // Check if it's a string (net name) - assume it's referring to external net
         if let Some(net_name) = label.unpack_str() {
-            // First try to find the external port for this net
             let external_port_path = PortPath::new("<external>", net_name);
             if let Some(external_port_id) = self.port_id(&external_port_path) {
                 return Ok(external_port_id);
             }
 
-            // If no external port exists, this net name is not valid for pathfinding
             Err(starlark::Error::new_other(anyhow::anyhow!(
                 "Net '{}' is not a public (io) net - use a specific port tuple (component, pin) instead",
                 net_name
             )))
-        }
-        // Check if it's a tuple (component, pin)
-        else if let Some(tuple_ref) = StarlarkTuple::from_value(label) {
+        } else if let Some(tuple_ref) = StarlarkTuple::from_value(label) {
             if tuple_ref.len() != 2 {
                 return Err(starlark::Error::new_other(anyhow::anyhow!(
                     "Port tuple must have exactly 2 elements: (component, pin)"
@@ -67,24 +62,19 @@ impl CircuitGraph {
         let mut path_components = Vec::new();
         let mut path_nets = Vec::new();
 
-        // Build ports list
         for &port_id in port_path {
-            // Get port path directly - no string parsing needed!
             let port_path_obj = self.port_path(port_id).ok_or_else(|| {
                 starlark::Error::new_other(anyhow::anyhow!("Port {:?} not found in graph", port_id))
             })?;
 
             let component_path = port_path_obj.component.to_string();
             let pin_name = &port_path_obj.pin;
-
-            // Add port tuple
             let port_tuple = heap
                 .alloc((heap.alloc(component_path), heap.alloc(pin_name.as_str())))
                 .to_value();
             ports.push(port_tuple);
         }
 
-        // Build components list from factors (deduplicated)
         let mut seen_components = HashSet::new();
         for &factor_id in factors {
             if let crate::graph::FactorType::Component(comp_path) = self.factor_type(factor_id)
@@ -102,14 +92,12 @@ impl CircuitGraph {
             }
         }
 
-        // Build nets list from factors (only net factors)
         for &factor_id in factors {
             if let crate::graph::FactorType::Net(net_name) = self.factor_type(factor_id) {
                 path_nets.push(heap.alloc(net_name.as_str()).to_value());
             }
         }
 
-        // Create PathValue object
         let path_value = PathValue {
             ports,
             components: path_components,
