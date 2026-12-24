@@ -10,59 +10,54 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ### Added
 
-- `pcb ipc2581 fab-drawing` notes hole and slot sizes the design holds to a tolerance of their own.
-- `pcb ipc interposer --bed switchyard-rev1` targets the Switchyard rev-1 bench: cells sized to each board's contacts, 60 V clearances, stack-dowel and clamp-screw keep-outs, and the bench interposer zone.
-- `pcb ipc interposer --interposer-id` (or `--order`) straps the Switchyard interposer ID; `--primary-cell` keeps a board's supplies and SWD on one cell.
-- `pcb ipc interposer --single-board` builds the interposer for one singulated board, laid face down when its test points are on top.
-- `pcb ipc interposer --layers 4-signal` leaves In2 for routing; `--layers 4` holds the Switchyard 60 V clearance on every net.
-- `pcb ipc interposer --probe-non-ict-footprints` probes `ict` test points on other footprints; each is warned about either way.
-- `pcb ipc interposer --ipc` states the Switchyard stack-dowel hole and slot tolerance.
+- `pcb ipc interposer --bed switchyard-rev1` targets the Switchyard rev-1 bench, including panels larger than its A7 zone. `--interposer-id` or `--order` sets the ID straps, `--primary-cell` keeps a board's supplies and SWD on one cell, and `--front-strip` adds board in front for hand-added parts.
+- `pcb ipc interposer --mux-swd` and `--probe-swd` test every board of a panel with more boards than Switchyard has cells, over shared buses or with probes plugged into the interposer. `--supply-from-vlogic` feeds `vtarget` test points from the bed's logic supply.
+- `pcb ipc interposer --project <dir>` writes the interposer as a Zener project. Running it again adds new parts to the layout and leaves placed ones where they are. `--allow-under-shroud` permits parts under the fixture's upper shroud.
+- `pcb ipc interposer --check` lists what a panel's ICT test points get wrong for the chosen bed and fixture, without building, and fails if it finds anything. `--check json` writes the findings with stable codes. A build prints them as warnings.
+- `pcb ipc interposer --upper-shroud`, `--lower-relief` and `--fixture-bom` write the Switchyard fixture's printed shroud, relief map and hardware BOM.
+- `pcb ipc interposer --single-board` builds the interposer for one singulated board.
+- `pcb ipc interposer --layers 4-signal` leaves In2 for routing.
+- `pcb ipc interposer --probe-non-ict-footprints` probes `ict` test points on other footprints.
+- `pcb ipc interposer` accepts panels whose ICT test points are on the top face.
 - TestPoint `ict="analog"` marks an analog-only contact.
-- `pcb ipc interposer --check` builds nothing and lists what a panel's ICT test points get wrong for the bed and fixture the other options ask for: footprint, role, pogo pitch, face, the bed's dowels and screws, the interposer's fiducials, boards left untested, lands, and the fixture's locating pins. Each finding has a stable code; `--check json` writes them for other tools, and the command fails when there are any. A build prints the same findings as its warnings, once each. `--check-warn <CODE>` reports findings of a code as warnings that do not fail the check; it is not to be used, since the fixture still tests less than the panel or cannot be built.
-- `pcb ipc interposer` warns of ICT-footprint test points under the 3.0 mm pogo pitch, on one board or across two neighbours, and of boards one press leaves untested.
-- `pcb ipc interposer --upper-shroud`, `--lower-relief` and `--fixture-bom` write the Switchyard bench fixture's printed upper shroud, lower-shroud relief map and hardware BOM.
-- `pcb ipc interposer --project <dir>` writes the interposer as a Zener project whose layout is the generated board. Run again after adding parts to its source, it syncs the layout and puts each new part on the board as a first guess; parts placed in KiCad stay where they are, and `--route` routes around them, moving none. New parts keep out from under the fixture's upper shroud; `--allow-under-shroud` routes with a part placed under it by hand, for a shroud cut to clear it.
-- `pcb ipc interposer --mux-swd` tests every board of a panel with more boards than Switchyard has cells: boards share a cell as a bus, and shared reset lines pick one board of each bus.
-- `pcb ipc interposer --probe-swd` tests every board of such a panel with probes plugged into the interposer: SWCLK and SWDIO run as a few long buses to nets for a connector added to the project, each board has a reset line of its own, and each bus's other lines one land. `--supply-from-vlogic` feeds `vtarget` test points from the bed's logic supply.
-- `pcb ipc interposer --bed switchyard-rev1` takes panels larger than the bench's A7 zone, laid over it clear of the dowels and screws; `--front-strip` adds board in front, clear of the upper shroud, for hand-added parts. The fixture map gives how the sheet lies over the bed as `lay`.
-- `pcb ipc interposer` takes a panel whose ICT test points are on its top face: the panel goes on the fixture face down, turned over left to right, and the pogos, locating pins and part pockets follow. The fixture map names the `probed_face`.
+- `pcb ipc board-array create --component-relief` routes mouse-bite frames around parts that overhang the board, using their embedded STEP models.
+- `pcb ipc2581 fab-drawing` notes hole and slot sizes that have their own tolerance.
 
 ### Changed
 
-- `pcb apply schematic` accepts symbol libraries from KiCad 9 and older, as `pcb build` does, and writes their symbols the way KiCad 10 upgrades them.
-- `pcb gltf export` splits flat board layers into evenly shaped triangles instead of long slivers, so GPUs draw boards faster. Shapes are unchanged and files grow by about 1%.
-- `pcb ipc interposer` names an ENIG finish on two-layer boards too and gives each pogo its exact part number.
+- A footprint's `exclude_from_bom` keeps the part out of the BOM, as a symbol's `(in_bom no)` does. This can remove parts from existing BOMs; set `skip_bom=False` to keep one.
+- A `[patch]` entry that cannot be applied is an error instead of being ignored: a path without a `pcb.toml`, a `branch` or `rev` patch, a patch of another workspace package, or a second patch of one directory.
+- A workspace package that a `[patch]` path points at can no longer be loaded by its own workspace URL, only by the patched URL or a relative path.
+- `pcb apply schematic` fails before writing when KiCad cannot load a placed symbol, and names the component, symbol file and problem.
+- `pcb apply schematic` accepts symbol libraries from KiCad 9 and older.
+- `pcb apply` and `pcb layout` warn instead of failing when KiCad cannot open, and do not try to open it on Linux without a display.
+- `pcb rectify audit` and `bench` JSON records no longer carry `pipeline` and `predicted_threshold_mm`.
+- `pcb gltf export` splits flat board layers into even triangles, so GPUs draw boards faster. Files grow by about 1%.
 - `pcb ipc interposer` fails when a panel has ICT test points on both faces.
+- `pcb ipc interposer` names an ENIG finish on two-layer boards and gives each pogo its exact part number.
 
 ### Fixed
 
-- `pcb build` no longer warns that schematic analysis failed when `pcb apply schematic` has not generated the KiCad project yet. It is advice in `--diagnostics` and still blocks `pcb publish`.
-- `pcb layout` keeps a part out of the pick-and-place file when its symbol has `(in_pos_files no)` or its footprint has `exclude_from_pos_files`, unless `skip_pos` says otherwise.
-- A footprint's `exclude_from_bom` keeps the part out of the BOM, as a symbol's `(in_bom no)` does, unless `skip_bom` says otherwise. This can remove parts from existing BOMs; set `skip_bom=False` to keep one.
-- `pcb apply schematic` marks a generated sheet pin no-connect while its net stays inside the sheet, instead of adding a label that fails KiCad ERC.
-- `pcb apply`, `pcb apply schematic` and `pcb layout` no longer fail when they wrote the files but KiCad cannot open; they warn instead. On Linux with neither `DISPLAY` nor `WAYLAND_DISPLAY` set, they do not try to open it.
-- `pcb apply schematic` leaves room for a new symbol's pins, so creating a schematic no longer fails when neighbouring unconnected pins would touch.
-- `pcb layout` accepts footprints that embed different 3D models under one filename, instead of failing: each keeps its own model, and the board holds the second as `<name>-<checksum>.step`.
-- `pcb apply schematic` no longer rewrites unchanged symbols or reports `schematic updated` after KiCad saves the schematic.
-- A workspace directory that a `[patch]` path points at is one package, named by the patched URL. `pcb sync` keeps its dependencies, a relative load of it builds, and `pcb publish` plans it once. Loading it by its own workspace URL now fails while the patch is active, and so do two `[patch]` entries for one directory.
+- `pcb apply schematic` no longer rewrites unchanged symbols after KiCad saves the schematic, or renames symbol aliases when run twice.
+- `pcb apply schematic` leaves room for a new symbol's pins, instead of failing when unconnected pins would touch.
+- `pcb apply schematic` no longer fails when a placed symbol's `Path` is changed to another component.
+- `pcb apply schematic` marks a generated sheet pin no-connect when its net stays inside the sheet, instead of adding a label that fails KiCad ERC.
+- A symbol that `extends` another keeps the parent's pin types and flags, and its built-in fields that KiCad saved empty.
+- `[patch]` paths outside the workspace work, absolute or relative. Publishing a board with one fails.
+- `pcb sync` keeps the dependencies of a package patched to a workspace directory.
+- `pcb sync` records the dependencies of a workspace or patched package that the board reaches only through a released package.
 - A board in a workspace without a `repository` can load a workspace package by relative path.
-- `pcb apply schematic` keeps a symbol's undeclared De Morgan drawing when KiCad 10 saves the schematic.
-- `pcb sim` simulates a 0 ohm stdlib resistor as 1 milliohm, so it no longer hangs a transient or aborts it with "Timestep too small".
-- `pcb apply schematic` run twice no longer renames an embedded symbol alias the second time.
-- `pcb sync` records the dependencies of a workspace package, or one patched to a local path, when the board reaches it only through a released package, so the board builds. `pcb mod why` and `pcb mod graph` show them too.
-- `pcb apply schematic` no longer fails after a placed symbol's `Path` is changed to another component to reuse its placement.
-- A symbol that `extends` another keeps the parent's Reference, Footprint, Datasheet and other built-in fields that KiCad saved empty on it, as after `kicad-cli sym upgrade`. An empty custom field still overrides the parent's, as in KiCad.
-- `[patch]` paths outside the workspace work, absolute or relative, and so do relative loads of the patched directory. `pcb sync`, `pcb migrate` and `pcb publish` leave the patched package alone, and publishing a board with such a patch fails.
-- A `[patch]` entry that cannot be applied is an error instead of being ignored: a path without a `pcb.toml`, a `branch` or `rev` patch, or a patch of another workspace package.
+- `pcb layout` keeps a part out of the pick-and-place file when its symbol has `(in_pos_files no)` or its footprint has `exclude_from_pos_files`, unless `skip_pos` says otherwise.
+- `pcb layout` accepts footprints that embed different 3D models under one filename.
+- `pcb build` no longer warns that schematic analysis failed when the KiCad project has not been generated yet.
+- `pcb sim` simulates a 0 ohm stdlib resistor as 1 milliohm, so transients no longer hang or abort.
+- `pcb rectify` flags far fewer correctly placed models and turns fewer parts on edge or upside down.
+- `pcb rectify` reads custom-shape pads, and pads and slots at any angle, as KiCad draws them.
+- `pcb rectify check` and `fix` name each footprint they could not evaluate, with the reason.
+- `pcb rectify`, `pcb gltf export` and `pcb step export` place the parts of STEP assemblies correctly when the file lists their placements in swapped order.
+- `pcb gltf export` and `pcb rectify` read STEP models with a zero-length arc on a circle.
 - `pcb ipc interposer` puts USB pairs in the USB net class.
-- `pcb rectify`, `pcb gltf export` and `pcb step export` place the parts of STEP assemblies correctly when the file lists a part's two placements in swapped order, as HOOPS Exchange writes them. `pcb rectify` could report a correctly placed model as misplaced.
-- `pcb gltf export` and `pcb rectify` read STEP models with a zero-length arc on a circle, such as the Amphenol 10102166A812A microSD socket. `pcb gltf export` left such a model out.
-- `pcb rectify` flags far fewer correctly placed models and rarely suggests standing a part on edge. It weighs the drawn outline along with pads and drills, ignores thermal vias, and accepts an offset equal to the tolerance. `audit` and `bench` JSON records no longer carry `pipeline` and `predicted_threshold_mm`.
-- `pcb ipc interposer --route` keeps traces off GND pad escapes, fiducials, alignment keep-outs and the board edge, sets GND vias on the land rim, and repairs GND islands, retrying up to 3 times.
-- `pcb rectify check` and `pcb rectify fix` on several footprints list each one that could not be evaluated with the reason, in text and `--jsonl` output, instead of only counting them.
-- `pcb rectify` reads every pad as the copper KiCad draws: custom-shape pads with all their primitives, and pads and slots at any angle. It used to ignore custom pads, and turned pads at angles such as 45° the wrong way.
-- `pcb rectify` turns fewer parts upside down or on their side. It tells metal leads from the plastic body by their color in the STEP model, and no longer takes a body that goes through the board for pins in the drills.
-- `pcb apply schematic` fails before writing when KiCad cannot load a placed symbol, naming the component, the symbol file and the problem, instead of writing a schematic KiCad cannot open.
+- `pcb ipc interposer --route` keeps traces off GND pad escapes, fiducials, keep-outs and the board edge, and repairs GND islands.
 
 ## [0.4.119] - 2026-12-18
 
