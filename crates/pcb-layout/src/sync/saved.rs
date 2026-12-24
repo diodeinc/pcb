@@ -215,7 +215,7 @@ const FIRST_QUOTED: &[&str] = &[
 ];
 
 /// The four fields every footprint has.
-const MANDATORY: &[&str] = &["Reference", "Value", "Datasheet", "Description"];
+pub(super) const MANDATORY: &[&str] = &["Reference", "Value", "Datasheet", "Description"];
 
 /// A number as KiCad writes it: without trailing zeros or an exponent, and
 /// a `length` to the nanometre, where no zero is negative.

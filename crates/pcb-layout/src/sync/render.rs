@@ -166,6 +166,23 @@ pub fn render(src: &str, board: &Board<'_>, plan: &Plan) -> Result<String> {
                     ),
                 });
             }
+            Op::MarkFields { path, fields } => {
+                let footprint = managed(path)?;
+                for (name, uuid) in fields {
+                    let field = footprint.property(name);
+                    let node = field.context("field is not on the board")?.node;
+                    let parts = node.as_list().unwrap_or_default();
+                    // KiCad writes it before how the text looks.
+                    let effects = child(parts, "effects").map(|effects| effects.span().start);
+                    let after = || effects.unwrap_or(node.span().end - 1);
+                    let mark = quoted("uuid", uuid);
+                    edits.extend(set(child(parts, "uuid"), Some(mark), after));
+                }
+            }
+            Op::RemoveField { path, field, .. } => {
+                let field = managed(path)?.property(field);
+                edits.push(delete(field.context("field is not on the board")?.node));
+            }
             Op::SetFlags { path, new, .. } => {
                 let footprint = managed(path)?;
                 let after = || footprint.items[attr_anchor(footprint.items)].span().end;

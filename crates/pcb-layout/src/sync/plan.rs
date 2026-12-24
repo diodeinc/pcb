@@ -15,8 +15,8 @@ use std::path::Path;
 
 use super::board::{Alignment, Board, Footprint, Group, align, child_list, child_text, extract};
 use super::footprint::{
-    Donor, EmbeddedFile, Frame, LibFootprint, Library, Models, Pose, Spot, attr_flags, bbox,
-    board_names, embedded_file, embedded_names, footprint_uuid, group_uuid, instantiate,
+    Donor, EmbeddedFile, Frame, LibFootprint, Library, Pose, Sources, Spot, attr_flags, bbox,
+    board_names, embedded_file, embedded_names, footprint_uuid, group_uuid, instantiate, mismarked,
     outline_bbox, same_file, uuids,
 };
 use super::fragment::{self, Copy, Fragments};
@@ -76,6 +76,20 @@ pub enum Op {
         field: String,
         old: Option<String>,
         new: String,
+    },
+    /// Give fields, by name, the UUIDs that say whether they are the
+    /// netlist's: on a board from before sync marked them, or where someone
+    /// added or renamed one.
+    MarkFields {
+        path: String,
+        fields: Vec<(String, String)>,
+    },
+    /// Remove a field the netlist set and no longer does, and that the
+    /// library does not have.
+    RemoveField {
+        path: String,
+        field: String,
+        old: String,
     },
     SetFlags {
         path: String,
@@ -147,9 +161,9 @@ pub struct PlanOptions {
 pub struct Needs<'v> {
     /// Library footprints to place: `.kicad_mod` files by FPID.
     pub footprints: BTreeMap<&'v str, &'v Path>,
-    /// Library footprints whose embedded files are compared with the
-    /// board's: `.kicad_mod` files by FPID.
-    pub models: BTreeMap<&'v str, &'v Path>,
+    /// Library footprints whose embedded files or fields are compared with
+    /// the board's: `.kicad_mod` files by FPID.
+    pub sources: BTreeMap<&'v str, &'v Path>,
     /// Directories of module layouts.
     pub fragments: BTreeSet<&'v Path>,
 }
@@ -165,9 +179,12 @@ pub fn needs<'v>(view: &'v View, board: &Board<'_>, options: PlanOptions) -> Nee
             .filter(|placed| placed.fpid == wanted.fpid && !options.sync_footprints);
         match kept {
             // A footprint that stays as it is needs its library only to
-            // tell whether a file it embeds has changed there.
-            Some(placed) if embedded_names(placed.items).is_empty() => {}
-            Some(_) => _ = needs.models.insert(&wanted.fpid, &wanted.source),
+            // tell whether a file it embeds has changed there, and what a
+            // field is that the netlist dropped.
+            Some(placed)
+                if embedded_names(placed.items).is_empty()
+                    && !mismarked(placed, wanted).iter().any(|wrong| wrong.dropped) => {}
+            Some(_) => _ = needs.sources.insert(&wanted.fpid, &wanted.source),
             None => _ = needs.footprints.insert(&wanted.fpid, &wanted.source),
         }
     }
@@ -537,7 +554,7 @@ pub fn plan(
     src: &str,
     board: &Board<'_>,
     mut library: Library,
-    models: &Models,
+    sources: &Sources,
     fragments: &Fragments,
     options: PlanOptions,
 ) -> Result<Plan> {
@@ -775,7 +792,8 @@ pub fn plan(
         // The library's file against the board's copy of it.
         let library = managed
             .get(&index)
-            .and_then(|path| models.get(&view.footprints[*path].fpid));
+            .and_then(|path| sources.get(&view.footprints[*path].fpid))
+            .map(|source| &source.files);
         let names = embedded_names(placed.items);
         let stale = library.into_iter().flatten().find(|(name, library)| {
             let held = |on_board: &str| Some(&board_files.get(on_board)?.payload);
@@ -847,6 +865,35 @@ pub fn plan(
                     new: new.clone(),
                 });
             }
+        }
+        let mut marks = Vec::new();
+        for wrong in mismarked(placed, wanted) {
+            let field = wrong.field.name.to_string();
+            if wrong.dropped {
+                let old = wrong.field.value.as_atom().unwrap_or_default().to_string();
+                let library = sources.get(&wanted.fpid);
+                let path = path.clone();
+                match library.and_then(|library| library.fields.get(&field)) {
+                    None => {
+                        ops.push(Op::RemoveField { path, field, old });
+                        continue;
+                    }
+                    Some(new) if *new != old => ops.push(Op::SetField {
+                        path,
+                        field: field.clone(),
+                        old: Some(old),
+                        new: new.clone(),
+                    }),
+                    Some(_) => {}
+                }
+            }
+            marks.push((field, wrong.uuid));
+        }
+        if !marks.is_empty() {
+            ops.push(Op::MarkFields {
+                path: path.clone(),
+                fields: marks,
+            });
         }
         let old = attr_flags(placed.attr);
         if old != wanted.flags {
@@ -1163,6 +1210,13 @@ impl fmt::Display for Op {
                 "FP_SET path={path} field={field:?} old={:?} new={new:?}",
                 show(old)
             ),
+            Op::MarkFields { path, fields } => {
+                let names: Vec<&str> = fields.iter().map(|(name, _)| name.as_str()).collect();
+                write!(f, "FP_MARK path={path} fields={}", names.join(","))
+            }
+            Op::RemoveField { path, field, old } => {
+                write!(f, "FP_UNSET path={path} field={field:?} old={old:?}")
+            }
             Op::SetFlags { path, old, new } => {
                 write!(
                     f,
