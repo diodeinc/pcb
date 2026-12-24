@@ -20,7 +20,7 @@ It runs `kicad-cli`, on a temporary copy, in four cases:
   embeds it. A font that KiCad did not find stays a warning and is not tried
   again.
 
-`sync::footprint::as_saved` holds what KiCad 10 corrects when it loads a
+`sync::saved::as_saved` holds what KiCad 10 corrects when it loads a
 footprint file and what it writes differently from KiCad 9, and
 `sync::fragment::from_kicad_9` the same for the nets, tracks, vias and zones
 of a module layout.

@@ -317,10 +317,6 @@ fn bounds_to_grid_size(bounds: [f64; 4], resolution_mm: f64) -> (usize, usize) {
     (w, h)
 }
 
-// ---------------------------------------------------------------------------
-// Triangle rasterization
-// ---------------------------------------------------------------------------
-
 pub struct Triangle {
     corners: [[f64; 3]; 3],
     material: u16,
@@ -411,10 +407,6 @@ pub fn centroid_translation(target: [f64; 4], source: [f64; 4]) -> [f64; 2] {
     [0, 1].map(|i| 0.5 * (target[i] + target[i + 2] - source[i] - source[i + 2]))
 }
 
-// ---------------------------------------------------------------------------
-// FFT mask correlation (ports `_mask_correlation` / `solve_translation_masks`)
-// ---------------------------------------------------------------------------
-
 /// Smallest fast FFT length >= `n`. Mirrors `scipy.fft.next_fast_len` (5-smooth).
 fn next_fast_len(n: usize) -> usize {
     if n <= 1 {
@@ -481,9 +473,8 @@ fn fft2d_inplace(buf: &mut [Complex<f64>], height: usize, width: usize, inverse:
     }
 }
 
-/// 2D cross-correlation of `target` with `source` via zero-padded FFT, matching
-/// the `_mask_correlation` output in `solver.py`. Returned grid has shape
-/// `(target_h + source_h - 1, target_w + source_w - 1)`.
+/// 2D cross-correlation of `target` with `source` via zero-padded FFT.
+/// Returned grid has shape `(target_h + source_h - 1, target_w + source_w - 1)`.
 pub fn mask_correlation(target: &MaskGrid, source: &MaskGrid) -> Array2<f64> {
     let (t_h, t_w) = target.mask.dim();
     let (s_h, s_w) = source.mask.dim();
