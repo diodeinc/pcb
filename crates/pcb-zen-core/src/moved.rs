@@ -118,16 +118,12 @@ moved("POW.PS1", "PS1")
 moved("Power.Reg1", "PowerMgmt.Reg1")
 "#;
 
-        // Create a temporary file
         let temp_path = std::env::temp_dir().join("test_moved.zen");
         std::fs::write(&temp_path, test_content).unwrap();
 
         let result = eval_context(temp_path.clone()).eval();
-
-        // Clean up the temp file
         std::fs::remove_file(&temp_path).ok();
 
-        // Check the result
         assert!(result.output.is_some(), "Evaluation should succeed");
         let output = result.output.unwrap();
 
@@ -148,7 +144,6 @@ moved("Power.Reg1", "PowerMgmt.Reg1")
         }
     }
 
-    // Remapper tests
     #[test]
     fn test_remapper_exact_matches() {
         let pairs = vec![
@@ -157,7 +152,6 @@ moved("Power.Reg1", "PowerMgmt.Reg1")
         ];
         let remapper = Remapper::from_pairs(&pairs);
 
-        // Forward mapping
         assert_eq!(remapper.remap("A"), Some("B".to_string()));
         assert_eq!(remapper.remap("Power.Old"), Some("Power.New".to_string()));
         assert_eq!(remapper.remap("Unknown"), None);
@@ -271,31 +265,23 @@ moved("POW.PS1", "PS1")
 # Simple content to make a valid module
 "#;
 
-        // Create a temporary file
         let temp_path = std::env::temp_dir().join("test_schematic_moved.zen");
         std::fs::write(&temp_path, test_content).unwrap();
 
-        // Evaluate it
         let result = eval_context(temp_path.clone()).eval();
-
-        // Clean up the temp file
         std::fs::remove_file(&temp_path).ok();
 
         if let Some(output) = result.output {
-            // Convert to schematic using the diagnostics-aware method
             let schematic_result = output.to_schematic_with_diagnostics();
             let schematic = schematic_result.output.unwrap();
 
-            // Should get 1 error (depth violation for old.component -> new.component)
-            // and 1 warning (POW.PS1 -> PS1 new path doesn't exist)
+            // Expect 1 error (depth violation for old.component -> new.component)
+            // and 1 warning (POW.PS1 -> PS1 new path doesn't exist); both drop moved_paths.
             assert_eq!(schematic_result.diagnostics.len(), 2);
-
-            // Check that moved_paths were filtered out due to errors/warnings
             assert_eq!(schematic.moved_paths.len(), 0);
         }
     }
 
-    // Depth constraint tests
     #[test]
     fn test_path_depth() {
         use super::path_depth;
@@ -354,7 +340,6 @@ moved("sub.A", "sub.B")
         let output = result.output.expect("Evaluation should succeed");
         let schematic_result = output.to_schematic_with_diagnostics();
 
-        // Should have an error about depth constraint
         let has_depth_error = schematic_result
             .diagnostics
             .iter()
