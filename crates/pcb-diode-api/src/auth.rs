@@ -100,7 +100,7 @@ fn get_auth_file_path(ctx: &WorkspaceContext) -> Result<PathBuf> {
     Ok(scoped_dir.join(format!("{slug}.toml")))
 }
 
-fn load_auth(ctx: &WorkspaceContext) -> Result<Option<StoredAuth>> {
+fn load_auth_unlocked(ctx: &WorkspaceContext) -> Result<Option<StoredAuth>> {
     let path = get_auth_file_path(ctx)?;
     if !path.exists() {
         return Ok(None);
@@ -118,8 +118,15 @@ fn load_auth(ctx: &WorkspaceContext) -> Result<Option<StoredAuth>> {
     Ok(Some(auth))
 }
 
-fn load_tokens_with_context(ctx: &WorkspaceContext) -> Result<Option<AuthTokens>> {
-    match load_auth(ctx)? {
+fn load_auth(ctx: &WorkspaceContext) -> Result<Option<StoredAuth>> {
+    // Coordinate reads with atomic writes so Windows MoveFileExW does not fail with
+    // ERROR_ACCESS_DENIED while another thread or process holds the auth file open.
+    let _lock = lock_auth(ctx)?;
+    load_auth_unlocked(ctx)
+}
+
+fn load_tokens_unlocked(ctx: &WorkspaceContext) -> Result<Option<AuthTokens>> {
+    match load_auth_unlocked(ctx)? {
         Some(StoredAuth::User(tokens)) => Ok(Some(tokens)),
         Some(StoredAuth::ServiceAccount(_)) => {
             anyhow::bail!("Service accounts use client credentials, not human refresh tokens")
@@ -234,7 +241,7 @@ fn send_refresh(
 fn refresh_tokens_with_context(ctx: &WorkspaceContext) -> Result<AuthTokens> {
     let _lock = lock_auth(ctx)?;
 
-    let tokens = load_tokens_with_context(ctx)?.context("No tokens to refresh")?;
+    let tokens = load_tokens_unlocked(ctx)?.context("No tokens to refresh")?;
     if !tokens.is_expired() {
         return Ok(tokens);
     }
