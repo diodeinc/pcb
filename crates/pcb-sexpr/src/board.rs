@@ -43,33 +43,27 @@ pub fn is_footprint_path_property(ctx: &NodeWalkCtx<'_>) -> bool {
     if ctx.index_in_parent != Some(2) || ctx.parent_tag() != Some("property") {
         return false;
     }
-    // Check property name is "Path"
     let parent_items = ctx.parent().and_then(Node::as_list);
     if parent_items.and_then(|items| items.get(1)?.as_str()) != Some("Path") {
         return false;
     }
-    // Check grandparent is footprint
     ctx.grandparent_tag() == Some("footprint")
 }
 
 /// Check if node is a footprint's internal path (UUID): `(path "/UUID")` inside a footprint.
 /// This is KiCad's internal identifier, not our custom Path property.
 pub fn is_footprint_kiid_path(ctx: &NodeWalkCtx<'_>) -> bool {
-    // (path "/uuid") - string at index 1 inside a path list
     if ctx.index_in_parent != Some(1) || ctx.parent_tag() != Some("path") {
         return false;
     }
-    // Check grandparent is footprint
     ctx.grandparent_tag() == Some("footprint")
 }
 
 /// Check if node is a legacy zone net_name: `(net_name "NAME")` inside a zone.
 pub fn is_zone_net_name(ctx: &NodeWalkCtx<'_>) -> bool {
-    // (net_name "NAME") - string at index 1 inside net_name list
     if ctx.index_in_parent != Some(1) || ctx.parent_tag() != Some("net_name") {
         return false;
     }
-    // Check grandparent is zone
     ctx.grandparent_tag() == Some("zone")
 }
 
@@ -121,8 +115,6 @@ pub struct FootprintInfo {
 ///   - Footprint-embedded `zone` polygon points are stored in absolute board coords; convert them
 ///     back to footprint-local via inverse pose.
 ///   - Pad `(at ... ANGLE)` angles are serialized as board-absolute; convert back to pad-local.
-///
-/// See `docs/specs/kicad-import.md` for the full math model.
 pub fn transform_board_instance_footprint_to_standalone(
     footprint_sexpr: &str,
     board: &Node<'_>,
@@ -226,7 +218,6 @@ fn inline_embedded_files(stubs: &[Sexpr], board_items: &[Node<'_>]) -> Sexpr {
 
 /// Convert a KiCad footprint identifier like `lib:fpname` to the footprint name `fpname`.
 pub fn footprint_name_from_fpid(fpid: &str) -> String {
-    // `lib:fpname` -> `fpname`
     fpid.rsplit_once(':')
         .map(|(_, name)| name)
         .unwrap_or(fpid)

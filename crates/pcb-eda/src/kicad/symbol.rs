@@ -165,7 +165,6 @@ impl FromStr for KicadSymbol {
     fn from_str(content: &str) -> Result<Self> {
         let sexp = parse(content)?;
 
-        // Find the 'symbol' S-expression
         let symbol_sexp = match sexp.kind {
             SexprKind::List(kicad_symbol_lib) => kicad_symbol_lib
                 .into_iter()
@@ -191,7 +190,6 @@ pub(super) fn parse_symbol(node: std::sync::Arc<Sexpr>) -> Result<KicadSymbol> {
     let symbol_data = node
         .as_list()
         .ok_or(anyhow::anyhow!("Expected symbol S-expression list"))?;
-    // Extract the symbol name
     let name = symbol_data
         .get(1)
         .and_then(|sexp| match &sexp.kind {
@@ -354,7 +352,6 @@ pub(super) fn parse_pin_common(pin_data: &[Sexpr]) -> KicadPin {
         ..Default::default()
     };
 
-    // Extract known pin attributes.
     for item in pin_data.iter().skip(3) {
         match &item.kind {
             SexprKind::Symbol(sym) if sym == "hide" => {
