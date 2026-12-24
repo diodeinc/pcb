@@ -8,6 +8,10 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+### Fixed
+
+- `pcb ipc board-array create --mouse-bite` is up to 4 times faster on boards where many tab positions cannot be built.
+
 ## [0.4.120] - 2026-12-24
 
 ### Added

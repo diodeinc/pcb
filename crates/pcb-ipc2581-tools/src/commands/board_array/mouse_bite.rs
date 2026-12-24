@@ -14,7 +14,7 @@
 //! before the break rows are cut, and every board is free of the frame and of
 //! each other after.
 
-use std::cell::OnceCell;
+use std::sync::OnceLock;
 
 use anyhow::{Context, Result, bail, ensure};
 use ipc2581::types::Polygon;
@@ -25,6 +25,7 @@ use pcb_ir::geom::{
     path::stroke_to_fill,
     region::ring_signed_area,
 };
+use rayon::prelude::*;
 
 use super::placement::{Placement, Preset, select};
 use super::xml::poly_segment;
@@ -58,9 +59,8 @@ pub(super) fn generate(
     let mut candidates = &placement.sites.candidates;
     // Corners placement has not already joined to the candidates.
     let mut corners = Some(&placement.sites.corners).filter(|c| !c.is_empty());
-    // Every site is built at most once, however often the placement is
-    // re-solved around the ones that fail.
-    let mut cache: Vec<_> = candidates.iter().map(|_| OnceCell::new()).collect();
+    // Every site is built at most once.
+    let mut cache: Vec<_> = candidates.iter().map(|_| OnceLock::new()).collect();
     let mut kept: Vec<usize> = (0..candidates.len()).collect();
     let mut dropped = Vec::new();
     let mut selection = placement.selection.clone();
@@ -72,7 +72,7 @@ pub(super) fn generate(
             && let Some(corners) = corners.take()
         {
             candidates = corners;
-            cache = candidates.iter().map(|_| OnceCell::new()).collect();
+            cache = candidates.iter().map(|_| OnceLock::new()).collect();
             kept = (0..candidates.len()).collect();
             let sites: Vec<_> = candidates.iter().map(|c| c.site).collect();
             selection = select::select_with_recovery(
@@ -89,18 +89,17 @@ pub(super) fn generate(
             why_no_site(placement, preset),
             dropped_note(&dropped)
         );
+        let tab = |c: usize| {
+            cache[c]
+                .get_or_init(|| cell.tab(candidates[c].site, preset, resolution))
+                .as_ref()
+        };
         let built = selection
             .chosen
             .iter()
-            .map(|&k| {
-                let c = kept[k];
-                cache[c]
-                    .get_or_init(|| cell.tab(candidates[c].site, preset, resolution))
-                    .as_ref()
-                    .map_err(|error| (c, format!("{error:#}")))
-            })
+            .map(|&k| tab(kept[k]))
             .collect::<Result<Vec<_>, _>>();
-        let (c, error) = match built {
+        let rejected = match built {
             Ok(tabs) => {
                 let necks = ContourSet::union_all(strict, tabs.iter().map(|tab| tab.neck.clone()))?;
                 let routed = routed_void(&slot, &necks)?;
@@ -112,19 +111,23 @@ pub(super) fn generate(
                 let Some(i) = blocked_clearance(&placement.clearance, &voids, &tabs)? else {
                     break (tabs, candidates[kept[selection.chosen[0]]].site, voids);
                 };
-                (
+                vec![(
                     kept[selection.chosen[i]],
                     "tab shoulder enters component clearance".to_owned(),
-                )
+                )]
             }
-            Err(rejected) => rejected,
+            // Solving costs far more than building, so find every site that
+            // cannot be built before solving again.
+            Err(_) => kept
+                .par_iter()
+                .filter_map(|&c| Some((c, format!("{:#}", tab(c).err()?))))
+                .collect::<Vec<_>>(),
         };
-        let site = candidates[c].site;
-        dropped.push(format!(
-            "site at ({:.2}, {:.2}): {error:#}",
-            site.point.x, site.point.y
-        ));
-        kept.retain(|&k| k != c);
+        for (c, error) in &rejected {
+            let point = candidates[*c].site.point;
+            dropped.push(format!("site at ({:.2}, {:.2}): {error}", point.x, point.y));
+        }
+        kept.retain(|k| rejected.iter().all(|(c, _)| c != k));
         let sites: Vec<_> = kept.iter().map(|&i| candidates[i].site).collect();
         selection = select::select_with_recovery(
             &sites,
