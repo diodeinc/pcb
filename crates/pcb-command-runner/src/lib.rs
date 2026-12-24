@@ -113,7 +113,6 @@ impl CommandRunner {
         }
         command.stdin(Stdio::null());
 
-        // Create pipes for stdout and stderr
         let (mut reader, writer) = os_pipe::pipe().context("Failed to create pipe")?;
 
         command.stdout(Stdio::from(
@@ -121,16 +120,14 @@ impl CommandRunner {
         ));
         command.stderr(Stdio::from(writer));
 
-        // Start the command
         let mut child = command.spawn().context("Failed to spawn command")?;
 
-        // Read the output in a separate thread to avoid deadlocks
+        // Read output in a separate thread to avoid pipe-buffer deadlocks.
         let reader_thread = thread::spawn(move || {
             let mut buffer = Vec::new();
             reader.read_to_end(&mut buffer).map(|_| buffer)
         });
 
-        // Wait for the command to complete (with optional timeout)
         let success = if let Some(timeout) = self.timeout {
             let start = Instant::now();
             loop {
@@ -153,16 +150,13 @@ impl CommandRunner {
 
         drop(command);
 
-        // Get the captured output
         let raw_output = reader_thread
             .join()
             .expect("Failed to join reader thread")
             .context("Failed to read command output")?;
 
-        // Strip ANSI escape sequences for the plain output
         let plain_output = strip_ansi_escapes::strip(&raw_output);
 
-        // Write to log file if provided
         if let Some(mut log_file) = self.log_file {
             log_file
                 .write_all(&plain_output)
@@ -210,7 +204,6 @@ mod tests {
 
         assert!(output.success);
 
-        // Read the content of the log file
         temp_file.seek(SeekFrom::Start(0)).unwrap();
         let mut log_content = String::new();
         temp_file.read_to_string(&mut log_content).unwrap();
@@ -220,7 +213,6 @@ mod tests {
 
     #[test]
     fn test_with_ansi_escape_sequences() {
-        // Create a string with ANSI color codes
         let colored_output = CommandRunner::new("sh")
             .arg("-c")
             .arg("printf '\\033[31mRed\\033[0m \\033[32mGreen\\033[0m'")
@@ -228,11 +220,7 @@ mod tests {
             .unwrap();
 
         assert!(colored_output.success);
-
-        // The raw output should contain the ANSI escape sequences
         assert!(colored_output.raw_output.len() > colored_output.plain_output.len());
-
-        // The plain output should just be "Red Green"
         assert_eq!(colored_output.plain_as_string().trim(), "Red Green");
     }
 }

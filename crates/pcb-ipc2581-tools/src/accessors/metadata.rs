@@ -48,22 +48,18 @@ impl<'a> IpcAccessor<'a> {
         let history = self.ipc.history_record();
         let ecad = self.ecad();
 
-        // Source units from CadHeader
         let source_units = ecad.map(|e| format_units(e.cad_header.units));
 
-        // Timestamps from HistoryRecord, as the source wrote them
+        // Timestamps from HistoryRecord, as the source wrote them.
         let created = history.map(|h| self.ipc.resolve(h.origination).to_string());
         let last_modified = history.map(|h| self.ipc.resolve(h.last_change).to_string());
 
-        // Software info from HistoryRecord
         let software = history.and_then(|h| {
-            // Get software name from the 'software' attribute
             let software_name = h
                 .software
                 .as_ref()
                 .map(|s| self.ipc.resolve(*s).to_string());
 
-            // Get package details from FileRevision.SoftwarePackage
             let file_revision = h.file_revision.as_ref();
             let package = file_revision.and_then(|fr| fr.software_package.as_ref());
 
@@ -83,7 +79,6 @@ impl<'a> IpcAccessor<'a> {
             }
         });
 
-        // Only return metadata if we have at least one field
         if source_units.is_some()
             || created.is_some()
             || last_modified.is_some()
@@ -101,7 +96,6 @@ impl<'a> IpcAccessor<'a> {
     }
 }
 
-/// Format units enum as string
 fn format_units(units: Units) -> String {
     match units {
         Units::Millimeter => "MILLIMETER".to_string(),

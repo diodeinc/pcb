@@ -334,12 +334,6 @@ mod tests {
     }
 
     #[test]
-    fn test_io_factor() {
-        // IO factors test removed since IO is not used in real circuits
-        // Only components and nets are used in practice
-    }
-
-    #[test]
     fn test_path_finding() {
         let net_to_ports = HashMap::from([
             (
@@ -359,7 +353,6 @@ mod tests {
 
         let graph = CircuitGraph::new(net_to_ports, component_pins, HashSet::new()).unwrap();
 
-        // Test a valid cross-component path: R1.A to C1.+ (via VCC net)
         let start_id = graph.port_id(&("R1", "A").into()).unwrap();
         let goal_id = graph.port_id(&("C1", "+").into()).unwrap();
 
@@ -368,12 +361,9 @@ mod tests {
             paths.push(path.to_vec());
         });
         assert!(!paths.is_empty());
-        // Should find paths from R1.A to C1.+, including the direct VCC path
-        // The direct path should be one of them
         let direct_path_exists = paths.iter().any(|path| path.len() == 2);
         assert!(direct_path_exists, "Should include direct path via VCC net");
 
-        // With factor tracking, we should get exactly 2 valid paths:
         // 1. R1.A -> (VCC) -> C1.+
         // 2. R1.A -> (R1) -> R1.B -> (GND) -> C1.- -> (C1) -> C1.+
         assert_eq!(paths.len(), 2);
@@ -381,7 +371,6 @@ mod tests {
 
     #[test]
     fn test_complex_circuit() {
-        // Create a more complex circuit:
         let net_to_ports = HashMap::from([
             (
                 "VCC".to_string(),
@@ -440,12 +429,10 @@ mod tests {
 
         let graph = CircuitGraph::new(net_to_ports, component_pins, HashSet::new()).unwrap();
 
-        // Get port IDs for testing
         let mcu_sda = graph.port_id(&("MCU", "SDA").into()).unwrap();
         let bmi_sda = graph.port_id(&("BMI270", "SDA").into()).unwrap();
 
-        // Verify the graph structure
-        assert_eq!(graph.port_count(), 14); // All unique ports from the circuit
+        assert_eq!(graph.port_count(), 14);
         assert_eq!(graph.factor_count(), 11); // 5 nets + 6 components
 
         let mut paths = Vec::new();
@@ -458,9 +445,6 @@ mod tests {
             "Should find at least one path between MCU.SDA and BMI270.SDA"
         );
 
-        // The path should go through the SDA net:
-        // MCU.SDA -> MCU component -> (some other pin) -> SDA net -> BMI270.SDA
-        // Or more directly: MCU.SDA -> SDA net -> BMI270.SDA
         for path in &paths {
             assert!(path.len() >= 2, "Path should have at least 2 ports");
             assert_eq!(path[0], mcu_sda, "Path should start at MCU.SDA");
@@ -474,7 +458,6 @@ mod tests {
 
     #[test]
     fn test_graph_constraints() {
-        // Test creating with proper types using cleaner API
         let net_to_ports = HashMap::from([
             (
                 "VCC".to_string(),
@@ -523,16 +506,12 @@ mod tests {
 
         let graph = CircuitGraph::new(net_to_ports, component_pins, HashSet::new()).unwrap();
 
-        // Get port IDs
         let r1_a = graph.port_id(&("R1", "A").into()).unwrap();
         let c1_plus = graph.port_id(&("C1", "+").into()).unwrap();
         let r1_b = graph.port_id(&("R1", "B").into()).unwrap();
         let mut neighbors = Vec::new();
         graph.for_each_neighbor(r1_a, |port| neighbors.push(port));
 
-        // R1.A should be connected to:
-        // 1. Via VCC net: C1.+
-        // 2. Via R1 component: R1.B
         assert_eq!(neighbors.len(), 2);
 
         assert!(
@@ -547,7 +526,6 @@ mod tests {
 
     #[test]
     fn test_factor_tracking_prevents_net_revisit() {
-        // Create a circuit where there are multiple paths, but factor tracking should prevent net revisits
         let net_to_ports = HashMap::from([
             (
                 "NET_A".to_string(),
@@ -571,7 +549,6 @@ mod tests {
 
         let graph = CircuitGraph::new(net_to_ports, component_pins, HashSet::new()).unwrap();
 
-        // Find paths from R1.A to R3.B (should go via R2)
         let start_id = graph.port_id(&("R1", "A").into()).unwrap();
         let goal_id = graph.port_id(&("R3", "B").into()).unwrap();
 
@@ -580,11 +557,6 @@ mod tests {
             paths.push(path.to_vec());
         });
 
-        // Verify that the factor tracking is working correctly by ensuring we get valid paths
-        // The key is that our pathfinding should prevent invalid factor reuse
-        // For this specific circuit, we should be able to go from R1.A to R3.B via R2
-
-        // Should find exactly 2 valid paths with no factor reuse:
         // 1. R1.A -> (NET_A) -> R2.A -> (R2) -> R2.B -> (NET_C) -> R3.B
         // 2. R1.A -> (R1) -> R1.B -> (NET_B) -> R3.A -> (R3) -> R3.B
         assert!(!paths.is_empty(), "Should find at least one valid path");
@@ -597,7 +569,6 @@ mod tests {
 
     #[test]
     fn test_factor_tracking_prevents_component_revisit() {
-        // Create a simple linear circuit where component revisit prevention is clear
         let net_to_ports = HashMap::from([
             (
                 "NET_1".to_string(),
@@ -786,30 +757,22 @@ mod tests {
 
     #[test]
     fn test_external_nets_pathfinding() {
-        // Create a simple circuit: R1 connected to VCC net
         let mut net_to_ports = HashMap::new();
         let mut component_pins = HashMap::new();
 
-        // VCC net connects R1.A
         net_to_ports.insert("VCC".to_string(), vec![("R1", "A").into()]);
-
-        // R1 component with pin A
         component_pins.insert("R1".into(), vec!["A".to_string()]);
 
-        // Mark VCC as a public net
         let mut public_nets = HashSet::new();
         public_nets.insert("VCC".to_string());
 
         let graph = CircuitGraph::new(net_to_ports, component_pins, public_nets).unwrap();
 
-        // Should now have 2 ports: R1.A and <external>.VCC
         assert_eq!(graph.port_count(), 2);
 
-        // Get port IDs
         let r1_a = graph.port_id(&("R1", "A").into()).unwrap();
         let external_vcc = graph.port_id(&("<external>", "VCC").into()).unwrap();
 
-        // Test pathfinding from internal port to external port
         let mut paths = Vec::new();
         graph.all_simple_paths_with_factors(r1_a, external_vcc, Some(10), |path, _| {
             paths.push(path.to_vec());
@@ -817,7 +780,6 @@ mod tests {
 
         assert_eq!(paths, vec![vec![r1_a, external_vcc]]);
 
-        // Test pathfinding from external port to internal port
         let mut reverse_paths = Vec::new();
         graph.all_simple_paths_with_factors(external_vcc, r1_a, Some(10), |path, factors| {
             assert_eq!(factors, &[graph.factor_id("VCC").unwrap()]);
@@ -826,39 +788,29 @@ mod tests {
 
         assert_eq!(reverse_paths, vec![vec![external_vcc, r1_a]]);
 
-        // Verify external port has the expected port factors (should be duplicated)
         let [f0, f1] = graph.port_factors(external_vcc);
         assert_eq!(f0, f1, "External port should have duplicated factor");
     }
 
     #[test]
     fn test_multiple_external_nets() {
-        // Create a circuit with multiple nets that could be external
         let mut net_to_ports = HashMap::new();
         let mut component_pins = HashMap::new();
 
-        // Two nets: VCC and GND
         net_to_ports.insert("VCC".to_string(), vec![("R1", "A").into()]);
         net_to_ports.insert("GND".to_string(), vec![("R1", "B").into()]);
-
-        // R1 component with pins A and B
         component_pins.insert("R1".into(), vec!["A".to_string(), "B".to_string()]);
 
-        // Mark both VCC and GND as public nets
         let mut public_nets = HashSet::new();
         public_nets.insert("VCC".to_string());
         public_nets.insert("GND".to_string());
 
         let graph = CircuitGraph::new(net_to_ports, component_pins, public_nets).unwrap();
 
-        // Should now have 4 ports: R1.A, R1.B, <external>.VCC, <external>.GND
         assert_eq!(graph.port_count(), 4);
-
-        // Verify both external ports exist
         assert!(graph.port_id(&("<external>", "VCC").into()).is_some());
         assert!(graph.port_id(&("<external>", "GND").into()).is_some());
 
-        // Verify pathfinding works between external nets via the internal component
         let external_vcc = graph.port_id(&("<external>", "VCC").into()).unwrap();
         let external_gnd = graph.port_id(&("<external>", "GND").into()).unwrap();
 
@@ -867,7 +819,6 @@ mod tests {
             paths.push(path.to_vec());
         });
 
-        // Should find at least one path from external VCC to external GND via R1
         assert!(
             !paths.is_empty(),
             "Should find path between external nets via component"

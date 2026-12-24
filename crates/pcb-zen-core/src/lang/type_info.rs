@@ -6,64 +6,55 @@ use serde::{Deserialize, Serialize};
 use starlark::values::typing::TypeType;
 use starlark::values::{UnpackValue, Value};
 
-/// Structured representation of Starlark types for introspection
+/// Structured representation of Starlark types for introspection.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TypeInfo {
-    /// String type
     String,
-    /// Integer type
     Int,
-    /// Float type
     Float,
-    /// Boolean type
     Bool,
-    /// List type with element type
-    List { element: Box<TypeInfo> },
-    /// Dict type with key and value types
+    List {
+        element: Box<TypeInfo>,
+    },
     Dict {
         key: Box<TypeInfo>,
         value: Box<TypeInfo>,
     },
-    /// Net type for electrical connections
     Net,
-    /// Enum type with possible variants
-    Enum { name: String, variants: Vec<String> },
-    /// Interface type - a special record that contains nets and sub-interfaces
+    Enum {
+        name: String,
+        variants: Vec<String>,
+    },
+    /// Record containing nets and sub-interfaces.
     Interface {
         name: String,
-        /// Map of pin/signal names to their types (usually Net or sub-interfaces)
         pins: Vec<(String, TypeInfo)>,
     },
-    /// Unknown or complex type
-    Unknown { type_name: String },
+    Unknown {
+        type_name: String,
+    },
 }
 
 impl TypeInfo {
-    /// Check if this type represents an IO type (Net or Interface)
     pub fn is_io_type(&self) -> bool {
         matches!(self, TypeInfo::Net | TypeInfo::Interface { .. })
     }
 
-    /// Extract TypeInfo from a Starlark value representing a type
     pub fn from_value<'v>(value: Value<'v>) -> Self {
-        // Get the type name for identification
         let type_name = value.get_type();
 
         if let Some(enum_type) = value.downcast_ref::<EnumType>() {
-            // Our EnumType is a simple value with variants as Vec<String>
             return TypeInfo::Enum {
                 name: type_name.to_string(),
                 variants: enum_type.variants().to_vec(),
             };
         }
 
-        // Check for Net type by type name
         if value.downcast_ref::<NetType>().is_some() || value.downcast_ref::<NetValue>().is_some() {
             return TypeInfo::Net;
         }
 
-        // Check for Interface types by downcasting
         if let Some(iface) = value.downcast_ref::<InterfaceFactory>() {
             let mut pins = Vec::new();
             for (key, val) in iface.iter() {
@@ -76,9 +67,7 @@ impl TypeInfo {
             };
         }
 
-        // Check if it's a TypeType (like str, int, float constructors)
         if TypeType::unpack_value_opt(value).is_some() {
-            // Use the string representation to determine the type
             let type_str = value.to_string();
             match type_str.as_str() {
                 "str" => return TypeInfo::String,
@@ -101,7 +90,6 @@ impl TypeInfo {
                     };
                 }
                 _ => {
-                    // Unknown type constructor
                     return TypeInfo::Unknown {
                         type_name: type_str,
                     };
@@ -109,10 +97,8 @@ impl TypeInfo {
             }
         }
 
-        // Check for built-in types by examining the type
         match type_name {
             "type" => {
-                // This is a type constructor like str, int, etc.
                 let type_str = value.to_string();
                 match type_str.as_str() {
                     "str" => TypeInfo::String,
@@ -135,12 +121,9 @@ impl TypeInfo {
                     },
                 }
             }
-            _ => {
-                // For any other type, return Unknown with the type name
-                TypeInfo::Unknown {
-                    type_name: type_name.to_string(),
-                }
-            }
+            _ => TypeInfo::Unknown {
+                type_name: type_name.to_string(),
+            },
         }
     }
 }

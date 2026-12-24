@@ -1107,11 +1107,7 @@ snapshot_eval!(component_inherits_reference_prefix, {
     "#
 });
 
-// ============================================================================
-// Component Mutation Tests
-// ============================================================================
-// Note: Component() now returns None (like Module()), so direct mutation
-// outside of modifiers is not allowed. Mutation must happen in modifier functions.
+// Component() returns None, so component mutation happens through modifier functions.
 
 #[test]
 fn simulation_leaves_generic_part_unassigned() {
