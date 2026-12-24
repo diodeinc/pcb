@@ -6,7 +6,6 @@ pub mod import_scanner;
 pub mod lsp;
 pub mod package_resolver;
 pub mod resolve;
-pub mod suppression;
 pub mod tags;
 pub mod tree;
 pub mod workspace;
@@ -52,11 +51,6 @@ pub fn run(
 ) -> WithDiagnostics<Schematic> {
     eval(file, resolution_result, inputs)
         .and_then(|eval_output| eval_output.to_schematic_with_diagnostics())
-}
-
-pub fn lsp() -> anyhow::Result<()> {
-    let ctx = lsp::LspEvalContext::default();
-    pcb_starlark_lsp::server::stdio_server(ctx).map_err(Into::into)
 }
 
 /// Start the LSP server with dependency resolution mode and a custom request

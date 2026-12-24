@@ -1,4 +1,4 @@
-//! Shared dependency resolution logic (native and WASM).
+//! Shared dependency resolution logic.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, hash_map::Entry};
 use std::path::{Path, PathBuf};
@@ -8,7 +8,7 @@ use anyhow::{Result, bail};
 use semver::Version;
 
 use crate::FileProvider;
-use crate::config::{DependencyDetail, DependencySpec, ManifestPart, PcbToml};
+use crate::config::{DependencySpec, ManifestPart, PcbToml};
 use crate::workspace::{LOCAL_WORKSPACE_ROOT_URL, WorkspaceInfo, package_url_covers};
 use crate::{STDLIB_MODULE_PATH, is_stdlib_module_path, parse_relaxed_version};
 
@@ -125,51 +125,6 @@ impl ModuleLine {
     }
 }
 
-/// Trait for resolving dependency package paths.
-pub trait PackagePathResolver {
-    fn resolve_package(&self, module_path: &str, version: &str) -> Option<PathBuf>;
-    fn selected_versions(&self) -> &HashMap<ModuleLine, Version>;
-
-    fn resolve_selected_package(
-        &self,
-        module_path: &str,
-        detail: &DependencyDetail,
-    ) -> Option<PathBuf> {
-        let version = select_version_for_detail(module_path, detail, self.selected_versions())?;
-        self.resolve_package(module_path, &version)
-    }
-}
-
-pub fn pseudo_matches_rev(version: &Version, rev: &str) -> bool {
-    version
-        .pre
-        .as_str()
-        .strip_prefix("0.")
-        .and_then(|s| s.rsplit_once('-'))
-        .is_some_and(|(_, commit)| commit.starts_with(rev) || rev.starts_with(commit))
-}
-
-pub fn select_version_for_detail(
-    module_path: &str,
-    detail: &DependencyDetail,
-    selected: &HashMap<ModuleLine, Version>,
-) -> Option<String> {
-    if let Some(version) = &detail.version {
-        return Some(version.clone());
-    }
-    let candidates: Vec<&Version> = selected
-        .iter()
-        .filter(|(line, _)| line.path == module_path)
-        .map(|(_, v)| v)
-        .collect();
-    if let Some(rev) = detail.rev.as_deref()
-        && let Some(version) = candidates.iter().find(|v| pseudo_matches_rev(v, rev))
-    {
-        return Some(version.to_string());
-    }
-    candidates.into_iter().max().map(ToString::to_string)
-}
-
 /// Build the package coordinate → absolute root directory mapping.
 pub fn build_package_roots<'a>(
     workspace_info: &WorkspaceInfo,
@@ -207,117 +162,6 @@ pub fn build_package_roots<'a>(
     }
 
     roots
-}
-
-fn resolve_package_deps<R: PackagePathResolver>(
-    resolver: &R,
-    workspace: &WorkspaceInfo,
-    base_dir: &Path,
-    config: &PcbToml,
-) -> BTreeMap<String, PathBuf> {
-    config
-        .dependencies
-        .direct
-        .iter()
-        .filter_map(|(url, spec)| {
-            let path = if let DependencySpec::Detailed(d) = spec
-                && let Some(path_str) = &d.path
-            {
-                Some(base_dir.join(path_str))
-            } else if let Some(member) = workspace.package(url) {
-                Some(member.dir(&workspace.root))
-            } else {
-                match spec {
-                    DependencySpec::Version(v) => resolver.resolve_package(url, v),
-                    DependencySpec::Detailed(d) => resolver.resolve_selected_package(url, d),
-                }
-            };
-            path.map(|p| (url.clone(), p))
-        })
-        .collect()
-}
-
-/// Path resolver that only looks in the vendor directory (used by WASM).
-pub struct VendoredPathResolver {
-    vendor_dir: PathBuf,
-    closure: HashMap<ModuleLine, Version>,
-}
-
-impl VendoredPathResolver {
-    pub fn closure(&self) -> &HashMap<ModuleLine, Version> {
-        &self.closure
-    }
-
-    pub fn from_selected_versions(
-        vendor_dir: PathBuf,
-        closure: HashMap<ModuleLine, Version>,
-    ) -> Self {
-        Self {
-            vendor_dir,
-            closure,
-        }
-    }
-}
-
-impl PackagePathResolver for VendoredPathResolver {
-    fn resolve_package(&self, module_path: &str, version: &str) -> Option<PathBuf> {
-        if let Ok(ver) = Version::parse(version)
-            && let Some(selected) = self
-                .closure
-                .get(&ModuleLine::new(module_path.to_string(), &ver))
-        {
-            return Some(self.vendor_dir.join(module_path).join(selected.to_string()));
-        }
-        Some(self.vendor_dir.join(module_path).join(version))
-    }
-
-    fn selected_versions(&self) -> &HashMap<ModuleLine, Version> {
-        &self.closure
-    }
-}
-
-/// Build the per-package resolution map for workspace packages and all packages in the closure.
-pub fn build_resolution_map<F: FileProvider, R: PackagePathResolver>(
-    file_provider: &F,
-    resolver: &R,
-    workspace: &WorkspaceInfo,
-    closure: &HashMap<ModuleLine, Version>,
-) -> HashMap<PathBuf, BTreeMap<String, PathBuf>> {
-    let mut results: HashMap<PathBuf, BTreeMap<String, PathBuf>> = workspace
-        .all_packages()
-        .map(|(_, pkg)| {
-            let dir = pkg.dir(&workspace.root);
-            let deps = resolve_package_deps(resolver, workspace, &dir, &pkg.config);
-            (dir, deps)
-        })
-        .collect();
-
-    results.entry(workspace.root.clone()).or_insert_with(|| {
-        workspace
-            .config
-            .as_ref()
-            .map(|c| resolve_package_deps(resolver, workspace, &workspace.root, c))
-            .unwrap_or_default()
-    });
-
-    for (line, version) in closure {
-        let Some(pkg_path) = resolver.resolve_package(&line.path, &version.to_string()) else {
-            continue;
-        };
-        if results.contains_key(&pkg_path) {
-            continue;
-        }
-        if let Ok(content) = file_provider.read_file(&pkg_path.join("pcb.toml"))
-            && let Ok(config) = PcbToml::parse(&content)
-        {
-            results.insert(
-                pkg_path.clone(),
-                resolve_package_deps(resolver, workspace, &pkg_path, &config),
-            );
-        }
-    }
-
-    results
 }
 
 /// Frozen resolution maps keyed by root package URL.
@@ -801,8 +645,6 @@ impl ResolutionResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::InMemoryFileProvider;
-    use crate::config::DependencyDetail;
 
     #[test]
     fn resolves_nested_package_url() {
@@ -1229,122 +1071,6 @@ mod tests {
         assert_eq!(
             result.resolve_package_uri(uri.as_deref().unwrap()).unwrap(),
             abs
-        );
-    }
-
-    #[test]
-    fn test_rev_dep_uses_selected_path() {
-        struct RecordingResolver {
-            expected_version: String,
-            resolved_path: PathBuf,
-            closure: HashMap<ModuleLine, Version>,
-        }
-
-        impl PackagePathResolver for RecordingResolver {
-            fn resolve_package(&self, module_path: &str, version: &str) -> Option<PathBuf> {
-                (module_path == "code.diode.computer/diode/registry/modules/CastellatedHoles"
-                    && version == self.expected_version)
-                    .then_some(self.resolved_path.clone())
-            }
-
-            fn selected_versions(&self) -> &HashMap<ModuleLine, Version> {
-                &self.closure
-            }
-        }
-
-        let workspace_root = PathBuf::from("/workspace");
-        let package_root = workspace_root.join("boards/IP0003");
-        let dep_url = "code.diode.computer/diode/registry/modules/CastellatedHoles".to_string();
-        let stable_version = Version::parse("0.3.1").unwrap();
-        let pseudo_version =
-            Version::parse("0.4.3-0.20260318022845-ef7e97a27f6e57783bfbeece051aa2d81a365ace")
-                .unwrap();
-        let resolved_path = PathBuf::from(format!("/cache/{}/{}", dep_url, pseudo_version));
-
-        let workspace = WorkspaceInfo {
-            root: workspace_root.clone(),
-            cache_dir: PathBuf::new(),
-            config: None,
-            packages: BTreeMap::from([(
-                "github.com/dioderobot/diode/boards/IP0003".to_string(),
-                crate::workspace::WorkspacePackage {
-                    rel_path: PathBuf::from("boards/IP0003"),
-                    config: PcbToml {
-                        dependencies: crate::config::DependencyTable {
-                            direct: BTreeMap::from([(
-                                dep_url.clone(),
-                                DependencySpec::Detailed(DependencyDetail {
-                                    version: None,
-                                    branch: Some("diode/boards/IP0003".into()),
-                                    rev: Some("ef7e97a27f6e57783bfbeece051aa2d81a365ace".into()),
-                                    path: None,
-                                }),
-                            )]),
-                            indirect: BTreeMap::new(),
-                        },
-                        ..PcbToml::default()
-                    },
-                    version: None,
-                    published_at: None,
-                    preferred: false,
-                    dirty: false,
-                    entrypoints: Vec::new(),
-                    symbol_files: Vec::new(),
-                },
-            )]),
-            outside_packages: BTreeMap::new(),
-            errors: vec![],
-        };
-        let stable_line = ModuleLine::new(dep_url.clone(), &stable_version);
-        let pseudo_line = ModuleLine::new(dep_url.clone(), &pseudo_version);
-        let closure = HashMap::from([
-            (stable_line, stable_version),
-            (pseudo_line, pseudo_version.clone()),
-        ]);
-        let resolver = RecordingResolver {
-            expected_version: pseudo_version.to_string(),
-            resolved_path: resolved_path.clone(),
-            closure: closure.clone(),
-        };
-
-        let results = build_resolution_map(
-            &InMemoryFileProvider::new(HashMap::new()),
-            &resolver,
-            &workspace,
-            &closure,
-        );
-
-        assert_eq!(
-            results
-                .get(&package_root)
-                .and_then(|deps| deps.get(&dep_url))
-                .cloned(),
-            Some(resolved_path)
-        );
-    }
-
-    #[test]
-    fn test_rev_dep_ignores_non_pseudo_prerelease() {
-        let dep = "code.diode.computer/diode/registry/modules/CastellatedHoles";
-        let prerelease = Version::parse("1.0.0-alpha-1").unwrap();
-        let pseudo =
-            Version::parse("1.0.0-0.20260319233030-1cdbd386c7adffd8373fbedf7532122b55092108")
-                .unwrap();
-        let rev = "1cdbd386c7adffd8373fbedf7532122b55092108";
-        let prerelease_line = ModuleLine::new(dep.to_string(), &prerelease);
-        let pseudo_line = ModuleLine::new(dep.to_string(), &pseudo);
-        let selected = HashMap::from([(prerelease_line, prerelease), (pseudo_line, pseudo)]);
-        let detail = DependencyDetail {
-            version: None,
-            branch: Some("main".into()),
-            rev: Some(rev.into()),
-            path: None,
-        };
-
-        let version = select_version_for_detail(dep, &detail, &selected).unwrap();
-        assert_eq!(
-            version,
-            "1.0.0-0.20260319233030-1cdbd386c7adffd8373fbedf7532122b55092108"
         );
     }
 }
