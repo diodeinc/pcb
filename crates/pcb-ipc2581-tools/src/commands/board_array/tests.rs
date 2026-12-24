@@ -2805,6 +2805,32 @@ fn a_board_its_tabs_cannot_hold_is_still_panelized_with_a_warning() {
 }
 
 #[test]
+fn a_notched_board_is_held_by_the_tabs_that_can_be_built() {
+    // The other arm of the U is too close for a tab inside the notch, so the
+    // first tabs chosen there cannot be built.
+    let profile = r#"<PolyBegin x="0" y="0"/>
+        <PolyStepSegment x="31" y="0"/>
+        <PolyStepSegment x="31" y="62"/>
+        <PolyStepSegment x="19" y="62"/>
+        <PolyStepSegment x="19" y="10"/>
+        <PolyStepSegment x="12" y="10"/>
+        <PolyStepSegment x="12" y="62"/>
+        <PolyStepSegment x="0" y="62"/>
+        <PolyStepSegment x="0" y="0"/>"#;
+    let creation = create_board_array(
+        &board_fixture(SURFACE_LAYERS, "", profile, ""),
+        &options(1, 1, BoardMarginMm::all(5.0), BoardMarginMm::all(20.0)),
+        false,
+        Separation::MouseBite,
+        BoardSerial::Area,
+        Resolution::default(),
+    )
+    .unwrap();
+    assert!(creation.warnings.is_empty(), "{:?}", creation.warnings);
+    assert!(creation.xml.contains("<Cutout>"));
+}
+
+#[test]
 fn a_board_with_no_tab_site_cannot_be_panelized() {
     let error = create_board_array(
         &board_fixture_with_courtyard_mm(0.0, 0.0, 13.0, 10.0),
