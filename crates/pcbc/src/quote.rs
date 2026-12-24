@@ -79,8 +79,8 @@ pub struct QuoteArgs {
     #[arg(short, long, value_enum, default_value_t)]
     pub format: QuoteFormat,
 
-    /// Accepted for existing scripts: quotes never embed models
-    #[arg(long, hide = true)]
+    /// Skip embedding component 3D STEP models in the exported IPC-2581 file
+    #[arg(long)]
     pub no_models: bool,
 }
 
@@ -99,8 +99,7 @@ pub fn execute(args: QuoteArgs) -> Result<()> {
     let pcb_file = crate::dfm::saved_layout(&args.file, &design.schematic)?;
 
     let spinner = Spinner::builder(format!("{}: Exporting IPC-2581", design.file_name)).start();
-    // No quote step reads the models, and they are most of the file.
-    let (_temporary_dir, ipc_path) = crate::dfm::export_ipc(&pcb_file, false)?;
+    let (_temporary_dir, ipc_path) = crate::dfm::export_ipc(&pcb_file, !args.no_models)?;
     let ipc = std::fs::File::open(&ipc_path)
         .and_then(|file| zstd::encode_all(file, 3))
         .context("Failed to compress IPC-2581 export")?;

@@ -32,7 +32,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 - `pcb apply schematic` accepts symbol libraries from KiCad 9 and older.
 - `pcb apply` and `pcb layout` warn instead of failing when KiCad cannot open, and do not try to open it on Linux without a display.
 - `pcb rectify audit` and `bench` JSON records no longer carry `pipeline` and `predicted_threshold_mm`.
-- `pcb quote` uploads the board compressed and without 3D models, so boards over 96 MB can be quoted. `--no-models` no longer does anything.
+- `pcb quote` uploads the board compressed, so boards over 96 MB can be quoted.
 - `pcb gltf export` splits flat board layers into even triangles, so GPUs draw boards faster. Files grow by about 1%.
 - `pcb ipc interposer` fails when a panel has ICT test points on both faces.
 - `pcb ipc interposer` names an ENIG finish on two-layer boards and gives each pogo its exact part number.
