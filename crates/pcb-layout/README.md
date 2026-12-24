@@ -78,8 +78,10 @@ exclusions keep referring to the same items.
 A field comes from the netlist, the footprint library, or a person. Its UUID
 says which: sync gives a field the netlist sets a UUID derived from the
 footprint's and the field's name, which KiCad keeps. When the netlist drops a
-field with that mark, sync removes it. A field without it stays, and gets the
-mark if the netlist sets it, as on a board from before there were marks.
+field with that mark, the field has its library's value again, or goes when the
+library has none. A field without the mark stays, and gets the mark if the
+netlist sets it, as on a board from before there were marks. A marked field that
+someone renames is theirs.
 
 A footprint with an unchanged footprint ID keeps its board copy. Run
 `pcb layout <FILE> --sync-footprints` to replace every managed footprint that
@@ -107,8 +109,8 @@ where the sync runs.
 | `FILE_EMBED` | An embedded file added to or replaced on the board |
 | `GR_ADD`, `GR_MEMBERS` | A new group, or a change of membership |
 | `FP_SET`, `FP_FLAGS` | A field or flag of a footprint that stays |
-| `FP_MARK` | Fields marked as the netlist's |
-| `FP_UNSET` | A field the netlist no longer sets |
+| `FP_MARK` | Fields marked as the netlist's, or no longer |
+| `FP_UNSET` | A field the netlist no longer sets and the library lacks |
 | `PAD_NET`, `PAD_PINTYPE` | The net or pin type of a pad |
 
 ## Module layouts

@@ -385,6 +385,69 @@ fn sync_leaves_no_field_of_an_earlier_netlist() -> Result<()> {
     Ok(())
 }
 
+/// A field the library also has is the library's again when the netlist drops
+/// it, as on a board that never had the netlist's.
+#[test]
+fn a_dropped_field_of_the_library_has_the_librarys_value() -> Result<()> {
+    let temp = fixture("simple")?;
+    let library = temp.path().join("eda/BMI270.kicad_mod");
+    let text = fs::read_to_string(&library)?;
+    let field = r#"(property "Rating" "library" (at 1 2 0) (layer "F.Fab") (hide yes)
+        (effects (font (size 1 1) (thickness 0.15)))))"#;
+    fs::write(
+        &library,
+        format!("{}{field}", &text[..text.rfind(')').unwrap()]),
+    )?;
+    let pcb = layout(temp.path(), "MyBoard")?.pcb_file;
+    let dir = pcb.parent().unwrap();
+    let without = schematic(temp.path(), "MyBoard")?;
+    let board = fs::read_to_string(&pcb)?;
+    assert!(board.contains(r#"(property "Rating" "library""#));
+
+    let module = temp.path().join("BMI270.zen");
+    let source = fs::read_to_string(&module)?;
+    let set = "name=\"IC\",\n    properties={\"Rating\": \"netlist\"},";
+    fs::write(&module, source.replacen("name=\"IC\",", set, 1))?;
+    let with = schematic(temp.path(), "MyBoard")?;
+    let (_, set) = plan(&with, &board, dir)?;
+    assert!(set.contains(r#"(property "Rating" "netlist""#));
+    for sync_footprints in [false, true] {
+        let options = PlanOptions { sync_footprints };
+        let again = sync(&without, &set, dir, options)?.text;
+        assert_same_board(&again, &board, "the library's again");
+    }
+    Ok(())
+}
+
+/// Someone renames a field of the netlist's in KiCad, which keeps its UUID.
+/// The renamed field is theirs, and the netlist's comes back beside it with a
+/// UUID of its own.
+#[test]
+fn a_renamed_field_does_not_share_its_uuid() -> Result<()> {
+    let temp = fixture("simple")?;
+    let pcb = layout(temp.path(), "MyBoard")?.pcb_file;
+    let dir = pcb.parent().unwrap();
+    let schematic = schematic(temp.path(), "MyBoard")?;
+    let board = fs::read_to_string(&pcb)?;
+    let mpn = r#"(property "Mpn" "BMI270""#;
+    let theirs = r#"(property "Assembly Note" "BMI270""#;
+    let renamed = board.replacen(mpn, theirs, 1);
+    assert_ne!(renamed, board);
+    let id = regex::Regex::new(r#"\(uuid "([^"]+)"\)"#)?;
+    for sync_footprints in [false, true] {
+        let options = PlanOptions { sync_footprints };
+        let after = sync(&schematic, &renamed, dir, options)?.text;
+        assert!(after.contains(mpn) && after.contains(theirs));
+        let ids: Vec<&str> = id
+            .captures_iter(&after)
+            .map(|id| id.get(1).unwrap().as_str())
+            .collect();
+        assert_eq!(ids.iter().collect::<BTreeSet<_>>().len(), ids.len());
+        assert_eq!(sync(&schematic, &after, dir, options)?.oplog(), "");
+    }
+    Ok(())
+}
+
 /// When the netlist drops one component and gains another, the board loses
 /// one footprint and gains the other beside what is already placed.
 #[test]

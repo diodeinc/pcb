@@ -79,14 +79,14 @@ pub fn sync(
 
     let needs = plan::needs(&view, &board, options);
     let library = footprint::load(&needs.footprints)?;
-    let models = footprint::models(&needs.models)?;
+    let sources = footprint::sources(&needs.sources)?;
     let mut fragments = Fragments::new();
     for dir in needs.fragments {
         let text = fragment::load(dir).with_context(|| format!("layout in {}", dir.display()))?;
         fragments.extend(text.map(|text| (dir.to_path_buf(), text)));
     }
 
-    let plan = plan::plan(&view, src, &board, library, &models, &fragments, options)?;
+    let plan = plan::plan(&view, src, &board, library, &sources, &fragments, options)?;
     let text = if plan.ops.is_empty() {
         src.to_string()
     } else {

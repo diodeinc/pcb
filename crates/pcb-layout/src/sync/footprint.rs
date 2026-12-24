@@ -74,29 +74,46 @@ pub fn board_names(name: &str, payload: &str) -> impl Iterator<Item = String> {
 /// Library footprints by FPID.
 pub type Library = BTreeMap<String, LibFootprint>;
 
-/// The payloads of the files library footprints embed, by FPID and file name.
-pub type Models = BTreeMap<String, BTreeMap<String, String>>;
+/// What a footprint that stays on the board is compared with in its library.
+#[derive(Debug, Default)]
+pub struct Source {
+    /// The payloads of the files it embeds, by name.
+    pub files: BTreeMap<String, String>,
+    /// The values of its fields, by name.
+    pub fields: BTreeMap<String, String>,
+}
 
-/// The files the `.kicad_mod` files in `sources` embed, read as the files
-/// are, whatever KiCad wrote them.
-pub fn models(sources: &BTreeMap<&str, &Path>) -> Result<Models> {
-    let mut models = Models::new();
-    for (fpid, path) in sources {
+/// Library footprints by FPID.
+pub type Sources = BTreeMap<String, Source>;
+
+/// The `.kicad_mod` files in `paths`, read as the files are, whatever KiCad
+/// wrote them.
+pub fn sources(paths: &BTreeMap<&str, &Path>) -> Result<Sources> {
+    let mut sources = Sources::new();
+    for (fpid, path) in paths {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("Failed to read footprint {}", path.display()))?;
         let arena = Arena::new();
         let root = arena
             .parse(&text)
             .map_err(|e| anyhow::anyhow!("footprint {}: {e}", path.display()))?;
-        let files = child(root.as_list().unwrap_or_default(), "embedded_files");
-        let files = files.and_then(|files| files.as_list()).unwrap_or_default();
-        let payloads = files.iter().filter_map(|file| {
+        let items = root.as_list().unwrap_or_default();
+        let files = child_list(items, "embedded_files").unwrap_or_default();
+        let files = files.iter().filter_map(|file| {
             let (name, file) = embedded_file(&text, file)?;
             Some((name, file.payload))
         });
-        models.insert(fpid.to_string(), payloads.collect());
+        let fields = items.iter().filter_map(|item| {
+            let name = property_name(item)?.to_string();
+            Some((name, property_value(item)?.to_string()))
+        });
+        let source = Source {
+            files: files.collect(),
+            fields: fields.collect(),
+        };
+        sources.insert(fpid.to_string(), source);
     }
-    Ok(models)
+    Ok(sources)
 }
 
 impl LibFootprint {
@@ -531,23 +548,53 @@ pub fn field_uuid(footprint_uuid: &str, name: &str) -> String {
     child_uuid(footprint_uuid, "field", name)
 }
 
-/// The fields of `footprint` whose mark is not what `view` says: those the
-/// netlist sets that are not marked, and those marked that it no longer sets.
-/// KiCad's four fields are on every footprint and need no mark.
-pub fn mismarked<'a>(
-    footprint: &'a Footprint<'a>,
-    view: &FootprintView,
-) -> (Vec<&'a Property<'a>>, Vec<&'a Property<'a>>) {
+/// The UUID of a field that is the library's, or was the netlist's.
+fn unmarked_uuid(footprint_uuid: &str, name: &str) -> String {
+    child_uuid(footprint_uuid, "property", name)
+}
+
+/// A field on the board whose UUID does not say whose it is.
+pub struct Mismarked<'a> {
+    pub field: &'a Property<'a>,
+    /// The UUID it should have.
+    pub uuid: String,
+    /// The netlist set it and no longer does. It has its library's value
+    /// again, or goes when the library has none.
+    pub dropped: bool,
+}
+
+/// The fields of `footprint` whose mark is not what `view` says. A field that
+/// someone renamed has the mark of its old name; it is theirs, and gives the
+/// mark up when the netlist sets a field of that name. KiCad's four fields
+/// are on every footprint and need no mark.
+pub fn mismarked<'a>(footprint: &'a Footprint<'a>, view: &FootprintView) -> Vec<Mismarked<'a>> {
+    let mark = |name: &str| field_uuid(footprint.uuid, name);
+    let set: BTreeMap<&str, String> = view
+        .fields
+        .iter()
+        .map(|(name, _)| (name.as_str(), mark(name)))
+        .collect();
     let fields = footprint.properties.iter();
     let fields = fields.filter(|field| !MANDATORY.contains(&field.name));
-    let marked = |field: &Property<'_>| {
-        let uuid = child_text(field.node.as_list().unwrap_or_default(), "uuid");
-        uuid == Some(field_uuid(footprint.uuid, field.name).as_str())
-    };
-    let set = |field: &Property<'_>| view.fields.iter().any(|(name, _)| name == field.name);
     fields
-        .filter(|field| marked(field) != set(field))
-        .partition(|field| set(field))
+        .filter_map(|field| {
+            let uuid = child_text(field.node.as_list()?, "uuid").unwrap_or_default();
+            let own = mark(field.name);
+            if set.contains_key(field.name) {
+                return (uuid != own).then_some(Mismarked {
+                    field,
+                    uuid: own,
+                    dropped: false,
+                });
+            }
+            let dropped = uuid == own;
+            (dropped || set.values().any(|mark| mark == uuid)).then(|| Mismarked {
+                field,
+                uuid: unmarked_uuid(footprint.uuid, field.name),
+                dropped,
+            })
+        })
+        .collect()
 }
 
 /// The field sync adds to a footprint that has none of that name: hidden, on
@@ -837,9 +884,8 @@ pub fn instantiate(
     let id = |kind: &str, key: &str| format!("(uuid \"{}\")", child_uuid(uuid, kind, key));
 
     // Fields: KiCad's four first, then the library's, then the replaced
-    // footprint's but for those the netlist dropped, then the netlist's.
-    let dropped = donor.map(|donor| mismarked(donor.footprint, view).1);
-    let dropped: Vec<&str> = dropped.iter().flatten().map(|field| field.name).collect();
+    // footprint's, then the netlist's.
+    let mismarked = donor.map_or_else(Vec::new, |donor| mismarked(donor.footprint, view));
     let mut fields: Vec<(String, String)> = Vec::new();
     let library_field = |name: &str| -> Result<Option<String>> {
         let Some(node) = items.iter().find(|item| property_name(item) == Some(name)) else {
@@ -849,13 +895,27 @@ pub fn instantiate(
         let text = placer.emit(node, Angle::Text)?;
         Ok(Some(with_child(&text, &id("property", name), hide)?))
     };
-    let donor_field = |name: &str| {
-        let donor = donor.filter(|_| !dropped.contains(&name))?;
-        let node = donor.footprint.property(name)?.node;
-        Some(donor.src[node.span().start..node.span().end].to_string())
+    let donor_field = |name: &str| -> Result<Option<String>> {
+        let Some((donor, property)) = donor.and_then(|d| Some((d, d.footprint.property(name)?)))
+        else {
+            return Ok(None);
+        };
+        let span = property.node.span();
+        let mut text = donor.src[span.start..span.end].to_string();
+        if let Some(wrong) = mismarked.iter().find(|wrong| wrong.field.name == name) {
+            if wrong.dropped {
+                let library = items.iter().find(|item| property_name(item) == Some(name));
+                let Some(value) = library.and_then(property_value) else {
+                    return Ok(None);
+                };
+                text = with_value(&text, value)?;
+            }
+            text = with_child(&text, &quoted("uuid", &wrong.uuid), false)?;
+        }
+        Ok(Some(text))
     };
     for name in ["Reference", "Value", "Datasheet", "Description"] {
-        let text = match (donor_field(name), library_field(name)?) {
+        let text = match (donor_field(name)?, library_field(name)?) {
             (Some(text), _) | (None, Some(text)) => text,
             (None, None) => format!(
                 "(property \"{name}\" \"\" (at 0 0 {}) (layer \"{}.Fab\") (hide yes) {} \
@@ -874,7 +934,7 @@ pub fn instantiate(
         .flat_map(|d| d.footprint.properties.iter().map(|p| p.name));
     for name in library_names.chain(donor_names) {
         if name != FILTERS && !fields.iter().any(|(existing, _)| existing == name) {
-            let text = match donor_field(name) {
+            let text = match donor_field(name)? {
                 Some(text) => Some(text),
                 None => library_field(name)?
                     .map(|text| with_thickness(&text))
@@ -2127,6 +2187,10 @@ fn data_text(payload: &str) -> String {
 
 fn property_name<'a>(node: &Node<'a>) -> Option<&'a str> {
     (tag(node) == Some("property")).then(|| node.as_list()?.get(1)?.as_atom())?
+}
+
+fn property_value<'a>(node: &Node<'a>) -> Option<&'a str> {
+    node.as_list()?.get(2)?.as_atom()
 }
 
 /// `(property "name" "old" ...)` with its value replaced.
