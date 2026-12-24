@@ -58,8 +58,6 @@ pub enum GraphError {
     TooManyFactors(String),
     #[error("port {0} has fewer than two factors")]
     TooFewFactors(String),
-    #[error("IO factor must have exactly one port, got {0}")]
-    InvalidIoFactor(usize),
 }
 
 #[derive(Debug, allocative::Allocative)]

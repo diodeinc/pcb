@@ -315,8 +315,6 @@ pub enum StackupError {
     MustStartEndWithCopper,
     #[error("Stackup layers must alternate between copper and dielectric")]
     LayersMustAlternate,
-    #[error("Stackup layers must have symmetric structure when symmetric=true")]
-    LayersNotSymmetric,
     #[error("Dielectric layer {index} references unknown material '{material}'")]
     UnknownMaterial { index: usize, material: String },
     #[error("Failed to parse KiCad PCB file")]
@@ -325,8 +323,6 @@ pub enum StackupError {
     MissingThickness,
     #[error("Unknown copper finish: {0}")]
     UnknownCopperFinish(String),
-    #[error("Unknown copper role: {0}")]
-    UnknownCopperRole(String),
 }
 
 impl From<pcb_sexpr::ParseError> for StackupError {

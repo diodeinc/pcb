@@ -109,22 +109,6 @@ pub fn semver_family(v: &Version) -> String {
     format!("v{}", compatibility_lane(v))
 }
 
-/// Module line identifier for MVS grouping.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct ModuleLine {
-    pub path: String,
-    pub family: String,
-}
-
-impl ModuleLine {
-    pub fn new(path: String, version: &Version) -> Self {
-        Self {
-            path,
-            family: semver_family(version),
-        }
-    }
-}
-
 /// Build the package coordinate → absolute root directory mapping.
 pub fn build_package_roots<'a>(
     workspace_info: &WorkspaceInfo,
