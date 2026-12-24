@@ -89,42 +89,38 @@ pub(super) fn generate(
             why_no_site(placement, preset),
             dropped_note(&dropped)
         );
-        let built = selection
-            .chosen
-            .iter()
-            .map(|&k| {
-                let c = kept[k];
-                cache[c]
-                    .get_or_init(|| cell.tab(candidates[c].site, preset, resolution))
-                    .as_ref()
-                    .map_err(|error| (c, format!("{error:#}")))
-            })
-            .collect::<Result<Vec<_>, _>>();
-        let (c, error) = match built {
-            Ok(tabs) => {
-                let necks = ContourSet::union_all(strict, tabs.iter().map(|tab| tab.neck.clone()))?;
-                let routed = routed_void(&slot, &necks)?;
-                let voids = if preset.component_relief {
-                    routable_components(&routed)
-                } else {
-                    routed.connected_components()
-                };
-                let Some(i) = blocked_clearance(&placement.clearance, &voids, &tabs)? else {
-                    break (tabs, candidates[kept[selection.chosen[0]]].site, voids);
-                };
-                (
-                    kept[selection.chosen[i]],
-                    "tab shoulder enters component clearance".to_owned(),
-                )
+        // Solving costs far more than building, so drop every chosen tab that
+        // fails before solving again.
+        let mut tabs = Vec::new();
+        let mut rejected = Vec::new();
+        for &k in &selection.chosen {
+            let c = kept[k];
+            match cache[c].get_or_init(|| cell.tab(candidates[c].site, preset, resolution)) {
+                Ok(tab) => tabs.push(tab),
+                Err(error) => rejected.push((c, format!("{error:#}"))),
             }
-            Err(rejected) => rejected,
-        };
-        let site = candidates[c].site;
-        dropped.push(format!(
-            "site at ({:.2}, {:.2}): {error:#}",
-            site.point.x, site.point.y
-        ));
-        kept.retain(|&k| k != c);
+        }
+        if rejected.is_empty() {
+            let necks = ContourSet::union_all(strict, tabs.iter().map(|tab| tab.neck.clone()))?;
+            let routed = routed_void(&slot, &necks)?;
+            let voids = if preset.component_relief {
+                routable_components(&routed)
+            } else {
+                routed.connected_components()
+            };
+            let Some(i) = blocked_clearance(&placement.clearance, &voids, &tabs)? else {
+                break (tabs, candidates[kept[selection.chosen[0]]].site, voids);
+            };
+            rejected.push((
+                kept[selection.chosen[i]],
+                "tab shoulder enters component clearance".to_owned(),
+            ));
+        }
+        for (c, error) in rejected {
+            let point = candidates[c].site.point;
+            dropped.push(format!("site at ({:.2}, {:.2}): {error}", point.x, point.y));
+            kept.retain(|&k| k != c);
+        }
         let sites: Vec<_> = kept.iter().map(|&i| candidates[i].site).collect();
         selection = select::select_with_recovery(
             &sites,
