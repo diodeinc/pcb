@@ -13,9 +13,9 @@ rustup set profile minimal
 rustc --version --verbose
 
 $nextestVersion = '0.9.151'
-$cargoBin = Join-Path $HOME '.cargo/bin'
+$cargoBin = Join-Path (if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }) 'bin'
 $nextestExe = Join-Path $cargoBin 'cargo-nextest.exe'
-$installed = if (Test-Path $nextestExe) { try { & $nextestExe nextest --version | Select-Object -First 1 } catch { '' } }
+$installed = if (Test-Path $nextestExe) { try { & $nextestExe nextest --version | Select-Object -First 1 } catch { '' } } else { '' }
 if ($installed -notlike "cargo-nextest $nextestVersion*") {
     $archive = Join-Path $env:TEMP 'cargo-nextest.zip'
     Invoke-WebRequest "https://get.nexte.st/$nextestVersion/windows" -TimeoutSec 60 -OperationTimeoutSeconds 60 -OutFile $archive
