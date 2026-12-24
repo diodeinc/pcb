@@ -86,13 +86,11 @@ Net = builtin.net_type(\"Net\", symbol=Symbol, voltage=field(Voltage | None, def
 /// Prepend `ZEN_TEST_PREAMBLE` to a `.zen` source string, matching the
 /// existing indentation so that `dedent` still works correctly.
 pub fn prepend_preamble(content: &str) -> String {
-    // Find the indentation of the first non-empty line
     let indent = content
         .lines()
         .find(|l| !l.trim().is_empty())
         .map(|l| &l[..l.len() - l.trim_start().len()])
         .unwrap_or("");
-    // Indent each line of the preamble to match
     let indented_preamble: String = ZEN_TEST_PREAMBLE
         .lines()
         .map(|l| format!("{indent}{l}\n"))
@@ -220,7 +218,6 @@ impl InMemoryFileProvider {
             let absolute_path = if path_buf.is_absolute() {
                 path_buf
             } else {
-                // Convert relative paths to absolute by prepending /
                 PathBuf::from("/").join(path_buf)
             };
             path_files.insert(Self::normalize_path(absolute_path), dedent(&content));
@@ -260,13 +257,10 @@ impl FileProvider for InMemoryFileProvider {
     fn is_directory(&self, path: &Path) -> bool {
         match self.canonicalize(path) {
             Ok(path) => {
-                // Special case for root directories
                 if path == Path::new("/") || path == Path::new(".") || path == Path::new("") {
-                    // Root is a directory if we have any files
                     return !self.files.is_empty();
                 }
 
-                // A path is a directory if any file has it as a prefix
                 let path_str = path.to_string_lossy();
                 self.files.keys().any(|file_path| {
                     let file_str = file_path.to_string_lossy();
@@ -291,7 +285,6 @@ impl FileProvider for InMemoryFileProvider {
 
         let mut entries = std::collections::HashSet::new();
 
-        // Normalize the directory path for comparison
         let is_root = path == Path::new("/");
         let path_str = if is_root {
             "/".to_string()
@@ -302,34 +295,24 @@ impl FileProvider for InMemoryFileProvider {
         for file_path in self.files.keys() {
             let file_str = file_path.to_string_lossy();
 
-            // For root directory, all files should start with "/"
-            // For other directories, check if the file is under this directory
             if is_root {
-                // For root, we want immediate children only
                 if file_str.starts_with('/') && file_str.len() > 1 {
-                    let relative = &file_str[1..]; // Skip the leading /
+                    let relative = &file_str[1..];
                     if let Some(sep_pos) = relative.find('/') {
-                        // It's in a subdirectory - add the subdirectory
                         let subdir = &relative[..sep_pos];
                         entries.insert(PathBuf::from("/").join(subdir));
                     } else {
-                        // It's a file in the root directory
                         entries.insert(file_path.clone());
                     }
                 }
-            } else {
-                // For non-root directories
-                if file_str.starts_with(&path_str) {
-                    let relative = &file_str[path_str.len()..];
+            } else if file_str.starts_with(&path_str) {
+                let relative = &file_str[path_str.len()..];
 
-                    if let Some(sep_pos) = relative.find('/') {
-                        // It's in a subdirectory - add the subdirectory
-                        let subdir = &relative[..sep_pos];
-                        entries.insert(path.join(subdir));
-                    } else if !relative.is_empty() {
-                        // It's a file in this directory
-                        entries.insert(file_path.clone());
-                    }
+                if let Some(sep_pos) = relative.find('/') {
+                    let subdir = &relative[..sep_pos];
+                    entries.insert(path.join(subdir));
+                } else if !relative.is_empty() {
+                    entries.insert(file_path.clone());
                 }
             }
         }
@@ -346,35 +329,23 @@ impl FileProvider for InMemoryFileProvider {
             path_buf = Path::new("/").join(path_buf);
         }
 
-        // Normalize the path by removing . and .. components
         let mut components = Vec::new();
 
         for component in path_buf.components() {
             match component {
-                std::path::Component::CurDir => {
-                    // Skip "." components
-                }
+                std::path::Component::CurDir => {}
                 std::path::Component::ParentDir => {
-                    // Handle ".." by popping the last component if possible
-                    if !components.is_empty() {
-                        components.pop();
-                    }
+                    components.pop();
                 }
                 std::path::Component::Normal(name) => {
                     components.push(name);
                 }
-                std::path::Component::RootDir => {
-                    // Start from root
-                    components.clear();
-                }
-                std::path::Component::Prefix(_) => {
-                    // Handle Windows prefixes if needed
+                std::path::Component::RootDir | std::path::Component::Prefix(_) => {
                     components.clear();
                 }
             }
         }
 
-        // Reconstruct the path from normalized components
         let mut canonical_path = PathBuf::new();
         canonical_path.push("/");
 
@@ -413,19 +384,16 @@ macro_rules! snapshot_eval {
             let file_list = vec![$(($file.to_string(), $content.to_string())),+];
             let result = $crate::common::eval_zen(file_list);
 
-            // Format the output similar to the original tests
             let mut output = if result.is_success() {
                 if let Some(eval_output) = result.output {
                     let mut output_parts = vec![];
 
-                    // Include print output if there was any
                     if !eval_output.print_output.is_empty() {
                         for line in &eval_output.print_output {
                             output_parts.push(line.clone());
                         }
                     }
 
-                    // Include warnings if there were any (sorted for determinism)
                     let mut diagnostics = result.diagnostics.clone();
                     SortPass.apply(&mut diagnostics);
                     let warnings = diagnostics.warnings();
@@ -443,7 +411,6 @@ macro_rules! snapshot_eval {
                     String::new()
                 }
             } else {
-                // Sort diagnostics for deterministic output, then format
                 let mut diagnostics = result.diagnostics;
                 SortPass.apply(&mut diagnostics);
                 diagnostics.iter()
@@ -452,18 +419,15 @@ macro_rules! snapshot_eval {
                     .join("\n")
             };
 
-            // Sanitize net IDs for stable snapshots (apply to both success and error output)
-            // Replace patterns like id: "123" with id: "<ID>"
+            // Sanitize net IDs for stable snapshots (both success and error output).
             output = regex::Regex::new(r#"id: "\d+""#)
                 .unwrap()
                 .replace_all(&output, r#"id: "<ID>""#)
                 .to_string();
-            // Replace patterns like "id: 123" with "id: <ID>"
             output = regex::Regex::new(r#"id: \d+"#)
                 .unwrap()
                 .replace_all(&output, "id: <ID>")
                 .to_string();
-            // Replace patterns like "net_id": Number(123) with "net_id": Number(<ID>)
             output = regex::Regex::new(r#""net_id": Number\(\d+\)"#)
                 .unwrap()
                 .replace_all(&output, r#""net_id": Number(<ID>)"#)
@@ -536,14 +500,12 @@ macro_rules! snapshot_netlist_eval {
 }
 
 /// Strips common leading indentation from a string.
-/// This allows test code to be indented nicely without affecting the actual content.
 fn dedent(s: &str) -> String {
     let lines: Vec<&str> = s.lines().collect();
     if lines.is_empty() {
         return String::new();
     }
 
-    // Find the minimum indentation (ignoring empty lines)
     let min_indent = lines
         .iter()
         .filter(|line| !line.trim().is_empty())
@@ -551,7 +513,6 @@ fn dedent(s: &str) -> String {
         .min()
         .unwrap_or(0);
 
-    // Remove the common indentation from all lines
     lines
         .iter()
         .map(|line| {

@@ -95,7 +95,6 @@ fn extract_bounds(
         }
         Ok((pv.min, pv.max))
     } else if let Some(s) = value.unpack_str() {
-        // Try to parse as PhysicalValue (now handles range syntax too)
         if let Ok(pv) = parse_physical_value(s, Some(expected_unit)) {
             if pv.unit != expected_unit {
                 return Err(PhysicalValueError::UnitMismatch {
@@ -158,14 +157,11 @@ impl TryFrom<Value<'_>> for PhysicalValue {
     type Error = starlark::Error;
 
     fn try_from(value: Value<'_>) -> Result<Self, Self::Error> {
-        // First try to downcast to PhysicalValue
         if let Some(physical) = value.downcast_ref::<PhysicalValue>() {
             Ok(*physical)
         } else if let Some(s) = value.downcast_ref::<StarlarkStr>() {
-            // Try to parse as string
             Ok(Self::from_str(s)?)
         } else {
-            // Otherwise convert scalar to dimensionless physical value
             let decimal = starlark_value_to_decimal(&value)?;
             Ok(PhysicalValue::from_nominal_tolerance(
                 decimal,
@@ -472,14 +468,12 @@ impl<'v> StarlarkValue<'v> for PhysicalValue {
     }
 
     fn compare(this: &Self, other: Value<'v>) -> starlark::Result<Ordering> {
-        // Try to convert the other value to PhysicalValue
         let other = PhysicalValue::try_from(other).map_err(|_| {
             starlark::Error::new_other(PhysicalValueError::InvalidArgumentType {
                 unit: this.unit.quantity(),
             })
         })?;
 
-        // Check that units match OR one of them is dimensionless
         if this.unit != other.unit
             && this.unit != PhysicalUnitDims::DIMENSIONLESS
             && other.unit != PhysicalUnitDims::DIMENSIONLESS
@@ -492,24 +486,16 @@ impl<'v> StarlarkValue<'v> for PhysicalValue {
             ));
         }
 
-        // Compare the nominal values
         Ok(this.nominal.cmp(&other.nominal))
     }
 
     fn is_in(this: &Self, other: Value<'v>) -> starlark::Result<bool> {
-        // Check if other's bounds fit within this's bounds
         let (other_min, other_max) = extract_bounds(other, this.unit)?;
         Ok(other_min >= this.min && other_max <= this.max)
     }
 
     fn minus(this: &Self) -> PhysicalValue {
-        // Negate and swap min/max
-        PhysicalValue::from_bounds_nominal(
-            -this.nominal,
-            -this.max, // swapped
-            -this.min, // swapped
-            this.unit,
-        )
+        PhysicalValue::from_bounds_nominal(-this.nominal, -this.max, -this.min, this.unit)
     }
 }
 
@@ -950,7 +936,6 @@ mod tests {
 
     #[test]
     fn test_try_from_string() {
-        // Test Starlark string conversion using helper
         Heap::temp(|heap| {
             for (input, unit, value) in [
                 ("10kOhm", PhysicalUnit::Ohms, 10000.0),
@@ -971,14 +956,12 @@ mod tests {
     #[test]
     fn test_try_from_scalar() {
         Heap::temp(|heap| {
-            // Test integer
             let starlark_val = heap.alloc(42i32);
             let result = PhysicalValue::try_from(starlark_val.to_value()).unwrap();
             assert_eq!(result.unit, PhysicalUnitDims::DIMENSIONLESS);
             assert_eq!(result.nominal, Decimal::from(42));
             assert_eq!(result.tolerance(), Decimal::ZERO);
 
-            // Test float
             let starlark_val = heap.alloc(3.15);
             let result = PhysicalValue::try_from(starlark_val.to_value()).unwrap();
             assert_eq!(result.unit, PhysicalUnitDims::DIMENSIONLESS);
@@ -1003,37 +986,29 @@ mod tests {
     #[test]
     fn test_equality_and_comparison() {
         Heap::temp(|heap| {
-            // Test equality with same units and values
             let v1 = heap
                 .alloc(physical_value(5.0, 0.01, PhysicalUnit::Volts))
-                .to_value(); // 5V ±1%
+                .to_value();
             let v1_copy = heap
                 .alloc(physical_value(5.0, 0.01, PhysicalUnit::Volts))
-                .to_value(); // 5V ±1% (same)
+                .to_value();
             let v2 = heap
                 .alloc(physical_value(5.0, 0.02, PhysicalUnit::Volts))
-                .to_value(); // 5V ±2% (different tolerance)
+                .to_value();
             let v3 = heap
                 .alloc(physical_value(3.3, 0.0, PhysicalUnit::Volts))
-                .to_value(); // 3.3V (different nominal)
+                .to_value();
 
-            // Values with same unit, nominal, and bounds are equal
             assert!(v1.equals(v1).unwrap());
             assert!(v1.equals(v1_copy).unwrap());
-
-            // Values with different tolerances are NOT equal (different bounds)
             assert!(!v1.equals(v2).unwrap());
-
-            // Values with same unit but different nominal are not equal
             assert!(!v1.equals(v3).unwrap());
 
-            // Values with different units are not equal
             let i1 = heap
                 .alloc(physical_value(5.0, 0.0, PhysicalUnit::Amperes))
                 .to_value();
             assert!(!v1.equals(i1).unwrap());
 
-            // Test comparison with same units
             let v_small = heap
                 .alloc(physical_value(3.0, 0.0, PhysicalUnit::Volts))
                 .to_value();
@@ -1043,16 +1018,13 @@ mod tests {
 
             assert_eq!(v_small.compare(v_large).unwrap(), Ordering::Less);
             assert_eq!(v_large.compare(v_small).unwrap(), Ordering::Greater);
-            // v1 and v1_copy have same nominal so compare equal
             assert_eq!(v1.compare(v1_copy).unwrap(), Ordering::Equal);
 
-            // Test comparison with different units fails
             let r1 = heap
                 .alloc(physical_value(10.0, 0.0, PhysicalUnit::Ohms))
                 .to_value();
             assert!(v1.compare(r1).is_err());
 
-            // Test comparison with point value string
             let v_point = heap
                 .alloc(physical_value(5.0, 0.0, PhysicalUnit::Volts))
                 .to_value();
@@ -1060,11 +1032,9 @@ mod tests {
             assert!(!v_point.equals(v_str).unwrap());
             assert_eq!(v1.compare(v_str).unwrap(), Ordering::Equal);
 
-            // Test comparison with numeric values (should be treated as dimensionless)
             let num_val = heap.alloc(5.0).to_value();
-            assert!(!v1.equals(num_val).unwrap()); // Different units
+            assert!(!v1.equals(num_val).unwrap());
 
-            // Test with dimensionless values
             let dim1 = heap.alloc(PhysicalValue::dimensionless(10)).to_value();
             let dim2 = heap.alloc(PhysicalValue::dimensionless(20)).to_value();
             assert_eq!(dim1.compare(dim2).unwrap(), Ordering::Less);
@@ -1079,25 +1049,21 @@ mod tests {
                 .alloc(physical_value(12.0, 0.0, PhysicalUnit::Volts))
                 .to_value();
 
-            // Equality remains type-specific even though compare accepts coercions
+            // Equality remains type-specific even though compare accepts coercions.
             let voltage_str = heap.alloc("12V").to_value();
             assert!(!voltage.equals(voltage_str).unwrap());
 
-            // Test comparison with string representation
             let larger_voltage_str = heap.alloc("15V").to_value();
             assert_eq!(voltage.compare(larger_voltage_str).unwrap(), Ordering::Less);
 
-            // Test equality with existing PhysicalValue
             let same_voltage = heap
                 .alloc(physical_value(12.0, 0.0, PhysicalUnit::Volts))
                 .to_value();
             assert!(voltage.equals(same_voltage).unwrap());
 
-            // Test with different string formats - now NOT equal (different bounds)
             let voltage_with_tolerance = heap.alloc("12V 5%").to_value();
-            assert!(!voltage.equals(voltage_with_tolerance).unwrap()); // Point != toleranced
+            assert!(!voltage.equals(voltage_with_tolerance).unwrap());
 
-            // Test comparison failure with non-convertible values
             let non_physical = heap.alloc("not a physical value").to_value();
             assert!(!voltage.equals(non_physical).unwrap());
             assert!(voltage.compare(non_physical).is_err());
@@ -1107,7 +1073,6 @@ mod tests {
     #[test]
     fn test_comparison_error_cases() {
         Heap::temp(|heap| {
-            // Test unit mismatch in comparison
             let voltage = heap
                 .alloc(physical_value(12.0, 0.0, PhysicalUnit::Volts))
                 .to_value();
@@ -1118,7 +1083,6 @@ mod tests {
             let result = voltage.compare(current);
             assert!(result.is_err());
 
-            // Verify the error contains unit mismatch information
             let error_str = format!("{}", result.unwrap_err());
             assert!(error_str.contains("Unit mismatch"));
             assert!(error_str.contains("Voltage"));
@@ -1129,7 +1093,6 @@ mod tests {
     #[test]
     fn test_dimensionless_comparisons() {
         Heap::temp(|heap| {
-            // Test with dimensionless values
             let dimensionless_5 = heap.alloc(PhysicalValue::dimensionless(5)).to_value();
             let dimensionless_10 = heap.alloc(PhysicalValue::dimensionless(10)).to_value();
             let voltage_5 = heap
@@ -1139,7 +1102,6 @@ mod tests {
                 .alloc(physical_value(5.0, 0.0, PhysicalUnit::Ohms))
                 .to_value();
 
-            // Dimensionless to dimensionless comparisons
             assert_eq!(
                 dimensionless_5.compare(dimensionless_10).unwrap(),
                 Ordering::Less
@@ -1153,7 +1115,6 @@ mod tests {
                 Ordering::Equal
             );
 
-            // Dimensionless to physical unit comparisons (should work)
             assert_eq!(dimensionless_5.compare(voltage_5).unwrap(), Ordering::Equal);
             assert_eq!(voltage_5.compare(dimensionless_5).unwrap(), Ordering::Equal);
             assert_eq!(
@@ -1162,7 +1123,6 @@ mod tests {
             );
             assert_eq!(voltage_5.compare(dimensionless_10).unwrap(), Ordering::Less);
 
-            // Different units with dimensionless should work
             assert_eq!(
                 dimensionless_5.compare(resistance_5).unwrap(),
                 Ordering::Equal
@@ -1181,30 +1141,26 @@ mod tests {
                 .alloc(physical_value(2023.0, 0.0, PhysicalUnit::Ohms))
                 .to_value();
 
-            // Test comparison with numeric string (should be treated as dimensionless)
             let numeric_str = heap.alloc("2000").to_value();
             assert_eq!(voltage.compare(numeric_str).unwrap(), Ordering::Greater);
-            assert!(!voltage.equals(numeric_str).unwrap()); // Different values
+            assert!(!voltage.equals(numeric_str).unwrap());
 
             let same_numeric_str = heap.alloc("2023").to_value();
             assert_eq!(voltage.compare(same_numeric_str).unwrap(), Ordering::Equal);
-            assert!(!voltage.equals(same_numeric_str).unwrap()); // Different types
+            assert!(!voltage.equals(same_numeric_str).unwrap());
         });
     }
 
     #[test]
     fn test_within_same_nominal_different_tolerance() {
         Heap::temp(|heap| {
-            // 3.3V ±5% fits within 3.3V ±10%
             let tight = heap
                 .alloc(physical_value(3.3, 0.05, PhysicalUnit::Volts))
-                .to_value(); // 3.135V - 3.465V
+                .to_value();
             let loose = heap
                 .alloc(physical_value(3.3, 0.10, PhysicalUnit::Volts))
-                .to_value(); // 2.97V - 3.63V
+                .to_value();
             assert!(loose.is_in(tight).unwrap());
-
-            // 3.3V ±10% does NOT fit within 3.3V ±5%
             assert!(!tight.is_in(loose).unwrap());
         });
     }
@@ -1212,31 +1168,26 @@ mod tests {
     #[test]
     fn test_within_edge_cases() {
         Heap::temp(|heap| {
-            // Test boundary conditions
-            // Range: 3.3V ±10% = 2.97V - 3.63V
+            // 3.3V ±10% = 2.97V .. 3.63V
             let range = heap
                 .alloc(physical_value(3.3, 0.10, PhysicalUnit::Volts))
                 .to_value();
 
-            // Value exactly at lower bound should be within
             let at_min = heap
                 .alloc(physical_value(2.97, 0.0, PhysicalUnit::Volts))
                 .to_value();
             assert!(range.is_in(at_min).unwrap());
 
-            // Value exactly at upper bound should be within
             let at_max = heap
                 .alloc(physical_value(3.63, 0.0, PhysicalUnit::Volts))
                 .to_value();
             assert!(range.is_in(at_max).unwrap());
 
-            // Value just outside lower bound should not be within
             let below_min = heap
                 .alloc(physical_value(2.96, 0.0, PhysicalUnit::Volts))
                 .to_value();
             assert!(!range.is_in(below_min).unwrap());
 
-            // Value just outside upper bound should not be within
             let above_max = heap
                 .alloc(physical_value(3.64, 0.0, PhysicalUnit::Volts))
                 .to_value();
@@ -1247,9 +1198,7 @@ mod tests {
     #[test]
     fn test_within_overlapping_but_not_contained() {
         Heap::temp(|heap| {
-            // Ranges that overlap but one doesn't contain the other
-            // Range 1: 3.3V ±10% = 2.97V - 3.63V
-            // Range 2: 3.5V ±5% = 3.325V - 3.675V
+            // [2.97V, 3.63V] and [3.325V, 3.675V] overlap without containment.
             let range1 = heap
                 .alloc(physical_value(3.3, 0.10, PhysicalUnit::Volts))
                 .to_value();
@@ -1257,7 +1206,6 @@ mod tests {
                 .alloc(physical_value(3.5, 0.05, PhysicalUnit::Volts))
                 .to_value();
 
-            // They overlap but neither contains the other
             assert!(!range2.is_in(range1).unwrap());
             assert!(!range1.is_in(range2).unwrap());
         });
@@ -1266,13 +1214,12 @@ mod tests {
     #[test]
     fn test_within_negative_values() {
         Heap::temp(|heap| {
-            // Test with negative values
             let v1 = heap
                 .alloc(physical_value(-3.3, 0.05, PhysicalUnit::Volts))
-                .to_value(); // -3.3V ±5%
+                .to_value();
             let v2 = heap
                 .alloc(physical_value(-3.3, 0.10, PhysicalUnit::Volts))
-                .to_value(); // -3.3V ±10%
+                .to_value();
             assert!(v2.is_in(v1).unwrap());
             assert!(!v1.is_in(v2).unwrap());
         });
@@ -1285,12 +1232,11 @@ mod tests {
                 .alloc(physical_value(3.3, 0.05, PhysicalUnit::Volts))
                 .to_value();
 
-            // Test unary minus
             let neg = v.minus(heap).unwrap();
             let neg_val = neg.downcast_ref::<PhysicalValue>().unwrap();
 
             assert_eq!(neg_val.nominal, Decimal::from_f64(-3.3).unwrap());
-            assert_eq!(neg_val.tolerance(), Decimal::from_f64(0.05).unwrap()); // Tolerance preserved
+            assert_eq!(neg_val.tolerance(), Decimal::from_f64(0.05).unwrap());
             assert_eq!(neg_val.unit, PhysicalUnit::Volts.into());
         });
     }
@@ -1302,7 +1248,6 @@ mod tests {
                 .alloc(physical_value_bounds(1.0, 3.0, PhysicalUnit::Volts))
                 .to_value();
 
-            // Test unary minus (should flip and negate)
             let neg = range.minus(heap).unwrap();
             let neg_range = neg.downcast_ref::<PhysicalValue>().unwrap();
 
@@ -1321,11 +1266,8 @@ mod tests {
             let value = heap
                 .alloc(physical_value(3.3, 0.0, PhysicalUnit::Volts))
                 .to_value();
-
-            // Value should be in range
             assert!(range.is_in(value).unwrap());
 
-            // Value outside range
             let value_out = heap
                 .alloc(physical_value(5.0, 0.0, PhysicalUnit::Volts))
                 .to_value();
@@ -1341,15 +1283,12 @@ mod tests {
                 .to_value();
             let value = heap
                 .alloc(physical_value(3.3, 0.05, PhysicalUnit::Volts))
-                .to_value(); // 3.135-3.465V
-
-            // Value with tolerance fits in range
+                .to_value();
             assert!(range.is_in(value).unwrap());
 
-            // Value with tolerance that exceeds range
             let value_big = heap
                 .alloc(physical_value(3.3, 0.15, PhysicalUnit::Volts))
-                .to_value(); // 2.805-3.795V
+                .to_value();
             assert!(!range.is_in(value_big).unwrap());
         });
     }
@@ -1359,15 +1298,12 @@ mod tests {
         Heap::temp(|heap| {
             let value = heap
                 .alloc(physical_value(3.3, 0.10, PhysicalUnit::Volts))
-                .to_value(); // 2.97-3.63V
+                .to_value();
             let range = heap
                 .alloc(physical_value_bounds(3.0, 3.5, PhysicalUnit::Volts))
                 .to_value();
-
-            // Range fits in value's tolerance
             assert!(value.is_in(range).unwrap());
 
-            // Range exceeds value's tolerance
             let range_big = heap
                 .alloc(physical_value_bounds(2.0, 4.0, PhysicalUnit::Volts))
                 .to_value();
@@ -1382,11 +1318,8 @@ mod tests {
                 .alloc(physical_value_bounds(3.0, 3.6, PhysicalUnit::Volts))
                 .to_value();
             let value_str = heap.alloc("3.3V").to_value();
-
-            // String value in range
             assert!(range.is_in(value_str).unwrap());
 
-            // String range in range
             let range_str = heap.alloc("3.0V to 3.3V").to_value();
             assert!(range.is_in(range_str).unwrap());
         });
@@ -1402,7 +1335,6 @@ mod tests {
                 .alloc(physical_value(1.0, 0.0, PhysicalUnit::Amperes))
                 .to_value();
 
-            // Unit mismatch should error
             assert!(volts.is_in(amps).is_err());
         });
     }
@@ -1457,26 +1389,25 @@ mod tests {
             let heap = module.heap();
             let mut eval = Evaluator::new(&module);
 
-            // Test case from the regression: 4.7uF ±10% should fit within a 4.7uF requirement.
+            // 4.7uF ±10% does not fit within an exact (0% tolerance) 4.7uF requirement.
             let candidate = heap
                 .alloc(physical_value(4.7e-6, 0.1, PhysicalUnit::Farads))
                 .to_value();
-            let requirement = heap.alloc("4.7uF").to_value(); // 4.7uF (no tolerance = 0%)
+            let requirement = heap.alloc("4.7uF").to_value();
 
-            // within() should check if the candidate fits within the requirement.
             let result = eval.eval_function(
                 candidate.get_attr("within", heap).unwrap().unwrap(),
                 &[requirement],
                 &[],
             );
             assert!(result.is_ok());
-            assert_eq!(result.unwrap().unpack_bool(), Some(false)); // 10% tolerance doesn't fit in 0% tolerance
+            assert_eq!(result.unwrap().unpack_bool(), Some(false));
 
-            // Test case: tight tolerance fits within loose tolerance
+            // [5.445V, 5.555V] fits within [5.4V, 6.6V]
             let tight = heap
                 .alloc(physical_value(5.5, 0.01, PhysicalUnit::Volts))
-                .to_value(); // 5.5V ±1%
-            let loose = heap.alloc("6V 10%").to_value(); // 6V ±10% = [5.4V, 6.6V]
+                .to_value();
+            let loose = heap.alloc("6V 10%").to_value();
 
             let result = eval.eval_function(
                 tight.get_attr("within", heap).unwrap().unwrap(),
@@ -1484,13 +1415,12 @@ mod tests {
                 &[],
             );
             assert!(result.is_ok());
-            assert_eq!(result.unwrap().unpack_bool(), Some(true)); // [5.445, 5.555] fits in [5.4, 6.6]
+            assert_eq!(result.unwrap().unpack_bool(), Some(true));
 
-            // Test case: loose tolerance doesn't fit within tight tolerance
             let loose_val = heap
                 .alloc(physical_value(6.0, 0.1, PhysicalUnit::Volts))
-                .to_value(); // 6V ±10%
-            let tight_val = heap.alloc("5.5V 1%").to_value(); // 5.5V ±1%
+                .to_value();
+            let tight_val = heap.alloc("5.5V 1%").to_value();
 
             let result = eval.eval_function(
                 loose_val.get_attr("within", heap).unwrap().unwrap(),
@@ -1498,7 +1428,7 @@ mod tests {
                 &[],
             );
             assert!(result.is_ok());
-            assert_eq!(result.unwrap().unpack_bool(), Some(false)); // [5.4, 6.6] doesn't fit in [5.445, 5.555]
+            assert_eq!(result.unwrap().unpack_bool(), Some(false));
         });
     }
 
@@ -1511,7 +1441,6 @@ mod tests {
             let heap = module.heap();
             let mut eval = Evaluator::new(&module);
 
-            // Create values: tight = 5.5V ±1%, loose = 6V ±10%
             let tight = heap
                 .alloc(physical_value(5.5, 0.01, PhysicalUnit::Volts))
                 .to_value();
@@ -1519,7 +1448,6 @@ mod tests {
                 .alloc(physical_value(6.0, 0.1, PhysicalUnit::Volts))
                 .to_value();
 
-            // tight.within(loose) should be true (tight fits in loose)
             let within_result = eval
                 .eval_function(
                     tight.get_attr("within", heap).unwrap().unwrap(),
@@ -1529,13 +1457,11 @@ mod tests {
                 .unwrap();
             assert_eq!(within_result.unpack_bool(), Some(true));
 
-            // "tight in loose" (Starlark syntax) should also be true
-            // This calls loose.is_in(tight), checking if tight is in loose
+            // Starlark's `tight in loose` calls `loose.is_in(tight)`.
             let is_in_result = loose.is_in(tight);
             assert!(is_in_result.is_ok());
             assert!(is_in_result.unwrap());
 
-            // loose.within(tight) should be false (loose doesn't fit in tight)
             let within_result2 = eval
                 .eval_function(
                     loose.get_attr("within", heap).unwrap().unwrap(),
@@ -1545,7 +1471,6 @@ mod tests {
                 .unwrap();
             assert_eq!(within_result2.unpack_bool(), Some(false));
 
-            // tight.is_in(loose) checks if loose is in tight, should be false
             let is_in_result2 = tight.is_in(loose);
             assert!(is_in_result2.is_ok());
             assert!(!is_in_result2.unwrap());
@@ -1557,18 +1482,16 @@ mod tests {
         use starlark::values::Value;
 
         Heap::temp(|heap| {
-            // range1 = 1V to 2V, range2 = 3V to 4V (disjoint, range1 < range2)
             let range1: PhysicalValue = "1V to 2V".parse().unwrap();
             let range2: PhysicalValue = "3V to 4V".parse().unwrap();
 
             let v1: Value = heap.alloc(range1).to_value();
             let v2: Value = heap.alloc(range2).to_value();
 
-            // Conservative semantics: range1 < range2 because range1.max < range2.min
+            // compare() orders by nominal value (1.5V < 3.5V).
             let cmp = v1.compare(v2).unwrap();
             assert_eq!(cmp, std::cmp::Ordering::Less);
 
-            // And the reverse
             let cmp_rev = v2.compare(v1).unwrap();
             assert_eq!(cmp_rev, std::cmp::Ordering::Greater);
         });
@@ -1591,13 +1514,9 @@ mod tests {
             let v4: Value = heap.alloc(range4).to_value();
             let v5: Value = heap.alloc(range5).to_value();
 
-            // Same range
             assert!(v1.equals(v2).unwrap());
-            // Different max
             assert!(!v1.equals(v3).unwrap());
-            // Same min/max with same nominal (1.5V is midpoint)
             assert!(v1.equals(v4).unwrap());
-            // Same min/max but different nominal
             assert!(!v1.equals(v5).unwrap());
         });
     }
@@ -1605,54 +1524,47 @@ mod tests {
     #[test]
     fn test_physical_value_bounds_add_value_with_nominal() {
         Heap::temp(|heap| {
-            // range = 1V to 3V (2V nom.), offset = 5V
             let range: PhysicalValue = "1V to 3V (2V nom.)".parse().unwrap();
             let offset = physical_value(5.0, 0.0, PhysicalUnit::Volts);
 
             let v_range = heap.alloc(range).to_value();
             let v_offset = heap.alloc(offset).to_value();
 
-            // 2V (nominal) + 5V = 7V (point value - bounds dropped)
+            // Arithmetic drops bounds and produces a point value from the nominal.
             let result = v_range.add(v_offset, heap).unwrap();
             let result_val = result.downcast_ref::<PhysicalValue>().unwrap();
 
-            // Add returns point value based on nominal
             assert_eq!(result_val.nominal, Decimal::from(7));
-            assert!(result_val.is_point()); // Bounds are dropped
+            assert!(result_val.is_point());
         });
     }
 
     #[test]
     fn test_physical_value_bounds_sub_value() {
         Heap::temp(|heap| {
-            // range = 5V to 10V (7.5V nominal), offset = 2V
             let range: PhysicalValue = "5V to 10V".parse().unwrap();
             let offset = physical_value(2.0, 0.0, PhysicalUnit::Volts);
 
             let v_range = heap.alloc(range).to_value();
             let v_offset = heap.alloc(offset).to_value();
 
-            // 7.5V (nominal) - 2V = 5.5V (point value - bounds dropped)
             let result = v_range.sub(v_offset, heap).unwrap();
             let result_val = result.downcast_ref::<PhysicalValue>().unwrap();
 
-            // Sub returns point value based on nominal
             assert_eq!(result_val.nominal, Decimal::from_str("5.5").unwrap());
-            assert!(result_val.is_point()); // Bounds are dropped
+            assert!(result_val.is_point());
         });
     }
 
     #[test]
     fn test_physical_value_bounds_add_dimensionless() {
         Heap::temp(|heap| {
-            // range = 1V to 2V, offset = 3 (dimensionless)
             let range: PhysicalValue = "1V to 2V".parse().unwrap();
             let offset = PhysicalValue::dimensionless(3);
 
             let v_range = heap.alloc(range).to_value();
             let v_offset = heap.alloc(offset).to_value();
 
-            // Adding dimensionless to voltage should fail (unit mismatch)
             let result = v_range.add(v_offset, heap);
             assert!(result.is_err());
         });

@@ -17,16 +17,14 @@ pcb-version = "0.4"
 /// use insta::assert_snapshot;
 ///
 /// let env = TestProject::new();
-/// // Write a sub-module.
 /// env.add_file(
 ///     "sub.zen",
-///     r#"Component(footprint = File("@kicad-footprints/Resistor_SMD.pretty/R_0402_1005Metric.kicad_mod"), pins = {"1": PinSpec("p", "1")})"#,
+///     r#"Component(name = "R1", footprint = File("@kicad-footprints/Resistor_SMD.pretty/R_0402_1005Metric.kicad_mod"), pin_defs = {"p": "1"}, pins = {"p": Net("P1")})"#,
 /// );
-/// // Write a top-level module that loads the sub-module.
 /// env.add_file(
 ///     "top.zen",
 ///     r#"Sub = Module("sub.zen")
-/// Sub()"#,
+/// Sub(name = "sub")"#,
 /// );
 ///
 /// let netlist = env.eval_netlist("top.zen");
@@ -141,14 +139,13 @@ impl TestProject {
     /// trailing whitespace within each file is preserved so the helper works for
     /// arbitrary text such as KiCad symbol libraries.
     ///
-    /// Example
-    /// -------
+    /// # Example
     /// ```text
     /// # --- sub.zen
-    /// Component(symbol = Symbol(library="C146731.kicad_sym", name="C146731"), footprint = File("@kicad-footprints/Capacitor_SMD.pretty/C_0805_2012Metric.kicad_mod"))
+    /// Component(name = "C1", symbol = Symbol(library="C146731.kicad_sym", name="C146731"), footprint = File("@kicad-footprints/Capacitor_SMD.pretty/C_0805_2012Metric.kicad_mod"), pins = {"1": Net("A"), "2": Net("B")})
     /// # --- top.zen
     /// Sub = Module("sub.zen")
-    /// Sub()
+    /// Sub(name = "sub")
     /// ```
     #[allow(dead_code)]
     pub fn add_files_from_blob(&self, blob: &str) {
@@ -180,17 +177,16 @@ impl TestProject {
 /// [`add_files_from_blob`], evaluate the given *entry* file and snapshot the
 /// resulting KiCad netlist with `insta`.
 ///
-/// Usage
-/// -----
+/// # Usage
 /// ```ignore
 /// use common::star_snapshot;
 /// let env = TestProject::new();
 /// env.add_files_from_blob(r"""
 /// # --- sub.zen
-/// Component(footprint = File("@kicad-footprints/Resistor_SMD.pretty/R_0402_1005Metric.kicad_mod"), pins = {"1": PinSpec("p", "1")})
+/// Component(name = "R1", footprint = File("@kicad-footprints/Resistor_SMD.pretty/R_0402_1005Metric.kicad_mod"), pin_defs = {"p": "1"}, pins = {"p": Net("P1")})
 /// # --- top.zen
 /// Sub = Module("sub.zen")
-/// Sub()
+/// Sub(name = "sub")
 /// """);
 /// star_snapshot!(env, "top.zen");
 /// ```
@@ -201,11 +197,7 @@ macro_rules! star_snapshot {
         let mut snapshot_output = result.output.as_ref().map(|v| v.to_string()).unwrap_or_default();
         snapshot_output.push_str(&pcb_zen::diagnostics::render_diagnostics_to_string(&result.diagnostics));
         let root_path = $env.root().to_string_lossy();
-
-        // Get the cache directory path for filtering
         let cache_dir_path = pcb_zen::cache_index::cache_base().to_string_lossy().into_owned();
-
-        // Create regex patterns as owned values
         let temp_dir_pattern = ::regex::escape(&format!("{}{}", root_path, std::path::MAIN_SEPARATOR));
         let cache_dir_pattern = if !cache_dir_path.is_empty() {
             Some(::regex::escape(&format!("{}{}", cache_dir_path, std::path::MAIN_SEPARATOR)))
@@ -219,7 +211,6 @@ macro_rules! star_snapshot {
             (r#"id: \d+"#, "id: <ID>"),
         ];
 
-        // Add cache directory filter if it exists
         if let Some(cache_pattern) = cache_dir_pattern.as_ref() {
             filters.push((cache_pattern.as_ref(), "[CACHE_DIR]"));
         }
