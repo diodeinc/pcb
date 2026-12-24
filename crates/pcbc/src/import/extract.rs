@@ -739,13 +739,15 @@ fn resolve_standalone_footprints(
                     .with_context(|| format!("Failed to read footprint {}", path.display()))?;
                 let pads = parse_standalone_footprint_pads(&footprint_text)
                     .with_context(|| format!("Failed to parse footprint {fpid}"))?;
-                let attrs = if pcb_sexpr::kicad::footprint::summarize(&footprint_text)
-                    .excluded_from_pos_files
-                {
-                    vec!["exclude_from_pos_files".to_string()]
-                } else {
-                    Vec::new()
-                };
+                let summary = pcb_sexpr::kicad::footprint::summarize(&footprint_text);
+                let attrs: Vec<String> = [
+                    (summary.excluded_from_bom, "exclude_from_bom"),
+                    (summary.excluded_from_pos_files, "exclude_from_pos_files"),
+                ]
+                .into_iter()
+                .filter(|(set, _)| *set)
+                .map(|(_, name)| name.to_string())
+                .collect();
                 let geometry = if copy_to_component {
                     ImportFootprintGeometry::LibraryFile(footprint_text)
                 } else {

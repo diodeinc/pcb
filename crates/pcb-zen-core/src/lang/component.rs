@@ -3,6 +3,7 @@
 use allocative::Allocative;
 use anyhow::anyhow;
 use pcb_sch::physical::PhysicalValue;
+use pcb_sexpr::kicad::footprint::FootprintSummary;
 use starlark::{
     any::ProvidesStaticType,
     codemap::ResolvedSpan,
@@ -842,15 +843,19 @@ fn resolve_component_footprint(
     )))
 }
 
-/// Whether the component's footprint file keeps it out of the pick-and-place
-/// file. One that cannot be read does not; footprint validation reports it.
-fn footprint_excluded_from_pos_files(footprint: &str, ctx: &crate::EvalContext) -> bool {
+/// Whether `flag` is set in the component's footprint file. It is not in one
+/// that cannot be read; footprint validation reports that.
+fn footprint_flag(
+    footprint: &str,
+    ctx: &crate::EvalContext,
+    flag: fn(&FootprintSummary) -> bool,
+) -> bool {
     ctx.get_source_path()
         .and_then(|source_path| {
             resolve_file_backed_footprint(footprint, source_path, ctx.resolution())
         })
         .and_then(|path| footprint_summary(&path, ctx.file_provider(), Some(ctx.caches())))
-        .is_some_and(|summary| summary.excluded_from_pos_files)
+        .is_some_and(|summary| flag(&summary))
 }
 
 fn validate_spice_model_value<'v>(value: Value<'v>) -> starlark::Result<()> {
@@ -1165,14 +1170,17 @@ impl<'v> StarlarkType<'v> for ComponentView<'v> {
             &properties_map,
             &["Exclude_from_bom", "exclude_from_bom"],
         )
-        .unwrap_or(!final_symbol.in_bom());
+        .unwrap_or_else(|| {
+            !final_symbol.in_bom() || footprint_flag(&footprint, ctx, |f| f.excluded_from_bom)
+        });
         let final_skip_pos = consolidate_bool_property(
             skip_pos,
             &properties_map,
             &["Exclude_from_pos_files", "exclude_from_pos_files"],
         )
         .unwrap_or_else(|| {
-            !final_symbol.in_pos_files() || footprint_excluded_from_pos_files(&footprint, ctx)
+            !final_symbol.in_pos_files()
+                || footprint_flag(&footprint, ctx, |f| f.excluded_from_pos_files)
         });
         let final_prefix = prefix
             .or_else(|| final_symbol.properties().get("Reference").cloned())

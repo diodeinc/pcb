@@ -158,8 +158,7 @@ fn component_inherits_output_exclusions() {
         ("(in_pos_files no)", "smd", "", pos),
         // The symbol's `yes` is KiCad's default, not a claim against the footprint.
         ("(in_pos_files yes)", "smd exclude_from_pos_files", "", pos),
-        // The BOM follows only the symbol.
-        ("(in_bom yes)", "smd exclude_from_bom", "", none),
+        ("(in_bom yes)", "smd exclude_from_bom", "", bom),
         // Each argument decides only its own flag.
         (
             "(in_bom no) (in_pos_files no)",

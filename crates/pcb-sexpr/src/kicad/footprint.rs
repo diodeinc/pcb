@@ -93,6 +93,8 @@ pub struct FootprintSummary {
     /// Numbers of the pads, empty for a pad without one. A non-plated hole has
     /// no copper whatever its number.
     pub pad_numbers: BTreeSet<String>,
+    /// Whether `(attr ...)` keeps the footprint out of the BOM.
+    pub excluded_from_bom: bool,
     /// Whether `(attr ...)` keeps the footprint out of the pick-and-place file.
     pub excluded_from_pos_files: bool,
 }
@@ -112,10 +114,12 @@ pub fn summarize(source: &str) -> FootprintSummary {
             .strip_prefix("attr")
             .filter(|rest| rest.starts_with(|c: char| c.is_ascii_whitespace()))
         {
-            let mut tokens = attr.split(')').next().unwrap_or(attr).split_whitespace();
-            // KiCad 5 wrote `virtual` for parts in neither the BOM nor this file.
-            out.excluded_from_pos_files |=
-                tokens.any(|token| matches!(token, "exclude_from_pos_files" | "virtual"));
+            for token in attr.split(')').next().unwrap_or(attr).split_whitespace() {
+                // KiCad 5 wrote `virtual` for both.
+                out.excluded_from_bom |= matches!(token, "exclude_from_bom" | "virtual");
+                out.excluded_from_pos_files |=
+                    matches!(token, "exclude_from_pos_files" | "virtual");
+            }
         }
     });
     out
@@ -585,25 +589,35 @@ mod tests {
     }
 
     #[test]
-    fn excluded_from_pos_files_reads_only_the_footprint_attr() {
-        for (body, expected) in [
-            ("(attr smd\n\texclude_from_pos_files\n)", true),
-            ("(attr virtual)", true),
+    fn exclusions_read_only_the_footprint_attr() {
+        for (body, bom, pos) in [
+            ("(attr smd\n\texclude_from_pos_files\n)", false, true),
+            ("(attr virtual)", true, true),
             // The layout reader accepts these too.
-            ("( attr exclude_from_pos_files)", true),
-            ("(attr smd) (attr exclude_from_pos_files)", true),
-            ("(attr smd exclude_from_bom)", false),
-            ("(attr smd) (descr exclude_from_pos_files)", false),
+            ("( attr exclude_from_pos_files)", false, true),
+            (
+                "(attr exclude_from_bom) (attr exclude_from_pos_files)",
+                true,
+                true,
+            ),
+            ("(attr smd exclude_from_bom)", true, false),
+            (
+                "(attr smd) (descr exclude_from_bom exclude_from_pos_files)",
+                false,
+                false,
+            ),
             (
                 r#"(descr "\"(attr virtual)") (model "m" (attr virtual)) (attr smd)"#,
                 false,
+                false,
             ),
-            ("", false),
+            ("", false, false),
         ] {
             let source = format!("(footprint \"Test\" {body})");
+            let found = summarize(&source);
             assert_eq!(
-                summarize(&source).excluded_from_pos_files,
-                expected,
+                (found.excluded_from_bom, found.excluded_from_pos_files),
+                (bom, pos),
                 "{body}"
             );
         }
