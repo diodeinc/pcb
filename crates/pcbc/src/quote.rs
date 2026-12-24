@@ -100,7 +100,9 @@ pub fn execute(args: QuoteArgs) -> Result<()> {
 
     let spinner = Spinner::builder(format!("{}: Exporting IPC-2581", design.file_name)).start();
     let (_temporary_dir, ipc_path) = crate::dfm::export_ipc(&pcb_file, !args.no_models)?;
-    let ipc_xml = std::fs::read_to_string(&ipc_path).context("Failed to read IPC-2581 export")?;
+    let ipc = std::fs::File::open(&ipc_path)
+        .and_then(|file| zstd::encode_all(file, 3))
+        .context("Failed to compress IPC-2581 export")?;
     spinner.set_message(format!("{}: Quoting", design.file_name));
     let response = pcb_diode_api::quote(
         &pcb_diode_api::WorkspaceContext::from_path(&args.file),
@@ -108,9 +110,9 @@ pub fn execute(args: QuoteArgs) -> Result<()> {
             route: args.route.as_str(),
             quantities: &args.quantities,
             bare_board_quantity: args.bare_boards,
-            ipc_xml: &ipc_xml,
             design_bom,
         },
+        ipc,
     )?;
     spinner.finish();
 
