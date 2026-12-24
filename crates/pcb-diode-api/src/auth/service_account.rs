@@ -1,5 +1,5 @@
 use super::{
-    StoredAuth, load_auth, lock_auth, oauth_client, save_auth, time_until_expiry, unix_now,
+    StoredAuth, load_auth_unlocked, lock_auth, oauth_client, save_auth, time_until_expiry, unix_now,
 };
 use crate::WorkspaceContext;
 use anyhow::{Context, Result, bail};
@@ -191,7 +191,7 @@ pub(super) fn saved_token(
     }
     let _lock = lock_auth(ctx)?;
     // Re-read after locking: another process may have renewed or replaced it.
-    let Some(StoredAuth::ServiceAccount(mut account)) = load_auth(ctx)? else {
+    let Some(StoredAuth::ServiceAccount(mut account)) = load_auth_unlocked(ctx)? else {
         bail!("Authentication changed while renewing the token; retry the command");
     };
     account.validate(ctx)?;
