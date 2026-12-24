@@ -8,6 +8,8 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+## [0.4.120] - 2026-12-24
+
 ### Added
 
 - `pcb ipc interposer --bed switchyard-rev1` targets the Switchyard rev-1 bench, including panels larger than its A7 zone. `--interposer-id` or `--order` sets the ID straps, `--primary-cell` keeps a board's supplies and SWD on one cell, and `--front-strip` adds board in front for hand-added parts.
@@ -2883,7 +2885,8 @@ Tvs(package="DO-214AA", direction="Unidirectional", reverse_standoff_voltage="24
 - Error on invalid type passed to `io()`
 - Format the auto-generated component .zen files
 
-[Unreleased]: https://github.com/diodeinc/pcb/compare/v0.4.119...HEAD
+[Unreleased]: https://github.com/diodeinc/pcb/compare/v0.4.120...HEAD
+[0.4.120]: https://github.com/diodeinc/pcb/compare/v0.4.119...v0.4.120
 [0.4.119]: https://github.com/diodeinc/pcb/compare/v0.4.118...v0.4.119
 [0.4.118]: https://github.com/diodeinc/pcb/compare/v0.4.117...v0.4.118
 [0.4.117]: https://github.com/diodeinc/pcb/compare/v0.4.116...v0.4.117
