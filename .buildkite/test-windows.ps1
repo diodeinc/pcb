@@ -13,7 +13,8 @@ rustup set profile minimal
 rustc --version --verbose
 
 $nextestVersion = '0.9.151'
-$cargoBin = Join-Path (if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }) 'bin'
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+$cargoBin = Join-Path $cargoHome 'bin'
 $nextestExe = Join-Path $cargoBin 'cargo-nextest.exe'
 $installed = if (Test-Path $nextestExe) { try { & $nextestExe nextest --version | Select-Object -First 1 } catch { '' } } else { '' }
 if ($installed -notlike "cargo-nextest $nextestVersion*") {
