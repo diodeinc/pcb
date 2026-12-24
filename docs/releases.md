@@ -45,12 +45,6 @@ the same version. Publish resumes matching S3 objects and GitHub draft assets.
 There are no automatic retries. Main may advance while builds run; the release
 commit must remain its ancestor.
 
-## Activation
-
-The pipeline stays archived until the companion Diode infrastructure is ready.
-Follow `infrastructure/terraform/environments/buildkite/pcb-release.md` for
-shared CI/deploy workers, AWS roles and GitHub App setup. Run the full
-six-target dry run and writer-access checks before enabling publication.
-The nightly schedule starts **disabled**. Apply its S3 permissions and worker
-hook, then run a six-target nightly dry run before coordinating schedule
-enablement with the Actions removal. Retire the old GitHub AWS role afterward.
+For shared CI/deploy workers, AWS roles, and GitHub App setup, see
+`infrastructure/terraform/environments/buildkite/pcb-release.md` in
+`diodeinc/diode`.

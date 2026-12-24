@@ -1,4 +1,4 @@
-// Module implementing KiCad net-list export functionality for `pcb_sch::Schematic`.
+//! KiCad netlist (S-expression) export for [`pcb_sch::Schematic`](crate::Schematic).
 
 use anyhow::Context;
 use pathdiff::diff_paths;
@@ -29,8 +29,7 @@ struct NetInfo {
     nodes: Vec<Node>,
 }
 
-/// Escape quotes in a string for KiCad S-expression format.
-/// In S-expressions, quotes within strings are escaped with a backslash.
+/// Escape backslashes and double quotes for KiCad S-expression strings.
 fn escape_kicad_string(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
@@ -71,13 +70,8 @@ pub fn to_kicad_netlist(sch: &Schematic) -> anyhow::Result<String> {
             });
         }
     }
-    // Ensure deterministic output ordering.
-    // Use natural ordering so `R2` sorts before `R10`.
+    // Natural ordering so `R2` sorts before `R10`.
     components.sort_by(|a, b| natord::compare(&a.hier_name, &b.hier_name));
-
-    //---------------------------------------------------------------------
-    // 2. Collect nets.
-    //---------------------------------------------------------------------
 
     let mut nets: HashMap<String, NetInfo> = HashMap::new();
 
@@ -134,9 +128,6 @@ pub fn to_kicad_netlist(sch: &Schematic) -> anyhow::Result<String> {
         nets.insert(info.name.clone(), info);
     }
 
-    //---------------------------------------------------------------------
-    // 3. Emit S-expression.
-    //---------------------------------------------------------------------
     let mut out = String::new();
 
     writeln!(out, "(export (version \"E\")").unwrap();
@@ -145,7 +136,6 @@ pub fn to_kicad_netlist(sch: &Schematic) -> anyhow::Result<String> {
     writeln!(out, "    (date \"\")").unwrap();
     writeln!(out, "    (tool \"pcb\"))").unwrap();
 
-    //---------------- components ----------------
     writeln!(out, "  (components").unwrap();
     for comp in &components {
         let refdes = comp.instance.reference_designator.as_deref().unwrap_or_else(|| {
@@ -254,9 +244,6 @@ pub fn to_kicad_netlist(sch: &Schematic) -> anyhow::Result<String> {
     }
     writeln!(out, "  )").unwrap();
 
-    //---------------------------------------------------------------------
-    // 4. Libparts (unique component type definitions) – simplified version.
-    //---------------------------------------------------------------------
     // Keyed by the same value as each component's `libsource (part …)`.
     let mut libparts: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
     for comp in &components {
@@ -294,9 +281,6 @@ pub fn to_kicad_netlist(sch: &Schematic) -> anyhow::Result<String> {
     }
     writeln!(out, "  )").unwrap();
 
-    //---------------------------------------------------------------------
-    // 5. Nets section.
-    //---------------------------------------------------------------------
     writeln!(out, "  (nets").unwrap();
     let mut net_vec: Vec<_> = nets.into_iter().collect();
     net_vec.sort_by(|a, b| a.0.cmp(&b.0));
@@ -341,7 +325,6 @@ pub fn to_kicad_netlist(sch: &Schematic) -> anyhow::Result<String> {
     Ok(out)
 }
 
-// Helper returning all pins (pad, name) for a given component reference.
 /// A component's `(pad number, pin name)` pairs.
 fn collect_pins_for_component(
     sch: &Schematic,
@@ -369,10 +352,6 @@ fn collect_pins_for_component(
     }
     Some(pins)
 }
-
-// -------------------------------------------------------------------------------------------------
-// Footprint conversion helper
-// -------------------------------------------------------------------------------------------------
 
 /// Convert a footprint file path or `package://` URI into a KiCad `lib:fp`
 /// identifier plus the `(lib_name, dir)` entry for the fp-lib-table.
@@ -588,10 +567,6 @@ fn looks_like_raw_footprint_library_ref(s: &str) -> bool {
         false
     }
 }
-
-// -------------------------------------------------------------------------------------------------
-// Footprint library table (fp-lib-table) serialization helper
-// -------------------------------------------------------------------------------------------------
 
 /// Serialise the provided footprint library map into the KiCad `(fp_lib_table ...)` format.
 ///

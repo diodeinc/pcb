@@ -67,8 +67,8 @@ See [Packages](/pages/packages) for version resolution and `pcb sync`.
 These stdlib symbols are available in every user `.zen` file without `load()`:
 
 - `io`, `input`, `output` — from `@stdlib/io.zen`
-- `Net`, `Power`, `Ground`, and the `NotConnected()` open-net constructor — from `@stdlib/interfaces.zen`
-- `Board` — from `@stdlib/board_config.zen`
+- `Net`, `Power`, `Ground`, and the `NotConnected()` open-net constructor — from `@stdlib/nets.zen`
+- `Board` — from `@stdlib/board.zen`
 - `Project`, `Layout`, `Part` — from `@stdlib/properties.zen`
 
 Local definitions shadow prelude symbols. The prelude does not apply to stdlib modules themselves.
@@ -501,7 +501,7 @@ Board(name="my_board", layers=4, path="layout/my_board", schematic=True)
 
 Key parameters: `name`, `path`, `schematic` (default `False`), `layers` (2/4/6/8/10), `config` (explicit `BoardConfig`), `outer_copper_weight` (`"1oz"` or `"2oz"`), `copper_finish` (default `"ENIG"`). A non-empty `path` is required; the old `layout_path` keyword remains an alias, but passing both is an error. Positional calls remain compatible. An explicit stackup must contain an even number of copper layers.
 
-When `layers` is provided, `Board()` selects an appropriate default stackup, netclasses, and design rules. An explicit `config` is merged on top. See `@stdlib/board_config.zen` for `BoardConfig`, `Stackup`, `DesignRules`, `NetClass`, and preset stackups.
+When `layers` is provided, `Board()` selects an appropriate default stackup, netclasses, and design rules. An explicit `config` is merged on top. See `@stdlib/board.zen` for `BoardConfig`, `Stackup`, `DesignRules`, `NetClass`, and default stackups.
 
 For registry modules needing layout or schematics, prefer `Project(name="ModuleName", path="layout")`. It enables both by default; set `layout=False` or `schematic=False` to disable either. `Layout()` is the layout-only shorthand. Paths are relative to the declaring `.zen` file. See `@stdlib/properties.zen`.
 
