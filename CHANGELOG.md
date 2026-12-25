@@ -11,6 +11,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 ### Fixed
 
 - `pcb ipc board-array create --mouse-bite` is several times faster on boards where many tab positions cannot be built.
+- On Windows, `pcb` no longer fails with "access denied" when one process reads the saved login while another renews it.
 
 ## [0.4.120] - 2026-12-24
 
