@@ -8,6 +8,8 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+## [0.4.121] - 2026-12-25
+
 ### Fixed
 
 - `pcb ipc board-array create --mouse-bite` is several times faster on boards where many tab positions cannot be built.
@@ -2890,7 +2892,8 @@ Tvs(package="DO-214AA", direction="Unidirectional", reverse_standoff_voltage="24
 - Error on invalid type passed to `io()`
 - Format the auto-generated component .zen files
 
-[Unreleased]: https://github.com/diodeinc/pcb/compare/v0.4.120...HEAD
+[Unreleased]: https://github.com/diodeinc/pcb/compare/v0.4.121...HEAD
+[0.4.121]: https://github.com/diodeinc/pcb/compare/v0.4.120...v0.4.121
 [0.4.120]: https://github.com/diodeinc/pcb/compare/v0.4.119...v0.4.120
 [0.4.119]: https://github.com/diodeinc/pcb/compare/v0.4.118...v0.4.119
 [0.4.118]: https://github.com/diodeinc/pcb/compare/v0.4.117...v0.4.118
