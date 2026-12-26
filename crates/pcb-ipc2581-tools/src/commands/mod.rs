@@ -5,6 +5,7 @@ pub mod board_array_auto;
 pub mod bom;
 #[cfg(feature = "cli")]
 pub mod bom_edit;
+pub mod check;
 pub mod cpl;
 pub mod dfm;
 #[cfg(feature = "cli")]

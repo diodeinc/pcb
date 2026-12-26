@@ -35,6 +35,23 @@ enum Commands {
     },
     /// Emit the deterministic PCBA assembly report as JSON
     Assembly(AssemblyArgs),
+    /// Check that the file states everything a release's manufacturing IPC-2581 must
+    ///
+    /// A schema-valid file with nets on copper, components with packages and
+    /// pin-linked pads placed where their pads are and a BOM reference that
+    /// states their population, a stackup that states thickness and copper
+    /// weights, plated or non-plated on every hole, and one copper and one
+    /// mask layer per outer side. A value the file does not state fails;
+    /// nothing is assumed. Surface finish, solder mask color, and the Diode
+    /// design BOM are not checked. Exits non-zero when any requirement fails;
+    /// --format json prints each requirement with its problems.
+    Check {
+        /// IPC-2581 XML file to check
+        #[arg(value_hint = clap::ValueHint::FilePath)]
+        file: PathBuf,
+        #[arg(short, long, default_value = "text")]
+        format: OutputFormat,
+    },
     /// Generate Bill of Materials (BOM)
     Bom {
         /// IPC-2581 XML file to inspect
@@ -698,6 +715,13 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
                 stdout.write_all(b"\n")
             })?;
             Ok(())
+        }
+        Commands::Check { file, format } => {
+            if commands::check::execute(&file, format, resolution)? {
+                Ok(())
+            } else {
+                anyhow::bail!("{} is not release-ready", file.display())
+            }
         }
         Commands::Bom {
             file,
