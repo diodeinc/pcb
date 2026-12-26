@@ -107,7 +107,12 @@ fn board_rejects_invalid_paths_and_configs() {
 
 #[test]
 fn board_and_default_board_config_match_across_layers_and_copper_weights() {
-    for (layers, oz, expected_diameter) in [(4, "1oz", 0.45), (4, "2oz", 0.6), (6, "2oz", 0.45)] {
+    for (layers, oz, expected_diameter, expected_outer) in [
+        (4, "1oz", 0.45, 0.035),
+        (4, "2oz", 0.6, 0.07),
+        (6, "2oz", 0.6, 0.07),
+        (8, "2oz", 0.6, 0.07),
+    ] {
         let source = format!(
             r#"
 load("@stdlib/board_config.zen", "Board", "CopperWeight", "DefaultBoardConfig", "ViaDimension")
@@ -130,6 +135,11 @@ Board(name="Explicit", path="b", config=DefaultBoardConfig(layers={layers}, oute
         assert_eq!(direct, explicit, "mismatch for {layers}L {oz}");
         let rules = &direct["design_rules"];
         assert_eq!(rules["netclasses"][0]["via_diameter"], expected_diameter);
+        let stackup = direct["stackup"]["layers"].as_array().unwrap();
+        for copper in [stackup.first().unwrap(), stackup.last().unwrap()] {
+            assert_eq!(copper["thickness"], expected_outer, "{layers}L {oz}");
+        }
+        assert_eq!(stackup[2]["thickness"], 0.0152, "{layers}L {oz}");
         let vias = rules["predefined_sizes"]["via_dimensions"]
             .as_array()
             .unwrap();

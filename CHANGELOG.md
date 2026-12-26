@@ -8,6 +8,10 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+### Fixed
+
+- `Board(layers=..., outer_copper_weight="2oz")` uses 0.07 mm outer copper and the 2oz Default netclass for 2, 6, 8 and 10 layers, not only 4. Like 4-layer 2oz boards, they omit the impedance netclasses, whose widths assume 1oz outer copper.
+
 ## [0.4.121] - 2026-12-25
 
 ### Fixed
