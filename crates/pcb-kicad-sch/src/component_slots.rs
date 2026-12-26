@@ -87,14 +87,14 @@ fn parse_unique_raws<T: Send>(
         });
         items.push((path, idx));
     }
-    let parse = |(path, attributes, raw): (String, &HashMap<_, _>, RawSymbol)| {
+    let parse = |(path, attributes, raw): &(String, &HashMap<_, _>, RawSymbol)| {
         let owner = format!("component '{path}'");
-        convert(parse_definition(&owner, attributes, raw)?)
+        convert(parse_definition(&owner, attributes, *raw)?)
     };
     let parsed: Vec<Result<T>> = if raws.len() > 1 {
-        raws.into_par_iter().map(parse).collect()
+        (&raws).into_par_iter().map(parse).collect()
     } else {
-        raws.into_iter().map(parse).collect()
+        raws.iter().map(parse).collect()
     };
     Ok((items, parsed.into_iter().collect::<Result<_>>()?))
 }
