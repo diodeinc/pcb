@@ -452,8 +452,11 @@ def build(target: str) -> None:
     zig = nix and "linux" in target
     # Zig avoids Nix store interpreters/RPATHs and pins GNU's minimum glibc ABI.
     build_target = target + ".2.28" if zig and target.endswith("linux-gnu") else target
+    # Lists each binary's crates inside it, where SBOM and vulnerability scanners read them.
+    # Linux only: flake.lock pins the tool there, and other builders would have to download it.
     run(
         "cargo",
+        *(["auditable"] if "linux" in target else []),
         "zigbuild" if zig else "build",
         "--locked",
         "--profile",

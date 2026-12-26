@@ -475,6 +475,7 @@ def test_prepare_builds_requested_release_without_tagging(
     exe = ".exe" if "windows" in target else ""
     for name in ["pcb", "pcb-launcher"] if product == "shim" else ["pcbc"]:
         path = release.ASSETS / f"{name}-{target}{exe}"
+        assert (b".dep-v0" in path.read_bytes()) == ("linux" in target)
         assert REAL_RUN(
             [str(target_dir / target / "dist" / (name + exe))],
             check=True,

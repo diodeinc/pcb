@@ -39,6 +39,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 - TestPoint `ict="analog"` marks an analog-only contact.
 - `pcb ipc board-array create --component-relief` routes mouse-bite frames around parts that overhang the board, using their embedded STEP models.
 - `pcb ipc2581 fab-drawing` notes hole and slot sizes that have their own tolerance.
+- Linux release binaries list the crates they were built from, so SBOM and vulnerability scanners can read them.
 
 ### Changed
 
