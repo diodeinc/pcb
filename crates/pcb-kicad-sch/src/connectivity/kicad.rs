@@ -1,5 +1,6 @@
 use crate::collections::{BTreeMap, BTreeSet};
 use std::cmp::Ordering;
+use std::collections::HashSet;
 
 use anyhow::{Context, Result, anyhow, bail};
 use petgraph::unionfind::UnionFind;
@@ -387,7 +388,7 @@ fn collect_page_connectables(
     let page = instance.page;
     let mut components = Vec::new();
     let mut connectables = Vec::new();
-    let mut symbol_ids = BTreeSet::new();
+    let mut symbol_ids = HashSet::new();
     for item in &page.items {
         match item {
             SchItem::Symbol(placed) => {
@@ -1088,31 +1089,30 @@ fn internal_link_keys(
 }
 
 fn union_touching(connectables: &[Connectable], union_find: &mut UnionFind<usize>) {
-    let mut at_point = BTreeMap::<GridPoint, Vec<usize>>::new();
+    let mut at_point = Vec::<(GridPoint, usize)>::new();
     let mut segments = Vec::new();
     for (index, item) in connectables.iter().enumerate() {
         match item.geometry {
             Geometry::Contacts(contacts) => {
-                for at in contacts.into_iter().flatten() {
-                    at_point.entry(at).or_default().push(index);
-                }
+                at_point.extend(contacts.into_iter().flatten().map(|at| (at, index)));
             }
-            Geometry::Point { at, .. } => at_point.entry(at).or_default().push(index),
+            Geometry::Point { at, .. } => at_point.push((at, index)),
             Geometry::Segment(segment) => {
-                at_point.entry(segment.a).or_default().push(index);
-                at_point.entry(segment.b).or_default().push(index);
+                at_point.push((segment.a, index));
+                at_point.push((segment.b, index));
                 segments.push((index, segment));
             }
         }
     }
-    for indices in at_point.values() {
+    at_point.sort_unstable();
+    for touching in at_point.chunk_by(|a, b| a.0 == b.0) {
         // Entry-to-entry contact alone does not conduct. A wire/pin/label at
         // the same point can connect both, matching KiCad's propagation rules.
-        if let Some(first) = indices
+        if let Some((_, first)) = touching
             .iter()
-            .find(|&&index| !matches!(connectables[index].geometry, Geometry::Contacts(_)))
+            .find(|(_, index)| !matches!(connectables[*index].geometry, Geometry::Contacts(_)))
         {
-            for index in indices {
+            for (_, index) in touching {
                 union_find.union(*first, *index);
             }
         }

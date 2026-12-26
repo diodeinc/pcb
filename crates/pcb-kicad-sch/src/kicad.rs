@@ -1,5 +1,6 @@
-use crate::collections::{BTreeMap, BTreeSet};
+use crate::collections::BTreeMap;
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -179,7 +180,7 @@ pub fn with_unique_ids(content: &str) -> Result<Cow<'_, str>> {
 /// netlist, and update the PCB with distinct, deterministic IDs. Applies the
 /// same rule and returns the source span and new value of each changed UUID.
 fn make_ids_unique(root: &mut Sexpr) -> Vec<(Span, String)> {
-    fn visit(node: &mut Sexpr, seen: &mut BTreeSet<uuid::Uuid>, changes: &mut Vec<(Span, String)>) {
+    fn visit(node: &mut Sexpr, seen: &mut HashSet<uuid::Uuid>, changes: &mut Vec<(Span, String)>) {
         let SexprKind::List(items) = &mut node.kind else {
             return;
         };
@@ -212,7 +213,7 @@ fn make_ids_unique(root: &mut Sexpr) -> Vec<(Span, String)> {
         }
     }
     let mut changes = Vec::new();
-    visit(root, &mut BTreeSet::new(), &mut changes);
+    visit(root, &mut HashSet::new(), &mut changes);
     changes
 }
 
