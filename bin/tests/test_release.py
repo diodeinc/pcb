@@ -170,7 +170,7 @@ class Cloud:
                 return result({})
             assert args[1:3] == ("meta-data", "get")
             return subprocess.CompletedProcess(args, 0, self.metadata[args[3]], "")
-        if args[0] == "rustup" or args[:2] == ("cargo", "install"):
+        if args[0] == "rustup":
             return result({})  # The local toolchain is already installed.
         if args[0] == "uv":
             return REAL_RUN([sys.executable, *args[5:]], **kwargs)
@@ -475,7 +475,7 @@ def test_prepare_builds_requested_release_without_tagging(
     exe = ".exe" if "windows" in target else ""
     for name in ["pcb", "pcb-launcher"] if product == "shim" else ["pcbc"]:
         path = release.ASSETS / f"{name}-{target}{exe}"
-        assert b".dep-v0" in path.read_bytes()
+        assert (b".dep-v0" in path.read_bytes()) == ("linux" in target)
         assert REAL_RUN(
             [str(target_dir / target / "dist" / (name + exe))],
             check=True,

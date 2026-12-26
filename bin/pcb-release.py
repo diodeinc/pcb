@@ -429,7 +429,6 @@ def build(target: str) -> None:
     if not nix:
         run("rustup", "set", "profile", "minimal")
         run("rustup", "target", "add", target)
-        run("cargo", "install", "cargo-auditable", "--version", "0.7.6", "--locked")
     host = run("rustc", "-vV").split("host: ")[1].splitlines()[0]
     if (
         target.split("-")[0] != host.split("-")[0]
@@ -454,9 +453,10 @@ def build(target: str) -> None:
     # Zig avoids Nix store interpreters/RPATHs and pins GNU's minimum glibc ABI.
     build_target = target + ".2.28" if zig and target.endswith("linux-gnu") else target
     # Lists each binary's crates inside it, where SBOM and vulnerability scanners read them.
+    # Linux only: flake.lock pins the tool there, and other builders would have to download it.
     run(
         "cargo",
-        "auditable",
+        *(["auditable"] if "linux" in target else []),
         "zigbuild" if zig else "build",
         "--locked",
         "--profile",
