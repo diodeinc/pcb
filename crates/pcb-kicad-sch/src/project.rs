@@ -90,7 +90,7 @@ fn load(
     while !queue.is_empty() {
         let wave = std::mem::take(&mut queue);
         let parsed: Result<Vec<_>> = {
-            use rayon::prelude::*;
+            use crate::rayon::prelude::*;
             wave.into_par_iter()
                 .map(|(path, content)| {
                     let mut page = parse_kicad_sch_page(Some(&path), &content)

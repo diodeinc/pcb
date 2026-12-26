@@ -71,7 +71,7 @@ fn parse_unique_raws<T: Send>(
     netlist: &Schematic,
     convert: impl Fn(SymbolDefinition) -> Result<T> + Sync,
 ) -> Result<(ComponentRawSlots, Vec<T>)> {
-    use rayon::prelude::*;
+    use crate::rayon::prelude::*;
 
     let mut items = Vec::new();
     let mut unique = HashMap::<RawSymbol, usize>::new();
@@ -92,7 +92,7 @@ fn parse_unique_raws<T: Send>(
         convert(parse_definition(&owner, attributes, *raw)?)
     };
     let parsed: Vec<Result<T>> = if raws.len() > 1 {
-        raws.par_iter().map(parse).collect()
+        (&raws).into_par_iter().map(parse).collect()
     } else {
         raws.iter().map(parse).collect()
     };

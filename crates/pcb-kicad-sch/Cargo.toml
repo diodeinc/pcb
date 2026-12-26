@@ -19,10 +19,12 @@ pcb-eda = { workspace = true }
 pcb-sch = { path = "../pcb-sch", default-features = false }
 pcb-sexpr = { workspace = true, features = ["serde"] }
 petgraph = { workspace = true }
-rayon = { workspace = true }
 serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true }
 uuid = { workspace = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rayon = { workspace = true }
 
 [dev-dependencies]
 insta = { workspace = true }

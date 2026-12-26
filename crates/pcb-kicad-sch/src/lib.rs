@@ -20,6 +20,8 @@ pub mod model;
 mod net_symbols;
 mod placement;
 mod project;
+#[cfg(target_arch = "wasm32")]
+mod rayon;
 pub mod reconcile;
 mod repair;
 mod root_interface;
@@ -30,6 +32,8 @@ mod symbol;
 pub mod analysis;
 mod compose;
 
+#[cfg(not(target_arch = "wasm32"))]
+use ::rayon;
 pub use compose::power_symbol_drivers;
 pub use field_autoplace::{Bounds, autoplace_symbol_fields};
 pub use identity::{
