@@ -64,14 +64,6 @@ impl FlippedRotationDefect {
             FlippedRotationForm::Unadjusted => -degrees - 180.0,
         }
     }
-
-    /// Whether a flipped footprint this exporter wrote as `degrees` is placed
-    /// as the standard form places it. Quarter turns are, in the form KiCad
-    /// 10.0.0 through 10.0.4 wrote: `-o - 180` is `o` when `o` is 90 or 270.
-    pub fn is_standard(&self, degrees: f64) -> bool {
-        let turn = (self.standard_rotation(degrees) - degrees).rem_euclid(360.0);
-        turn.min(360.0 - turn) < 1e-6
-    }
 }
 
 #[cfg(test)]
@@ -156,11 +148,6 @@ mod tests {
             ("10.0.4", 30.0),
         ] {
             let defect = written_by(revision).unwrap();
-            // Only a quarter turn of the 10.0.x form reads the same as written.
-            let unadjusted = revision.starts_with("10.");
-            for (degrees, same) in [(90.0, unadjusted), (270.0, unadjusted), (written, false)] {
-                assert_eq!(defect.is_standard(degrees), same, "{revision} at {degrees}");
-            }
             assert_eq!(defect.exporter, format!("KiCad {revision}"));
             assert_eq!(defect.standard_rotation(written), -210.0, "{revision}");
         }

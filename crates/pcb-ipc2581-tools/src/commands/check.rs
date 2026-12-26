@@ -464,32 +464,6 @@ fn components(imported: &Design, resolution: Resolution) -> Result<(Vec<Problem>
         "surface-mount components have pins with no pad on the side the component is placed on",
         offside,
     ));
-    // The importer turns these rotations into the standard form, so the
-    // comparison above passes; the file still states the other form.
-    if let Some(defect) = &imported.flipped_rotation_defect {
-        let corrected = imported
-            .components
-            .iter()
-            .filter(|component| {
-                component
-                    .corrected_source_rotation
-                    .is_some_and(|written| !defect.is_standard(written))
-            })
-            .map(|component| match component.source.ref_des {
-                Some(designator) => imported.resolve(designator).to_owned(),
-                None => "a component with no reference designator".to_owned(),
-            })
-            .collect();
-        placement.extend(Problem::of(
-            format!(
-                "{} wrote the rotation of bottom-side components in a non-standard form, \
-                 which pcb corrects on reading and the file still states; re-export with \
-                 KiCad 10.0.5 or later",
-                defect.exporter
-            ),
-            corrected,
-        ));
-    }
     Ok((problems, placement))
 }
 
