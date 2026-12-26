@@ -1,4 +1,4 @@
-use pcb_kicad_sch::collections::BTreeMap;
+use std::collections::BTreeMap;
 
 use pcb_kicad_sch::{
     Junction, Label, LabelKind, LabelShape, PinInstance, Point, SchDocument, SchItem, SchPage,
@@ -205,7 +205,7 @@ impl KicadBuilder {
             on_board: true,
             in_pos_files: true,
             fields_autoplaced: false,
-            fields,
+            fields: fields.into_iter().collect(),
             pins: Vec::new(),
             unsupported: Vec::new(),
             instances: Vec::new(),

@@ -1,5 +1,6 @@
-use crate::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
+use crate::BTreeMap;
 use anyhow::{Context, Result, bail};
 use pcb_sch::InstanceRef;
 
@@ -108,10 +109,7 @@ pub(crate) fn plan(
         .fold(
             BTreeMap::<String, BTreeSet<usize>>::new(),
             |mut modules, (module, pages)| {
-                modules
-                    .entry(module)
-                    .or_default()
-                    .extend(pages.iter().copied());
+                modules.entry(module).or_default().extend(pages);
                 modules
             },
         );

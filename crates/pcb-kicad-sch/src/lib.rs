@@ -9,7 +9,10 @@
 pub(crate) const CONNECTION_GRID_MM: f64 = 1.27;
 pub(crate) const GEOMETRY_EPS_MM: f64 = 1.0e-9;
 
-pub mod collections;
+/// A sorted `Vec`, which compiles to far less WASM than a B-tree. Build large
+/// maps with `collect` or `extend`: inserting out of order shifts the tail.
+pub type BTreeMap<K, V> = litemap::LiteMap<K, V>;
+
 mod component_slots;
 pub mod connectivity;
 mod cut;

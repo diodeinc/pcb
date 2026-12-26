@@ -1,5 +1,4 @@
-use crate::collections::BTreeSet;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::SymbolSlotKey;
 

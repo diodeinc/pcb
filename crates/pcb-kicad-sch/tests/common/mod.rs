@@ -138,7 +138,7 @@ impl TestProject {
         let mut seen = schematic_files
             .iter()
             .cloned()
-            .collect::<pcb_kicad_sch::collections::BTreeSet<_>>();
+            .collect::<std::collections::BTreeSet<_>>();
         let mut pages = Vec::new();
         let mut root_page_ids = Vec::new();
         let mut index = 0;
@@ -291,7 +291,7 @@ fn test_resolution(workspace: &Path) -> ResolutionResult {
         root: workspace.to_path_buf(),
         cache_dir: PathBuf::new(),
         config: None,
-        packages: BTreeMap::from_iter([(
+        packages: BTreeMap::from([(
             PACKAGE_URL.to_string(),
             WorkspacePackage {
                 rel_path: PathBuf::new(),
@@ -309,11 +309,11 @@ fn test_resolution(workspace: &Path) -> ResolutionResult {
     };
     ResolutionResult::frozen(
         workspace_info,
-        BTreeMap::from_iter([(
+        BTreeMap::from([(
             PACKAGE_URL.to_string(),
             FrozenResolutionMap {
                 selected_remote: BTreeMap::new(),
-                packages: BTreeMap::from_iter([
+                packages: BTreeMap::from([
                     (
                         workspace.to_path_buf(),
                         FrozenPackage {

@@ -1,8 +1,8 @@
-use crate::collections::BTreeMap;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use crate::BTreeMap;
 use anyhow::{Context, Result, anyhow, bail};
 use pcb_eda::kicad::symbol_check::check_definition_blocking;
 use pcb_sexpr::{

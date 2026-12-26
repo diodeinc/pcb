@@ -36,7 +36,7 @@ pub fn restore_sheet_placements(page: &mut SchPage, project: &Value) -> Result<(
         .iter()
         .filter_map(SchItem::id)
         .map(str::to_owned)
-        .collect::<crate::collections::BTreeSet<_>>();
+        .collect::<std::collections::BTreeSet<_>>();
     for entry in entries.into_iter().filter(|e| match &e.parent_id {
         Some(id) => id == &page.id,
         None => e.parent_file == parent_file,

@@ -698,7 +698,7 @@ fn parse_xy(items: &[Sexpr]) -> Option<Point> {
 
 #[cfg(test)]
 mod tests {
-    use crate::collections::BTreeMap;
+    use crate::BTreeMap;
 
     use super::*;
     use crate::SymbolField;

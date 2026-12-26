@@ -1,5 +1,6 @@
-use crate::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
+use crate::BTreeMap;
 use anyhow::{Context, Result, bail};
 use pcb_sch::{ATTR_SCHEMATIC_PATH, Instance, InstanceKind, Schematic};
 use pcb_sexpr::Sexpr;
@@ -4201,10 +4202,7 @@ impl PinTargetIndex {
                 name_matches.push(target.clone());
             }
         }
-        let missing = self
-            .unplaced
-            .get(component_path)
-            .expect("indexed component");
+        let missing = self.unplaced.get(component_path).unwrap();
         if number_matches.is_empty()
             && missing
                 .iter()

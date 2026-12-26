@@ -1,6 +1,6 @@
 use crate::common;
 
-use pcb_kicad_sch::collections::BTreeSet;
+use std::collections::BTreeSet;
 
 use pcb_kicad_sch::{
     Point, SchItem, Wire,

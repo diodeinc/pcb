@@ -1,7 +1,8 @@
 //! Semantic root-interface extraction from an evaluated Zener netlist.
 
-use crate::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
+use crate::BTreeMap;
 use anyhow::{Context, Result, bail};
 use pcb_sch::{AttributeValue, InstanceRef, Schematic};
 use serde_json::Value;

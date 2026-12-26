@@ -307,7 +307,7 @@ fn generated_sheet_pins_follow_the_module_interface() {
         .pins
         .iter()
         .map(|pin| pin.name.as_str())
-        .collect::<pcb_kicad_sch::collections::BTreeSet<_>>();
+        .collect::<std::collections::BTreeSet<_>>();
     assert_eq!(pins, ["INPUT", "OUTPUT"].into());
     // The removed pin's parent label is not left stacked on a new pin.
     let parent = repaired

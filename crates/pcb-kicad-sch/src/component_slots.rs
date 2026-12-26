@@ -1,6 +1,6 @@
-use crate::collections::{BTreeMap, BTreeSet};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
+use crate::BTreeMap;
 use anyhow::{Context, Result, bail};
 use pcb_sch::{
     ATTR_SYMBOL_FORMAT_VERSION, AttributeValue, Instance, InstanceKind, InstanceRef, Schematic,

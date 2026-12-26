@@ -1,7 +1,7 @@
-use crate::collections::{BTreeMap, BTreeSet};
 use std::cmp::Ordering;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
+use crate::BTreeMap;
 use anyhow::{Context, Result, anyhow, bail};
 use petgraph::unionfind::UnionFind;
 

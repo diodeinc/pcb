@@ -1,6 +1,6 @@
 //! Pure reconciliation shared by interactive editors and filesystem adapters.
 
-use crate::collections::BTreeSet;
+use std::collections::BTreeSet;
 
 use anyhow::{Context, Result, bail};
 use pcb_sch::Schematic;

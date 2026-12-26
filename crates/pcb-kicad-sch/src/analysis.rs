@@ -1,7 +1,8 @@
 //! Comparison of independently reduced Zener and KiCad connectivity graphs.
 
-use crate::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
+use crate::BTreeMap;
 use anyhow::Context;
 use pcb_sch::Schematic;
 
@@ -288,8 +289,8 @@ pub struct ConnectivityInspection {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectivityAnalysis {
-    pub components: BTreeMap<SymbolSlotKey, ComponentAnalysis>,
-    pub nets: BTreeMap<String, NetAnalysis>,
+    pub components: std::collections::BTreeMap<SymbolSlotKey, ComponentAnalysis>,
+    pub nets: std::collections::BTreeMap<String, NetAnalysis>,
     issues: Vec<SchematicIssue>,
 }
 
@@ -696,7 +697,7 @@ pub(crate) fn coarse_key(key: &SchematicIssueKey) -> SchematicIssueKey {
     | SchematicIssueKey::UnexpectedConnection { items, .. }
     | SchematicIssueKey::Shorted { items, .. } = &mut key
     {
-        *items = BTreeSet::new();
+        items.clear();
     }
     key
 }
@@ -1066,7 +1067,7 @@ fn analyze_nets(
     expected: &ConnectivityGraph,
     observed: &ConnectivityGraph,
     matches: &GroupMatches<'_>,
-) -> BTreeMap<String, NetAnalysis> {
+) -> std::collections::BTreeMap<String, NetAnalysis> {
     expected
         .groups
         .iter()
@@ -1113,7 +1114,7 @@ fn collect_component_issues(
     expected_slots: &BTreeSet<SymbolSlotKey>,
     observed_locations: BTreeMap<SymbolSlotKey, Vec<SymbolLocation>>,
     observed: &ConnectivityGraph,
-    components: &BTreeMap<SymbolSlotKey, ComponentAnalysis>,
+    components: &std::collections::BTreeMap<SymbolSlotKey, ComponentAnalysis>,
     issues: &mut Vec<SchematicIssue>,
 ) {
     for component in components.values() {
@@ -1162,7 +1163,7 @@ fn collect_component_issues(
 fn collect_connection_issues(
     expected: &ConnectivityGraph,
     observed: &ConnectivityGraph,
-    nets: &BTreeMap<String, NetAnalysis>,
+    nets: &std::collections::BTreeMap<String, NetAnalysis>,
     matches: &GroupMatches<'_>,
     issues: &mut Vec<SchematicIssue>,
 ) {
@@ -1276,7 +1277,7 @@ pub(crate) fn logical_name(group: &ConnectionGroup) -> Option<&str> {
 mod tests {
     use std::path::Path;
 
-    use crate::collections::BTreeMap;
+    use crate::BTreeMap;
 
     use pcb_sch::{AttributeValue, Instance, InstanceRef, ModuleRef, Net};
 
@@ -1383,8 +1384,8 @@ mod tests {
         assert_eq!(
             analysis,
             ConnectivityAnalysis {
-                components: BTreeMap::new(),
-                nets: BTreeMap::from_iter([
+                components: Default::default(),
+                nets: std::collections::BTreeMap::from([
                     (
                         "N".into(),
                         NetAnalysis {
@@ -1483,8 +1484,8 @@ mod tests {
             .unwrap()
             .analysis;
 
-        assert!(analysis.nets.get("N1").unwrap().is_disconnected());
-        assert!(!analysis.nets.get("GND").unwrap().is_disconnected());
+        assert!(analysis.nets["N1"].is_disconnected());
+        assert!(!analysis.nets["GND"].is_disconnected());
     }
 
     #[test]
@@ -1699,7 +1700,7 @@ mod tests {
         let analysis = inspect_schematic(&document, &netlist).unwrap().analysis;
 
         assert!(analysis.is_equivalent(), "{:?}", analysis.issues());
-        assert_eq!(analysis.nets.get("GND").unwrap().connected_islands.len(), 1);
+        assert_eq!(analysis.nets["GND"].connected_islands.len(), 1);
     }
 
     #[test]

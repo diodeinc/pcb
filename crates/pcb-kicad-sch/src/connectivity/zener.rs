@@ -1,5 +1,6 @@
-use crate::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
+use crate::BTreeMap;
 use anyhow::Result;
 use pcb_sch::{InstanceRef, Schematic};
 

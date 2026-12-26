@@ -1,5 +1,6 @@
-use crate::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
+use crate::BTreeMap;
 use anyhow::{Context, Result, anyhow, bail};
 use pcb_sexpr::Sexpr;
 use pcb_sexpr::kicad::symbol::expand_stacked_pin_number;
@@ -363,7 +364,7 @@ fn parse_pin(items: &[Sexpr]) -> Result<PlacedPin> {
     Ok(PlacedPin {
         name,
         number,
-        numbers: numbers.into_iter().collect(),
+        numbers,
         point,
         body_point,
         outward_spin: pin_outward_spin(rotation),
@@ -543,7 +544,7 @@ fn transform_spin(spin: LabelSpin, symbol: &Symbol) -> LabelSpin {
 
 #[cfg(test)]
 mod tests {
-    use crate::collections::BTreeMap;
+    use crate::BTreeMap;
 
     use super::*;
     use crate::SymbolField;

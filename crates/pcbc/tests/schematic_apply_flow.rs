@@ -1279,8 +1279,8 @@ fn materializes_an_isolated_not_connected_pin_and_then_makes_no_changes() {
         &without_marker.document,
         &netlist,
         &missing_inspection,
-        &pcb_kicad_sch::collections::BTreeSet::from([missing_key.clone()]),
-        &pcb_kicad_sch::collections::BTreeSet::new(),
+        &BTreeSet::from([missing_key.clone()]),
+        &BTreeSet::new(),
     )
     .unwrap();
     assert_eq!(intent.no_connect_additions().len(), 1);
@@ -1289,7 +1289,7 @@ fn materializes_an_isolated_not_connected_pin_and_then_makes_no_changes() {
         &without_marker.document,
         &netlist,
         &missing_inspection,
-        pcb_kicad_sch::collections::BTreeSet::from([missing_key]),
+        BTreeSet::from([missing_key]),
     )
     .unwrap()
     .apply(Some(&without_marker.document))
@@ -1327,8 +1327,8 @@ fn materializes_an_isolated_not_connected_pin_and_then_makes_no_changes() {
         &repaired.document,
         &connected_netlist,
         &stale_inspection,
-        &pcb_kicad_sch::collections::BTreeSet::from([stale.key.clone()]),
-        &pcb_kicad_sch::collections::BTreeSet::new(),
+        &BTreeSet::from([stale.key.clone()]),
+        &BTreeSet::new(),
     )
     .unwrap();
     assert_eq!(stale_intent.removals(), &stale.items);
@@ -1978,7 +1978,7 @@ fn ambiguous_short_uses_the_same_repair_as_the_shared_issue_planner() {
         &project.document,
         &netlist,
         &inspection,
-        pcb_kicad_sch::collections::BTreeSet::from([short.key.clone()]),
+        BTreeSet::from([short.key.clone()]),
     )
     .unwrap()
     .apply(Some(&project.document))

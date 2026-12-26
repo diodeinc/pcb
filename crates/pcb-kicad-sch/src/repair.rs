@@ -1,8 +1,8 @@
 //! Pure planning for KiCad connectivity repairs.
 
-use crate::collections::{BTreeMap, BTreeSet};
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::BTreeSet};
 
+use crate::BTreeMap;
 use anyhow::{Result, bail};
 use pcb_sch::Schematic;
 
@@ -1171,7 +1171,7 @@ fn verify_cuts(
 fn relocation_candidates(
     document: &SchDocument,
     issue: &SchematicIssue,
-    islands: &crate::collections::BTreeMap<crate::connectivity::IslandRef, PhysicalIsland>,
+    islands: &BTreeMap<crate::connectivity::IslandRef, PhysicalIsland>,
 ) -> BTreeSet<SymbolLocation> {
     let mut candidates = BTreeSet::new();
     let issue_islands = match issue {
@@ -1226,7 +1226,7 @@ fn collect_terminal_symbols(
 /// reconnection, which rebuilds correct connectivity from the component pins.
 fn repair_region_items(
     issue: &SchematicIssue,
-    islands: &crate::collections::BTreeMap<crate::connectivity::IslandRef, PhysicalIsland>,
+    islands: &BTreeMap<crate::connectivity::IslandRef, PhysicalIsland>,
 ) -> BTreeSet<ConnectivityItemRef> {
     let issue_islands = match issue {
         SchematicIssue::Shorted { islands, .. }
@@ -1319,7 +1319,7 @@ fn connectivity_item_cut_cost(item: &ConnectivityItemRef) -> u64 {
 fn repair_candidates(
     issue: &SchematicIssue,
     expected: &ExpectedNets<'_>,
-    islands: &crate::collections::BTreeMap<crate::connectivity::IslandRef, PhysicalIsland>,
+    islands: &BTreeMap<crate::connectivity::IslandRef, PhysicalIsland>,
 ) -> BTreeSet<ConnectivityItemRef> {
     let issue_islands = match issue {
         SchematicIssue::Shorted { islands, .. }
@@ -1634,7 +1634,7 @@ impl ConnectivityItemRef {
 
 #[cfg(test)]
 mod tests {
-    use crate::collections::BTreeMap;
+    use crate::BTreeMap;
 
     use pcb_sexpr::Sexpr;
 

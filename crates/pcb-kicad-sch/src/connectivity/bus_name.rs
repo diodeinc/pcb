@@ -5,8 +5,9 @@
 //! Alias lookup and member ordering follow `SCH_CONNECTION::ConfigureFromLabel` in
 //! https://raw.githubusercontent.com/KiCad/kicad-source-mirror/10.0.6/eeschema/sch_connection.cpp
 
-use crate::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
+use crate::BTreeMap;
 use anyhow::{Result, bail, ensure};
 
 const MAX_LEAVES: usize = 65_536;
