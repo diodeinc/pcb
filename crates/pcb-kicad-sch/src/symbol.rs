@@ -1,5 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
+use crate::BTreeMap;
 use anyhow::{Context, Result, anyhow, bail};
 use pcb_sexpr::Sexpr;
 use pcb_sexpr::kicad::symbol::expand_stacked_pin_number;
@@ -543,7 +544,7 @@ fn transform_spin(spin: LabelSpin, symbol: &Symbol) -> LabelSpin {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use crate::BTreeMap;
 
     use super::*;
     use crate::SymbolField;

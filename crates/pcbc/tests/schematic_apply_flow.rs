@@ -1148,7 +1148,7 @@ fn preserves_user_symbol_and_equivalent_label_geometry() {
         .expect("managed symbol");
     let delta = Point::new(50.8, 0.0);
     symbol.at.x += delta.x;
-    for field in symbol.fields.values_mut() {
+    for (_, field) in &mut symbol.fields {
         field.at.x += delta.x;
     }
     symbol.fields.get_mut("Reference").unwrap().at.y -= 5.08;

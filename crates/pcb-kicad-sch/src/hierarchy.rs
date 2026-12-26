@@ -1,5 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
+use crate::BTreeMap;
 use anyhow::{Context, Result, bail};
 use pcb_sch::InstanceRef;
 
@@ -366,7 +367,7 @@ pub(crate) fn sync_instances(
                 (instance.page.id.clone(), None),
             ),
             Some((parent_id, sheet_id)) => {
-                let parent = page_of[parent_id];
+                let parent = page_of[&parent_id];
                 let sheet = parent
                     .items
                     .iter()

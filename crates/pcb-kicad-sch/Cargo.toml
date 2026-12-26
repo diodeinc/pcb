@@ -14,6 +14,7 @@ path = "tests/integration.rs"
 
 [dependencies]
 anyhow = { workspace = true }
+litemap = { version = "0.8.3", features = ["serde"] }
 natord = { workspace = true }
 pcb-eda = { workspace = true }
 pcb-sch = { path = "../pcb-sch", default-features = false }

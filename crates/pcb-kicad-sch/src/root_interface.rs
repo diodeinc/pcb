@@ -1,7 +1,8 @@
 //! Semantic root-interface extraction from an evaluated Zener netlist.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
+use crate::BTreeMap;
 use anyhow::{Context, Result, bail};
 use pcb_sch::{AttributeValue, InstanceRef, Schematic};
 use serde_json::Value;
@@ -260,7 +261,7 @@ mod tests {
         let ports = ports_by_net(&netlist, &root_ref).unwrap();
 
         assert_eq!(
-            ports["CSI_A_CLK_P"],
+            *ports.get("CSI_A_CLK_P").unwrap(),
             BTreeSet::from(["CSI_A.CLK.P".to_string()])
         );
     }

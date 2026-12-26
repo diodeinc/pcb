@@ -1577,7 +1577,11 @@ fn project_import_retains_symbols_missing_from_pcb() {
     for (pinless, off_board) in [(false, false), (false, true), (true, true)] {
         let mut sandbox = sandbox();
         let mut document = pcb_kicad_sch::SchDocument::from_kicad_sch(STANDALONE_FIXTURE).unwrap();
-        let mut logo = document.pages[0].library.definitions["Device:R"]
+        let mut logo = document.pages[0]
+            .library
+            .definitions
+            .get("Device:R")
+            .unwrap()
             .renamed("Test:Logo")
             .unwrap();
         for section in std::sync::Arc::make_mut(&mut logo.sexpr)
@@ -1665,8 +1669,8 @@ fn project_import_retains_symbols_missing_from_pcb() {
             );
             let lib_id = if pinless { "Test:Logo" } else { "Device:R" };
             assert_eq!(
-                applied.pages[0].library.definitions[lib_id],
-                document.pages[0].library.definitions[lib_id]
+                applied.pages[0].library.definitions.get(lib_id).unwrap(),
+                document.pages[0].library.definitions.get(lib_id).unwrap()
             );
         }
         assert_eq!(
@@ -1739,7 +1743,7 @@ fn shared_parts_preserve_distinct_schematic_descriptions() {
             .filter_map(|item| match item {
                 pcb_kicad_sch::SchItem::Symbol(symbol) => Some((
                     symbol.reference().unwrap().to_string(),
-                    symbol.fields["Description"].clone(),
+                    symbol.field("Description").unwrap().clone(),
                 )),
                 _ => None,
             })
@@ -2401,6 +2405,8 @@ fn schematic_import_reads_bus_aliases_from_its_project() {
         pcbc::kicad_schematic::KicadProject::load(sandbox.root_path().join("out/eda")).unwrap();
     assert_eq!(
         project.document.bus_aliases,
-        [("SIG".to_string(), vec!["M1".to_string(), "M2".to_string()])].into()
+        [("SIG".to_string(), vec!["M1".to_string(), "M2".to_string()])]
+            .into_iter()
+            .collect()
     );
 }

@@ -1,10 +1,8 @@
 //! Pure planning for KiCad connectivity repairs.
 
-use std::{
-    borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
-};
+use std::{borrow::Cow, collections::BTreeSet};
 
+use crate::BTreeMap;
 use anyhow::{Result, bail};
 use pcb_sch::Schematic;
 
@@ -1093,7 +1091,7 @@ fn verified_unexpected_connection_cuts(
                 .collect::<BTreeSet<_>>();
             // One physical item can occur in several instances of a sheet.
             for item in &cut {
-                for &index in &item_nodes[item] {
+                for &index in &item_nodes[&item] {
                     active[index] = false;
                 }
             }
@@ -1173,7 +1171,7 @@ fn verify_cuts(
 fn relocation_candidates(
     document: &SchDocument,
     issue: &SchematicIssue,
-    islands: &std::collections::BTreeMap<crate::connectivity::IslandRef, PhysicalIsland>,
+    islands: &BTreeMap<crate::connectivity::IslandRef, PhysicalIsland>,
 ) -> BTreeSet<SymbolLocation> {
     let mut candidates = BTreeSet::new();
     let issue_islands = match issue {
@@ -1228,7 +1226,7 @@ fn collect_terminal_symbols(
 /// reconnection, which rebuilds correct connectivity from the component pins.
 fn repair_region_items(
     issue: &SchematicIssue,
-    islands: &std::collections::BTreeMap<crate::connectivity::IslandRef, PhysicalIsland>,
+    islands: &BTreeMap<crate::connectivity::IslandRef, PhysicalIsland>,
 ) -> BTreeSet<ConnectivityItemRef> {
     let issue_islands = match issue {
         SchematicIssue::Shorted { islands, .. }
@@ -1321,7 +1319,7 @@ fn connectivity_item_cut_cost(item: &ConnectivityItemRef) -> u64 {
 fn repair_candidates(
     issue: &SchematicIssue,
     expected: &ExpectedNets<'_>,
-    islands: &std::collections::BTreeMap<crate::connectivity::IslandRef, PhysicalIsland>,
+    islands: &BTreeMap<crate::connectivity::IslandRef, PhysicalIsland>,
 ) -> BTreeSet<ConnectivityItemRef> {
     let issue_islands = match issue {
         SchematicIssue::Shorted { islands, .. }
@@ -1548,7 +1546,7 @@ pub(crate) fn remove_items(
         }
     }
     for removal in removals {
-        let count = counts[removal];
+        let count = counts[&removal];
         if count != 1 {
             bail!("connectivity item {removal:?} matched {count} loaded schematic items");
         }
@@ -1636,7 +1634,7 @@ impl ConnectivityItemRef {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use crate::BTreeMap;
 
     use pcb_sexpr::Sexpr;
 
@@ -1686,7 +1684,7 @@ mod tests {
             on_board: true,
             in_pos_files: true,
             fields_autoplaced: false,
-            fields: BTreeMap::from([(
+            fields: BTreeMap::from_iter([(
                 "Reference".to_string(),
                 SymbolField::new("Reference", "R1", field_at),
             )]),
@@ -2112,7 +2110,7 @@ mod tests {
         let expected = expected_graph(&["A", "B"]);
         let causal = island(0);
         let uninvolved = island(1);
-        let islands = BTreeMap::from([
+        let islands = BTreeMap::from_iter([
             (causal.clone(), provenance(&["A", "B"], wire("bridge"))),
             (uninvolved.clone(), provenance(&["A"], wire("unrelated"))),
         ]);
@@ -2131,7 +2129,7 @@ mod tests {
     fn unexpected_connection_candidates_stay_with_the_unexpected_terminal() {
         let causal = island(0);
         let uninvolved = island(1);
-        let islands = BTreeMap::from([
+        let islands = BTreeMap::from_iter([
             (
                 causal.clone(),
                 provenance(&["EXTRA"], wire("unexpected-connection")),

@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeSet, HashSet};
 
+use crate::BTreeMap;
 use anyhow::{Context, Result, anyhow, bail};
 use petgraph::unionfind::UnionFind;
 
@@ -362,7 +363,7 @@ fn map_page_connectables<T: Send>(
         let mut definitions = BTreeMap::new();
         let (components, connectables) = collect_page_connectables(
             &instance,
-            instance_counts[instance.page.id.as_str()] > 1,
+            instance_counts[&instance.page.id.as_str()] > 1,
             &mut definitions,
             pin_visibility,
             &page_buses,
@@ -387,7 +388,7 @@ fn collect_page_connectables(
     let page = instance.page;
     let mut components = Vec::new();
     let mut connectables = Vec::new();
-    let mut symbol_ids = BTreeSet::new();
+    let mut symbol_ids = HashSet::new();
     for item in &page.items {
         match item {
             SchItem::Symbol(placed) => {
@@ -664,8 +665,8 @@ fn cached_symbol_definition<'a>(
     parsed: &'a mut BTreeMap<String, symbol::ParsedSymbolDefinition>,
 ) -> Result<&'a symbol::ParsedSymbolDefinition> {
     match parsed.entry(placed.library_key().to_owned()) {
-        std::collections::btree_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
-        std::collections::btree_map::Entry::Vacant(entry) => {
+        litemap::Entry::Occupied(entry) => Ok(entry.into_mut()),
+        litemap::Entry::Vacant(entry) => {
             let definition = page
                 .library
                 .definitions
@@ -1088,31 +1089,30 @@ fn internal_link_keys(
 }
 
 fn union_touching(connectables: &[Connectable], union_find: &mut UnionFind<usize>) {
-    let mut at_point = BTreeMap::<GridPoint, Vec<usize>>::new();
+    let mut at_point = Vec::<(GridPoint, usize)>::new();
     let mut segments = Vec::new();
     for (index, item) in connectables.iter().enumerate() {
         match item.geometry {
             Geometry::Contacts(contacts) => {
-                for at in contacts.into_iter().flatten() {
-                    at_point.entry(at).or_default().push(index);
-                }
+                at_point.extend(contacts.into_iter().flatten().map(|at| (at, index)));
             }
-            Geometry::Point { at, .. } => at_point.entry(at).or_default().push(index),
+            Geometry::Point { at, .. } => at_point.push((at, index)),
             Geometry::Segment(segment) => {
-                at_point.entry(segment.a).or_default().push(index);
-                at_point.entry(segment.b).or_default().push(index);
+                at_point.push((segment.a, index));
+                at_point.push((segment.b, index));
                 segments.push((index, segment));
             }
         }
     }
-    for indices in at_point.values() {
+    at_point.sort_unstable();
+    for touching in at_point.chunk_by(|a, b| a.0 == b.0) {
         // Entry-to-entry contact alone does not conduct. A wire/pin/label at
         // the same point can connect both, matching KiCad's propagation rules.
-        if let Some(first) = indices
+        if let Some((_, first)) = touching
             .iter()
-            .find(|&&index| !matches!(connectables[index].geometry, Geometry::Contacts(_)))
+            .find(|(_, index)| !matches!(connectables[*index].geometry, Geometry::Contacts(_)))
         {
-            for index in indices {
+            for (_, index) in touching {
                 union_find.union(*first, *index);
             }
         }
@@ -1176,7 +1176,8 @@ fn connection_groups(
             .push(item);
     }
     groups
-        .into_values()
+        .into_iter()
+        .map(|(_, value)| value)
         .enumerate()
         .filter_map(|(index, items)| {
             let mut names = BTreeSet::new();
@@ -1324,7 +1325,8 @@ fn merge_scoped_groups(groups: Vec<ScopedConnectionGroup>) -> Vec<ConnectionGrou
         entry.origins.extend(group.group.origins);
     }
     merged
-        .into_values()
+        .into_iter()
+        .map(|(_, value)| value)
         .filter(|group| !group.names.is_empty() || !group.terminals.is_empty())
         .collect()
 }

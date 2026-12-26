@@ -698,7 +698,7 @@ fn parse_xy(items: &[Sexpr]) -> Option<Point> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use crate::BTreeMap;
 
     use super::*;
     use crate::SymbolField;
@@ -923,7 +923,7 @@ mod tests {
             on_board: true,
             in_pos_files: true,
             fields_autoplaced: true,
-            fields: BTreeMap::from([
+            fields: BTreeMap::from_iter([
                 (
                     "Reference".to_string(),
                     SymbolField::new("Reference", "U1", at),
