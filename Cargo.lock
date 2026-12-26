@@ -2795,6 +2795,9 @@ name = "litemap"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
+dependencies = [
+ "serde_core",
+]
 
 [[package]]
 name = "litrs"
@@ -3765,6 +3768,7 @@ version = "0.4.121"
 dependencies = [
  "anyhow",
  "insta",
+ "litemap",
  "natord",
  "pcb-eda",
  "pcb-sch",

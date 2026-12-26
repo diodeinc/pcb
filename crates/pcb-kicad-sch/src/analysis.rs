@@ -1,7 +1,8 @@
 //! Comparison of independently reduced Zener and KiCad connectivity graphs.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
+use crate::BTreeMap;
 use anyhow::Context;
 use pcb_sch::Schematic;
 
@@ -288,8 +289,8 @@ pub struct ConnectivityInspection {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectivityAnalysis {
-    pub components: BTreeMap<SymbolSlotKey, ComponentAnalysis>,
-    pub nets: BTreeMap<String, NetAnalysis>,
+    pub components: std::collections::BTreeMap<SymbolSlotKey, ComponentAnalysis>,
+    pub nets: std::collections::BTreeMap<String, NetAnalysis>,
     issues: Vec<SchematicIssue>,
 }
 
@@ -895,8 +896,8 @@ fn managed_terminals_by_visibility(
                 continue;
             };
             let parsed = match definitions.entry(placed.library_key()) {
-                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::btree_map::Entry::Vacant(entry) => {
+                litemap::Entry::Occupied(entry) => entry.into_mut(),
+                litemap::Entry::Vacant(entry) => {
                     let definition = page
                         .library
                         .definitions
@@ -1056,7 +1057,7 @@ fn observed_component_locations(
             .or_default()
             .push(location.clone());
     }
-    for found in locations.values_mut() {
+    for (_, found) in &mut locations {
         found.sort();
     }
     locations
@@ -1066,7 +1067,7 @@ fn analyze_nets(
     expected: &ConnectivityGraph,
     observed: &ConnectivityGraph,
     matches: &GroupMatches<'_>,
-) -> BTreeMap<String, NetAnalysis> {
+) -> std::collections::BTreeMap<String, NetAnalysis> {
     expected
         .groups
         .iter()
@@ -1113,7 +1114,7 @@ fn collect_component_issues(
     expected_slots: &BTreeSet<SymbolSlotKey>,
     observed_locations: BTreeMap<SymbolSlotKey, Vec<SymbolLocation>>,
     observed: &ConnectivityGraph,
-    components: &BTreeMap<SymbolSlotKey, ComponentAnalysis>,
+    components: &std::collections::BTreeMap<SymbolSlotKey, ComponentAnalysis>,
     issues: &mut Vec<SchematicIssue>,
 ) {
     for component in components.values() {
@@ -1162,7 +1163,7 @@ fn collect_component_issues(
 fn collect_connection_issues(
     expected: &ConnectivityGraph,
     observed: &ConnectivityGraph,
-    nets: &BTreeMap<String, NetAnalysis>,
+    nets: &std::collections::BTreeMap<String, NetAnalysis>,
     matches: &GroupMatches<'_>,
     issues: &mut Vec<SchematicIssue>,
 ) {
@@ -1274,7 +1275,9 @@ pub(crate) fn logical_name(group: &ConnectionGroup) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeMap, path::Path};
+    use std::path::Path;
+
+    use crate::BTreeMap;
 
     use pcb_sch::{AttributeValue, Instance, InstanceRef, ModuleRef, Net};
 
@@ -1381,8 +1384,8 @@ mod tests {
         assert_eq!(
             analysis,
             ConnectivityAnalysis {
-                components: BTreeMap::new(),
-                nets: BTreeMap::from([
+                components: Default::default(),
+                nets: std::collections::BTreeMap::from([
                     (
                         "N".into(),
                         NetAnalysis {
@@ -1581,7 +1584,7 @@ mod tests {
             terminals: BTreeSet::from([terminal.clone()]),
             origins: BTreeSet::from([ConnectionOrigin::KiCadIsland(island.clone())]),
         };
-        let mut islands = BTreeMap::from([(
+        let mut islands = BTreeMap::from_iter([(
             island,
             PhysicalIsland {
                 pins: BTreeSet::from([
@@ -1619,16 +1622,18 @@ mod tests {
         group.terminals.insert(other.clone());
         not_connected.insert(other);
         islands
-            .values_mut()
+            .iter_mut()
             .next()
             .unwrap()
+            .1
             .pins
             .insert(PhysicalPinRef::new("page", "U2", "2", Point::default()));
         assert!(!check_open(&group, &islands, &not_connected));
         islands
-            .values_mut()
+            .iter_mut()
             .next()
             .unwrap()
+            .1
             .items
             .insert(ConnectivityItemRef::Wire {
                 page_id: "page".to_string(),
@@ -1816,7 +1821,7 @@ mod tests {
             on_board: true,
             in_pos_files: true,
             fields_autoplaced: false,
-            fields: BTreeMap::from([
+            fields: BTreeMap::from_iter([
                 (
                     "Reference".to_string(),
                     SymbolField::new("Reference", "#PWR", at),

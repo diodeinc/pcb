@@ -541,8 +541,9 @@ fn renumber_baseline() -> (Schematic, SchDocument, String, SymbolDefinition) {
     fixture_baseline("renumber_after.zen", "A.R")
 }
 
-fn defs(document: &SchDocument) -> &BTreeMap<String, SymbolDefinition> {
-    &document.pages[0].library.definitions
+fn defs(document: &SchDocument) -> BTreeMap<String, SymbolDefinition> {
+    let library = document.pages[0].library.clone();
+    library.definitions.into_iter().collect()
 }
 
 fn lib_names<'a>(document: &'a SchDocument, paths: &[&str]) -> Vec<Option<&'a str>> {
@@ -648,7 +649,9 @@ fn set_all_resistors(netlist: &mut Schematic, def: &SymbolDefinition) {
 }
 
 fn resistor_def_ids<'a>(document: &'a SchDocument, base_id: &str) -> Vec<&'a String> {
-    defs(document)
+    let library = &document.pages[0].library;
+    library
+        .definitions
         .keys()
         .filter(|id| id.starts_with(base_id))
         .collect()

@@ -258,7 +258,7 @@ pub fn sheet_file(parent: &str, child: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use crate::BTreeMap;
 
     use super::{MissingSchematic, load_available_project, load_project, sheet_file};
     use crate::connectivity::ConnectivityGraph;
@@ -279,7 +279,7 @@ mod tests {
                 r#"(kicad_sch (version 20260306) (generator eeschema) (uuid {uuid}) (paper "A4") (lib_symbols) {sheets})"#
             )
         };
-        let files = BTreeMap::from([
+        let files = BTreeMap::from_iter([
             ("demo.kicad_pro", "{}".to_string()),
             ("demo.kicad_sch", page("root", &[r"sub\\child.kicad_sch"])),
             (

@@ -945,7 +945,7 @@ fn preserves_non_naming_power_symbols() {
     power_flag.lib_id = "power:PWR_FLAG".to_string();
     power_flag.fields.get_mut("Value").unwrap().value = "PWR_FLAG".to_string();
     power_flag.at.x += 100.0;
-    for field in power_flag.fields.values_mut() {
+    for (_, field) in &mut power_flag.fields {
         field.at.x += 100.0;
     }
     document.pages[0].items.push(SchItem::Symbol(power_flag));
@@ -1079,7 +1079,7 @@ fn move_symbol(symbol: &mut Symbol, at: Point) {
     let dx = at.x - symbol.at.x;
     let dy = at.y - symbol.at.y;
     symbol.at = at;
-    for field in symbol.fields.values_mut() {
+    for (_, field) in &mut symbol.fields {
         field.at.x += dx;
         field.at.y += dy;
     }

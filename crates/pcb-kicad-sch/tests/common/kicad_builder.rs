@@ -205,7 +205,7 @@ impl KicadBuilder {
             on_board: true,
             in_pos_files: true,
             fields_autoplaced: false,
-            fields,
+            fields: fields.into_iter().collect(),
             pins: Vec::new(),
             unsupported: Vec::new(),
             instances: Vec::new(),

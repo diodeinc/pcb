@@ -334,7 +334,7 @@ fn hidden_power_input_pin_is_a_global_connection() {
         .values()
         .find(|island| !island.terminals.is_empty())
         .unwrap();
-    assert_eq!(hidden.implicit_power_drivers["VCC"].len(), 1);
+    assert_eq!(hidden.implicit_power_drivers.get("VCC").unwrap().len(), 1);
     assert!(
         hidden.items.is_empty(),
         "a hidden pin must not make its component removable"
