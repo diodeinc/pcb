@@ -172,13 +172,15 @@ pub fn check(xml: &str, resolution: Resolution) -> Result<Report> {
         hole_plating(&imported)
             .unwrap_or_else(|error| refused("the drill layers cannot be read", error)),
     );
+    // The import above refuses a file with no Ecad section.
+    let surfaces = ipc.ecad().map(crate::layers::two_sided_surface_layers);
     add(
         Requirement::SurfaceLayers,
-        match ipc.ecad().map(crate::layers::two_sided_surface_layers) {
-            None => vec![Problem::new("the file has no Ecad section")],
-            Some(Err(error)) => vec![Problem::new(error.to_string())],
-            Some(Ok(_)) => Vec::new(),
-        },
+        surfaces
+            .and_then(Result::err)
+            .map(|error| Problem::new(error.to_string()))
+            .into_iter()
+            .collect(),
     );
 
     let requirements = Requirement::ALL

@@ -18,8 +18,9 @@ more time and memory; coarse approximation can lose small features.
 ## Release readiness
 
 `check` says whether a file is what a release's `manufacturing/ipc2581.xml`
-must be, and exits non-zero when it is not. A file that cannot be read as
-IPC-2581 is an error on stderr, not a report. It requires standard IPC-2581
+must be, and exits non-zero when it is not. A file that cannot be read as an
+IPC-2581 design, such as one with no `Ecad` section, is an error on stderr,
+not a report. It requires standard IPC-2581
 only: surface finish, solder mask color, and the Diode design BOM are not
 checked, so release creation can still refuse a file that passes.
 
