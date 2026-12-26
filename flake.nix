@@ -179,6 +179,7 @@
             {
               packages = [
                 rust
+                pkgs.cargo-auditable
                 pkgs.cargo-nextest
                 pkgs.python3
                 pkgs.uv
@@ -216,6 +217,7 @@
                   ];
                 }
               ))
+              pkgs.cargo-auditable
               pkgs.python3
               pkgs.git
               pkgs.uv

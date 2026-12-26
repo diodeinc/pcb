@@ -429,6 +429,7 @@ def build(target: str) -> None:
     if not nix:
         run("rustup", "set", "profile", "minimal")
         run("rustup", "target", "add", target)
+        run("cargo", "install", "cargo-auditable", "--version", "0.7.6", "--locked")
     host = run("rustc", "-vV").split("host: ")[1].splitlines()[0]
     if (
         target.split("-")[0] != host.split("-")[0]
@@ -452,8 +453,10 @@ def build(target: str) -> None:
     zig = nix and "linux" in target
     # Zig avoids Nix store interpreters/RPATHs and pins GNU's minimum glibc ABI.
     build_target = target + ".2.28" if zig and target.endswith("linux-gnu") else target
+    # Lists each binary's crates inside it, where SBOM and vulnerability scanners read them.
     run(
         "cargo",
+        "auditable",
         "zigbuild" if zig else "build",
         "--locked",
         "--profile",
