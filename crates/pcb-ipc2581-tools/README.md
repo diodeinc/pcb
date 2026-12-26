@@ -32,8 +32,8 @@ The JSON has `schema_version` (1), `input` (`path`, and the `sha256` and
 `requirements`. Every requirement is listed, in a fixed order, with its `id`,
 `title`, `ok`, and `problems`; a problem has a `message` and, when it covers
 several things, their `count` and the first few as `examples`. The ids are `schema`,
-`copper_nets`, `components`, `component_placement`, `board_thickness`, `copper_weights`, `hole_plating`, `surface_layers`, and
-`fiducials`. Messages and examples are for people; act on `ready`, `id`, and
+`copper_nets`, `components`, `component_placement`, `board_thickness`,
+`copper_weights`, `hole_plating`, and `surface_layers`. Messages and examples are for people; act on `ready`, `id`, and
 `ok`. A new field or requirement keeps `schema_version`; a renamed or removed
 one raises it.
 

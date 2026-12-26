@@ -18,11 +18,8 @@ use anyhow::Context;
 use anyhow::Result;
 use ipc2581::Ipc2581;
 use ipc2581::types::{LayerFunction, Side};
-use pcb_ir::dialects::ipc::{
-    ArtworkScope, Design, LayerId, PlatingKind, TwoSidedSurfaceLayers, is_copper,
-};
+use pcb_ir::dialects::ipc::{ArtworkScope, Design, LayerId, PlatingKind, is_copper};
 use pcb_ir::geom::{Polarity, Resolution};
-use pcb_ir::import::ipc2581::{StepFiducial, extract_step_fiducials};
 use serde::Serialize;
 
 use crate::LayoutTarget;
@@ -34,8 +31,6 @@ use crate::assembly::{self, report};
 /// thousandths of an inch puts a pin of a part turned 45° up to 0.036 mm
 /// off. A wrong mirror or rotation moves a pin by its pitch, many times this.
 const PIN_POSITION_TOLERANCE_MM: f64 = 0.05;
-/// The factory pairs a fiducial with its mask opening by exact position.
-const FIDUCIAL_POSITION_TOLERANCE_MM: f64 = 1e-6;
 /// Examples kept per problem; the count is always exact.
 const EXAMPLES: usize = 5;
 /// Kinds of schema violation listed.
@@ -56,11 +51,10 @@ pub enum Requirement {
     CopperWeights,
     HolePlating,
     SurfaceLayers,
-    Fiducials,
 }
 
 impl Requirement {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 8] = [
         Self::Schema,
         Self::CopperNets,
         Self::Components,
@@ -69,7 +63,6 @@ impl Requirement {
         Self::CopperWeights,
         Self::HolePlating,
         Self::SurfaceLayers,
-        Self::Fiducials,
     ];
 
     /// What the file has to state, as one sentence a person can act on.
@@ -87,7 +80,6 @@ impl Requirement {
             Self::SurfaceLayers => {
                 "Each outer side has exactly one copper and one solder mask layer"
             }
-            Self::Fiducials => "Fiducials are typed and paired with their mask opening",
         }
     }
 }
@@ -147,9 +139,6 @@ pub fn check(xml: &str, resolution: Resolution) -> Result<Report> {
     let ipc = Ipc2581::parse(xml)?;
     let imported = pcb_ir::import::ipc2581::import_design(&ipc, resolution)?;
     let accessor = IpcAccessor::new(&ipc);
-    let surfaces = ipc
-        .ecad()
-        .map(|ecad| crate::layers::two_sided_surface_layers(ecad).map_err(|e| e.to_string()));
 
     let mut problems = BTreeMap::<Requirement, Vec<Problem>>::new();
     let mut add = |requirement, found: Vec<Problem>| {
@@ -185,18 +174,10 @@ pub fn check(xml: &str, resolution: Resolution) -> Result<Report> {
     );
     add(
         Requirement::SurfaceLayers,
-        match &surfaces {
+        match ipc.ecad().map(crate::layers::two_sided_surface_layers) {
             None => vec![Problem::new("the file has no Ecad section")],
-            Some(Err(error)) => vec![Problem::new(error.clone())],
+            Some(Err(error)) => vec![Problem::new(error.to_string())],
             Some(Ok(_)) => Vec::new(),
-        },
-    );
-    add(
-        Requirement::Fiducials,
-        match &surfaces {
-            Some(Ok(surfaces)) => fiducials(&ipc, surfaces),
-            // Unresolved surface layers are their own failure.
-            _ => Vec::new(),
         },
     );
 
@@ -583,93 +564,6 @@ fn hole_plating(imported: &Design) -> Result<Vec<Problem>> {
     Ok(problems)
 }
 
-/// The factory's pairing: every typed fiducial on outer copper has exactly
-/// one fiducial of its kind at its position on that side's mask, at least
-/// as wide, and no mask fiducial is left over.
-fn fiducials(ipc: &Ipc2581, surfaces: &TwoSidedSurfaceLayers) -> Vec<Problem> {
-    let Some(ecad) = ipc.ecad() else {
-        return Vec::new();
-    };
-    let layer = |name| ecad.cad_data.layers.iter().find(|layer| layer.name == name);
-    let (mut unpaired, mut cleared) = (Vec::new(), Vec::new());
-    let mut problems = Vec::new();
-    for step in &ecad.cad_data.steps {
-        for (side, copper, mask) in [
-            ("top", surfaces.top_copper, surfaces.top_soldermask),
-            ("bottom", surfaces.bottom_copper, surfaces.bottom_soldermask),
-        ] {
-            let read = |name| -> Result<Vec<StepFiducial>> {
-                match layer(name) {
-                    Some(layer) => extract_step_fiducials(ipc, step, layer),
-                    None => Ok(Vec::new()),
-                }
-            };
-            let (copper, mut mask) = match (read(copper), read(mask)) {
-                (Ok(copper), Ok(mask)) => (copper, mask),
-                (Err(error), _) | (_, Err(error)) => {
-                    problems.push(Problem::new(format!("{error:#}")));
-                    continue;
-                }
-            };
-            let at = |fiducial: &StepFiducial| {
-                format!(
-                    "{side} fiducial at ({:.3}, {:.3}) mm in Step '{}'",
-                    fiducial.center.x,
-                    fiducial.center.y,
-                    ipc.resolve(step.name)
-                )
-            };
-            for fiducial in &copper {
-                if fiducial.polarity == Polarity::Clear {
-                    cleared.push(at(fiducial));
-                }
-                let matches = mask
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, opening)| {
-                        opening.kind == fiducial.kind
-                            && (opening.center.x - fiducial.center.x).abs()
-                                <= FIDUCIAL_POSITION_TOLERANCE_MM
-                            && (opening.center.y - fiducial.center.y).abs()
-                                <= FIDUCIAL_POSITION_TOLERANCE_MM
-                    })
-                    .map(|(index, _)| index)
-                    .collect::<Vec<_>>();
-                match matches.as_slice() {
-                    [index] => {
-                        let opening = mask.remove(*index);
-                        if opening.diameter + FIDUCIAL_POSITION_TOLERANCE_MM < fiducial.diameter {
-                            unpaired.push(format!(
-                                "{} has a mask opening narrower than its copper",
-                                at(fiducial)
-                            ));
-                        }
-                    }
-                    found => unpaired.push(format!(
-                        "{} has {} mask openings",
-                        at(fiducial),
-                        found.len()
-                    )),
-                }
-            }
-            unpaired.extend(
-                mask.iter()
-                    .map(|opening| format!("{} has no copper", at(opening))),
-            );
-        }
-    }
-    problems.extend(Problem::of(
-        "typed fiducials are not paired one to one with a mask opening",
-        unpaired,
-    ));
-    problems.extend(Problem::of(
-        "copper fiducials are drawn with negative polarity, which clears copper \
-         instead of adding it",
-        cleared,
-    ));
-    problems
-}
-
 /// Print the report and say whether the file is release-ready.
 #[cfg(feature = "cli")]
 pub fn execute(file: &Path, format: crate::OutputFormat, resolution: Resolution) -> Result<bool> {
@@ -766,19 +660,6 @@ mod tests {
     fn each_requirement_fails_when_its_fact_is_taken_away() {
         let ready = EXPORT;
         assert_eq!(failed(ready), []);
-        // A copper fiducial under a mask opening, in a Set of `polarity`.
-        let with_fiducial = |polarity: &str| {
-            let on = |layer: &str, set: &str, diameter: &str| {
-                let features = format!(r#"<LayerFeature layerRef="{layer}">"#);
-                let fiducial = format!(
-                    r#"{features}<Set{set}><GlobalFiducial><Location x="1.0" y="1.0"/><Circle diameter="{diameter}"/></GlobalFiducial></Set>"#
-                );
-                move |xml: String| xml.replacen(&features, &fiducial, 1)
-            };
-            let copper = on("F.Cu", &format!(r#" polarity="{polarity}""#), "1.0");
-            on("F.Mask", "", "2.0")(copper(ready.to_owned()))
-        };
-        assert_eq!(failed(&with_fiducial("POSITIVE")), []);
         // A surface pin keeps its pad when it has another on the far side.
         let far_pad = ready.replacen(
             r#"<LayerFeature layerRef="B.Cu">"#,
@@ -787,7 +668,7 @@ mod tests {
         );
         assert_ne!(far_pad, ready);
         assert_eq!(failed(&far_pad), []);
-        let cases: [(&str, String, &[Requirement]); 12] = [
+        let cases: [(&str, String, &[Requirement]); 10] = [
             (
                 "copper without nets",
                 without_attribute(ready, "net"),
@@ -847,20 +728,6 @@ mod tests {
                     r#"<Layer name="B.Mask" layerFunction="SOLDERMASK" polarity="POSITIVE" side="NONE"/>"#,
                 ),
                 &[Requirement::SurfaceLayers],
-            ),
-            (
-                "a fiducial without a mask opening",
-                ready.replacen(
-                    r#"<LayerFeature layerRef="F.Cu">"#,
-                    r#"<LayerFeature layerRef="F.Cu"><Set><GlobalFiducial><Location x="1.0" y="1.0"/><Circle diameter="1.0"/></GlobalFiducial></Set>"#,
-                    1,
-                ),
-                &[Requirement::Fiducials],
-            ),
-            (
-                "a fiducial that clears copper under its mask opening",
-                with_fiducial("NEGATIVE"),
-                &[Requirement::Fiducials],
             ),
             (
                 "elements out of schema order",
