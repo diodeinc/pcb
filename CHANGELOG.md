@@ -8,6 +8,8 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+## [0.4.122] - 2026-12-26
+
 ### Added
 
 - `pcb ipc check` reports whether an IPC-2581 file is ready to be a release's manufacturing file, with `--format json` for callers.
@@ -2901,7 +2903,8 @@ Tvs(package="DO-214AA", direction="Unidirectional", reverse_standoff_voltage="24
 - Error on invalid type passed to `io()`
 - Format the auto-generated component .zen files
 
-[Unreleased]: https://github.com/diodeinc/pcb/compare/v0.4.121...HEAD
+[Unreleased]: https://github.com/diodeinc/pcb/compare/v0.4.122...HEAD
+[0.4.122]: https://github.com/diodeinc/pcb/compare/v0.4.121...v0.4.122
 [0.4.121]: https://github.com/diodeinc/pcb/compare/v0.4.120...v0.4.121
 [0.4.120]: https://github.com/diodeinc/pcb/compare/v0.4.119...v0.4.120
 [0.4.119]: https://github.com/diodeinc/pcb/compare/v0.4.118...v0.4.119
