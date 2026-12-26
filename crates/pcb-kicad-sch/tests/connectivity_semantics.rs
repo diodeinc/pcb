@@ -1,6 +1,6 @@
 use crate::common;
 
-use std::collections::BTreeSet;
+use pcb_kicad_sch::collections::BTreeSet;
 
 use common::kicad_builder::{KicadBuilder, TestPin};
 use pcb_kicad_sch::{
@@ -334,7 +334,7 @@ fn hidden_power_input_pin_is_a_global_connection() {
         .values()
         .find(|island| !island.terminals.is_empty())
         .unwrap();
-    assert_eq!(hidden.implicit_power_drivers["VCC"].len(), 1);
+    assert_eq!(hidden.implicit_power_drivers.get("VCC").unwrap().len(), 1);
     assert!(
         hidden.items.is_empty(),
         "a hidden pin must not make its component removable"

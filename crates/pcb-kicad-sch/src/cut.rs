@@ -6,7 +6,8 @@
 //! whose removal splits them in the geometric model. The planner verifies the
 //! result through the real reducer before trusting it.
 
-use std::collections::{BTreeSet, VecDeque};
+use crate::collections::BTreeSet;
+use std::collections::VecDeque;
 
 use crate::connectivity::CutGraph;
 

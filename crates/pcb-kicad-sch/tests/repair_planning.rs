@@ -1,6 +1,6 @@
 use crate::common;
 
-use std::collections::BTreeSet;
+use pcb_kicad_sch::collections::BTreeSet;
 
 use pcb_kicad_sch::{
     NetDriverKind, Point, SchDocument, SchItem, SymbolField, Wire,
@@ -492,7 +492,7 @@ fn intent_names_the_net_symbol_driver_for_a_symbol_backed_net() {
         pcb_kicad_sch::power_symbol_drivers(&document, &netlist, intent.reconnect_nets()).unwrap();
     match intent.driver_kind("GROUND", &root_page) {
         Some(NetDriverKind::NetSymbol(driver)) => {
-            assert_eq!(&preview["GROUND"][&root_page], driver);
+            assert_eq!(&preview.get("GROUND").unwrap()[&root_page], driver);
             assert!(
                 driver.definition.lib_id.contains("GND"),
                 "{}",

@@ -5,7 +5,7 @@
 //! Alias lookup and member ordering follow `SCH_CONNECTION::ConfigureFromLabel` in
 //! https://raw.githubusercontent.com/KiCad/kicad-source-mirror/10.0.6/eeschema/sch_connection.cpp
 
-use std::collections::{BTreeMap, BTreeSet};
+use crate::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, bail, ensure};
 

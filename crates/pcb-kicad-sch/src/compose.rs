@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use crate::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail};
 use pcb_sch::{ATTR_SCHEMATIC_PATH, Instance, InstanceKind, Schematic};
@@ -608,7 +608,7 @@ fn project_component_slots(
             selected
         });
     }
-    if let Some((_, id)) = replacements.into_keys().next() {
+    if let Some(((_, id), _)) = replacements.into_iter().next() {
         bail!("selected managed symbol '{id}' is absent");
     }
     for (page_index, symbol) in additions {
@@ -1061,8 +1061,8 @@ fn sync_generated_sheet_pins(
         // Ports defaulting to a net symbol may be drawn as a sheet pin or as
         // that symbol; keep such pins, but never add them.
         let symbol_ports = root_interface::symbol_ports_by_net(netlist, &module.instance_ref)?
-            .into_values()
-            .flatten()
+            .into_iter()
+            .flat_map(|(_, ports)| ports)
             .collect::<BTreeSet<_>>();
         let port_names = ports
             .iter()
@@ -2070,7 +2070,7 @@ fn move_placed_symbol(
         .with_context(|| format!("missing placed symbol for '{}'", slot.component_path()))?;
     let delta = Point::new(new_at.x - item.symbol.at.x, new_at.y - item.symbol.at.y);
     item.symbol.at = new_at;
-    for field in item.symbol.fields.values_mut() {
+    for (_, field) in &mut item.symbol.fields {
         field.at = Point::new(field.at.x + delta.x, field.at.y + delta.y);
     }
     replace_placed_symbol(document, item)
@@ -2659,7 +2659,7 @@ fn relocate_symbol(
     let new_at = packer.place_anchored(relative).to_point();
     let delta = Point::new(new_at.x - symbol.at.x, new_at.y - symbol.at.y);
     symbol.at = new_at;
-    for field in symbol.fields.values_mut() {
+    for (_, field) in &mut symbol.fields {
         field.at = Point::new(field.at.x + delta.x, field.at.y + delta.y);
     }
     let item = document.pages[page_index]
@@ -3869,7 +3869,7 @@ fn build_net_symbol(
         .entry("Value".to_string())
         .or_insert_with(|| SymbolField::new("Value", net_name, Point::default()))
         .value = net_name.to_string();
-    for field in fields.values_mut() {
+    for (_, field) in &mut fields {
         field.at = Point::default();
     }
 
@@ -3898,7 +3898,7 @@ fn build_net_symbol(
         connection_point.x - spec.pin_offset.x,
         connection_point.y - spec.pin_offset.y,
     );
-    for field in symbol.fields.values_mut() {
+    for (_, field) in &mut symbol.fields {
         field.at = symbol.at;
     }
     field_autoplace::apply_definition_field_styles(&mut symbol, &spec.definition)?;
@@ -4201,7 +4201,10 @@ impl PinTargetIndex {
                 name_matches.push(target.clone());
             }
         }
-        let missing = &self.unplaced[component_path];
+        let missing = self
+            .unplaced
+            .get(component_path)
+            .expect("indexed component");
         if number_matches.is_empty()
             && missing
                 .iter()
@@ -4783,7 +4786,7 @@ mod tests {
             unsupported: Vec::new(),
             instances: Vec::new(),
         };
-        BTreeMap::from([(
+        BTreeMap::from_iter([(
             slot,
             PlacedSymbol {
                 page_index: 0,
@@ -4922,11 +4925,11 @@ mod tests {
         .unwrap()
         .remove(0);
         let spec = ground_net_symbol_spec();
-        let targets = BTreeMap::from([
+        let targets = BTreeMap::from_iter([
             ("FIRST".to_string(), vec![first.clone()]),
             ("SECOND".to_string(), vec![second.clone()]),
         ]);
-        let specs = BTreeMap::from([
+        let specs = BTreeMap::from_iter([
             ("FIRST".to_string(), spec.clone()),
             ("SECOND".to_string(), spec.clone()),
         ]);
@@ -5014,11 +5017,11 @@ mod tests {
             .remove(0)
         };
         let spec = ground_net_symbol_spec();
-        let targets = BTreeMap::from([
+        let targets = BTreeMap::from_iter([
             ("FIRST".to_string(), vec![target("B", "4")]),
             ("LAST".to_string(), vec![target("C", "5")]),
         ]);
-        let specs = BTreeMap::from([
+        let specs = BTreeMap::from_iter([
             ("FIRST".to_string(), spec.clone()),
             ("LAST".to_string(), spec.clone()),
         ]);
@@ -5069,11 +5072,11 @@ mod tests {
         };
         let mut spec = ground_net_symbol_spec();
         spec.pin_outward_spin = LabelSpin::Right;
-        let targets = BTreeMap::from([
+        let targets = BTreeMap::from_iter([
             ("FIRST".to_string(), vec![target("B", "4")]),
             ("LAST".to_string(), vec![target("C", "5")]),
         ]);
-        let specs = BTreeMap::from([
+        let specs = BTreeMap::from_iter([
             ("FIRST".to_string(), spec.clone()),
             ("LAST".to_string(), spec.clone()),
         ]);
@@ -5165,8 +5168,8 @@ mod tests {
             root_page_ids: vec!["page".to_string(), "other".to_string()],
             ..Default::default()
         };
-        let targets_by_net = BTreeMap::from([("GND".to_string(), vec![target, other])]);
-        let specs = BTreeMap::from([("GND".to_string(), spec)]);
+        let targets_by_net = BTreeMap::from_iter([("GND".to_string(), vec![target, other])]);
+        let specs = BTreeMap::from_iter([("GND".to_string(), spec)]);
 
         sync_net_drivers(
             &mut document,
@@ -5231,8 +5234,8 @@ mod tests {
             root_page_ids: vec!["page".to_string()],
             ..Default::default()
         };
-        let targets_by_net = BTreeMap::from([("GND".to_string(), vec![target.clone()])]);
-        let specs = BTreeMap::from([("GND".to_string(), spec)]);
+        let targets_by_net = BTreeMap::from_iter([("GND".to_string(), vec![target.clone()])]);
+        let specs = BTreeMap::from_iter([("GND".to_string(), spec)]);
 
         sync_net_drivers(
             &mut document,
@@ -5287,11 +5290,12 @@ mod tests {
         let ground = ground_net_symbol_spec();
         let mut power = ground.clone();
         power.pin_outward_spin = LabelSpin::Bottom;
-        let targets = BTreeMap::from([
+        let targets = BTreeMap::from_iter([
             ("GROUND".to_string(), vec![lower]),
             ("POWER".to_string(), vec![upper]),
         ]);
-        let specs = BTreeMap::from([("GROUND".to_string(), ground), ("POWER".to_string(), power)]);
+        let specs =
+            BTreeMap::from_iter([("GROUND".to_string(), ground), ("POWER".to_string(), power)]);
 
         let runs =
             plan_projected_net_symbol_runs(&targets, &BTreeSet::from([slot]), &specs, &placed)
@@ -5336,8 +5340,8 @@ mod tests {
         second.slot = second_slot.clone();
         second.symbol_id = second_slot.symbol_id();
 
-        let specs = BTreeMap::from([("GROUND".to_string(), ground_net_symbol_spec())]);
-        let targets = BTreeMap::from([("GROUND".to_string(), vec![first.clone(), second])]);
+        let specs = BTreeMap::from_iter([("GROUND".to_string(), ground_net_symbol_spec())]);
+        let targets = BTreeMap::from_iter([("GROUND".to_string(), vec![first.clone(), second])]);
         let projected = BTreeSet::from([first.slot, second_slot]);
 
         let runs = plan_projected_net_symbol_runs(&targets, &projected, &specs, &placed).unwrap();
@@ -5354,7 +5358,7 @@ mod tests {
     #[test]
     fn partially_placed_components_skip_missing_units_but_reject_unknown_pins() {
         let mut placed = multi_pad_symbol();
-        let instance = placed.values_mut().next().unwrap();
+        let instance = placed.iter_mut().next().unwrap().1;
         instance.definition = SymbolDefinition::from_kicad_symbol_sexpr(
             r#"(symbol "Test:Units"
               (symbol "Units_1_1"
@@ -5389,7 +5393,7 @@ mod tests {
     #[test]
     fn missing_units_do_not_inherit_placed_pin_alternates() {
         let mut placed = multi_pad_symbol();
-        let instance = placed.values_mut().next().unwrap();
+        let instance = placed.iter_mut().next().unwrap().1;
         instance.definition = SymbolDefinition::from_kicad_symbol_sexpr(
             r#"(symbol "Test:Units"
               (symbol "Units_1_1"

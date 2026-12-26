@@ -1,6 +1,6 @@
 use crate::common;
 
-use std::collections::{BTreeMap, BTreeSet};
+use pcb_kicad_sch::collections::{BTreeMap, BTreeSet};
 
 use pcb_kicad_sch::{
     LabelShape, Point, Rotation, SchDocument, SchItem, SchPage, Sheet, SheetPin, Symbol,
@@ -785,7 +785,7 @@ fn add_short(document: &mut SchDocument) {
 fn move_symbol(symbol: &mut Symbol, at: Point) {
     let delta = Point::new(at.x - symbol.at.x, at.y - symbol.at.y);
     symbol.at = at;
-    for field in symbol.fields.values_mut() {
+    for (_, field) in &mut symbol.fields {
         field.at = Point::new(field.at.x + delta.x, field.at.y + delta.y);
     }
 }

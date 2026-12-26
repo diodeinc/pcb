@@ -1,6 +1,6 @@
 use crate::common;
 
-use std::collections::BTreeSet;
+use pcb_kicad_sch::collections::BTreeSet;
 
 use pcb_kicad_sch::{
     Label, LabelKind, MirrorAxis, Point, Rotation, SchDocument, SchItem, SchPage, Symbol,
@@ -263,7 +263,7 @@ fn reconciliation_wires_kicads_rotated_mirrored_physical_pin_anchors() {
     for (net_name, port_name, expected_numbers) in
         [("LEFT", "A", ["1", "3"]), ("RIGHT", "B", ["2", "4"])]
     {
-        let analysis = &inspection.analysis.nets[net_name];
+        let analysis = inspection.analysis.nets.get(net_name).unwrap();
         assert_eq!(analysis.connected_islands.len(), 1, "{net_name}");
         let islands: Vec<_> = analysis.connected_islands[0]
             .iter()
@@ -945,7 +945,7 @@ fn preserves_non_naming_power_symbols() {
     power_flag.lib_id = "power:PWR_FLAG".to_string();
     power_flag.fields.get_mut("Value").unwrap().value = "PWR_FLAG".to_string();
     power_flag.at.x += 100.0;
-    for field in power_flag.fields.values_mut() {
+    for (_, field) in &mut power_flag.fields {
         field.at.x += 100.0;
     }
     document.pages[0].items.push(SchItem::Symbol(power_flag));
@@ -1079,7 +1079,7 @@ fn move_symbol(symbol: &mut Symbol, at: Point) {
     let dx = at.x - symbol.at.x;
     let dy = at.y - symbol.at.y;
     symbol.at = at;
-    for field in symbol.fields.values_mut() {
+    for (_, field) in &mut symbol.fields {
         field.at.x += dx;
         field.at.y += dy;
     }
@@ -1235,7 +1235,9 @@ fn repairing_a_missing_port_never_steals_a_label_from_another_page() {
         &document,
         &netlist,
         &inspection,
-        std::collections::BTreeSet::from([SchematicIssueKey::MissingPort("INPUT".to_string())]),
+        pcb_kicad_sch::collections::BTreeSet::from([SchematicIssueKey::MissingPort(
+            "INPUT".to_string(),
+        )]),
     )
     .unwrap()
     .apply(Some(&document))

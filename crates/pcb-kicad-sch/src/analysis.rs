@@ -1,6 +1,6 @@
 //! Comparison of independently reduced Zener and KiCad connectivity graphs.
 
-use std::collections::{BTreeMap, BTreeSet};
+use crate::collections::{BTreeMap, BTreeSet};
 
 use anyhow::Context;
 use pcb_sch::Schematic;
@@ -696,7 +696,7 @@ pub(crate) fn coarse_key(key: &SchematicIssueKey) -> SchematicIssueKey {
     | SchematicIssueKey::UnexpectedConnection { items, .. }
     | SchematicIssueKey::Shorted { items, .. } = &mut key
     {
-        items.clear();
+        *items = BTreeSet::new();
     }
     key
 }
@@ -895,8 +895,8 @@ fn managed_terminals_by_visibility(
                 continue;
             };
             let parsed = match definitions.entry(placed.library_key()) {
-                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::btree_map::Entry::Vacant(entry) => {
+                litemap::Entry::Occupied(entry) => entry.into_mut(),
+                litemap::Entry::Vacant(entry) => {
                     let definition = page
                         .library
                         .definitions
@@ -1056,7 +1056,7 @@ fn observed_component_locations(
             .or_default()
             .push(location.clone());
     }
-    for found in locations.values_mut() {
+    for (_, found) in &mut locations {
         found.sort();
     }
     locations
@@ -1274,7 +1274,9 @@ pub(crate) fn logical_name(group: &ConnectionGroup) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::BTreeMap, path::Path};
+    use std::path::Path;
+
+    use crate::collections::BTreeMap;
 
     use pcb_sch::{AttributeValue, Instance, InstanceRef, ModuleRef, Net};
 
@@ -1382,7 +1384,7 @@ mod tests {
             analysis,
             ConnectivityAnalysis {
                 components: BTreeMap::new(),
-                nets: BTreeMap::from([
+                nets: BTreeMap::from_iter([
                     (
                         "N".into(),
                         NetAnalysis {
@@ -1481,8 +1483,8 @@ mod tests {
             .unwrap()
             .analysis;
 
-        assert!(analysis.nets["N1"].is_disconnected());
-        assert!(!analysis.nets["GND"].is_disconnected());
+        assert!(analysis.nets.get("N1").unwrap().is_disconnected());
+        assert!(!analysis.nets.get("GND").unwrap().is_disconnected());
     }
 
     #[test]
@@ -1581,7 +1583,7 @@ mod tests {
             terminals: BTreeSet::from([terminal.clone()]),
             origins: BTreeSet::from([ConnectionOrigin::KiCadIsland(island.clone())]),
         };
-        let mut islands = BTreeMap::from([(
+        let mut islands = BTreeMap::from_iter([(
             island,
             PhysicalIsland {
                 pins: BTreeSet::from([
@@ -1619,16 +1621,18 @@ mod tests {
         group.terminals.insert(other.clone());
         not_connected.insert(other);
         islands
-            .values_mut()
+            .iter_mut()
             .next()
             .unwrap()
+            .1
             .pins
             .insert(PhysicalPinRef::new("page", "U2", "2", Point::default()));
         assert!(!check_open(&group, &islands, &not_connected));
         islands
-            .values_mut()
+            .iter_mut()
             .next()
             .unwrap()
+            .1
             .items
             .insert(ConnectivityItemRef::Wire {
                 page_id: "page".to_string(),
@@ -1695,7 +1699,7 @@ mod tests {
         let analysis = inspect_schematic(&document, &netlist).unwrap().analysis;
 
         assert!(analysis.is_equivalent(), "{:?}", analysis.issues());
-        assert_eq!(analysis.nets["GND"].connected_islands.len(), 1);
+        assert_eq!(analysis.nets.get("GND").unwrap().connected_islands.len(), 1);
     }
 
     #[test]
@@ -1816,7 +1820,7 @@ mod tests {
             on_board: true,
             in_pos_files: true,
             fields_autoplaced: false,
-            fields: BTreeMap::from([
+            fields: BTreeMap::from_iter([
                 (
                     "Reference".to_string(),
                     SymbolField::new("Reference", "#PWR", at),

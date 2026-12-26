@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use crate::collections::{BTreeMap, BTreeSet};
+use std::collections::HashMap;
 
 use anyhow::{Context, Result, bail};
 use pcb_sch::{

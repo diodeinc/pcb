@@ -1,5 +1,5 @@
+use crate::collections::{BTreeMap, BTreeSet};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, anyhow, bail};
 use petgraph::unionfind::UnionFind;
@@ -362,7 +362,7 @@ fn map_page_connectables<T: Send>(
         let mut definitions = BTreeMap::new();
         let (components, connectables) = collect_page_connectables(
             &instance,
-            instance_counts[instance.page.id.as_str()] > 1,
+            instance_counts[&instance.page.id.as_str()] > 1,
             &mut definitions,
             pin_visibility,
             &page_buses,
@@ -664,8 +664,8 @@ fn cached_symbol_definition<'a>(
     parsed: &'a mut BTreeMap<String, symbol::ParsedSymbolDefinition>,
 ) -> Result<&'a symbol::ParsedSymbolDefinition> {
     match parsed.entry(placed.library_key().to_owned()) {
-        std::collections::btree_map::Entry::Occupied(entry) => Ok(entry.into_mut()),
-        std::collections::btree_map::Entry::Vacant(entry) => {
+        litemap::Entry::Occupied(entry) => Ok(entry.into_mut()),
+        litemap::Entry::Vacant(entry) => {
             let definition = page
                 .library
                 .definitions
@@ -1176,7 +1176,8 @@ fn connection_groups(
             .push(item);
     }
     groups
-        .into_values()
+        .into_iter()
+        .map(|(_, value)| value)
         .enumerate()
         .filter_map(|(index, items)| {
             let mut names = BTreeSet::new();
@@ -1324,7 +1325,8 @@ fn merge_scoped_groups(groups: Vec<ScopedConnectionGroup>) -> Vec<ConnectionGrou
         entry.origins.extend(group.group.origins);
     }
     merged
-        .into_values()
+        .into_iter()
+        .map(|(_, value)| value)
         .filter(|group| !group.names.is_empty() || !group.terminals.is_empty())
         .collect()
 }

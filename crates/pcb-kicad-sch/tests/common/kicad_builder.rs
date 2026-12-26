@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use pcb_kicad_sch::collections::BTreeMap;
 
 use pcb_kicad_sch::{
     Junction, Label, LabelKind, LabelShape, PinInstance, Point, SchDocument, SchItem, SchPage,

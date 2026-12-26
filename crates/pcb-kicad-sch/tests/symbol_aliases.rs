@@ -1,6 +1,6 @@
 use crate::common;
 
-use std::collections::{BTreeMap, BTreeSet};
+use pcb_kicad_sch::collections::{BTreeMap, BTreeSet};
 use std::process::Command;
 use std::sync::Arc;
 
@@ -113,7 +113,7 @@ fn save_apply_reopen_preserves_distinct_native_alias_presentation() {
             managed(&applied, "R2.R").field_value("Value"),
             Some("explicit value")
         );
-        assert_eq!(defs(&applied)["Native_1"], alias);
+        assert_eq!(*defs(&applied).get("Native_1").unwrap(), alias);
         if keep_base {
             assert_eq!(defs(&applied)[&base_id], base);
         }
@@ -151,9 +151,11 @@ fn refreshing_one_shared_alias_does_not_change_the_other_instance() {
         let (first, second) = (managed(&applied, "R1.R"), managed(&applied, "R2.R"));
         assert_eq!(first.lib_id, base_id);
         assert_ne!(first.library_key(), second.library_key());
-        assert_eq!(defs(&applied)[second.library_key()], alias);
+        assert_eq!(*defs(&applied).get(second.library_key()).unwrap(), alias);
         assert!(
-            defs(&applied)[first.library_key()]
+            defs(&applied)
+                .get(first.library_key())
+                .unwrap()
                 .placed_pins(first)
                 .unwrap()
                 .iter()
@@ -200,7 +202,9 @@ fn stale_alias_pin_or_unit_interfaces_are_refreshed() {
                 .iter()
                 .map(|p| &p.number)
                 .collect::<BTreeSet<_>>(),
-            defs(&applied)[symbol.library_key()]
+            defs(&applied)
+                .get(symbol.library_key())
+                .unwrap()
                 .placed_pins(symbol)
                 .unwrap()
                 .iter()
@@ -208,7 +212,7 @@ fn stale_alias_pin_or_unit_interfaces_are_refreshed() {
                 .collect::<BTreeSet<_>>(),
             "pin instances must reference raw numbers in the retained definition"
         );
-        assert_eq!(defs(&applied)[symbol.library_key()], base);
+        assert_eq!(*defs(&applied).get(symbol.library_key()).unwrap(), base);
         assert!(!defs(&applied).contains_key("Native_1"));
         assert_reopen_unchanged(&applied, &netlist);
     }

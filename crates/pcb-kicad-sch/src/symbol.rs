@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use crate::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, anyhow, bail};
 use pcb_sexpr::Sexpr;
@@ -363,7 +363,7 @@ fn parse_pin(items: &[Sexpr]) -> Result<PlacedPin> {
     Ok(PlacedPin {
         name,
         number,
-        numbers,
+        numbers: numbers.into_iter().collect(),
         point,
         body_point,
         outward_spin: pin_outward_spin(rotation),
@@ -543,7 +543,7 @@ fn transform_spin(spin: LabelSpin, symbol: &Symbol) -> LabelSpin {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
+    use crate::collections::BTreeMap;
 
     use super::*;
     use crate::SymbolField;

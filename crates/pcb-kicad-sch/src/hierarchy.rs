@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use crate::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail};
 use pcb_sch::InstanceRef;
@@ -108,7 +108,10 @@ pub(crate) fn plan(
         .fold(
             BTreeMap::<String, BTreeSet<usize>>::new(),
             |mut modules, (module, pages)| {
-                modules.entry(module).or_default().extend(pages);
+                modules
+                    .entry(module)
+                    .or_default()
+                    .extend(pages.iter().copied());
                 modules
             },
         );
@@ -366,7 +369,7 @@ pub(crate) fn sync_instances(
                 (instance.page.id.clone(), None),
             ),
             Some((parent_id, sheet_id)) => {
-                let parent = page_of[parent_id];
+                let parent = page_of[&parent_id];
                 let sheet = parent
                     .items
                     .iter()

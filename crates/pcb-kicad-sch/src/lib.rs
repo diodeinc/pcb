@@ -9,6 +9,7 @@
 pub(crate) const CONNECTION_GRID_MM: f64 = 1.27;
 pub(crate) const GEOMETRY_EPS_MM: f64 = 1.0e-9;
 
+pub mod collections;
 mod component_slots;
 pub mod connectivity;
 mod cut;

@@ -1,5 +1,5 @@
 use crate::common;
-use std::collections::BTreeSet;
+use pcb_kicad_sch::collections::BTreeSet;
 
 use pcb_kicad_sch::{
     LabelKind, Point, SchItem, SchPage, Sheet, SymbolField,

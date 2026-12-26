@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use crate::collections::BTreeMap;
 
 use anyhow::{Context, Result, bail};
 use pcb_sexpr::{PatchSet, Sexpr, formatter::FormatMode};
@@ -130,7 +130,7 @@ enum ManagedValue<'a> {
 }
 
 fn managed_values(page: &SchPage) -> BTreeMap<String, ManagedValue<'_>> {
-    let mut values = BTreeMap::from([(
+    let mut values = BTreeMap::from_iter([(
         "lib_symbols".to_string(),
         ManagedValue::Library(&page.library),
     )]);
