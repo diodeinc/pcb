@@ -472,7 +472,6 @@ fn format_cycle_node(workspace: &WorkspaceInfo, url: &str) -> String {
 }
 
 pub fn execute(args: PublishArgs) -> Result<()> {
-    // Determine if we're publishing a board or packages based on path
     let path = args
         .path
         .as_ref()
@@ -495,12 +494,10 @@ pub fn execute(args: PublishArgs) -> Result<()> {
         bail!("--check needs an explicit --bump value");
     }
 
-    // If path ends in .zen, route to board publish
     if path.extension().is_some_and(|ext| ext == "zen") {
         return publish_board(&path, &args);
     }
 
-    // Otherwise, publish packages
     publish_packages(&path, &args)
 }
 
@@ -593,7 +590,6 @@ fn publish_board(zen_path: &Path, args: &PublishArgs) -> Result<()> {
     let tag_prefix = tags::compute_tag_prefix(Some(&package_relative_path), workspace.path());
     let current = tags::find_latest_version(&all_tags, &tag_prefix);
 
-    // Resolve bump type (interactive prompt if --bump was passed without a value)
     let bump = match bump {
         BumpType::Interactive => prompt_single_bump(&board_name, current.as_ref())?,
         BumpType::Infer => {
@@ -607,7 +603,6 @@ fn publish_board(zen_path: &Path, args: &PublishArgs) -> Result<()> {
     let next_version = compute_next_version(current.as_ref(), bump);
     let tag_name = tags::build_tag_name(&tag_prefix, &next_version);
 
-    // Build the release archive
     options.version = format!("v{next_version}");
     if args.check {
         release::check_board_release(board_path, options)?;
@@ -640,7 +635,6 @@ fn publish_board(zen_path: &Path, args: &PublishArgs) -> Result<()> {
         }
     }
 
-    // Create git tag
     git::create_tag(
         &workspace.root,
         &tag_name,
@@ -649,7 +643,6 @@ fn publish_board(zen_path: &Path, args: &PublishArgs) -> Result<()> {
     .context("Failed to create git tag")?;
     eprintln!("{} Created tag {}", "✓".green(), tag_name.bold());
 
-    // Push tag to remote
     if !args.no_push {
         eprintln!("Pushing tag to {}...", remote.cyan());
         git::push_tag(&workspace.root, &tag_name, &remote).context("Failed to push tag")?;
@@ -833,15 +826,12 @@ fn publish_packages(start_path: &Path, args: &PublishArgs) -> Result<()> {
         return Ok(());
     }
 
-    // Collect all bump info and show summary upfront
     let bump_map = collect_all_bumps(&workspace, &waves, args.bump)?;
 
-    // Show summary and confirm
     let all_tags_list = git::list_all_tags_vec(&workspace.root);
     print_publish_summary("Summary", &workspace, &bump_map, &all_tags_list);
     let plans = plan_publish_waves(&mut workspace, &bump_map, &waves, &all_tags_list)?;
 
-    // Skip confirmation if --no-push (local testing mode) or --yes
     if !args.no_push && !args.yes {
         let num_tags = bump_map.len();
         let prompt = format!("Publish and push {} tag(s) to {}?", num_tags, remote);
@@ -869,7 +859,6 @@ fn publish_packages(start_path: &Path, args: &PublishArgs) -> Result<()> {
         return Ok(());
     }
 
-    // If --no-push, just print summary and exit
     if args.no_push {
         guard.disarm();
         println!();

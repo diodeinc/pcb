@@ -342,10 +342,7 @@ mod tests {
         ];
 
         for spec in specs {
-            // Test serialization
             let json = serde_json::to_string(&spec).expect("Failed to serialize LoadSpec");
-
-            // Test deserialization
             let deserialized: LoadSpec =
                 serde_json::from_str(&json).expect("Failed to deserialize LoadSpec");
 

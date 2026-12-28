@@ -543,7 +543,6 @@ fn test_bom_capacitors_with_dielectric() {
 
 #[test]
 fn test_bom_skip_bom_filtering() {
-    // Test that components with skip_bom are excluded from BOM output
     let output = Sandbox::new()
         .write("pcb.toml", WORKSPACE_TOML)
         .write("boards/SkipBom.zen", SKIP_BOM_BOARD_ZEN)
@@ -580,7 +579,7 @@ TestPoint(name = "TP3", variant = "Pad_D1.0mm", P1 = Net("C"))
 
 #[test]
 fn test_bom_dnp_components() {
-    // Test that DNP components appear in BOM (dnp is for assembly, not procurement)
+    // DNP components still appear in BOM because `dnp` is for assembly, not procurement.
     let output = Sandbox::new()
         .write("pcb.toml", WORKSPACE_TOML)
         .write("boards/DnpBoard.zen", DNP_BOARD_ZEN)
@@ -594,7 +593,6 @@ fn test_bom_dnp_components() {
 
 #[test]
 fn test_bom_module_dnp_propagation() {
-    // Test that module-level dnp=True propagates to all child components
     let output = Sandbox::new()
         .write("pcb.toml", WORKSPACE_TOML)
         .write("boards/ModuleDnp.zen", MODULE_DNP_BOARD_ZEN)

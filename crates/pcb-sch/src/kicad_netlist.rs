@@ -578,9 +578,7 @@ pub fn serialize_fp_lib_table(layout_dir: &Path, libs: &HashMap<String, PathBuf>
     table.push_str("(fp_lib_table\n");
     table.push_str("  (version 7)\n");
 
-    // Determine an absolute base directory for diffing – if `layout_dir` is
-    // relative (e.g. just "layout"), anchor it to the current working
-    // directory so `diff_paths` has a common root with absolute `dir_path`s.
+    // Anchor relative `layout_dir` to cwd so `diff_paths` shares a root with absolute `dir_path`s.
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let base_dir = if layout_dir.is_absolute() {
         layout_dir.to_path_buf()
@@ -588,28 +586,16 @@ pub fn serialize_fp_lib_table(layout_dir: &Path, libs: &HashMap<String, PathBuf>
         cwd.join(layout_dir)
     };
 
-    // Collect libraries into a vector and sort by the library name to guarantee
-    // deterministic output ordering.  HashMap iteration order is non-deterministic
-    // (and even differs between architectures / Rust versions), so iterating over it
-    // directly would yield non-reproducible `fp-lib-table` files.
-
+    // Sort by library name for deterministic output.
     let mut libs_sorted: Vec<(&String, &PathBuf)> = libs.iter().collect();
     libs_sorted.sort_by(|a, b| a.0.cmp(b.0));
 
     for (lib_name, dir_path) in libs_sorted {
-        // Compute relative path for portability.
-        // 1st attempt: relative to `base_dir` (layout directory).
-        // 2nd attempt: relative to project root (`cwd`).
-        // Fallback: absolute path.
         let rel_path = diff_paths(dir_path, &base_dir)
             .or_else(|| diff_paths(dir_path, &cwd))
             .unwrap_or_else(|| dir_path.clone());
 
-        // Ensure we don't produce Windows-specific prefixes or double slashes in the URI.
-        let mut path_str = rel_path.display().to_string();
-
-        // Convert any back-slashes (Windows) to forward slashes for KiCad.
-        path_str = path_str.replace('\\', "/");
+        let mut path_str = rel_path.display().to_string().replace('\\', "/");
 
         // Strip Windows extended-length prefix (e.g. "//?/C:/...").
         if path_str.starts_with("//?/") {
@@ -621,11 +607,9 @@ pub fn serialize_fp_lib_table(layout_dir: &Path, libs: &HashMap<String, PathBuf>
             path_str.remove(0);
         }
 
-        // Construct final URI: use project-relative `${KIPRJMOD}` only for relative paths.
         let uri = if rel_path.is_relative() {
             format!("${{KIPRJMOD}}/{path_str}")
         } else {
-            // Absolute path – use it directly.
             path_str.clone()
         };
 
@@ -678,28 +662,17 @@ mod tests {
 
     #[test]
     fn test_escape_kicad_string() {
-        // Test basic string without special characters
         assert_eq!(escape_kicad_string("hello"), "hello");
-
-        // Test string with quotes
         assert_eq!(
             escape_kicad_string("hello \"world\""),
             "hello \\\"world\\\""
         );
-
-        // Test string with backslashes
         assert_eq!(escape_kicad_string("path\\to\\file"), "path\\\\to\\\\file");
-
-        // Test string with both quotes and backslashes
         assert_eq!(
             escape_kicad_string("\"C:\\Program Files\\test\""),
             "\\\"C:\\\\Program Files\\\\test\\\""
         );
-
-        // Test empty string
         assert_eq!(escape_kicad_string(""), "");
-
-        // Test string with multiple quotes
         assert_eq!(escape_kicad_string("\"\"\""), "\\\"\\\"\\\"");
     }
 
@@ -864,7 +837,6 @@ mod tests {
 
     #[test]
     fn test_format_array_as_csv() {
-        // Test array of strings
         let arr = vec![
             AttributeValue::String("IDLE".to_string()),
             AttributeValue::String("RUNNING".to_string()),
@@ -872,7 +844,6 @@ mod tests {
         ];
         assert_eq!(format_array_as_csv(&arr), "IDLE, RUNNING, STOPPED");
 
-        // Test array of numbers
         let arr = vec![
             AttributeValue::Number(1.0),
             AttributeValue::Number(2.0),
@@ -880,7 +851,6 @@ mod tests {
         ];
         assert_eq!(format_array_as_csv(&arr), "1, 2, 3");
 
-        // Test mixed array
         let arr = vec![
             AttributeValue::String("a".to_string()),
             AttributeValue::Number(123.0),
@@ -888,11 +858,9 @@ mod tests {
         ];
         assert_eq!(format_array_as_csv(&arr), "a, 123, true");
 
-        // Test empty array
         let arr: Vec<AttributeValue> = vec![];
         assert_eq!(format_array_as_csv(&arr), "");
 
-        // Test single element
         let arr = vec![AttributeValue::String("solo".to_string())];
         assert_eq!(format_array_as_csv(&arr), "solo");
     }
