@@ -662,7 +662,6 @@ mod tests {
 
         let graph = CircuitGraph::new(net_to_ports, component_pins, HashSet::new()).unwrap();
 
-        // Test multiple path queries
         let test_cases = vec![
             (("MCU", "VDD"), ("C1", "+")),
             (("MCU", "SDA"), ("BMI270", "SDA")),
@@ -686,11 +685,9 @@ mod tests {
 
     #[test]
     fn test_factor_tracking_efficiency() {
-        // Test that the pathfinding terminates efficiently even with larger circuits
         let mut net_to_ports = HashMap::new();
         let mut component_pins = HashMap::new();
 
-        // Create a larger test circuit with 10 components (smaller for testing)
         for i in 0..10 {
             let comp_name = format!("R{}", i);
             component_pins.insert(
@@ -699,7 +696,6 @@ mod tests {
             );
         }
 
-        // Create nets connecting adjacent components
         for i in 0..9 {
             let net_name = format!("NET_{}", i);
             net_to_ports.insert(
@@ -711,10 +707,8 @@ mod tests {
             );
         }
 
-        // Add an additional net to connect R0.A to something (so R0.A has both factors)
+        // Connect end ports to nets so R0.A and R9.B each have both component and net factors.
         net_to_ports.insert("START_NET".to_string(), vec![("R0", "A").into()]);
-
-        // Add an additional net to connect R9.B to something (so R9.B has both factors)
         net_to_ports.insert("END_NET".to_string(), vec![("R9", "B").into()]);
 
         let graph = CircuitGraph::new(net_to_ports, component_pins, HashSet::new()).unwrap();
@@ -731,21 +725,16 @@ mod tests {
 
         let duration = start_time.elapsed();
 
-        // Should complete quickly (under 100ms for this size)
         assert!(
             duration.as_millis() < 100,
             "Pathfinding took too long: {:?}",
             duration
         );
-
-        // Should find exactly one path (linear chain)
         assert_eq!(
             paths.len(),
             1,
             "Should find exactly one path in linear chain"
         );
-
-        // Path should have expected length (10 components = 20 ports in linear chain)
         assert_eq!(
             paths[0].len(),
             20,

@@ -866,7 +866,6 @@ mod tests {
 
     #[test]
     fn test_parse_kicad_stackup() {
-        // Simple stackup S-expression similar to KiCad format
         let kicad_content = r#"(kicad_pcb (setup (stackup (layer "F.Cu" (type "copper") (thickness 0.035)) (layer "dielectric 1" (type "core") (thickness 1.53) (material "FR4") (epsilon_r 4.6) (loss_tangent 0.02)) (layer "B.Cu" (type "copper") (thickness 0.035)) (copper_finish "ENIG"))))"#;
 
         let result = Stackup::from_kicad_pcb(kicad_content).unwrap();
@@ -876,9 +875,8 @@ mod tests {
         assert_eq!(stackup.copper_finish, Some(CopperFinish::Enig));
 
         let layers = stackup.layers.unwrap();
-        assert_eq!(layers.len(), 3); // F.Cu, dielectric, B.Cu
+        assert_eq!(layers.len(), 3);
 
-        // Check first layer (F.Cu)
         if let Layer::Copper { thickness, role } = &layers[0] {
             assert_eq!(*thickness, 0.035);
             assert!(matches!(role, CopperRole::Mixed));
@@ -886,7 +884,6 @@ mod tests {
             panic!("First layer should be copper");
         }
 
-        // Check second layer (dielectric)
         if let Layer::Dielectric {
             thickness,
             material,
@@ -985,7 +982,6 @@ mod tests {
 
     #[test]
     fn test_symmetric_validation_ignores_role() {
-        // Test that symmetric validation only checks thickness, not role
         let stackup = Stackup {
             materials: Some(vec![Material {
                 name: Some("FR4".to_string()),
@@ -997,7 +993,7 @@ mod tests {
             layers: Some(vec![
                 Layer::Copper {
                     thickness: 0.035,
-                    role: CopperRole::Signal, // Different role from bottom
+                    role: CopperRole::Signal,
                 },
                 Layer::Dielectric {
                     thickness: 1.53,
@@ -1006,7 +1002,7 @@ mod tests {
                 },
                 Layer::Copper {
                     thickness: 0.035,
-                    role: CopperRole::Power, // Different role from top, but same thickness
+                    role: CopperRole::Power,
                 },
             ]),
             silk_screen_color: None,
@@ -1014,7 +1010,6 @@ mod tests {
             copper_finish: None,
         };
 
-        // Should pass validation despite different roles
         let result = stackup.validate();
         assert!(
             result.is_ok(),
@@ -1025,14 +1020,12 @@ mod tests {
 
     #[test]
     fn test_parse_real_kicad_file() {
-        // Test with actual KiCad file if it exists
         let file_path = "../../../../demo/boards/DM0002/layout/layout.kicad_pcb";
         if let Ok(file_content) = std::fs::read_to_string(file_path) {
             let result = Stackup::from_kicad_pcb(&file_content);
             match result {
                 Ok(Some(stackup)) => {
                     println!("Parsed stackup: {:#?}", stackup);
-                    // Verify it has the expected structure
                     assert!(stackup.layers.is_some());
                     assert!(stackup.copper_finish.is_some());
                 }
@@ -1046,7 +1039,6 @@ mod tests {
 
     #[test]
     fn test_consecutive_dielectric_layers() {
-        // Test that consecutive dielectric layers are properly batched
         let stackup = Stackup {
             materials: Some(vec![
                 Material {
@@ -1124,19 +1116,15 @@ mod tests {
             ]),
         };
 
-        // Generate the KiCad stackup
         let sexpr_str = format_tree(&stackup.generate_stackup_expr(), FormatMode::Normal)
             .trim_end_matches('\n')
             .to_string();
 
-        // Verify the output contains sublayer markers
-        // The first group of 3 dielectrics should result in a single layer with 2 addsublayers
         assert!(
             sexpr_str.contains("addsublayer"),
             "Expected 'addsublayer' markers for consecutive dielectrics"
         );
 
-        // Count the number of dielectric layer entries (should be 3, not 6)
         let dielectric_count = sexpr_str.matches("\"dielectric ").count();
         assert_eq!(
             dielectric_count, 3,
@@ -1144,11 +1132,10 @@ mod tests {
             dielectric_count
         );
 
-        // Verify material properties are preserved
         assert!(sexpr_str.contains("RO4450F"));
         assert!(sexpr_str.contains("RO4350B"));
-        assert!(sexpr_str.contains("3.54")); // epsilon_r for RO4450F
-        assert!(sexpr_str.contains("3.48")); // epsilon_r for RO4350B
+        assert!(sexpr_str.contains("3.54"));
+        assert!(sexpr_str.contains("3.48"));
     }
 
     #[test]
@@ -1196,7 +1183,6 @@ mod tests {
 
     #[test]
     fn test_ground_role_maps_to_power_in_kicad() {
-        // Test that Ground role is mapped to "power" when generating KiCad output
         let stackup = Stackup {
             materials: Some(vec![Material {
                 name: Some("FR4".to_string()),
@@ -1217,7 +1203,7 @@ mod tests {
                 },
                 Layer::Copper {
                     thickness: 0.035,
-                    role: CopperRole::Ground, // Ground role
+                    role: CopperRole::Ground,
                 },
                 Layer::Dielectric {
                     thickness: 1.1,
@@ -1226,7 +1212,7 @@ mod tests {
                 },
                 Layer::Copper {
                     thickness: 0.035,
-                    role: CopperRole::Power, // Power role
+                    role: CopperRole::Power,
                 },
                 Layer::Dielectric {
                     thickness: 0.2,
@@ -1243,13 +1229,10 @@ mod tests {
             copper_finish: None,
         };
 
-        // Generate KiCad layers sexpr
         let layers_sexpr = format_tree(&stackup.generate_layers_expr(0), FormatMode::Normal)
             .trim_end_matches('\n')
             .to_string();
 
-        // Verify Ground role is written as "power" in KiCad format
-        // The output should contain "power" for both Ground and Power roles
         assert!(
             layers_sexpr.contains("signal"),
             "Expected 'signal' in layers output"
@@ -1258,13 +1241,11 @@ mod tests {
             layers_sexpr.contains("power"),
             "Expected 'power' in layers output for both Ground and Power roles"
         );
-        // Should NOT contain "ground" as a role string
         assert!(
             !layers_sexpr.contains(" ground)"),
             "Should not contain 'ground' role in KiCad output"
         );
 
-        // Verify the internal representation still has Ground
         if let Some(layers) = &stackup.layers {
             let copper_layers: Vec<_> = layers.iter().filter(|l| l.is_copper()).collect();
             if let Layer::Copper { role, .. } = copper_layers[1] {
@@ -1275,7 +1256,7 @@ mod tests {
 
     #[test]
     fn test_layer_json_round_trip() {
-        // Test that Layer serializes/deserializes correctly (regression test for untagged enum issue)
+        // Regression test for untagged enum deserialization of Layer.
         let copper_layer = Layer::Copper {
             thickness: 0.035,
             role: CopperRole::Mixed,
@@ -1293,7 +1274,6 @@ mod tests {
         let dielectric_parsed: Layer = serde_json::from_str(&dielectric_json).unwrap();
         assert_eq!(dielectric_layer, dielectric_parsed);
 
-        // Test parsing layers array (as generated by Zen stdlib)
         let layers_json = r#"[
             {"thickness":0.035,"role":"mixed"},
             {"thickness":0.2104,"material":"Prepreg","form":"prepreg"},
