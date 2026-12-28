@@ -8,6 +8,10 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 ## [Unreleased]
 
+### Added
+
+- JSON diagnostics from KiCad DRC, such as those of `pcb publish --check`, list the board `items` involved with their description, UUID and position.
+
 ## [0.4.122] - 2026-12-26
 
 ### Added

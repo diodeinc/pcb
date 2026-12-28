@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use log::warn;
 use pcb_zen_core::diagnostics::{Diagnostic, Diagnostics};
-use pcb_zen_core::lang::error::CategorizedDiagnostic;
+use pcb_zen_core::lang::error::{CategorizedDiagnostic, DiagnosticItem};
 use serde::{Deserialize, Serialize};
 use starlark::errors::EvalSeverity;
 use std::sync::Arc;
@@ -160,7 +160,17 @@ impl DrcViolation {
         };
 
         // Create categorized diagnostic
-        let categorized = CategorizedDiagnostic::new(message.clone(), kind.clone())?;
+        let categorized = CategorizedDiagnostic::new(message.clone(), kind.clone())?.with_items(
+            self.items
+                .iter()
+                .map(|item| DiagnosticItem {
+                    description: item.description.clone(),
+                    uuid: item.uuid.clone(),
+                    x: item.pos.x,
+                    y: item.pos.y,
+                })
+                .collect(),
+        );
 
         // Build diagnostic
         Ok(Diagnostic {
@@ -181,6 +191,7 @@ impl DrcViolation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pcb_zen_core::diagnostics::DiagnosticReport;
 
     const SAMPLE_DRC_JSON: &str = r#"{
         "$schema": "https://schemas.kicad.org/drc.v1.json",
@@ -246,6 +257,18 @@ mod tests {
         assert_eq!(d1.path, "layout/layout.kicad_pcb");
         assert!(d1.body.contains("Clearance violation"));
         assert!(d1.body.contains("Track [MCU.QSPI_IO3]"));
+
+        // The report names each item, so a viewer can find it on the board
+        let report = serde_json::to_value(DiagnosticReport::from_diagnostic(d1)).unwrap();
+        assert_eq!(
+            report["items"][1],
+            serde_json::json!({
+                "description": "Via [MCU.QSPI_CLK] on F.Cu - B.Cu",
+                "uuid": "cb5a5146-4eb1-449e-997e-a7851cb3090e",
+                "x": 137.840388,
+                "y": 105.325,
+            })
+        );
 
         // Check second diagnostic (warning)
         let d2 = &diagnostics.diagnostics[1];
