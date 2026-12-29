@@ -1326,10 +1326,8 @@ mod tests {
                 r#"<Set geometry="via-padstack" net="GND"><Hole name="standalone-via""#,
             )
             .replacen(
-                r#"<LayerFeature layerRef="TOP">
-          <Set>"#,
-                r#"<LayerFeature layerRef="TOP">
-          <Set net="VCC">"#,
+                r#"<Set><Pad padstackDefRef="smt-padstack"><Location x="2" y="2"/>"#,
+                r#"<Set net="VCC"><Pad padstackDefRef="smt-padstack"><Location x="2" y="2"/>"#,
                 1,
             );
         let IpcScene {
