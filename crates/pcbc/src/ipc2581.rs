@@ -676,6 +676,14 @@ struct PopulationArgs {
     populate: Vec<String>,
 }
 
+/// Write a 3D model of the board in `file` to `output`, but never over `file`.
+fn write_model(file: &Path, output: &Path, model: &[u8]) -> anyhow::Result<()> {
+    if output.exists() && file.canonicalize().ok() == output.canonicalize().ok() {
+        anyhow::bail!("Output {} is the board itself", output.display());
+    }
+    std::fs::write(output, model).with_context(|| format!("Failed to write {}", output.display()))
+}
+
 pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> {
     utils::color::init_color();
 
@@ -1245,8 +1253,7 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
             for warning in &report.warnings {
                 eprintln!("warning: {warning}");
             }
-            std::fs::write(&output, step)
-                .with_context(|| format!("Failed to write {}", output.display()))
+            write_model(&file, &output, &step)
         }),
         Commands::Gltf { file, output } => pcb_ir::pool().install(|| {
             let xml = utils::file::load_ipc_file(&file)?;
@@ -1270,8 +1277,7 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
             for warning in &report.warnings {
                 eprintln!("warning: {warning}");
             }
-            std::fs::write(&output, glb)
-                .with_context(|| format!("Failed to write {}", output.display()))
+            write_model(&file, &output, &glb)
         }),
         Commands::Render(RenderArgs {
             file,

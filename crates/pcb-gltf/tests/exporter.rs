@@ -1201,6 +1201,7 @@ fn a_scene_draws_the_same_with_a_manifest_of_its_own() {
         json!({ "node": 2, "index": 0 })
     );
     assert_eq!(models(&from_scene), models(&from_board));
+    assert_eq!(scene.stats["pcb"]["complete"], true);
 }
 
 fn export_raw(text: &str, options: &Options, cache: &pcb_gltf::ModelCache) -> (Vec<u8>, Report) {

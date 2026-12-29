@@ -462,7 +462,7 @@ pub(crate) enum Source<'a> {
         board: &'a Board<'a>,
         options: &'a Options,
     },
-    /// The manifest itself, but for its footprints' models.
+    /// The manifest itself, but for what became of the models.
     Manifest(Value),
 }
 
@@ -652,6 +652,7 @@ pub(crate) fn write(
             if let Some(footprints) = manifest["footprints"].as_array_mut() {
                 pcb_step::manifest::add_models(footprints, scene, &instance);
             }
+            manifest["complete"] = scene.coverage.is_complete().into();
             manifest
         }
     };

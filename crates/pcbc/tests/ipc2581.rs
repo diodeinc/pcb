@@ -261,3 +261,36 @@ fn accuracy_reaches_ipc_manufacturing_geometry() {
         "elliptical copper must exercise the requested accuracy"
     );
 }
+
+#[test]
+fn model_exports_refuse_the_board_as_output() {
+    let temp = tempfile::tempdir().unwrap();
+    let board = temp.path().join("board.xml");
+    let xml = std::fs::read_to_string(fixture()).unwrap().replacen(
+        r#"<Step name="board" type="BOARD">"#,
+        r#"<Stackup name="s" overallThickness="1.2" whereMeasured="MASK"/>
+      <Step name="board" type="BOARD">"#,
+        1,
+    );
+    std::fs::write(&board, &xml).unwrap();
+    for format in ["step", "gltf"] {
+        let export = |output: PathBuf| {
+            Command::new(env!("CARGO_BIN_EXE_pcbc"))
+                .args(["ipc", format])
+                .arg(&board)
+                .arg("--output")
+                .arg(output)
+                .output()
+                .unwrap()
+        };
+        let refused = export(temp.path().join(".").join("board.xml"));
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(!refused.status.success());
+        assert!(stderr.contains("is the board itself"), "{stderr}");
+        assert_eq!(std::fs::read_to_string(&board).unwrap(), xml);
+
+        let written = export(temp.path().join(format));
+        let stderr = String::from_utf8_lossy(&written.stderr);
+        assert!(written.status.success(), "{stderr}");
+    }
+}

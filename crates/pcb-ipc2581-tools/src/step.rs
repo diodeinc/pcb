@@ -245,7 +245,22 @@ fn board_manifest(design: &Design, stackup: &StackupDetails, section: &BoardSect
             })
         })
         .collect();
-    if position(0) > position(1) && position(1).is_some() {
+    let dielectric = |layers: &[StackupLayerInfo]| -> f64 {
+        let dielectrics = layers.iter().filter(|l| l.layer_type.is_dielectric());
+        dielectrics.filter_map(|l| l.thickness_mm).sum()
+    };
+    // One foil alone is known by the side of it the core is on.
+    let bottom_first = match (position(0), position(1)) {
+        (Some(top), Some(bottom)) => top > bottom,
+        (Some(top), None) => {
+            dielectric(&stackup.layers[..top]) > dielectric(&stackup.layers[top..])
+        }
+        (None, Some(bottom)) => {
+            dielectric(&stackup.layers[..bottom]) < dielectric(&stackup.layers[bottom..])
+        }
+        (None, None) => false,
+    };
+    if bottom_first {
         layers.reverse();
     }
     let (bottom, top) = section.surface;
@@ -743,32 +758,60 @@ mod tests {
         );
     }
 
-    #[test]
-    fn the_core_is_what_the_stackup_lists_between_the_outer_foils() {
-        let layer = |name: &str, thickness: f64, sequence: u32| {
-            format!(
-                r#"<StackupLayer layerOrGroupRef="{name}" thickness="{thickness}" sequence="{sequence}"/>"#
-            )
-        };
-        let core = |rows: &[(&str, f64)]| {
-            let stackup = (rows.iter().enumerate())
-                .map(|(i, (name, thickness))| layer(name, *thickness, i as u32))
-                .collect::<String>();
-            let xml = file()
-                .0
-                .replace(
-                    r#"<Stackup name="s" overallThickness="1.2" whereMeasured="MASK"/>"#,
-                    &format!(
-                        r#"<Stackup name="s" overallThickness="1.2" whereMeasured="MASK"><StackupGroup name="g" thickness="1.2">{stackup}</StackupGroup></Stackup>"#
-                    ),
+    /// [`file`] with the layers `rows` name, and their thicknesses, as its stackup.
+    fn with_stackup(rows: &[(&str, f64)]) -> String {
+        let stackup = (rows.iter().enumerate())
+            .map(|(sequence, (name, thickness))| {
+                format!(
+                    r#"<StackupLayer layerOrGroupRef="{name}" thickness="{thickness}" sequence="{sequence}"/>"#
                 )
-                .replace(
-                    r#"<Layer name="IN1""#,
-                    r#"<Layer name="D1" layerFunction="DIELCORE" side="INTERNAL" polarity="POSITIVE"/>
+            })
+            .collect::<String>();
+        file()
+            .0
+            .replace(
+                r#"<Stackup name="s" overallThickness="1.2" whereMeasured="MASK"/>"#,
+                &format!(
+                    r#"<Stackup name="s" overallThickness="1.2" whereMeasured="MASK"><StackupGroup name="g" thickness="1.2">{stackup}</StackupGroup></Stackup>"#
+                ),
+            )
+            .replace(
+                r#"<Layer name="IN1""#,
+                r#"<Layer name="D1" layerFunction="DIELCORE" side="INTERNAL" polarity="POSITIVE"/>
       <Layer name="D2" layerFunction="DIELCORE" side="INTERNAL" polarity="POSITIVE"/>
       <Layer name="IN1""#,
-                );
-            let IpcScene { scene, .. } = built(&xml);
+            )
+    }
+
+    #[test]
+    fn the_manifest_lists_the_stackup_from_the_top_down() {
+        let listed = |rows: &[(&str, f64)], missing: &str| -> Vec<String> {
+            let xml = with_stackup(rows).replace(
+                &format!(r#"<Layer name="{missing}" layerFunction="SIGNAL" side="{missing}""#),
+                &format!(r#"<Layer name="{missing}" layerFunction="SIGNAL" side="INTERNAL""#),
+            );
+            let layers = &built(&xml).manifest["board"]["stackup"]["layers"];
+            (layers.as_array().unwrap().iter())
+                .map(|layer| layer["name"].as_str().unwrap().to_owned())
+                .collect()
+        };
+        let (top, core, bottom) = (("TOP", 0.035), ("D1", 1.0), ("BOTTOM", 0.035));
+        for (rows, missing) in [
+            (&[top, core, bottom][..], ""),
+            (&[top, core][..], "BOTTOM"),
+            (&[core, bottom][..], "TOP"),
+        ] {
+            let names: Vec<_> = rows.iter().map(|(name, _)| *name).collect();
+            let reversed: Vec<_> = rows.iter().rev().copied().collect();
+            assert_eq!(listed(rows, missing), names);
+            assert_eq!(listed(&reversed, missing), names);
+        }
+    }
+
+    #[test]
+    fn the_core_is_what_the_stackup_lists_between_the_outer_foils() {
+        let core = |rows: &[(&str, f64)]| {
+            let IpcScene { scene, .. } = built(&with_stackup(rows));
             let [body] = solids(&scene, LayerKind::Body)[..] else {
                 panic!("one body solid");
             };
