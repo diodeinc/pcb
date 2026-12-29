@@ -38,6 +38,30 @@
           workspaceCargo.workspace.package.version
         else
           version;
+      opensshOverlay =
+        final: prev:
+        let
+          version = "10.7p2";
+        in
+        {
+          openssh =
+            if prev.lib.versionOlder prev.openssh.version version then
+              prev.openssh.overrideAttrs (old: {
+                inherit version;
+                src = final.fetchurl {
+                  url = "mirror://openbsd/OpenSSH/portable/openssh-${version}.tar.gz";
+                  hash = "sha256-FvkQB64LlzC6+qLV8uzwheA+gV0sQoPDJbS/uyDRJGA=";
+                };
+                patches = builtins.filter (
+                  p: !prev.lib.hasSuffix "openssh-auth-passwd-include-stdlib.patch" (toString p)
+                ) (old.patches or [ ]);
+                configureFlags = map (
+                  f: if f == "--with-ldns" then "--with-experimental-ldns" else f
+                ) (old.configureFlags or [ ]);
+              })
+            else
+              prev.openssh;
+        };
       pkgsFor =
         system:
         import nixpkgs {
@@ -161,7 +185,10 @@
         let
           pkgs = import nixpkgs {
             inherit system;
-            overlays = [ rust-overlay.overlays.default ];
+            overlays = [
+              rust-overlay.overlays.default
+              opensshOverlay
+            ];
           };
           rust = pkgs.rust-bin.fromRustupToolchain (
             (lib.importTOML ./rust-toolchain.toml).toolchain
