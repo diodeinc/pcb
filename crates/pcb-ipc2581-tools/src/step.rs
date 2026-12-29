@@ -205,12 +205,6 @@ fn board_manifest(design: &Design, stackup: &StackupDetails, section: &BoardSect
         let layer = design.layer_definition(section.copper[side]?)?;
         Some(design.resolve(layer.name))
     };
-    let position = |side: usize| {
-        stackup
-            .layers
-            .iter()
-            .position(|l| Some(&*l.name) == name(side))
-    };
     let mut layers: Vec<Value> = (stackup.layers.iter())
         .map(|layer| {
             let definition = design
@@ -245,22 +239,23 @@ fn board_manifest(design: &Design, stackup: &StackupDetails, section: &BoardSect
             })
         })
         .collect();
-    let dielectric = |layers: &[StackupLayerInfo]| -> f64 {
-        let dielectrics = layers.iter().filter(|l| l.layer_type.is_dielectric());
-        dielectrics.filter_map(|l| l.thickness_mm).sum()
-    };
-    // One foil alone is known by the side of it the core is on.
-    let bottom_first = match (position(0), position(1)) {
-        (Some(top), Some(bottom)) => top > bottom,
-        (Some(top), None) => {
-            dielectric(&stackup.layers[..top]) > dielectric(&stackup.layers[top..])
-        }
-        (None, Some(bottom)) => {
-            dielectric(&stackup.layers[..bottom]) < dielectric(&stackup.layers[bottom..])
-        }
-        (None, None) => false,
-    };
-    if bottom_first {
+    // A file may list its stackup from either end. The layers' sides say
+    // which: each pair of rows is in order, out of order, or says nothing.
+    let ranks: Vec<i32> = (layers.iter())
+        .map(|layer| match layer["side"].as_str() {
+            Some("Front") => 0,
+            Some("Back") => 2,
+            _ => 1,
+        })
+        .collect();
+    let order: i32 = (ranks.iter().enumerate())
+        .flat_map(|(i, above)| {
+            ranks[i + 1..]
+                .iter()
+                .map(move |below| (below - above).signum())
+        })
+        .sum();
+    if order < 0 {
         layers.reverse();
     }
     let (bottom, top) = section.surface;
@@ -779,6 +774,7 @@ mod tests {
                 r#"<Layer name="IN1""#,
                 r#"<Layer name="D1" layerFunction="DIELCORE" side="INTERNAL" polarity="POSITIVE"/>
       <Layer name="D2" layerFunction="DIELCORE" side="INTERNAL" polarity="POSITIVE"/>
+      <Layer name="COVER" layerFunction="DIELCOVERLAY" side="TOP" polarity="POSITIVE"/>
       <Layer name="IN1""#,
             )
     }
@@ -795,8 +791,11 @@ mod tests {
                 .map(|layer| layer["name"].as_str().unwrap().to_owned())
                 .collect()
         };
-        let (top, core, bottom) = (("TOP", 0.035), ("D1", 1.0), ("BOTTOM", 0.035));
+        let (top, core, bottom) = (("TOP", 0.035), ("D1", 0.025), ("BOTTOM", 0.035));
+        // Dielectrics can be on either side of a lone foil, and thicker outside it.
+        let cover = ("COVER", 0.05);
         for (rows, missing) in [
+            (&[cover, top, core][..], "BOTTOM"),
             (&[top, core, bottom][..], ""),
             (&[top, core][..], "BOTTOM"),
             (&[core, bottom][..], "TOP"),
