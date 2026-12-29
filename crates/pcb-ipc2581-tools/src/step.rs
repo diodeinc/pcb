@@ -286,11 +286,18 @@ fn inner_copper(
             Some((id, layer.thickness_mm.filter(|mm| *mm > 0.0)))
         })
         .collect();
+    let find = |id: LayerId| listed.iter().find(|row| row.0 == Some(id));
     let declared: Vec<LayerId> = (design.copper_stack().into_iter())
         .filter_map(|name| design.layer_id(design.resolve(name)))
         .filter(|id| !section.copper.contains(&Some(*id)))
+        // Other copper on an outer side is an inner layer only if listed as one.
+        .filter(|id| {
+            let side = design
+                .layer_definition(*id)
+                .map(|layer| ir_side(layer.side));
+            find(*id).is_some() || !matches!(side, Some(Side::Top | Side::Bottom))
+        })
         .collect();
-    let find = |id: LayerId| listed.iter().find(|row| row.0 == Some(id));
     if declared.iter().any(|id| find(*id).is_none()) {
         listed = (declared.iter())
             .map(|id| (Some(*id), find(*id).and_then(|row| row.1)))
@@ -1344,12 +1351,20 @@ mod tests {
             assert_eq!(heights(&with_stackup(rows)), json!(inner), "{rows:?}");
             assert_eq!(heights(&with_stackup(&reversed)), json!(inner), "{rows:?}");
         }
-        // Nor any layer.
+        // A second copper layer on top, which the stackup does not list, is not
+        // an inner one.
+        let rows = [top, ("D1", 0.2), ("IN1", 0.02), ("D2", 0.8), bottom];
+        let xml = with_stackup(&rows).replace(
+            r#"<Layer name="IN1""#,
+            r#"<Layer name="AUX" layerFunction="SIGNAL" side="TOP" polarity="POSITIVE"/>
+      <Layer name="IN1""#,
+        );
+        assert_eq!(heights(&xml), json!([0.8, 0.82]));
+        // The file may not list any layer.
         assert_eq!(heights(&file().0), json!([0.5475, 0.5825]));
 
         // One that leaves a layer out does not say where it is, but the board
         // still has it, and holes still end there.
-        let rows = [top, ("D1", 0.2), ("IN1", 0.02), ("D2", 0.8), bottom];
         let xml = with_stackup(&rows)
             .replace(
                 r#"<Layer name="BLIND""#,
