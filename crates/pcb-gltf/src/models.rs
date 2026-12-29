@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use glam::Vec3;
 use pcb_step::scene::{Model, Scene};
-use pcb_step::{Board, ModelError, ModelFormat, Options, Report, content_hash};
+use pcb_step::{LoadModel, ModelError, ModelFormat, Report, content_hash};
 use rayon::prelude::*;
 use triangulate::colored_mesh::{ColoredSubmesh, SurfaceMaterial, tessellate_step_bytes};
 
@@ -56,16 +56,11 @@ struct Payload<'a> {
     scale: f64,
 }
 
-pub(crate) fn tessellate(
-    board: &Board,
-    options: &Options,
-    scene: &Scene,
-    cache: &ModelCache,
-) -> Models {
+pub(crate) fn tessellate(load: &LoadModel, scene: &Scene, cache: &ModelCache) -> Models {
     let loaded: Vec<_> = scene
         .models
         .par_iter()
-        .map(|model| board.load_model(&options.models, &model.file))
+        .map(|model| load(&model.file))
         .collect();
 
     let mut report = Report::default();

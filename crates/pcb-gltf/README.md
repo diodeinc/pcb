@@ -166,6 +166,15 @@ scene's millimetres:
   AABB of placed model/proxy), `footprintBounds` (3D AABB of pads), and its
   models' statuses with the `instance: {node, index}` that draws each.
 
+`pcb ipc gltf` writes the same meshes and schema from an IPC-2581 file, with
+inner copper always included and layers under the file's own names. The
+manifest leaves out what the file does not give: `syntheticOutline`, a
+footprint's `uuid`, `path`, `description`, `properties`, `proxy`, `boardOnly`
+and `excludeFrom*`, and the stackup's `dielectricConstraints`,
+`edgeConnector`, `castellatedPads` and `edgePlating`. Inner copper the
+stackup gives no thickness is 0.035 mm, and dielectrics without one share
+what is left of the core.
+
 Each model node's `extras.references` names the footprint of each instance,
 so a picked `instanceId` maps to a reference. Each board primitive's `extras`
 names its `layer` and `side`; copper and non-barrel pad primitives also carry

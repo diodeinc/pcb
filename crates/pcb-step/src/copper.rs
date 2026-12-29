@@ -27,7 +27,7 @@ use crate::outline::{Edge, Frame, Loop, Solid, crosses, orient};
 use crate::rings::{IndexedRing, loops_of, polygons_of};
 
 /// KiCad's plating thickness for through holes.
-pub(crate) const PLATING: f64 = 0.025;
+pub const PLATING: f64 = 0.025;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct CopperOptions {

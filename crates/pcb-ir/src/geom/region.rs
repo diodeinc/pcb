@@ -262,7 +262,7 @@ impl ContourSet {
         self.ring_bounds[index]
     }
 
-    pub(crate) fn bounded_rings(&self) -> impl Iterator<Item = (&[[f64; 2]], BBox)> {
+    pub fn bounded_rings(&self) -> impl Iterator<Item = (&[[f64; 2]], BBox)> {
         self.rings().zip(self.ring_bounds.iter().copied())
     }
 

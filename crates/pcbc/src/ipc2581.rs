@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use pcb_ipc2581_tools::accessors::{CharacteristicsData, IpcAccessor};
 use pcb_ipc2581_tools::commands::bom::{emit_jlc_bom_csv, extract_bom_lines};
+use pcb_ipc2581_tools::step::IpcScene;
 use pcb_ipc2581_tools::{
     BoardSide, LayoutTarget, OutputFormat, RenderFormat, UnitFormat, ViewMode, commands,
     manufacturing, utils,
@@ -161,6 +162,16 @@ enum Commands {
         #[arg(value_hint = clap::ValueHint::FilePath)]
         file: PathBuf,
         /// Output STEP file path
+        #[arg(short, long, value_hint = clap::ValueHint::FilePath)]
+        output: PathBuf,
+    },
+    /// Export the board as a GLB file for 3D viewers, with what `pcb gltf export`
+    /// draws: every copper layer, plated barrels, paste, mask, legend and models
+    Gltf {
+        /// IPC-2581 XML file to export from
+        #[arg(value_hint = clap::ValueHint::FilePath)]
+        file: PathBuf,
+        /// Output GLB file path
         #[arg(short, long, value_hint = clap::ValueHint::FilePath)]
         output: PathBuf,
     },
@@ -664,6 +675,14 @@ struct PopulationArgs {
     /// Designators to populate
     #[arg(long, value_delimiter = ',', value_name = "REFDES")]
     populate: Vec<String>,
+}
+
+/// Write a 3D model of the board in `file` to `output`, but never over `file`.
+fn write_model(file: &Path, output: &Path, model: &[u8]) -> anyhow::Result<()> {
+    if output.exists() && file.canonicalize().ok() == output.canonicalize().ok() {
+        anyhow::bail!("Output {} is the board itself", output.display());
+    }
+    std::fs::write(output, model).with_context(|| format!("Failed to write {}", output.display()))
 }
 
 pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> {
@@ -1235,9 +1254,34 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
             for warning in &report.warnings {
                 eprintln!("warning: {warning}");
             }
-            std::fs::write(&output, step)
-                .with_context(|| format!("Failed to write {}", output.display()))
+            write_model(&file, &output, &step)
         }),
+        Commands::Gltf { file, output } => {
+            // On every core, not `pcb_ir::pool()`: a viewer waits for this, and
+            // more threads add little to its memory.
+            let xml = utils::file::load_ipc_file(&file)?;
+            let name = file.file_stem().map_or("board".into(), |s| s.to_string_lossy());
+            let IpcScene {
+                mut scene,
+                models,
+                manifest,
+            } = pcb_ipc2581_tools::step::scene(&xml, resolution, true)?;
+            let mut glb = Vec::new();
+            let mut report = pcb_step::Report::default();
+            pcb_gltf::export_scene(
+                &mut scene,
+                &|file| models.load(file),
+                &name,
+                manifest,
+                &pcb_gltf::ModelCache::from_env(),
+                &mut glb,
+                &mut report,
+            )?;
+            for warning in &report.warnings {
+                eprintln!("warning: {warning}");
+            }
+            write_model(&file, &output, &glb)
+        }
         Commands::Render(RenderArgs {
             file,
             layer,

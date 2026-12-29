@@ -76,7 +76,8 @@ impl Material {
 /// Board materials: KiCad's layer colours read as sRGB, as its VRML export
 /// reads them. Exposed copper, pads included, takes the finish colour
 /// `copper`, as in KiCad's VRML export; STEP keeps KiCad's STEP colours.
-fn layer_material(layer: &Layer, copper: [f64; 3]) -> Material {
+/// Without `copper`, a copper layer keeps its own colour.
+fn layer_material(layer: &Layer, copper: Option<[f64; 3]>) -> Material {
     let (metallic, roughness) = match layer.kind {
         LayerKind::Body => (0.0, 0.8),
         // Not metallic: without an environment map, metal renders black.
@@ -85,11 +86,9 @@ fn layer_material(layer: &Layer, copper: [f64; 3]) -> Material {
         LayerKind::Soldermask { .. } => (0.0, 0.4),
         LayerKind::Paste { .. } => (0.0, 0.7),
     };
-    let srgb = if layer.kind.is_copper() {
-        copper
-    } else {
-        layer.color
-    };
+    let srgb = copper
+        .filter(|_| layer.kind.is_copper())
+        .unwrap_or(layer.color);
     let [r, g, b] = srgb.map(|c| srgb_to_linear(c as f32));
     Material {
         // Opaque silkscreen, as in KiCad's VRML export.
@@ -457,16 +456,32 @@ fn matrix(m: DMat4) -> Value {
 
 const PROXY_COLOR: [f32; 4] = [0.85, 0.35, 0.2, 0.6];
 
+/// Where a scene's manifest comes from.
+pub(crate) enum Source<'a> {
+    Kicad {
+        board: &'a Board<'a>,
+        options: &'a Options,
+    },
+    /// The manifest itself, but for the bounds and what became of the models.
+    Manifest(Value),
+}
+
 pub(crate) fn write(
-    board: &Board,
-    options: &Options,
+    name: &str,
+    source: Source,
     scene: &Scene,
     layers: &[Primitive],
     models: &Models,
     sink: &mut dyn Write,
 ) -> Result<()> {
-    let name = options.name.as_str();
-    let copper = board.copper_color();
+    let (copper, copper_layers) = match &source {
+        Source::Kicad { board, .. } => (Some(board.copper_color()), board.copper_layers().to_vec()),
+        Source::Manifest(manifest) => {
+            let names = manifest["board"]["copperLayers"].as_array();
+            let names = names.into_iter().flatten().filter_map(Value::as_str);
+            (None, names.collect())
+        }
+    };
     let board_layers: Vec<(&Layer, &Primitive)> = scene
         .layers
         .iter()
@@ -510,7 +525,6 @@ pub(crate) fn write(
     let mut children = Vec::new();
 
     if !board_layers.is_empty() {
-        let copper_layers = board.copper_layers();
         let primitives: Vec<Value> = board_layers
             .iter()
             .zip(&board_encoded)
@@ -527,7 +541,7 @@ pub(crate) fn write(
                     ..layer_material(layer, copper)
                 };
                 let mut primitive = gltf.primitive(encoded, material);
-                primitive["extras"] = layer_extras(layer, copper_layers);
+                primitive["extras"] = layer_extras(layer, &copper_layers);
                 primitive
             })
             .collect();
@@ -621,17 +635,30 @@ pub(crate) fn write(
         children.push(nodes.len() - 1);
     }
 
-    let geometry_bounds = compute_geometry_bounds(scene, &board_layers, models);
-    let manifest =
-        pcb_step::manifest::manifest(board, options, scene, &geometry_bounds, &|coverage| {
-            drawn.get(&coverage).cloned()
-        });
-    if children.is_empty() {
-        ensure!(
+    let empty_is_valid = match &source {
+        Source::Kicad { board, options } => {
             options.outline == OutlinePolicy::Synthesize
-                || (board.is_standalone_footprint() && !pcb_step::scene::selects_nothing(options)),
-            pcb_step::Error::NothingToExport
-        );
+                || (board.is_standalone_footprint() && !pcb_step::scene::selects_nothing(options))
+        }
+        Source::Manifest(_) => false,
+    };
+    let instance = |coverage| drawn.get(&coverage).cloned();
+    let bounds = compute_geometry_bounds(scene, &board_layers, models);
+    let manifest = match source {
+        Source::Kicad { board, options } => {
+            pcb_step::manifest::manifest(board, options, scene, &bounds, &instance)
+        }
+        Source::Manifest(mut manifest) => {
+            if let Some(footprints) = manifest["footprints"].as_array_mut() {
+                pcb_step::manifest::add_models(footprints, scene, &instance);
+            }
+            manifest["complete"] = scene.coverage.is_complete().into();
+            pcb_step::manifest::add_bounds(&mut manifest, &bounds);
+            manifest
+        }
+    };
+    if children.is_empty() {
+        ensure!(empty_is_valid, pcb_step::Error::NothingToExport);
         return write_glb(
             json!({
                 "asset": { "version": "2.0", "generator": "pcb-gltf" },
