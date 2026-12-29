@@ -146,9 +146,12 @@ pub fn extract_bom_lines(accessor: &IpcAccessor) -> Vec<BomLine> {
                 }
                 lines.push(BomLine {
                     designator: designator.to_string(),
+                    // An item that groups several parts states one path, as
+                    // KiCad writes it, and a path identifies one part.
                     path: characteristics
                         .path
                         .clone()
+                        .filter(|_| item.reference_designators().nth(1).is_none())
                         .unwrap_or_else(|| format!("ipc::{designator}")),
                     mpn: avl.primary_mpn.clone(),
                     manufacturer: avl.primary_manufacturer.clone(),

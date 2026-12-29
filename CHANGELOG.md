@@ -12,6 +12,10 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 - JSON diagnostics from KiCad DRC, such as those of `pcb publish --check`, list the board `items` involved with their description, UUID and position.
 
+### Fixed
+
+- `pcb ipc bom` lists every part of a BOM item that groups several, as KiCad's IPC-2581 export does, instead of one part per item.
+
 ## [0.4.122] - 2026-12-26
 
 ### Added
