@@ -926,10 +926,14 @@ impl Hole {
 fn holes(design: &Design, copper: &[CopperLayer], resolution: Resolution) -> Result<Vec<Hole>> {
     let outer = outer_copper(design)?;
     let last = copper.len() - 1;
+    // A layer the scene does not draw may still say which side it is on.
     let position = |name: Symbol| {
-        copper.iter().position(|layer| {
-            (layer.id.and_then(|id| design.layer_definition(id)))
-                .is_some_and(|layer| layer.name == name)
+        let id = design.layer_id(design.resolve(name))?;
+        let drawn = copper.iter().position(|layer| layer.id == Some(id));
+        drawn.or_else(|| match ir_side(design.layer_definition(id)?.side) {
+            Side::Top => Some(0),
+            Side::Bottom => Some(last),
+            _ => None,
         })
     };
     let mut holes = Vec::new();
@@ -1351,8 +1355,15 @@ mod tests {
             assert_eq!(heights(&with_stackup(rows)), json!(inner), "{rows:?}");
             assert_eq!(heights(&with_stackup(&reversed)), json!(inner), "{rows:?}");
         }
+        let blind_end = |xml: &str| -> f64 {
+            let IpcScene { scene, .. } = scene(xml, Resolution::default(), true).unwrap();
+            (solids(&scene, LayerKind::Pads { layer: None }).into_iter())
+                .map(|barrel| barrel.z0)
+                .reduce(f64::max)
+                .unwrap()
+        };
         // A second copper layer on top, which the stackup does not list, is not
-        // an inner one.
+        // an inner one, and a hole from it is from the top.
         let rows = [top, ("D1", 0.2), ("IN1", 0.02), ("D2", 0.8), bottom];
         let xml = with_stackup(&rows).replace(
             r#"<Layer name="IN1""#,
@@ -1360,6 +1371,12 @@ mod tests {
       <Layer name="IN1""#,
         );
         assert_eq!(heights(&xml), json!([0.8, 0.82]));
+        let from_aux = xml.replace(
+            r#"<Span fromLayer="TOP" toLayer="IN1"/>"#,
+            r#"<Span fromLayer="AUX" toLayer="IN1"/>"#,
+        );
+        assert_ne!(from_aux, xml);
+        assert!((blind_end(&from_aux) - 0.8).abs() < 1e-9);
         // The file may not list any layer.
         assert_eq!(heights(&file().0), json!([0.5475, 0.5825]));
 
@@ -1372,9 +1389,7 @@ mod tests {
       <Layer name="BLIND""#,
             )
             .replace(r#"toLayer="IN1""#, r#"toLayer="IN2""#);
-        let IpcScene {
-            scene, manifest, ..
-        } = scene(&xml, Resolution::default(), true).unwrap();
+        let IpcScene { manifest, .. } = scene(&xml, Resolution::default(), true).unwrap();
         assert_eq!(
             manifest["board"]["copperLayers"],
             json!(["TOP", "IN1", "IN2", "BOTTOM"])
@@ -1385,11 +1400,7 @@ mod tests {
             let z = &manifest["board"]["copperZ"][index + 1][0];
             assert!((z.as_f64().unwrap() - bottom).abs() < 1e-9, "{z}");
         }
-        let blind = (solids(&scene, LayerKind::Pads { layer: None }).into_iter())
-            .map(|barrel| barrel.z0)
-            .reduce(f64::max)
-            .unwrap();
-        assert!((blind - gap).abs() < 1e-9, "{blind}");
+        assert!((blind_end(&xml) - gap).abs() < 1e-9);
     }
 
     #[test]
