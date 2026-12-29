@@ -11,6 +11,7 @@
       <Characteristics category="ELECTRICAL">
         <Textual definitionSource="pcb" textualCharacteristicName="Package" textualCharacteristicValue="0402"/>
         <Textual definitionSource="pcb" textualCharacteristicName="Value" textualCharacteristicValue="1kohm"/>
+        <Textual definitionSource="pcb" textualCharacteristicName="Path" textualCharacteristicValue="R10.R"/>
         <Textual definitionSource="pcb" textualCharacteristicName="Type" textualCharacteristicValue="resistor"/>
         <Textual definitionSource="pcb" textualCharacteristicName="Resistance" textualCharacteristicValue="1kohm"/>
         <Textual definitionSource="pcb" textualCharacteristicName="Voltage" textualCharacteristicValue="50V"/>
