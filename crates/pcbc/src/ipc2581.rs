@@ -165,7 +165,8 @@ enum Commands {
         #[arg(short, long, value_hint = clap::ValueHint::FilePath)]
         output: PathBuf,
     },
-    /// Export the board as a GLB file: what `step` exports, as triangle meshes
+    /// Export the board as a GLB file for 3D viewers, with what `pcb gltf export`
+    /// draws: every copper layer, plated barrels, paste, mask, legend and models
     Gltf {
         /// IPC-2581 XML file to export from
         #[arg(value_hint = clap::ValueHint::FilePath)]
@@ -1262,7 +1263,7 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
                 mut scene,
                 models,
                 manifest,
-            } = pcb_ipc2581_tools::step::scene(&xml, resolution)?;
+            } = pcb_ipc2581_tools::step::scene(&xml, resolution, true)?;
             let mut glb = Vec::new();
             let mut report = pcb_step::Report::default();
             pcb_gltf::export_scene(

@@ -7,39 +7,48 @@
 //! The scene is laid out as pcb-step lays out a KiCad board: millimetres in
 //! the board step's frame, y up, the dielectric from z = 0 up and the outer
 //! copper outside it, the mask and legend as faces just above the copper.
+//! A `visual` scene, for a viewer, has what `pcb gltf export` draws of a KiCad
+//! board: inner copper, plated barrels and paste too.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::hash::Hash;
 use std::io::Write;
 
 use anyhow::{Context, Result, bail};
 use glam::{DVec2, DVec3};
-use ipc2581::Ipc2581;
 use ipc2581::types::LayerFunction;
+use ipc2581::{Ipc2581, Symbol};
+use pcb_ir::dialects::artwork;
 use pcb_ir::dialects::assembly::{Population, Scope};
 use pcb_ir::dialects::ipc::analysis::board_step;
 use pcb_ir::dialects::ipc::{
-    ArtworkScope, Design, FeatureKind, LayerId, PlatingKind, ProfileSet, profile_occurrences_for,
+    ArtworkScope, ArtworkTarget, Design, Document, Feature, FeatureBucket, FeatureKind,
+    FeatureSpan, LayerId, PlatingKind, ProfileSet, lower_layer_to_artwork_with, process,
+    profile_occurrences_for,
 };
 use pcb_ir::dialects::placement::{PlacementMount, PlacementSide, lower_single_board};
 use pcb_ir::dialects::{LayerRole, Side};
-use pcb_ir::geom::{ContourSet, FillRule, Resolution};
+use pcb_ir::geom::{BBox, ContourSet, FillRule, Resolution, Span};
 use pcb_ir::import::ipc2581::import_design;
+use pcb_step::manifest::Aabb3;
 use pcb_step::scene::{
-    Component, DEFAULT_CORE_COLOR, Face, Layer, LayerKind, MASK_ABOVE_SURFACE, Model, Prism,
-    SILK_ABOVE_SURFACE, Scene, Shape, Solid, model_transform,
+    Component, DEFAULT_CORE_COLOR, Face, Layer, LayerKind, MASK_ABOVE_SURFACE, Model,
+    PASTE_ABOVE_SURFACE, PASTE_RGB, PLATING, Prism, SILK_ABOVE_SURFACE, Scene, Shape, Solid,
+    model_transform,
 };
 use pcb_step::{
     Coverage, LoadedModel, ModelCoverage, ModelError, ModelFile, ModelFormat, Report, Status,
 };
+use rayon::prelude::*;
 use serde_json::{Value, json};
 
 use crate::BoardSide;
 use crate::accessors::{IpcAccessor, StackupDetails, StackupLayerInfo, StackupLayerType};
 use crate::geometry::composite::{design_style, outer_copper};
-use crate::layers::{ir_side, layer_role};
+use crate::layers::{ir_side, is_copper, layer_role};
 use crate::models::{component_model_refs, extract_step_models};
 
-/// Outer copper a stackup leaves unsaid: one ounce.
+/// Copper a stackup leaves unsaid: one ounce.
 const DEFAULT_COPPER_MM: f64 = 0.035;
 /// How much of the mask and legend lets what is under it show, as pcb-step
 /// draws a KiCad board's.
@@ -84,15 +93,19 @@ pub fn export(
 ) -> Result<Report> {
     let IpcScene {
         mut scene, models, ..
-    } = scene(xml, resolution)?;
+    } = scene(xml, resolution, false)?;
     let mut report = Report::default();
     let load = |file: &ModelFile| models.load(file);
     pcb_step::export_scene(&mut scene, &load, name, sink, &mut report)?;
     Ok(report)
 }
 
-/// The board of `xml` as a scene.
-pub fn scene(xml: &str, resolution: Resolution) -> Result<IpcScene> {
+/// The board of `xml` as a scene. A `visual` one has everything
+/// `pcb gltf export` draws of a KiCad board with its inner copper: copper and
+/// pads by layer and net, plated barrels, paste, and the parts not fitted,
+/// which the manifest marks. Otherwise it is the board's outside and its
+/// fitted parts.
+pub fn scene(xml: &str, resolution: Resolution, visual: bool) -> Result<IpcScene> {
     let ipc = Ipc2581::parse(xml).context("Failed to parse IPC-2581 XML")?;
     let design = import_design(&ipc, resolution).context("Failed to import IPC-2581 design")?;
     // The board's own components, wherever its array puts others. Their
@@ -107,20 +120,30 @@ pub fn scene(xml: &str, resolution: Resolution) -> Result<IpcScene> {
         bail!("IPC-2581 board outline and components come from different steps");
     }
     let (layers, models) = rayon::join(
-        || layers(&ipc, &design, resolution),
+        || layers(&ipc, &design, resolution, visual),
         || extract_step_models(xml, &step.name),
     );
-    let (layers, surface, board) = layers?;
+    let BoardLayers {
+        layers,
+        surface,
+        manifest: board,
+        pads,
+    } = layers?;
     let models = models?;
 
     let mut scene = empty_scene();
     scene.layers = layers;
     let mut footprints = Vec::new();
-    for (index, placement) in lower_single_board(&assembly)?
-        .components
-        .into_iter()
-        .enumerate()
-    {
+    let placements = lower_single_board(&assembly)?.components;
+    // Pads name their part by designator, which says nothing where two share it.
+    let mut uses = BTreeMap::<String, usize>::new();
+    for placement in &placements {
+        *uses.entry(placement.designator.clone()).or_default() += 1;
+    }
+    for (index, placement) in placements.into_iter().enumerate() {
+        let pads = pads
+            .get(&placement.designator)
+            .filter(|_| uses[&placement.designator] == 1);
         let back = placement.side == PlacementSide::Bottom;
         // IPC-2581 turns a part and then mirrors it in X, so a footprint
         // KiCad has on the bottom at orientation `o` is written `-o - 180`.
@@ -142,9 +165,11 @@ pub fn scene(xml: &str, resolution: Resolution) -> Result<IpcScene> {
                 PlacementMount::ThroughHole => "through_hole",
                 _ => "unspecified",
             },
+            "nets": pads.map(|pads| &pads.nets),
+            "footprintBounds": pads.and_then(|pads| Some(pads.bounds?.to_json())),
             "models": [],
         }));
-        if dnp {
+        if dnp && !visual {
             continue;
         }
         let attributes =
@@ -198,14 +223,122 @@ pub fn scene(xml: &str, resolution: Resolution) -> Result<IpcScene> {
     })
 }
 
-/// The `board` of a scene's manifest. Its copper is what the scene draws,
-/// the outer layers; its stackup is the file's, top first.
-fn board_manifest(design: &Design, stackup: &StackupDetails, section: &BoardSection) -> Value {
-    let name = |side: usize| {
-        let layer = design.layer_definition(section.copper[side]?)?;
-        Some(design.resolve(layer.name))
+/// Turn a stackup listed from the bottom up over. A file may list it from
+/// either end, and the layers' sides say which: each pair of rows is in order,
+/// out of order, or says nothing.
+fn put_top_first(design: &Design, stackup: &mut StackupDetails) {
+    let ranks: Vec<i32> = (stackup.layers.iter())
+        .map(|layer| {
+            let definition = (design.layer_id(&layer.name))
+                .and_then(|id| design.layer_definition(id))
+                .map(|layer| ir_side(layer.side));
+            match definition {
+                Some(Side::Top) => 0,
+                Some(Side::Bottom) => 2,
+                _ => 1,
+            }
+        })
+        .collect();
+    let order: i32 = (ranks.iter().enumerate())
+        .flat_map(|(i, above)| {
+            ranks[i + 1..]
+                .iter()
+                .map(move |below| (below - above).signum())
+        })
+        .sum();
+    if order < 0 {
+        stackup.layers.reverse();
+    }
+}
+
+/// A copper layer the scene draws, and its bottom and top.
+struct CopperLayer {
+    /// `None` for a side without copper, which keeps its place.
+    id: Option<LayerId>,
+    z: (f64, f64),
+}
+
+/// The copper between the outer layers, top first, at the heights the
+/// `stackup`, itself top first, gives over the core. Copper it gives no
+/// thickness is an ounce, and the dielectrics it leaves unsaid share the rest
+/// of the core. A stackup that lists no inner copper has it in the order the
+/// file defines it.
+fn inner_copper(
+    design: &Design,
+    stackup: &StackupDetails,
+    section: &BoardSection,
+) -> Vec<CopperLayer> {
+    let row = |side: usize| {
+        let name = design.resolve(design.layer_definition(section.copper[side]?)?.name);
+        stackup.layers.iter().position(|layer| layer.name == name)
     };
-    let mut layers: Vec<Value> = (stackup.layers.iter())
+    let between = row(0).map_or(0, |i| i + 1)..row(1).unwrap_or(stackup.layers.len());
+    let mut listed: Vec<(Option<LayerId>, Option<f64>)> = (stackup.layers.get(between))
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|layer| {
+            let id = match layer.layer_type {
+                StackupLayerType::Conductor => Some(design.layer_id(&layer.name)?),
+                kind if kind.is_dielectric() => None,
+                _ => return None,
+            };
+            Some((id, layer.thickness_mm.filter(|mm| *mm > 0.0)))
+        })
+        .collect();
+    if listed.iter().all(|(id, _)| id.is_none()) {
+        listed = (design.layer_definitions.iter().enumerate())
+            .filter(|(_, layer)| {
+                is_copper(layer.layer_function)
+                    && !matches!(ir_side(layer.side), Side::Top | Side::Bottom)
+            })
+            .map(|(index, _)| (Some(LayerId(index as u32)), None))
+            .collect();
+    }
+    // Between any two copper layers is a dielectric, listed or not.
+    let mut rows: Vec<(Option<LayerId>, Option<f64>)> = Vec::new();
+    for row in listed {
+        if row.0.is_some() && rows.last().is_none_or(|(id, _)| id.is_some()) {
+            rows.push((None, None));
+        }
+        rows.push(row);
+    }
+    if rows.last().is_none_or(|(id, _)| id.is_some()) {
+        rows.push((None, None));
+    }
+    let given = |(id, mm): &(Option<LayerId>, Option<f64>)| mm.or(id.map(|_| DEFAULT_COPPER_MM));
+    let known: f64 = rows.iter().filter_map(given).sum();
+    let unsaid = rows.iter().filter(|row| given(row).is_none()).count();
+    let share = (section.core - known).max(0.0) / unsaid.max(1) as f64;
+    let scale = section.core / (known + share * unsaid as f64);
+    let mut z = section.core;
+    (rows.iter())
+        .filter_map(|row| {
+            let top = z;
+            z -= given(row).unwrap_or(share) * scale;
+            Some(CopperLayer {
+                id: Some(row.0?),
+                z: (z, top),
+            })
+        })
+        .collect()
+}
+
+/// The `board` of a scene's manifest. Its `copper` and `nets` are what the
+/// scene draws; its stackup is the file's.
+fn board_manifest(
+    design: &Design,
+    stackup: &StackupDetails,
+    copper: &[CopperLayer],
+    nets: &[&str],
+) -> Value {
+    // A side without copper keeps its place under KiCad's name for it.
+    let name = |(index, layer): (usize, &CopperLayer)| {
+        (layer.id.and_then(|id| design.layer_definition(id)))
+            .map_or(["F.Cu", "B.Cu"][index.min(1)], |layer| {
+                design.resolve(layer.name)
+            })
+    };
+    let layers: Vec<Value> = (stackup.layers.iter())
         .map(|layer| {
             let definition = design
                 .layer_id(&layer.name)
@@ -239,32 +372,15 @@ fn board_manifest(design: &Design, stackup: &StackupDetails, section: &BoardSect
             })
         })
         .collect();
-    // A file may list its stackup from either end. The layers' sides say
-    // which: each pair of rows is in order, out of order, or says nothing.
-    let ranks: Vec<i32> = (layers.iter())
-        .map(|layer| match layer["side"].as_str() {
-            Some("Front") => 0,
-            Some("Back") => 2,
-            _ => 1,
-        })
-        .collect();
-    let order: i32 = (ranks.iter().enumerate())
-        .flat_map(|(i, above)| {
-            ranks[i + 1..]
-                .iter()
-                .map(move |below| (below - above).signum())
-        })
-        .sum();
-    if order < 0 {
-        layers.reverse();
-    }
-    let (bottom, top) = section.surface;
     json!({
-        "thickness": top - bottom,
-        // A side without copper keeps its place under KiCad's name for it.
-        "copperLayers": [name(0).unwrap_or("F.Cu"), name(1).unwrap_or("B.Cu")],
-        "copperZ": [[section.core, top], [bottom, 0.0]],
-        "stackup": (!layers.is_empty()).then(|| json!({ "layers": layers })),
+        "thickness": copper[0].z.1 - copper[copper.len() - 1].z.0,
+        "copperLayers": copper.iter().enumerate().map(name).collect::<Vec<_>>(),
+        "copperZ": copper.iter().map(|layer| layer.z).collect::<Vec<_>>(),
+        "nets": nets,
+        "stackup": (!layers.is_empty()).then(|| json!({
+            "layers": layers,
+            "copperFinish": stackup.surface_finish.as_ref().map(|finish| &finish.name),
+        })),
     })
 }
 
@@ -357,34 +473,116 @@ pub(crate) fn board_section(design: &Design, stackup: &StackupDetails) -> Option
     })
 }
 
-/// The body, outer copper, legend and mask, the board's surfaces
-/// `(bottom, top)`, and its [`board_manifest`].
+struct BoardLayers {
+    /// The body, copper, paste, legend and mask, in that order.
+    layers: Vec<Layer>,
+    /// The bottom and top the parts stand on.
+    surface: (f64, f64),
+    /// Its [`board_manifest`].
+    manifest: Value,
+    /// The pads of each part, by its designator.
+    pads: BTreeMap<String, PartPads>,
+}
+
+/// What a copper region is of: whether pads, and their net.
+type CopperOwner = (bool, Option<Symbol>);
+
 fn layers(
     ipc: &Ipc2581,
     design: &Design,
     resolution: Resolution,
-) -> Result<(Vec<Layer>, (f64, f64), Value)> {
+    visual: bool,
+) -> Result<BoardLayers> {
     // Which stackup a board uses is a region association this does not read.
     if design.stackups.len() != 1 {
         bail!("IPC-2581 design must have exactly one stackup");
     }
     let accessor = IpcAccessor::new(ipc);
-    let stackup = accessor
+    let mut stackup = accessor
         .stackup_details()
         .context("IPC-2581 design has no stackup")?;
     let section = board_section(design, &stackup).context("IPC-2581 stackup has no thickness")?;
-    let manifest = board_manifest(design, &stackup, &section);
-    let BoardSection {
-        copper,
-        core,
-        surface,
-        ..
-    } = section;
+    put_top_first(design, &mut stackup);
+    let (core, surface) = (section.core, section.surface);
+    let outer = |side: usize, z| CopperLayer {
+        id: section.copper[side],
+        z,
+    };
+    let mut copper = vec![outer(0, (core, surface.1))];
+    if visual {
+        copper.extend(inner_copper(design, &stackup, &section));
+    }
+    copper.push(outer(1, (surface.0, 0.0)));
+    let last = copper.len() - 1;
     let sides = [Side::Top, Side::Bottom];
 
     let profile =
         ContourSet::from_contours(&profile_contours(design), FillRule::EvenOdd, resolution)?;
-    let (through, drills) = holes(design, resolution)?;
+    let holes = holes(design, &copper, resolution)?;
+    let union_of = |cuts: &dyn Fn(&Hole) -> bool| {
+        let regions = holes.iter().filter(|hole| cuts(hole));
+        ContourSet::union_all(resolution, regions.map(|hole| hole.region.clone()))
+    };
+    // As KiCad's STEP export, vias stay in the body, or as its VRML export,
+    // each that reaches a surface goes through it.
+    let through = union_of(&|hole| match visual {
+        true => hole.top == 0 || hole.bottom == last,
+        false => hole.opens == [true, true] && !hole.is_via(),
+    })?;
+    // What is drilled out of each copper layer, and out of the mask and
+    // legend on it.
+    let drills = (0..copper.len())
+        .into_par_iter()
+        .map(|index| {
+            union_of(&|hole| match visual {
+                true => (hole.top..=hole.bottom).contains(&index),
+                // A capped via's copper seals it.
+                false => {
+                    hole.opens[usize::from(index == last)] && hole.plating != PlatingKind::ViaCapped
+                }
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut solids = (copper.par_iter().zip(&drills))
+        .map(|(layer, drills)| {
+            let Some(id) = layer.id else {
+                return Ok(Vec::new());
+            };
+            if !visual {
+                let image = design.composed_layer_image(id, ArtworkScope::Board, resolution)?;
+                let region = image.intersection(&profile)?.difference(drills)?;
+                return Ok(vec![((false, None), Solid::of_region(&region))]);
+            }
+            let owned = owned_regions(design, id, resolution, &|_, feature| {
+                Some((is_pad(feature), feature.net))
+            })?;
+            // Pads stand on their own, so other copper is cut away under them.
+            let pads = (owned.iter())
+                .filter(|((pad, _), _)| *pad)
+                .map(|(_, region)| region.clone());
+            let around = ContourSet::union_all(resolution, pads)?.union(drills)?;
+            (owned.into_par_iter())
+                .map(|(owner, region)| {
+                    let cut = if owner.0 { drills } else { &around };
+                    let region = region.difference(cut)?.intersection(&profile)?;
+                    Ok((owner, Solid::of_region(&region)))
+                })
+                .collect()
+        })
+        .collect::<Result<Vec<Vec<(CopperOwner, Vec<Solid>)>>>>()?;
+    let nets: Vec<&str> = (solids.iter().flatten())
+        .filter_map(|((_, net), _)| *net)
+        .chain(holes.iter().filter_map(|hole| hole.net))
+        .map(|net| design.resolve(net))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    // One-based, zero for none.
+    let net_id = |net: Option<Symbol>| {
+        net.and_then(|net| nets.binary_search(&design.resolve(net)).ok())
+            .map_or(0, |index| index as u32 + 1)
+    };
+    let manifest = board_manifest(design, &stackup, &copper, &nets);
     let style = sides.map(|side| {
         design_style(
             &accessor,
@@ -406,32 +604,57 @@ fn layers(
         shape: Shape::Solids(
             Solid::of_region(&profile.difference(&through)?)
                 .into_iter()
-                .map(|solid| prism(0.0, core, solid))
+                .map(|solid| prism(0.0, core, 0, solid))
                 .collect(),
         ),
     }];
-    for (index, side) in sides.into_iter().enumerate() {
-        let Some(layer) = copper[index] else { continue };
-        let region = design
-            .composed_layer_image(layer, ArtworkScope::Board, resolution)?
-            .intersection(&profile)?
-            .difference(&drills[index])?;
-        let (z0, z1) = match side {
-            Side::Top => (core, surface.1),
-            _ => (surface.0, 0.0),
-        };
+    let mut push_copper = |kind: LayerKind, index: usize, prisms: Vec<Prism>| {
         layers.push(Layer {
-            kind: LayerKind::Copper {
-                layer: index as u32,
-            },
-            color: color(style[index].finish.color),
+            kind,
+            color: color(style[usize::from(index == last)].finish.color),
             transparency: None,
-            shape: Shape::Solids(
-                (Solid::of_region(&region).into_iter())
-                    .map(|solid| prism(z0, z1, solid))
-                    .collect(),
-            ),
+            shape: Shape::Solids(prisms),
         });
+    };
+    for pads in [false, true] {
+        for (index, (layer, solids)) in copper.iter().zip(&mut solids).enumerate() {
+            let (z0, z1) = layer.z;
+            let prisms = (solids.iter_mut())
+                .filter(|((pad, _), _)| *pad == pads)
+                .flat_map(|((_, net), solids)| {
+                    let net = net_id(*net);
+                    (solids.drain(..)).map(move |solid| prism(z0, z1, net, solid))
+                })
+                .collect();
+            let layer = index as u32;
+            let kind = match pads {
+                true => LayerKind::Pads { layer: Some(layer) },
+                false => LayerKind::Copper { layer },
+            };
+            push_copper(kind, index, prisms);
+        }
+    }
+    if visual {
+        for (vias, kind) in [
+            (false, LayerKind::Pads { layer: None }),
+            (true, LayerKind::Vias),
+        ] {
+            let prisms = (holes.par_iter())
+                .filter(|hole| hole.is_plated() && hole.is_via() == vias && hole.top < hole.bottom)
+                .map(|hole| {
+                    let bore = hole.region.disk_erode(PLATING)?;
+                    if bore.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    let (z0, z1) = (copper[hole.bottom].z.0, copper[hole.top].z.1);
+                    let barrel = hole.region.difference(&bore)?.intersection(&profile)?;
+                    Ok((Solid::of_region(&barrel).into_iter())
+                        .map(|solid| prism(z0, z1, net_id(hole.net), solid))
+                        .collect())
+                })
+                .collect::<Result<Vec<Vec<_>>>>()?;
+            push_copper(kind, 0, prisms.into_iter().flatten().collect());
+        }
     }
     let face = |side: Side, above: f64, region: &ContourSet| Shape::Faces {
         z: match side {
@@ -441,16 +664,54 @@ fn layers(
         up: side == Side::Top,
         faces: Face::of_region(region),
     };
+    let open = [&drills[0], &drills[last]];
     let image = |role: LayerRole, side: Side| {
         let images = layers_of(design, role, side)
             .map(|layer| design.composed_layer_image(layer, ArtworkScope::Board, resolution))
             .collect::<Result<Vec<_>>>()?;
         Ok::<_, anyhow::Error>(ContourSet::union_all(resolution, images)?)
     };
+    if visual {
+        // A part not fitted can be hidden, but its paste could not.
+        let unfitted: HashSet<Symbol> = design
+            .component_occurrences(ArtworkScope::Board)?
+            .iter()
+            .filter(|occurrence| occurrence.population == Population::DoNotPopulate)
+            .filter_map(|occurrence| {
+                let component = design.component_definition(occurrence.id.component)?;
+                component.source.ref_des
+            })
+            .collect();
+        for side in sides {
+            let printed = layers_of(design, LayerRole::Paste, side)
+                .map(|layer| {
+                    owned_regions(design, layer, resolution, &|doc, feature| {
+                        let mut parts = parts_of(doc, feature).peekable();
+                        let fitted =
+                            parts.peek().is_none() || parts.any(|part| !unfitted.contains(&part));
+                        fitted.then_some(())
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let paste = printed.into_iter().flatten().map(|(_, region)| region);
+            layers.push(Layer {
+                kind: LayerKind::Paste {
+                    front: side == Side::Top,
+                },
+                color: PASTE_RGB,
+                transparency: None,
+                shape: face(
+                    side,
+                    PASTE_ABOVE_SURFACE,
+                    &ContourSet::union_all(resolution, paste)?,
+                ),
+            });
+        }
+    }
     for (index, side) in sides.into_iter().enumerate() {
         let legend = image(LayerRole::Legend, side)?
             .intersection(&profile)?
-            .difference(&drills[index])?;
+            .difference(open[index])?;
         if !legend.is_empty() {
             layers.push(Layer {
                 kind: LayerKind::Silkscreen {
@@ -472,7 +733,7 @@ fn layers(
         // The mask image is where the mask is open.
         let mask = profile
             .difference(&image(LayerRole::Soldermask, side)?)?
-            .difference(&drills[index])?;
+            .difference(open[index])?;
         layers.push(Layer {
             kind: LayerKind::Soldermask {
                 front: side == Side::Top,
@@ -494,16 +755,83 @@ fn layers(
     {
         bail!("IPC-2581 board profile is empty");
     }
-    Ok((layers, surface, manifest))
+    Ok(BoardLayers {
+        layers,
+        surface,
+        manifest,
+        pads: part_pads(design, &copper)?,
+    })
 }
 
-fn prism(z0: f64, z1: f64, solid: Solid) -> Prism {
-    Prism {
-        z0,
-        z1,
-        net: 0,
-        solid,
+fn prism(z0: f64, z1: f64, net: u32, solid: Solid) -> Prism {
+    Prism { z0, z1, net, solid }
+}
+
+/// Whether a copper feature is a part's pad, and not a via's ring.
+fn is_pad(feature: &Feature) -> bool {
+    feature.kind == FeatureKind::Padstack && feature.bucket != FeatureBucket::Via
+}
+
+/// The parts a feature is a pad of.
+fn parts_of<'a>(doc: &'a Document, feature: &Feature) -> impl Iterator<Item = Symbol> + 'a {
+    (feature.pin_refs.slice(&doc.pin_refs).iter()).filter_map(|pin| pin.component_ref)
+}
+
+/// The image of one layer of the board, split by what `owner` makes of its
+/// features. One without an owner is left out.
+fn owned_regions<Owner: Clone + Eq + Hash + Send>(
+    design: &Design,
+    layer: LayerId,
+    resolution: Resolution,
+    owner: &dyn Fn(&Document, &Feature) -> Option<Owner>,
+) -> Result<Vec<(Owner, ContourSet)>> {
+    let mut doc = design.materialize_layer(layer, ArtworkScope::Board)?;
+    process::normalize_for_artwork(&mut doc, resolution)?;
+    let source = &doc.layers[0];
+    let header = artwork::Layer {
+        name: source.name.clone(),
+        role: layer_role(source.layer_function),
+        side: Side::None,
+        objects: Span::EMPTY,
+        bbox: source.bbox,
+        meta: (),
+    };
+    let target = ArtworkTarget::default();
+    let artwork = lower_layer_to_artwork_with(&doc, 0, header, &target, owner);
+    let (mut layers, _) = artwork::compose_owner_regions(&artwork, Option::clone, resolution)?;
+    Ok(layers.pop().unwrap_or_default())
+}
+
+/// The pads of a part, on every copper layer the scene draws.
+#[derive(Default)]
+struct PartPads {
+    bounds: Option<Aabb3>,
+    nets: BTreeSet<String>,
+}
+
+fn part_pads(design: &Design, copper: &[CopperLayer]) -> Result<BTreeMap<String, PartPads>> {
+    let mut parts = BTreeMap::<String, PartPads>::new();
+    for layer in copper {
+        let Some(id) = layer.id else { continue };
+        for occurrence in design.feature_occurrences(id, ArtworkScope::Board)? {
+            let Some(feature) = (design.feature_definition(occurrence.id.feature))
+                .filter(|feature| feature.kind == FeatureKind::Padstack)
+            else {
+                continue;
+            };
+            let BBox { min, max } = feature.bbox.transformed(occurrence.root_from_local);
+            let bounds = Aabb3 {
+                min: [min.x, min.y, layer.z.0],
+                max: [max.x, max.y, layer.z.1],
+            };
+            for part in parts_of(&design.geometry, feature) {
+                let pads = parts.entry(design.resolve(part).to_owned()).or_default();
+                pads.bounds = Aabb3::union(pads.bounds, Some(bounds));
+                (pads.nets).extend(feature.net.map(|net| design.resolve(net).to_owned()));
+            }
+        }
     }
+    Ok(parts)
 }
 
 /// The board profile's outer edges and cutouts.
@@ -520,14 +848,39 @@ fn profile_contours(design: &Design) -> Vec<pcb_ir::geom::ContourBuf> {
         .collect()
 }
 
-/// The holes of `design`: `(through, open)`. `through` cuts the body:
-/// plated and unplated holes and slots through the board, but not vias,
-/// which KiCad's STEP export leaves in the body, or a blind hole. `open` is
-/// each side's, top first, holes that open onto it and so through its copper,
-/// mask and legend; a capped via's copper seals it.
-fn holes(design: &Design, resolution: Resolution) -> Result<(ContourSet, [ContourSet; 2])> {
+/// A hole or slot of the board.
+struct Hole {
+    region: ContourSet,
+    plating: PlatingKind,
+    net: Option<Symbol>,
+    /// Whether it opens onto the top and the bottom.
+    opens: [bool; 2],
+    /// The first and last copper layer it goes through, of those the scene
+    /// draws.
+    top: usize,
+    bottom: usize,
+}
+
+impl Hole {
+    fn is_via(&self) -> bool {
+        matches!(self.plating, PlatingKind::Via | PlatingKind::ViaCapped)
+    }
+
+    fn is_plated(&self) -> bool {
+        self.is_via() || self.plating == PlatingKind::Plated
+    }
+}
+
+fn holes(design: &Design, copper: &[CopperLayer], resolution: Resolution) -> Result<Vec<Hole>> {
     let outer = outer_copper(design)?;
-    let (mut through, mut open) = (Vec::new(), [Vec::new(), Vec::new()]);
+    let last = copper.len() - 1;
+    let position = |name: Symbol| {
+        copper.iter().position(|layer| {
+            (layer.id.and_then(|id| design.layer_definition(id)))
+                .is_some_and(|layer| layer.name == name)
+        })
+    };
+    let mut holes = Vec::new();
     for (index, layer) in design.layer_definitions.iter().enumerate() {
         if !matches!(
             layer.layer_function,
@@ -542,27 +895,29 @@ fn holes(design: &Design, resolution: Resolution) -> Result<(ContourSet, [Contou
             if !matches!(feature.kind, FeatureKind::Hole | FeatureKind::Slot) {
                 continue;
             }
-            let region = design.feature_region(occurrence, resolution)?;
-            let opens = outer.map(|surface| {
-                (design.span_opens_onto(feature.intent.span, surface, outer)).unwrap_or(true)
+            let span = feature.intent.span;
+            // An end the file leaves out is the outer copper on its side. A
+            // span that names no copper drawn may go through all of it.
+            let ends = match span {
+                FeatureSpan::FromTo { from, to } => from
+                    .map_or(Some(0), position)
+                    .zip(to.map_or(Some(last), position)),
+                FeatureSpan::Layer(name) => position(name).map(|at| (at, at)),
+                FeatureSpan::ThroughBoard | FeatureSpan::Unknown => None,
+            };
+            let (from, to) = ends.unwrap_or((0, last));
+            holes.push(Hole {
+                region: design.feature_region(occurrence, resolution)?,
+                plating: feature.intent.plating,
+                net: feature.net,
+                opens: outer
+                    .map(|surface| design.span_opens_onto(span, surface, outer).unwrap_or(true)),
+                top: from.min(to),
+                bottom: from.max(to),
             });
-            let plating = feature.intent.plating;
-            if opens == [true, true]
-                && !matches!(plating, PlatingKind::Via | PlatingKind::ViaCapped)
-            {
-                through.push(region.clone());
-            }
-            if plating != PlatingKind::ViaCapped {
-                for (open, opens) in open.iter_mut().zip(opens) {
-                    if opens {
-                        open.push(region.clone());
-                    }
-                }
-            }
         }
     }
-    let [top, bottom] = open.map(|open| ContourSet::union_all(resolution, open));
-    Ok((ContourSet::union_all(resolution, through)?, [top?, bottom?]))
+    Ok(holes)
 }
 
 #[cfg(test)]
@@ -639,7 +994,7 @@ mod tests {
     }
 
     fn built(xml: &str) -> IpcScene {
-        scene(xml, Resolution::default()).unwrap()
+        scene(xml, Resolution::default(), false).unwrap()
     }
 
     fn solids(scene: &Scene, kind: LayerKind) -> Vec<&Prism> {
@@ -910,5 +1265,161 @@ mod tests {
             .map(|model| (model.reference.as_str(), model.model.as_str()))
             .collect();
         assert_eq!(missing, [("U1", sha.as_str()), ("R9", sha.as_str())]);
+    }
+
+    #[test]
+    fn a_visual_scene_puts_inner_copper_where_the_stackup_does() {
+        let heights = |xml: &str| -> Value {
+            let IpcScene { manifest, .. } = scene(xml, Resolution::default(), true).unwrap();
+            let board = &manifest["board"];
+            assert_eq!(board["copperLayers"], json!(["TOP", "IN1", "BOTTOM"]));
+            let round = |z: &Value| (z.as_f64().unwrap() * 1e6).round() / 1e6;
+            json!([
+                round(&board["copperZ"][1][0]),
+                round(&board["copperZ"][1][1])
+            ])
+        };
+        let (top, bottom) = (("TOP", 0.035), ("BOTTOM", 0.035));
+        for (rows, inner) in [
+            (
+                &[top, ("D1", 0.2), ("IN1", 0.02), ("D2", 0.8), bottom][..],
+                [0.8, 0.82],
+            ),
+            // Copper without a thickness is a foil, not a share of the core.
+            (
+                &[top, ("D1", 0.2), ("IN1", 0.0), ("D2", 0.0), bottom],
+                [0.895, 0.93],
+            ),
+            // The dielectric the file leaves out is still there.
+            (&[top, ("D1", 0.5), ("IN1", 0.02), bottom], [0.61, 0.63]),
+            // The file may not list the inner copper at all.
+            (&[top, ("D1", 1.0), bottom], [0.4825, 0.5175]),
+        ] {
+            let reversed: Vec<_> = rows.iter().rev().copied().collect();
+            assert_eq!(heights(&with_stackup(rows)), json!(inner), "{rows:?}");
+            assert_eq!(heights(&with_stackup(&reversed)), json!(inner), "{rows:?}");
+        }
+        // Nor any layer.
+        assert_eq!(heights(&file().0), json!([0.5475, 0.5825]));
+    }
+
+    #[test]
+    fn a_visual_scene_has_inner_copper_barrels_nets_and_paste() {
+        let rows = [
+            ("TOP", 0.035),
+            ("D1", 0.2),
+            ("IN1", 0.02),
+            ("D2", 0.8),
+            ("BOTTOM", 0.035),
+        ];
+        // A plane on IN1 under every hole, and nets for it, a via and U1's pad.
+        let xml = with_stackup(&rows)
+            .replace(
+                r#"<LayerFeature layerRef="BLIND">"#,
+                r#"<LayerFeature layerRef="IN1">
+          <Set net="GND"><Features><Contour><Polygon><PolyBegin x="1" y="1"/><PolyStepSegment x="7" y="1"/><PolyStepSegment x="7" y="7"/><PolyStepSegment x="1" y="7"/><PolyStepSegment x="1" y="1"/></Polygon></Contour></Features></Set>
+        </LayerFeature>
+        <LayerFeature layerRef="BLIND">"#,
+            )
+            .replace(
+                r#"<Set geometry="via-padstack"><Hole name="standalone-via""#,
+                r#"<Set geometry="via-padstack" net="GND"><Hole name="standalone-via""#,
+            )
+            .replacen(
+                r#"<LayerFeature layerRef="TOP">
+          <Set>"#,
+                r#"<LayerFeature layerRef="TOP">
+          <Set net="VCC">"#,
+                1,
+            );
+        let IpcScene {
+            scene: board,
+            manifest,
+            ..
+        } = scene(&xml, Resolution::default(), true).unwrap();
+        // Where each solid is, its net and how many holes it has.
+        let drawn = |kind: LayerKind| {
+            let round = |v: f64| (v * 1e3).round() / 1e3;
+            let mut drawn: Vec<_> = (solids(&board, kind).iter())
+                .map(|prism| {
+                    let points: Vec<_> = (prism.solid.outer.polyline(1e-3).iter())
+                        .map(|v| v.point)
+                        .collect();
+                    let low = points.iter().copied().reduce(DVec2::min).unwrap();
+                    let high = points.iter().copied().reduce(DVec2::max).unwrap();
+                    let at = (low + high) / 2.0;
+                    (
+                        [round(at.x), round(at.y)],
+                        [round(prism.z0), round(prism.z1)],
+                        prism.net,
+                        prism.solid.holes.len(),
+                    )
+                })
+                .collect();
+            drawn.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            drawn
+        };
+        assert_eq!(manifest["board"]["nets"], json!(["GND", "VCC"]));
+        assert_eq!(manifest["footprints"][0]["nets"], json!(["VCC"]));
+
+        let (through, top) = ([-0.035, 1.055], [1.02, 1.055]);
+        assert_eq!(
+            drawn(LayerKind::Copper { layer: 1 }),
+            [([4.0, 4.0], [0.8, 0.82], 1, 4)]
+        );
+        // The vias at x = 1.8 and 2.2 are in U1's pad, which is drawn alone.
+        assert_eq!(
+            drawn(LayerKind::Copper { layer: 0 }),
+            [([8.0, 5.0], top, 0, 1)]
+        );
+        assert_eq!(
+            drawn(LayerKind::Pads { layer: Some(0) }),
+            [
+                ([2.0, 2.0], top, 2, 2),
+                ([4.0, 2.0], top, 0, 0),
+                ([6.0, 2.0], top, 0, 1)
+            ]
+        );
+        assert_eq!(
+            drawn(LayerKind::Vias),
+            [
+                ([1.8, 2.0], through, 0, 1),
+                ([2.2, 2.0], through, 0, 1),
+                ([8.0, 5.0], through, 1, 1)
+            ]
+        );
+        // The blind hole ends at IN1.
+        assert_eq!(
+            drawn(LayerKind::Pads { layer: None }),
+            [
+                ([4.0, 6.0], [0.8, 1.055], 0, 1),
+                ([6.0, 2.0], through, 0, 1)
+            ]
+        );
+
+        // A part that is not fitted keeps its model but not its paste.
+        let pasted = |scene: &Scene| -> usize {
+            (scene.layers.iter())
+                .filter(|layer| layer.kind == LayerKind::Paste { front: true })
+                .map(|layer| match &layer.shape {
+                    Shape::Faces { faces, .. } => faces.len(),
+                    Shape::Solids(_) => panic!("paste is flat"),
+                })
+                .sum()
+        };
+        let references = |scene: &Scene| -> Vec<String> {
+            (scene.components.iter())
+                .map(|component| component.reference.clone())
+                .collect()
+        };
+        assert_eq!(pasted(&board), 1);
+        assert_eq!(references(&board), ["U1", "R9", "LOGO"]);
+        let unfitted = xml.replace(
+            r#"<RefDes name="U1" packageRef="pkg-smt" populate="true""#,
+            r#"<RefDes name="U1" packageRef="pkg-smt" populate="false""#,
+        );
+        let IpcScene { scene: board, .. } = scene(&unfitted, Resolution::default(), true).unwrap();
+        assert_eq!(pasted(&board), 0);
+        assert_eq!(references(&board), ["U1", "R9", "LOGO"]);
     }
 }

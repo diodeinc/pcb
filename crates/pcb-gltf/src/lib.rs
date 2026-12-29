@@ -74,8 +74,9 @@ pub fn export_with_cache(
 /// Write the GLB for a scene from any source to `sink`, as
 /// [`pcb_step::export_scene`] writes its STEP. `manifest` is the scene's
 /// `pcb-scene` manifest. The writer names copper after its
-/// `board.copperLayers` and adds to the `models` of its `footprints`, which
-/// the scene's coverage indexes.
+/// `board.copperLayers`, draws inner copper when the scene has it, and adds
+/// the bounds and the `models` of its `footprints`, which the scene's
+/// coverage indexes.
 pub fn export_scene(
     scene: &mut Scene,
     load: &LoadModel,
@@ -86,7 +87,7 @@ pub fn export_scene(
     report: &mut Report,
 ) -> Result<()> {
     let mut models = models::tessellate(load, scene, cache);
-    let meshes = board::mesh(&scene.layers, false);
+    let meshes = board::mesh(&scene.layers, true);
     report.warnings.append(&mut models.report.warnings);
     report.failed_models += models.report.failed_models;
     scene.record(&models.outcomes);

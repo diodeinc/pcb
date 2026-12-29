@@ -462,7 +462,7 @@ pub(crate) enum Source<'a> {
         board: &'a Board<'a>,
         options: &'a Options,
     },
-    /// The manifest itself, but for what became of the models.
+    /// The manifest itself, but for the bounds and what became of the models.
     Manifest(Value),
 }
 
@@ -643,9 +643,9 @@ pub(crate) fn write(
         Source::Manifest(_) => false,
     };
     let instance = |coverage| drawn.get(&coverage).cloned();
+    let bounds = compute_geometry_bounds(scene, &board_layers, models);
     let manifest = match source {
         Source::Kicad { board, options } => {
-            let bounds = compute_geometry_bounds(scene, &board_layers, models);
             pcb_step::manifest::manifest(board, options, scene, &bounds, &instance)
         }
         Source::Manifest(mut manifest) => {
@@ -653,6 +653,7 @@ pub(crate) fn write(
                 pcb_step::manifest::add_models(footprints, scene, &instance);
             }
             manifest["complete"] = scene.coverage.is_complete().into();
+            pcb_step::manifest::add_bounds(&mut manifest, &bounds);
             manifest
         }
     };

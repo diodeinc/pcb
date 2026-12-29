@@ -44,7 +44,7 @@ impl Aabb3 {
         }
     }
 
-    fn to_json(self) -> Value {
+    pub fn to_json(self) -> Value {
         json!({ "min": self.min, "max": self.max })
     }
 
@@ -90,21 +90,12 @@ pub fn manifest(
         proxy[p.footprint] = true;
     }
 
-    let scene_without_components = Aabb3::union(bounds.board, bounds.board_all);
-    let mut scene_bounds = scene_without_components;
-    let mut scene_without_dnp = scene_without_components;
-
     let mut footprints: Vec<Value> = board
         .footprints
         .iter()
         .enumerate()
         .map(|(index, fp)| {
             let at = frame.point(fp.at);
-            let comp_bounds = bounds.components.get(index).copied().flatten();
-            scene_bounds = Aabb3::union(scene_bounds, comp_bounds);
-            if !fp.dnp {
-                scene_without_dnp = Aabb3::union(scene_without_dnp, comp_bounds);
-            }
             let properties: Vec<[&str; 2]> = fp
                 .properties
                 .iter()
@@ -133,7 +124,6 @@ pub fn manifest(
                 "boardOnly": fp.board_only,
                 "nets": fp.nets,
                 "proxy": proxy[index],
-                "componentBounds": comp_bounds.map(Aabb3::to_json),
                 "footprintBounds": footprint_bounds(fp, frame, &physical).map(Aabb3::to_json),
                 "models": [],
             })
@@ -152,7 +142,7 @@ pub fn manifest(
         .authored_stackup
         .as_ref()
         .map(|s| stackup_json(board, s));
-    json!({
+    let mut manifest = json!({
         "schema": SCHEMA,
         "board": {
             "thickness": board.thickness,
@@ -161,17 +151,37 @@ pub fn manifest(
             "nets": nets.iter().map(|(n, _)| n).collect::<Vec<_>>(),
             "syntheticOutline": scene.synthetic_outline,
             "stackup": stackup,
-            "bounds": bounds.board.map(Aabb3::xy_json),
         },
-        "sceneBounds": scene_bounds.map(Aabb3::xy_json),
-        "sceneBoundsWithoutDnp": scene_without_dnp.map(Aabb3::xy_json),
-        "sceneBoundsWithoutComponents": scene_without_components.map(Aabb3::xy_json),
-        "sceneZRange": scene_bounds.map(Aabb3::z_json),
-        "sceneZRangeWithoutDnp": scene_without_dnp.map(Aabb3::z_json),
-        "sceneZRangeWithoutComponents": scene_without_components.map(Aabb3::z_json),
         "complete": scene.coverage.is_complete(),
         "footprints": footprints,
-    })
+    });
+    add_bounds(&mut manifest, bounds);
+    manifest
+}
+
+/// Add the `bounds` of the board, of each footprint's models and of the
+/// whole scene.
+pub fn add_bounds(manifest: &mut Value, bounds: &GeometryBounds) {
+    let without_components = Aabb3::union(bounds.board, bounds.board_all);
+    let (mut all, mut without_dnp) = (without_components, without_components);
+    let footprints = manifest["footprints"].as_array_mut();
+    for (index, footprint) in footprints.into_iter().flatten().enumerate() {
+        let component = bounds.components.get(index).copied().flatten();
+        all = Aabb3::union(all, component);
+        if footprint["dnp"] != true {
+            without_dnp = Aabb3::union(without_dnp, component);
+        }
+        footprint["componentBounds"] = json!(component.map(Aabb3::to_json));
+    }
+    manifest["board"]["bounds"] = json!(bounds.board.map(Aabb3::xy_json));
+    for (scope, bounds) in [
+        ("", all),
+        ("WithoutDnp", without_dnp),
+        ("WithoutComponents", without_components),
+    ] {
+        manifest[format!("sceneBounds{scope}")] = json!(bounds.map(Aabb3::xy_json));
+        manifest[format!("sceneZRange{scope}")] = json!(bounds.map(Aabb3::z_json));
+    }
 }
 
 /// Add what became of each model to the `models` of the footprint it is of.

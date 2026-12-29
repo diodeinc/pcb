@@ -17,6 +17,7 @@ use crate::rings::loops_of;
 use crate::{Error, Options, Origin, copper, faces, glob_match, holes};
 
 pub use crate::board::DEFAULT_CORE_COLOR;
+pub use crate::copper::PLATING;
 pub use crate::faces::Face;
 pub use crate::geom::{KICAD_MAX_ERROR, chord_count};
 pub use crate::holes::RoundHole;
@@ -25,11 +26,11 @@ pub use crate::outline::{Loop, OutlinePolicy, Solid, Vertex};
 /// Standoff KiCad leaves between the board's surface and a model.
 const MODEL_STANDOFF: f64 = 0.05;
 const PROXY_HEIGHT: f64 = 1.0;
-pub(crate) const PASTE_RGB: [f64; 3] = [0.5; 3];
+pub const PASTE_RGB: [f64; 3] = [0.5; 3];
 /// Heights of the tech layers' faces above the board's surface, so they
 /// stay visible over the copper or the body face they lie on.
 pub const MASK_ABOVE_SURFACE: f64 = 0.015;
-pub(crate) const PASTE_ABOVE_SURFACE: f64 = 0.025;
+pub const PASTE_ABOVE_SURFACE: f64 = 0.025;
 pub const SILK_ABOVE_SURFACE: f64 = 0.04;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
