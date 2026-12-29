@@ -45,7 +45,7 @@ use serde_json::{Value, json};
 use crate::BoardSide;
 use crate::accessors::{IpcAccessor, StackupDetails, StackupLayerInfo, StackupLayerType};
 use crate::geometry::composite::{design_style, outer_copper};
-use crate::layers::{ir_side, is_copper, layer_role};
+use crate::layers::{ir_side, layer_role};
 use crate::models::{component_model_refs, extract_step_models};
 
 /// Copper a stackup leaves unsaid: one ounce.
@@ -165,7 +165,7 @@ pub fn scene(xml: &str, resolution: Resolution, visual: bool) -> Result<IpcScene
                 PlacementMount::ThroughHole => "through_hole",
                 _ => "unspecified",
             },
-            "nets": pads.map(|pads| &pads.nets),
+            "nets": pads.map_or(json!([]), |pads| json!(pads.nets)),
             "footprintBounds": pads.and_then(|pads| Some(pads.bounds?.to_json())),
             "models": [],
         }));
@@ -261,8 +261,8 @@ struct CopperLayer {
 /// The copper between the outer layers, top first, at the heights the
 /// `stackup`, itself top first, gives over the core. Copper it gives no
 /// thickness is an ounce, and the dielectrics it leaves unsaid share the rest
-/// of the core. A stackup that lists no inner copper has it in the order the
-/// file defines it.
+/// of the core. A stackup that leaves inner copper out does not say where it
+/// is, so all of it is in the order the file defines it, evenly apart.
 fn inner_copper(
     design: &Design,
     stackup: &StackupDetails,
@@ -285,13 +285,14 @@ fn inner_copper(
             Some((id, layer.thickness_mm.filter(|mm| *mm > 0.0)))
         })
         .collect();
-    if listed.iter().all(|(id, _)| id.is_none()) {
-        listed = (design.layer_definitions.iter().enumerate())
-            .filter(|(_, layer)| {
-                is_copper(layer.layer_function)
-                    && !matches!(ir_side(layer.side), Side::Top | Side::Bottom)
-            })
-            .map(|(index, _)| (Some(LayerId(index as u32)), None))
+    let declared: Vec<LayerId> = (design.copper_stack().into_iter())
+        .filter_map(|name| design.layer_id(design.resolve(name)))
+        .filter(|id| !section.copper.contains(&Some(*id)))
+        .collect();
+    let find = |id: LayerId| listed.iter().find(|row| row.0 == Some(id));
+    if declared.iter().any(|id| find(*id).is_none()) {
+        listed = (declared.iter())
+            .map(|id| (Some(*id), find(*id).and_then(|row| row.1)))
             .collect();
     }
     // Between any two copper layers is a dielectric, listed or not.
@@ -772,9 +773,12 @@ fn is_pad(feature: &Feature) -> bool {
     feature.kind == FeatureKind::Padstack && feature.bucket != FeatureBucket::Via
 }
 
-/// The parts a feature is a pad of.
+/// The parts a feature is a pad of: those its pins name and its set's.
 fn parts_of<'a>(doc: &'a Document, feature: &Feature) -> impl Iterator<Item = Symbol> + 'a {
-    (feature.pin_refs.slice(&doc.pin_refs).iter()).filter_map(|pin| pin.component_ref)
+    let set = feature.set.map(|set| &doc.feature_sets[set as usize]);
+    (feature.pin_refs.slice(&doc.pin_refs).iter())
+        .filter_map(|pin| pin.component_ref)
+        .chain(set.and_then(|set| set.component_ref))
 }
 
 /// The image of one layer of the board, split by what `owner` makes of its
@@ -1301,6 +1305,35 @@ mod tests {
         }
         // Nor any layer.
         assert_eq!(heights(&file().0), json!([0.5475, 0.5825]));
+
+        // One that leaves a layer out does not say where it is, but the board
+        // still has it, and holes still end there.
+        let rows = [top, ("D1", 0.2), ("IN1", 0.02), ("D2", 0.8), bottom];
+        let xml = with_stackup(&rows)
+            .replace(
+                r#"<Layer name="BLIND""#,
+                r#"<Layer name="IN2" layerFunction="SIGNAL" side="INTERNAL" polarity="POSITIVE"/>
+      <Layer name="BLIND""#,
+            )
+            .replace(r#"toLayer="IN1""#, r#"toLayer="IN2""#);
+        let IpcScene {
+            scene, manifest, ..
+        } = scene(&xml, Resolution::default(), true).unwrap();
+        assert_eq!(
+            manifest["board"]["copperLayers"],
+            json!(["TOP", "IN1", "IN2", "BOTTOM"])
+        );
+        let gap = (1.02 - 0.02 - 0.035) / 3.0;
+        let bottoms = [2.0 * gap + 0.035, gap];
+        for (index, bottom) in bottoms.into_iter().enumerate() {
+            let z = &manifest["board"]["copperZ"][index + 1][0];
+            assert!((z.as_f64().unwrap() - bottom).abs() < 1e-9, "{z}");
+        }
+        let blind = (solids(&scene, LayerKind::Pads { layer: None }).into_iter())
+            .map(|barrel| barrel.z0)
+            .reduce(f64::max)
+            .unwrap();
+        assert!((blind - gap).abs() < 1e-9, "{blind}");
     }
 
     #[test]
@@ -1358,7 +1391,8 @@ mod tests {
             drawn
         };
         assert_eq!(manifest["board"]["nets"], json!(["GND", "VCC"]));
-        assert_eq!(manifest["footprints"][0]["nets"], json!(["VCC"]));
+        let nets = |index: usize| &manifest["footprints"][index]["nets"];
+        assert_eq!([nets(0), nets(4)], [&json!(["VCC"]), &json!([])]);
 
         let (through, top) = ([-0.035, 1.055], [1.02, 1.055]);
         assert_eq!(
@@ -1416,8 +1450,14 @@ mod tests {
             r#"<RefDes name="U1" packageRef="pkg-smt" populate="true""#,
             r#"<RefDes name="U1" packageRef="pkg-smt" populate="false""#,
         );
-        let IpcScene { scene: board, .. } = scene(&unfitted, Resolution::default(), true).unwrap();
-        assert_eq!(pasted(&board), 0);
-        assert_eq!(references(&board), ["U1", "R9", "LOGO"]);
+        // The paste's pin may name the part, or its set alone.
+        let pin = r#"<Set><Pad padstackDefRef="smt-padstack"><Location x="2" y="2"/><StandardPrimitiveRef id="paste"/><PinRef componentRef="U1" pin="1"/>"#;
+        let set = r#"<Set componentRef="U1"><Pad padstackDefRef="smt-padstack"><Location x="2" y="2"/><StandardPrimitiveRef id="paste"/>"#;
+        assert!(unfitted.contains(pin));
+        for xml in [unfitted.replace(pin, set), unfitted] {
+            let IpcScene { scene: board, .. } = scene(&xml, Resolution::default(), true).unwrap();
+            assert_eq!(pasted(&board), 0);
+            assert_eq!(references(&board), ["U1", "R9", "LOGO"]);
+        }
     }
 }
