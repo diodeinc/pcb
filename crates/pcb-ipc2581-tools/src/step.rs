@@ -28,6 +28,7 @@ use pcb_ir::dialects::ipc::{
 };
 use pcb_ir::dialects::placement::{PlacementMount, PlacementSide, lower_single_board};
 use pcb_ir::dialects::{LayerRole, Side};
+use pcb_ir::geom::dfm::BBoxIndex;
 use pcb_ir::geom::{BBox, ContourSet, FillRule, Resolution, Span};
 use pcb_ir::import::ipc2581::import_design;
 use pcb_step::manifest::Aabb3;
@@ -544,33 +545,53 @@ fn layers(
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let mut solids = (copper.par_iter().zip(&drills))
-        .map(|(layer, drills)| {
-            let Some(id) = layer.id else {
-                return Ok(Vec::new());
-            };
-            if !visual {
-                let image = design.composed_layer_image(id, ArtworkScope::Board, resolution)?;
-                let region = image.intersection(&profile)?.difference(drills)?;
-                return Ok(vec![((false, None), Solid::of_region(&region))]);
-            }
-            let owned = owned_regions(design, id, resolution, &|_, feature| {
-                Some((is_pad(feature), feature.net))
-            })?;
-            // Pads stand on their own, so other copper is cut away under them.
-            let pads = (owned.iter())
-                .filter(|((pad, _), _)| *pad)
-                .map(|(_, region)| region.clone());
-            let around = ContourSet::union_all(resolution, pads)?.union(drills)?;
-            (owned.into_par_iter())
-                .map(|(owner, region)| {
-                    let cut = if owner.0 { drills } else { &around };
-                    let region = region.difference(cut)?.intersection(&profile)?;
-                    Ok((owner, Solid::of_region(&region)))
-                })
-                .collect()
-        })
-        .collect::<Result<Vec<Vec<(CopperOwner, Vec<Solid>)>>>>()?;
+    let open = [&drills[0], &drills[last]];
+    let image = |role: LayerRole, side: Side| {
+        let images = layers_of(design, role, side)
+            .map(|layer| design.composed_layer_image(layer, ArtworkScope::Board, resolution))
+            .collect::<Result<Vec<_>>>()?;
+        Ok::<_, anyhow::Error>(ContourSet::union_all(resolution, images)?)
+    };
+    let draw_copper = || {
+        (copper.par_iter().zip(&drills))
+            .map(|(layer, drills)| {
+                let Some(id) = layer.id else {
+                    return Ok(Vec::new());
+                };
+                if !visual {
+                    let image = design.composed_layer_image(id, ArtworkScope::Board, resolution)?;
+                    let region = image.intersection(&profile)?.difference(drills)?;
+                    return Ok(vec![((false, None), Solid::of_region(&region))]);
+                }
+                let owned = owned_regions(design, id, resolution, &|_, feature| {
+                    Some((is_pad(feature), feature.net))
+                })?;
+                // Pads stand on their own, so other copper is cut away under them.
+                let pads = (owned.iter())
+                    .filter(|((pad, _), _)| *pad)
+                    .map(|(_, region)| region.clone());
+                let around = Cutter::new(ContourSet::union_all(resolution, pads)?.union(drills)?);
+                let drills = Cutter::new(drills.clone());
+                (owned.into_par_iter())
+                    .map(|(owner, region)| {
+                        let cut = if owner.0 { &drills } else { &around };
+                        let region = cut.cut(&region)?.intersection(&profile)?;
+                        Ok((owner, Solid::of_region(&region)))
+                    })
+                    .collect()
+            })
+            .collect::<Result<Vec<Vec<(CopperOwner, Vec<Solid>)>>>>()
+    };
+    let draw_body = || anyhow::Ok(Solid::of_region(&profile.difference(&through)?));
+    // The mask image is where the mask is open.
+    let draw_mask = |index: usize| {
+        let mask = image(LayerRole::Soldermask, sides[index])?;
+        anyhow::Ok(profile.difference(&mask)?.difference(open[index])?)
+    };
+    let (solids, (body, masks)) = rayon::join(draw_copper, || {
+        rayon::join(draw_body, || rayon::join(|| draw_mask(0), || draw_mask(1)))
+    });
+    let (mut solids, body, masks) = (solids?, body?, [masks.0?, masks.1?]);
     let nets: Vec<&str> = (solids.iter().flatten())
         .filter_map(|((_, net), _)| *net)
         .chain(holes.iter().filter_map(|hole| hole.net))
@@ -603,8 +624,7 @@ fn layers(
         color: DEFAULT_CORE_COLOR,
         transparency: None,
         shape: Shape::Solids(
-            Solid::of_region(&profile.difference(&through)?)
-                .into_iter()
+            (body.into_iter())
                 .map(|solid| prism(0.0, core, 0, solid))
                 .collect(),
         ),
@@ -665,13 +685,6 @@ fn layers(
         up: side == Side::Top,
         faces: Face::of_region(region),
     };
-    let open = [&drills[0], &drills[last]];
-    let image = |role: LayerRole, side: Side| {
-        let images = layers_of(design, role, side)
-            .map(|layer| design.composed_layer_image(layer, ArtworkScope::Board, resolution))
-            .collect::<Result<Vec<_>>>()?;
-        Ok::<_, anyhow::Error>(ContourSet::union_all(resolution, images)?)
-    };
     if visual {
         // A part not fitted can be hidden, but its paste could not.
         let unfitted: HashSet<Symbol> = design
@@ -731,17 +744,13 @@ fn layers(
         {
             continue;
         }
-        // The mask image is where the mask is open.
-        let mask = profile
-            .difference(&image(LayerRole::Soldermask, side)?)?
-            .difference(open[index])?;
         layers.push(Layer {
             kind: LayerKind::Soldermask {
                 front: side == Side::Top,
             },
             color: color(style[index].mask.color),
             transparency: Some(MASK_TRANSPARENCY),
-            shape: face(side, MASK_ABOVE_SURFACE, &mask),
+            shape: face(side, MASK_ABOVE_SURFACE, &masks[index]),
         });
     }
     // A STEP part needs a shape: a side with no copper, or with its mask
@@ -766,6 +775,38 @@ fn layers(
 
 fn prism(z0: f64, z1: f64, net: u32, solid: Solid) -> Prism {
     Prism { z0, z1, net, solid }
+}
+
+/// A region of many small pieces to cut out of others. A net's bounds can be
+/// most of the board, so what reaches it is looked up ring by ring.
+struct Cutter {
+    region: ContourSet,
+    rings: BBoxIndex,
+}
+
+impl Cutter {
+    fn new(region: ContourSet) -> Self {
+        let bounds = region.bounded_rings().map(|(_, bounds)| bounds).collect();
+        Self {
+            region,
+            rings: BBoxIndex::new(bounds),
+        }
+    }
+
+    /// `region` without this one. A hole that is near keeps the ring around
+    /// it, whose bounds contain its own.
+    fn cut(&self, region: &ContourSet) -> Result<ContourSet> {
+        let near: BTreeSet<usize> = (region.bounded_rings())
+            .flat_map(|(_, bounds)| self.rings.query(bounds.expand(1e-3)))
+            .collect();
+        let rings = near.into_iter().map(|ring| self.region.ring(ring).to_vec());
+        let near = ContourSet::from_regularized(
+            rings.collect(),
+            self.region.resolution,
+            self.region.uncertainty_mm,
+        );
+        Ok(region.difference(&near)?)
+    }
 }
 
 /// Whether a copper feature is a part's pad, and not a via's ring.
