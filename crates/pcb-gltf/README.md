@@ -166,6 +166,10 @@ scene's millimetres:
   AABB of placed model/proxy), `footprintBounds` (3D AABB of pads), and its
   models' statuses with the `instance: {node, index}` that draws each.
 
+`pcb ipc gltf` writes the same schema from an IPC-2581 file. It draws the
+outer copper alone, so `copperLayers` lists those two layers, and it leaves
+out what the file does not give: nets, bounds and the KiCad-only fields.
+
 Each model node's `extras.references` names the footprint of each instance,
 so a picked `instanceId` maps to a reference. Each board primitive's `extras`
 names its `layer` and `side`; copper and non-barrel pad primitives also carry

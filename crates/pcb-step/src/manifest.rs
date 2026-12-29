@@ -139,20 +139,7 @@ pub fn manifest(
             })
         })
         .collect();
-    for (index, entry) in scene.coverage.models.iter().enumerate() {
-        let mut model = json!({
-            "model": entry.model,
-            "status": entry.status,
-            "detail": entry.detail,
-        });
-        if let Some(instance) = instance(index) {
-            model["instance"] = instance;
-        }
-        footprints[entry.footprint]["models"]
-            .as_array_mut()
-            .unwrap()
-            .push(model);
-    }
+    add_models(&mut footprints, scene, instance);
     let mut nets: Vec<(&str, u32)> = board.nets.iter().map(|(n, i)| (*n, *i)).collect();
     nets.sort_by_key(|(_, id)| *id);
     debug_assert!(
@@ -185,6 +172,29 @@ pub fn manifest(
         "complete": scene.coverage.is_complete(),
         "footprints": footprints,
     })
+}
+
+/// Add what became of each model to the `models` of the footprint it is of.
+/// `instance` gives where the writer drew each coverage entry.
+pub fn add_models(
+    footprints: &mut [Value],
+    scene: &Scene,
+    instance: &dyn Fn(usize) -> Option<Value>,
+) {
+    for (index, entry) in scene.coverage.models.iter().enumerate() {
+        let mut model = json!({
+            "model": entry.model,
+            "status": entry.status,
+            "detail": entry.detail,
+        });
+        if let Some(instance) = instance(index) {
+            model["instance"] = instance;
+        }
+        footprints[entry.footprint]["models"]
+            .as_array_mut()
+            .unwrap()
+            .push(model);
+    }
 }
 
 fn normalize_keyword<'a>(value: &'a str, known: &[&'static str]) -> &'a str {

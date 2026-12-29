@@ -455,7 +455,7 @@ impl Scene {
     }
 
     /// Record the writer's outcome for each of [`Scene::models`].
-    pub(crate) fn record(&mut self, outcomes: &[Result<(), ModelError>]) {
+    pub fn record(&mut self, outcomes: &[Result<(), ModelError>]) {
         for component in &self.components {
             if let Err(err) = &outcomes[component.model] {
                 let entry = &mut self.coverage.models[component.coverage];

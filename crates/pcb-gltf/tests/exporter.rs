@@ -5,8 +5,9 @@ mod audit;
 use std::collections::HashMap;
 
 use base64::Engine;
+use pcb_step::scene::Scene;
 use pcb_step::{Board, Coverage, ModelResolver, Options, OutlinePolicy, ProxyMode, Report, Status};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const HEAD: &str = r#"(kicad_pcb (version 20241229) (generator "pcbnew")
   (general (thickness 1.6) (legacy_teardrops no))
@@ -1134,6 +1135,72 @@ fn standalone_kicad_mod_through_hole_and_legacy_module_preserve_drills_and_offse
         4.0 * 0.1 + pi * 0.05 * 0.05 + pi,
         0.05,
     );
+}
+
+#[test]
+fn a_scene_draws_the_same_with_a_manifest_of_its_own() {
+    let text = board(&format!(
+        "{}{}",
+        footprint("U1", "10 10", "", &model("kicad-embed://block.step", "")),
+        embedded("block.step", &block_step()),
+    ));
+    let options = visual();
+    let kicad = export(&text, &options).unwrap();
+
+    let board = Board::parse(text.as_bytes()).unwrap();
+    let mut report = Report::default();
+    let mut scene = Scene::build(&board, &options, &mut report.warnings).unwrap();
+    let mut glb = Vec::new();
+    pcb_gltf::export_scene(
+        &mut scene,
+        &|file| board.load_model(&options.models, file),
+        "scene",
+        json!({
+            "board": { "copperLayers": ["TOP", "BOTTOM"] },
+            "footprints": [{ "reference": "U1", "models": [] }],
+        }),
+        &pcb_gltf::ModelCache::Disabled,
+        &mut glb,
+        &mut report,
+    )
+    .unwrap();
+    let stats = audit::stats_of(&glb).unwrap();
+    assert_eq!(stats["defects"], Value::Array(vec![]), "structural defects");
+    let scene = Run { report, stats, glb };
+
+    assert_eq!(scene.status("U1"), [Status::Rendered]);
+    assert_eq!(scene.bounds("U1"), kicad.bounds("U1"));
+    let document = |glb: &[u8]| -> (Value, Vec<u8>) {
+        let end = 20 + u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        (
+            serde_json::from_slice(&glb[20..end]).unwrap(),
+            glb[end..].to_vec(),
+        )
+    };
+    let ((from_scene, scene_bin), (from_board, board_bin)) =
+        (document(&scene.glb), document(&kicad.glb));
+    assert!(scene_bin == board_bin, "geometry differs");
+    let copper = |document: &Value| -> Vec<Value> {
+        (document["meshes"][0]["primitives"]
+            .as_array()
+            .unwrap()
+            .iter())
+        .filter(|primitive| primitive["extras"]["layer"] == "copper")
+        .map(|primitive| primitive["extras"]["copperLayerName"].clone())
+        .collect()
+    };
+    let drawn = copper(&from_board);
+    let renamed: Vec<_> = (drawn.iter())
+        .map(|name| json!(if name == "F.Cu" { "TOP" } else { "BOTTOM" }))
+        .collect();
+    assert_eq!(copper(&from_scene), renamed);
+    let models =
+        |document: &Value| document["nodes"][0]["extras"]["pcb"]["footprints"][0]["models"].clone();
+    assert_eq!(
+        models(&from_scene)[0]["instance"],
+        json!({ "node": 2, "index": 0 })
+    );
+    assert_eq!(models(&from_scene), models(&from_board));
 }
 
 fn export_raw(text: &str, options: &Options, cache: &pcb_gltf::ModelCache) -> (Vec<u8>, Report) {

@@ -16,7 +16,8 @@ use std::io::Write;
 
 use anyhow::Result;
 use pcb_step::scene::Scene;
-use pcb_step::{Board, Options, Report};
+use pcb_step::{Board, LoadModel, Options, Report};
+use serde_json::Value;
 
 pub use cache::ModelCache;
 
@@ -53,7 +54,10 @@ pub fn export_with_cache(
                 Ok((built, meshes))
             })
         },
-        || models::tessellate(board, options, &scene, cache),
+        || {
+            let load = |file: &_| board.load_model(&options.models, file);
+            models::tessellate(&load, &scene, cache)
+        },
     );
     report.warnings.append(&mut layer_warnings);
     report.warnings.append(&mut models.report.warnings);
@@ -63,5 +67,30 @@ pub fn export_with_cache(
     scene.synthetic_outline = built.synthetic_outline;
     scene.resolve(board, options, &models.outcomes);
     report.coverage = scene.coverage.clone();
-    glb::write(board, options, &scene, &meshes, &models, sink)
+    let source = glb::Source::Kicad { board, options };
+    glb::write(&options.name, source, &scene, &meshes, &models, sink)
+}
+
+/// Write the GLB for a scene from any source to `sink`, as
+/// [`pcb_step::export_scene`] writes its STEP. `manifest` is the scene's
+/// `pcb-scene` manifest. The writer names copper after its
+/// `board.copperLayers` and adds to the `models` of its `footprints`, which
+/// the scene's coverage indexes.
+pub fn export_scene(
+    scene: &mut Scene,
+    load: &LoadModel,
+    name: &str,
+    manifest: Value,
+    cache: &ModelCache,
+    sink: &mut dyn Write,
+    report: &mut Report,
+) -> Result<()> {
+    let mut models = models::tessellate(load, scene, cache);
+    let meshes = board::mesh(&scene.layers, false);
+    report.warnings.append(&mut models.report.warnings);
+    report.failed_models += models.report.failed_models;
+    scene.record(&models.outcomes);
+    report.coverage = scene.coverage.clone();
+    let source = glb::Source::Manifest(manifest);
+    glb::write(name, source, scene, &meshes, &models, sink)
 }

@@ -11,6 +11,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 ### Added
 
 - JSON diagnostics from KiCad DRC, such as those of `pcb publish --check`, list the board `items` involved with their description, UUID and position.
+- `pcb ipc gltf` exports an IPC-2581 board as a GLB file for 3D viewers.
 
 ### Fixed
 

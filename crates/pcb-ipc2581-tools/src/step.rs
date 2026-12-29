@@ -20,7 +20,7 @@ use pcb_ir::dialects::ipc::analysis::board_step;
 use pcb_ir::dialects::ipc::{
     ArtworkScope, Design, FeatureKind, LayerId, PlatingKind, ProfileSet, profile_occurrences_for,
 };
-use pcb_ir::dialects::placement::{PlacementSide, lower_single_board};
+use pcb_ir::dialects::placement::{PlacementMount, PlacementSide, lower_single_board};
 use pcb_ir::dialects::{LayerRole, Side};
 use pcb_ir::geom::{ContourSet, FillRule, Resolution};
 use pcb_ir::import::ipc2581::import_design;
@@ -31,6 +31,7 @@ use pcb_step::scene::{
 use pcb_step::{
     Coverage, LoadedModel, ModelCoverage, ModelError, ModelFile, ModelFormat, Report, Status,
 };
+use serde_json::{Value, json};
 
 use crate::BoardSide;
 use crate::accessors::{IpcAccessor, StackupDetails, StackupLayerInfo, StackupLayerType};
@@ -49,6 +50,10 @@ const SILK_TRANSPARENCY: f64 = 0.1;
 pub struct IpcScene {
     pub scene: Scene,
     pub models: EmbeddedModels,
+    /// What a `pcb-scene` manifest says of the board and its parts, for a
+    /// writer that carries one. The scene's coverage indexes `footprints`,
+    /// whose `models` are the writer's to add.
+    pub manifest: Value,
 }
 
 /// STEP files by lowercase hex SHA-256; each of a scene's models has the
@@ -77,7 +82,9 @@ pub fn export(
     resolution: Resolution,
     sink: &mut dyn Write,
 ) -> Result<Report> {
-    let IpcScene { mut scene, models } = scene(xml, resolution)?;
+    let IpcScene {
+        mut scene, models, ..
+    } = scene(xml, resolution)?;
     let mut report = Report::default();
     let load = |file: &ModelFile| models.load(file);
     pcb_step::export_scene(&mut scene, &load, name, sink, &mut report)?;
@@ -103,17 +110,41 @@ pub fn scene(xml: &str, resolution: Resolution) -> Result<IpcScene> {
         || layers(&ipc, &design, resolution),
         || extract_step_models(xml, &step.name),
     );
-    let (layers, surface) = layers?;
+    let (layers, surface, board) = layers?;
     let models = models?;
 
     let mut scene = empty_scene();
     scene.layers = layers;
+    let mut footprints = Vec::new();
     for (index, placement) in lower_single_board(&assembly)?
         .components
         .into_iter()
         .enumerate()
     {
-        if placement.population == Population::DoNotPopulate {
+        let back = placement.side == PlacementSide::Bottom;
+        // IPC-2581 turns a part and then mirrors it in X, so a footprint
+        // KiCad has on the bottom at orientation `o` is written `-o - 180`.
+        let rotation = match placement.mirror {
+            true => 180.0 - placement.rotation_degrees,
+            false => placement.rotation_degrees,
+        };
+        let dnp = placement.population == Population::DoNotPopulate;
+        footprints.push(json!({
+            "reference": placement.designator,
+            "libId": placement.package,
+            "value": placement.value,
+            "side": if back { "back" } else { "front" },
+            "at": [placement.at.x, placement.at.y],
+            "rotation": rotation,
+            "dnp": dnp,
+            "mount": match placement.mount {
+                PlacementMount::Smt => "smd",
+                PlacementMount::ThroughHole => "through_hole",
+                _ => "unspecified",
+            },
+            "models": [],
+        }));
+        if dnp {
             continue;
         }
         let attributes =
@@ -122,13 +153,6 @@ pub fn scene(xml: &str, resolution: Resolution) -> Result<IpcScene> {
             component_model_refs((attributes.iter()).filter_map(|attribute| {
                 Some((attribute.name.as_str(), attribute.value.as_deref()?))
             }))?;
-        let back = placement.side == PlacementSide::Bottom;
-        // IPC-2581 turns a part and then mirrors it in X, so a footprint
-        // KiCad has on the bottom at orientation `o` is written `-o - 180`.
-        let rotation = match placement.mirror {
-            true => 180.0 - placement.rotation_degrees,
-            false => placement.rotation_degrees,
-        };
         for model in &refs {
             scene.coverage.models.push(ModelCoverage {
                 footprint: index,
@@ -166,6 +190,71 @@ pub fn scene(xml: &str, resolution: Resolution) -> Result<IpcScene> {
     Ok(IpcScene {
         scene,
         models: EmbeddedModels(models.models),
+        manifest: json!({
+            "schema": pcb_step::manifest::SCHEMA,
+            "board": board,
+            "footprints": footprints,
+        }),
+    })
+}
+
+/// The `board` of a scene's manifest. Its copper is what the scene draws,
+/// the outer layers; its stackup is the file's, top first.
+fn board_manifest(design: &Design, stackup: &StackupDetails, section: &BoardSection) -> Value {
+    let name = |side: usize| {
+        let layer = design.layer_definition(section.copper[side]?)?;
+        Some(design.resolve(layer.name))
+    };
+    let position = |side: usize| {
+        stackup
+            .layers
+            .iter()
+            .position(|l| Some(&*l.name) == name(side))
+    };
+    let mut layers: Vec<Value> = (stackup.layers.iter())
+        .map(|layer| {
+            let definition = design
+                .layer_id(&layer.name)
+                .and_then(|id| design.layer_definition(id));
+            json!({
+                "name": layer.name,
+                "kind": match layer.layer_type {
+                    StackupLayerType::Conductor => "Copper",
+                    StackupLayerType::Soldermask => "SolderMask",
+                    kind if kind.is_dielectric() => "Dielectric",
+                    _ => match definition.map(|layer| layer_role(layer.layer_function)) {
+                        Some(LayerRole::Legend) => "Silkscreen",
+                        Some(LayerRole::Paste) => "SolderPaste",
+                        _ => "Other",
+                    },
+                },
+                "side": match definition.map(|layer| ir_side(layer.side)) {
+                    Some(Side::Top) => Some("Front"),
+                    Some(Side::Bottom) => Some("Back"),
+                    _ => None,
+                },
+                "thickness": layer.thickness_mm,
+                "material": layer.material,
+                "epsilonR": layer.dielectric_constant,
+                "lossTangent": layer.loss_tangent,
+                "dielectricForm": match layer.layer_type {
+                    StackupLayerType::DielectricCore => Some("core"),
+                    StackupLayerType::DielectricPrepreg => Some("prepreg"),
+                    _ => None,
+                },
+            })
+        })
+        .collect();
+    if position(0) > position(1) && position(1).is_some() {
+        layers.reverse();
+    }
+    let (bottom, top) = section.surface;
+    json!({
+        "thickness": top - bottom,
+        // A side without copper keeps its place under KiCad's name for it.
+        "copperLayers": [name(0).unwrap_or("F.Cu"), name(1).unwrap_or("B.Cu")],
+        "copperZ": [[section.core, top], [bottom, 0.0]],
+        "stackup": (!layers.is_empty()).then(|| json!({ "layers": layers })),
     })
 }
 
@@ -258,13 +347,13 @@ pub(crate) fn board_section(design: &Design, stackup: &StackupDetails) -> Option
     })
 }
 
-/// The body, outer copper, legend and mask, and the board's surfaces
-/// `(bottom, top)`.
+/// The body, outer copper, legend and mask, the board's surfaces
+/// `(bottom, top)`, and its [`board_manifest`].
 fn layers(
     ipc: &Ipc2581,
     design: &Design,
     resolution: Resolution,
-) -> Result<(Vec<Layer>, (f64, f64))> {
+) -> Result<(Vec<Layer>, (f64, f64), Value)> {
     // Which stackup a board uses is a region association this does not read.
     if design.stackups.len() != 1 {
         bail!("IPC-2581 design must have exactly one stackup");
@@ -273,12 +362,14 @@ fn layers(
     let stackup = accessor
         .stackup_details()
         .context("IPC-2581 design has no stackup")?;
+    let section = board_section(design, &stackup).context("IPC-2581 stackup has no thickness")?;
+    let manifest = board_manifest(design, &stackup, &section);
     let BoardSection {
         copper,
         core,
         surface,
         ..
-    } = board_section(design, &stackup).context("IPC-2581 stackup has no thickness")?;
+    } = section;
     let sides = [Side::Top, Side::Bottom];
 
     let profile =
@@ -393,7 +484,7 @@ fn layers(
     {
         bail!("IPC-2581 board profile is empty");
     }
-    Ok((layers, surface))
+    Ok((layers, surface, manifest))
 }
 
 fn prism(z0: f64, z1: f64, solid: Solid) -> Prism {
@@ -553,7 +644,11 @@ mod tests {
 
     #[test]
     fn places_each_part_on_its_side_of_the_board() {
-        let IpcScene { scene, models } = built(&file().0);
+        let IpcScene {
+            scene,
+            models,
+            manifest,
+        } = built(&file().0);
         let round = |v: f64| (v * 1e6).round() / 1e6;
         // U1 on top at 17 degrees, R9 on the bottom at KiCad's 135, each on
         // the copper surface; not LOGO, which is not fitted, or the panel's FID1.
@@ -576,6 +671,26 @@ mod tests {
         );
         assert_eq!(scene.models.len(), 1);
         assert_eq!(models.load(&scene.models[0].file).unwrap().bytes, STEP);
+
+        // The manifest lists LOGO too, and coverage still finds each part.
+        let listed = |index: usize| {
+            let footprint = &manifest["footprints"][index];
+            let field = |key: &str| footprint[key].clone();
+            (field("reference"), field("side"), field("dnp"))
+        };
+        let placed: Vec<_> = (scene.coverage.models.iter())
+            .map(|entry| listed(entry.footprint))
+            .collect();
+        assert_eq!(
+            placed,
+            [
+                (json!("U1"), json!("front"), json!(false)),
+                (json!("R9"), json!("back"), json!(false))
+            ]
+        );
+        assert_eq!(listed(4), (json!("LOGO"), json!("back"), json!(true)));
+        let thickness = manifest["board"]["thickness"].as_f64().unwrap();
+        assert!((thickness - 1.2).abs() < 1e-9, "{thickness}");
     }
 
     #[test]
@@ -711,7 +826,7 @@ mod tests {
       </Step>
       <Step name="panel" type="PALLET">"#,
         );
-        let IpcScene { scene, models } = built(&xml);
+        let IpcScene { scene, models, .. } = built(&xml);
         assert!(scene.components.is_empty());
         assert!(models.0.is_empty());
     }
