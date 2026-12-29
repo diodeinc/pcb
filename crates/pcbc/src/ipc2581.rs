@@ -1256,7 +1256,9 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
             }
             write_model(&file, &output, &step)
         }),
-        Commands::Gltf { file, output } => pcb_ir::pool().install(|| {
+        Commands::Gltf { file, output } => {
+            // On every core, not `pcb_ir::pool()`: a viewer waits for this, and
+            // more threads add little to its memory.
             let xml = utils::file::load_ipc_file(&file)?;
             let name = file.file_stem().map_or("board".into(), |s| s.to_string_lossy());
             let IpcScene {
@@ -1279,7 +1281,7 @@ pub fn execute(args: Ipc2581Args, resolution: Resolution) -> anyhow::Result<()> 
                 eprintln!("warning: {warning}");
             }
             write_model(&file, &output, &glb)
-        }),
+        }
         Commands::Render(RenderArgs {
             file,
             layer,
