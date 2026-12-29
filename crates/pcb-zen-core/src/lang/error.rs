@@ -37,6 +37,16 @@ pub struct BenchTestResult {
     pub passed: bool,
 }
 
+/// A board item a diagnostic is about, at its position in the board file's
+/// millimetres (y down).
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct DiagnosticItem {
+    pub description: String,
+    pub uuid: String,
+    pub x: f64,
+    pub y: f64,
+}
+
 /// Structured diagnostic with a categorization kind for filtering and classification.
 ///
 /// This allows downstream tooling to filter, suppress, or categorize diagnostics
@@ -50,6 +60,9 @@ pub struct CategorizedDiagnostic {
     /// The diagnostic kind (e.g., "electrical.voltage_mismatch", "layout.spacing")
     /// Must be non-empty with dot-separated segments, each segment non-empty
     pub kind: String,
+
+    /// The board items involved, for layout diagnostics
+    pub items: Vec<DiagnosticItem>,
 }
 
 impl CategorizedDiagnostic {
@@ -59,7 +72,16 @@ impl CategorizedDiagnostic {
             !kind.split('.').any(|s| s.is_empty()),
             "diagnostic kind has empty segment: '{kind}'"
         );
-        Ok(Self { message, kind })
+        Ok(Self {
+            message,
+            kind,
+            items: Vec::new(),
+        })
+    }
+
+    pub fn with_items(mut self, items: Vec<DiagnosticItem>) -> Self {
+        self.items = items;
+        self
     }
 }
 

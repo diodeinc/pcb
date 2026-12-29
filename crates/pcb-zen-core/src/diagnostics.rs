@@ -14,7 +14,7 @@ use starlark::{
     eval::CallStack,
 };
 
-use crate::lang::error::{CategorizedDiagnostic, SuppressedDiagnostics};
+use crate::lang::error::{CategorizedDiagnostic, DiagnosticItem, SuppressedDiagnostics};
 
 /// Compact rendering parts for diagnostics that may not have source spans.
 #[derive(Debug, Clone)]
@@ -401,6 +401,8 @@ pub struct DiagnosticReport {
     pub fixable: bool,
     pub occurrences: usize,
     pub stack: Vec<DiagnosticFrame>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<DiagnosticItem>,
 }
 
 impl DiagnosticReport {
@@ -428,6 +430,10 @@ impl DiagnosticReport {
             fixable: !innermost.fix.is_empty(),
             occurrences,
             stack,
+            items: innermost
+                .downcast_error_ref::<CategorizedDiagnostic>()
+                .map(|c| c.items.clone())
+                .unwrap_or_default(),
         }
     }
 }
