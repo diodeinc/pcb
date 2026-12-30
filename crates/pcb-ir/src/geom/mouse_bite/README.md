@@ -22,11 +22,11 @@ The paper's recommendations, **not** its introductory industry survey, are:
 | Dimension | `SparkFunShallow` | Provenance |
 |---|---:|---|
 | NPTH diameter | 0.381 mm (0.015 in) | Paper p9 |
-| Center pitch | 0.635 mm (0.025 in) | Paper p9; applied as a straight chord between consecutive centers along the offset polygon, so the web is the same on curves |
-| Nominal straight ligament | 0.254 mm | Pitch − diameter; the all-pairs chord ligament may not fall below it |
+| Center pitch | 0.64 mm | Paper p9's 0.635 mm (0.025 in) plus 5 µm, so that rounding centers to 1 nm on export cannot bring a web below a 0.254 mm (10 mil) hole-spacing limit; applied as a straight chord between consecutive centers along the offset polygon, so the web is the same on curves |
+| Nominal straight ligament | 0.259 mm | Pitch − diameter; the all-pairs chord ligament may not fall below it |
 | Outward center offset | 0.127 mm (0.005 in) | **Experimental project adaptation**, not a SparkFun measurement |
 | Nominal straight board intrusion | 0.0635 mm | Radius − outward offset, not a damage-zone prediction |
-| Hole count / straight neck width | 5 / 2.0 mm | Project construction choice; 2.54 mm center span overlaps shoulders |
+| Hole count / straight neck width | 5 / 2.0 mm | Project construction choice; 2.56 mm center span overlaps shoulders |
 | Router radius | 0.5 mm | Paper p8 example fab's 1 mm minimum slot, not a universal fab capability |
 
 Do not misattribute the outward offset: p9 recommends holes **centered over the

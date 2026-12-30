@@ -595,3 +595,130 @@ Resistor(name="SHUNT", value="0.2mohm", package="0402", P1=Net("C"), P2=Net("D")
         assert!(kicad.contains(&expected), "{kicad}");
     }
 }
+
+#[test]
+fn use_ideal_passives_replaces_only_passive_models() {
+    let env = TestProject::new();
+    env.add_file(
+        "child.zen",
+        r#"
+Resistor = Module("@stdlib/generics/Resistor.zen")
+A = io(Net)
+B = io(Net)
+Resistor(name="R", value="1kohm", package="0402", P1=A, P2=B)
+"#,
+    );
+    env.add_file(
+        "bench.zen",
+        r#"
+load("@stdlib/properties.zen", "Simulation")
+load("@stdlib/simulation/helpers.zen", "use_ideal_passives")
+Capacitor = Module("@stdlib/generics/Capacitor.zen")
+Inductor = Module("@stdlib/generics/Inductor.zen")
+Thermistor = Module("@stdlib/generics/Thermistor.zen")
+Child = Module("child.zen")
+
+Simulation(name="bench", setup="", modifiers=[use_ideal_passives()])
+Child(name="NESTED", A=Net("A"), B=Net("B"))
+Capacitor(name="C", value="1nF", package="0402", P1=Net("C"), P2=Net("D"))
+Inductor(name="L", value="10uH", package="0402", P1=Net("E"), P2=Net("F"))
+Thermistor(name="TH", value="10kohm", package="0402", P1=Net("G"), P2=Net("H"))
+"#,
+    );
+
+    let result = env.eval("bench.zen");
+    let schematic = result
+        .output
+        .expect("evaluate bench")
+        .to_schematic()
+        .unwrap();
+    let mut netlist = Vec::new();
+    gen_sim(&schematic, &mut netlist).unwrap();
+    let netlist = String::from_utf8(netlist).unwrap();
+
+    for expected in [
+        " A B IDEAL_R RVAL=1k",
+        " C D IDEAL_C CVAL=1n",
+        " E F IDEAL_L LVAL=10u",
+    ] {
+        assert!(netlist.contains(expected), "{netlist}");
+    }
+    assert!(!netlist.contains(" G H IDEAL_"), "{netlist}");
+    assert!(netlist.contains(" G H "), "{netlist}");
+}
+
+#[test]
+fn model_file_without_final_newline_keeps_first_instance() {
+    let env = TestProject::new();
+    env.add_file(
+        "r.lib",
+        ".SUBCKT my_resistor p n PARAMS: RVAL=1k\nR1 p n {RVAL}\n.ENDS my_resistor",
+    );
+    env.add_file(
+        "bench.zen",
+        r#"
+Resistor = Module("@stdlib/generics/Resistor.zen")
+MODEL = Path("r.lib")
+
+def bind(c):
+    if hasattr(c, "resistance"):
+        c.spice_model = SpiceModel(MODEL, "my_resistor", nets=list(c.pins.values()), args={"RVAL": "1k"})
+
+builtin.add_component_modifier(bind)
+Resistor(name="R1", value="1kohm", package="0402", P1=Net("A"), P2=Net("B"))
+"#,
+    );
+
+    let schematic = env
+        .eval("bench.zen")
+        .output
+        .unwrap()
+        .to_schematic()
+        .unwrap();
+    let mut netlist = Vec::new();
+    gen_sim(&schematic, &mut netlist).unwrap();
+    let netlist = String::from_utf8(netlist).unwrap();
+
+    let lines: Vec<_> = netlist.lines().collect();
+    assert!(lines.contains(&".ENDS my_resistor"), "{netlist}");
+    assert!(lines.contains(&"XR1 A B my_resistor RVAL=1k"), "{netlist}");
+}
+
+#[test]
+fn only_parts_bridging_nets_need_a_model() {
+    let env = TestProject::new();
+    env.add_file(
+        "bench.zen",
+        r#"
+MountingHole = Module("@stdlib/generics/MountingHole.zen")
+TestPoint = Module("@stdlib/generics/TestPoint.zen")
+Fiducial = Module("@stdlib/generics/Fiducial.zen")
+SolderJumper = Module("@stdlib/generics/SolderJumper.zen")
+
+A = Net("A")
+B = Net("B")
+
+MountingHole(name="HOLE", diameter="M3", P1=A)
+MountingHole(name="MECHANICAL", diameter="M3", plating="Mechanical")
+TestPoint(name="TP", variant="Pad_D1.0mm", P1=B)
+Fiducial(name="FID")
+SolderJumper(name="SHORTED", style="Open", variant="Pad", P1=A, P2=A)
+SolderJumper(name="BRIDGE", style="Open", variant="Pad", P1=A, P2=B)
+"#,
+    );
+
+    let schematic = env
+        .eval("bench.zen")
+        .output
+        .unwrap()
+        .to_schematic()
+        .unwrap();
+    let error = gen_sim(&schematic, &mut Vec::new())
+        .unwrap_err()
+        .to_string();
+
+    assert_eq!(
+        error,
+        "Components missing a SpiceModel:\n  - JP1 [BRIDGE.SJ]"
+    );
+}

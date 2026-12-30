@@ -21,3 +21,14 @@ for technology in Rectifier.Technology.values():
             A=Net(name + "_A"),
             K=Net(name + "_K"),
         )
+
+# An explicit part can be selected.
+Rectifier(
+    name="D_RECT_PART",
+    package="SOD-123",
+    reverse_voltage="100V",
+    mpn="1N4148W-7-F",
+    manufacturer="Diodes Incorporated",
+    A=Net("D_RECT_PART_A"),
+    K=Net("D_RECT_PART_K"),
+)
