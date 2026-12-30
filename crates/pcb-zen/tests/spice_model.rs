@@ -595,3 +595,40 @@ Resistor(name="SHUNT", value="0.2mohm", package="0402", P1=Net("C"), P2=Net("D")
         assert!(kicad.contains(&expected), "{kicad}");
     }
 }
+
+#[test]
+fn model_file_without_final_newline_keeps_first_instance() {
+    let env = TestProject::new();
+    env.add_file(
+        "r.lib",
+        ".SUBCKT my_resistor p n PARAMS: RVAL=1k\nR1 p n {RVAL}\n.ENDS my_resistor",
+    );
+    env.add_file(
+        "bench.zen",
+        r#"
+Resistor = Module("@stdlib/generics/Resistor.zen")
+MODEL = Path("r.lib")
+
+def bind(c):
+    if hasattr(c, "resistance"):
+        c.spice_model = SpiceModel(MODEL, "my_resistor", nets=list(c.pins.values()), args={"RVAL": "1k"})
+
+builtin.add_component_modifier(bind)
+Resistor(name="R1", value="1kohm", package="0402", P1=Net("A"), P2=Net("B"))
+"#,
+    );
+
+    let schematic = env
+        .eval("bench.zen")
+        .output
+        .unwrap()
+        .to_schematic()
+        .unwrap();
+    let mut netlist = Vec::new();
+    gen_sim(&schematic, &mut netlist).unwrap();
+    let netlist = String::from_utf8(netlist).unwrap();
+
+    let lines: Vec<_> = netlist.lines().collect();
+    assert!(lines.contains(&".ENDS my_resistor"), "{netlist}");
+    assert!(lines.contains(&"XR1 A B my_resistor RVAL=1k"), "{netlist}");
+}

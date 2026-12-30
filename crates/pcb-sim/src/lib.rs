@@ -64,7 +64,7 @@ pub fn gen_sim(schematic: &Schematic, out: &mut impl Write) -> Result<()> {
             .string()
             .unwrap();
         if included_libs.insert(model_def) {
-            write!(out, "{model_def}").unwrap();
+            writeln!(out, "{model_def}").unwrap();
         }
         assert!(comp_inst.attributes.contains_key(attrs::MODEL_NAME));
         let model_name = comp_inst
