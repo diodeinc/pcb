@@ -667,7 +667,7 @@ impl<'a> Board<'a> {
         &self.copper_layers
     }
 
-    /// Parse a board; with `copper` false, pad copper, tracks and zone
+    /// Parse a board; with `copper` false, pad copper, tracks and copper zone
     /// fills are skipped, which is a fifth of the parse time on large
     /// boards and all an export without copper needs; with `graphics`
     /// false, silkscreen, mask and paste graphics and text are skipped.
@@ -759,7 +759,7 @@ impl<'a> Board<'a> {
                     p.skip()?;
                 }
                 "segment" | "arc" if copper => board.parse_track(&mut p, name == "arc")?,
-                "zone" if copper => board.parse_zone(&mut p)?,
+                "zone" if copper || graphics => board.parse_zone(&mut p, copper)?,
                 "embedded_files" => {
                     let start = board.embedded.len();
                     board.parse_embedded_files(&mut p)?;
@@ -1458,7 +1458,9 @@ impl<'a> Board<'a> {
         Ok(())
     }
 
-    fn parse_zone(&mut self, p: &mut Parser<'a>) -> Result<(), Error> {
+    /// A zone's fills: `fills` on copper, filled polygons in `shapes` on the
+    /// silkscreen, mask and paste layers.
+    fn parse_zone(&mut self, p: &mut Parser<'a>, copper: bool) -> Result<(), Error> {
         let mut net = 0;
         while let Some(name) = p.open()? {
             match name {
@@ -1467,30 +1469,52 @@ impl<'a> Board<'a> {
                     p.skip()?;
                 }
                 "filled_polygon" => {
-                    let mut layer = u32::MAX;
-                    let start = self.fill_points.len() as u32;
+                    let mut layer = None;
+                    let mut corners = Vec::new();
                     while let Some(field) = p.open()? {
                         match field {
-                            "layer" => layer = self.copper_index(p.atom()?).unwrap_or(u32::MAX),
-                            "pts" => {
+                            "layer" => {
+                                layer = p
+                                    .atom()?
+                                    .and_then(|l| Tech::of_layer(l, &self.copper_layers));
+                            }
+                            // Copper fills are most of a large board's points.
+                            "pts" if copper || !matches!(layer, Some(Tech::Copper(_))) => {
                                 let mut pts = Vec::new();
                                 parse_pts(p, &mut pts)?;
-                                flatten_pts(&pts, &mut self.fill_points);
+                                flatten_pts(&pts, &mut corners);
                                 continue;
                             }
                             _ => {}
                         }
                         p.skip()?;
                     }
-                    let end = self.fill_points.len() as u32;
-                    if layer != u32::MAX && end - start >= 3 {
+                    let Some(layer) = layer.filter(|_| corners.len() >= 3) else {
+                        continue;
+                    };
+                    if let Tech::Copper(layer) = layer {
+                        let start = self.fill_points.len() as u32;
+                        self.fill_points.extend(corners);
                         self.fills.push(Fill {
-                            layer,
+                            layer: layer.into(),
                             net,
-                            points: start..end,
+                            points: start..self.fill_points.len() as u32,
                         });
                     } else {
-                        self.fill_points.truncate(start as usize);
+                        let start = self.shape_points.len() as u32;
+                        self.shape_points.extend(corners);
+                        self.shapes.push(Shape {
+                            layer,
+                            kind: ShapeKind::Poly {
+                                points: (start, self.shape_points.len() as u32),
+                                closed: true,
+                            },
+                            width: 0.0,
+                            style: LineStyle::Solid,
+                            filled: true,
+                            net: 0,
+                            dnp: false,
+                        });
                     }
                 }
                 _ => p.skip()?,

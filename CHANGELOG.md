@@ -16,6 +16,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 ### Fixed
 
 - `pcb ipc bom` lists every part of a BOM item that groups several, as KiCad's IPC-2581 export does, instead of one part per item.
+- `pcb step export` and `pcb gltf export` draw filled zones on the silkscreen and solder mask layers, and `pcb gltf export` on the paste layers, instead of leaving them out.
 
 ## [0.4.122] - 2026-12-26
 
