@@ -10,25 +10,21 @@ Usage::
 
     Simulation(
         name="my_test",
-        modifiers=[
-            use_ideal_passives(),
-            assign_spice_model("LOAD_CAPACITOR.C", "spice/Ideal.lib", "IDEAL_C", {"CVAL": "100n"}),
-        ],
+        modifiers=[use_ideal_passives()],
         setup=f\"\"\"
         ...
         \"\"\",
     )
 """
 
+IDEAL_LIB = Path("spice/Ideal.lib")
 
-def assign_spice_model(component_path: str, spice_lib, name: str | None = None, args: dict | None = None):
-    """Component modifier: assign a spice model to a component."""
-
-    def modifier(c):
-        # TODO: implement once the toolchain exposes spice models
-        return
-
-    return modifier
+# Component type -> (subcircuit, subcircuit parameter, component property)
+IDEAL_MODELS = {
+    "capacitor": ("IDEAL_C", "CVAL", "capacitance"),
+    "inductor": ("IDEAL_L", "LVAL", "inductance"),
+    "resistor": ("IDEAL_R", "RVAL", "resistance"),
+}
 
 
 def use_ideal_passives():
@@ -39,7 +35,11 @@ def use_ideal_passives():
     """
 
     def modifier(c):
-        # TODO: implement once the toolchain exposes spice models
-        return
+        # Component modifiers run on all direct children, including non-components.
+        if not hasattr(c, "spice_model") or c.type not in IDEAL_MODELS:
+            return
+
+        name, param, prop = IDEAL_MODELS[c.type]
+        c.spice_model = SpiceModel(IDEAL_LIB, name, nets=list(c.pins.values()), args={param: getattr(c, prop)})
 
     return modifier
