@@ -573,9 +573,22 @@ fn parse_git_person_timestamp(line: &str) -> Option<String> {
 
 pub fn fetch_in_source_repo(source_repo: &Path) -> anyhow::Result<()> {
     // Interrupted fetches leave tmp_pack files behind. Keep recent ones: another
-    // process may be fetching into this repo.
-    if let Err(err) = run_in(source_repo, &["prune", "--expire=1.hour.ago"]) {
-        log::warn!("Failed to prune {}: {err}", source_repo.display());
+    // process may be fetching into this repo. `git prune` would also delete
+    // pinned commits that no ref reaches.
+    let pack_dir = source_repo.join(".git/objects/pack");
+    for entry in std::fs::read_dir(pack_dir).into_iter().flatten().flatten() {
+        let stale = entry.file_name().to_string_lossy().starts_with("tmp_")
+            && entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .is_ok_and(|modified| {
+                    modified
+                        .elapsed()
+                        .is_ok_and(|age| age > std::time::Duration::from_hours(1))
+                });
+        if stale && let Err(err) = std::fs::remove_file(entry.path()) {
+            log::warn!("Failed to remove {}: {err}", entry.path().display());
+        }
     }
     run_network_in(
         source_repo,
