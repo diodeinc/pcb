@@ -24,6 +24,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 - `pcb import` accepts schematics with unquoted UUIDs, as some scripts write them, and names the symbols and files when it cannot find imported symbols in the copied schematic.
 - `pcb layout` keeps the jumper pad settings of the library footprint when the symbol declares none, so KiCad DRC no longer reports pads the part joins as unconnected. Run `pcb layout --sync-footprints` once to restore them on a board an older version saved.
 - `pcb dfm` evaluates annular ring and drill clearance rules on boards where a drill touches the land of a neighboring via of the same size, or where a via is duplicated, instead of reporting an ambiguous physical-land association.
+- An `io()` or `config()` without a name that is never assigned to a top-level variable, such as one inside a list, is reported as an error with its location instead of crashing `pcb build`.
 
 ### Removed
 
