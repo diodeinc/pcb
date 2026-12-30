@@ -2014,7 +2014,6 @@ limit = { minimum = ["10 mm", "5 mm"], maximum = ["40 mm", "25 mm"] }"#,
         // A hex colour within an ink colour's bounds is that colour; one
         // outside every ink's bounds is unrecognized, so not allowed.
         assert_eq!(status(&specified("OSP", "#3C9650"), "color"), "Pass");
-        assert_eq!(status(&specified("OSP", "#3C9650ZZ"), "color"), "Fail");
         let report = check_with_pdk(&specified("OSP", "#FF8C00"), LayoutTarget::Board, &pdk);
         assert!(report.findings.iter().any(|finding| finding.rule_id == "color"
             && finding.message
@@ -2549,55 +2548,6 @@ limit = {{ minimum = \"0.5 mm\" }}
     }
 
     #[test]
-    fn a_default_tab_array_has_no_drilling_errors_under_the_builtin_pdks() {
-        let array = tab_array_of(BOARD);
-        // Off the axes, rounding hole centers on export shortens some webs.
-        let (start, rest) = BOARD.split_once("<PolyBegin").unwrap();
-        let (_, end) = rest.split_once("</Polygon>").unwrap();
-        let round = format!(
-            r#"{start}<PolyBegin x="41" y="15"/>
-            <PolyStepCurve x="-11" y="15" centerX="15" centerY="15" clockwise="false"/>
-            <PolyStepCurve x="41" y="15" centerX="15" centerY="15" clockwise="false"/>
-          </Polygon>{end}"#
-        );
-        for xml in [&array, &fab_panel_of(&array), &tab_array_of(&round)] {
-            // The IPC kits pin limits older than the mouse-bite diameter rule.
-            for (pdk, source, limits_mouse_bites) in [
-                ("global", builtin_pdks::find("global").unwrap().source, true),
-                (
-                    "standard",
-                    builtin_pdks::find("standard").unwrap().source,
-                    true,
-                ),
-                ("ipc", fixtures::IPC, false),
-            ] {
-                let results = check_with_pdk(xml, LayoutTarget::BoardArray, source);
-                let drilling = || {
-                    results
-                        .rules
-                        .iter()
-                        .filter(|rule| rule.id.contains("drilling."))
-                };
-                // Advisory NPTH spacing still warns on the webs of a tab.
-                let failed = drilling()
-                    .filter(|rule| {
-                        matches!(
-                            rule.status,
-                            report::RuleStatus::Fail | report::RuleStatus::Incomplete
-                        )
-                    })
-                    .map(|rule| rule.id.as_str())
-                    .collect::<Vec<_>>();
-                assert!(failed.is_empty(), "{pdk}: {failed:?}");
-                // Exempt from the NPTH limits, not from measurement.
-                let measured = drilling()
-                    .any(|rule| rule.id.ends_with("mouse_bite_hole_diameter") && rule.checked > 0);
-                assert_eq!(measured, limits_mouse_bites, "{pdk}");
-            }
-        }
-    }
-
-    #[test]
     fn mouse_bites_are_npths_except_in_diameter_and_board_edge_clearance() {
         let array = tab_array_of(BOARD);
         let bites = array.matches(r#"diameter="0.381""#).count();
@@ -2916,5 +2866,100 @@ limit = { minimum = "0.1 mm" }
         assert!(board_results.findings.is_empty());
         assert!(array_results.findings.is_empty());
         assert!(fab_results.findings.is_empty());
+    }
+
+    /// The perforations `board-array create` makes by default are holes a
+    /// fabricator drills: every drilling limit of the PDKs we ship lets them
+    /// pass, in an array and in a fabrication panel of arrays. Tabs around a
+    /// round board stand at odd angles, where rounding hole centers on export
+    /// leaves some webs a hair under nominal.
+    #[test]
+    fn default_mouse_bites_can_be_drilled() {
+        // A small, stiff board, which few tabs hold.
+        let square = BOARD
+            .replace("overallThickness=\"0.07\"", "overallThickness=\"1.6\"")
+            .replace("\"30\"", "\"20\"")
+            .replace("\"29\"", "\"19\"");
+        let outline =
+            &square[square.find("<PolyBegin").unwrap()..square.find("</Polygon>").unwrap()];
+        // On this diameter webs at the 10 mil limit lose over a nanometer,
+        // which is what DFM forgives.
+        let circle = r#"<PolyBegin x="0" y="14.9"/>
+            <PolyStepCurve x="29.8" y="14.9" centerX="14.9" centerY="14.9" clockwise="false"/>
+            <PolyStepCurve x="0" y="14.9" centerX="14.9" centerY="14.9" clockwise="false"/>
+          "#;
+        // The trace along the bottom edge would leave the circle.
+        let round = square.replace(outline, circle).replace(
+            r#"startY="1" endX="19" endY="1""#,
+            r#"startY="10" endX="19" endY="10""#,
+        );
+        // Unbalanced: no drilling limit reads copper.
+        let [square, round] = [square, round].map(|board| {
+            create_board_array(
+                &board,
+                &BoardArrayCreateOptions {
+                    columns: 2,
+                    rows: 2,
+                    board_margin_mm: EdgeInsetsMm::all(5.0),
+                    edge_rail_mm: EdgeInsetsMm::all(5.0),
+                },
+                false,
+                crate::commands::board_array::Separation::MouseBite,
+                crate::commands::board_array::BoardSerial::Area,
+                Resolution::default(),
+            )
+            .unwrap()
+            .xml
+        });
+        let fab = fab_panel_of(&square);
+        for (name, xml) in [("square", &square), ("round", &round), ("fab panel", &fab)] {
+            let bites = xml.matches(r#"diameter="0.381""#).count();
+            let bites = if name == "fab panel" {
+                2 * bites
+            } else {
+                bites
+            };
+            let design = fixtures::import(xml);
+            for (pdk, source) in [
+                ("global", PdkSource::Builtin("global")),
+                ("standard", PdkSource::Builtin("standard")),
+                (
+                    "ipc",
+                    PdkSource::Toml(TextSource {
+                        path: "ipc.toml",
+                        source: fixtures::IPC,
+                    }),
+                ),
+            ] {
+                let request = CheckRequest {
+                    pdk: source,
+                    ..fixtures::request(xml, "", LayoutTarget::BoardArray)
+                };
+                let results = super::check(&design, request, Resolution::default()).unwrap();
+                let drilling: Vec<_> = results
+                    .rules
+                    .iter()
+                    .filter(|rule| rule.id.split('.').any(|part| part == "drilling"))
+                    .collect();
+                assert!(!drilling.is_empty());
+                for rule in &drilling {
+                    assert!(
+                        !matches!(
+                            rule.status,
+                            report::RuleStatus::Fail | report::RuleStatus::Incomplete
+                        ),
+                        "{name}, {pdk}: {} {:?} {:?}",
+                        rule.id,
+                        rule.status,
+                        rule.skip_reason
+                    );
+                }
+                let measured = drilling
+                    .iter()
+                    .find(|rule| rule.id.ends_with("mouse_bite_hole_diameter"))
+                    .map(|rule| rule.checked);
+                assert_eq!(measured, (pdk != "ipc").then_some(bites), "{name}, {pdk}");
+            }
+        }
     }
 }

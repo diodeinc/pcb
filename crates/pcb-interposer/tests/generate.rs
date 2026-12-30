@@ -1159,6 +1159,90 @@ fn larger_panel_lies_over_the_bed() {
     );
 }
 
+/// Which parts somebody placed, and which the shroud leaves no room for. A
+/// part is on the board when a pad reaches onto it, though its middle is
+/// past the edge; the shroud overhangs that edge, so one still beside the
+/// board can be below it and is not under it.
+// Placement runs in KiCad, which the Windows CI worker does not have.
+#[cfg(not(target_os = "windows"))]
+#[test]
+fn the_shroud_leaves_an_added_part_only_the_front_strip() {
+    use pcb_interposer::place::{self, Tracks};
+    let dir = tempfile::tempdir().unwrap();
+    let panel = dir.path().join("panel.xml");
+    let one = MODULE_PANEL
+        .replace(r#"nx="3" ny="7""#, r#"nx="1" ny="1""#)
+        .replace("\"148.0\"", "\"105.0\"")
+        .replace("\"210.0\"", "\"148.0\"");
+    std::fs::write(&panel, one).unwrap();
+    let part = |name: &str, x: f64, y: f64| {
+        let pad = |number: u32, x: f64| {
+            format!(r#"(pad "{number}" smd rect (at {x} 0) (size 0.9 0.8) (layers "F.Cu"))"#)
+        };
+        format!(
+            "\n\t(footprint \"Resistor_SMD:R_0402_1005Metric\"\n\t\t(layer \"F.Cu\")\n\t\t(at {x} {y})\
+             \n\t\t(property \"Reference\" \"{name}\" (at 0 0) (layer \"F.Fab\"))\
+             \n\t\t(property \"Path\" \"{name}.R\" (at 0 0) (layer \"F.Fab\"))\
+             \n\t\t(fp_rect (start -0.95 -0.45) (end 0.95 0.45) (stroke (width 0.1) (type solid)) \
+             (fill no) (layer \"F.CrtYd\"))\n\t\t{}\n\t\t{}\n\t)",
+            pad(1, -0.5),
+            pad(2, 0.5)
+        )
+    };
+    let board = dir.path().join("board.kicad_pcb");
+    let text = format!(
+        "(kicad_pcb (version 20241229) (generator \"test\") (layers (0 \"F.Cu\" signal) \
+         (2 \"B.Cu\" signal) (31 \"F.CrtYd\" user) (35 \"F.Fab\" user)){}{}{}\n)",
+        part("R1", 5.0, -20.0),
+        part("R2", 5.0, 74.1),
+        part("R3", 5.0, 74.9),
+    );
+    std::fs::write(&board, &text).unwrap();
+
+    let regions = |front_strip: f64| {
+        let options = Options {
+            front_strip,
+            ..module_options()
+        };
+        let mut regions = pcb_interposer::regions(&panel, &options).expect("regions");
+        // A slice of the board: the search for a place tries every spot.
+        for (rect, [x0, x1]) in [
+            (&mut regions.board, [0.0, 10.0]),
+            (regions.shroud.as_mut().unwrap(), [-1.0, 11.0]),
+        ] {
+            assert!(rect[0] <= x0 && rect[2] >= x1 - 1.0);
+            (rect[0], rect[2]) = (x0, x1);
+        }
+        regions
+    };
+    let refused = |front_strip: f64| {
+        let error = place::place(&board, regions(front_strip), Tracks::Rerouted).unwrap_err();
+        assert_eq!(std::fs::read_to_string(&board).unwrap(), text);
+        let error = error.to_string();
+        assert!(
+            error.contains("no room on the interposer for R3: "),
+            "{error}"
+        );
+        assert!(error.contains("upper shroud covers"), "{error}");
+        error
+    };
+
+    let under = place::under(&board, regions(0.0)).unwrap();
+    assert_eq!(
+        under,
+        [
+            "R1 (x 4.0 to 6.0, y -20.5 to -19.5 mm)",
+            "R2 (x 4.0 to 6.0, y 73.6 to 74.6 mm)",
+        ]
+    );
+    let error = refused(0.0);
+    assert!(error.contains("write a new project for one"), "{error}");
+    // A strip too narrow for the part is there to be widened.
+    let error = refused(1.0);
+    assert!(error.contains("a wider --front-strip"), "{error}");
+    assert!(!error.contains("write a new project for one"), "{error}");
+}
+
 #[test]
 fn boards_share_buses_picked_by_reset() {
     let path = std::env::temp_dir().join(format!("module-mux-{}.xml", std::process::id()));
