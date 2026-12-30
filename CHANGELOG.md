@@ -21,6 +21,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 - `pcb gltf export` and `pcb rectify` read STEP faces that extrude or revolve a straight line. `pcb gltf export` left such faces out, so models had holes or were missing.
 - `pcb sim` keeps the first instance after a SPICE model file that has no final newline.
 - `pcb sim` no longer requires a `SpiceModel` for parts that connect to fewer than two nets, such as mounting holes, test points and fiducials.
+- `pcb import` accepts schematics with unquoted UUIDs, as some scripts write them, and names the symbols and files when it cannot find imported symbols in the copied schematic.
 
 ### Removed
 
