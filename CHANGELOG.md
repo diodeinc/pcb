@@ -17,6 +17,11 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 - `pcb ipc bom` lists every part of a BOM item that groups several, as KiCad's IPC-2581 export does, instead of one part per item.
 - Mouse bites from `pcb ipc board-array create` sit on a 0.64 mm pitch instead of 0.635 mm, so the array no longer fails the 10 mil hole-to-hole rule of `pcb ipc dfm check` by a nanometer on curved or angled edges.
+- `use_ideal_passives()` from `@stdlib/simulation/helpers.zen` now replaces resistor, capacitor and inductor SPICE models with ideal ones. It did nothing before.
+
+### Removed
+
+- `assign_spice_model()` from `@stdlib/simulation/helpers.zen`, which did nothing. Set `component.spice_model` in a component modifier instead.
 
 ## [0.4.122] - 2026-12-26
 
