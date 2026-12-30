@@ -69,7 +69,7 @@ pub fn diagnostic_location(diagnostic: &Diagnostic) -> Option<String> {
     (!diagnostic.path.is_empty()).then(|| format_location(&diagnostic.path, diagnostic.span))
 }
 
-fn format_location(path: &str, span: Option<ResolvedSpan>) -> String {
+pub(crate) fn format_location(path: &str, span: Option<ResolvedSpan>) -> String {
     match span {
         Some(span) => format!("{path}:{span}"),
         None => path.to_string(),
