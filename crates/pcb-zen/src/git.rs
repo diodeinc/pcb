@@ -572,6 +572,11 @@ fn parse_git_person_timestamp(line: &str) -> Option<String> {
 }
 
 pub fn fetch_in_source_repo(source_repo: &Path) -> anyhow::Result<()> {
+    // Interrupted fetches leave tmp_pack files behind. Keep recent ones: another
+    // process may be fetching into this repo.
+    if let Err(err) = run_in(source_repo, &["prune", "--expire=1.hour.ago"]) {
+        log::warn!("Failed to prune {}: {err}", source_repo.display());
+    }
     run_network_in(
         source_repo,
         &[
@@ -1060,6 +1065,36 @@ mod tests {
 
         assert_eq!(value, None);
         assert_eq!(attempts, [false]);
+    }
+
+    #[test]
+    fn source_repo_fetch_removes_only_stale_temporary_packs() {
+        let temp = tempfile::tempdir().unwrap();
+        let (upstream, source) = (temp.path().join("upstream"), temp.path().join("source"));
+        for repo in [&upstream, &source] {
+            std::fs::create_dir(repo).unwrap();
+            run_in(repo, &["init", "--quiet"]).unwrap();
+        }
+        run_in(
+            &source,
+            &["remote", "add", "origin", upstream.to_str().unwrap()],
+        )
+        .unwrap();
+        let pack_dir = source.join(".git/objects/pack");
+        let [stale, active] = [90, 30].map(|minutes| {
+            let path = pack_dir.join(format!("tmp_pack_{minutes}"));
+            let modified = std::time::SystemTime::now() - std::time::Duration::from_mins(minutes);
+            std::fs::File::create(&path)
+                .unwrap()
+                .set_modified(modified)
+                .unwrap();
+            path
+        });
+
+        fetch_in_source_repo(&source).unwrap();
+
+        assert!(!stale.exists());
+        assert!(active.exists());
     }
 
     #[test]

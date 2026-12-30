@@ -16,6 +16,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 ### Fixed
 
 - `pcb ipc bom` lists every part of a BOM item that groups several, as KiCad's IPC-2581 export does, instead of one part per item.
+- Interrupted package downloads no longer fill the disk with temporary files in `~/.pcb/src`. The next fetch of a repository removes those older than an hour.
 
 ## [0.4.122] - 2026-12-26
 
