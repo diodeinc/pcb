@@ -484,6 +484,39 @@ fn hole_land_links_follow_physical_order_under_declaration_permutations() {
 }
 
 #[test]
+fn a_drill_over_several_lands_of_its_padstack_links_those_at_its_location() {
+    // The x of each L0 land linked to the opening at x = 0, or none when the
+    // association is ambiguous.
+    let linked = |lands: [&str; 2]| {
+        let pad = |x: &str| {
+            format!(
+                r#"<Pad padstackDefRef="P"><Location x="{x}" y="0"/><StandardPrimitiveRef id="land"/></Pad>"#
+            )
+        };
+        let layer = |pads: &str| format!(r#"<LayerFeature layerRef="L0"><Set>{pads}</Set>"#);
+        let source = spanned_slot_fixture(["L0", "L1", "L2"], false);
+        let xml = source.replace(&layer(&pad("0")), &layer(&lands.map(pad).concat()));
+        assert_ne!(xml, source);
+        let imported = import(&xml);
+        let l0 = imported.layer_id("L0").unwrap();
+        let holes = board_holes(&imported, Resolution::default()).unwrap();
+        holes[0]
+            .lands
+            .iter()
+            .filter(|link| link.layer == l0)
+            .map(|link| {
+                let land = link.land.resolved()?;
+                Some(imported.feature_definition(land.0.feature)?.center.x)
+            })
+            .collect::<Option<Vec<_>>>()
+    };
+    // The neighbour's land comes first in the file.
+    assert_eq!(linked(["0.5", "0"]), Some(vec![0.0]));
+    assert_eq!(linked(["0", "0"]), Some(vec![0.0, 0.0]));
+    assert_eq!(linked(["0.5", "-0.5"]), None);
+}
+
+#[test]
 fn slot_cutouts_follow_physical_order_under_declaration_permutations() {
     let mut reference = None;
     for order in [["L0", "L1", "L2"], ["L2", "L0", "L1"], ["L1", "L2", "L0"]] {

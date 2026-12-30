@@ -1142,48 +1142,40 @@ fn build_footprint_internal_connectivity_patchset(
             continue;
         };
 
-        // KiCad 10 writes the boolean on every footprint, so rewrite it in place
-        // when present but only insert it when true.
-        let duplicate_text = format!(
-            "(duplicate_pad_numbers_are_jumpers {})",
-            if connectivity.duplicate_numbers_are_jumpers {
-                "yes"
-            } else {
-                "no"
-            }
-        );
-        match direct_child_node(footprint, "duplicate_pad_numbers_are_jumpers") {
-            Some(node) => patches.replace_raw(node.span(), duplicate_text),
-            None if connectivity.duplicate_numbers_are_jumpers => {
-                insert_footprint_child(&mut patches, footprint, &duplicate_text);
-            }
-            None => {}
+        // Jumpers the symbol does not declare are the footprint's own.
+        if connectivity.duplicate_numbers_are_jumpers {
+            set_footprint_child(
+                &mut patches,
+                footprint,
+                "duplicate_pad_numbers_are_jumpers",
+                "(duplicate_pad_numbers_are_jumpers yes)",
+            );
         }
-
-        // Groups are written only when non-empty, matching KiCad's board writer.
-        let groups_text = (!connectivity.groups.is_empty())
-            .then(|| format_jumper_pad_groups(&connectivity.groups));
-        match (
-            direct_child_node(footprint, "jumper_pad_groups"),
-            groups_text,
-        ) {
-            (Some(node), Some(text)) => patches.replace_raw(node.span(), text),
-            (Some(node), None) => patches.replace_raw(node.span(), String::new()),
-            (None, Some(text)) => insert_footprint_child(&mut patches, footprint, &text),
-            (None, None) => {}
+        if !connectivity.groups.is_empty() {
+            set_footprint_child(
+                &mut patches,
+                footprint,
+                "jumper_pad_groups",
+                &format_jumper_pad_groups(&connectivity.groups),
+            );
         }
     }
 
     Ok(patches)
 }
 
-fn insert_footprint_child(
+fn set_footprint_child(
     patches: &mut pcb_sexpr::PatchSet,
     footprint: &[pcb_sexpr::Node<'_>],
+    name: &str,
     text: &str,
 ) {
-    let at = footprint_internal_connectivity_insert_at(footprint);
-    patches.replace_raw(pcb_sexpr::Span::new(at, at), format!("\n\t\t{text}"));
+    if let Some(node) = direct_child_node(footprint, name) {
+        patches.replace_raw(node.span(), text.to_string());
+    } else {
+        let at = footprint_internal_connectivity_insert_at(footprint);
+        patches.replace_raw(pcb_sexpr::Span::new(at, at), format!("\n\t\t{text}"));
+    }
 }
 
 fn direct_child_node<'a>(
@@ -1689,32 +1681,6 @@ mod tests {
         assert!(out.contains("(jumper_pad_groups"));
         assert!(out.contains(r#"("1" "3")"#));
         assert!(!out.contains(r#"("8" "9")"#));
-    }
-
-    #[test]
-    fn build_footprint_internal_connectivity_patchset_clears_stale_jumper_groups() {
-        let input = r#"(kicad_pcb
-	(footprint "Lib:JP"
-		(layer "F.Cu")
-		(property "Path" "J1")
-		(path "/old")
-		(duplicate_pad_numbers_are_jumpers yes)
-		(jumper_pad_groups
-			("1" "3")
-		)
-		(pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu"))
-	)
-)"#;
-
-        let arena = pcb_sexpr::Arena::new();
-        let board = arena.parse(input).unwrap();
-        let connectivity =
-            BTreeMap::from([("J1".to_string(), pcb_sch::InternalConnectivity::default())]);
-        let patches = build_footprint_internal_connectivity_patchset(board, &connectivity).unwrap();
-        let out = patches.apply(input);
-
-        assert!(out.contains("(duplicate_pad_numbers_are_jumpers no)"));
-        assert!(!out.contains("(jumper_pad_groups"));
     }
 
     #[test]

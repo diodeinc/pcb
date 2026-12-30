@@ -209,8 +209,10 @@ pub struct PhysicalHole {
     pub protection: Vec<HoleProtectionEvidence>,
     /// One explicit result per copper layer the opening geometrically reaches,
     /// or one resolved result per land where it reaches several lands of one
-    /// pad ([`PadId`]). Associations use source geometry before routing and
-    /// clears, so links can name lands with no surviving final copper.
+    /// pad ([`PadId`]). Where a hole that names its padstack reaches several of
+    /// that padstack's lands, only those at its own location count. Associations
+    /// use source geometry before routing and clears, so links can name lands
+    /// with no surviving final copper.
     pub lands: Vec<LayerLandAssociation>,
 }
 

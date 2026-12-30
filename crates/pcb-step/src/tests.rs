@@ -2179,6 +2179,51 @@ fn silkscreen_and_mask_are_flat_faces() {
 }
 
 #[test]
+fn zone_fills_draw_on_the_silkscreen_and_open_the_mask() {
+    use crate::scene::{LayerKind, Scene, Shape};
+    let text = parse(&format!(
+        "{}{}",
+        rect_outline(0.0, 0.0, 40.0, 20.0),
+        r#"(zone (layers "F.SilkS" "B.SilkS")
+  (filled_polygon (layer "F.SilkS") (pts (xy 10 2) (xy 20 2) (xy 20 8) (xy 10 12)))
+  (filled_polygon (layer "B.SilkS") (pts (xy 2 10) (xy 8 10) (xy 2 18))))
+(zone (layer "F.Mask") (filled_polygon (layer "F.Mask") (pts (xy 24 4) (xy 30 4) (xy 30 16) (xy 24 10))))
+(zone (net "GND") (layer "F.Cu") (filled_polygon (layer "F.Cu") (pts (xy 1 1) (xy 39 1) (xy 39 19) (xy 1 19))))
+"#
+    ));
+    // Whether or not the export has copper.
+    for copper in [false, true] {
+        let board = Board::parse_with(text.as_bytes(), copper, true).unwrap();
+        assert_eq!(board.fills.len(), usize::from(copper));
+        let mut warnings = Vec::new();
+        let scene = Scene::build(&board, &Options::default(), &mut warnings).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let area = |kind: LayerKind| -> f64 {
+            let layers = scene.layers.iter().filter(|l| l.kind == kind);
+            layers
+                .flat_map(|l| match &l.shape {
+                    Shape::Faces { faces, .. } => faces.iter(),
+                    Shape::Solids(_) => panic!("{kind:?} is not flat"),
+                })
+                .map(|f| f.outer.area().abs() - f.holes.iter().map(|h| h.area().abs()).sum::<f64>())
+                .sum()
+        };
+        for (kind, expected) in [
+            (LayerKind::Silkscreen { front: true }, 80.0),
+            (LayerKind::Silkscreen { front: false }, 24.0),
+            (LayerKind::Soldermask { front: true }, 800.0 - 54.0),
+            (LayerKind::Soldermask { front: false }, 800.0),
+        ] {
+            assert!(
+                (area(kind) - expected).abs() < 1e-3,
+                "{kind:?} {}",
+                area(kind)
+            );
+        }
+    }
+}
+
+#[test]
 fn mask_along_an_outline_arc_stays_on_the_board() {
     use crate::scene::{LayerKind, Scene, Shape};
     // A notch arc in the top edge, its centre off the board, and a mask

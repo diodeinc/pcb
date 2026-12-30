@@ -467,9 +467,8 @@ fn parse_lib_symbols_owned(node: Sexpr) -> Result<SymbolLibrary> {
             lib_id: lib_id.clone(),
             sexpr: Arc::new(child),
         };
-        if definitions.insert(lib_id, definition).is_some() {
-            bail!("lib_symbols contains duplicate symbol definition");
-        }
+        // As in KiCad, a later definition replaces an earlier one with the same id.
+        definitions.insert(lib_id, definition);
     }
 
     Ok(SymbolLibrary {
@@ -590,8 +589,11 @@ fn parse_symbol(items: SexprList<'_>) -> Result<Symbol> {
             }
             Some("property") => {
                 let field = parse_property(list)?;
-                if fields.insert(field.name.clone(), field).is_some() {
-                    bail!("symbol contains duplicate property name");
+                // KiCad keeps the first and renames repeats on load; write repeats back verbatim.
+                if fields.contains_key(&field.name) {
+                    unsupported.push(child.clone());
+                } else {
+                    fields.insert(field.name.clone(), field);
                 }
             }
             Some("pin") => {
@@ -913,8 +915,11 @@ fn parse_label(items: SexprList<'_>) -> Result<Label> {
             }
             Some("property") => {
                 let field = parse_property(list)?;
-                if fields.insert(field.name.clone(), field).is_some() {
-                    bail!("{tag} {text} contains duplicate property name");
+                // KiCad keeps repeats, such as several `Netclass` fields; write them back verbatim.
+                if fields.contains_key(&field.name) {
+                    unsupported.push(child.clone());
+                } else {
+                    fields.insert(field.name.clone(), field);
                 }
             }
             _ => unsupported.push(child.clone()),
@@ -1167,6 +1172,8 @@ fn parse_field_justify(items: SexprList<'_>) -> Result<Option<FieldJustify>> {
                 justify.horizontal = Some(FieldHorizontalJustify::Center);
                 justify.vertical = Some(FieldVerticalJustify::Center);
             }
+            // KiCad ignores `mirror` on schematic text and drops it on save.
+            Some("mirror") => {}
             value => bail!("invalid effects justification {value:?}"),
         }
     }
@@ -2832,6 +2839,65 @@ mod tests {
         };
         assert_eq!(junction.id, "junction-1");
         assert_eq!(junction.at, Point::new(20.0, 20.0));
+    }
+
+    #[test]
+    fn accepts_repeats_and_mirrored_text_like_kicad() {
+        let library_symbol = &SAMPLE[SAMPLE.find("    (symbol \"Device:R\"").unwrap()
+            ..SAMPLE.find("  )\n  (junction").unwrap()];
+        let later_symbol = library_symbol.replace("(length 2.54)", "(length 5.08)");
+        let source = SAMPLE
+            .replacen(
+                library_symbol,
+                &format!("{library_symbol}{later_symbol}"),
+                1,
+            )
+            .replace("(justify left top)", "(justify left mirror top)")
+            .replace(
+                "    (pin \"1\" (uuid",
+                "    (property \"Value\" \"22k\" (at 1 2 0))\n    (pin \"1\" (uuid",
+            )
+            .replace(
+                "  (sheet_instances",
+                r#"  (netclass_flag "" (length 2.54) (shape round) (at 0 0 0) (uuid "flag-1")
+    (property "Netclass" "HV" (at 0 0 0))
+    (property "Netclass" "Power" (at 0 0 0)))
+  (sheet_instances"#,
+            );
+        let page = parse_kicad_sch_page(None, &source).unwrap();
+
+        let definition = page
+            .library
+            .definitions
+            .get("Device:R")
+            .unwrap()
+            .sexpr
+            .to_string();
+        assert!(definition.contains("5.08") && !definition.contains("2.54"));
+        let symbol = page.items.iter().find_map(|item| match item {
+            SchItem::Symbol(symbol) => Some(symbol),
+            _ => None,
+        });
+        let symbol = symbol.unwrap();
+        assert_eq!(symbol.field_value("Value"), Some("10k"));
+        assert_eq!(
+            symbol.field("Reference").unwrap().justify,
+            Some(FieldJustify::new(
+                Some(FieldHorizontalJustify::Left),
+                Some(FieldVerticalJustify::Top),
+            ))
+        );
+
+        // KiCad keeps the first of each repeat, so their order must survive a save.
+        let saved = page.to_kicad_sch();
+        for [first, second] in [
+            [r#""Value" "10k""#, r#""Value" "22k""#],
+            [r#""Netclass" "HV""#, r#""Netclass" "Power""#],
+        ] {
+            assert!(saved.find(first).unwrap() < saved.find(second).unwrap());
+        }
+        let reopened = parse_kicad_sch_page(None, &saved).unwrap();
+        assert_eq!(reopened.to_kicad_sch(), saved);
     }
 
     #[test]

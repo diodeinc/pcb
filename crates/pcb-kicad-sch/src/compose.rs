@@ -2153,7 +2153,6 @@ fn build_component_symbol(
         fields,
         pins: Vec::new(),
         unsupported: previous
-            .filter(|symbol| symbol.id == slot.symbol_id())
             .map(|symbol| symbol.unsupported.clone())
             .unwrap_or_default(),
         instances: previous
