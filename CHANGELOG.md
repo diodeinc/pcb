@@ -16,6 +16,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 ### Fixed
 
 - `pcb ipc bom` lists every part of a BOM item that groups several, as KiCad's IPC-2581 export does, instead of one part per item.
+- `pcb gltf export` and `pcb rectify` read STEP faces that extrude or revolve a straight line. `pcb gltf export` left such faces out, so models had holes or were missing.
 
 ## [0.4.122] - 2026-12-26
 
