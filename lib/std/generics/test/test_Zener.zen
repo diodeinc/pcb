@@ -28,3 +28,14 @@ Zener(
     A=Net("D_ZENER_NO_POWER_A"),
     K=Net("D_ZENER_NO_POWER_K"),
 )
+
+# An explicit part can be selected.
+Zener(
+    name="D_ZENER_PART",
+    package="SOD-123",
+    zener_voltage="5.1V",
+    mpn="BZT52C5V1-7-F",
+    manufacturer="Diodes Incorporated",
+    A=Net("D_ZENER_PART_A"),
+    K=Net("D_ZENER_PART_K"),
+)

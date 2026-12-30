@@ -16,7 +16,22 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 ### Fixed
 
 - `pcb ipc bom` lists every part of a BOM item that groups several, as KiCad's IPC-2581 export does, instead of one part per item.
+- Mouse bites from `pcb ipc board-array create` sit on a 0.64 mm pitch instead of 0.635 mm, so the array no longer fails the 10 mil hole-to-hole rule of `pcb ipc dfm check` by a nanometer on curved or angled edges.
+- `use_ideal_passives()` from `@stdlib/simulation/helpers.zen` now replaces resistor, capacitor and inductor SPICE models with ideal ones. It did nothing before.
+- `pcb gltf export` and `pcb rectify` read STEP faces that extrude or revolve a straight line. `pcb gltf export` left such faces out, so models had holes or were missing.
+- `pcb sim` keeps the first instance after a SPICE model file that has no final newline.
+- `pcb sim` no longer requires a `SpiceModel` for parts that connect to fewer than two nets, such as mounting holes, test points and fiducials.
+- `pcb import` accepts schematics with unquoted UUIDs, as some scripts write them, and names the symbols and files when it cannot find imported symbols in the copied schematic.
+- `pcb layout` keeps the jumper pad settings of the library footprint when the symbol declares none, so KiCad DRC no longer reports pads the part joins as unconnected. Run `pcb layout --sync-footprints` once to restore them on a board an older version saved.
+- `pcb dfm` evaluates annular ring and drill clearance rules on boards where a drill touches the land of a neighboring via of the same size, or where a via is duplicated, instead of reporting an ambiguous physical-land association.
+- An `io()` or `config()` without a name that is never assigned to a top-level variable, such as one inside a list, is reported as an error with its location instead of crashing `pcb build`.
+- `pcb import` accepts schematics with repeated properties, repeated `lib_symbols` entries or mirrored text, as KiCad does.
+- `generics/Rectifier.zen` and `generics/Zener.zen` accept `mpn` and `manufacturer`, like the other stdlib generics.
 - `pcb step export` and `pcb gltf export` draw filled zones on the silkscreen and solder mask layers, and `pcb gltf export` on the paste layers, instead of leaving them out.
+
+### Removed
+
+- `assign_spice_model()` from `@stdlib/simulation/helpers.zen`, which did nothing. Set `component.spice_model` in a component modifier instead.
 
 ## [0.4.122] - 2026-12-26
 

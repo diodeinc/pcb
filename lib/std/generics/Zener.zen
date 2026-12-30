@@ -9,6 +9,8 @@ Package = enum("DO-219AB", "DO-214AC", "DO-214AA", "DO-214AB", "SOD-123", "SOD-3
 package = config(Package, default=Package("SOD-123"), optional=False)
 zener_voltage = config(Voltage, help="Nominal reverse breakdown voltage")
 power = config(Watts, optional=True, help="Minimum power dissipation rating")
+mpn = config(str, optional=True, help="Manufacturer Part Number")
+manufacturer = config(str, optional=True, help="Manufacturer")
 
 properties = {"value": format_value(zener_voltage, "Zener", power), "package": package, "zener_voltage": zener_voltage}
 if power:
@@ -19,6 +21,7 @@ K = io(Net)
 
 Component(
     name="D",
+    part=builtin.Part(mpn=mpn, manufacturer=manufacturer) if mpn and manufacturer else None,
     prefix="D",
     symbol=Symbol("../kicad-symbols/Device.kicad_symdir/D_Zener_Small.kicad_sym"),
     footprint=File(DIODE_FOOTPRINTS[package.value]),

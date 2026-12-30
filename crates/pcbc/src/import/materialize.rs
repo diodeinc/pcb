@@ -89,7 +89,7 @@ fn make_sheet_file_ids_unique(
         else {
             continue;
         };
-        let Some(value) = id.as_str() else {
+        let Some(value) = id.as_atom() else {
             continue;
         };
         let mut replacement = value.to_string();
