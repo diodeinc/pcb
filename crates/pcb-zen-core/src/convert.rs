@@ -271,10 +271,22 @@ impl<'v> ModuleConverter<'v> {
             if info.kind.as_deref() == Some("NotConnected") && info.ports.is_empty() {
                 continue;
             }
-            if info.kind.as_deref().is_none_or(net_kind_requires_name) && info.name.is_none() {
+            let kind = info.kind.take().unwrap_or_else(|| "Net".to_string());
+            let name = info.name.clone().unwrap_or_default();
+            // An unconnected pin is named after its port, which a declared net
+            // can also be called. Nets are keyed by name, so one would be lost.
+            let duplicate = self.schematic.nets.get(&name).is_some_and(|other| {
+                net_kind_requires_name(&kind) || net_kind_requires_name(&other.kind)
+            });
+            let error = if net_kind_requires_name(&kind) && info.name.is_none() {
+                Some("Net is unnamed".to_string())
+            } else {
+                duplicate.then(|| format!("Duplicate net name: {name}"))
+            };
+            if let Some(error) = error {
                 let mut diagnostics = Diagnostics::default();
                 diagnostics.push(Diagnostic::new(
-                    "Net is unnamed",
+                    error,
                     EvalSeverity::Error,
                     Path::new(root_module.source_path()),
                 ));
@@ -283,8 +295,6 @@ impl<'v> ModuleConverter<'v> {
                     diagnostics,
                 };
             }
-            let kind = info.kind.take().unwrap_or_else(|| "Net".to_string());
-            let name = info.name.clone().unwrap_or_default();
             self.schematic.add_net(Net {
                 kind,
                 id: Net::id_for_name(&name),

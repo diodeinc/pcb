@@ -17,6 +17,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 
 - `pcb ipc bom` lists every part of a BOM item that groups several, as KiCad's IPC-2581 export does, instead of one part per item.
 - Net ids in the JSON netlist depend only on the net's name, so they no longer change between builds or when another module is edited.
+- A net with the name that an unconnected pin gets, such as `Net("NC_R1_P2")`, is a build error. One of the two nets was silently dropped from the netlist.
 
 ## [0.4.122] - 2026-12-26
 
