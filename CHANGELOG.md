@@ -16,6 +16,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 ### Fixed
 
 - `pcb ipc bom` lists every part of a BOM item that groups several, as KiCad's IPC-2581 export does, instead of one part per item.
+- Mouse bites from `pcb ipc board-array create` sit on a 0.64 mm pitch instead of 0.635 mm, so the array no longer fails the 10 mil hole-to-hole rule of `pcb ipc dfm check` by a nanometer on curved or angled edges.
 
 ## [0.4.122] - 2026-12-26
 
