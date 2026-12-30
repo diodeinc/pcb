@@ -2005,6 +2005,7 @@ fn cross_sheet_multi_unit_components_survive_import_and_apply() {
 #[test]
 fn reused_sheet_file_imports_as_one_module_with_each_instances_references() {
     let mut sandbox = sandbox();
+    // KiCad also accepts unquoted UUIDs, as scripts write them.
     let root_uuid = "00000000-0000-0000-0000-000000000001";
     let font = "(effects (font (size 1.27 1.27)))";
     let library = format!(
@@ -2023,7 +2024,7 @@ fn reused_sheet_file_imports_as_one_module_with_each_instances_references() {
     ];
     let mut root = format!(
         r#"(kicad_sch (version 20250114) (generator "eeschema")
-        (uuid "{root_uuid}") (paper "A4") {library}"#
+        (uuid {root_uuid}) (paper "A4") {library}"#
     );
     for (index, (name, sheet, _)) in channels.iter().enumerate() {
         let y = 30.48 * (index + 1) as f64;
@@ -2031,23 +2032,23 @@ fn reused_sheet_file_imports_as_one_module_with_each_instances_references() {
         root.push_str(&format!(r#"
             (sheet (at 40.64 {y}) (size 20.32 10.16)
                 (stroke (width 0) (type default)) (fill (color 0 0 0 0))
-                (uuid "00000000-0000-0000-0000-0000000000{sheet}")
+                (uuid 00000000-0000-0000-0000-0000000000{sheet})
                 (property "Sheetname" "CH_{name}" (at 40.64 {y} 0) {font})
                 (property "Sheetfile" "sub\\channel.kicad_sch" (at 40.64 {y} 0) {font})
-                (pin "IN" bidirectional (at 40.64 {pin_y} 180) (uuid "00000000-0000-0000-0000-0000000001{sheet}") {font})
-                (pin "OUT" bidirectional (at 60.96 {pin_y} 0) (uuid "00000000-0000-0000-0000-0000000002{sheet}") {font})
+                (pin "IN" bidirectional (at 40.64 {pin_y} 180) (uuid 00000000-0000-0000-0000-0000000001{sheet}) {font})
+                (pin "OUT" bidirectional (at 60.96 {pin_y} 0) (uuid 00000000-0000-0000-0000-0000000002{sheet}) {font})
                 (instances (project "reuse" (path "/{root_uuid}" (page "{page}")))))
-            (wire (pts (xy 30.48 {pin_y}) (xy 40.64 {pin_y})) (uuid "00000000-0000-0000-0000-0000000003{sheet}"))
-            (global_label "VIN" (shape input) (at 30.48 {pin_y} 180) {font} (uuid "00000000-0000-0000-0000-0000000004{sheet}"))
-            (wire (pts (xy 60.96 {pin_y}) (xy 71.12 {pin_y})) (uuid "00000000-0000-0000-0000-0000000005{sheet}"))
-            (global_label "OUT_{name}" (shape output) (at 71.12 {pin_y} 0) {font} (uuid "00000000-0000-0000-0000-0000000006{sheet}"))"#,
+            (wire (pts (xy 30.48 {pin_y}) (xy 40.64 {pin_y})) (uuid 00000000-0000-0000-0000-0000000003{sheet}))
+            (global_label "VIN" (shape input) (at 30.48 {pin_y} 180) {font} (uuid 00000000-0000-0000-0000-0000000004{sheet}))
+            (wire (pts (xy 60.96 {pin_y}) (xy 71.12 {pin_y})) (uuid 00000000-0000-0000-0000-0000000005{sheet}))
+            (global_label "OUT_{name}" (shape output) (at 71.12 {pin_y} 0) {font} (uuid 00000000-0000-0000-0000-0000000006{sheet}))"#,
             page = index + 2));
     }
     root.push_str(r#" (sheet_instances (path "/" (page "1"))))"#);
     // IN -[first]- MID -[second]- OUT, and MID -[third]- a no-connect marker.
     let mut child = format!(
         r#"(kicad_sch (version 20250114) (generator "eeschema")
-        (uuid "00000000-0000-0000-0000-000000000002") (paper "A4") {library}"#
+        (uuid 00000000-0000-0000-0000-000000000002) (paper "A4") {library}"#
     );
     for (index, labels) in [("IN", "MID"), ("MID", "OUT"), ("MID", "")]
         .iter()
@@ -2066,18 +2067,18 @@ fn reused_sheet_file_imports_as_one_module_with_each_instances_references() {
         child.push_str(&format!(
             r#"
             (symbol (lib_id "Test:R") (at 101.6 {y} 0) (unit 1) (in_bom no) (on_board yes) (dnp no)
-                (uuid "00000000-0000-0000-0000-00000000010{index}")
+                (uuid 00000000-0000-0000-0000-00000000010{index})
                 (property "Reference" "R?" (at 101.6 {y} 0) {font})
                 (property "Value" "R" (at 101.6 {y} 0) {font})
                 (property "Footprint" "Resistor_SMD:R_0402_1005Metric" (at 101.6 {y} 0) {font})
-                (pin "1" (uuid "00000000-0000-0000-0000-00000000020{index}"))
-                (pin "2" (uuid "00000000-0000-0000-0000-00000000030{index}"))
+                (pin "1" (uuid 00000000-0000-0000-0000-00000000020{index}))
+                (pin "2" (uuid 00000000-0000-0000-0000-00000000030{index}))
                 (instances (project "reuse" {instances})))"#
         ));
         for (side, label, x, angle) in [(0, labels.0, 99.06, 180), (1, labels.1, 104.14, 0)] {
             if label.is_empty() {
                 child.push_str(&format!(
-                    r#" (no_connect (at {x} {y}) (uuid "00000000-0000-0000-0000-0000000004{index}{side}"))"#
+                    r#" (no_connect (at {x} {y}) (uuid 00000000-0000-0000-0000-0000000004{index}{side}))"#
                 ));
                 continue;
             }
@@ -2092,7 +2093,7 @@ fn reused_sheet_file_imports_as_one_module_with_each_instances_references() {
                 "(shape bidirectional)"
             };
             child.push_str(&format!(
-                r#" ({kind} "{label}" {shape} (at {x} {y} {angle}) {font} (uuid "00000000-0000-0000-0000-0000000004{index}{side}"))"#
+                r#" ({kind} "{label}" {shape} (at {x} {y} {angle}) {font} (uuid 00000000-0000-0000-0000-0000000004{index}{side}))"#
             ));
         }
     }
