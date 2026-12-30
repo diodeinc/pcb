@@ -1057,6 +1057,7 @@ mod tests {
     use serde_json::json;
     use starlark::analysis::EvalSeverity;
     use starlark::codemap::ResolvedSpan;
+    use std::collections::BTreeSet;
     use std::fs;
     use std::path::Path;
 
@@ -1070,13 +1071,15 @@ mod tests {
         )?;
         let path = root.join("board.zen");
         let uri = LspUri::File(path.clone());
-        let source = "label = config(str, default = \"DEFAULT\")\nsignal = Net(label)\n";
+        // net_id is unique per evaluation: matching net names prove both consumers
+        // use the same evaluation, while a new edit must produce a fresh one.
+        let source = "label = config(str, default = \"DEFAULT\")\nsignal = Net(label)\nNet(\"EVAL_\" + str(signal.net_id))\n";
         fs::write(&path, source)?;
         let ctx = LspEvalContext::default().set_offline(true);
         ctx.did_change_file_contents(&uri, source);
         ctx.subscribe_netlist(&path);
 
-        let mut previous_id = None;
+        let mut previous_names = None;
         for _ in 0..2 {
             let result = ctx.parse_file_with_contents(&uri, source.to_string());
             assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
@@ -1089,15 +1092,12 @@ mod tests {
             );
             let schematic: pcb_sch::Schematic =
                 serde_json::from_value(update.result.schematic.unwrap())?;
-            let id = schematic.nets["DEFAULT"].id;
-            // Net IDs are unique per evaluation: matching IDs prove both consumers
-            // use the same evaluation, while a new edit must produce a fresh one.
-            assert_eq!(
-                ctx.get_last_schematic(&path).unwrap().nets["DEFAULT"].id,
-                id
-            );
-            assert_ne!(previous_id, Some(id));
-            previous_id = Some(id);
+            let names = |s: pcb_sch::Schematic| s.nets.into_keys().collect::<BTreeSet<_>>();
+            let published = names(schematic);
+            assert!(published.contains("DEFAULT"));
+            assert_eq!(names(ctx.get_last_schematic(&path).unwrap()), published);
+            assert_ne!(previous_names.as_ref(), Some(&published));
+            previous_names = Some(published);
         }
 
         let broken = "fail(\"broken edit\")\n";

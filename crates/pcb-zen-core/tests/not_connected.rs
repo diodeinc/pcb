@@ -542,3 +542,30 @@ _dummy2 = NotConnected()
     );
     assert!(!sch_a.nets.contains_key(""));
 }
+
+#[test]
+fn net_named_like_an_unconnected_pin_is_an_error() {
+    let files = std::collections::HashMap::from([(
+        "test.zen".to_string(),
+        r#"
+Component(
+    name = "R1",
+    footprint = File("@kicad-footprints/Resistor_SMD.pretty/R_0402_1005Metric.kicad_mod"),
+    pin_defs = {"P1": "1", "P2": "2"},
+    pins = {"P1": builtin.net_type("Net")("NC_R1_P2"), "P2": builtin.not_connected()},
+)
+"#
+        .to_string(),
+    )]);
+
+    let result = eval_to_schematic(files, "test.zen");
+    assert!(result.output.is_none());
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d.body == "Duplicate net name: NC_R1_P2"),
+        "{:?}",
+        result.diagnostics
+    );
+}

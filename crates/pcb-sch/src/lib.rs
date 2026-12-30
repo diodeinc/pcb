@@ -963,6 +963,16 @@ impl Net {
         }
     }
 
+    /// The id of the net called `name`. It depends on nothing else, so edits
+    /// elsewhere in a design don't change it. JSON numbers are doubles, so it
+    /// keeps only 48 bits of the hash.
+    pub fn id_for_name(name: &str) -> u64 {
+        uuid::Uuid::new_v5(&kicad_identity::UUID_NAMESPACE_URL, name.as_bytes())
+            .as_u64_pair()
+            .0
+            >> 16
+    }
+
     /// Add a port (instance reference) to the net and return a mutable
     /// reference for chaining.
     pub fn add_port(&mut self, port: InstanceRef) -> &mut Self {

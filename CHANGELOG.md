@@ -16,6 +16,8 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 ### Fixed
 
 - `pcb ipc bom` lists every part of a BOM item that groups several, as KiCad's IPC-2581 export does, instead of one part per item.
+- Net ids in the JSON netlist depend only on the net's name, so they no longer change between builds or when another module is edited.
+- A net with the name that an unconnected pin gets, such as `Net("NC_R1_P2")`, is a build error. One of the two nets was silently dropped from the netlist.
 - Interrupted package downloads no longer fill the disk with temporary files in `~/.pcb/src`. The next fetch of a repository removes those older than an hour.
 - Mouse bites from `pcb ipc board-array create` sit on a 0.64 mm pitch instead of 0.635 mm, so the array no longer fails the 10 mil hole-to-hole rule of `pcb ipc dfm check` by a nanometer on curved or angled edges.
 - `use_ideal_passives()` from `@stdlib/simulation/helpers.zen` now replaces resistor, capacitor and inductor SPICE models with ideal ones. It did nothing before.
