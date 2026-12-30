@@ -1708,15 +1708,23 @@ fn repairs_component_identity_without_rebuilding_connectivity() {
         })
         .expect("managed component symbol");
     symbol.id = "00000000-0000-0000-0000-000000000000".to_string();
+    let rules = ["first", "second"].map(|value| format!(r#"(property "Rule" "{value}""#));
+    let page_file = project_dir.join("simple.kicad_sch");
+    let source = broken.pages[0].to_kicad_sch();
+    let id = r#"(uuid "00000000-0000-0000-0000-000000000000")"#;
+    assert_eq!(source.matches(id).count(), 1);
+    let repeats = rules.each_ref().map(|rule| format!("{rule} (at 0 0 0))"));
     fs::write(
-        project_dir.join("simple.kicad_sch"),
-        broken.pages[0].to_kicad_sch(),
+        &page_file,
+        source.replace(id, &format!("{id} {}", repeats.join(" "))),
     )
     .unwrap();
 
     let applied = apply_linked_schematic(&netlist).unwrap().unwrap();
     assert!(applied.changed);
     assert!(!applied.created);
+    let saved = fs::read_to_string(&page_file).unwrap();
+    assert!(rules.iter().all(|rule| saved.contains(rule)), "{saved}");
     let repaired = KicadProject::load(project_dir).unwrap();
     let analysis = inspect_schematic(&repaired.document, &netlist)
         .unwrap()
