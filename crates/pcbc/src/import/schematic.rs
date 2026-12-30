@@ -99,7 +99,7 @@ pub(super) fn bind_imported_schematic(
                 continue;
             };
             let Some(slot) = uuid
-                .as_str()
+                .as_atom()
                 .and_then(|uuid| bindings.remove(&(relative.to_path_buf(), uuid.to_string())))
             else {
                 continue;
@@ -121,7 +121,12 @@ pub(super) fn bind_imported_schematic(
     }
     ensure!(
         bindings.is_empty(),
-        "Some imported symbol identities were not found in the copied schematic"
+        "Imported symbols were not found in the copied schematic: {}",
+        bindings
+            .iter()
+            .map(|((file, uuid), slot)| format!("{slot} (UUID {uuid}) in {}", file.display()))
+            .collect::<Vec<_>>()
+            .join("; ")
     );
     bind_net_names(&board.layout_kicad_pro, netlist)?;
     let project = pcbc::kicad_schematic::KicadProject::load(&board.layout_kicad_pro)?;
@@ -284,7 +289,7 @@ fn bind_net_names(project_file: &Path, netlist: &Schematic) -> Result<()> {
             };
             let Some(id) = find_child_list(items, "uuid")
                 .and_then(|items| items.get(1))
-                .and_then(Sexpr::as_str)
+                .and_then(Sexpr::as_atom)
             else {
                 continue;
             };
@@ -355,7 +360,7 @@ fn split_reused_sheet_files(layout_dir: &Path, tree: &ImportSheetTree) -> Result
     let page_id = |source: &str| -> Result<String> {
         let root = pcb_sexpr::parse(source)?;
         find_child_list(root.as_list().context("Invalid schematic root")?, "uuid")
-            .and_then(|items| items.get(1)?.as_str())
+            .and_then(|items| items.get(1)?.as_atom())
             .map(str::to_string)
             .context("Schematic has no uuid")
     };
@@ -430,7 +435,7 @@ fn split_reused_sheet_files(layout_dir: &Path, tree: &ImportSheetTree) -> Result
                 patches.replace_raw(path.span, String::new());
             }
             let sheet_file = find_child_list(item, "uuid")
-                .and_then(|uuid| renamed.get(uuid.get(1)?.as_str()?))
+                .and_then(|uuid| renamed.get(uuid.get(1)?.as_atom()?))
                 .zip(property_value(item, "Sheetfile"));
             if let Some((copy, value)) = sheet_file {
                 let reference = value.as_str().context("Invalid Sheetfile")?;

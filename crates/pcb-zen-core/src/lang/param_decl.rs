@@ -14,6 +14,7 @@ use starlark::{
     values::{Freeze, Heap, NoSerialize, StarlarkValue, Trace, Value, starlark_value},
 };
 
+use crate::diagnostics::format_location;
 use crate::lang::{
     error::CategorizedDiagnostic, evaluator_ext::EvaluatorExt, io_direction::IoDirection,
 };
@@ -89,8 +90,20 @@ impl<'v> Freeze<'v> for DeferredParam<'v> {
         self,
         _freezer: &starlark::values::Freezer<'v, 'fv>,
     ) -> starlark::values::FreezeResult<DeferredParam<'fv>> {
+        // An io() site's span is its outermost call; its stack ends at the io() itself.
+        let site = &self.declaration_site;
+        let location = site
+            .call_stack
+            .frames
+            .iter()
+            .rev()
+            .find_map(|f| f.location.as_ref())
+            .map_or_else(
+                || format_location(&site.path, site.span),
+                ToString::to_string,
+            );
         Err(starlark::values::FreezeError::new(format!(
-            "{}() without an explicit name must be assigned to a top-level variable",
+            "{}() without an explicit name must be assigned to a top-level variable (declared at {location})",
             self.kind.name()
         )))
     }

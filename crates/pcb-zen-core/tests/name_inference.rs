@@ -102,6 +102,25 @@ fn unassigned_regular_net_errors() {
 
 #[test]
 #[cfg(not(target_os = "windows"))]
+fn unnamed_param_never_assigned_to_top_level_errors() {
+    for call in ["io(Net)", "config(int)"] {
+        let source = format!("def make():\n    return [{call}]\n\nPARAMS = make()\n");
+        let result = common::eval_zen(vec![("test.zen".to_string(), source)]);
+
+        assert!(result.output.is_none(), "expected eval failure");
+        let errors = result.diagnostics.errors();
+        assert_eq!(errors.len(), 1, "got: {errors:?}");
+        let body = &errors[0].body;
+        assert!(
+            // eval_zen prepends three lines, so the call is on line 5.
+            body.contains("without an explicit name") && body.contains("test.zen:5:13-"),
+            "expected an error at the {call} call, got: {body}"
+        );
+    }
+}
+
+#[test]
+#[cfg(not(target_os = "windows"))]
 fn infers_interface_root_for_generated_children_only() {
     let result = eval_ok(
         r#"

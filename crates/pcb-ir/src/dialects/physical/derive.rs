@@ -897,6 +897,7 @@ impl Design {
             |(layer_id, occurrence, feature): (LayerId, FeatureOccurrence, &Feature)| {
                 let image = self.feature_region(occurrence, resolution)?;
                 let evidence = self.feature_evidence(occurrence.id);
+                let at = occurrence.root_from_local.transform_point(feature.center);
                 let mut layer_lands = Vec::new();
                 for (&copper_layer, candidates) in &lands_by_layer {
                     if !feature_spans_layer(
@@ -919,6 +920,22 @@ impl Design {
                         Association::Ambiguous(lands) if candidates.one_pad(&lands) => {
                             lands.into_iter().map(Association::Resolved).collect()
                         }
+                        // Of the padstack a hole names, the land at the hole's
+                        // location is its own, and any other is a neighbour's
+                        // that the drill touches.
+                        Association::Ambiguous(lands) if evidence.geometry_ref.is_some() => {
+                            let own = candidates
+                                .lands
+                                .iter()
+                                .filter(|land| land.at == at && lands.contains(&land.id))
+                                .map(|land| Association::Resolved(land.id))
+                                .collect::<Vec<_>>();
+                            if own.is_empty() {
+                                vec![Association::Ambiguous(lands)]
+                            } else {
+                                own
+                            }
+                        }
                         land => vec![land],
                     };
                     layer_lands.extend(lands.into_iter().map(|land| LayerLandAssociation {
@@ -938,7 +955,7 @@ impl Design {
                         (FeatureKind::Slot, _) => PhysicalHoleKind::Slot,
                         _ => unreachable!("physical opening is a hole or slot"),
                     },
-                    at: occurrence.root_from_local.transform_point(feature.center),
+                    at,
                     finished_diameter: feature.shape.and_then(SimpleShape::hole_size),
                     assembly_side: feature.intent.side,
                     image,

@@ -14,7 +14,7 @@ Without `-v`, a successful run prints only that it passed.
 
 ## Model and testbench
 
-Every component that is not DNP needs a SPICE model.
+Every component that is not DNP and connects to two or more nets needs a SPICE model.
 The stdlib generics, such as resistors, capacitors, inductors, ferrite beads, crystals, diodes, LEDs, and TVS diodes, have their own.
 A leaf component needs `spice_model=SpiceModel(...)`.
 Obtain a vendor model or, when appropriate, use a behavioral model with explicit limitations.
