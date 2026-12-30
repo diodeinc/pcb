@@ -864,6 +864,36 @@ limit = { minimum = "0.45 mm" }"#,
     }
 
     #[test]
+    fn a_drill_that_names_no_net_does_not_own_stacked_lands_of_two() {
+        let source = board_with_unowned_land(false);
+        let land = r#"<Set polarity="POSITIVE">
+        <Pad padstackDefRef="land-stack"><Location x="0" y="0"/><StandardPrimitiveRef id="land"/></Pad>
+        
+      </Set>"#;
+        assert!(source.contains(land));
+        let stacked = |nets: [&str; 2]| {
+            let on = |net| land.replace("<Set", &format!(r#"<Set net="{net}""#));
+            source.replace(land, &nets.map(on).concat())
+        };
+        let offenders = |xml: &str| {
+            let results = run(xml, "pth");
+            assert_eq!(results.rules[0].checked, 1);
+            let findings = results.findings.iter();
+            findings
+                .map(|finding| finding.subjects[1].net.clone().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert!(offenders(&stacked(["N1", "N1"])).is_empty());
+        assert_eq!(offenders(&stacked(["N1", "N2"])).len(), 1);
+        // The drill's own net decides which of the two lands is foreign.
+        let named = stacked(["N1", "N2"]).replace(
+            r#"<Set geometry="land-stack""#,
+            r#"<Set geometry="land-stack" net="N1""#,
+        );
+        assert_eq!(offenders(&named), ["N2"]);
+    }
+
+    #[test]
     fn a_drill_through_a_foreign_land_is_not_exempted_by_overlapping_it() {
         // The hole is N1 with its own padstack; the only land it overlaps is
         // N2 copper of another padstack. Overlap links them, identity does not.

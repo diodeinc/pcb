@@ -891,11 +891,14 @@ impl<'a> Ownership<'a> {
             let pad = pad
                 .iter()
                 .map(|&(ci, li)| &design.copper_layers[ci as usize].lands[li as usize]);
+            let mut nets = pad.clone().filter_map(|l| l.net);
+            let one_net = nets.next().is_none_or(|n| nets.all(|o| o == n));
             let own = match meta.padstack {
+                // Without a net of its own, a drill through two nets joins
+                // them, so it owns neither.
+                Some(_) if meta.net.is_none() && !one_net => Vec::new(),
                 Some(ps) => pad.filter(|l| l.padstack == ps).collect(),
                 None => {
-                    let mut nets = pad.clone().filter_map(|l| l.net);
-                    let one_net = nets.next().is_none_or(|n| nets.all(|o| o == n));
                     let imgs: Vec<_> = pad.clone().filter_map(|l| l.image.as_ref()).collect();
                     let held = one_net
                         && match imgs.as_slice() {
