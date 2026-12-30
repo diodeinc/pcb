@@ -27,6 +27,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 - An `io()` or `config()` without a name that is never assigned to a top-level variable, such as one inside a list, is reported as an error with its location instead of crashing `pcb build`.
 - `pcb import` accepts schematics with repeated properties, repeated `lib_symbols` entries or mirrored text, as KiCad does.
 - `generics/Rectifier.zen` and `generics/Zener.zen` accept `mpn` and `manufacturer`, like the other stdlib generics.
+- `pcb step export` and `pcb gltf export` draw filled zones on the silkscreen and solder mask layers, and `pcb gltf export` on the paste layers, instead of leaving them out.
 
 ### Removed
 
