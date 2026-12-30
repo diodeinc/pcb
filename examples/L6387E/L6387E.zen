@@ -28,7 +28,7 @@ component_config = {
         Package("SOIC"): Symbol(library="./L6387ED.kicad_sym"),
     },
     "footprints": {
-        Package("SOIC"): "Package_SOIC:SOIC-8_3.9x4.9mm_P1.27mm",
+        Package("SOIC"): File("./SOIC-8_3.9x4.9mm_P1.27mm.kicad_mod"),
     },
     "mpns": {
         Package("DIP"): "L6387E",
