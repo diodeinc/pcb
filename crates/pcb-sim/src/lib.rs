@@ -33,6 +33,21 @@ pub fn gen_sim(schematic: &Schematic, out: &mut impl Write) -> Result<()> {
         .instances
         .iter()
         .filter(|(_, i)| i.kind == pcb_sch::InstanceKind::Component && !i.dnp())
+        // A part without a model on fewer than two nets, such as a mounting hole
+        // or test point, cannot affect the circuit
+        .filter(|(iref, i)| {
+            i.attributes.contains_key(attrs::MODEL_DEF)
+                || schematic
+                    .nets
+                    .values()
+                    .filter(|net| {
+                        net.ports
+                            .iter()
+                            .any(|port| port.instance_path.starts_with(&iref.instance_path))
+                    })
+                    .count()
+                    >= 2
+        })
         .sorted_by_key(|(_, i)| i.reference_designator.as_ref().unwrap())
         .collect();
 
@@ -64,7 +79,7 @@ pub fn gen_sim(schematic: &Schematic, out: &mut impl Write) -> Result<()> {
             .string()
             .unwrap();
         if included_libs.insert(model_def) {
-            write!(out, "{model_def}").unwrap();
+            writeln!(out, "{model_def}").unwrap();
         }
         assert!(comp_inst.attributes.contains_key(attrs::MODEL_NAME));
         let model_name = comp_inst
