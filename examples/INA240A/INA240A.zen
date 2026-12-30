@@ -63,8 +63,29 @@ component_config = {
         },
     },
     "footprints": {
-        Package("SOIC"): "Package_SO:SOIC-8_3.9x4.9mm_P1.27mm",
-        Package("TSSOP"): "Package_SO:TSSOP-8_4.4x3mm_P0.65mm",
+        Package("SOIC"): File("./SOIC-8_3.9x4.9mm_P1.27mm.kicad_mod"),
+        Package("TSSOP"): File("./TSSOP-8_4.4x3mm_P0.65mm.kicad_mod"),
+    },
+    # The two packages have different pinouts: datasheet SBOS808E, table 6-1.
+    "pads": {
+        Package("SOIC"): {
+            "+": "8",
+            "-": "1",
+            "GND": "2",
+            "V+": "6",
+            "REF2": "3",
+            "REF1": "7",
+            "OUT": "5",
+        },
+        Package("TSSOP"): {
+            "+": "2",
+            "-": "3",
+            "GND": "4",
+            "V+": "5",
+            "REF2": "6",
+            "REF1": "7",
+            "OUT": "8",
+        },
     },
 }
 
@@ -115,15 +136,7 @@ elif ref_config == RefConfig("CUSTOM"):
 
 symbol = Symbol(
     name=component_config["symbols"][package][gain],
-    definition=[
-        ("+", ["+"]),
-        ("-", ["-"]),
-        ("GND", ["GND"]),
-        ("V+", ["V+"]),
-        ("REF2", ["REF2"]),
-        ("REF1", ["REF1"]),
-        ("8", ["8"]),
-    ],
+    definition=[(signal, [pad]) for signal, pad in component_config["pads"][package].items()],
 )
 part = Part(
     mpn=component_config["mpns"][package][gain],
@@ -143,7 +156,7 @@ Component(
         "V+": POWER,
         "REF2": ref_pins["ref2"],
         "REF1": ref_pins["ref1"],
-        "8": OUT,
+        "OUT": OUT,
     },
 )
 

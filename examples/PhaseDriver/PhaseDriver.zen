@@ -44,7 +44,7 @@ L6387E(
 Component(
     name="D_BOOTSTRAP",
     symbol=Symbol(library="./B05100W-TP.kicad_sym"),
-    footprint="Diode_SMD:D_SOD-123",
+    footprint=File("@stdlib/kicad-footprints/Diode_SMD.pretty/D_SOD-123.kicad_mod"),
     part=Part(mpn="B05100W", manufacturer="Diodes Incorporated"),
     description="Schottky Diode",
     properties={
@@ -221,7 +221,7 @@ Capacitor(
 Component(
     name="bemf_d1",
     symbol=Symbol(library="./BAT30KFILM.kicad_sym"),
-    footprint="Diode_SMD:D_SOD-123",
+    footprint=File("@stdlib/kicad-footprints/Diode_SMD.pretty/D_SOD-523.kicad_mod"),
     part=Part(mpn="BAT30KFILM", manufacturer="STMicroelectronics"),
     description="Schottky Diode",
     properties={
@@ -255,7 +255,7 @@ Resistor(
 Component(
     name="bemf_d2",
     symbol=Symbol(library="./BAT30KFILM.kicad_sym"),
-    footprint="Diode_SMD:D_SOD-123",
+    footprint=File("@stdlib/kicad-footprints/Diode_SMD.pretty/D_SOD-523.kicad_mod"),
     part=Part(mpn="BAT30KFILM", manufacturer="STMicroelectronics"),
     description="Schottky Diode",
     properties={

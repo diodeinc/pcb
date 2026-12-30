@@ -47,19 +47,19 @@ else:
 
 Component(
     name="AD7171",
-    footprint="Package_DFN_QFN:DFN-10-1EP_3x3mm_P0.5mm_EP1.55x2.48mm",
+    footprint=File("./DFN-10-1EP_3x3mm_P0.5mm_EP1.65x2.38mm.kicad_mod"),
     symbol=Symbol(
         name="AD7171",
         definition=[
-            ("AIN+", ["AIN+"]),
-            ("AIN-", ["AIN-"]),
-            ("DOUT/~{RDY}", ["DOUT/~{RDY}"]),
-            ("GND", ["GND", "PAD"]),
-            ("REFIN+", ["REFIN+"]),
-            ("REFIN-", ["REFIN-"]),
-            ("SCK", ["SCK"]),
-            ("VDD", ["VDD"]),
-            ("~{PDRST}", ["~{PDRST}"]),
+            ("AIN+", ["3"]),
+            ("AIN-", ["4"]),
+            ("DOUT/~{RDY}", ["2"]),
+            ("GND", ["7", "10", "11"]),  # 11 is the exposed pad
+            ("REFIN+", ["5"]),
+            ("REFIN-", ["6"]),
+            ("SCK", ["1"]),
+            ("VDD", ["8"]),
+            ("~{PDRST}", ["9"]),
         ],
     ),
     part=Part(

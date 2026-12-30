@@ -8,7 +8,7 @@ their own licenses.
 Selected files from the KiCad
 [kicad-symbols](https://gitlab.com/kicad/libraries/kicad-symbols) and
 [kicad-footprints](https://gitlab.com/kicad/libraries/kicad-footprints)
-repositories are redistributed as part of `lib/std`; selected STEP model data
+repositories are redistributed as part of `lib/std` and `examples`; selected STEP model data
 from [kicad-packages3D](https://gitlab.com/kicad/libraries/kicad-packages3D)
 and regenerated pin-header and pin-socket STEP models are embedded into
 footprint files. These files remain under
@@ -23,6 +23,9 @@ and `lib/std/kicad-footprints/LICENSE.md`.
 
 | Local path | Changes |
 | --- | --- |
+| `examples/AD7171/*.kicad_mod` | Selected files only; unmodified |
+| `examples/INA240A/*.kicad_mod` | Selected files only; unmodified |
+| `examples/L6387E/*.kicad_mod` | Selected files only; unmodified |
 | `lib/std/kicad-footprints/Button_Switch_SMD.pretty/` | Selected files only; embedded referenced STEP models |
 | `lib/std/kicad-footprints/Capacitor_SMD.pretty/` | Selected files only; embedded referenced STEP models |
 | `lib/std/kicad-footprints/Connector.pretty/` | Selected files only; unmodified |
