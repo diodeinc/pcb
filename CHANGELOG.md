@@ -16,6 +16,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 ### Fixed
 
 - `pcb ipc bom` lists every part of a BOM item that groups several, as KiCad's IPC-2581 export does, instead of one part per item.
+- `pcb dfm` evaluates annular ring and drill clearance rules on boards where a drill touches the land of a neighboring via of the same size, or where a via is duplicated, instead of reporting an ambiguous physical-land association.
 
 ## [0.4.122] - 2026-12-26
 
