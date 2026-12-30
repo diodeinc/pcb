@@ -1005,6 +1005,138 @@ fn power_flags_with_real_references_stay_schematic_only() {
     assert!(native.contains(r#""FLG1""#) && native.contains(r#""FLG2""#));
 }
 
+/// Parts the board lacks: an on-board one is still a component to build and lay
+/// out later, while an off-board one is a drawing that no netlist, build or
+/// apply may turn into a component or touch.
+#[test]
+fn symbols_without_a_footprint_on_the_board_are_components_only_if_on_board() {
+    use pcb_kicad_sch::{SchDocument, SchItem};
+    let base = STANDALONE_FIXTURE.replace("(in_bom yes)", "(in_bom no)");
+    let block = |text: &str, start: &str, holds: &str| {
+        let blocks = text.match_indices(start).map(|(at, _)| {
+            let end = text[at + 1..].find("\n\t)\n").unwrap();
+            text[at..at + 1 + end + 4].to_owned()
+        });
+        let mut blocks = blocks.filter(|block| block.contains(holds));
+        blocks.next().unwrap()
+    };
+    let r3 = block(&base, "\t(symbol\n", r#""Reference" "R3""#);
+    // The off-board parts: a resistor of its own library symbol, then a logo
+    // without pins or a footprint.
+    let off_board = |name: &str, reference: &str, x: &str, digit: &str| {
+        r3.replace("Device:R", name)
+            .replace("(on_board yes)", "(on_board no)")
+            .replace(r#""R3""#, &format!("\"{reference}\""))
+            .replace("(at 101.6 ", &format!("(at {x} "))
+            .replace("(uuid \"d5ce146d", &format!("(uuid \"{digit}5ce146d"))
+            .replace("(uuid \"26883465", &format!("(uuid \"{digit}6883465"))
+            .replace("(uuid \"f33b1b96", &format!("(uuid \"{digit}33b1b96"))
+    };
+    let r4 = off_board("Device:Spare", "R4", "127", "a");
+    let logo =
+        off_board("Graphic:Logo", "L1", "152.4", "b").replace("Resistor_SMD:R_0402_1005Metric", "");
+    let pins = logo.find("\t\t(pin ").unwrap()..logo.find("\t\t(instances").unwrap();
+    let logo = [&logo[..pins.start], &logo[pins.end..]].concat();
+
+    let library = base.find("\t\t(symbol \"Device:R\"").unwrap();
+    let library = &base[library..base.find("\n\t)\n\t(symbol\n").unwrap()];
+    let spare = library
+        .replace("Device:R", "Device:Spare")
+        .replace("\"R_", "\"Spare_");
+    let pins = library.find("\t\t\t(symbol \"R_1_1\"").unwrap();
+    let pins_end = pins + library[pins..].find("\n\t\t\t)\n").unwrap() + 5;
+    let logo_definition = [&library[..pins], &library[pins_end..]]
+        .concat()
+        .replace("Device:R", "Graphic:Logo")
+        .replace("\"R_", "\"Logo_");
+    let schematic = base
+        .replacen(library, &[library, &spare, &logo_definition].join("\n"), 1)
+        .replacen(
+            "\t(sheet_instances",
+            &format!("{r4}{logo}\t(sheet_instances"),
+            1,
+        );
+    let pcb = PCB_FIXTURE.replacen(
+        &block(PCB_FIXTURE, "\t(footprint ", r#""Reference" "R3""#),
+        "",
+        1,
+    );
+
+    let mut sandbox = sandbox();
+    sandbox.write("source/layout.kicad_sch", &schematic);
+    sandbox.write("source/layout.kicad_pro", PROJECT_FIXTURE);
+    sandbox.write("source/layout.kicad_pcb", &pcb);
+    let import = sandbox
+        .run("pcbc", ["import", "source/layout.kicad_pro", "out"])
+        .stdout_capture()
+        .stderr_capture()
+        .unchecked()
+        .run()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&import.stderr);
+    assert!(import.status.success(), "import failed:\n{stderr}");
+    let report: serde_json::Value =
+        serde_json::from_slice(&fs::read(extraction_report(&stderr)).unwrap()).unwrap();
+    let components = report["extraction"]["netlist_components"].as_object();
+    let references = components
+        .unwrap()
+        .values()
+        .map(|component| component["netlist"]["refdes"].as_str().unwrap());
+    assert_eq!(
+        references.collect::<BTreeSet<_>>(),
+        ["R1", "R2", "R3"].into()
+    );
+
+    let output = sandbox.root_path().join("out/eda");
+    let imported = output.join("layout.kicad_sch");
+    assert_preserved_schematic(&imported, &schematic, false);
+    let build = sandbox
+        .run(
+            "pcbc",
+            ["build", "out/layout.zen", "--offline", "--netlist"],
+        )
+        .stdout_capture()
+        .run()
+        .unwrap();
+    let netlist: serde_json::Value = serde_json::from_slice(&build.stdout).unwrap();
+    let pins = ["R1:1", "R1:2", "R2:1", "R2:2", "R3:1", "R3:2"].map(|pin| vec![pin.to_owned()]);
+    assert_eq!(source_physical_partitions(&report), pins.clone().into());
+    assert_eq!(generated_physical_partitions(&netlist), pins.into());
+
+    let pcb_before_apply = fs::read(output.join("layout.kicad_pcb")).unwrap();
+    assert_repeated_schematic_apply(&mut sandbox, "out/layout.zen", &[]);
+    assert_eq!(
+        fs::read(output.join("layout.kicad_pcb")).unwrap(),
+        pcb_before_apply
+    );
+    let drawings = |text: &str| {
+        let document = SchDocument::from_kicad_sch(text).unwrap();
+        let symbols = document.pages[0]
+            .items
+            .iter()
+            .filter_map(|item| match item {
+                SchItem::Symbol(symbol) if !symbol.on_board => Some(symbol.clone()),
+                _ => None,
+            });
+        let mut symbols = symbols.collect::<Vec<_>>();
+        symbols.sort_by(|a, b| a.library_key().cmp(b.library_key()));
+        let definitions = symbols
+            .iter()
+            .map(|symbol| {
+                document.pages[0]
+                    .library
+                    .definitions
+                    .get(symbol.library_key())
+                    .cloned()
+            })
+            .collect::<Vec<_>>();
+        (symbols, definitions)
+    };
+    let source = drawings(&schematic);
+    assert_eq!(source.0.len(), 2);
+    assert_eq!(drawings(&fs::read_to_string(&imported).unwrap()), source);
+}
+
 #[test]
 fn skip_drc_imports_a_board_without_running_kicad_drc() {
     let mut sandbox = sandbox();
@@ -1568,136 +1700,6 @@ fn stacked_no_connect_import_preserves_drawing_and_distinct_physical_pads() {
             assert_eq!(result["changed"], false);
         }
         first_apply = Some(bytes);
-    }
-}
-
-#[test]
-fn project_import_retains_symbols_missing_from_pcb() {
-    // Off-board R3, with or without pins, is native documentation outside KiCad's netlist.
-    for (pinless, off_board) in [(false, false), (false, true), (true, true)] {
-        let mut sandbox = sandbox();
-        let mut document = pcb_kicad_sch::SchDocument::from_kicad_sch(STANDALONE_FIXTURE).unwrap();
-        let mut logo = document.pages[0]
-            .library
-            .definitions
-            .get("Device:R")
-            .unwrap()
-            .renamed("Test:Logo")
-            .unwrap();
-        for section in std::sync::Arc::make_mut(&mut logo.sexpr)
-            .as_list_mut()
-            .unwrap()
-        {
-            if let Some(items) = section.as_list_mut() {
-                items.retain(|item| {
-                    item.as_list()
-                        .and_then(|items| items.first())
-                        .and_then(pcb_sexpr::Sexpr::as_sym)
-                        != Some("pin")
-                });
-            }
-        }
-        document.pages[0]
-            .library
-            .definitions
-            .insert(logo.lib_id.clone(), logo);
-        for item in &mut document.pages[0].items {
-            if let pcb_kicad_sch::SchItem::Symbol(symbol) = item {
-                symbol.in_bom = false;
-                if off_board && symbol.reference() == Some("R3") {
-                    symbol.on_board = false;
-                }
-                if pinless && symbol.reference() == Some("R3") {
-                    symbol.lib_id = "Test:Logo".into();
-                    symbol.pins.clear();
-                    symbol.fields.get_mut("Footprint").unwrap().value.clear();
-                }
-            }
-        }
-        let source = document.pages[0].to_kicad_sch();
-        let mut pcb = pcb_sexpr::parse(PCB_FIXTURE).unwrap();
-        pcb.as_list_mut().unwrap().retain(|item| {
-            let Some(items) = item.as_list() else {
-                return true;
-            };
-            !(items.first().and_then(pcb_sexpr::Sexpr::as_sym) == Some("footprint")
-                && pcb_sexpr::kicad::schematic_properties(items)
-                    .get("Reference")
-                    .map(String::as_str)
-                    == Some("R3"))
-        });
-        sandbox.write("source/layout.kicad_sch", &source);
-        sandbox.write("source/layout.kicad_pro", PROJECT_FIXTURE);
-        sandbox.write(
-            "source/layout.kicad_pcb",
-            pcb.to_string()
-                .replace("(attr smd", "(attr exclude_from_bom smd"),
-        );
-        let import = sandbox
-            .run("pcbc", ["import", "source/layout.kicad_pro", "out"])
-            .stdout_capture()
-            .stderr_capture()
-            .unchecked()
-            .run()
-            .unwrap();
-        let stderr = String::from_utf8_lossy(&import.stderr);
-        assert!(import.status.success(), "off_board={off_board}: {stderr}");
-        let report: serde_json::Value =
-            serde_json::from_slice(&fs::read(extraction_report(&stderr)).unwrap()).unwrap();
-        assert_eq!(
-            report["extraction"]["netlist_components"]
-                .as_object()
-                .unwrap()
-                .len(),
-            if off_board { 2 } else { 3 }
-        );
-        let output = sandbox.root_path().join("out/eda");
-        assert_preserved_schematic(&output.join("layout.kicad_sch"), &source, false);
-        let pcb_before = fs::read(output.join("layout.kicad_pcb")).unwrap();
-        assert_repeated_schematic_apply(&mut sandbox, "out/layout.zen", &[]);
-        if off_board {
-            let applied = pcb_kicad_sch::SchDocument::from_kicad_sch(
-                &fs::read_to_string(output.join("layout.kicad_sch")).unwrap(),
-            )
-            .unwrap();
-            let original = document.pages[0].items.iter().find(|item| {
-                matches!(item, pcb_kicad_sch::SchItem::Symbol(symbol) if symbol.reference() == Some("R3"))
-            }).unwrap();
-            assert!(
-                applied.pages[0].items.contains(original),
-                "native documentation changed"
-            );
-            let lib_id = if pinless { "Test:Logo" } else { "Device:R" };
-            assert_eq!(
-                applied.pages[0].library.definitions.get(lib_id).unwrap(),
-                document.pages[0].library.definitions.get(lib_id).unwrap()
-            );
-        }
-        assert_eq!(
-            fs::read(output.join("layout.kicad_pcb")).unwrap(),
-            pcb_before
-        );
-        let build = sandbox
-            .run("pcbc", ["build", "out/layout.zen", "--netlist"])
-            .stdout_capture()
-            .stderr_capture()
-            .unchecked()
-            .run()
-            .unwrap();
-        assert!(
-            build.status.success(),
-            "{}",
-            String::from_utf8_lossy(&build.stderr)
-        );
-        let built = serde_json::from_slice(&build.stdout).unwrap();
-        assert_eq!(
-            source_physical_partitions(&report),
-            generated_physical_partitions(&built)
-        );
-        assert_eq!(
-            source_physical_partitions(&report).len(),
-            if off_board { 4 } else { 6 }
-        );
     }
 }
 

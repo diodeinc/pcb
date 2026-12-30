@@ -63,15 +63,34 @@ fn plan(schematic: &Schematic, board: &str, dir: &Path) -> Result<(String, Strin
     Ok((outcome.oplog(), outcome.text))
 }
 
-/// KiCad loads every board sync writes and saves it back byte for byte, so
-/// sync writes KiCad's own form of everything it writes: footprints at any
-/// pose, groups, and the routing, zones and graphics of module layouts.
+/// Fixtures with footprints at every pose, groups, and the routing, zones and
+/// graphics of module layouts all come out in the form KiCad saves, so opening
+/// and saving a synced board in KiCad leaves no diff.
 #[test]
-fn kicad_saves_synced_boards_unchanged() -> Result<()> {
+fn sync_writes_what_kicad_saves() -> Result<()> {
+    let saved = assert_fs::TempDir::new()?;
+    let mut boards = Vec::new();
+    let mut args = Vec::new();
     for (name, board) in FIXTURES {
         let temp = fixture(name)?;
         let pcb = layout(temp.path(), board)?.pcb_file;
-        assert_same_board(&fs::read_to_string(&pcb)?, &saved_by_kicad(&pcb)?, name);
+        boards.push((name, fs::read_to_string(&pcb)?));
+        let copy = saved.path().join(name).with_extension("kicad_pcb");
+        fs::copy(pcb, &copy)?;
+        args.push(copy.to_string_lossy().into_owned());
+    }
+    // The load and save behind `kicad-cli pcb upgrade --force`, which would
+    // start KiCad once for every board.
+    let script = "import sys, pcbnew\n\
+                  io = pcbnew.PCB_IO_MGR\n\
+                  for path in sys.argv[1:]:\n    \
+                      board = io.Load(io.KICAD_SEXP, path)\n    \
+                      io.Save(io.KICAD_SEXP, path + '.saved', board)\n";
+    let script = pcb_kicad::PythonScriptBuilder::new(script);
+    script.args(args.clone()).run()?;
+    for ((name, synced), copy) in boards.iter().zip(args) {
+        let saved = fs::read_to_string(copy + ".saved")?;
+        assert_same_board(synced, &saved, name);
     }
     Ok(())
 }

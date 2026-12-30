@@ -18,7 +18,7 @@ use pcb_ir::geom::copper_balance::{
     DenseCopperBalanceMode, DenseCopperBalanceProfile, SpatialCopperBalanceLayerRequest,
     SpatialCopperBalanceRequest, generate_spatial_dense_copper_balance,
 };
-use pcb_ir::geom::{BBox, ContourSet, Point};
+use pcb_ir::geom::{Affine2, BBox, ContourSet, FillRule, Point, attachment::transform_region};
 
 fn design(ipc: &Ipc2581) -> Design {
     pcb_ir::import::ipc2581::import_design(ipc, Resolution::default()).unwrap()
@@ -557,99 +557,133 @@ fn auto_create_projects_board_to_the_smallest_or_the_requested_sheet() {
     }
 }
 
+/// Every automatic sheet's packing, and that standing a sheet up or laying it
+/// down turns the finished array as a whole.
 #[test]
-fn auto_orientation_preserves_packing_and_all_layer_geometry() {
-    use AutoSheetSize::{A3, A4, A5, A6, A7};
-    use pcb_ir::geom::Affine2;
-    use pcb_ir::geom::attachment::transform_region;
-
-    // Independently specified winning packings for 40 x 30 mm boards with
-    // 5 mm margins. Exercise rotations in both directions around A5, and
-    // already-correct orientations, on every supported sheet.
-    let input = schema_valid_board_fixture_mm()
-        .replace(TOP_LAYER, SURFACE_LAYERS)
-        .replace(
-            &rectangle(-2.0, -3.0, 8.0, 7.0),
-            &rectangle(-2.0, -3.0, 38.0, 27.0),
-        )
-        .replace(
-            "</Profile>",
-            &format!(
-                "</Profile>{}",
-                line_feature("TOP", (1.0, 2.0), (29.0, 17.0), 0.8)
-            ),
-        )
-        .replace(r#"<Datum x="0" y="0"/>"#, r#"<Datum x="3" y="-1"/>"#);
-    let report = plan::plan(&input, None, Resolution::default()).unwrap();
-    for (sheet, grid, rails, output, rotated) in [
-        (A7, (1, 2), (12.0, 12.5), (74.0, 105.0), false),
-        (A6, (2, 2), (24.0, 12.5), (105.0, 148.0), true),
-        (A5, (4, 3), (5.0, 14.0), (148.0, 210.0), true),
-        (A4, (4, 7), (5.0, 8.5), (297.0, 210.0), true),
-        (A3, (8, 7), (10.0, 8.5), (420.0, 297.0), false),
+fn auto_arrays_are_the_packed_array_turned_to_the_output_orientation() {
+    let resolution = Resolution::default();
+    // The trace and a courtyard that keeps tabs off one corner leave the
+    // board no symmetry, so artwork and slots each match only the right turn.
+    let courtyard = r#"
+  <Layer name="F.Courtyard" layerFunction="COURTYARD" side="TOP" polarity="POSITIVE"/>"#;
+    let xml = schema_valid(board_fixture(
+        &format!("{SURFACE_LAYERS}{courtyard}"),
+        r#"<LayerRef name="F.Courtyard"/>"#,
+        &rectangle(-2.0, -3.0, 38.0, 27.0),
+        &[
+            line_feature("TOP", (3.0, 2.0), (21.0, 7.0), 0.6),
+            rectangle_feature("F.Courtyard", -2.0, -3.0, 20.0, 14.0)
+                .replace("<Polygon>", "<Contour><Polygon>")
+                .replace("</Polygon>", "</Polygon></Contour>"),
+        ]
+        .concat(),
+    ));
+    let plans = plan::plan(&xml, None, resolution).unwrap().sheets;
+    // Balancing costs the panel's area and mouse bites a placement, so only
+    // a small turned sheet has them.
+    let scored = &[(Separation::VScore, false)][..];
+    let mut sheets = Vec::new();
+    for (sheet, (columns, rows), (rail_x, rail_y), (width, height), turned, variants) in [
+        (
+            AutoSheetSize::A7,
+            (1, 2),
+            (12.0, 12.5),
+            (74.0, 105.0),
+            false,
+            scored,
+        ),
+        (
+            AutoSheetSize::A6,
+            (2, 2),
+            (24.0, 12.5),
+            (105.0, 148.0),
+            true,
+            &[(Separation::VScore, false), (Separation::MouseBite, true)],
+        ),
+        (
+            AutoSheetSize::A5,
+            (4, 3),
+            (5.0, 14.0),
+            (148.0, 210.0),
+            true,
+            scored,
+        ),
+        (
+            AutoSheetSize::A4,
+            (4, 7),
+            (5.0, 8.5),
+            (297.0, 210.0),
+            true,
+            scored,
+        ),
+        (
+            AutoSheetSize::A3,
+            (8, 7),
+            (10.0, 8.5),
+            (420.0, 297.0),
+            false,
+            scored,
+        ),
     ] {
-        for (separation, balanced) in [
-            (Separation::VScore, false),
-            (Separation::MouseBite, false),
-            (Separation::VScore, true),
-        ] {
-            if balanced && sheet != A6 {
-                continue;
-            }
-            let manual = create_board_array(
-                &input,
-                &options(
-                    grid.0,
-                    grid.1,
-                    BoardMarginMm::all(5.0),
-                    BoardMarginMm::new(rails.1, rails.0, rails.1, rails.0),
-                ),
-                balanced,
-                separation,
-                BoardSerial::Area,
-                Resolution::default(),
-            )
-            .unwrap();
+        let packing = options(
+            columns,
+            rows,
+            BoardMarginMm::all(5.0),
+            edge_rail(rail_x, rail_y),
+        );
+        let grid = if turned {
+            (rows, columns)
+        } else {
+            (columns, rows)
+        };
+        for &(separation, balance) in variants {
+            let case = format!("{sheet:?} {separation:?}");
             let auto = create_auto_board_array(
-                &input,
+                &xml,
                 Some(sheet),
-                balanced,
+                balance,
                 separation,
                 BoardSerial::Area,
                 None,
-                Resolution::default(),
+                resolution,
             )
-            .unwrap();
-            assert_array(&auto.xml, output.0, output.1, (grid.0 * grid.1) as usize);
-            crate::ipc2581::validate(&auto.xml).unwrap();
-            let manual_ipc = Ipc2581::parse(&manual.xml).unwrap();
-            let auto_ipc = Ipc2581::parse(&auto.xml).unwrap();
-            if sheet == A6 {
-                let package =
-                    manufacturing_package(&auto_ipc, ArtworkScope::ArrayFlattened).unwrap();
+            .unwrap()
+            .xml;
+            let manual = create_board_array(
+                &xml,
+                &packing,
+                balance,
+                separation,
+                BoardSerial::Area,
+                resolution,
+            )
+            .unwrap()
+            .xml;
+            crate::ipc2581::validate(&auto).unwrap();
+            assert_array(&auto, width, height, (columns * rows) as usize);
+
+            let (auto, manual) = (
+                Ipc2581::parse(&auto).unwrap(),
+                Ipc2581::parse(&manual).unwrap(),
+            );
+            let layout = IpcAccessor::new(&auto).board_layout_info().unwrap();
+            let read = layout.board_array.unwrap().grid.unwrap();
+            assert_eq!((read.columns, read.rows), grid, "{case}");
+            if sheet == AutoSheetSize::A6 {
+                let package = manufacturing_package(&auto, ArtworkScope::ArrayFlattened).unwrap();
                 assert_eq!(
                     gerber(&package, "V_Cut.gbr").is_some(),
                     separation == Separation::VScore
                 );
             }
-            let (manual_design, auto_design) = (design(&manual_ipc), design(&auto_ipc));
-            let layout = geometry::extract_layout(&auto_ipc).unwrap();
-            let summary = pcb_ir::dialects::ipc::simple_board_array_layout(&layout).unwrap();
-            let expected_grid = if rotated { (grid.1, grid.0) } else { grid };
-            assert_eq!((summary.columns, summary.rows), expected_grid);
-            let row = report
-                .sheets
-                .iter()
-                .find(|row| row.sheet == sheet.name())
-                .unwrap();
-            assert_eq!((row.width_mm, row.height_mm), output);
-            assert_eq!((row.columns, row.rows), expected_grid);
 
-            let rotation = if rotated {
+            let (auto, manual) = (design(&auto), design(&manual));
+            // A quarter turn counterclockwise, back into the sheet's corner.
+            let turn = if turned {
                 Affine2 {
                     m00: 0.0,
                     m01: -1.0,
-                    m02: output.0,
+                    m02: width,
                     m10: 1.0,
                     m11: 0.0,
                     m12: 0.0,
@@ -657,58 +691,49 @@ fn auto_orientation_preserves_packing_and_all_layer_geometry() {
             } else {
                 Affine2::IDENTITY
             };
-            let profile = |design: &Design| {
-                let doc = &design.geometry;
-                let (_, root) = pcb_ir::dialects::ipc::root_panel_step(doc).unwrap();
-                let contours = root
-                    .profiles
-                    .slice(&doc.profiles)
-                    .iter()
-                    .flat_map(|profile| {
-                        std::iter::once(profile.outer_path)
-                            .chain(
-                                profile
-                                    .cutouts
-                                    .slice(&doc.profile_cutouts)
-                                    .iter()
-                                    .map(|cutout| cutout.path),
-                            )
-                            .flat_map(|path| doc.transformed_path_contours(path, Affine2::IDENTITY))
-                    })
-                    .collect::<Vec<_>>();
-                ContourSet::from_contours(&contours, FillRule::EvenOdd, Resolution::default())
-                    .unwrap()
+            let assert_turned = |what: &str, auto: &ContourSet, manual: &ContourSet| {
+                let manual = transform_region(manual, turn).unwrap();
+                let off = auto.difference(&manual).unwrap().area()
+                    + manual.difference(auto).unwrap().area();
+                assert!(off < 0.1, "{case} {what}: {off} mm2 differ");
             };
-            let expected = transform_region(&profile(&manual_design), rotation).unwrap();
-            let actual = profile(&auto_design);
-            assert!(
-                expected.difference(&actual).unwrap().area()
-                    + actual.difference(&expected).unwrap().area()
-                    < 0.1,
-                "{sheet:?} {separation:?}: routed profile changed"
-            );
-            for layer in &manual_design.layer_definitions {
-                let name = manual_design.resolve(layer.name);
+            assert_eq!(auto.layer_definitions.len(), manual.layer_definitions.len());
+            for layer in &manual.layer_definitions {
+                let name = manual.resolve(layer.name);
                 let image = |design: &Design| {
+                    let layer = design.layer_id(name).unwrap();
                     design
-                        .composed_layer_image(
-                            design.layer_id(name).unwrap(),
-                            ArtworkScope::ArrayFlattened,
-                            Resolution::default(),
-                        )
+                        .composed_layer_image(layer, ArtworkScope::ArrayFlattened, resolution)
                         .unwrap()
                 };
-                let expected = transform_region(&image(&manual_design), rotation).unwrap();
-                let actual = image(&auto_design);
-                let difference = expected.difference(&actual).unwrap().area()
-                    + actual.difference(&expected).unwrap().area();
-                assert!(
-                    difference < 0.1,
-                    "{sheet:?} {separation:?} {name}: {difference} mm² changed"
-                );
+                assert_turned(name, &image(&auto), &image(&manual));
             }
+            let material = |design: &Design| {
+                let profile = design.array_fabrication_profile(resolution).unwrap();
+                let region = |contours| {
+                    ContourSet::from_contours(contours, FillRule::NonZero, resolution).unwrap()
+                };
+                region(&profile.array_outlines.concat())
+                    .difference(&region(&profile.material_removal))
+                    .unwrap()
+            };
+            assert_turned("profile", &material(&auto), &material(&manual));
         }
+        sheets.push((sheet.name(), width, height, grid.0, grid.1));
     }
+    assert_eq!(
+        plans
+            .iter()
+            .map(|row| (
+                row.sheet,
+                row.width_mm,
+                row.height_mm,
+                row.columns,
+                row.rows
+            ))
+            .collect::<Vec<_>>(),
+        sheets
+    );
 }
 
 #[test]
@@ -2050,7 +2075,12 @@ fn board_fixture_mm() -> String {
 }
 
 fn schema_valid_board_fixture_mm() -> String {
-    board_fixture_mm().replace(
+    schema_valid(board_fixture_mm())
+}
+
+/// `board_fixture` with the header and history the schema requires.
+fn schema_valid(xml: String) -> String {
+    xml.replace(
         "  <Ecad>",
         r#"  <LogisticHeader>
     <Role id="Owner" roleFunction="SENDER"/>
@@ -2633,51 +2663,6 @@ fn mouse_bite_relief_checks_the_actual_fiducial_openings() {
 }
 
 #[test]
-fn mouse_bite_relief_uses_only_rails_available_to_every_copy() {
-    // Automatic analysis must use the actual single-column sheet, not a
-    // hypothetical neighbour that would block this 7 mm overhang.
-    let single = board_with_bodies(&[(298.0, 3.0, 307.0, 7.0)]).replace(
-        &rectangle(0.0, 0.0, 13.0, 10.0),
-        &rectangle(0.0, 0.0, 300.0, 190.0),
-    );
-    placement::analyze(&single, &RELIEF, Resolution::default()).unwrap();
-
-    let right = board_with_bodies(&[(30.0, 3.0, 39.0, 7.0)]).replace(
-        &rectangle(0.0, 0.0, 13.0, 10.0),
-        &rectangle(0.0, 0.0, 32.0, 10.0),
-    );
-    let bottom = board_with_bodies(&[(4.0, -7.0, 9.0, 2.0)]);
-    let panel = |xml: &str, columns, rows, rails| {
-        create_board_array(
-            xml,
-            &options(columns, rows, BoardMarginMm::all(5.0), rails),
-            false,
-            Separation::MouseBiteWithRelief,
-            BoardSerial::Skip,
-            Resolution::default(),
-        )
-    };
-    let rails = BoardMarginMm::all(25.0);
-    panel(&right, 1, 2, rails).unwrap();
-    panel(&bottom, 2, 1, rails).unwrap();
-    for (xml, cols, rows, side) in [(&right, 2, 1, "right"), (&bottom, 1, 2, "bottom")] {
-        let err = panel(xml, cols, rows, rails).unwrap_err();
-        assert!(err.to_string().contains(&format!("margin {side}")), "{err}");
-    }
-    // A wide opposite rail cannot compensate for a protected tooling band.
-    let narrow = BoardMarginMm {
-        right: 5.0,
-        ..rails
-    };
-    assert!(
-        panel(&right, 1, 2, narrow)
-            .unwrap_err()
-            .to_string()
-            .contains("margin right")
-    );
-}
-
-#[test]
 fn mouse_bite_relief_cannot_consume_the_next_cell() {
     let error = create_board_array(
         &board_with_bodies(&[(11.0, 3.0, 17.0, 7.0)]),
@@ -2692,6 +2677,60 @@ fn mouse_bite_relief_cannot_consume_the_next_cell() {
         error.to_string().contains("increase board margin right"),
         "{error}"
     );
+}
+
+#[test]
+fn a_deep_overhang_may_use_the_edge_rail_where_no_neighbor_is() {
+    // Bodies 10 mm past a 40 x 10 mm board, twice its 5 mm margin.
+    let board = |body| {
+        board_with_bodies(&[body]).replace(
+            &rectangle(0.0, 0.0, 13.0, 10.0),
+            &rectangle(0.0, 0.0, 40.0, 10.0),
+        )
+    };
+    let right = board((38.0, 3.0, 50.0, 7.0));
+    let bottom = board((18.0, -10.0, 22.0, 2.0));
+    let create = |xml: &str, columns, rows, rails| {
+        create_board_array(
+            xml,
+            &options(columns, rows, BoardMarginMm::all(5.0), rails),
+            false,
+            Separation::MouseBiteWithRelief,
+            BoardSerial::Skip,
+            Resolution::default(),
+        )
+    };
+    let wide = BoardMarginMm::all(25.0);
+    create(&right, 1, 2, wide).unwrap();
+    create(&bottom, 2, 1, wide).unwrap();
+
+    // Another board is on that side, or the rail there is only as wide as
+    // its tooling needs, however wide the others are.
+    let narrow = BoardMarginMm { right: 5.0, ..wide };
+    for (xml, columns, rows, rails, side) in [
+        (&right, 2, 1, wide, "margin right"),
+        (&bottom, 1, 2, wide, "margin bottom"),
+        (&right, 1, 2, narrow, "margin right"),
+    ] {
+        let error = create(xml, columns, rows, rails).unwrap_err().to_string();
+        assert!(error.contains(side), "{columns} x {rows}: {error}");
+    }
+}
+
+/// The analysis has no array to look at, so it must take the margins and
+/// rails from the one automatic sizing makes.
+#[test]
+fn tab_analysis_reads_the_rails_of_the_automatic_array() {
+    // One 40 mm square board fits an A7, between 27.5 and 12 mm rails. The
+    // body 7 mm past the right edge would not clear a neighbor 10 mm away.
+    let xml = board_with_bodies(&[(38.0, 15.0, 47.0, 25.0)]).replace(
+        &rectangle(0.0, 0.0, 13.0, 10.0),
+        &rectangle(0.0, 0.0, 40.0, 40.0),
+    );
+    let report = placement::analyze(&xml, &RELIEF, Resolution::default()).unwrap();
+    // The 12 mm rail and 5 mm margin less the 1.4 mm slot.
+    let width = report["placement"]["model"]["rail_width_mm"].as_f64();
+    assert!((width.unwrap() - 15.6).abs() < 0.01, "{width:?}");
 }
 
 #[test]
@@ -2804,30 +2843,60 @@ fn a_board_its_tabs_cannot_hold_is_still_panelized_with_a_warning() {
     assert!(creation.warnings.is_empty(), "{:?}", creation.warnings);
 }
 
+/// Placement knows the outline, not whether a tab's necks and fillets can be
+/// built there, so a site that fails is left out and the rest solved again.
 #[test]
-fn a_notched_board_is_held_by_the_tabs_that_can_be_built() {
-    // The other arm of the U is too close for a tab inside the notch, so the
-    // first tabs chosen there cannot be built.
-    let profile = r#"<PolyBegin x="0" y="0"/>
-        <PolyStepSegment x="31" y="0"/>
-        <PolyStepSegment x="31" y="62"/>
-        <PolyStepSegment x="19" y="62"/>
-        <PolyStepSegment x="19" y="10"/>
-        <PolyStepSegment x="12" y="10"/>
-        <PolyStepSegment x="12" y="62"/>
-        <PolyStepSegment x="0" y="62"/>
-        <PolyStepSegment x="0" y="0"/>"#;
+fn tabs_that_cannot_be_built_in_a_notch_are_placed_elsewhere() {
+    // A 15 x 30 mm board with a 7 mm notch down to y = 8.
+    let xml = board_fixture_with_mask_bbox_mm(15.0, 30.0).replace(
+        &rectangle(0.0, 0.0, 15.0, 30.0),
+        r#"<PolyBegin x="0" y="0"/>
+        <PolyStepSegment x="15" y="0"/>
+        <PolyStepSegment x="15" y="30"/>
+        <PolyStepSegment x="11" y="30"/>
+        <PolyStepSegment x="11" y="8"/>
+        <PolyStepSegment x="4" y="8"/>
+        <PolyStepSegment x="4" y="30"/>
+        <PolyStepSegment x="0" y="30"/>
+        <PolyStepSegment x="0" y="0"/>"#,
+    );
+    let options = options(2, 1, BoardMarginMm::all(5.0), BoardMarginMm::all(20.0));
     let creation = create_board_array(
-        &board_fixture(SURFACE_LAYERS, "", profile, ""),
-        &options(1, 1, BoardMarginMm::all(5.0), BoardMarginMm::all(20.0)),
+        &xml,
+        &options,
         false,
         Separation::MouseBite,
-        BoardSerial::Area,
+        BoardSerial::Skip,
         Resolution::default(),
     )
     .unwrap();
     assert!(creation.warnings.is_empty(), "{:?}", creation.warnings);
     assert!(creation.xml.contains("<Cutout>"));
+
+    // Every tab has holes within half its width of its site.
+    let array = Ipc2581::parse(&creation.xml).unwrap();
+    let holes = holes_on_layer(&array, array_step(&array), "Board_Array_Drill");
+    let holes = hole_points(&holes_with_diameter(&holes, 0.381));
+    let ipc = Ipc2581::parse(&xml).unwrap();
+    let placed = placement::place(
+        &ipc,
+        &placement::PRESET,
+        Some(&options),
+        Resolution::default(),
+    )
+    .unwrap();
+    let unbuilt = |&&site: &&usize| {
+        let site = placed.sites.candidates[site].site.point;
+        let near = |&(x, y): &(f64, f64)| (x - 25.0 - site.x).hypot(y - 25.0 - site.y) < 2.5;
+        !holes.iter().any(near)
+    };
+    let first = &placed.selection.chosen;
+    let dropped = first.iter().filter(unbuilt).collect::<Vec<_>>();
+    assert_eq!((first.len(), dropped.len()), (2, 1), "{holes:?}");
+    let site = placed.sites.candidates[*dropped[0]].site.point;
+    assert!(site.x == 4.0 && site.y > 8.0, "{site:?}");
+    // Another tab stands in for it, on both boards.
+    assert_eq!(holes.len(), 2 * 2 * 5);
 }
 
 #[test]
