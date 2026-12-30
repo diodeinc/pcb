@@ -19,6 +19,8 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 - Mouse bites from `pcb ipc board-array create` sit on a 0.64 mm pitch instead of 0.635 mm, so the array no longer fails the 10 mil hole-to-hole rule of `pcb ipc dfm check` by a nanometer on curved or angled edges.
 - `use_ideal_passives()` from `@stdlib/simulation/helpers.zen` now replaces resistor, capacitor and inductor SPICE models with ideal ones. It did nothing before.
 - `pcb gltf export` and `pcb rectify` read STEP faces that extrude or revolve a straight line. `pcb gltf export` left such faces out, so models had holes or were missing.
+- `pcb sim` keeps the first instance after a SPICE model file that has no final newline.
+- `pcb sim` no longer requires a `SpiceModel` for parts that connect to fewer than two nets, such as mounting holes, test points and fiducials.
 
 ### Removed
 
