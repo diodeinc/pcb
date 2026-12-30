@@ -557,13 +557,6 @@ impl Sandbox {
         let timing_pattern = Regex::new(r"\d{2}:\d{2}: ✓ \(\s*\d+\.\d+[sm]\)").unwrap();
         result = timing_pattern.replace_all(&result, "✓").to_string();
 
-        // Sanitize net IDs in JSON (e.g., "id": 123 -> "id": "<ID>")
-        // Uses a string value to keep JSON valid for parsing
-        let net_id_pattern = Regex::new(r#""id":\s*\d+"#).unwrap();
-        result = net_id_pattern
-            .replace_all(&result, r#""id": "<ID>""#)
-            .to_string();
-
         // Sanitize net_id fields in JSON (e.g., "net_id": Number(123) -> "net_id": Number(<ID>))
         let net_id_number_pattern = Regex::new(r#""net_id":\s*Number\(\d+\)"#).unwrap();
         result = net_id_number_pattern
@@ -862,14 +855,13 @@ mod tests {
     #[test]
     fn test_sanitize_ids_is_stable_for_compact_json() {
         let sb = Sandbox::new();
-        let a = r#"{"x":{"id":1025},"y":{"net_id": Number(123)}}"#;
-        let b = r#"{"x":{"id":1023},"y":{"net_id": Number(999)}}"#;
+        let a = r#"{"y":{"net_id": Number(123)}}"#;
+        let b = r#"{"y":{"net_id": Number(999)}}"#;
 
         let sa = sb.sanitize_output(a);
         let sb_out = sb.sanitize_output(b);
 
         assert_eq!(sa, sb_out);
-        assert!(sa.contains(r#""id": "<ID>""#));
         assert!(sa.contains(r#""net_id": Number(<ID>)"#));
     }
 

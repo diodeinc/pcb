@@ -569,3 +569,62 @@ Component(
     assert_eq!(distinct.len(), 6);
     assert_eq!(schematic.nets["AL_D_SHARED"].ports.len(), 2);
 }
+
+#[test]
+fn net_ids_survive_edits_to_other_modules() {
+    let build = |extra: &str| {
+        let module = |extra: &str| {
+            format!(
+                r#"
+Net = builtin.net_type("Net")
+IN = io(Net)
+{extra}
+mid = Net()
+Component(
+    name = "U1",
+    footprint = File("@kicad-footprints/Resistor_SMD.pretty/R_0402_1005Metric.kicad_mod"),
+    pin_defs = {{"1": "1", "2": "2"}},
+    pins = {{"1": IN, "2": mid}},
+    skip_bom = True,
+)
+"#
+            )
+        };
+        let board = r#"
+Net = builtin.net_type("Net")
+sig = Net()
+Module("A.zen")(name = "A", IN = sig)
+Module("B.zen")(name = "B", IN = sig)
+"#;
+        eval_zen(vec![
+            ("A.zen".to_string(), module(extra)),
+            ("B.zen".to_string(), module("")),
+            ("board.zen".to_string(), board.to_string()),
+        ])
+        .output
+        .expect("expected eval output")
+        .to_schematic_with_diagnostics()
+        .output
+        .expect("expected schematic output")
+    };
+
+    let before = build("");
+    let after = build("extra = Net()");
+    assert!(after.nets.contains_key("A.extra"));
+    for (name, net) in &before.nets {
+        assert_eq!(after.nets[name].id, net.id, "{name}");
+    }
+
+    // Module signatures refer to nets by the same ids.
+    let module_ios: Vec<_> = after
+        .instances
+        .values()
+        .filter_map(|instance| match instance.attributes.get("__signature") {
+            Some(pcb_sch::AttributeValue::Json(signature)) => {
+                signature["parameters"][0]["value"]["Net"]["id"].as_u64()
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(module_ios, [after.nets["sig"].id; 2]);
+}

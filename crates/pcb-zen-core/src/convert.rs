@@ -90,9 +90,9 @@ struct ParameterInfo {
     allowed_display: Option<Vec<String>>,
 }
 
-fn serialize_value(value: Value) -> JsonValue {
+fn serialize_value(value: Value, nets: &HashMap<NetId, NetInfo>) -> JsonValue {
     if let Some(list) = StarlarkList::from_value(value) {
-        return JsonValue::Array(list.values().map(serialize_value).collect());
+        return JsonValue::Array(list.values().map(|v| serialize_value(v, nets)).collect());
     }
     if let Some(dict) = StarlarkDict::from_value(value) {
         return JsonValue::Object(
@@ -102,7 +102,7 @@ fn serialize_value(value: Value) -> JsonValue {
                         k.unpack_str()
                             .map(str::to_owned)
                             .unwrap_or_else(|| k.to_string()),
-                        serialize_value(v),
+                        serialize_value(v, nets),
                     )
                 })
                 .collect(),
@@ -112,15 +112,20 @@ fn serialize_value(value: Value) -> JsonValue {
         let props: serde_json::Map<_, _> = net
             .properties()
             .iter()
-            .map(|(k, v)| (k.clone(), serialize_value(*v)))
+            .map(|(k, v)| (k.clone(), serialize_value(*v, nets)))
             .collect();
-        return json!({ "Net": { "id": net.id(), "kind": net.net_kind_name(), "name": net.name(), "properties": props } });
+        // Default templates are not nets of the schematic, so they have no id.
+        let id = nets
+            .get(&net.id())
+            .and_then(|info| info.name.as_deref())
+            .map(Net::id_for_name);
+        return json!({ "Net": { "id": id, "kind": net.net_kind_name(), "name": net.name(), "properties": props } });
     }
     if let Some(iface) = value.downcast_ref::<InterfaceValue<'_>>() {
         let fields: serde_json::Map<_, _> = iface
             .fields()
             .iter()
-            .map(|(k, v)| (k.clone(), serialize_value(*v)))
+            .map(|(k, v)| (k.clone(), serialize_value(*v, nets)))
             .collect();
         return json!({ "Interface": { "fields": fields } });
     }
@@ -262,7 +267,7 @@ impl<'v> ModuleConverter<'v> {
         let mut unused_io_diags = Diagnostics::default();
         self.diagnose_unused_module_io(&module_tree, &mut unused_io_diags);
 
-        for (&net_id, info) in &mut self.net_to_info {
+        for info in self.net_to_info.values_mut() {
             if info.kind.as_deref() == Some("NotConnected") && info.ports.is_empty() {
                 continue;
             }
@@ -282,11 +287,48 @@ impl<'v> ModuleConverter<'v> {
             let name = info.name.clone().unwrap_or_default();
             self.schematic.add_net(Net {
                 kind,
-                id: net_id,
+                id: Net::id_for_name(&name),
                 name,
                 ports: std::mem::take(&mut info.ports),
                 properties: std::mem::take(&mut info.properties),
             });
+        }
+
+        let serialize = |value: Value| serialize_value(value, &self.net_to_info);
+        let signature = |(_, fm): &(&ModulePath, &FrozenModule)| {
+            let parameters: Vec<_> = frozen_context(fm)
+                .module
+                .signature()
+                .iter()
+                .map(|p| ParameterInfo {
+                    name: p.name.clone(),
+                    typ: TypeInfo::from_value(p.type_value),
+                    optional: p.optional,
+                    has_default: p.default_value.is_some(),
+                    is_config: p.is_config,
+                    help: p.help.clone(),
+                    direction: p.direction,
+                    value: p.actual_value.map(serialize),
+                    default_value: p.default_value.map(serialize),
+                    allowed_values: p
+                        .allowed_values
+                        .as_ref()
+                        .map(|vs| vs.iter().copied().map(serialize).collect()),
+                    allowed_display: p.allowed_display(),
+                })
+                .collect();
+            (!parameters.is_empty())
+                .then(|| serde_json::to_value(ModuleSignature { parameters }).unwrap_or_default())
+        };
+        let signatures: Vec<_> = entries.par_iter().map(signature).collect();
+        for ((instance_ref, _), signature) in self.module_instances.iter().zip(signatures) {
+            if let Some(signature) = signature {
+                self.schematic
+                    .instances
+                    .get_mut(instance_ref)
+                    .unwrap()
+                    .add_attribute(crate::attrs::SIGNATURE, AttributeValue::Json(signature));
+            }
         }
 
         for model in &self.comp_models {
@@ -772,35 +814,6 @@ fn convert_module_standalone<'v>(
     });
     if is_dnp {
         inst.add_attribute(crate::attrs::DNP.to_string(), AttributeValue::Boolean(true));
-    }
-
-    let sig = module.signature();
-    if !sig.is_empty() {
-        let parameters = sig
-            .iter()
-            .map(|p| ParameterInfo {
-                name: p.name.clone(),
-                typ: TypeInfo::from_value(p.type_value),
-                optional: p.optional,
-                has_default: p.default_value.is_some(),
-                is_config: p.is_config,
-                help: p.help.clone(),
-                direction: p.direction,
-                value: p.actual_value.map(serialize_value),
-                default_value: p.default_value.map(serialize_value),
-                allowed_values: p
-                    .allowed_values
-                    .as_ref()
-                    .map(|vs| vs.iter().copied().map(serialize_value).collect()),
-                allowed_display: p.allowed_display(),
-            })
-            .collect();
-        inst.add_attribute(
-            crate::attrs::SIGNATURE,
-            AttributeValue::Json(
-                serde_json::to_value(ModuleSignature { parameters }).unwrap_or_default(),
-            ),
-        );
     }
 
     let module_path = instance_ref.instance_path.join(".");

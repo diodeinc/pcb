@@ -45,7 +45,7 @@ expression: sb.snapshot_dir(&staging_dir)
     "user": "<USER>"
   }
 }
-=== netlist.json <76382 bytes, sha256: 1121a72>
+=== netlist.json <76465 bytes, sha256: 390a67f>
 === src/boards/TestBoard.zen
 
 load("@stdlib/interfaces.zen", "Gpio")
