@@ -22,6 +22,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 - `pcb sim` keeps the first instance after a SPICE model file that has no final newline.
 - `pcb sim` no longer requires a `SpiceModel` for parts that connect to fewer than two nets, such as mounting holes, test points and fiducials.
 - `pcb import` accepts schematics with unquoted UUIDs, as some scripts write them, and names the symbols and files when it cannot find imported symbols in the copied schematic.
+- `pcb layout` keeps the jumper pad settings of the library footprint when the symbol declares none, so KiCad DRC no longer reports pads the part joins as unconnected. Run `pcb layout --sync-footprints` once to restore them on a board an older version saved.
 
 ### Removed
 
