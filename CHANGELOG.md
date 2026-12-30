@@ -16,6 +16,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 ### Fixed
 
 - `pcb ipc bom` lists every part of a BOM item that groups several, as KiCad's IPC-2581 export does, instead of one part per item.
+- `pcb layout` keeps the jumper pad settings of the library footprint when the symbol declares none, so KiCad DRC no longer reports pads the part joins as unconnected. Run `pcb layout --sync-footprints` once to restore them on a board an older version saved.
 
 ## [0.4.122] - 2026-12-26
 
