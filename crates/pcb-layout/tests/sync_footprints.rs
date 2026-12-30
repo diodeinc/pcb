@@ -220,6 +220,40 @@ fn sync_footprints_reloads_same_fpid_models_and_preserves_board_state() -> Resul
     Ok(())
 }
 
+/// The symbol says nothing about jumpers, so the board has what the library footprint says.
+#[test]
+fn jumper_pads_of_the_library_footprint_reach_the_board_and_stay() -> Result<()> {
+    const DUPLICATES: &str = "(duplicate_pad_numbers_are_jumpers yes)";
+    const GROUPS: &str = r#"(jumper_pad_groups ("2" "7"))"#;
+    let temp = fixture("simple")?;
+    let library = temp.path().join("eda/BMI270.kicad_mod");
+    let source = std::fs::read_to_string(&library)?;
+    let jumpered = source.replace("(attr smd)", &format!("(attr smd) {DUPLICATES} {GROUPS}"));
+    assert_ne!(source, jumpered);
+    std::fs::write(&library, jumpered)?;
+
+    let result = layout(temp.path(), "MyBoard")?;
+    let initial = std::fs::read_to_string(&result.pcb_file)?;
+    assert!(initial.contains(DUPLICATES), "{initial}");
+    let compact: String = initial.split_whitespace().collect();
+    assert!(compact.contains(&GROUPS.replace(' ', "")), "{initial}");
+    layout(temp.path(), "MyBoard")?;
+    assert!(std::fs::read_to_string(&result.pcb_file)? == initial);
+
+    // A board that an older sync cleared gets them back from the library.
+    std::fs::write(
+        &result.pcb_file,
+        initial.replace(DUPLICATES, "(duplicate_pad_numbers_are_jumpers no)"),
+    )?;
+    let options = LayoutOptions {
+        sync_footprints: true,
+        ..Default::default()
+    };
+    layout_with(temp.path(), "MyBoard", options)?;
+    assert!(std::fs::read_to_string(&result.pcb_file)? == initial);
+    Ok(())
+}
+
 /// A library footprint saved by KiCad 9 carries a SHA-256 checksum, while the board KiCad 10
 /// saves carries KiCad 10's own checksum for the same file. Only the payload tells them apart.
 #[test]
