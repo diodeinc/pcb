@@ -2551,7 +2551,16 @@ limit = {{ minimum = \"0.5 mm\" }}
     #[test]
     fn a_default_tab_array_has_no_drilling_errors_under_the_builtin_pdks() {
         let array = tab_array_of(BOARD);
-        for xml in [&array, &fab_panel_of(&array)] {
+        // Off the axes, rounding hole centers on export shortens some webs.
+        let (start, rest) = BOARD.split_once("<PolyBegin").unwrap();
+        let (_, end) = rest.split_once("</Polygon>").unwrap();
+        let round = format!(
+            r#"{start}<PolyBegin x="41" y="15"/>
+            <PolyStepCurve x="-11" y="15" centerX="15" centerY="15" clockwise="false"/>
+            <PolyStepCurve x="41" y="15" centerX="15" centerY="15" clockwise="false"/>
+          </Polygon>{end}"#
+        );
+        for xml in [&array, &fab_panel_of(&array), &tab_array_of(&round)] {
             // The IPC kits pin limits older than the mouse-bite diameter rule.
             for (pdk, source, limits_mouse_bites) in [
                 ("global", builtin_pdks::find("global").unwrap().source, true),
@@ -2634,7 +2643,7 @@ limit = {{ minimum = \"0.2 mm\" }}
         assert_eq!(count("npth-diameter"), (tooling, 0));
         assert_eq!(count("npth-edge"), (tooling, 0));
         assert_eq!(count("bite-diameter"), (bites, bites));
-        // Five holes on a 25 mil pitch leave four 10 mil webs a tab.
+        // Five holes on a 0.64 mm pitch leave four 0.259 mm webs a tab.
         assert_eq!(count("npth-spacing"), (tooling + bites, bites / 5 * 4));
         // Through-board: every drill meets both copper layers.
         assert_eq!(count("npth-copper"), (2 * (tooling + bites), 0));
