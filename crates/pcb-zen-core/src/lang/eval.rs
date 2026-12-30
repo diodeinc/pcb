@@ -1269,19 +1269,18 @@ impl EvalContext {
             let print_output = print_handler.0.into_inner();
             let mut diagnostics = self.take_load_diagnostics();
 
-            match eval_result {
-                Ok(_) => {
-                    let heap_name = FrozenHeapName::user(format!(
-                        "{}:{}",
-                        self.config.module_path,
-                        source_path.display()
-                    ));
-                    let frozen_module = {
-                        let _span = info_span!("freeze_module").entered();
-                        module
-                            .freeze_named(heap_name)
-                            .expect("failed to freeze module")
-                    };
+            let freeze_result = eval_result.and_then(|_| {
+                let _span = info_span!("freeze_module").entered();
+                let heap_name = FrozenHeapName::user(format!(
+                    "{}:{}",
+                    self.config.module_path,
+                    source_path.display()
+                ));
+                Ok(module.freeze_named(heap_name)?)
+            });
+
+            match freeze_result {
+                Ok(frozen_module) => {
                     let extra = frozen_context(&frozen_module);
 
                     if extra

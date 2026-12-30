@@ -19,7 +19,9 @@ pub struct SparkFunShallow;
 
 impl SparkFunShallow {
     pub const HOLE_DIAMETER_MM: f64 = 0.015 * 25.4;
-    pub const PITCH_MM: f64 = 0.025 * 25.4;
+    /// SparkFun's 25 mil and 5 µm more, so that hole centers rounded to the
+    /// nanometer on export cannot bring a web below a 10 mil DFM limit.
+    pub const PITCH_MM: f64 = 0.64;
     pub const NOMINAL_LIGAMENT_MM: f64 = Self::PITCH_MM - Self::HOLE_DIAMETER_MM;
     /// Our experimental adaptation, NOT a tested SparkFun recommendation.
     pub const OUTWARD_OFFSET_MM: f64 = 0.005 * 25.4;

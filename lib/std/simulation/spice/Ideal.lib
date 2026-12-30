@@ -4,8 +4,9 @@
 C1 1 2 {CVAL}
 .ENDS IDEAL_C
 
+* ngspice turns 0 ohm into 1e-12 ohm, which stalls or aborts transients.
 .SUBCKT IDEAL_R 1 2 PARAMS: RVAL=1k
-R1 1 2 {RVAL}
+R1 1 2 {RVAL == 0 ? 1m : RVAL}
 .ENDS IDEAL_R
 
 .SUBCKT IDEAL_L 1 2 PARAMS: LVAL=1u
