@@ -1163,6 +1163,8 @@ fn larger_panel_lies_over_the_bed() {
 /// part is on the board when a pad reaches onto it, though its middle is
 /// past the edge; the shroud overhangs that edge, so one still beside the
 /// board can be below it and is not under it.
+// Placement runs in KiCad, which the Windows CI worker does not have.
+#[cfg(not(target_os = "windows"))]
 #[test]
 fn the_shroud_leaves_an_added_part_only_the_front_strip() {
     use pcb_interposer::place::{self, Tracks};
