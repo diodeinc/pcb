@@ -76,6 +76,7 @@ component_config = {
             "REF2": "3",
             "REF1": "7",
             "OUT": "5",
+            "NC": "4",
         },
         Package("TSSOP"): {
             "+": "2",
@@ -85,6 +86,7 @@ component_config = {
             "REF2": "6",
             "REF1": "7",
             "OUT": "8",
+            "NC": "1",
         },
     },
 }
@@ -157,6 +159,7 @@ Component(
         "REF2": ref_pins["ref2"],
         "REF1": ref_pins["ref1"],
         "OUT": OUT,
+        "NC": NotConnected(),
     },
 )
 
