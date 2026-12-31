@@ -226,7 +226,7 @@ Component(
     description="Schottky Diode",
     properties={
         "voltage": "30V",
-        "current": "200mA",
+        "current": "300mA",
     },
     pins={
         "A": PHASE_BEMF,
@@ -260,7 +260,7 @@ Component(
     description="Schottky Diode",
     properties={
         "voltage": "30V",
-        "current": "200mA",
+        "current": "300mA",
     },
     pins={
         "A": BEMF_R_NET,
