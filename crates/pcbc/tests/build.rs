@@ -920,7 +920,7 @@ Wrapper(
         .write("Leaf.zen", leaf_module)
         .write("Wrapper.zen", wrapper_module)
         .write("board.zen", board)
-        .write("test.kicad_mod", TEST_KICAD_MOD)
+        .write("test.kicad_mod", TEST_ONE_PAD_KICAD_MOD)
         .snapshot_run("pcbc", ["build", "board.zen"]);
     assert_snapshot!("unused_module_io_warning", output);
 }
@@ -1148,6 +1148,41 @@ fn test_previous_line_suppress_basic() {
         .write("test.zen", PREVIOUS_LINE_SUPPRESS_BASIC_ZEN)
         .snapshot_run("pcbc", ["build", "test.zen"]);
     assert_snapshot!("previous_line_suppress_basic", output);
+}
+
+#[test]
+fn test_pin_without_pad_fails_the_build_unless_suppressed() {
+    let run = |comment: &str, args: &[&str]| {
+        let source = format!(
+            r#"
+{comment}
+Component(
+    name = "U1",
+    footprint = File("test.kicad_mod"),
+    symbol = Symbol(name = "X", definition = [("IN", ["1"]), ("OUT", ["OUT"])]),
+    pins = {{"IN": Net("IN"), "OUT": Net("OUT")}},
+    part = Part(mpn = "TEST", manufacturer = "TEST"),
+)
+"#
+        );
+        Sandbox::new()
+            .with_workspace()
+            .write("test.zen", source)
+            .write("test.kicad_mod", TEST_ONE_PAD_KICAD_MOD)
+            .snapshot_run("pcbc", args)
+    };
+    let output = run("", &["build", "test.zen"]);
+    assert!(output.contains("Exit Code: 1"), "{output}");
+    assert!(
+        output.contains(r#"[symbol.pin.no_pad] U1: pin "OUT" has no pad in test.kicad_mod"#),
+        "{output}"
+    );
+
+    let accepted = "# suppress: symbol.pin.no_pad";
+    let output = run(accepted, &["build", "test.zen"]);
+    assert!(output.contains("Exit Code: 0"), "{output}");
+    let output = run(accepted, &["bom", "test.zen", "--offline"]);
+    assert!(output.contains("Exit Code: 0"), "{output}");
 }
 
 #[test]

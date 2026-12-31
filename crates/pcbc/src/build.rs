@@ -130,10 +130,11 @@ impl BuildEvalState {
                             })
                         },
                         || {
-                            eval_output.check_symbols_with_caches(
-                                self.file_provider.as_ref(),
-                                &self.caches,
-                            )
+                            let files = self.file_provider.as_ref();
+                            let mut out =
+                                eval_output.check_symbols_with_caches(files, &self.caches);
+                            out.extend(eval_output.check_pinouts(files, &self.caches));
+                            out
                         },
                     )
                 },

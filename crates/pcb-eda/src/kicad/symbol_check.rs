@@ -12,9 +12,7 @@ use pcb_sexpr::edit::{Edit, apply};
 use pcb_sexpr::kicad::symbol::property_name_value;
 use pcb_sexpr::{Sexpr, Span, parse, scan};
 
-use super::symbol::{
-    KicadPin, KicadSymbol, nested_symbol_unit_style, parse_bool_atom, parse_pin_common,
-};
+use super::symbol::{KicadPin, nested_symbol_unit_style, parse_bool_atom, parse_pin_common};
 use super::symbol_library::{KicadSymbolLibrary, scan_format_version};
 use crate::is_placeholder_kicad_pin_name;
 
@@ -44,13 +42,6 @@ impl SymbolIssue {
     pub fn blocks_kicad(&self) -> bool {
         [PARSE.kind, UNIT_NAMING.kind, EXTENDS.kind].contains(&self.kind)
     }
-}
-
-/// Numbered pads of the footprint a symbol is paired with.
-#[derive(Debug, Clone, Copy)]
-pub struct FootprintPads<'a> {
-    pub name: &'a str,
-    pub numbers: &'a BTreeSet<String>,
 }
 
 struct Rule {
@@ -93,11 +84,6 @@ const PIN_EMPTY_NUMBER: Rule = Rule::new(
     Error,
     "set the number to the footprint pad this pin connects to",
 );
-const PIN_NO_PAD: Rule = Rule::new(
-    "symbol.pin.no_pad",
-    Error,
-    "give the pin the number of the pad it connects to, or add the pad to the footprint",
-);
 const PIN_DUPLICATE: Rule = Rule::new(
     "symbol.pin.duplicate",
     Error,
@@ -132,11 +118,6 @@ const PIN_POWER_CONFLICT: Rule = Rule::new(
     "symbol.pin.power_conflict",
     Warning,
     "a name is either a supply input or a supply output; use one type for every pin with this name",
-);
-const PAD_NO_PIN: Rule = Rule::new(
-    "symbol.pad.no_pin",
-    Warning,
-    "give mechanical and shield pads a pin, or leave the pad without a number",
 );
 const UNIT_EMPTY: Rule = Rule::new(
     "symbol.unit.empty",
@@ -544,7 +525,7 @@ fn library_issues(library: &KicadSymbolLibrary) -> Vec<SymbolIssue> {
         let names = library.symbol_names();
         names
             .into_iter()
-            .flat_map(|name| check_symbol(library, name, None))
+            .flat_map(|name| check_symbol(library, name))
             .collect()
     };
     check_library(library).map_or_else(symbols, |fault| vec![fault])
@@ -652,11 +633,7 @@ fn library_fault(text: &str) -> Option<(usize, String, Vec<Edit>)> {
 }
 
 /// Check symbol `name` of `library`. Issues are ordered by source position.
-pub fn check_symbol(
-    library: &KicadSymbolLibrary,
-    name: &str,
-    footprint: Option<FootprintPads>,
-) -> Vec<SymbolIssue> {
+pub fn check_symbol(library: &KicadSymbolLibrary, name: &str) -> Vec<SymbolIssue> {
     let find = |name: &str| {
         let (source, offset, node) = library.definition(name).ok()??;
         Some(Def {
@@ -707,16 +684,7 @@ pub fn check_symbol(
     for def in &chain {
         check_forms(def, false, &mut issues);
     }
-    // Pads are compared with the pins a component gets from loading. A
-    // footprint without pads is a mechanical outline and a symbol without
-    // pins a mechanical part: neither has a pinout to compare.
-    let loaded = footprint
-        .filter(|footprint| !footprint.numbers.is_empty())
-        .and_then(|_| library.resolved(name).ok().flatten());
-    let pairing = footprint
-        .zip(loaded.as_deref())
-        .filter(|(_, loaded)| !loaded.pins().is_empty());
-    check_body(body, pairing, &mut issues);
+    check_body(body, &mut issues);
     issues.sort_by_key(|issue| (issue.source, issue.span.start));
     issues
 }
@@ -1059,11 +1027,7 @@ fn check_unit_names(def: &Def, issues: &mut Vec<SymbolIssue>) {
     }
 }
 
-fn check_body(
-    def: &Def,
-    pairing: Option<(FootprintPads, &KicadSymbol)>,
-    issues: &mut Vec<SymbolIssue>,
-) {
+fn check_body(def: &Def, issues: &mut Vec<SymbolIssue>) {
     let mut body = Body {
         def,
         pins: Vec::new(),
@@ -1099,12 +1063,7 @@ fn check_body(
     };
     check_pin_style(&body, &mut out);
     check_pin_types(&body, &mut out);
-    // Pads are compared against pin numbers only once the numbers are sound.
-    if check_numbering(&body, &mut out)
-        && let Some((footprint, loaded)) = pairing
-    {
-        check_footprint(&body, loaded, footprint, &mut out);
-    }
+    check_numbering(&body, &mut out);
     check_stacks(&body, &mut out);
     check_power_names(&body, &mut out);
     check_units(&body, &mut out);
@@ -1206,18 +1165,16 @@ fn check_pin_types(body: &Body, out: &mut Reporter) {
     }
 }
 
-/// Whether every pin has a number that no other pin contradicts.
-fn check_numbering(body: &Body, out: &mut Reporter) -> bool {
+/// Every pin needs a number that no other pin contradicts.
+fn check_numbering(body: &Body, out: &mut Reporter) {
     let jumpers = child(body.def.items(), "duplicate_pin_numbers_are_jumpers")
         .and_then(Sexpr::as_list)
         .and_then(|flag| flag.get(1))
         .and_then(parse_bool_atom)
         .unwrap_or(false);
-    let mut sound = true;
     let mut by_number: BTreeMap<&str, Vec<&Pin>> = BTreeMap::new();
     for pin in &body.pins {
         if pin.number().is_empty() {
-            sound = false;
             let message = format!("pin named \"{}\" has no number", pin.name());
             let span = pin.value_span("number");
             out.push(&PIN_EMPTY_NUMBER, pin.unit, span, message);
@@ -1232,7 +1189,6 @@ fn check_numbering(body: &Body, out: &mut Reporter) -> bool {
                     || (coexist(prev.unit, pin.unit) && prev.at != pin.at))
         });
         if let Some(prev) = conflict {
-            sound = false;
             let message = format!(
                 "pin \"{}\" is \"{}\" at {} and \"{}\" at {}",
                 pin.number(),
@@ -1246,7 +1202,6 @@ fn check_numbering(body: &Body, out: &mut Reporter) -> bool {
         }
         earlier.push(pin);
     }
-    sound
 }
 
 fn check_stacks(body: &Body, out: &mut Reporter) {
@@ -1344,48 +1299,6 @@ fn check_units(body: &Body, out: &mut Reporter) {
                 out.push(&UNIT_EMPTY, 0, *span, format!("unit {unit} has no pins"));
             }
         }
-    }
-}
-
-fn check_footprint(
-    body: &Body,
-    loaded: &KicadSymbol,
-    footprint: FootprintPads,
-    out: &mut Reporter,
-) {
-    let numbers: BTreeSet<&str> = loaded.pins().iter().map(KicadPin::number).collect();
-    let padless: Vec<&str> = numbers
-        .iter()
-        .copied()
-        .filter(|number| !footprint.numbers.contains(*number))
-        .collect();
-    if let Some(first) = padless.first() {
-        let message = format!(
-            "{} {} no pad in {}",
-            list("pin", padless.iter().map(|number| format!("\"{number}\""))),
-            if padless.len() == 1 { "has" } else { "have" },
-            footprint.name
-        );
-        // A native stack such as `[1-4]` has no pin written with this number.
-        let drawn = body.pins.iter().find(|pin| pin.number() == *first);
-        let span = drawn.map_or(body.def.name_span(), |pin| pin.value_span("number"));
-        out.push(&PIN_NO_PAD, 0, span, message);
-    }
-    let pinless: Vec<&str> = footprint
-        .numbers
-        .iter()
-        .map(String::as_str)
-        .filter(|pad| !pad.is_empty() && !numbers.contains(pad))
-        .collect();
-    if !pinless.is_empty() {
-        let message = format!(
-            "{} of {} {} no symbol pin",
-            list("pad", pinless.iter().map(|pad| format!("\"{pad}\""))),
-            footprint.name,
-            if pinless.len() == 1 { "has" } else { "have" }
-        );
-        let span = body.def.name_span();
-        out.push(&PAD_NO_PIN, 0, span, message);
     }
 }
 
@@ -1610,7 +1523,7 @@ fn describe_all(pins: &[&Pin]) -> String {
 }
 
 /// `pin "7"`, `pins "7", "8"`, or the first eight followed by a count.
-fn list(noun: &str, items: impl ExactSizeIterator<Item = String>) -> String {
+pub fn list(noun: &str, items: impl ExactSizeIterator<Item = String>) -> String {
     const SHOWN: usize = 8;
     let count = items.len();
     let shown: Vec<String> = items.take(SHOWN).collect();
@@ -1641,16 +1554,13 @@ mod tests {
         (name "VCC" (effects (font (size 1.27 1.27)))) (number "2" (effects (font (size 1.27 1.27)))))))
   (symbol "D" (extends "U") (property "Value" "D")))"#;
 
-    fn check(source: &str, name: &str, footprint: Option<FootprintPads>) -> Vec<SymbolIssue> {
+    fn check(source: &str, name: &str) -> Vec<SymbolIssue> {
         let library = KicadSymbolLibrary::from_string(source).expect("library should scan");
-        check_symbol(&library, name, footprint)
+        check_symbol(&library, name)
     }
 
     fn kinds(source: &str, name: &str) -> Vec<&'static str> {
-        check(source, name, None)
-            .iter()
-            .map(|issue| issue.kind)
-            .collect()
+        check(source, name).iter().map(|issue| issue.kind).collect()
     }
 
     #[test]
@@ -1839,7 +1749,7 @@ mod tests {
             let name = library.symbol_names()[0].to_string();
             let errors: Vec<_> = check_library(&library)
                 .into_iter()
-                .chain(check_symbol(&library, &name, None))
+                .chain(check_symbol(&library, &name))
                 .filter(SymbolIssue::blocks_kicad)
                 .map(|issue| issue.message)
                 .collect();
@@ -1910,10 +1820,7 @@ mod tests {
             let name = library.symbol_names().first().map(|name| name.to_string());
             let found = check_library(&library)
                 .into_iter()
-                .chain(
-                    name.iter()
-                        .flat_map(|name| check_symbol(&library, name, None)),
-                )
+                .chain(name.iter().flat_map(|name| check_symbol(&library, name)))
                 .find(SymbolIssue::blocks_kicad)
                 .map(|issue| issue.message);
             assert!(
@@ -1959,7 +1866,7 @@ mod tests {
             .replacen("pin power_in", "pin passive", 1)
             .replacen("\"IN\"", "\"NC\"", 1)
             .replacen("\"VCC\"", "\"NC\"", 1);
-        let messages: Vec<String> = check(&source, "U", None)
+        let messages: Vec<String> = check(&source, "U")
             .into_iter()
             .map(|issue| issue.message)
             .collect();
@@ -1972,7 +1879,7 @@ mod tests {
             .replacen("(at -5.08 0 0)", "(at -5.08 1.27 0)", 1)
             .replacen("(at 5.08 0 180)", "(at 5.08 1.27 180)", 1)
             .replacen("(length 2.54)", "(length 2)", 1);
-        let issues = check(&source, "U", None);
+        let issues = check(&source, "U");
         let messages: Vec<&str> = issues.iter().map(|issue| &*issue.message).collect();
         assert_eq!(
             messages,
@@ -1988,7 +1895,7 @@ mod tests {
     #[test]
     fn pin_findings_of_a_parent_reach_the_symbols_that_extend_it() {
         let source = CLEAN.replacen("(number \"2\"", "(number \"1\"", 1);
-        let issues = check(&source, "D", None);
+        let issues = check(&source, "D");
         assert_eq!(issues.len(), 1);
         assert_eq!(
             issues[0].message,
@@ -2003,60 +1910,8 @@ mod tests {
         let source = CLEAN
             .replacen("(extends \"U\")", "(extends \"M\")", 1)
             .replacen("(symbol \"D\"", &format!("{middle} (symbol \"D\""), 1);
-        let issues = check(&source, "D", None);
+        let issues = check(&source, "D");
         assert_eq!(issues.len(), 1, "{issues:?}");
         assert!(issues[0].message.starts_with("M: `offset`"));
-    }
-
-    #[test]
-    fn pins_and_pads_are_compared_in_both_directions() {
-        let messages = |source: &str, pads: &[&str]| -> Vec<String> {
-            let numbers = pads.iter().map(|pad| pad.to_string()).collect();
-            let footprint = FootprintPads {
-                name: "U.kicad_mod",
-                numbers: &numbers,
-            };
-            check(source, "U", Some(footprint))
-                .into_iter()
-                .filter(|issue| matches!(issue.kind, "symbol.pin.no_pad" | "symbol.pad.no_pin"))
-                .map(|issue| issue.message)
-                .collect()
-        };
-        assert!(messages(CLEAN, &["1", "2"]).is_empty());
-        // An outline footprint and a pinless symbol have no pinout to compare.
-        assert!(messages(CLEAN, &[]).is_empty());
-        let pinless = r#"(kicad_symbol_lib (version 20251024) (symbol "U"
-            (property "Reference" "U") (property "Value" "U")))"#;
-        assert!(messages(pinless, &["1"]).is_empty());
-        assert!(messages(CLEAN, &["", "1", "2"]).is_empty());
-        assert_eq!(
-            messages(CLEAN, &[""]),
-            [r#"U: pins "1", "2" have no pad in U.kicad_mod"#]
-        );
-        assert_eq!(
-            messages(CLEAN, &["1"]),
-            ["U: pin \"2\" has no pad in U.kicad_mod"]
-        );
-        assert_eq!(
-            messages(CLEAN, &["1", "2", "3", "EP"]),
-            ["U: pads \"3\", \"EP\" of U.kicad_mod have no symbol pin"]
-        );
-
-        // Loading keeps one body style per unit; the other adds no pins.
-        let alternate = CLEAN.replacen(
-            "(symbol \"U_1_1\"",
-            "(symbol \"U_1_2\" (pin passive line (at 0 5.08 270) (length 2.54) (name \"~\") (number \"3\")))
-             (symbol \"U_1_1\"",
-            1,
-        );
-        assert!(messages(&alternate, &["1", "2"]).is_empty());
-
-        // A native stack is the pins it expands to.
-        let stacked = CLEAN.replacen("(number \"2\"", "(number \"[2,3]\"", 1);
-        assert!(messages(&stacked, &["1", "2", "3"]).is_empty());
-        assert_eq!(
-            messages(&stacked, &["1", "2"]),
-            ["U: pin \"3\" has no pad in U.kicad_mod"]
-        );
     }
 }

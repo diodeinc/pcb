@@ -43,7 +43,7 @@ use crate::{
         r#enum::EnumValue,
         evaluator_ext::EvaluatorExt,
         file::file_globals,
-        footprint::validate_footprints,
+        footprint::{check_pinouts, validate_footprints},
         interface::interface_globals,
         module::{LazyPositions, ModulePath, ModuleValue, module_globals},
         path::format_relative_path_as_package_uri,
@@ -384,6 +384,9 @@ impl EvalOutput {
     pub fn validate_footprints(&self, fp: &dyn FileProvider) -> Vec<Diagnostic> {
         validate_footprints(&self.module_tree(), &self.resolution, fp)
     }
+    pub fn check_pinouts(&self, fp: &dyn FileProvider, caches: &EvalCaches) -> Vec<Diagnostic> {
+        check_pinouts(&self.module_tree(), &self.resolution, fp, caches)
+    }
     pub fn check_symbols(&self, fp: &dyn FileProvider) -> Vec<Diagnostic> {
         check_symbols(&self.module_tree(), &self.resolution, fp, None)
     }
@@ -507,10 +510,8 @@ pub struct EvalCaches {
     pub(crate) spice_cache: CacheMap<SpiceCacheKey, CachedSpiceModel>,
     pub(crate) footprint_cache:
         SingleFlightCache<PathBuf, Option<Arc<pcb_sexpr::kicad::footprint::FootprintSummary>>>,
-    pub(crate) symbol_check_cache: CacheMap<
-        (PathBuf, String, Option<PathBuf>),
-        Vec<pcb_eda::kicad::symbol_check::SymbolIssue>,
-    >,
+    pub(crate) symbol_check_cache:
+        CacheMap<(PathBuf, String), Vec<pcb_eda::kicad::symbol_check::SymbolIssue>>,
 }
 
 #[derive(Clone)]

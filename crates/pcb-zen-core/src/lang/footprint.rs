@@ -4,17 +4,21 @@ use std::{
     sync::Arc,
 };
 
+use pcb_eda::kicad::symbol_check::list;
 use pcb_sexpr::kicad::footprint::{FootprintSummary, summarize};
 use starlark::{
     codemap::{CodeMap, Pos, ResolvedSpan, Span as StarlarkSpan},
     errors::EvalSeverity,
 };
 
-use crate::{Diagnostic, FileProvider, FileProviderError, resolution::ResolutionResult};
+use crate::{
+    Diagnostic, Diagnostics, FileProvider, FileProviderError, resolution::ResolutionResult,
+};
 
 use super::eval::EvalCaches;
 use super::module::ModulePath;
 use super::module::ModuleValue;
+use super::symbol::SymbolValue;
 
 pub(crate) fn validate_footprints<'v>(
     module_tree: &BTreeMap<ModulePath, &'v ModuleValue<'v>>,
@@ -55,6 +59,89 @@ pub(crate) fn validate_footprints<'v>(
     }
 
     diagnostics
+}
+
+/// Compares the pin numbers of each workspace component, wherever they were
+/// written, with the pads of its footprint.
+pub(crate) fn check_pinouts<'v>(
+    module_tree: &BTreeMap<ModulePath, &'v ModuleValue<'v>>,
+    resolution: &ResolutionResult,
+    file_provider: &dyn FileProvider,
+    caches: &EvalCaches,
+) -> Vec<Diagnostic> {
+    // Instances of one `Component()` call repeat its findings.
+    let mut diagnostics = Diagnostics::default();
+    for component in module_tree.values().flat_map(|module| module.components()) {
+        let declaration_path = component.declaration_path();
+        if !resolution.is_workspace_file(std::path::Path::new(declaration_path)) {
+            continue;
+        }
+        let Some(symbol) = component.symbol().downcast_ref::<SymbolValue>() else {
+            continue;
+        };
+        let Some(path) = resolve_file_backed_footprint(
+            component.footprint(),
+            std::path::Path::new(component.source_path()),
+            resolution,
+        ) else {
+            continue;
+        };
+        let Some(summary) = footprint_summary(&path, file_provider, Some(caches)) else {
+            continue;
+        };
+        let (pins, pads) = (symbol.pad_to_signal(), &summary.pad_numbers);
+        // A footprint without pads is a mechanical outline and a symbol without
+        // pins a mechanical part: neither has a pinout to compare.
+        if pins.is_empty() || pads.is_empty() {
+            continue;
+        }
+
+        let name = component.name();
+        let footprint = path.file_name().unwrap_or_default().to_string_lossy();
+        let have = |count| if count == 1 { "has" } else { "have" };
+        let quoted = |numbers: &[&String]| -> Vec<String> {
+            numbers
+                .iter()
+                .map(|number| format!("\"{number}\""))
+                .collect()
+        };
+        let mut report = |kind, severity, message, help| {
+            let body = format!("[{kind}] {name}: {message}\nhelp: {help}");
+            diagnostics.push_unique(
+                Diagnostic::categorized(declaration_path, &body, kind, severity)
+                    .with_span(component.declaration_span()),
+            );
+        };
+
+        let mut padless: Vec<_> = pins.keys().filter(|pin| !pads.contains(*pin)).collect();
+        padless.sort();
+        if !padless.is_empty() {
+            let pins = list("pin", quoted(&padless).into_iter());
+            report(
+                "symbol.pin.no_pad",
+                EvalSeverity::Error,
+                format!("{pins} {} no pad in {footprint}", have(padless.len())),
+                "give the pin the number of the pad it connects to, or add the pad to the footprint",
+            );
+        }
+        let pinless: Vec<_> = pads
+            .iter()
+            .filter(|pad| !pad.is_empty() && !pins.contains_key(*pad))
+            .collect();
+        if !pinless.is_empty() {
+            let pads = list("pad", quoted(&pinless).into_iter());
+            report(
+                "symbol.pad.no_pin",
+                EvalSeverity::Warning,
+                format!(
+                    "{pads} of {footprint} {} no symbol pin",
+                    have(pinless.len())
+                ),
+                "give mechanical and shield pads a pin, or leave the pad without a number",
+            );
+        }
+    }
+    diagnostics.diagnostics
 }
 
 pub(super) fn resolve_file_backed_footprint(
