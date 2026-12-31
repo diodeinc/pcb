@@ -416,11 +416,6 @@ fn symbol_checks_point_into_the_workspace_symbol_file() {
             .to_string(),
         ),
         (
-            "outline.kicad_mod".to_string(),
-            r#"(footprint "outline" (layer "F.Cu") (fp_rect (start -1 -1) (end 1 1) (layer "F.Fab")))"#
-                .to_string(),
-        ),
-        (
             "test.zen".to_string(),
             r#"
 Component(
@@ -428,14 +423,6 @@ Component(
     footprint = File("@kicad-footprints/Resistor_SMD.pretty/R_0603_1608Metric.kicad_mod"),
     symbol = Symbol(library = "hidden.kicad_sym"),
     pins = {"VCC": Net("VCC"), "P": Net("P")},
-)
-
-# A pad-less outline pairs with any pins: the part is wired off the board.
-Component(
-    name = "U2",
-    footprint = File("outline.kicad_mod"),
-    symbol = Symbol(library = "hidden.kicad_sym"),
-    pins = {"VCC": Net("VCC2"), "P": Net("P2")},
 )
 "#
             .to_string(),
@@ -466,18 +453,14 @@ Component(
         .collect();
     assert_eq!(
         found,
-        [
-            ("symbol.pad.no_pin".to_string(), EvalSeverity::Warning, 3),
-            (
-                "symbol.pin.hidden_power".to_string(),
-                EvalSeverity::Warning,
-                7
-            ),
-            ("symbol.pin.no_pad".to_string(), EvalSeverity::Error, 8),
-        ]
+        [(
+            "symbol.pin.hidden_power".to_string(),
+            EvalSeverity::Warning,
+            7
+        )]
     );
     assert_eq!(
-        diagnostics[1].body,
+        diagnostics[0].body,
         "[symbol.pin.hidden_power] Hidden: hidden power_in pin \"1\" (VCC) creates an implicit global net\n\
          help: show the pin; hidden duplicates in a pin stack use `passive`"
     );
@@ -497,7 +480,7 @@ fn component_suppress_comment_does_not_hide_a_finding_another_component_shares()
     (property "Value" "Shielded")
     (symbol "Shielded_1_1"
       (pin passive line (at 0 0 0) (length 2.54) (name "P") (number "1"))
-      (pin passive line (at 0 -2.54 0) (length 2.54) (name "SHIELD") (number "S1"))
+      (pin power_in line (at 0 -2.54 0) (length 2.54) (hide yes) (name "SHIELD") (number "2"))
     )
   )
 )"#;
@@ -518,13 +501,13 @@ Component(
 "#
         )
     };
-    // Both modules pair the same symbol and footprint; only the first accepts the padless pin.
+    // Both modules use the same symbol; only the first accepts the hidden power pin.
     let files = vec![
         ("shielded.kicad_sym".to_string(), symbol.to_string()),
         ("one_pad.kicad_mod".to_string(), footprint.to_string()),
         (
             "accepted.zen".to_string(),
-            part("# suppress: symbol.pin.no_pad"),
+            part("# suppress: symbol.pin.hidden_power"),
         ),
         ("plain.zen".to_string(), part("")),
         (
@@ -562,7 +545,7 @@ Plain(name = "J2", P = Net("P2"), SHIELD = Net("S2"))
         .into_iter()
         .filter(|diagnostic| {
             pcb_zen_core::diagnostics::diagnostic_kind(diagnostic).as_deref()
-                == Some("symbol.pin.no_pad")
+                == Some("symbol.pin.hidden_power")
         })
         .map(|diagnostic| {
             let component = diagnostic.related[0]
@@ -576,6 +559,151 @@ Plain(name = "J2", P = Net("P2"), SHIELD = Net("S2"))
         .collect();
     // One finding, active, pointing at the component that does not accept it.
     assert_eq!(found, [("plain.zen".to_string(), false)]);
+}
+
+#[test]
+fn pin_numbers_are_compared_with_pads_wherever_they_are_written() {
+    let pin = |name: &str, number: &str, y: f64| {
+        format!(
+            r#"(pin passive line (at 0 {y} 0) (length 2.54) (name "{name}") (number "{number}"))"#
+        )
+    };
+    let library = format!(
+        r#"(kicad_symbol_lib (version 20251024)
+  (symbol "Good" (symbol "Good_1_1" {a} {b}))
+  (symbol "Wrong" (symbol "Wrong_1_1" {wrong} {b}))
+  (symbol "Stack" (symbol "Stack_1_1" {a} {stack}))
+  (symbol "Alternate" (symbol "Alternate_1_1" {a} {b}) (symbol "Alternate_1_2" {other})))"#,
+        a = pin("A", "1", 0.0),
+        b = pin("B", "2", 2.54),
+        wrong = pin("A", "A", 0.0),
+        stack = pin("B", "[2,3]", 2.54),
+        other = pin("C", "3", 5.08),
+    );
+    let footprint = |pads: &[&str]| {
+        let pads: String = pads
+            .iter()
+            .map(|pad| format!(r#"(pad "{pad}" smd rect (at 0 0) (size 1 1) (layers "F.Cu"))"#))
+            .collect();
+        format!(r#"(footprint "f" (layer "F.Cu") {pads})"#)
+    };
+    let extra = ["1", "2", "a", "b", "c", "d", "e", "f", "g", "h", "i"];
+    let files: Vec<(String, String)> = [
+        ("lib.kicad_sym", library),
+        ("two.kicad_mod", footprint(&["", "1", "2"])),
+        ("three.kicad_mod", footprint(&["1", "2", "3"])),
+        ("many.kicad_mod", footprint(&extra)),
+        ("outline.kicad_mod", footprint(&[])),
+        (
+            "helper.zen",
+            r#"
+def helper(name, pins):
+    Component(
+        name = name,
+        footprint = File("three.kicad_mod"),
+        pin_defs = {"A": "1", "B": "2"},
+        pins = pins,
+    )
+"#
+            .to_string(),
+        ),
+        (
+            "part.zen",
+            r#"
+Component(
+    name = "REPEATED",
+    footprint = File("three.kicad_mod"),
+    pin_defs = {"A": "1", "B": "2"},
+    pins = {"A": Net("RA"), "B": Net("RB")},
+)
+"#
+            .to_string(),
+        ),
+        (
+            "/test.zen",
+            r#"
+A = Net("A")
+B = Net("B")
+
+def part(name, footprint = "two", pins = {"A": A, "B": B}, **kwargs):
+    Component(name = name, footprint = File(footprint + ".kicad_mod"), pins = pins, **kwargs)
+
+def lib(name):
+    return Symbol(library = "lib.kicad_sym", name = name)
+
+load("helper.zen", "helper")
+
+part("OK_LIBRARY", symbol = lib("Good"))
+part("OK_STACK", symbol = lib("Stack"), footprint = "three")
+part("OK_ALTERNATE", symbol = lib("Alternate"))
+part("OK_OUTLINE", symbol = lib("Wrong"), footprint = "outline")
+part("OK_PINLESS", symbol = Symbol(definition = []), pins = {})
+part("OK_CORRECTED", symbol = lib("Wrong"), pin_defs = {"A": "1", "B": "2"})
+
+part("LIBRARY", symbol = lib("Wrong"))
+part("STACK", symbol = lib("Stack"))
+part("INLINE", symbol = Symbol(name = "X", definition = [("A", ["A"]), ("B", ["2"])]))
+part("PIN_DEFS", pin_defs = {"A": "1", "B": "B"})
+part("OVERRIDDEN", symbol = lib("Good"), pin_defs = {"B": "B", "A": "A"})
+part("EMPTY", pin_defs = {"A": "1", "B": ""})
+part("MANY", symbol = lib("Good"), footprint = "many")
+
+helper("HELPER", {"A": A, "B": B})
+
+Part = Module("part.zen")
+Part(name = "M1")
+Part(name = "M2")
+"#
+            .to_string(),
+        ),
+    ]
+    .map(|(path, content)| (path.to_string(), content))
+    .into();
+    let result = common::eval_zen(files.clone());
+    // Commands that only evaluate, such as `pcb bom`, do not apply `# suppress:`.
+    assert!(result.is_success(), "eval failed: {:?}", result.diagnostics);
+
+    let provider = common::InMemoryFileProvider::new(files.into_iter().collect());
+    let mut found: Vec<_> = result
+        .output
+        .expect("expected eval output")
+        .check_pinouts(&provider, &Default::default())
+        .into_iter()
+        .map(|diagnostic| {
+            let in_helper = diagnostic.body.contains("HELPER");
+            assert_eq!(diagnostic.path.ends_with("helper.zen"), in_helper);
+            assert!(diagnostic.span.is_some(), "{diagnostic:?}");
+            let message = diagnostic.body.lines().next().unwrap().to_string();
+            (diagnostic.severity, message)
+        })
+        .collect();
+    found.sort_by(|a, b| a.1.cmp(&b.1));
+
+    let no_pin = |text: &str| (EvalSeverity::Warning, format!("[symbol.pad.no_pin] {text}"));
+    let no_pad = |text: &str| (EvalSeverity::Error, format!("[symbol.pin.no_pad] {text}"));
+    assert_eq!(
+        found,
+        [
+            no_pin(r#"EMPTY: pad "2" of two.kicad_mod has no symbol pin"#),
+            no_pin(r#"HELPER: pad "3" of three.kicad_mod has no symbol pin"#),
+            no_pin(r#"INLINE: pad "1" of two.kicad_mod has no symbol pin"#),
+            no_pin(r#"LIBRARY: pad "1" of two.kicad_mod has no symbol pin"#),
+            no_pin(
+                r#"MANY: pads "a", "b", "c", "d", "e", "f", "g", "h" and 1 more of many.kicad_mod have no symbol pin"#
+            ),
+            no_pin(r#"OVERRIDDEN: pads "1", "2" of two.kicad_mod have no symbol pin"#),
+            no_pin(r#"PIN_DEFS: pad "2" of two.kicad_mod has no symbol pin"#),
+            // Both instances of the module are one `Component()` call.
+            no_pin(r#"REPEATED: pad "3" of three.kicad_mod has no symbol pin"#),
+            // `two.kicad_mod` has a pad without a number, which never gets a net.
+            no_pad(r#"EMPTY: pin "" has no pad in two.kicad_mod"#),
+            no_pad(r#"INLINE: pin "A" has no pad in two.kicad_mod"#),
+            no_pad(r#"LIBRARY: pin "A" has no pad in two.kicad_mod"#),
+            no_pad(r#"OVERRIDDEN: pins "A", "B" have no pad in two.kicad_mod"#),
+            no_pad(r#"PIN_DEFS: pin "B" has no pad in two.kicad_mod"#),
+            no_pad(r#"STACK: pin "3" has no pad in two.kicad_mod"#),
+        ]
+    );
 }
 
 #[test]

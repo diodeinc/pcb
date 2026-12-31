@@ -73,6 +73,9 @@ pub struct ComponentGen<'v, T> {
     connections: SmallMap<String, Value<'v>>,
     data: T,
     source_path: String,
+    /// File of the `Component()` call, which `declaration_span` points into. It
+    /// is not `source_path` when a loaded function makes the call.
+    declaration_path: String,
     #[allocative(skip)]
     declaration_span: Option<ResolvedSpan>,
     symbol: Value<'v>,
@@ -97,6 +100,7 @@ impl<'v> Freeze<'v> for ComponentValue<'v> {
             connections: self.connections.freeze(freezer)?,
             data: self.data.into_inner().freeze(freezer)?,
             source_path: self.source_path,
+            declaration_path: self.declaration_path,
             declaration_span: self.declaration_span,
             symbol: self.symbol.freeze(freezer)?,
             description: self.description,
@@ -125,6 +129,9 @@ impl<'v, T> ComponentGen<'v, T> {
     }
     pub fn source_path(&self) -> &str {
         &self.source_path
+    }
+    pub fn declaration_path(&self) -> &str {
+        &self.declaration_path
     }
     pub fn declaration_span(&self) -> Option<ResolvedSpan> {
         self.declaration_span
@@ -1198,6 +1205,7 @@ impl<'v> StarlarkType<'v> for ComponentView<'v> {
             None => resolve_symbol_spice_model(&final_symbol, &connections, ctx, eval.heap())?,
         };
 
+        let (declaration_path, declaration_span) = diagnostic_location(eval);
         let component_val = eval
             .heap()
             .alloc(ComponentValue {
@@ -1219,7 +1227,8 @@ impl<'v> StarlarkType<'v> for ComponentView<'v> {
                     properties: properties_map,
                 }),
                 source_path: eval.source_path().unwrap_or_default(),
-                declaration_span: eval.call_stack_top_location().map(|l| l.resolve_span()),
+                declaration_path,
+                declaration_span,
                 symbol: eval.heap().alloc(final_symbol).to_value(),
                 description: final_description,
             })

@@ -4,8 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use pcb_eda::kicad::symbol_check::{
-    FootprintPads, Severity, SymbolIssue, check_library, check_symbol, check_symbol_blocking, fix,
-    unloadable_with,
+    Severity, SymbolIssue, check_library, check_symbol, check_symbol_blocking, fix, unloadable_with,
 };
 use pcb_eda::kicad::symbol_library::KicadSymbolLibrary;
 use starlark::{codemap::CodeMap, errors::EvalSeverity};
@@ -17,7 +16,7 @@ use crate::{
 };
 
 use super::component::FrozenComponentValue;
-use super::footprint::{footprint_summary, resolve_file_backed_footprint, resolved_span};
+use super::footprint::resolved_span;
 use super::module::{ModulePath, ModuleValue};
 use super::symbol::{SymbolValue, loaded_symbol_library};
 
@@ -79,13 +78,7 @@ fn symbols<'a, 'v: 'a>(
             let call = component
                 .declaration_span()
                 .map(|s| (s.begin.line, s.begin.column));
-            let fresh = seen.insert((
-                uri,
-                name,
-                component.footprint(),
-                component.source_path(),
-                call,
-            ));
+            let fresh = seen.insert((uri, name, component.source_path(), call));
             let path = fresh.then(|| resolution.resolve_package_uri(uri).ok())??;
             Some((component, path, name, resolution.is_workspace_uri(uri)))
         })
@@ -128,28 +121,10 @@ pub(crate) fn check_symbols<'v>(
 
     let mut unique_libs = Vec::new();
     let mut seen_libs = HashSet::new();
-    let mut footprints = Vec::with_capacity(entries.len());
-    let mut unique_footprints = Vec::new();
-    let mut seen_footprints = HashSet::new();
-    for (component, path, name, workspace) in &entries {
+    for (_, path, name, workspace) in &entries {
         if seen_libs.insert(path.as_path()) {
             unique_libs.push((path.clone(), *name, *workspace));
         }
-        let fp = workspace
-            .then(|| {
-                resolve_file_backed_footprint(
-                    component.footprint(),
-                    Path::new(component.source_path()),
-                    resolution,
-                )
-            })
-            .flatten();
-        if let Some(ref fp_path) = fp
-            && seen_footprints.insert(fp_path.clone())
-        {
-            unique_footprints.push(fp_path.clone());
-        }
-        footprints.push(fp);
     }
 
     let check_lib = |(path, name, workspace): (PathBuf, &str, bool)| {
@@ -181,32 +156,20 @@ pub(crate) fn check_symbols<'v>(
             .collect();
         (path, diags, faults.is_empty().then_some(library))
     };
-    let read_fp = |fp_path: PathBuf| {
-        let summary = footprint_summary(&fp_path, file_provider, caches);
-        (fp_path, summary)
-    };
-
-    let (lib_results, fp_results) = rayon::join(
-        || par_into_map(unique_libs, check_lib),
-        || par_into_map(unique_footprints, read_fp),
-    );
-
     let mut diagnostics = Vec::new();
-    let mut libraries = HashMap::with_capacity(lib_results.len());
-    for (path, diags, usable) in lib_results {
+    let mut libraries = HashMap::with_capacity(seen_libs.len());
+    for (path, diags, usable) in par_into_map(unique_libs, check_lib) {
         diagnostics.extend(diags);
         libraries.insert(path, usable);
     }
-    let summaries: HashMap<PathBuf, _> = fp_results.into_iter().collect();
 
     let mut unique_sym_checks = Vec::new();
     let mut sym_check_idx = HashMap::new();
     let entry_check_idx: Vec<_> = entries
         .iter()
-        .zip(&footprints)
-        .map(|((_, path, name, workspace), fp)| {
+        .map(|(_, path, name, workspace)| {
             (*workspace && libraries.get(path).and_then(Option::as_ref).is_some()).then(|| {
-                let key = (path.as_path(), *name, fp.as_deref());
+                let key = (path.as_path(), *name);
                 *sym_check_idx.entry(key).or_insert_with(|| {
                     unique_sym_checks.push(key);
                     unique_sym_checks.len() - 1
@@ -215,23 +178,13 @@ pub(crate) fn check_symbols<'v>(
         })
         .collect();
 
-    let sym_issues = par_into_map(unique_sym_checks, |(path, name, fp)| {
-        let cache_key = (
-            path.to_path_buf(),
-            name.to_owned(),
-            fp.map(Path::to_path_buf),
-        );
+    let sym_issues = par_into_map(unique_sym_checks, |(path, name)| {
+        let cache_key = (path.to_path_buf(), name.to_owned());
         if let Some(hit) = caches.and_then(|c| c.symbol_check_cache.get(&cache_key)) {
             return hit;
         }
         let library = libraries[path].as_ref().unwrap();
-        let footprint_pads = fp.and_then(|footprint| {
-            Some(FootprintPads {
-                name: footprint.file_name()?.to_str()?,
-                numbers: &summaries.get(footprint)?.as_ref()?.pad_numbers,
-            })
-        });
-        let issues = check_symbol(&library.library, name, footprint_pads);
+        let issues = check_symbol(&library.library, name);
         if let Some(c) = caches {
             c.symbol_check_cache.insert(cache_key, issues.clone());
         }

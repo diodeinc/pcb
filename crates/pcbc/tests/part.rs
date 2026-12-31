@@ -206,7 +206,7 @@ BIDIR = io(Net)
 
 Component(
     name = "U",
-    footprint = File("@kicad-footprints/Resistor_SMD.pretty/R_0402_1005Metric.kicad_mod"),
+    footprint = File("@kicad-footprints/Connector_PinHeader_2.54mm.pretty/PinHeader_1x03_P2.54mm_Vertical.kicad_mod"),
     pin_defs = {"IN": "1", "OUT": "2", "IO": "3"},
     pins = {"IN": VIN, "OUT": VOUT, "IO": BIDIR},
     skip_bom = True,
