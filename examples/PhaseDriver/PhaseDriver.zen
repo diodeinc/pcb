@@ -101,7 +101,7 @@ HighSideCurrentSense(
 Component(
     name="STL100N8F7-high",
     symbol=Symbol(library="./STL100N8F7.kicad_sym"),
-    footprint="Package_TO_SOT_SMD:TO-252-2",
+    footprint=File("./PowerFLAT_5x6.kicad_mod"),
     part=Part(
         mpn="STL100N8F7",
         manufacturer="STMicroelectronics",
@@ -128,7 +128,7 @@ Component(
 Component(
     name="STL100N8F7-low",
     symbol=Symbol(library="./STL100N8F7.kicad_sym"),
-    footprint="Package_TO_SOT_SMD:TO-252-2",
+    footprint=File("./PowerFLAT_5x6.kicad_mod"),
     part=Part(
         mpn="STL100N8F7",
         manufacturer="STMicroelectronics",

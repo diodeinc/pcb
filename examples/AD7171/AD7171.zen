@@ -73,7 +73,7 @@ Component(
         "DOUT/~{RDY}": SPI.MISO,
         "GND": GND,
         "REFIN+": _VREF,
-        "REFIN-": GND if not use_external_ref else _VREF,  # For single-ended reference
+        "REFIN-": GND,  # Single-ended reference
         "SCK": SPI.CLK,
         "VDD": VDD,
         "~{PDRST}": _PDRST,
