@@ -23,9 +23,7 @@ and `lib/std/kicad-footprints/LICENSE.md`.
 
 | Local path | Changes |
 | --- | --- |
-| `examples/AD7171/*.kicad_mod` | Selected files only; unmodified |
-| `examples/INA240A/*.kicad_mod` | Selected files only; unmodified |
-| `examples/L6387E/*.kicad_mod` | Selected files only; unmodified |
+| `examples/{AD7171,INA240A,L6387E}/*.kicad_mod` | Selected files only; unmodified |
 | `lib/std/kicad-footprints/Button_Switch_SMD.pretty/` | Selected files only; embedded referenced STEP models |
 | `lib/std/kicad-footprints/Capacitor_SMD.pretty/` | Selected files only; embedded referenced STEP models |
 | `lib/std/kicad-footprints/Connector.pretty/` | Selected files only; unmodified |

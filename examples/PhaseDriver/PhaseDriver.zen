@@ -45,11 +45,11 @@ Component(
     name="D_BOOTSTRAP",
     symbol=Symbol(library="./B05100W-TP.kicad_sym"),
     footprint=File("@stdlib/kicad-footprints/Diode_SMD.pretty/D_SOD-123.kicad_mod"),
-    part=Part(mpn="B05100W", manufacturer="Diodes Incorporated"),
+    part=Part(mpn="B05100W", manufacturer="MCC"),
     description="Schottky Diode",
     properties={
         "voltage": "100V",
-        "current": "1A",
+        "current": "0.5A",
     },
     pins={
         "A": POWER_GATE_DRIVE,

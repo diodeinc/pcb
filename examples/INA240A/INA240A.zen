@@ -67,27 +67,27 @@ component_config = {
         Package("TSSOP"): File("./TSSOP-8_4.4x3mm_P0.65mm.kicad_mod"),
     },
     # The two packages have different pinouts: datasheet SBOS808E, table 6-1.
-    "pads": {
-        Package("SOIC"): {
-            "+": "8",
-            "-": "1",
-            "GND": "2",
-            "V+": "6",
-            "REF2": "3",
-            "REF1": "7",
-            "OUT": "5",
-            "NC": "4",
-        },
-        Package("TSSOP"): {
-            "+": "2",
-            "-": "3",
-            "GND": "4",
-            "V+": "5",
-            "REF2": "6",
-            "REF1": "7",
-            "OUT": "8",
-            "NC": "1",
-        },
+    "pins": {
+        Package("SOIC"): [
+            ("+", ["8"]),
+            ("-", ["1"]),
+            ("GND", ["2"]),
+            ("V+", ["6"]),
+            ("REF2", ["3"]),
+            ("REF1", ["7"]),
+            ("OUT", ["5"]),
+            ("NC", ["4"]),
+        ],
+        Package("TSSOP"): [
+            ("+", ["2"]),
+            ("-", ["3"]),
+            ("GND", ["4"]),
+            ("V+", ["5"]),
+            ("REF2", ["6"]),
+            ("REF1", ["7"]),
+            ("OUT", ["8"]),
+            ("NC", ["1"]),
+        ],
     },
 }
 
@@ -138,7 +138,7 @@ elif ref_config == RefConfig("CUSTOM"):
 
 symbol = Symbol(
     name=component_config["symbols"][package][gain],
-    definition=[(signal, [pad]) for signal, pad in component_config["pads"][package].items()],
+    definition=component_config["pins"][package],
 )
 part = Part(
     mpn=component_config["mpns"][package][gain],
