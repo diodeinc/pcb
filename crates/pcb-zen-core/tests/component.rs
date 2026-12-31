@@ -645,6 +645,7 @@ part("STACK", symbol = lib("Stack"))
 part("INLINE", symbol = Symbol(name = "X", definition = [("A", ["A"]), ("B", ["2"])]))
 part("PIN_DEFS", pin_defs = {"A": "1", "B": "B"})
 part("OVERRIDDEN", symbol = lib("Good"), pin_defs = {"B": "B", "A": "A"})
+part("EMPTY", pin_defs = {"A": "1", "B": ""})
 part("MANY", symbol = lib("Good"), footprint = "many")
 
 helper("HELPER", {"A": A, "B": B})
@@ -683,6 +684,7 @@ Part(name = "M2")
     assert_eq!(
         found,
         [
+            no_pin(r#"EMPTY: pad "2" of two.kicad_mod has no symbol pin"#),
             no_pin(r#"HELPER: pad "3" of three.kicad_mod has no symbol pin"#),
             no_pin(r#"INLINE: pad "1" of two.kicad_mod has no symbol pin"#),
             no_pin(r#"LIBRARY: pad "1" of two.kicad_mod has no symbol pin"#),
@@ -693,6 +695,8 @@ Part(name = "M2")
             no_pin(r#"PIN_DEFS: pad "2" of two.kicad_mod has no symbol pin"#),
             // Both instances of the module are one `Component()` call.
             no_pin(r#"REPEATED: pad "3" of three.kicad_mod has no symbol pin"#),
+            // `two.kicad_mod` has a pad without a number, which never gets a net.
+            no_pad(r#"EMPTY: pin "" has no pad in two.kicad_mod"#),
             no_pad(r#"INLINE: pin "A" has no pad in two.kicad_mod"#),
             no_pad(r#"LIBRARY: pin "A" has no pad in two.kicad_mod"#),
             no_pad(r#"OVERRIDDEN: pins "A", "B" have no pad in two.kicad_mod"#),

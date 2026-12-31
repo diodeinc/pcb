@@ -113,7 +113,11 @@ pub(crate) fn check_pinouts<'v>(
             );
         };
 
-        let mut padless: Vec<_> = pins.keys().filter(|pin| !pads.contains(*pin)).collect();
+        // A pad without a number never gets a net, so it matches no pin.
+        let mut padless: Vec<_> = pins
+            .keys()
+            .filter(|pin| pin.is_empty() || !pads.contains(*pin))
+            .collect();
         padless.sort();
         if !padless.is_empty() {
             let pins = list("pin", quoted(&padless).into_iter());
