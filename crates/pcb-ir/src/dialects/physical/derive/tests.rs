@@ -132,16 +132,19 @@ fn domain_queries_do_not_materialize_unrelated_layers() {
 #[test]
 fn a_sided_hole_fill_closes_only_its_own_surface() {
     // A through hole on an unsided drill layer under fill declared on
-    // the top side alone.
+    // the top side alone. The same fill covers a hole from the top whose
+    // depth the source leaves out, which no fill is known to close.
     let xml = physical_fixture()
             .replace(
                 "<Layer name=\"DRILL\"",
                 r#"<Layer name="FILL" layerFunction="HOLEFILL" side="TOP" polarity="POSITIVE"><Span fromLayer="TOP" toLayer="BOTTOM"/></Layer>
+      <Layer name="OPEN_DRILL" layerFunction="DRILL" side="ALL" polarity="POSITIVE"><Span fromLayer="TOP"/></Layer>
       <Layer name="DRILL""#,
             )
             .replace(
                 "      </Step>",
-                r#"        <LayerFeature layerRef="FILL"><Set><Features><Location x="5" y="5"/><StandardPrimitiveRef id="paste"/></Features></Set></LayerFeature>
+                r#"        <LayerFeature layerRef="FILL"><Set><Features><Location x="5" y="5"/><Location x="8" y="5"/><StandardPrimitiveRef id="paste"/></Features></Set></LayerFeature>
+        <LayerFeature layerRef="OPEN_DRILL"><Set><Hole name="H2" diameter="0.3" platingStatus="PLATED" plusTol="0" minusTol="0" x="8" y="5"/></Set></LayerFeature>
       </Step>"#,
             );
     Ipc2581::validate(&xml).unwrap();
@@ -156,6 +159,7 @@ fn a_sided_hole_fill_closes_only_its_own_surface() {
     let hole = Point::new(5.0, 5.0);
     assert!(!top.contains_point(hole));
     assert!(bottom.contains_point(hole));
+    assert!(top.contains_point(Point::new(8.0, 5.0)));
 }
 
 #[test]
