@@ -2464,9 +2464,8 @@ fn driver_targets(
         .iter()
         .find_map(|id| document.pages.iter().position(|page| &page.id == id))
         .context("KiCad schematic project has no loaded root page")?;
-    let expected_slots = component_slots::component_symbols(netlist)?
+    let expected_slots = component_slots::component_slot_keys(netlist)?
         .into_iter()
-        .map(|(slot, _)| slot)
         .collect::<BTreeSet<_>>();
     let placed = placed_symbols_from_document(document, &expected_slots)?;
     let targets = connectivity_targets(netlist, &placed, nets)?;

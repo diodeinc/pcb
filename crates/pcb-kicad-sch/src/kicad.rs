@@ -49,7 +49,7 @@ impl SymbolDefinition {
     /// S-expression or a wrapper containing one.
     pub fn from_kicad_symbol_sexpr(content: &str) -> Result<Self> {
         let root = parse(content).map_err(|err| anyhow!("failed to parse KiCad symbol: {err}"))?;
-        Self::from_sexpr(&root)
+        Self::from_sexpr(root)
     }
 
     /// Read a raw `(symbol ...)` from a symbol library of format `version`, with
@@ -64,10 +64,10 @@ impl SymbolDefinition {
         if version < LITERAL_TILDE_VERSION {
             normalize_library_text(&mut root, i64::from(version) < OVERBAR_VERSION);
         }
-        Self::from_sexpr(&root)
+        Self::from_sexpr(root)
     }
 
-    fn from_sexpr(root: &Sexpr) -> Result<Self> {
+    fn from_sexpr(root: Sexpr) -> Result<Self> {
         symbol_definition_from_sexpr(root)
             .ok_or_else(|| anyhow!("expected KiCad symbol definition"))
     }
@@ -315,10 +315,20 @@ fn parse_kicad_sch_root(file_name: Option<&str>, root: Sexpr) -> Result<SchPage>
                 items.push(SchItem::Wire(parse_wire(list)?));
             }
             Some("junction") => {
-                items.push(SchItem::Junction(parse_junction(list)?));
+                let (id, at, unsupported) = parse_point_item(list, "junction")?;
+                items.push(SchItem::Junction(Junction {
+                    id,
+                    at,
+                    unsupported,
+                }));
             }
             Some("no_connect") => {
-                items.push(SchItem::NoConnect(parse_no_connect(list)?));
+                let (id, at, unsupported) = parse_point_item(list, "no_connect")?;
+                items.push(SchItem::NoConnect(NoConnect {
+                    id,
+                    at,
+                    unsupported,
+                }));
             }
             Some("label")
             | Some("global_label")
@@ -477,32 +487,26 @@ fn parse_lib_symbols_owned(node: Sexpr) -> Result<SymbolLibrary> {
     })
 }
 
-fn symbol_definition_from_sexpr(root: &Sexpr) -> Option<SymbolDefinition> {
-    let items = SexprList::from_sexpr(root)?;
-    match items.tag() {
-        Some("symbol") => symbol_definition_from_symbol_items(root, items),
-        Some("lib_symbols") | Some("kicad_symbol_lib") => {
-            items.children_from(1).find_map(|child| {
-                let child_items = SexprList::from_sexpr(child)?;
-                if child_items.tag() == Some("symbol") {
-                    symbol_definition_from_symbol_items(child, child_items)
-                } else {
-                    None
-                }
-            })
+fn symbol_definition_from_sexpr(root: Sexpr) -> Option<SymbolDefinition> {
+    match root.as_list().and_then(list_tag) {
+        Some("symbol") => symbol_definition_from_symbol(root),
+        Some("lib_symbols" | "kicad_symbol_lib") => {
+            let SexprKind::List(children) = root.kind else {
+                return None;
+            };
+            children
+                .into_iter()
+                .skip(1)
+                .filter(|child| child.as_list().and_then(list_tag) == Some("symbol"))
+                .find_map(symbol_definition_from_symbol)
         }
         _ => None,
     }
 }
 
-fn symbol_definition_from_symbol_items(
-    root: &Sexpr,
-    items: SexprList<'_>,
-) -> Option<SymbolDefinition> {
-    let lib_id = items.string(1)?;
-    let mut sexpr = root.clone();
+fn symbol_definition_from_symbol(mut sexpr: Sexpr) -> Option<SymbolDefinition> {
+    let lib_id = SexprList::from_sexpr(&sexpr)?.string(1)?;
     normalize_symbol_definition(&mut sexpr);
-
     Some(SymbolDefinition {
         lib_id,
         sexpr: Arc::new(sexpr),
@@ -709,36 +713,7 @@ fn parse_wire(items: SexprList<'_>) -> Result<Wire> {
     })
 }
 
-fn parse_junction(items: SexprList<'_>) -> Result<Junction> {
-    let mut id = None;
-    let mut at = None;
-    let mut unsupported = Vec::new();
-
-    for child in items.children_from(1) {
-        let Some(list) = SexprList::from_sexpr(child) else {
-            unsupported.push(child.clone());
-            continue;
-        };
-
-        match list.tag() {
-            Some("at") => {
-                at = Some(parse_at(list)?.0);
-            }
-            Some("uuid") => {
-                id = list.string(1);
-            }
-            _ => unsupported.push(child.clone()),
-        }
-    }
-
-    Ok(Junction {
-        id: id.ok_or_else(|| anyhow!("junction missing uuid"))?,
-        at: at.context("junction missing at")?,
-        unsupported,
-    })
-}
-
-fn parse_no_connect(items: SexprList<'_>) -> Result<NoConnect> {
+fn parse_point_item(items: SexprList<'_>, kind: &str) -> Result<(String, Point, Vec<Sexpr>)> {
     let mut id = None;
     let mut at = None;
     let mut unsupported = Vec::new();
@@ -755,11 +730,9 @@ fn parse_no_connect(items: SexprList<'_>) -> Result<NoConnect> {
         }
     }
 
-    Ok(NoConnect {
-        id: id.ok_or_else(|| anyhow!("no_connect missing uuid"))?,
-        at: at.context("no_connect missing at")?,
-        unsupported,
-    })
+    let id = id.ok_or_else(|| anyhow!("{kind} missing uuid"))?;
+    let at = at.ok_or_else(|| anyhow!("{kind} missing at"))?;
+    Ok((id, at, unsupported))
 }
 
 pub(crate) fn parse_sheet_source(source: &str) -> Result<Sheet> {
@@ -790,10 +763,10 @@ fn parse_sheet(items: SexprList<'_>) -> Result<Sheet> {
             Some("at") => at = Some(parse_xy(list)?),
             Some("size") => size = Some(parse_xy(list)?),
             Some("uuid") => id = list.string(1),
-            Some("property") if list.string(1).as_deref() == Some("Sheetname") => {
+            Some("property") if list.atom(1) == Some("Sheetname") => {
                 name = Some(parse_property(list)?);
             }
-            Some("property") if list.string(1).as_deref() == Some("Sheetfile") => {
+            Some("property") if list.atom(1) == Some("Sheetfile") => {
                 file = Some(parse_property(list)?);
             }
             Some("pin") => {
@@ -1404,8 +1377,8 @@ fn item_to_sexpr(item: &SchItem) -> Sexpr {
     match item {
         SchItem::Symbol(symbol) => symbol_to_sexpr(symbol),
         SchItem::Wire(wire) => wire_to_sexpr(wire),
-        SchItem::Junction(junction) => junction_to_sexpr(junction),
-        SchItem::NoConnect(no_connect) => no_connect_to_sexpr(no_connect),
+        SchItem::Junction(j) => point_item_to_sexpr("junction", j.at, &j.id, &j.unsupported),
+        SchItem::NoConnect(nc) => point_item_to_sexpr("no_connect", nc.at, &nc.id, &nc.unsupported),
         SchItem::Label(label) => label_to_sexpr(label),
         SchItem::Sheet(sheet) => sheet_to_sexpr(sheet),
         SchItem::Graphic(graphic) => graphic_to_sexpr(graphic),
@@ -1413,20 +1386,22 @@ fn item_to_sexpr(item: &SchItem) -> Sexpr {
     }
 }
 
-fn no_connect_to_sexpr(no_connect: &NoConnect) -> Sexpr {
-    let mut items = vec![
-        Sexpr::symbol("no_connect"),
-        Sexpr::list(vec![
-            Sexpr::symbol("at"),
-            Sexpr::float(no_connect.at.x),
-            Sexpr::float(no_connect.at.y),
-        ]),
-    ];
-    items.extend(no_connect.unsupported.iter().cloned());
-    items.push(Sexpr::list(vec![
-        Sexpr::symbol("uuid"),
-        Sexpr::string(&no_connect.id),
-    ]));
+fn tagged_str(tag: &str, value: &str) -> Sexpr {
+    Sexpr::list(vec![Sexpr::symbol(tag), Sexpr::string(value)])
+}
+
+fn tagged_sym(tag: &str, value: &str) -> Sexpr {
+    Sexpr::list(vec![Sexpr::symbol(tag), Sexpr::symbol(value)])
+}
+
+fn tagged_xy(tag: &str, x: f64, y: f64) -> Sexpr {
+    Sexpr::list(vec![Sexpr::symbol(tag), Sexpr::float(x), Sexpr::float(y)])
+}
+
+fn point_item_to_sexpr(tag: &str, at: Point, id: &str, unsupported: &[Sexpr]) -> Sexpr {
+    let mut items = vec![Sexpr::symbol(tag), tagged_xy("at", at.x, at.y)];
+    items.extend(unsupported.iter().cloned());
+    items.push(tagged_str("uuid", id));
     Sexpr::list(items)
 }
 
@@ -1434,39 +1409,22 @@ fn no_connect_to_sexpr(no_connect: &NoConnect) -> Sexpr {
 pub fn sheet_to_sexpr(sheet: &Sheet) -> Sexpr {
     let mut items = vec![Sexpr::symbol("sheet")];
     if let Some(at) = sheet.at {
-        items.push(Sexpr::list(vec![
-            Sexpr::symbol("at"),
-            Sexpr::float(at.x),
-            Sexpr::float(at.y),
-        ]));
+        items.push(tagged_xy("at", at.x, at.y));
     }
     if let Some(size) = sheet.size {
-        items.push(Sexpr::list(vec![
-            Sexpr::symbol("size"),
-            Sexpr::float(size.x),
-            Sexpr::float(size.y),
-        ]));
+        items.push(tagged_xy("size", size.x, size.y));
     }
     items.extend(sheet.unsupported.iter().cloned());
-    items.push(Sexpr::list(vec![
-        Sexpr::symbol("uuid"),
-        Sexpr::string(&sheet.id),
-    ]));
+    items.push(tagged_str("uuid", &sheet.id));
     items.extend(sheet.name.iter().map(field_to_sexpr));
     items.push(field_to_sexpr(&sheet.file));
     items.extend(sheet.pins.iter().map(sheet_pin_to_sexpr));
     if !sheet.instances.is_empty() {
         items.push(instances_to_sexpr(sheet.instances.iter().map(|instance| {
-            (
-                instance.project.as_str(),
-                instance.path.as_str(),
-                std::iter::once(Sexpr::list(vec![
-                    Sexpr::symbol("page"),
-                    Sexpr::string(&instance.page),
-                ]))
-                .chain(instance.unsupported.iter().cloned())
-                .collect(),
-            )
+            let mut path = Vec::with_capacity(1 + instance.unsupported.len());
+            path.push(tagged_str("page", &instance.page));
+            path.extend(instance.unsupported.iter().cloned());
+            (instance.project.as_str(), instance.path.as_str(), path)
         })));
     }
     Sexpr::list(items)
@@ -1504,28 +1462,23 @@ fn sheet_pin_to_sexpr(pin: &SheetPin) -> Sexpr {
 fn symbol_to_sexpr(symbol: &Symbol) -> Sexpr {
     let mut items = vec![Sexpr::symbol("symbol")];
     if let Some(lib_name) = &symbol.lib_name {
-        items.push(Sexpr::list(vec![
-            Sexpr::symbol("lib_name"),
-            Sexpr::string(lib_name),
-        ]));
+        items.push(tagged_str("lib_name", lib_name));
     }
-    items.extend([
-        Sexpr::list(vec![Sexpr::symbol("lib_id"), Sexpr::string(&symbol.lib_id)]),
-        Sexpr::list(vec![
-            Sexpr::symbol("at"),
-            Sexpr::float(symbol.at.x),
-            Sexpr::float(symbol.at.y),
-            Sexpr::int(symbol.rotation.degrees()),
-        ]),
-    ]);
+    items.push(tagged_str("lib_id", &symbol.lib_id));
+    items.push(Sexpr::list(vec![
+        Sexpr::symbol("at"),
+        Sexpr::float(symbol.at.x),
+        Sexpr::float(symbol.at.y),
+        Sexpr::int(symbol.rotation.degrees()),
+    ]));
     if let Some(axis) = symbol.mirror {
-        items.push(Sexpr::list(vec![
-            Sexpr::symbol("mirror"),
-            Sexpr::symbol(match axis {
+        items.push(tagged_sym(
+            "mirror",
+            match axis {
                 MirrorAxis::X => "x",
                 MirrorAxis::Y => "y",
-            }),
-        ]));
+            },
+        ));
     }
     items.extend([
         Sexpr::list(vec![Sexpr::symbol("unit"), Sexpr::int(symbol.unit as i64)]),
@@ -1541,16 +1494,10 @@ fn symbol_to_sexpr(symbol: &Symbol) -> Sexpr {
     ]);
 
     if symbol.fields_autoplaced {
-        items.push(Sexpr::list(vec![
-            Sexpr::symbol("fields_autoplaced"),
-            Sexpr::symbol("yes"),
-        ]));
+        items.push(bool_property_to_sexpr("fields_autoplaced", true));
     }
 
-    items.push(Sexpr::list(vec![
-        Sexpr::symbol("uuid"),
-        Sexpr::string(&symbol.id),
-    ]));
+    items.push(tagged_str("uuid", &symbol.id));
 
     items.extend(sorted_fields(symbol.fields.values()).map(field_to_sexpr));
     items.extend(symbol.pins.iter().map(pin_to_sexpr));
@@ -1559,9 +1506,12 @@ fn symbol_to_sexpr(symbol: &Symbol) -> Sexpr {
         items.push(instances_to_sexpr(symbol.instances.iter().map(
             |instance| {
                 let mut path = Vec::new();
-                path.extend(instance.reference.iter().map(|reference| {
-                    Sexpr::list(vec![Sexpr::symbol("reference"), Sexpr::string(reference)])
-                }));
+                path.extend(
+                    instance
+                        .reference
+                        .iter()
+                        .map(|reference| tagged_str("reference", reference)),
+                );
                 path.extend(
                     instance.unit.map(|unit| {
                         Sexpr::list(vec![Sexpr::symbol("unit"), Sexpr::int(unit as i64)])
@@ -1579,25 +1529,22 @@ fn symbol_to_sexpr(symbol: &Symbol) -> Sexpr {
 fn instances_to_sexpr<'a>(
     instances: impl Iterator<Item = (&'a str, &'a str, Vec<Sexpr>)>,
 ) -> Sexpr {
-    let mut projects: Vec<Vec<Sexpr>> = Vec::new();
+    let mut out = vec![Sexpr::symbol("instances")];
     let mut previous_project = None;
     for (project, path, children) in instances {
         if previous_project != Some(project) {
-            projects.push(vec![Sexpr::symbol("project"), Sexpr::string(project)]);
+            out.push(tagged_str("project", project));
             previous_project = Some(project);
         }
-        let mut path = vec![Sexpr::symbol("path"), Sexpr::string(path)];
-        path.extend(children);
-        projects
-            .last_mut()
+        let mut path_items = vec![Sexpr::symbol("path"), Sexpr::string(path)];
+        path_items.extend(children);
+        out.last_mut()
             .expect("project started above")
-            .push(Sexpr::list(path));
+            .as_list_mut()
+            .expect("project is list")
+            .push(Sexpr::list(path_items));
     }
-    Sexpr::list(
-        std::iter::once(Sexpr::symbol("instances"))
-            .chain(projects.into_iter().map(Sexpr::list))
-            .collect(),
-    )
+    Sexpr::list(out)
 }
 
 /// Mandatory fields in field-id order, then the rest, then library metadata.
@@ -1623,10 +1570,7 @@ fn sorted_fields<'a>(
 }
 
 fn bool_property_to_sexpr(name: &str, value: bool) -> Sexpr {
-    Sexpr::list(vec![
-        Sexpr::symbol(name),
-        Sexpr::symbol(if value { "yes" } else { "no" }),
-    ])
+    tagged_sym(name, if value { "yes" } else { "no" })
 }
 
 fn wire_to_sexpr(wire: &Wire) -> Sexpr {
@@ -1649,23 +1593,6 @@ fn wire_to_sexpr(wire: &Wire) -> Sexpr {
     items.push(Sexpr::list(vec![
         Sexpr::symbol("uuid"),
         Sexpr::string(&wire.id),
-    ]));
-    Sexpr::list(items)
-}
-
-fn junction_to_sexpr(junction: &Junction) -> Sexpr {
-    let mut items = vec![
-        Sexpr::symbol("junction"),
-        Sexpr::list(vec![
-            Sexpr::symbol("at"),
-            Sexpr::float(junction.at.x),
-            Sexpr::float(junction.at.y),
-        ]),
-    ];
-    items.extend(junction.unsupported.iter().cloned());
-    items.push(Sexpr::list(vec![
-        Sexpr::symbol("uuid"),
-        Sexpr::string(&junction.id),
     ]));
     Sexpr::list(items)
 }
@@ -1730,23 +1657,22 @@ fn field_to_sexpr(field: &SymbolField) -> Sexpr {
     if field.private {
         items.push(Sexpr::symbol("private"));
     }
-    items.extend([
-        Sexpr::string(&field.name),
-        Sexpr::string(&field.value),
-        Sexpr::list(vec![
-            Sexpr::symbol("at"),
-            Sexpr::float(field.at.x),
-            Sexpr::float(field.at.y),
-            angle_to_sexpr(field.rotation_deg.rem_euclid(360.0)),
-        ]),
-    ]);
+    items.push(Sexpr::string(&field.name));
+    items.push(Sexpr::string(&field.value));
+    items.push(Sexpr::list(vec![
+        Sexpr::symbol("at"),
+        Sexpr::float(field.at.x),
+        Sexpr::float(field.at.y),
+        angle_to_sexpr(field.rotation_deg.rem_euclid(360.0)),
+    ]));
     if field.hidden || is_internal_kicad_metadata_property(&field.name) {
         items.push(bool_property_to_sexpr("hide", true));
     }
-    items.extend([
-        bool_property_to_sexpr("show_name", field.show_name),
-        bool_property_to_sexpr("do_not_autoplace", field.do_not_autoplace),
-    ]);
+    items.push(bool_property_to_sexpr("show_name", field.show_name));
+    items.push(bool_property_to_sexpr(
+        "do_not_autoplace",
+        field.do_not_autoplace,
+    ));
     items.push(text_effects_to_sexpr(&field.effects, field.justify));
     items.extend(field.unsupported.iter().cloned());
     Sexpr::list(items)
@@ -2076,10 +2002,7 @@ fn canonicalize_symbol_children(items: &mut Vec<Sexpr>, top_level: bool) {
             // KiCad ignores an empty parent.
             Some("extends") if top_level && child_atom(&child).is_none_or(str::is_empty) => {}
             Some("power") if top_level && child.as_list().is_some_and(|list| list.len() == 1) => {
-                header.push(Sexpr::list(vec![
-                    Sexpr::symbol("power"),
-                    Sexpr::symbol("global"),
-                ]));
+                header.push(tagged_sym("power", "global"));
             }
             Some(tag @ ("pin_numbers" | "pin_names")) if top_level => {
                 header.extend(normalize_pin_visibility_attr(
@@ -2110,10 +2033,7 @@ fn canonicalize_symbol_children(items: &mut Vec<Sexpr>, top_level: bool) {
                 .iter()
                 .any(|u| u.as_list().is_some_and(|l| l.len() > 2) && unit_sort_key(u).1 == Some(2))
         {
-            header.push(Sexpr::list(vec![
-                Sexpr::symbol("body_styles"),
-                Sexpr::symbol("demorgan"),
-            ]));
+            header.push(tagged_sym("body_styles", "demorgan"));
         }
         let legacy_description = properties
             .iter()
@@ -2141,10 +2061,7 @@ fn canonicalize_symbol_children(items: &mut Vec<Sexpr>, top_level: bool) {
                 .iter()
                 .position(|unit| child_atom(unit) == Some(&unit_name))
                 .unwrap_or_else(|| {
-                    units.push(Sexpr::list(vec![
-                        Sexpr::symbol("symbol"),
-                        Sexpr::string(unit_name),
-                    ]));
+                    units.push(tagged_str("symbol", &unit_name));
                     units.len() - 1
                 });
             if let Some(unit) = units[index].as_list_mut() {
@@ -2387,11 +2304,7 @@ fn angle_to_sexpr(degrees: f64) -> Sexpr {
 fn text_effects_to_sexpr(effects: &TextEffects, justify: Option<FieldJustify>) -> Sexpr {
     let mut font_items = vec![
         Sexpr::symbol("font"),
-        Sexpr::list(vec![
-            Sexpr::symbol("size"),
-            Sexpr::float(effects.font_size.x),
-            Sexpr::float(effects.font_size.y),
-        ]),
+        tagged_xy("size", effects.font_size.x, effects.font_size.y),
     ];
 
     if let Some(thickness) = effects.thickness {
@@ -2401,25 +2314,27 @@ fn text_effects_to_sexpr(effects: &TextEffects, justify: Option<FieldJustify>) -
         ]));
     }
     if effects.bold {
-        font_items.push(Sexpr::list(vec![
-            Sexpr::symbol("bold"),
-            Sexpr::symbol("yes"),
-        ]));
+        font_items.push(bool_property_to_sexpr("bold", true));
     }
     if effects.italic {
-        font_items.push(Sexpr::list(vec![
-            Sexpr::symbol("italic"),
-            Sexpr::symbol("yes"),
-        ]));
+        font_items.push(bool_property_to_sexpr("italic", true));
     }
     font_items.extend(effects.font_unsupported.iter().cloned());
 
     let mut items = vec![Sexpr::symbol("effects"), Sexpr::list(font_items)];
     if let Some(justify) = justify {
-        let atoms = field_justify_atoms(justify);
-        if !atoms.is_empty() {
-            let mut justify_items = vec![Sexpr::symbol("justify")];
-            justify_items.extend(atoms.into_iter().map(Sexpr::symbol));
+        let mut justify_items = vec![Sexpr::symbol("justify")];
+        match justify.horizontal {
+            Some(FieldHorizontalJustify::Left) => justify_items.push(Sexpr::symbol("left")),
+            Some(FieldHorizontalJustify::Right) => justify_items.push(Sexpr::symbol("right")),
+            Some(FieldHorizontalJustify::Center) | None => {}
+        }
+        match justify.vertical {
+            Some(FieldVerticalJustify::Top) => justify_items.push(Sexpr::symbol("top")),
+            Some(FieldVerticalJustify::Bottom) => justify_items.push(Sexpr::symbol("bottom")),
+            Some(FieldVerticalJustify::Center) | None => {}
+        }
+        if justify_items.len() > 1 {
             items.push(Sexpr::list(justify_items));
         }
     }
@@ -2527,23 +2442,6 @@ fn label_spin_justify(kind: LabelKind, spin: LabelSpin) -> FieldJustify {
         }
     };
     FieldJustify::new(Some(spin.horizontal_justify()), vertical)
-}
-
-fn field_justify_atoms(justify: FieldJustify) -> Vec<&'static str> {
-    let mut atoms = Vec::new();
-
-    match justify.horizontal {
-        Some(FieldHorizontalJustify::Left) => atoms.push("left"),
-        Some(FieldHorizontalJustify::Right) => atoms.push("right"),
-        Some(FieldHorizontalJustify::Center) | None => {}
-    }
-    match justify.vertical {
-        Some(FieldVerticalJustify::Top) => atoms.push("top"),
-        Some(FieldVerticalJustify::Bottom) => atoms.push("bottom"),
-        Some(FieldVerticalJustify::Center) | None => {}
-    }
-
-    atoms
 }
 
 /// Read-only view over a parsed S-expression list.
