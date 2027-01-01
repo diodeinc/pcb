@@ -1,5 +1,6 @@
 //! Deriving the physical view from an IPC design.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use anyhow::{Context, Result};
@@ -245,17 +246,18 @@ impl Design {
             .context("read the holes that open measurement surfaces")?;
         // Each surface asks below which side's protection reaches it; no
         // termination has given these holes an assembly side to ask by.
-        self.attach_hole_protection(scope, &mut holes, false, resolution)?;
+        self.attach_hole_protection(
+            scope,
+            &mut holes,
+            &[LayerFunction::HoleFill],
+            false,
+            resolution,
+        )?;
         let mut fills = HashMap::new();
         for hole in &holes {
             for evidence in &hole.protection {
-                if evidence.function == LayerFunction::HoleFill
-                    && !fills.contains_key(&evidence.layer)
-                {
-                    fills.insert(
-                        evidence.layer,
-                        self.composed_layer_image(evidence.layer, scope, resolution)?,
-                    );
+                if let Entry::Vacant(fill) = fills.entry(evidence.layer) {
+                    fill.insert(self.composed_layer_image(evidence.layer, scope, resolution)?);
                 }
             }
         }
@@ -276,32 +278,43 @@ impl Design {
             }
             let mask = ContourSet::union_all(resolution, mask)?;
             let known_mask = !mask.is_empty();
-            // Vias open only where the mask does, clipped together: one pass over the mask.
-            let (mut openings, mut vias) = (Vec::new(), Vec::new());
             let reaches = |span, unknown| {
                 self.span_opens_onto(span, surface, copper)
                     .unwrap_or(unknown)
             };
+            // Vias open only where the mask does. Holes under the same mask and fills are
+            // clipped together: one pass over each.
+            let mut groups = BTreeMap::<_, Vec<_>>::new();
             for hole in &holes {
                 if !reaches(hole.span, true) || hole.plating == PlatingKind::ViaCapped {
                     continue;
                 }
-                let mut opening = hole.image.clone();
-                for evidence in &hole.protection {
-                    if (evidence.side == side || evidence.side == Side::None)
-                        && reaches(evidence.span, evidence.side == side)
-                        && let Some(fill) = fills.get(&evidence.layer)
-                    {
-                        opening = opening.difference(fill)?;
-                    }
-                }
-                if known_mask && hole.plating == PlatingKind::Via {
-                    vias.push(opening);
-                } else {
-                    openings.push(opening);
-                }
+                let masked = known_mask && hole.plating == PlatingKind::Via;
+                let filled = hole
+                    .protection
+                    .iter()
+                    .filter(|evidence| {
+                        (evidence.side == side || evidence.side == Side::None)
+                            && reaches(evidence.span, evidence.side == side)
+                    })
+                    .map(|evidence| evidence.layer)
+                    .collect::<BTreeSet<_>>();
+                groups
+                    .entry((masked, filled))
+                    .or_default()
+                    .push(hole.image.clone());
             }
-            openings.push(ContourSet::union_all(resolution, vias)?.intersection(&mask)?);
+            let mut openings = Vec::new();
+            for ((masked, filled), images) in groups {
+                let mut opening = ContourSet::union_all(resolution, images)?;
+                for layer in filled {
+                    opening = opening.difference(&fills[&layer])?;
+                }
+                if masked {
+                    opening = opening.intersection(&mask)?;
+                }
+                openings.push(opening);
+            }
             result[index] = ContourSet::union_all(resolution, openings)?;
         }
         Ok(result)
@@ -326,7 +339,17 @@ impl Design {
         let mask_openings = self.mask_openings(scope, &lands, resolution)?;
         let mut holes = self.derive_physical_holes(scope, &source_lands, &all, resolution)?;
         self.attach_hole_terminations(&source_lands, &terminations, &mut holes)?;
-        self.attach_hole_protection(scope, &mut holes, true, resolution)?;
+        self.attach_hole_protection(
+            scope,
+            &mut holes,
+            &[
+                LayerFunction::HoleFill,
+                LayerFunction::CoatingCond,
+                LayerFunction::CoatingNonCond,
+            ],
+            true,
+            resolution,
+        )?;
         Ok(PhysicalView {
             source_lands,
             lands,
@@ -1054,12 +1077,13 @@ impl Design {
         Ok((association, Some(AssociationBasis::ExactGeometry)))
     }
 
-    /// Give each hole the fill and coating features over it. `on_assembly_side`
+    /// Give each hole the features over it on layers of `functions`. `on_assembly_side`
     /// keeps sided protection only on holes assembled from that side.
     fn attach_hole_protection(
         &self,
         scope: ArtworkScope,
         holes: &mut [PhysicalHole],
+        functions: &[LayerFunction],
         on_assembly_side: bool,
         resolution: Resolution,
     ) -> Result<()> {
@@ -1067,18 +1091,11 @@ impl Design {
         let stackup = stackup.as_deref();
         let hole_bounds = BBoxIndex::new(holes.iter().map(|hole| hole.image.bbox()).collect());
         for (layer_index, layer) in self.layer_definitions.iter().enumerate() {
-            if !matches!(
-                layer.layer_function,
-                LayerFunction::HoleFill
-                    | LayerFunction::CoatingCond
-                    | LayerFunction::CoatingNonCond
-            ) {
+            if !functions.contains(&layer.layer_function) {
                 continue;
             }
             let layer_id = LayerId(layer_index as u32);
-            for (occurrence, image) in
-                self.attributed_feature_images(layer_id, scope, |_| true, resolution)?
-            {
+            let protect = |(occurrence, image): (FeatureOccurrence, ContourSet)| {
                 let feature = self
                     .feature_definition(occurrence.id.feature)
                     .context("hole protection references a missing feature definition")?;
@@ -1090,17 +1107,28 @@ impl Design {
                     span: feature.intent.span,
                     spec_refs: self.feature_spec_refs(layer, feature),
                 };
-                for hole in hole_bounds.query(image.bbox()) {
-                    let hole = &mut holes[hole];
+                let mut protected = Vec::new();
+                for id in hole_bounds.query(image.bbox()) {
+                    let hole = &holes[id];
                     if hole.board == occurrence.board
                         && (!on_assembly_side
                             || protection_side_compatible(hole.assembly_side, evidence.side))
                         && feature_spans_overlap(hole.span, evidence.span, stackup)
                         && hole.image.intersection(&image)?.area() > tol::REGION_MM.powi(2)
                     {
-                        hole.protection.push(evidence.clone());
+                        protected.push((id, evidence.clone()));
                     }
                 }
+                Ok(protected)
+            };
+            use rayon::prelude::*;
+            let protected = self
+                .attributed_feature_images(layer_id, scope, |_| true, resolution)?
+                .into_par_iter()
+                .map(protect)
+                .collect::<Result<Vec<_>>>()?;
+            for (id, evidence) in protected.into_iter().flatten() {
+                holes[id].protection.push(evidence);
             }
         }
         for hole in holes {

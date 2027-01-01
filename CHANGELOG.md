@@ -32,6 +32,7 @@ and this project adheres to Semantic Versioning (https://semver.org/spec/v2.0.0.
 - `generics/Rectifier.zen` and `generics/Zener.zen` accept `mpn` and `manufacturer`, like the other stdlib generics.
 - `pcb step export` and `pcb gltf export` draw filled zones on the silkscreen and solder mask layers, and `pcb gltf export` on the paste layers, instead of leaving them out.
 - `pcb build` compares the pin numbers of every workspace component with its footprint's pads, including those set with `Symbol(definition=...)` or `pin_defs` and those of `@kicad-symbols` symbols. Such a pin without a pad was left off the board without a message, so a build that passed may now fail; to accept the pin, put `# suppress: symbol.pin.no_pad` above its `Component()`. `symbol.pin.no_pad` and `symbol.pad.no_pin` now point at the `Component()` call.
+- `pcb ipc board-array create` finds room for board serials faster on boards with thousands of filled vias.
 
 ### Removed
 
