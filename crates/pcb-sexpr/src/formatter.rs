@@ -38,7 +38,6 @@ pub fn prettify(source: &str, mode: FormatMode) -> String {
     let mut list_depth = 0usize;
     let mut lib_depth = 0usize;
     let mut last_non_whitespace = 0u8;
-    let mut in_quote = false;
     let mut in_multi_line_list = false;
     let mut in_xy = false;
     let mut in_short_form = false;
@@ -49,44 +48,6 @@ pub fn prettify(source: &str, mode: FormatMode) -> String {
 
     let mut i = 0;
     while i < bytes.len() {
-        if in_quote {
-            match memchr::memchr2(b'"', b'\\', &bytes[i..]) {
-                Some(offset) => {
-                    if offset > 0 {
-                        out.push_str(&source[i..i + offset]);
-                        column += offset;
-                        backslash_count = 0;
-                        i += offset;
-                    }
-                    if bytes[i] == b'\\' {
-                        let start = i;
-                        while i < bytes.len() && bytes[i] == b'\\' {
-                            i += 1;
-                        }
-                        let run = i - start;
-                        out.push_str(&source[start..i]);
-                        column += run;
-                        backslash_count += run;
-                        last_non_whitespace = b'\\';
-                    } else {
-                        if (backslash_count & 1) == 0 {
-                            in_quote = false;
-                        }
-                        backslash_count = 0;
-                        out.push('"');
-                        column += 1;
-                        last_non_whitespace = b'"';
-                        i += 1;
-                    }
-                }
-                None => {
-                    out.push_str(&source[i..]);
-                    break;
-                }
-            }
-            continue;
-        }
-
         match bytes[i] {
             b' ' | b'\t' | b'\n' | b'\r' => {
                 i += 1;
@@ -172,14 +133,23 @@ pub fn prettify(source: &str, mode: FormatMode) -> String {
                 i += 1;
             }
             b'"' => {
-                if (backslash_count & 1) == 0 {
-                    in_quote = true;
-                }
+                let start = i;
+                let open = (backslash_count & 1) == 0;
                 backslash_count = 0;
-                out.push('"');
-                column += 1;
-                last_non_whitespace = b'"';
                 i += 1;
+                if open {
+                    i = loop {
+                        match memchr::memchr2(b'"', b'\\', &bytes[i..]) {
+                            None => break bytes.len(),
+                            Some(offset) if bytes[i + offset] == b'"' => break i + offset + 1,
+                            // Skip the escaped byte.
+                            Some(offset) => i = (i + offset + 2).min(bytes.len()),
+                        }
+                    };
+                }
+                out.push_str(&source[start..i]);
+                column += i - start;
+                last_non_whitespace = bytes[i - 1];
             }
             b'\\' => {
                 let start = i;
@@ -333,19 +303,10 @@ fn is_whitespace(ch: u8) -> bool {
 
 #[inline]
 fn is_special(ch: u8) -> bool {
-    const TABLE: [bool; 256] = {
-        let mut t = [false; 256];
-        t[b' ' as usize] = true;
-        t[b'\t' as usize] = true;
-        t[b'\n' as usize] = true;
-        t[b'\r' as usize] = true;
-        t[b'(' as usize] = true;
-        t[b')' as usize] = true;
-        t[b'"' as usize] = true;
-        t[b'\\' as usize] = true;
-        t
-    };
-    TABLE[ch as usize]
+    matches!(
+        ch,
+        b' ' | b'\t' | b'\n' | b'\r' | b'(' | b')' | b'"' | b'\\'
+    )
 }
 
 fn token_after_lparen(bytes: &[u8], pos: usize) -> &[u8] {
@@ -383,7 +344,6 @@ fn is_lib(bytes: &[u8], pos: usize) -> bool {
     token_after_lparen(bytes, pos) == b"lib"
 }
 
-#[inline]
 fn push_newline_indent(out: &mut String, mut depth: usize) {
     const TABS: &str = "\n\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t\t";
     if depth < TABS.len() {
